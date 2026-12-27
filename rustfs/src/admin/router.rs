@@ -1070,6 +1070,13 @@ impl<T> S3Router<T> {
         // These conditional writes require their corresponding revision read.
         // Match discovery even for a caller holding a previously read etag.
         for (read, update) in [
+            ("GetKmsKey", "UpdateKmsKey"),
+            ("GetKmsKey", "AddKmsKeyTags"),
+            ("GetKmsKey", "RemoveKmsKeyTags"),
+            ("GetKmsKey", "EnableKmsKey"),
+            ("GetKmsKey", "DisableKmsKey"),
+            ("GetKmsKey", "ScheduleKmsKeyDeletion"),
+            ("GetKmsKey", "CancelKmsKeyDeletion"),
             ("GetConfigSection", "UpdateConfigSection"),
             ("GetConfigSection", "ResetConfigSection"),
             ("GetConfigSchema", "UpdateConfigSection"),

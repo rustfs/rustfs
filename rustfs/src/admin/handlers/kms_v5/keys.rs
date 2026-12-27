@@ -36,7 +36,7 @@ pub(super) fn valid_id(id: &str) -> bool {
     !id.trim().is_empty() && id.len() <= 2048 && !matches!(id, "." | "..") && !id.chars().any(char::is_control)
 }
 
-fn key_id(path: &str) -> S3Result<String> {
+pub(super) fn key_id(path: &str) -> S3Result<String> {
     let raw = path
         .strip_prefix("/rustfs/admin/v5/kmsKeys/")
         .filter(|part| !part.contains('/') && valid_escapes(part))
@@ -65,15 +65,18 @@ fn key(id: &str, state: &str, usage: &KeyUsage) -> Value {
     })
 }
 
-pub(super) fn key_summary(id: &str, state: &KeyState, usage: &KeyUsage) -> Value {
-    let state = match state {
+pub(super) fn state_name(state: &KeyState) -> &'static str {
+    match state {
         KeyState::Enabled => "ENABLED",
         KeyState::Disabled => "DISABLED",
         KeyState::PendingDeletion => "PENDING_DELETION",
         KeyState::PendingImport => "PENDING_IMPORT",
         KeyState::Unavailable => "UNAVAILABLE",
-    };
-    key(id, state, usage)
+    }
+}
+
+pub(super) fn key_summary(id: &str, state: &KeyState, usage: &KeyUsage) -> Value {
+    key(id, state_name(state), usage)
 }
 
 fn with_labels(mut result: Value, description: Option<String>, tags: HashMap<String, String>) -> Value {
@@ -101,7 +104,7 @@ fn listed(info: KeyInfo) -> Value {
 }
 
 // Error details from an unreadable bucket can contain backend diagnostics.
-fn impact_view(report: KeyImpactReport) -> Value {
+pub(super) fn impact_view(report: KeyImpactReport) -> Value {
     let references = report
         .references
         .into_iter()
@@ -266,7 +269,9 @@ impl Operation for GetKmsKeyV5Handler {
         if meta.key_id != id {
             return Err(s3_error!(ServiceUnavailable));
         }
+        let etag = super::metadata::metadata_etag(&meta)?;
         let mut result = with_labels(key_summary(&id, &meta.key_state, &meta.key_usage), meta.description, meta.tags);
+        result["etag"] = Value::String(etag);
         if let Some(date) = meta.deletion_date {
             result["deleteTime"] = Value::String(date.timestamp().to_string());
         }

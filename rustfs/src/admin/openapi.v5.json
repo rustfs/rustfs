@@ -5683,6 +5683,137 @@
             },
             "default": {"$ref": "#/components/responses/Error"}
           }
+        },
+        "patch": {
+          "operationId": "UpdateKmsKey",
+          "description": "Replace only the key description with kms:UpdateKeyDescription. The name must identify the same key. Requires a running Local backend on a single node and the current GetKmsKey etag. A stale etag returns ABORTED.",
+          "parameters": [{"name": "key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}, {"name": "updateMask", "in": "query", "required": true, "schema": {"type": "string", "const": "description"}}, {"name": "requestId", "in": "query", "required": false, "schema": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateKmsKeyRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Key name, state and new etag, without description or tag values.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KmsKey"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kmsKeys/{key}:addTags": {
+        "post": {
+          "operationId": "AddKmsKeyTags",
+          "description": "Set only the specified tags with kms:TagResource. Duplicate tag keys and the reserved name tag are rejected. Requires a running Local backend on a single node and the current GetKmsKey etag. A stale etag returns ABORTED.",
+          "parameters": [{"name": "key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AddKmsKeyTagsRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Key name, state and new etag, without description or tag values.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KmsKey"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kmsKeys/{key}:removeTags": {
+        "post": {
+          "operationId": "RemoveKmsKeyTags",
+          "description": "Remove only the specified tags with kms:UntagResource. Duplicate tag keys and the reserved name tag are rejected. Requires a running Local backend on a single node and the current GetKmsKey etag. A stale etag returns ABORTED.",
+          "parameters": [{"name": "key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RemoveKmsKeyTagsRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Key name, state and new etag, without description or tag values.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KmsKey"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kmsKeys/{key}:enable": {
+        "post": {
+          "operationId": "EnableKmsKey",
+          "description": "Enable a key using kms:EnableKey. Pending deletion cannot be overridden. Requires a running Local backend on a single node and the current GetKmsKey etag. A stale etag returns ABORTED.",
+          "parameters": [{"name": "key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ChangeKmsKeyStateRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Key name, state and new etag, without description or tag values.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KmsKey"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kmsKeys/{key}:disable": {
+        "post": {
+          "operationId": "DisableKmsKey",
+          "description": "Disable a key using kms:DisableKey. A service default or bucket encryption reference blocks disabling. Configuration lookup must be complete. Existing ciphertext remains readable. Requires a running Local backend on a single node and the current GetKmsKey etag. A stale etag returns ABORTED.",
+          "parameters": [{"name": "key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ChangeKmsKeyStateRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Key name, state and new etag, without description or tag values.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KmsKey"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kmsKeys/{key}:scheduleDeletion": {
+        "post": {
+          "operationId": "ScheduleKmsKeyDeletion",
+          "description": "Schedule only a reversible 7 to 30 day deletion with kms:DeleteKey. Includes deleteTime and configuration impact. An incomplete configuration scan refuses scheduling. More than 1000 references yield a report limited to 1000 and marked observed-only. The worker rechecks live references at expiry. Requires a running Local backend on a single node and the current GetKmsKey etag. A stale etag returns ABORTED.",
+          "parameters": [{"name": "key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ScheduleKmsKeyDeletionRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Key name, pending state, deleteTime, configuration impact and new etag.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KmsKey"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kmsKeys/{key}:cancelDeletion": {
+        "post": {
+          "operationId": "CancelKmsKeyDeletion",
+          "description": "Cancel only a matching pending deletion with kms:DeleteKey. A new schedule has a different etag. Requires a running Local backend on a single node and the current GetKmsKey etag. A stale etag returns ABORTED.",
+          "parameters": [{"name": "key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ChangeKmsKeyStateRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Key name, state and new etag, without description or tag values.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KmsKey"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
         }
       },
       "/kmsKeys": {
@@ -14829,6 +14960,55 @@
           }
         },
         "KmsProvider": {"type": "string", "enum": ["unknown", "local", "static", "vault-kv2", "vault-transit", "aws"]},
+        "UpdateKmsKeyRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "etag", "description"],
+          "properties": {
+            "name": {"type": "string", "pattern": "^kmsKeys/[^/]+$", "description": "The key ID encoded as one URI path segment."},
+            "etag": {"type": "string", "pattern": "^\"[0-9a-f]{64}\"$"},
+            "description": {"type": "string", "maxLength": 8192, "description": "At most 8192 UTF-8 bytes. An empty string clears the description."}
+          }
+        },
+        "AddKmsKeyTagsRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["etag", "tags"],
+          "properties": {
+            "etag": {"type": "string", "pattern": "^\"[0-9a-f]{64}\"$"},
+            "tags": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "object", "additionalProperties": false, "required": ["key", "value"], "properties": {"key": {"type": "string", "minLength": 1, "maxLength": 128, "not": {"const": "name"}, "description": "Nonblank, at most 128 UTF-8 bytes, no control characters."}, "value": {"type": "string", "maxLength": 256, "description": "At most 256 UTF-8 bytes, no control characters."}}}, "description": "Every tag key must be distinct."},
+            "requestId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}
+          }
+        },
+        "RemoveKmsKeyTagsRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["etag", "tagKeys"],
+          "properties": {
+            "etag": {"type": "string", "pattern": "^\"[0-9a-f]{64}\"$"},
+            "tagKeys": {"type": "array", "minItems": 1, "maxItems": 50, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 128, "not": {"const": "name"}, "description": "Nonblank, at most 128 UTF-8 bytes, no control characters."}},
+            "requestId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}
+          }
+        },
+        "ScheduleKmsKeyDeletionRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["etag", "pendingWindowInDays"],
+          "properties": {
+            "etag": {"type": "string", "pattern": "^\"[0-9a-f]{64}\"$"},
+            "pendingWindowInDays": {"type": "integer", "minimum": 7, "maximum": 30},
+            "requestId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}
+          }
+        },
+        "ChangeKmsKeyStateRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["etag"],
+          "properties": {
+            "etag": {"type": "string", "pattern": "^\"[0-9a-f]{64}\"$"},
+            "requestId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}
+          }
+        },
         "CreateKmsKeyRequest": {
           "type": "object",
           "additionalProperties": false,
@@ -14996,6 +15176,7 @@
             "tags": {"type": "array", "items": {"$ref": "#/components/schemas/Tag"}},
             "deleteTime": {"type": "string", "format": "date-time"},
             "impact": {"$ref": "#/components/schemas/KmsKeyImpact"},
+            "etag": {"type": "string", "pattern": "^\"[0-9a-f]{64}\"$"},
             "defaultAssignment": {
               "$ref": "#/components/schemas/DefaultAssignment"
             }

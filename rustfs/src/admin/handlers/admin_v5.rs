@@ -73,7 +73,7 @@ use super::{
     },
     kms_v5::{
         CreateKmsKeyV5Handler, GetKmsBackupStatusV5Handler, GetKmsConfigV5Handler, GetKmsKeyV5Handler, GetKmsStatusV5Handler,
-        GetKmsV5Handler, ListKmsKeysV5Handler, UpdateKmsConfigV5Handler,
+        GetKmsV5Handler, KeyLifecycleV5Handler, KmsMetadataV5Handler, ListKmsKeysV5Handler, UpdateKmsConfigV5Handler,
     },
     kv_overview::GetKvOverviewV5Handler,
     kv_verify_v5::VerifyKvEntryReadV5Handler,
@@ -1068,6 +1068,41 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     router.insert(Method::GET, "/rustfs/admin/v5/kmsKeys/{key}", AdminOperation(&GetKmsKeyV5Handler))?;
     router.insert(Method::POST, "/rustfs/admin/v5/kmsKeys", AdminOperation(&CreateKmsKeyV5Handler))?;
     router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/kmsKeys/{key}",
+        AdminOperation(&KmsMetadataV5Handler::Update),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kmsKeys/{key}:addTags",
+        AdminOperation(&KmsMetadataV5Handler::AddTags),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kmsKeys/{key}:removeTags",
+        AdminOperation(&KmsMetadataV5Handler::RemoveTags),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kmsKeys/{key}:enable",
+        AdminOperation(&KeyLifecycleV5Handler::Enable),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kmsKeys/{key}:disable",
+        AdminOperation(&KeyLifecycleV5Handler::Disable),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kmsKeys/{key}:scheduleDeletion",
+        AdminOperation(&KeyLifecycleV5Handler::ScheduleDeletion),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kmsKeys/{key}:cancelDeletion",
+        AdminOperation(&KeyLifecycleV5Handler::CancelDeletion),
+    )?;
+    router.insert(
         Method::GET,
         "/rustfs/admin/v5/kms/backupStatus",
         AdminOperation(&GetKmsBackupStatusV5Handler),
@@ -1624,6 +1659,19 @@ pub(super) fn can_write_local_settings(store: &ECStore) -> bool {
             .is_some_and(|ctx| !ctx.lock_manager().is_disabled())
 }
 
+fn is_conditional_kms_key_write(name: &str) -> bool {
+    matches!(
+        name,
+        "UpdateKmsKey"
+            | "AddKmsKeyTags"
+            | "RemoveKmsKeyTags"
+            | "EnableKmsKey"
+            | "DisableKmsKey"
+            | "ScheduleKmsKeyDeletion"
+            | "CancelKmsKeyDeletion"
+    )
+}
+
 fn local_methods(disabled: &[String]) -> Vec<&'static str> {
     let methods = [
         "GetApiCapabilities",
@@ -1769,6 +1817,13 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "ListKmsKeys",
         "GetKmsKey",
         "CreateKmsKey",
+        "UpdateKmsKey",
+        "AddKmsKeyTags",
+        "RemoveKmsKeyTags",
+        "EnableKmsKey",
+        "DisableKmsKey",
+        "ScheduleKmsKeyDeletion",
+        "CancelKmsKeyDeletion",
         "GetKmsBackupStatus",
         "GetTlsCertificate",
         "GetKmsRekeyStatus",
@@ -1993,6 +2048,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         })
         .filter(|name| *name != "CreateHealJob" || !disabled.iter().any(|method| method == "GetHealJob"))
         .filter(|name| *name != "UpdateKmsConfig" || !disabled.iter().any(|method| method == "GetKmsConfig"))
+        .filter(|name| !is_conditional_kms_key_write(name) || !disabled.iter().any(|method| method == "GetKmsKey"))
         .filter(|name| {
             !matches!(*name, "UpdatePluginInstance" | "DeletePluginInstance")
                 || !disabled.iter().any(|method| method == "GetPluginInstance")
@@ -2181,6 +2237,9 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
         if !profile_v5::supported(store) {
             methods.retain(|method| !matches!(*method, "CreateProfile" | "StopProfile"));
         }
+        if !super::kms_v5::conditional_writes_available(req) {
+            methods.retain(|method| !is_conditional_kms_key_write(method));
+        }
         if !super::groups_v5::can_delete_group(store) {
             methods.retain(|method| *method != "DeleteGroup");
         }
@@ -2191,6 +2250,13 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                     "UpdateStorageUnits"
                         | "UpdateConfigSection"
                         | "ResetConfigSection"
+                        | "UpdateKmsKey"
+                        | "AddKmsKeyTags"
+                        | "RemoveKmsKeyTags"
+                        | "EnableKmsKey"
+                        | "DisableKmsKey"
+                        | "ScheduleKmsKeyDeletion"
+                        | "CancelKmsKeyDeletion"
                         | "UpdateModuleSwitches"
                         | "CreatePluginInstance"
                         | "UpdatePluginInstance"
@@ -2422,6 +2488,25 @@ mod tests {
             capabilities(false, &[]),
             json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []})
         );
+    }
+
+    #[test]
+    fn conditional_kms_key_edits_require_the_detail_read_and_a_local_provider() {
+        for name in [
+            "UpdateKmsKey",
+            "AddKmsKeyTags",
+            "RemoveKmsKeyTags",
+            "EnableKmsKey",
+            "DisableKmsKey",
+            "ScheduleKmsKeyDeletion",
+            "CancelKmsKeyDeletion",
+        ] {
+            assert!(local_methods(&[]).contains(&name));
+            assert!(local_methods(&["ListKmsKeys".into()]).contains(&name));
+            assert!(!local_methods(&["GetKmsKey".into()]).contains(&name));
+            assert!(!local_methods(&[name.into()]).contains(&name));
+            assert!(!cluster_methods(&[]).contains(&name));
+        }
     }
 
     #[test]

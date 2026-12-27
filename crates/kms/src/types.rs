@@ -777,6 +777,42 @@ impl KeySpec {
     }
 }
 
+/// The editable parts of an existing key. Key identity and material are immutable here.
+pub enum KeyMetadataEdit<'a> {
+    /// Replace the description, or clear it with `None`.
+    Description(Option<&'a str>),
+    /// Set only these tags.
+    AddTags(&'a HashMap<String, String>),
+    /// Remove only these tag names.
+    RemoveTags(&'a [String]),
+}
+
+/// Supported conditional lifecycle changes. Immediate key destruction is
+/// deliberately not representable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyStateEdit {
+    /// Enable an existing key.
+    Enable,
+    /// Prevent new encryption without invalidating existing ciphertext.
+    Disable,
+    /// Enter the pending-deletion window for the given number of days.
+    ScheduleDeletion(u32),
+    /// Remove a matching pending-deletion plan.
+    CancelDeletion,
+}
+
+impl KeyStateEdit {
+    /// Audit operation shared with the original key lifecycle API.
+    pub fn audit_operation(self) -> crate::KmsAuditOperation {
+        match self {
+            Self::Enable => crate::KmsAuditOperation::EnableKey,
+            Self::Disable => crate::KmsAuditOperation::DisableKey,
+            Self::ScheduleDeletion(_) => crate::KmsAuditOperation::ScheduleKeyDeletion,
+            Self::CancelDeletion => crate::KmsAuditOperation::CancelKeyDeletion,
+        }
+    }
+}
+
 /// Key metadata information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyMetadata {
@@ -798,6 +834,25 @@ pub struct KeyMetadata {
     pub key_manager: String,
     /// Key tags
     pub tags: HashMap<String, String>,
+}
+
+impl KeyMetadata {
+    /// Fingerprint the observed key instance and its editable state, independent
+    /// of map order or the time zone used to display timestamps.
+    pub fn revision(&self) -> crate::Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let fields = (
+            &self.key_id,
+            self.creation_date.timestamp(),
+            &self.key_state,
+            &self.key_usage,
+            self.deletion_date.as_ref().map(|date| date.timestamp()),
+            &self.description,
+            self.tags.iter().collect::<std::collections::BTreeMap<_, _>>(),
+        );
+        let bytes = serde_json::to_vec(&fields).map_err(|_| crate::KmsError::serialization_error("invalid key metadata"))?;
+        Ok(Sha256::digest(bytes).into())
+    }
 }
 
 /// Key state enumeration

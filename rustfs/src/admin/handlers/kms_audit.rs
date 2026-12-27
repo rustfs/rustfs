@@ -246,6 +246,12 @@ impl KmsAdminAudit {
         result
     }
 
+    /// Record a state change rejected before entering the manager, which
+    /// audits the provider call itself.
+    pub(super) fn reject_key_control(&self, operation: KmsAuditOperation, key_id: &str, class: &'static str) {
+        self.emit(operation.as_str(), operation.event_name(), Some(key_id), Some(class));
+    }
+
     /// Audit an authorization denial for an operation the handler owns.
     pub(super) fn gate_admin<T>(&self, result: S3Result<T>, operation: KmsAdminOperation, key_id: Option<&str>) -> S3Result<T> {
         if result.is_err() {

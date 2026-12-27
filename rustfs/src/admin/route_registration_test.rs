@@ -440,6 +440,13 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::POST, "/v5/kmsKeys"),
         admin_route(Method::GET, "/v5/kmsKeys"),
         admin_route(Method::GET, "/v5/kmsKeys/{key}"),
+        admin_route(Method::PATCH, "/v5/kmsKeys/{key}"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:addTags"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:removeTags"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:enable"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:disable"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:scheduleDeletion"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:cancelDeletion"),
         admin_route(Method::GET, "/v5/kms/backupStatus"),
         admin_route(Method::GET, "/v5/tlsCertificate"),
         admin_route(Method::GET, "/v5/kms/rekeyStatus"),
@@ -1607,6 +1614,48 @@ fn v5_openapi_matches_registered_methods_and_paths() {
     router.disable_v5_methods(&["GetAccessKey".into()]).unwrap();
     assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/accessKeys/example"));
     assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v3/info-access-key"));
+}
+
+#[test]
+#[serial]
+fn conditional_kms_key_writes_require_a_live_revision_route() {
+    let key = "/rustfs/admin/v5/kmsKeys/a%2Fb";
+    let edits = [
+        ("UpdateKmsKey", Method::PATCH, ""),
+        ("AddKmsKeyTags", Method::POST, ":addTags"),
+        ("RemoveKmsKeyTags", Method::POST, ":removeTags"),
+        ("EnableKmsKey", Method::POST, ":enable"),
+        ("DisableKmsKey", Method::POST, ":disable"),
+        ("ScheduleKmsKeyDeletion", Method::POST, ":scheduleDeletion"),
+        ("CancelKmsKeyDeletion", Method::POST, ":cancelDeletion"),
+    ];
+    for disabled in [
+        "GetKmsKey",
+        "ListKmsKeys",
+        "UpdateKmsKey",
+        "AddKmsKeyTags",
+        "RemoveKmsKeyTags",
+        "EnableKmsKey",
+        "DisableKmsKey",
+        "ScheduleKmsKeyDeletion",
+        "CancelKmsKeyDeletion",
+    ] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).expect("disable one KMS method");
+        assert_eq!(router.contains_compatible_route(Method::GET, key), disabled != "GetKmsKey");
+        for (name, method, suffix) in &edits {
+            assert_eq!(
+                router.contains_compatible_route(method.clone(), &format!("{key}{suffix}")),
+                disabled != "GetKmsKey" && disabled != *name
+            );
+        }
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/tag"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/untag"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/enable"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/disable"));
+        assert!(router.contains_compatible_route(Method::DELETE, "/rustfs/admin/v3/kms/keys/delete"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/cancel-deletion"));
+    }
 }
 
 #[test]

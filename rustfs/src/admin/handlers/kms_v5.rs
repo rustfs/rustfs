@@ -25,8 +25,12 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 mod keys;
+mod lifecycle;
+mod metadata;
 mod write;
 pub(super) use keys::{GetKmsKeyV5Handler, ListKmsKeysV5Handler};
+pub(super) use lifecycle::KeyLifecycleV5Handler;
+pub(super) use metadata::{KmsMetadataV5Handler, conditional_writes_available};
 pub(super) use write::{CreateKmsKeyV5Handler, UpdateKmsConfigV5Handler};
 
 pub(super) struct GetKmsV5Handler;

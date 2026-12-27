@@ -6,7 +6,10 @@ use crate::backends::{StateGatedOperation, ensure_key_state_permits};
 use crate::config::{KmsBackend, KmsConfig};
 use crate::error::{KmsError, Result};
 use crate::service::ObjectEncryptionService;
-use crate::types::{CreateKeyRequest, CreateKeyResponse, DescribeKeyRequest, KeyUsage, OperationContext};
+use crate::types::{
+    CreateKeyRequest, CreateKeyResponse, DescribeKeyRequest, KeyMetadata, KeyMetadataEdit, KeyStateEdit, KeyUsage,
+    OperationContext,
+};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -58,6 +61,44 @@ impl KmsAdminWriteGuard<'_> {
             Some(KmsBackend::Local | KmsBackend::VaultKv2 | KmsBackend::VaultTransit)
         );
         version.manager.create_key_audited(request, context, named).await
+    }
+
+    /// Pin the running Local client under the lifecycle lock, then compare
+    /// against the disk record under its per-key lock. This cannot be emulated
+    /// for a remote provider by reading and subsequently writing its metadata.
+    pub async fn update_local_key_metadata(
+        &mut self,
+        key_id: &str,
+        expected: &[u8; 32],
+        edit: KeyMetadataEdit<'_>,
+    ) -> Result<Option<KeyMetadata>> {
+        let state = self.owner.state.load_full();
+        let manager = &running(&state)?.manager;
+        let client = manager
+            .local_backup_client()
+            .ok_or_else(|| KmsError::unsupported_capability("non-local", "conditional metadata updates"))?;
+        if key_id == crate::probe::PROBE_KEY_ID {
+            return Err(KmsError::invalid_operation("the KMS probe key is reserved for internal health checks"));
+        }
+        let result = client.update_key_metadata(key_id, Some(expected), edit).await?;
+        manager.invalidate_cached_metadata(key_id).await;
+        Ok(result)
+    }
+
+    /// Pin the Local manager through the conditional state change. The caller
+    /// checks references while holding this guard before disabling the key.
+    pub async fn update_local_key_state(
+        &mut self,
+        key_id: &str,
+        expected: &[u8; 32],
+        edit: KeyStateEdit,
+        context: &OperationContext,
+    ) -> Result<Option<KeyMetadata>> {
+        let state = self.owner.state.load_full();
+        running(&state)?
+            .manager
+            .update_local_key_state(key_id, expected, edit, context)
+            .await
     }
 
     /// Validate even a no-op against the backend. For a change, persist the

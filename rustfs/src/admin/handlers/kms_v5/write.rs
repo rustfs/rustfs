@@ -182,13 +182,14 @@ fn created(result: &CreateKeyResponse) -> Value {
     key_summary(&result.key_id, &result.key_metadata.key_state, &result.key_metadata.key_usage)
 }
 
-fn reply(result: Value) -> S3Result<AdminResponse> {
+pub(super) fn reply(result: Value) -> S3Result<AdminResponse> {
     match result.get("rejection").and_then(Value::as_str) {
         None => owned_json_response(StatusCode::OK, &result),
         Some("NOT_FOUND") => Err(s3_error!(NoSuchKey)),
         Some("INVALID_ARGUMENT") => Err(s3_error!(InvalidArgument)),
         Some("PERMISSION_DENIED") => Err(s3_error!(AccessDenied)),
         Some("FAILED_PRECONDITION") => Err(s3_error!(PreconditionFailed)),
+        Some("ETAG_MISMATCH") => Err(etag_mismatch()),
         Some("ALREADY_EXISTS") => {
             let mut error = S3Error::new(S3ErrorCode::Custom("KmsKeyAlreadyExists".into()));
             error.set_status_code(StatusCode::CONFLICT);
@@ -200,7 +201,7 @@ fn reply(result: Value) -> S3Result<AdminResponse> {
 
 // Only definitive refusals may end a provider attempt. Transport and storage
 // failures can follow an external commit and must leave the claim pending.
-fn refusal(error: &KmsError) -> S3Result<Value> {
+pub(super) fn refusal(error: &KmsError) -> S3Result<Value> {
     let code = match error {
         KmsError::KeyNotFound { .. } => "NOT_FOUND",
         KmsError::KeyAlreadyExists { .. } => "ALREADY_EXISTS",

@@ -25,7 +25,7 @@ use crate::types::{
     CancelKeyDeletionRequest, CancelKeyDeletionResponse, CreateKeyRequest, CreateKeyResponse,
     DEFAULT_PENDING_DELETION_WINDOW_DAYS, DecryptRequest, DecryptResponse, DeleteKeyRequest, DeleteKeyResponse,
     DescribeDataKeyWrappingRequest, DescribeDataKeyWrappingResponse, DescribeKeyRequest, DescribeKeyResponse, EncryptRequest,
-    EncryptResponse, GenerateDataKeyRequest, GenerateDataKeyResponse, KeyInfo, ListKeysRequest, ListKeysResponse,
+    EncryptResponse, GenerateDataKeyRequest, GenerateDataKeyResponse, KeyInfo, KeyStateEdit, ListKeysRequest, ListKeysResponse,
     MAX_PENDING_DELETION_WINDOW_DAYS, MIN_PENDING_DELETION_WINDOW_DAYS, OperationContext, RewrapDataKeyRequest,
     RewrapDataKeyResponse, RotationDueReason,
 };
@@ -659,6 +659,49 @@ impl KmsManager {
         result
     }
 
+    /// Conditional state changes are supported only by a Local client. Keep
+    /// the same audit identity and cache invalidation as ordinary key control.
+    pub(crate) async fn update_local_key_state(
+        &self,
+        key_id: &str,
+        expected: &[u8; 32],
+        edit: KeyStateEdit,
+        context: &OperationContext,
+    ) -> Result<Option<crate::types::KeyMetadata>> {
+        let started = Instant::now();
+        let operation = edit.audit_operation();
+        let result = async {
+            if key_id == crate::probe::PROBE_KEY_ID && matches!(edit, KeyStateEdit::Disable | KeyStateEdit::ScheduleDeletion(_)) {
+                return Err(KmsError::invalid_operation("the KMS probe key is reserved for internal health checks"));
+            }
+            if let KeyStateEdit::ScheduleDeletion(days) = edit {
+                self.check_deletion_request(&DeleteKeyRequest {
+                    key_id: key_id.to_owned(),
+                    pending_window_in_days: Some(days),
+                    ..Default::default()
+                })?;
+            }
+            let client = self
+                .local_backup_client()
+                .ok_or_else(|| KmsError::unsupported_capability("non-local", "conditional key state changes"))?;
+            client.update_key_state(key_id, Some(expected), edit).await
+        }
+        .await;
+        if result.is_ok() {
+            if matches!(edit, KeyStateEdit::Disable | KeyStateEdit::ScheduleDeletion(_)) && matches!(result, Ok(Some(_))) {
+                self.bucket_keys.invalidate();
+            }
+            self.invalidate_cached_metadata(key_id).await;
+        }
+        if matches!(result, Ok(None)) {
+            let conflict = Err::<(), _>(KmsError::invalid_operation("key metadata revision changed"));
+            self.audit(operation, context, Some(key_id), started, &conflict);
+        } else {
+            self.audit(operation, context, Some(key_id), started, &result);
+        }
+        result
+    }
+
     /// Rotate a key to a new version
     ///
     /// Audited as an internal operation; callers serving an authenticated
@@ -702,7 +745,7 @@ impl KmsManager {
 
     /// Drop cached metadata after a state mutation so the next describe
     /// observes backend truth instead of the pre-mutation snapshot.
-    async fn invalidate_cached_metadata(&self, key_id: &str) {
+    pub(crate) async fn invalidate_cached_metadata(&self, key_id: &str) {
         if self.enable_cache {
             let mut cache = self.cache.write().await;
             cache.remove_key_metadata(key_id).await;
