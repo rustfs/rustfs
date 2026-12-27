@@ -76,7 +76,8 @@ async fn default_change_persists_only_the_reference_before_publishing_and_sse_fo
         .expect("publish only after persistence");
     let (config, saved_revision) = stored.expect("the new default must be persisted");
     let expected = original_config.with_default_key("next".into());
-    assert!(serde_json::to_vec(&config).unwrap() == serde_json::to_vec(&expected).unwrap());
+    let saved = serde_json::to_vec(&config).expect("serialize stored configuration");
+    assert!(saved == serde_json::to_vec(&expected).expect("serialize expected configuration"));
     assert_ne!(revision, before.config_revision);
     assert_eq!(saved_revision, revision);
     let published = guard.admin_snapshot(true);
@@ -135,7 +136,7 @@ async fn default_change_rechecks_cached_keys_even_for_the_same_id() {
         let cached = manager
             .describe_key(DescribeKeyRequest { key_id: key_id.into() })
             .await
-            .unwrap();
+            .expect("read the cached description");
         assert_eq!(cached.key_metadata.key_state, KeyState::Enabled);
         let rejected = guard.set_default_key_with_persistence(key_id, no_persistence).await;
         assert!(matches!(rejected, Err(KmsError::InvalidOperation { .. })));
