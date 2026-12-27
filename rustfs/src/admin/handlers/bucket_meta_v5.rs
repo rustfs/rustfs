@@ -11,7 +11,7 @@ mod receipt;
 mod tests;
 
 use super::admin_v5::{deployment_methods, etag_mismatch, read_json_body_with_validated_query};
-use super::bucket_settings_v5::present_value;
+use super::bucket_settings_v5::{authenticate_settings_request, present_value};
 use super::operation_claims_v5::{caller_digest, credential_digest};
 use super::pagination_v5::parse_query;
 use super::upload_v5::{
@@ -84,8 +84,17 @@ impl Import {
     }
 }
 
-fn valid_bucket(bucket: &str) -> bool {
+pub(super) fn valid_bucket(bucket: &str) -> bool {
     check_valid_bucket_name_strict(bucket).is_ok() && !BucketMetadata::is_canonical_vector_storage_bucket_id(bucket)
+}
+
+fn validate_upload_scope(bucket: Option<&str>, backups: &[Backup]) -> S3Result<()> {
+    if let Some(bucket) = bucket
+        && !matches!(backups, [only] if only.metadata.name == bucket)
+    {
+        return Err(s3_error!(AccessDenied));
+    }
+    Ok(())
 }
 
 fn unavailable() -> S3Error {
@@ -138,6 +147,7 @@ impl Plan {
         let backups = tokio::task::spawn_blocking(move || Backup::decode(&archive.body))
             .await
             .map_err(|_| unavailable())??;
+        validate_upload_scope(uploads.bucket(), &backups)?;
         let store = uploads.store();
         let mut targets = Vec::with_capacity(backups.len());
         let mut entries = Vec::with_capacity(backups.len());
@@ -294,12 +304,12 @@ impl Changes {
 #[async_trait::async_trait]
 impl Operation for CreateBucketMetadataImportV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let uploads = MetadataUploads::authenticate(&mut req).await?;
-        let store = uploads.store().clone();
+        let store = authenticate_settings_request(&mut req).await?;
         let query: Query = parse_query(req.uri().query())?;
         let id = request_id(query.request_id.as_deref())?.unwrap_or_else(Uuid::new_v4);
         let body: Import = read_json_body_with_validated_query(&mut req, 16 * 1024).await?;
         let upload = body.upload_id()?;
+        let uploads = MetadataUploads::bucket_metadata(&req, store.clone(), upload).await?;
         let key = Key {
             deployment: store.id,
             owner: caller_digest(&req)?,

@@ -52,15 +52,23 @@ impl ArchiveUploads {
     }
 
     pub(in crate::admin::handlers) async fn authorize_tls_operation(req: &AdminRequest, store: Arc<ECStore>) -> S3Result<Self> {
-        Caller::authorize(req, store, Purpose::TlsCertificatePublish).await.map(Self)
+        Caller::authorize(req, store, Purpose::TlsCertificatePublish, None)
+            .await
+            .map(Self)
     }
 
     pub(in crate::admin::handlers) async fn kms_restore(req: &mut AdminRequest) -> S3Result<Self> {
         Caller::authenticate(req, Purpose::KmsRestore).await.map(Self)
     }
 
-    pub(in crate::admin::handlers) async fn authenticate(req: &mut AdminRequest) -> S3Result<Self> {
-        Caller::authenticate(req, Purpose::BucketMetadataImport).await.map(Self)
+    pub(in crate::admin::handlers) async fn bucket_metadata(req: &AdminRequest, store: Arc<ECStore>, id: Uuid) -> S3Result<Self> {
+        Caller::authorize_upload(req, store, Purpose::BucketMetadataImport, id)
+            .await
+            .map(Self)
+    }
+
+    pub(in crate::admin::handlers) fn bucket(&self) -> Option<&str> {
+        self.0.bucket.as_deref()
     }
 
     pub(in crate::admin::handlers) async fn authenticate_iam(req: &mut AdminRequest) -> S3Result<Self> {

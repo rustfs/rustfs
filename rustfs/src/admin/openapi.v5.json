@@ -11403,6 +11403,13 @@
               "inspectionArchives"
             ]
           },
+          "bucket": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9][a-z0-9.-]+[a-z0-9]$",
+            "description": "Raw bucket name for BUCKET_METADATA_IMPORT only. With this field, admin:ImportBucketMetadata on that bucket authorizes the upload and import. If the archive includes any other bucket, validation and apply return 403 PERMISSION_DENIED without consuming the upload. Omit the field to require global upload permission and a separate check for each destination at import. The server rejects invalid names."
+          },
           "sizeBytes": {
             "type": "string",
             "pattern": "^[1-9][0-9]*$",
@@ -11413,6 +11420,8 @@
             "pattern": "^[0-9a-f]{64}$"
           }
         },
+        "if": { "required": ["bucket"] },
+        "then": { "properties": { "purpose": { "const": "BUCKET_METADATA_IMPORT" } } },
         "oneOf": [
           {
             "properties": {
@@ -11503,6 +11512,13 @@
               "inspectionArchives"
             ]
           },
+          "bucket": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9][a-z0-9.-]+[a-z0-9]$",
+            "description": "Raw bucket name bound to a single-bucket BUCKET_METADATA_IMPORT upload. Omitted for globally authorized metadata uploads and all other purposes."
+          },
           "sizeBytes": {
             "type": "string",
             "pattern": "^[1-9][0-9]*$",
@@ -11529,6 +11545,8 @@
             "type": "string"
           }
         },
+        "if": { "required": ["bucket"] },
+        "then": { "properties": { "purpose": { "const": "BUCKET_METADATA_IMPORT" } } },
         "oneOf": [
           {
             "properties": {

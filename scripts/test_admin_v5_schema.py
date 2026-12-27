@@ -7,6 +7,36 @@ from jsonschema import Draft202012Validator
 OPENAPI = Path(__file__).resolve().parents[1] / "rustfs/src/admin/openapi.v5.json"
 
 
+class UploadSchemaTests(unittest.TestCase):
+    def test_bucket_scope_is_optional_only_for_metadata_imports(self):
+        schemas = json.loads(OPENAPI.read_text(encoding="utf-8"))["components"]["schemas"]
+        purposes = {
+            "IAM_IMPORT": "iamImports",
+            "BUCKET_METADATA_IMPORT": "bucketMetadataImports",
+            "KMS_RESTORE": "kmsRestores",
+            "TLS_CERTIFICATE_PUBLISH": "tlsCertificate",
+            "INSPECTION_PUBLIC_KEY": "inspectionArchives",
+        }
+        upload = dict(name="uploads/test", state="READY", expireTime="2026-06-01T00:00:00Z", etag='"e1"')
+        for name, fields in [("UploadBinding", {}), ("Upload", upload)]:
+            schema = schemas[name]
+            Draft202012Validator.check_schema(schema)
+            validator = Draft202012Validator(schema)
+            for purpose, target in purposes.items():
+                with self.subTest(schema=name, purpose=purpose):
+                    binding = dict(fields, purpose=purpose, target=target, sizeBytes="32", sha256="a" * 64)
+                    validator.validate(binding)
+                    for other in purposes.values():
+                        if other != target:
+                            self.assertFalse(validator.is_valid(dict(binding, target=other)))
+                    if purpose == "BUCKET_METADATA_IMPORT":
+                        validator.validate(dict(binding, bucket="reports-archive"))
+                        for invalid in (None, "", " ", "ab", "buckets/photos", "a" * 64, 123):
+                            self.assertFalse(validator.is_valid(dict(binding, bucket=invalid)))
+                    else:
+                        self.assertFalse(validator.is_valid(dict(binding, bucket="reports-archive")))
+
+
 class OperationMetadataTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

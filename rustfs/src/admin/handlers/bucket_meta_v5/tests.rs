@@ -3,6 +3,7 @@
 
 use super::*;
 use proptest::prelude::*;
+use rustfs_s3_types::S3ErrorCode;
 use std::io::{Cursor, Write as _};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -34,6 +35,18 @@ fn only_the_canonical_upload_and_matching_preview_shape_are_accepted() {
         json!({"upload":format!("uploads/{}",Uuid::new_v4()),"validateOnly":true}),
     ] {
         assert!(serde_json::from_value::<Import>(invalid).map_or(true, |request| request.upload_id().is_err()));
+    }
+}
+
+#[test]
+fn scoped_upload_accepts_only_the_bound_bucket_before_planning() {
+    let one = Backup::decode(&zip(&[("alpha/tagging.xml", TAGS)])).unwrap();
+    let both = Backup::decode(&zip(&[("zulu/tagging.xml", TAGS), ("alpha/tagging.xml", TAGS)])).unwrap();
+    validate_upload_scope(None, &both).unwrap();
+    validate_upload_scope(Some("alpha"), &one).unwrap();
+    for (bucket, rows) in [("zulu", &one), ("alpha", &both), ("zulu", &both)] {
+        let err = validate_upload_scope(Some(bucket), rows).unwrap_err();
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
     }
 }
 
