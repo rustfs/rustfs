@@ -10,6 +10,7 @@ use super::{
     Intent, LoadMode, MappedPolicy, ObjectStore, OffsetDateTime, OriginalGroup, Result, delete_iam_config, digest, path,
     read_config_preserve_empty_with_metadata_opts, save_iam_config_with_opts,
 };
+use crate::store::GroupEdit;
 use crate::sys::UserAccessRecord;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::OnceLock};
