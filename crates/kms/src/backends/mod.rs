@@ -532,6 +532,22 @@ pub trait KmsBackend: Send + Sync {
         Err(KmsError::unsupported_capability("backend without rotation support", "rotate_key"))
     }
 
+    /// A single-snapshot key and generation token, only for providers with
+    /// conditional rotation. Other backends retain normal metadata revisions.
+    async fn rotation_target(&self, _key_id: &str) -> Result<Option<ObservedKey>> {
+        Ok(None)
+    }
+
+    /// Rotate only the observed generation. A lost compare-and-set returns
+    /// None. Never synthesize this operation with a read and an unconditional
+    /// call to rotate_key.
+    async fn rotate_if_current(&self, _key_id: &str, _expected: &[u8; 32]) -> Result<Option<ObservedKey>> {
+        Err(KmsError::unsupported_capability(
+            "backend without conditional rotation",
+            "rotate_if_current",
+        ))
+    }
+
     /// Re-wrap an existing data key envelope under the key's current version,
     /// returning an envelope that protects the same data key.
     ///

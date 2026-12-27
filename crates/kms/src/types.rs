@@ -813,6 +813,15 @@ impl KeyStateEdit {
     }
 }
 
+/// Key metadata and its edit token, captured from a single backend record.
+/// Versioned providers also bind the opaque revision to the current generation.
+pub struct ObservedKey {
+    /// Public metadata, excluding all key material.
+    pub metadata: KeyMetadata,
+    /// Digest checked by a conditional provider operation.
+    pub revision: [u8; 32],
+}
+
 /// Key metadata information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyMetadata {

@@ -1077,6 +1077,8 @@ impl<T> S3Router<T> {
             ("GetKmsKey", "DisableKmsKey"),
             ("GetKmsKey", "ScheduleKmsKeyDeletion"),
             ("GetKmsKey", "CancelKmsKeyDeletion"),
+            ("GetKmsKey", "RotateKmsKey"),
+            ("GetOperation", "RotateKmsKey"),
             ("GetConfigSection", "UpdateConfigSection"),
             ("GetConfigSection", "ResetConfigSection"),
             ("GetConfigSchema", "UpdateConfigSection"),

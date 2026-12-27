@@ -19,7 +19,7 @@ use matchit::Params;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rustfs_kms::{
     KeyImpactReport, KmsAuditOperation, KmsError,
-    types::{DescribeKeyRequest, KeyInfo, KeyState, KeyStatus, KeyUsage, ListKeysRequest},
+    types::{KeyInfo, KeyState, KeyStatus, KeyUsage, ListKeysRequest},
 };
 use rustfs_policy::policy::action::{Action, KmsAction};
 use rustfs_s3_types::{S3Error, S3Result, s3_error};
@@ -262,14 +262,14 @@ impl Operation for GetKmsKeyV5Handler {
             .await
             .ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let response = manager
-            .describe_key_with_context(DescribeKeyRequest { key_id: id.clone() }, audit.context())
+            .observe_key_with_context(&id, audit.context())
             .await
             .map_err(provider_error)?;
-        let meta = response.key_metadata;
+        let meta = response.metadata;
         if meta.key_id != id {
             return Err(s3_error!(ServiceUnavailable));
         }
-        let etag = super::metadata::metadata_etag(&meta)?;
+        let etag = super::metadata::revision_etag(&response.revision);
         let mut result = with_labels(key_summary(&id, &meta.key_state, &meta.key_usage), meta.description, meta.tags);
         result["etag"] = Value::String(etag);
         if let Some(date) = meta.deletion_date {

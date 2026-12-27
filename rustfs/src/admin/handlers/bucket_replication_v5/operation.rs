@@ -362,6 +362,9 @@ impl Operation for GetOperationV5Handler {
         if let Some(operation) = transitions::get(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }
+        if let Some(operation) = crate::admin::handlers::kms_v5::get_rotation(&req, &store, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
         if let Some(operation) = rotations::get(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }

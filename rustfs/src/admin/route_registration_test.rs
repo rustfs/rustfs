@@ -447,6 +447,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::POST, "/v5/kmsKeys/{key}:disable"),
         admin_route(Method::POST, "/v5/kmsKeys/{key}:scheduleDeletion"),
         admin_route(Method::POST, "/v5/kmsKeys/{key}:cancelDeletion"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:rotate"),
         admin_route(Method::GET, "/v5/kms/backupStatus"),
         admin_route(Method::GET, "/v5/tlsCertificate"),
         admin_route(Method::GET, "/v5/kms/rekeyStatus"),
@@ -1628,6 +1629,7 @@ fn conditional_kms_key_writes_require_a_live_revision_route() {
         ("DisableKmsKey", Method::POST, ":disable"),
         ("ScheduleKmsKeyDeletion", Method::POST, ":scheduleDeletion"),
         ("CancelKmsKeyDeletion", Method::POST, ":cancelDeletion"),
+        ("RotateKmsKey", Method::POST, ":rotate"),
     ];
     for disabled in [
         "GetKmsKey",
@@ -1639,6 +1641,8 @@ fn conditional_kms_key_writes_require_a_live_revision_route() {
         "DisableKmsKey",
         "ScheduleKmsKeyDeletion",
         "CancelKmsKeyDeletion",
+        "RotateKmsKey",
+        "GetOperation",
     ] {
         let mut router = registered_admin_router();
         router.disable_v5_methods(&[disabled.into()]).expect("disable one KMS method");
@@ -1646,7 +1650,7 @@ fn conditional_kms_key_writes_require_a_live_revision_route() {
         for (name, method, suffix) in &edits {
             assert_eq!(
                 router.contains_compatible_route(method.clone(), &format!("{key}{suffix}")),
-                disabled != "GetKmsKey" && disabled != *name
+                disabled != "GetKmsKey" && disabled != *name && !(disabled == "GetOperation" && *name == "RotateKmsKey")
             );
         }
         assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/tag"));
@@ -1655,6 +1659,7 @@ fn conditional_kms_key_writes_require_a_live_revision_route() {
         assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/disable"));
         assert!(router.contains_compatible_route(Method::DELETE, "/rustfs/admin/v3/kms/keys/delete"));
         assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/cancel-deletion"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/rotate"));
     }
 }
 

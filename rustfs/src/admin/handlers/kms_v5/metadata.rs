@@ -112,11 +112,12 @@ pub(super) fn revision(etag: &str) -> S3Result<[u8; 32]> {
     Ok(result)
 }
 
-pub(super) fn metadata_etag(key: &KeyMetadata) -> S3Result<String> {
-    Ok(format!(
-        "\"{}\"",
-        faster_hex::hex_string(&key.revision().map_err(|_| s3_error!(ServiceUnavailable))?)
-    ))
+pub(super) fn revision_etag(revision: &[u8; 32]) -> String {
+    format!("\"{}\"", faster_hex::hex_string(revision))
+}
+
+fn metadata_etag(key: &KeyMetadata) -> S3Result<String> {
+    Ok(revision_etag(&key.revision().map_err(|_| s3_error!(ServiceUnavailable))?))
 }
 
 pub(super) fn receipt(key: &KeyMetadata) -> S3Result<Value> {

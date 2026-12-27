@@ -73,7 +73,8 @@ use super::{
     },
     kms_v5::{
         CreateKmsKeyV5Handler, GetKmsBackupStatusV5Handler, GetKmsConfigV5Handler, GetKmsKeyV5Handler, GetKmsStatusV5Handler,
-        GetKmsV5Handler, KeyLifecycleV5Handler, KmsMetadataV5Handler, ListKmsKeysV5Handler, UpdateKmsConfigV5Handler,
+        GetKmsV5Handler, KeyLifecycleV5Handler, KmsMetadataV5Handler, ListKmsKeysV5Handler, RotateKmsKeyV5Handler,
+        UpdateKmsConfigV5Handler,
     },
     kv_overview::GetKvOverviewV5Handler,
     kv_verify_v5::VerifyKvEntryReadV5Handler,
@@ -1105,6 +1106,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&KeyLifecycleV5Handler::CancelDeletion),
     )?;
     router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kmsKeys/{key}:rotate",
+        AdminOperation(&RotateKmsKeyV5Handler),
+    )?;
+    router.insert(
         Method::GET,
         "/rustfs/admin/v5/kms/backupStatus",
         AdminOperation(&GetKmsBackupStatusV5Handler),
@@ -1826,6 +1832,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "DisableKmsKey",
         "ScheduleKmsKeyDeletion",
         "CancelKmsKeyDeletion",
+        "RotateKmsKey",
         "GetKmsBackupStatus",
         "GetTlsCertificate",
         "GetKmsRekeyStatus",
@@ -1996,6 +2003,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "RemoveReplicationSites"
                     | "RepairSiteReplication"
                     | "ResumeBucketProvisioning"
+                    | "RotateKmsKey"
             ) || !disabled.iter().any(|disabled| disabled == "GetOperation")
         })
         .filter(|name| {
@@ -2050,7 +2058,10 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         })
         .filter(|name| *name != "CreateHealJob" || !disabled.iter().any(|method| method == "GetHealJob"))
         .filter(|name| *name != "UpdateKmsConfig" || !disabled.iter().any(|method| method == "GetKmsConfig"))
-        .filter(|name| !is_conditional_kms_key_write(name) || !disabled.iter().any(|method| method == "GetKmsKey"))
+        .filter(|name| {
+            !(is_conditional_kms_key_write(name) || *name == "RotateKmsKey")
+                || !disabled.iter().any(|method| method == "GetKmsKey")
+        })
         .filter(|name| {
             !matches!(*name, "UpdatePluginInstance" | "DeletePluginInstance")
                 || !disabled.iter().any(|method| method == "GetPluginInstance")
@@ -2242,6 +2253,9 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
         if !super::kms_v5::conditional_writes_available(req) {
             methods.retain(|method| !is_conditional_kms_key_write(method));
         }
+        if !super::kms_v5::rotation_available(req) {
+            methods.retain(|method| *method != "RotateKmsKey");
+        }
         if !super::groups_v5::can_delete_group(store) {
             methods.retain(|method| *method != "DeleteGroup");
         }
@@ -2259,6 +2273,7 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                         | "DisableKmsKey"
                         | "ScheduleKmsKeyDeletion"
                         | "CancelKmsKeyDeletion"
+                        | "RotateKmsKey"
                         | "UpdateModuleSwitches"
                         | "CreatePluginInstance"
                         | "UpdatePluginInstance"
@@ -2490,6 +2505,16 @@ mod tests {
             capabilities(false, &[]),
             json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []})
         );
+    }
+
+    #[test]
+    fn conditional_kms_rotation_needs_key_and_operation_reads_but_is_independent_of_local_edits() {
+        assert!(local_methods(&[]).contains(&"RotateKmsKey"));
+        for disabled in ["GetOperation", "GetKmsKey", "RotateKmsKey"] {
+            assert!(!local_methods(&[disabled.into()]).contains(&"RotateKmsKey"));
+        }
+        assert!(local_methods(&["UpdateKmsKey".into()]).contains(&"RotateKmsKey"));
+        assert!(!cluster_methods(&[]).contains(&"RotateKmsKey"));
     }
 
     #[test]

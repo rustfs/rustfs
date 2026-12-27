@@ -5816,6 +5816,25 @@
           }
         }
       },
+      "/kmsKeys/{key}:rotate": {
+        "post": {
+          "operationId": "RotateKmsKey",
+          "description": "Rotate the exact observed generation using kms:RotateKey, only on a single node with running Vault KV2. Requires GetKmsKey and GetOperation support. Reusing the same requestId never starts another rotation. A lost generation comparison returns ABORTED. An unconfirmed write stays UNKNOWN.",
+          "parameters": [{"name": "key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ChangeKmsKeyStateRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Rotation operation; a successful response contains the key name, state and generation etag.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/kmsKeys": {
         "get": {
           "operationId": "ListKmsKeys",
@@ -12772,6 +12791,9 @@
               },
               {
                 "$ref": "#/components/schemas/SpeedTest"
+              },
+              {
+                "$ref": "#/components/schemas/KmsKey"
               },
               {
                 "type": "object",

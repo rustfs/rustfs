@@ -7,7 +7,7 @@ use crate::config::{KmsBackend, KmsConfig};
 use crate::error::{KmsError, Result};
 use crate::service::ObjectEncryptionService;
 use crate::types::{
-    CreateKeyRequest, CreateKeyResponse, DescribeKeyRequest, KeyMetadata, KeyMetadataEdit, KeyStateEdit, KeyUsage,
+    CreateKeyRequest, CreateKeyResponse, DescribeKeyRequest, KeyMetadata, KeyMetadataEdit, KeyStateEdit, KeyUsage, ObservedKey,
     OperationContext,
 };
 use std::future::Future;
@@ -99,6 +99,18 @@ impl KmsAdminWriteGuard<'_> {
             .manager
             .update_local_key_state(key_id, expected, edit, context)
             .await
+    }
+
+    /// Rotate the observed key generation on the still-running provider.
+    /// There is no fallback to an unconditional rotation.
+    pub async fn rotate_if_current(
+        &mut self,
+        key_id: &str,
+        expected: &[u8; 32],
+        context: &OperationContext,
+    ) -> Result<Option<ObservedKey>> {
+        let state = self.owner.state.load_full();
+        running(&state)?.manager.rotate_if_current(key_id, expected, context).await
     }
 
     /// Validate even a no-op against the backend. For a change, persist the

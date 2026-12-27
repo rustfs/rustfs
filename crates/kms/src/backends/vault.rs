@@ -151,6 +151,39 @@ struct VaultKeyData {
     wrap_budget_reserved: u64,
 }
 
+impl VaultKeyData {
+    fn observed(&self, key_id: &str) -> Result<ObservedKey> {
+        use sha2::{Digest, Sha256};
+        let metadata = KeyMetadata {
+            key_id: key_id.to_owned(),
+            key_state: match self.status {
+                KeyStatus::Active => KeyState::Enabled,
+                KeyStatus::Disabled => KeyState::Disabled,
+                KeyStatus::PendingDeletion => KeyState::PendingDeletion,
+                KeyStatus::Deleted => KeyState::Unavailable,
+            },
+            key_usage: self.usage.clone(),
+            description: self.description.clone(),
+            creation_date: self.created_at.clone(),
+            deletion_date: self.deletion_date.clone(),
+            origin: "VAULT".to_owned(),
+            key_manager: "VAULT".to_owned(),
+            tags: self.tags.clone(),
+        };
+        // A KV2 secret revision also changes on internal wrap reservations. The
+        // public token identifies the material generation and logical metadata;
+        // the subsequent write still compares the exact storage revision.
+        let mut digest = Sha256::new();
+        digest.update(b"rustfs.kms.vault-kv2.key.v1");
+        digest.update(metadata.revision()?);
+        digest.update(self.version.to_be_bytes());
+        Ok(ObservedKey {
+            metadata,
+            revision: digest.finalize().into(),
+        })
+    }
+}
+
 /// Wrap operations reserved from the key record per reservation write.
 ///
 /// Large enough that the once-per-block CAS write disappears against a million
@@ -1942,9 +1975,44 @@ impl VaultKmsClient {
     /// version history contradicts the key record — see
     /// [`Self::ensure_version_history_consistent`].
     pub(crate) async fn rotate_key(&self, key_id: &str, _context: Option<&OperationContext>) -> Result<MasterKeyInfo> {
+        let key_data = self
+            .rotate_if_current(key_id, None)
+            .await?
+            .ok_or_else(|| concurrent_modification(key_id))?;
+        Ok(MasterKeyInfo {
+            key_id: key_id.to_string(),
+            version: key_data.version,
+            algorithm: key_data.algorithm.clone(),
+            usage: key_data.usage.clone(),
+            status: key_data.status,
+            description: key_data.description.clone(),
+            metadata: key_data.metadata.clone(),
+            created_at: key_data.created_at.clone(),
+            // The persisted value, not a fresh `now()`: what the caller is told
+            // must be what a later describe of the same key reports.
+            rotated_at: key_data.rotated_at.clone(),
+            created_by: None,
+            deletion_date: key_data.deletion_date.clone(),
+        })
+    }
+
+    async fn publish_rotation(&self, key_id: &str, data: &VaultKeyData, revision: u32, conditional: bool) -> Result<Option<u32>> {
+        if conditional {
+            self.try_cas_store_key_data(key_id, data, revision).await
+        } else {
+            self.cas_store_key_data(key_id, data, revision).await.map(Some)
+        }
+    }
+
+    async fn rotate_if_current(&self, key_id: &str, expected: Option<&[u8; 32]>) -> Result<Option<VaultKeyData>> {
         debug!("Rotating master key: {}", key_id);
 
         let (mut cas, mut key_data) = self.get_key_data_versioned(key_id).await?;
+        if let Some(expected) = expected
+            && key_data.observed(key_id)?.revision != *expected
+        {
+            return Ok(None);
+        }
         ensure_key_status_permits(key_id, &key_data.status, StateGatedOperation::Rotate)?;
 
         // The material about to be frozen must be decodable: freezing poisoned
@@ -1981,7 +2049,10 @@ impl VaultKmsClient {
                 }
             }
             key_data.baseline_version = Some(key_data.version);
-            cas = self.cas_store_key_data(key_id, &key_data, cas).await?;
+            let Some(baseline_revision) = self.publish_rotation(key_id, &key_data, cas, expected.is_some()).await? else {
+                return Ok(None);
+            };
+            cas = baseline_revision;
         }
 
         // Step 2: durably persist the next version's material before it can become
@@ -2024,25 +2095,17 @@ impl VaultKmsClient {
         // key material version, so the counter restarts with the same commit
         // that makes the new material current.
         key_data.wrap_budget_reserved = 0;
-        self.cas_store_key_data(key_id, &key_data, cas).await?;
+        if self
+            .publish_rotation(key_id, &key_data, cas, expected.is_some())
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
 
         info!(key_id, version = new_version, "Vault KMS master key rotated");
 
-        Ok(MasterKeyInfo {
-            key_id: key_id.to_string(),
-            version: new_version,
-            algorithm: key_data.algorithm.clone(),
-            usage: key_data.usage.clone(),
-            status: key_data.status,
-            description: key_data.description.clone(),
-            metadata: key_data.metadata.clone(),
-            created_at: key_data.created_at.clone(),
-            // The persisted value, not a fresh `now()`: what the caller is told
-            // must be what a later describe of the same key reports.
-            rotated_at: key_data.rotated_at.clone(),
-            created_by: None,
-            deletion_date: key_data.deletion_date.clone(),
-        })
+        Ok(Some(key_data))
     }
 
     pub(crate) async fn health_check(&self) -> Result<()> {
@@ -2375,6 +2438,19 @@ impl KmsBackend for VaultKmsBackend {
 
     async fn disable_key(&self, key_id: &str) -> Result<()> {
         self.client.disable_key(key_id, None).await
+    }
+
+    async fn rotation_target(&self, key_id: &str) -> Result<Option<ObservedKey>> {
+        let (_, data) = self.client.get_key_data_versioned(key_id).await?;
+        data.observed(key_id).map(Some)
+    }
+
+    async fn rotate_if_current(&self, key_id: &str, expected: &[u8; 32]) -> Result<Option<ObservedKey>> {
+        self.client
+            .rotate_if_current(key_id, Some(expected))
+            .await?
+            .map(|data| data.observed(key_id))
+            .transpose()
     }
 
     async fn rotate_key(&self, key_id: &str) -> Result<()> {
@@ -4432,6 +4508,74 @@ mod tests {
         assert_eq!(bodies.len(), 3 * LIFECYCLE_CAS_ATTEMPTS as usize, "{:?}", vault.requests());
         let last_write = parse_write_body(bodies.last().expect("final write"));
         assert_eq!(last_write["options"]["cas"], serde_json::json!(2), "{last_write}");
+    }
+
+    #[test]
+    fn conditional_rotation_binds_material_generation_and_tags_but_not_wrap_reservations() {
+        let mut key = healthy_key_data();
+        let first = key.observed("wired-key").expect("initial revision").revision;
+        key.wrap_budget_reserved = 1024;
+        assert_eq!(key.observed("wired-key").expect("same material").revision, first);
+        key.tags.insert("environment".into(), "changed".into());
+        assert_ne!(key.observed("wired-key").expect("changed tags").revision, first);
+        key.tags.clear();
+        key.version += 1;
+        assert_ne!(key.observed("wired-key").expect("new material").revision, first);
+    }
+
+    #[tokio::test]
+    async fn conditional_rotation_rejects_stale_revisions_before_publishing_any_material() {
+        let key = healthy_key_data();
+        let (vault, client) = scripted_kv2_client(&key).await;
+        let backend = VaultKmsBackend { client };
+        let target = backend.rotation_target("wired-key").await.expect("read").expect("generation");
+        let mut wrong = target.revision;
+        wrong[0] ^= 1;
+        assert!(
+            backend
+                .rotate_if_current("wired-key", &wrong)
+                .await
+                .expect("stale token")
+                .is_none()
+        );
+        assert!(vault.requests().iter().all(|request| request.starts_with("GET ")));
+        let snapshot = vault.kv2_snapshot().expect("KV2 record");
+        assert_eq!(snapshot.current_data["version"], 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conditional_rotation_commits_only_one_generation_and_rejects_the_original_token_after_v3() {
+        let mut key = healthy_key_data();
+        key.baseline_version = Some(1);
+        let (vault, client) = scripted_kv2_client(&key).await;
+        let backend = VaultKmsBackend { client };
+        let first = backend.rotation_target("wired-key").await.expect("read").expect("generation");
+        let (left, right) = tokio::join!(
+            backend.rotate_if_current("wired-key", &first.revision),
+            backend.rotate_if_current("wired-key", &first.revision)
+        );
+        let mut winners = [left.expect("first rotation"), right.expect("second rotation")]
+            .into_iter()
+            .flatten();
+        let committed = winners.next().expect("a winner");
+        assert!(winners.next().is_none());
+        let current = backend
+            .rotation_target("wired-key")
+            .await
+            .expect("read")
+            .expect("second generation");
+        assert_eq!(current.revision, committed.revision);
+        assert_ne!(current.revision, first.revision);
+        assert_eq!(vault.kv2_snapshot().expect("KV2 record").current_data["version"], 2);
+        backend.rotate_key("wired-key").await.expect("legacy rotation");
+        assert!(
+            backend
+                .rotate_if_current("wired-key", &committed.revision)
+                .await
+                .expect("stale after legacy write")
+                .is_none()
+        );
+        assert_eq!(vault.kv2_snapshot().expect("KV2 record").current_data["version"], 3);
     }
 
     /// Concurrent rotations use KV2 create-only records and a CAS pointer

@@ -26,7 +26,7 @@ use crate::types::{
     DEFAULT_PENDING_DELETION_WINDOW_DAYS, DecryptRequest, DecryptResponse, DeleteKeyRequest, DeleteKeyResponse,
     DescribeDataKeyWrappingRequest, DescribeDataKeyWrappingResponse, DescribeKeyRequest, DescribeKeyResponse, EncryptRequest,
     EncryptResponse, GenerateDataKeyRequest, GenerateDataKeyResponse, KeyInfo, KeyStateEdit, ListKeysRequest, ListKeysResponse,
-    MAX_PENDING_DELETION_WINDOW_DAYS, MIN_PENDING_DELETION_WINDOW_DAYS, OperationContext, RewrapDataKeyRequest,
+    MAX_PENDING_DELETION_WINDOW_DAYS, MIN_PENDING_DELETION_WINDOW_DAYS, ObservedKey, OperationContext, RewrapDataKeyRequest,
     RewrapDataKeyResponse, RotationDueReason,
 };
 use jiff::ZonedDateTime;
@@ -329,6 +329,30 @@ impl KmsManager {
         let key_id = request.key_id.clone();
         let result = self.describe_key_inner(request).await;
         self.audit(KmsAuditOperation::DescribeKey, context, Some(&key_id), started, &result);
+        result
+    }
+
+    /// Read one generation and its public metadata together. Providers without
+    /// conditional rotation retain their original description cache behavior.
+    pub async fn observe_key_with_context(&self, key_id: &str, context: &OperationContext) -> Result<ObservedKey> {
+        let started = Instant::now();
+        let result = async {
+            if let Some(observed) = self.backend.rotation_target(key_id).await? {
+                return Ok(observed);
+            }
+            let metadata = self
+                .describe_key_inner(DescribeKeyRequest {
+                    key_id: key_id.to_owned(),
+                })
+                .await?
+                .key_metadata;
+            Ok(ObservedKey {
+                revision: metadata.revision()?,
+                metadata,
+            })
+        }
+        .await;
+        self.audit(KmsAuditOperation::DescribeKey, context, Some(key_id), started, &result);
         result
     }
 
@@ -719,6 +743,30 @@ impl KmsManager {
             self.invalidate_cached_metadata(key_id).await;
         }
         self.audit(KmsAuditOperation::RotateKey, context, Some(key_id), started, &result);
+        result
+    }
+
+    pub(crate) async fn rotate_if_current(
+        &self,
+        key_id: &str,
+        expected: &[u8; 32],
+        context: &OperationContext,
+    ) -> Result<Option<ObservedKey>> {
+        let started = Instant::now();
+        let result = if key_id == crate::probe::PROBE_KEY_ID {
+            Err(KmsError::invalid_operation("the KMS probe key is reserved for internal health checks"))
+        } else {
+            self.backend.rotate_if_current(key_id, expected).await
+        };
+        // A transport failure can hide a committed pointer switch.
+        self.bucket_keys.invalidate();
+        self.invalidate_cached_metadata(key_id).await;
+        if matches!(result, Ok(None)) {
+            let conflict = Err::<(), _>(KmsError::invalid_operation("key generation changed"));
+            self.audit(KmsAuditOperation::RotateKey, context, Some(key_id), started, &conflict);
+        } else {
+            self.audit(KmsAuditOperation::RotateKey, context, Some(key_id), started, &result);
+        }
         result
     }
 
