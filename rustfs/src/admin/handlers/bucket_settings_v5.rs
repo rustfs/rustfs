@@ -498,13 +498,11 @@ async fn allowed_actions(req: &mut AdminRequest, bucket: &str, snapshot: &Bucket
             allowed.push(action.into());
         }
     }
-    // Match the quota write's bucket scope and the migration status reader's
-    // service scope. A quota read alone does not imply permission to edit.
-    for (scope, action) in [
-        (bucket, AdminAction::SetBucketQuotaAdminAction),
-        ("", AdminAction::GetBucketOnDemandMigrationAction),
+    for action in [
+        AdminAction::SetBucketQuotaAdminAction,
+        AdminAction::GetBucketOnDemandMigrationAction,
     ] {
-        if iam_access(req, scope, vec![Action::AdminAction(action)]).await.is_ok() {
+        if iam_access(req, bucket, vec![Action::AdminAction(action)]).await.is_ok() {
             allowed.push(action.into());
         }
     }

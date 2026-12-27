@@ -39,6 +39,7 @@ fn admin_v5_settings_enforces_native_bucket_policy_iam_and_conditions() {
             {"Effect":"Allow","Action":["s3:PutBucketTagging","s3:PutBucketCors"],"Resource":"arn:aws:s3:::settings-test"},
             {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::settings-test/images/*"},
             {"Effect":"Allow","Action":"s3:GetBucketNotification","Resource":"arn:aws:s3:::settings-test"},
+            {"Effect":"Allow","Action":"admin:GetBucketOnDemandMigration","Resource":"arn:aws:s3:::settings-test"},
             {"Effect":"Allow","Action":"s3:GetBucketLifecycle","Resource":"arn:aws:s3:::settings-other"},
             {"Effect":"Deny","Action":"s3:GetReplicationConfiguration","Resource":"arn:aws:s3:::settings-test"},
             {"Effect":"Allow","Action":"s3:DeleteBucketCors","Resource":"arn:aws:s3:::settings-other"},
@@ -52,6 +53,18 @@ fn admin_v5_settings_enforces_native_bucket_policy_iam_and_conditions() {
         .unwrap();
         iam.set_policy("settings-reader", policy).await.unwrap();
         iam.policy_db_set(READER, UserType::Reg, false, "settings-reader")
+            .await
+            .unwrap();
+        let denied = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"s3:GetBucketTagging","Resource":"arn:aws:s3:::settings-test"},
+            {"Effect":"Allow","Action":"admin:GetBucketOnDemandMigration","Resource":"*"},
+            {"Effect":"Deny","Action":"admin:GetBucketOnDemandMigration","Resource":"arn:aws:s3:::settings-test"}
+        ]}"#,
+        )
+        .unwrap();
+        iam.set_policy("settings-migration-denied", denied).await.unwrap();
+        iam.policy_db_set("info-allowed", UserType::Reg, false, "settings-migration-denied")
             .await
             .unwrap();
         let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
@@ -109,7 +122,12 @@ fn admin_v5_settings_enforces_native_bucket_policy_iam_and_conditions() {
         assert_eq!(page["sections"], full["sections"]);
         let root_page = v5_json(get(ROOT, SETTINGS, "view=NAVIGATION").await, StatusCode::OK);
         assert_eq!(root_page["navigation"], json!(["OBJECTS", "EVENTS", "LIFECYCLE", "REPLICATION"]));
-        assert_eq!(full["allowedActions"], json!(["s3:PutBucketCors", "s3:PutBucketTagging"]));
+        assert_eq!(
+            full["allowedActions"],
+            json!(["s3:PutBucketCors", "s3:PutBucketTagging", "admin:GetBucketOnDemandMigration"])
+        );
+        let denied = v5_json(get("info-allowed", SETTINGS, "view=NAVIGATION").await, StatusCode::OK);
+        assert_eq!(denied["allowedActions"], json!([]));
         let quota_reader = v5_json(get("quota-allowed", SETTINGS, "").await, StatusCode::OK);
         assert_eq!(quota_reader["allowedActions"], json!([]));
         assert_eq!(partial["sections"].as_object().unwrap().len(), 2);
