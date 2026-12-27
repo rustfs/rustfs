@@ -5230,7 +5230,7 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
             continue;
         }
 
-        let mut next_values = smallvec::SmallVec::<[(&str, &str); 2]>::new();
+        let mut next_values = smallvec::SmallVec::<(&str, &str), 2>::new();
         for &canonical_key in value_keys {
             if let Some(value) = inbound.get(canonical_key) {
                 if canonical_key == AMZ_OBJECT_TAGGING && value.is_empty() {
@@ -5822,6 +5822,49 @@ impl SetDisks {
             return matches!(tokio::io::AsyncReadExt::read(&mut reader, &mut [0; 1]).await, Ok(0));
         }
         false
+    }
+
+    /// A truncated single-drive index has no version records left to order.
+    /// Never discard a nonempty index: even unreadable metadata can hold inline data.
+    ///
+    /// Returns the head and whether it was synthesized for a truncated empty
+    /// index; callers must not read that index again to answer history queries.
+    pub(super) async fn recover_empty_single_drive_put_head(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+        head: Result<SinglePoolPutHead>,
+        disks: &[Option<DiskStore>],
+    ) -> Result<(SinglePoolPutHead, bool)> {
+        match head {
+            Err(Error::FileCorrupt)
+                if self.set_drive_count == 1
+                    && opts.versioned
+                    && !opts.version_suspended
+                    && opts.http_preconditions.is_none()
+                    && opts.expected_current_version_id.is_none()
+                    && opts
+                        .object_lock_config_snapshot
+                        .as_ref()
+                        .is_some_and(|s| matches!(s.state(), ObjectLockConfigState::ConfirmedAbsent))
+                    && Self::empty_local_index(disks, bucket, object).await =>
+            {
+                tracing::warn!(
+                    bucket = %bucket,
+                    object = %object,
+                    "recovering truncated 0-byte single-drive xl.meta"
+                );
+                Ok((
+                    SinglePoolPutHead {
+                        previous: None,
+                        version_id: None,
+                    },
+                    true,
+                ))
+            }
+            result => result.map(|head| (head, false)),
+        }
     }
 
     /// Under the namespace write lock, use one uncached head for both the
@@ -6868,22 +6911,10 @@ impl SetDisks {
                     disks: &mut shuffle_disks,
                     write_quorum,
                 });
-                let head = match self.single_pool_put_predecessor(bucket, object, opts, targets).boxed().await {
-                    // A truncated single-drive index has no version records left to order.
-                    // Never discard a nonempty index: even unreadable metadata can hold inline data.
-                    Err(Error::FileCorrupt)
-                        if self.set_drive_count == 1
-                            && opts.versioned
-                            && !opts.version_suspended
-                            && opts.http_preconditions.is_none()
-                            && opts.expected_current_version_id.is_none()
-                            && opts.object_lock_config_snapshot.as_ref().is_some_and(|s| matches!(s.state(), ObjectLockConfigState::ConfirmedAbsent))
-                            && Self::empty_local_index(&shuffle_disks, bucket, object).await =>
-                    {
-                        SinglePoolPutHead { previous: None, version_id: None }
-                    }
-                    result => result?,
-                };
+                let predecessor = self.single_pool_put_predecessor(bucket, object, opts, targets).boxed().await;
+                let (head, _recovered_empty_index) = self
+                    .recover_empty_single_drive_put_head(bucket, object, opts, predecessor, &shuffle_disks)
+                    .await?;
                 if shuffle_disks.iter().flatten().count() < write_quorum {
                     return Err(Error::ErasureWriteQuorum);
                 }
@@ -13849,7 +13880,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 if let Some(t) = &mut timing {
                     t.transaction = transaction_summary.started.elapsed();
                 }
-                let mut failures = smallvec::SmallVec::<[(&str, Error); 1]>::new();
+                let mut failures = smallvec::SmallVec::<(&str, Error), 1>::new();
                 for (key, result) in keys.into_iter().zip(acquired) {
                     match result {
                         Ok(guard) => {

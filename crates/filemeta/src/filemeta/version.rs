@@ -2841,7 +2841,7 @@ impl MetaObject {
             rmp::encode::write_nil(wr)?;
         } else {
             rmp::encode::write_map_len(wr, self.meta_sys.len() as u32)?;
-            let mut sorted_meta_sys: SmallVec<[_; INLINE_METADATA_SORT_ENTRIES]> = SmallVec::with_capacity(self.meta_sys.len());
+            let mut sorted_meta_sys: SmallVec<_, INLINE_METADATA_SORT_ENTRIES> = SmallVec::with_capacity(self.meta_sys.len());
             sorted_meta_sys.extend(self.meta_sys.iter());
             sorted_meta_sys.sort_unstable_by_key(|(a, _)| *a);
             for &(k, v) in &sorted_meta_sys {
@@ -2856,7 +2856,7 @@ impl MetaObject {
             rmp::encode::write_nil(wr)?;
         } else {
             rmp::encode::write_map_len(wr, self.meta_user.len() as u32)?;
-            let mut sorted_meta_user: SmallVec<[_; INLINE_METADATA_SORT_ENTRIES]> = SmallVec::with_capacity(self.meta_user.len());
+            let mut sorted_meta_user: SmallVec<_, INLINE_METADATA_SORT_ENTRIES> = SmallVec::with_capacity(self.meta_user.len());
             sorted_meta_user.extend(self.meta_user.iter());
             sorted_meta_user.sort_unstable_by_key(|(a, _)| *a);
             for &(k, v) in &sorted_meta_user {

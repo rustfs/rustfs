@@ -24,8 +24,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// Generic codec callers may exceed the production set limit; `SmallVec` then
 /// spills without changing slot semantics.
 pub(crate) const INLINE_SHARD_SLOTS: usize = MAX_ERASURE_SET_DRIVE_COUNT;
-pub(crate) type ShardBuffers = SmallVec<[Option<ShardBuf>; INLINE_SHARD_SLOTS]>;
-pub(crate) type ShardErrors = SmallVec<[Option<Error>; INLINE_SHARD_SLOTS]>;
+pub(crate) type ShardBuffers = SmallVec<Option<ShardBuf>, INLINE_SHARD_SLOTS>;
+pub(crate) type ShardErrors = SmallVec<Option<Error>, INLINE_SHARD_SLOTS>;
 
 /// Repair evidence is independent of reconstruction quorum. Successful shards
 /// must not vote away a minority's observed corruption. Streaming decoders
@@ -100,7 +100,7 @@ impl StripeReadState {
     #[cfg(test)]
     pub(crate) fn from_parts(shards: Vec<Option<Vec<u8>>>, errors: Vec<Option<Error>>, read_quorum: usize) -> Self {
         let mut shards: ShardBuffers = shards.into_iter().map(|shard| shard.map(ShardBuf::from)).collect();
-        let mut errors = SmallVec::from_vec(errors);
+        let mut errors = SmallVec::from(errors);
         let slot_count = shards.len().max(errors.len());
         shards.resize_with(slot_count, || None);
         errors.resize_with(slot_count, || None);
@@ -216,8 +216,8 @@ mod tests {
 
     #[test]
     fn stripe_scratch_capacity_matches_the_production_set_limit() {
-        type OversizedShardBuffers = SmallVec<[Option<ShardBuf>; 32]>;
-        type OversizedShardErrors = SmallVec<[Option<Error>; 32]>;
+        type OversizedShardBuffers = SmallVec<Option<ShardBuf>, 32>;
+        type OversizedShardErrors = SmallVec<Option<Error>, 32>;
 
         assert_eq!(INLINE_SHARD_SLOTS, MAX_ERASURE_SET_DRIVE_COUNT);
         assert!(size_of::<ShardBuffers>() < size_of::<OversizedShardBuffers>());

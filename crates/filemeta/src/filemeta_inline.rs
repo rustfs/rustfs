@@ -24,7 +24,7 @@ use uuid::Uuid;
 pub struct InlineData(Vec<u8>);
 
 const INLINE_DATA_VER: u8 = 1;
-type InlineEntries<'a> = SmallVec<[(&'a str, &'a [u8]); 4]>;
+type InlineEntries<'a> = SmallVec<(&'a str, &'a [u8]), 4>;
 
 impl InlineData {
     fn contains_key_by<F>(&self, mut should_remove: F) -> Result<bool>

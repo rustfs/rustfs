@@ -2525,7 +2525,7 @@ mod tests {
                         .expect("default v2 0x03 frame authenticates");
                         let frame1_off = v2_frame_ciphertext_offset(1, true).expect("v2 frame 1 offset");
                         assert_eq!(encrypted_second[frame1_off], FRAME_TYPE_V2);
-                        let mut seeked = Vec::new();
+                        let mut decrypted_tail = Vec::new();
                         DecryptReader::new_multipart_at_block(
                             Cursor::new(encrypted_second[frame1_off..].to_vec()),
                             key,
@@ -2534,10 +2534,10 @@ mod tests {
                             vec![1],
                             1,
                         )
-                        .read_to_end(&mut seeked)
+                        .read_to_end(&mut decrypted_tail)
                         .await
                         .expect("closed-form v2 sub-part seek decrypts");
-                        assert_eq!(seeked, &second[ENCRYPTION_BLOCK_SIZE..]);
+                        assert_eq!(decrypted_tail, &second[ENCRYPTION_BLOCK_SIZE..]);
                     }
 
                     // Multi-part multi-frame roundtrip using the replacement part 1 + part 2.

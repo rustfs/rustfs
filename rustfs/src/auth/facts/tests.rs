@@ -874,6 +874,81 @@ fn unknown_client_address_is_the_empty_string_not_an_absent_key() {
 }
 
 #[tokio::test]
+async fn bucket_key_enabled_header_condition_uses_canonical_boolean_spelling() {
+    use rustfs_policy::policy::Policy;
+
+    let now = OffsetDateTime::now_utc();
+    let credentials = credentials(Who::User);
+    let root = root_access_key();
+    let deny = Policy::parse_config(
+        br#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::facts-bucket/*"]},
+            {"Effect":"Deny","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::facts-bucket/*"],"Condition":{"StringEquals":{"s3:x-amz-server-side-encryption-bucket-key-enabled":"true"}}}
+        ]}"#,
+    )
+    .expect("Deny policy parses");
+    for (raw, canonical) in [("TRUE", "true"), ("True", "true"), ("false", "false"), ("FALSE", "false")] {
+        let facts = Case::new("bucket_key", Who::User)
+            .header("x-amz-server-side-encryption-bucket-key-enabled", raw)
+            .facts(now);
+        let principal = AuthzPrincipal::new(&credentials, &root);
+        let conditions = build_conditions(&principal, &facts);
+        assert_eq!(
+            conditions.get("x-amz-server-side-encryption-bucket-key-enabled"),
+            Some(&vec![canonical.to_owned()]),
+            "{raw}"
+        );
+        let denied = !deny.is_allowed(&build_args(&principal, &facts, &conditions)).await;
+        assert_eq!(
+            denied,
+            canonical == "true",
+            "{raw}: a Deny on bucket-key-enabled true must follow the canonical boolean value"
+        );
+    }
+}
+
+#[tokio::test]
+async fn kms_key_id_header_condition_uses_storage_canonical_key_id() {
+    use rustfs_policy::policy::Policy;
+
+    let now = OffsetDateTime::now_utc();
+    let credentials = credentials(Who::User);
+    let root = root_access_key();
+    let deny = Policy::parse_config(
+        br#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::facts-bucket/*"]},
+            {"Effect":"Deny","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::facts-bucket/*"],"Condition":{"StringEquals":{"s3:x-amz-server-side-encryption-aws-kms-key-id":"key-1"}}}
+        ]}"#,
+    )
+    .expect("Deny policy parses");
+    for (raw, canonical) in [
+        ("arn:aws:kms:key-1", "key-1"),
+        ("key-1", "key-1"),
+        (
+            "arn:aws:kms:eu-north-1:111122223333:key/key-1",
+            "arn:aws:kms:eu-north-1:111122223333:key/key-1",
+        ),
+    ] {
+        let facts = Case::new("kms_key", Who::User)
+            .header("x-amz-server-side-encryption-aws-kms-key-id", raw)
+            .facts(now);
+        let principal = AuthzPrincipal::new(&credentials, &root);
+        let conditions = build_conditions(&principal, &facts);
+        assert_eq!(
+            conditions.get("x-amz-server-side-encryption-aws-kms-key-id"),
+            Some(&vec![canonical.to_owned()]),
+            "{raw}"
+        );
+        let denied = !deny.is_allowed(&build_args(&principal, &facts, &conditions)).await;
+        assert_eq!(
+            denied,
+            canonical == "key-1",
+            "{raw}: the KMS key-id condition must evaluate the key id storage authorizes and records"
+        );
+    }
+}
+
+#[tokio::test]
 async fn null_source_ip_deny_matches_missing_and_untrusted_client_addresses() {
     use rustfs_policy::policy::Policy;
 
@@ -1491,9 +1566,10 @@ fn unsigned_headers_cannot_relabel_presigned_post_or_anonymous_auth_type_conditi
 /// are listing query condition keys and must always be refused from HTTP request headers.
 #[test]
 fn ghsa_49rm_list_query_condition_keys_refuse_request_headers() {
-    use crate::storage::authorization::tests::fixture::request;
-    use crate::storage::authorization::{AuthorizationRequest as _, authorization_conditions, request_authz_facts};
-    use crate::storage::request_markers::{PostObjectPolicyHeaders, PostObjectRequestMarker};
+    use crate::storage_api::auth_test::{
+        AuthorizationRequest as _, PostObjectPolicyHeaders, PostObjectRequestMarker, authorization_conditions, request,
+        request_authz_facts,
+    };
 
     let empty = HashMap::new();
     for reserved in [
@@ -1718,10 +1794,10 @@ fn ghsa_49rm_list_query_condition_keys_refuse_request_headers() {
 /// conditioned on `s3:prefix`, `s3:delimiter`, and `s3:max-keys`.
 #[tokio::test]
 async fn ghsa_49rm_spoofed_listing_headers_cannot_satisfy_policy_conditions() {
-    use crate::storage::authorization::tests::fixture::request;
-    use crate::storage::authorization::{authorize_bucket_request, authorize_object_request};
-    use crate::storage::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
-    use crate::storage::storage_api::runtime_sources_consumer::ServerContextSlot;
+    use crate::storage_api::auth_test::{
+        BUCKET_POLICY_CONFIG, BucketOperations as _, MakeBucketOptions, ServerContextSlot, authorize_bucket_request,
+        authorize_object_request, request,
+    };
     use rustfs_policy::policy::{BucketPolicy, BucketPolicyArgs, Policy};
     use rustfs_s3_types::S3ErrorCode;
     use std::sync::Arc;
@@ -2009,7 +2085,7 @@ async fn ghsa_49rm_spoofed_listing_headers_cannot_satisfy_policy_conditions() {
     store
         .update_bucket_metadata_config(
             &bucket,
-            crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_POLICY_CONFIG,
+            BUCKET_POLICY_CONFIG,
             serde_json::to_vec(&stored_policy).expect("serialize PoC bucket policy"),
         )
         .await

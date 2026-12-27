@@ -648,7 +648,7 @@ impl PartProofReader {
     ) -> io::Result<Arc<Self>> {
         part.validate().map_err(|_| corrupt())?;
         let mut disk_sources =
-            smallvec::SmallVec::<[(&DiskStore, uuid::Uuid); crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT]>::new();
+            smallvec::SmallVec::<(&DiskStore, uuid::Uuid), { crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT }>::new();
         let mut inline = None;
         let part_number = usize::try_from(part.number).ok();
         for (file, disk) in files.iter().zip(disks) {

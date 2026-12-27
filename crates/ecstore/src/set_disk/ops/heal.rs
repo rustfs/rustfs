@@ -992,7 +992,7 @@ impl SetDisks {
         // hold the topology lock over disk I/O or retain handles across reads.
         let target_disks = {
             let disks = self.disks.read().await;
-            let mut target_disks = smallvec::SmallVec::<[DiskStore; 1]>::new();
+            let mut target_disks = smallvec::SmallVec::<DiskStore, 1>::new();
             for target in targets {
                 let Some(index) = self
                     .set_endpoints

@@ -101,14 +101,15 @@ impl Operation for Handler {
         let bucket = params
             .get("bucket")
             .ok_or_else(|| admin_s3_error(S3ErrorCode::InvalidArgument, "bucket is required"))?;
-        let query = if matches!(self.0, Route::Inventory) {
+        let is_inventory = matches!(self.0, Route::Inventory);
+        let query = if is_inventory {
             extract_query_params(req.uri())
         } else {
             Default::default()
         };
         let prefix = query.get("prefix").map_or("", String::as_str);
         let invalid_prefix = crate::storage::ecstore_bucket::utils::has_bad_path_component(prefix);
-        let scope = if matches!(self.0, Route::Inventory) && !invalid_prefix {
+        let scope = if is_inventory && !invalid_prefix {
             AdminResourceScope::bucket_object(bucket, prefix)
         } else {
             AdminResourceScope::bucket(bucket)

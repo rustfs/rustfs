@@ -19,7 +19,7 @@
 
 - `openidconnect-hmac-signature-width` ID token verification guard: openidconnect 4.1.0 converts decoded HMAC signatures to fixed-size arrays, which panic on unexpected lengths. Check HS256, HS384, and HS512 signature widths before delegating all cryptographic, issuer, audience, expiry, and nonce checks to the upstream verifier. Remove the guard after a supported upstream release returns verification errors for arbitrary HMAC signature lengths.
 
-- `zstd-013-fixed-backend` dependency constraint bridge: Avro, Arrow IPC, Parquet, and Kafka still require zstd 0.13. The local adapter re-exports the fixed registry zstd 0.14.3 implementation and its zstd-safe types. Remove the adapter and Cargo patch after every dependency accepts the fixed zstd line without the 0.13 bridge.
+- `zstd-013-fixed-backend` dependency constraint bridge: Arrow IPC and Parquet still require zstd 0.13. The local adapter re-exports the fixed registry zstd 0.14.6 implementation and its zstd-safe types. Remove the adapter and Cargo patch after every dependency accepts the fixed zstd line without the 0.13 bridge.
 
 - `paste-1-pastey-bridge` dependency constraint bridge: transitive Lance and nalgebra dependencies (lance-bitpacking and simba) still declare paste 1.x on crates.io. The local crates/paste-compat adapter delegates paste, item, and expr macro invocations to maintained pastey without external git forks. Remove the adapter and Cargo patch after every consumer accepts pastey or migrates off paste on crates.io.
 

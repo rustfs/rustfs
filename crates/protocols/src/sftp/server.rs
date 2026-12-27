@@ -134,26 +134,33 @@ fn build_preferred() -> russh::Preferred {
     }
 }
 
-fn build_ssh_config(host_keys: Vec<PrivateKey>, idle_timeout_secs: u64, banner: &str) -> Arc<russh::server::Config> {
-    Arc::new(russh::server::Config {
-        server_id: russh::SshId::Standard(Cow::from(banner.to_owned())),
-        methods: MethodSet::from(&[MethodKind::Password][..]),
-        // No artificial delay on auth failure. Matches the S3 and FTPS
-        // baseline where auth failures return immediately.
-        auth_rejection_time: std::time::Duration::from_secs(0),
-        auth_rejection_time_initial: None,
-        keys: host_keys,
-        preferred: build_preferred(),
-        inactivity_timeout: Some(std::time::Duration::from_secs(idle_timeout_secs)),
-        keepalive_interval: Some(std::time::Duration::from_secs(KEEPALIVE_INTERVAL_SECS)),
-        keepalive_max: KEEPALIVE_MAX,
-        nodelay: true,
-        // Rationale for the three values below lives on the constants.
-        maximum_packet_size: SSH_MAXIMUM_PACKET_SIZE,
-        channel_buffer_size: SSH_CHANNEL_BUFFER_SIZE,
-        event_buffer_size: SSH_EVENT_BUFFER_SIZE,
-        ..Default::default()
-    })
+fn build_ssh_config(
+    host_keys: Vec<PrivateKey>,
+    idle_timeout_secs: u64,
+    banner: &str,
+    channel_limit: Option<usize>,
+) -> Arc<russh::server::Config> {
+    let mut config = russh::server::Config::default();
+    config.server_id = russh::SshId::Standard(Cow::from(banner.to_owned()));
+    config.methods = MethodSet::from(&[MethodKind::Password][..]);
+    // No artificial delay on auth failure. Matches the S3 and FTPS
+    // baseline where auth failures return immediately.
+    config.auth_rejection_time = std::time::Duration::from_secs(0);
+    config.auth_rejection_time_initial = None;
+    config.keys = host_keys;
+    config.preferred = build_preferred();
+    config.inactivity_timeout = Some(std::time::Duration::from_secs(idle_timeout_secs));
+    config.keepalive_interval = Some(std::time::Duration::from_secs(KEEPALIVE_INTERVAL_SECS));
+    config.keepalive_max = KEEPALIVE_MAX;
+    config.nodelay = true;
+    // Rationale for the three values below lives on the constants.
+    config.maximum_packet_size = SSH_MAXIMUM_PACKET_SIZE;
+    config.channel_buffer_size = SSH_CHANNEL_BUFFER_SIZE;
+    config.event_buffer_size = SSH_EVENT_BUFFER_SIZE;
+    // Let the session handler reject the first excess open with AdministrativelyProhibited.
+    let limit = channel_limit.unwrap_or(DEFAULT_MAX_CHANNELS_PER_CONNECTION);
+    config.max_channels = config.max_channels.max(limit.saturating_add(1));
+    Arc::new(config)
 }
 
 #[derive(Debug)]
@@ -182,7 +189,8 @@ impl SshConfigHolder {
         let host_keys = SftpConfig::load_host_keys(&config.host_key_dir).await?;
         let host_key_count = host_keys.len();
         let fingerprint = fingerprint_host_keys(&host_keys);
-        let ssh_config = build_ssh_config(host_keys, config.idle_timeout_secs, &config.banner);
+        let ssh_config =
+            build_ssh_config(host_keys, config.idle_timeout_secs, &config.banner, config.max_channels_per_connection);
 
         let mut fingerprint_guard = match self.fingerprint.write() {
             Ok(guard) => guard,
@@ -354,6 +362,7 @@ where
             host_keys,
             config.idle_timeout_secs,
             &config.banner,
+            config.max_channels_per_connection,
         )));
         Ok(Self {
             config,
@@ -747,7 +756,12 @@ mod hot_reload_tests {
 
         let config = test_config(dir.path());
         let initial_keys = SftpConfig::load_host_keys(dir.path()).await.expect("initial key load");
-        let holder = SshConfigHolder::new(build_ssh_config(initial_keys, config.idle_timeout_secs, &config.banner));
+        let holder = SshConfigHolder::new(build_ssh_config(
+            initial_keys,
+            config.idle_timeout_secs,
+            &config.banner,
+            config.max_channels_per_connection,
+        ));
         assert!(matches!(holder.get().keys[0].algorithm(), russh::keys::Algorithm::Ed25519));
 
         std::fs::remove_file(dir.path().join("ssh_host_ed25519_key")).expect("remove old key");
@@ -765,7 +779,12 @@ mod hot_reload_tests {
 
         let config = test_config(dir.path());
         let initial_keys = SftpConfig::load_host_keys(dir.path()).await.expect("initial key load");
-        let holder = SshConfigHolder::new(build_ssh_config(initial_keys, config.idle_timeout_secs, &config.banner));
+        let holder = SshConfigHolder::new(build_ssh_config(
+            initial_keys,
+            config.idle_timeout_secs,
+            &config.banner,
+            config.max_channels_per_connection,
+        ));
 
         let reloaded = holder.reload_from_config(&config).await.expect("reload host keys");
         assert_eq!(reloaded, None);
@@ -778,7 +797,12 @@ mod hot_reload_tests {
 
         let config = test_config(dir.path());
         let initial_keys = SftpConfig::load_host_keys(dir.path()).await.expect("initial key load");
-        let holder = SshConfigHolder::new(build_ssh_config(initial_keys, config.idle_timeout_secs, &config.banner));
+        let holder = SshConfigHolder::new(build_ssh_config(
+            initial_keys,
+            config.idle_timeout_secs,
+            &config.banner,
+            config.max_channels_per_connection,
+        ));
         assert!(matches!(holder.get().keys[0].algorithm(), russh::keys::Algorithm::Ed25519));
 
         std::fs::remove_file(dir.path().join("ssh_host_ed25519_key")).expect("remove old key");
@@ -1702,7 +1726,7 @@ mod tests {
 
     #[test]
     fn ssh_config_zombie_connection_protection() {
-        let config = build_ssh_config(Vec::new(), 600, "SSH-2.0-RustFS");
+        let config = build_ssh_config(Vec::new(), 600, "SSH-2.0-RustFS", None);
 
         // Idle timeout kills connections with no activity.
         assert_eq!(config.inactivity_timeout, Some(std::time::Duration::from_secs(600)),);
@@ -1715,7 +1739,7 @@ mod tests {
 
     #[test]
     fn ssh_config_has_zero_auth_rejection_delay() {
-        let config = build_ssh_config(Vec::new(), 600, "SSH-2.0-RustFS");
+        let config = build_ssh_config(Vec::new(), 600, "SSH-2.0-RustFS", None);
         assert_eq!(
             config.auth_rejection_time,
             std::time::Duration::from_secs(0),
@@ -1743,7 +1767,7 @@ mod tests {
         timeout(Duration::from_secs(30), async {
             let key = PrivateKey::from_openssh(super::hot_reload_tests::test_ed25519_pem()).expect("decode test SSH key");
             let trusted_host_key = key.public_key().clone();
-            let config = build_ssh_config(vec![key.clone()], 600, "SSH-2.0-RustFS");
+            let config = build_ssh_config(vec![key.clone()], 600, "SSH-2.0-RustFS", None);
             let peer_addr = "127.0.0.1:12345".parse().expect("test peer address");
             let handler = SshSessionHandler {
                 storage: Arc::new(DummyBackend::new()),
@@ -1803,9 +1827,16 @@ mod tests {
 
     #[test]
     fn ssh_config_advertises_only_password() {
-        let config = build_ssh_config(Vec::new(), 600, "SSH-2.0-RustFS");
+        let config = build_ssh_config(Vec::new(), 600, "SSH-2.0-RustFS", None);
         assert!(config.methods.contains(&MethodKind::Password));
         assert!(!config.methods.contains(&MethodKind::PublicKey));
+    }
+
+    #[test]
+    fn ssh_transport_allows_the_handler_to_enforce_large_channel_limits() {
+        let limit = russh::server::Config::default().max_channels + 1;
+        let config = build_ssh_config(Vec::new(), 600, "SSH-2.0-RustFS", Some(limit));
+        assert!(config.max_channels > limit);
     }
 
     #[test]

@@ -32,7 +32,7 @@ use crate::set_disk::shard_source::{
 use futures::FutureExt;
 use futures::stream::{FuturesUnordered, StreamExt};
 use pin_project_lite::pin_project;
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use std::future::Future;
 use std::io;
 use std::io::ErrorKind;
@@ -56,8 +56,8 @@ pub(crate) struct DecodeOutcome {
     pub(crate) read_dispatch_count: usize,
 }
 
-type ShardIndexes = SmallVec<[usize; INLINE_SHARD_SLOTS]>;
-type ActiveReaders = SmallVec<[bool; INLINE_SHARD_SLOTS]>;
+type ShardIndexes = SmallVec<usize, INLINE_SHARD_SLOTS>;
+type ActiveReaders = SmallVec<bool, INLINE_SHARD_SLOTS>;
 
 /// One stripe's worth of shard buffers plus the per-shard read errors, as
 /// returned by `ParallelReader::read` / `read_stripe_timed`.
@@ -362,7 +362,7 @@ type IndexedReader<'a, R> = (usize, &'a mut Option<BitrotReader<R>>);
 
 enum ReaderLaunchIter<'a, R> {
     Original(std::iter::Enumerate<std::slice::IterMut<'a, Option<BitrotReader<R>>>>),
-    Locality(smallvec::IntoIter<[IndexedReader<'a, R>; INLINE_LOCALITY_READER_SLOTS]>),
+    Locality(smallvec::IntoIter<IndexedReader<'a, R>, INLINE_LOCALITY_READER_SLOTS>),
     WideLocality(std::vec::IntoIter<IndexedReader<'a, R>>),
 }
 
@@ -384,7 +384,7 @@ impl<'a, R> ReaderLaunchIter<'a, R> {
             return Self::WideLocality(ordered_readers.into_iter());
         }
 
-        let mut ordered_readers: SmallVec<[_; INLINE_LOCALITY_READER_SLOTS]> = readers.iter_mut().enumerate().collect();
+        let mut ordered_readers: SmallVec<_, INLINE_LOCALITY_READER_SLOTS> = readers.iter_mut().enumerate().collect();
         ordered_readers.sort_unstable_by_key(sort_key);
         Self::Locality(ordered_readers.into_iter())
     }
@@ -686,7 +686,7 @@ pub(crate) struct ParallelReader<R> {
     // start, parity slots only once a data shard is missing/dead. Unengaged
     // parity stays an unopened deferred reader; `deferred_handles[i]` realigns
     // it to the current stripe when it is engaged mid-object (backlog#923).
-    engaged: SmallVec<[bool; INLINE_SHARD_SLOTS]>,
+    engaged: SmallVec<bool, INLINE_SHARD_SLOTS>,
     deferred_handles: Vec<Option<DeferredReaderStripeHandle>>,
     // Demand-bound hedges use a fresh deferred reader so cancelling a hedge
     // never consumes the unopened reader reserved for a later stripe.
@@ -886,10 +886,10 @@ where
         let data_shards = e.data_shards;
         let total_shards = e.data_shards + e.parity_shards;
         let demand_bound_lockstep = get_lockstep_data_shards_only_enabled();
-        let engaged: SmallVec<_> = (0..readers.len())
+        let engaged: ActiveReaders = (0..readers.len())
             .map(|index| !demand_bound_lockstep || index < data_shards)
             .collect();
-        let hedged_readers = smallvec![false; readers.len()];
+        let hedged_readers = std::iter::repeat_n(false, readers.len()).collect();
         ParallelReader {
             integrity: readers.iter().flatten().find_map(BitrotReader::integrity_proof),
             readers,
@@ -1243,7 +1243,7 @@ where
         if num_readers >= self.data_shards {
             let mut reader_iter = ReaderLaunchIter::new(&mut self.readers, read_costs, locality_preference_enabled);
             let mut sets = FuturesUnordered::new();
-            let mut active_readers: ActiveReaders = smallvec![false; num_readers];
+            let mut active_readers: ActiveReaders = std::iter::repeat_n(false, num_readers).collect();
             let stripe_read_start = self.metrics_path.map(|_| Instant::now());
             let mut scheduled = 0usize;
             for _ in 0..self.data_shards {
@@ -1903,14 +1903,14 @@ where
         let mut completed = 0usize;
         let mut failed = 0usize;
         let mut first_shard_recorded = false;
-        let mut active: ActiveReaders = smallvec![false; num_readers];
-        let mut temporary_parity: ActiveReaders = smallvec![false; num_readers];
+        let mut active: ActiveReaders = std::iter::repeat_n(false, num_readers).collect();
+        let mut temporary_parity: ActiveReaders = std::iter::repeat_n(false, num_readers).collect();
         // A deferred parity slot is attempted at most once per stripe. A
         // failed disposable hedge keeps its unopened reserve for the next
         // stripe, but must not be relaunched in a tight same-stripe retry
         // loop (which would defeat the bounded fan-out and amplify a remote
         // outage).
-        let mut attempted_parity: ActiveReaders = smallvec![false; num_readers];
+        let mut attempted_parity: ActiveReaders = std::iter::repeat_n(false, num_readers).collect();
         // Once a data reader has returned an error (or was already missing at
         // setup), the loss is permanent for lockstep alignment. Use the
         // deferred handle and keep parity engaged across subsequent stripes;
