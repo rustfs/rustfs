@@ -105,14 +105,18 @@ rustfs_admin_request() {
         exit 1
     fi
 
-    awscurl \
-        --fail-with-body \
-        --service s3 \
-        --region us-east-1 \
-        --access_key "$access_key" \
-        --secret_key "$secret_key" \
-        -X "$method" \
-        "${DECOM_ADMIN_ENDPOINT%/}/rustfs/admin/v3${path}"
+    # awscurl 0.44 escapes '%' a second time when signing a pre-encoded pool.
+    # Sign the URL as sent, and never follow a redirect or retry a mutation.
+    local response
+    response="$(curl --disable --globoff --silent --show-error --connect-timeout 5 --max-time 30 \
+        --aws-sigv4 'aws:amz:us-east-1:s3' --user "${access_key}:${secret_key}" \
+        --request "$method" --write-out '%{http_code}' \
+        "${DECOM_ADMIN_ENDPOINT%/}/rustfs/admin/v3${path}")" || return
+    if [[ "${response: -3}" != 2[0-9][0-9] ]]; then
+        echo "RustFS admin request failed with HTTP ${response: -3}" >&2
+        return 22
+    fi
+    printf '%s\n' "${response%???}"
 }
 
 select_admin_api() {
@@ -134,7 +138,7 @@ select_admin_api() {
                 return 1
             fi
             require_bin mc
-            require_bin awscurl
+            require_bin curl
             ;;
         *)
             echo "unsupported DECOM_ADMIN_API mode: ${mode}" >&2
@@ -266,7 +270,7 @@ wait_decommission() {
         local json_output
         case "$mode" in
             rustfs)
-                json_output="$(rustfs_admin_request "$alias_name" GET "/pools/status" "$pool_cmdline" 2>/dev/null || true)"
+                json_output="$(rustfs_admin_request "$alias_name" GET "/pools/status" "$pool_cmdline")" || return
                 ;;
             mc)
                 json_output="$(mc admin decommission status --json "$(admin_alias "$alias_name")" "$pool_cmdline" 2>/dev/null || true)"
