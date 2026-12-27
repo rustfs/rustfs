@@ -1496,7 +1496,7 @@ fn v5_openapi_preserves_header_signing_and_wire_media() {
                     };
                     let body = &operation["requestBody"];
                     check_media(name, body, media);
-                    let optional = matches!(name, "CancelOperation" | "StartKms" | "ClearKmsCache");
+                    let optional = matches!(name, "CancelOperation" | "StartKms" | "ClearKmsCache" | "CreateKmsBackup");
                     assert_eq!(body["required"].as_bool().unwrap_or(false), !optional, "{name}");
                 }
             }
