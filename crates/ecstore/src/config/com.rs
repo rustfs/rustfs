@@ -425,7 +425,18 @@ fn audit_target_descriptors() -> [TargetConfigDescriptor; 9] {
     ]
 }
 
-#[instrument(level = "trace", skip(api))]
+// STS identity and mapping filenames contain the temporary access key.
+fn config_trace_file(file: &str) -> &str {
+    if file.starts_with("config/iam/sts/") {
+        "config/iam/sts/[redacted]"
+    } else if file.starts_with("config/iam/policydb/sts-users/") {
+        "config/iam/policydb/sts-users/[redacted]"
+    } else {
+        file
+    }
+}
+
+#[instrument(level = "trace", skip(api, file), fields(file = %config_trace_file(file)))]
 pub async fn read_config<S>(api: Arc<S>, file: &str) -> Result<Vec<u8>>
 where
     S: ObjectIO<
@@ -643,7 +654,7 @@ where
     Ok((data, rd.object_info))
 }
 
-#[instrument(skip(api, data))]
+#[instrument(skip(api, file, data), fields(file = %config_trace_file(file)))]
 pub async fn save_config<S>(api: Arc<S>, file: &str, data: Vec<u8>) -> Result<()>
 where
     S: ObjectIO<
@@ -732,7 +743,7 @@ where
     }
 }
 
-#[instrument(skip(api))]
+#[instrument(skip(api, file), fields(file = %config_trace_file(file)))]
 pub async fn delete_config<S>(api: Arc<S>, file: &str) -> Result<()>
 where
     S: ObjectOperations<
@@ -3229,6 +3240,21 @@ mod tests {
         MYSQL_MAX_OPEN_CONNECTIONS, MYSQL_QUEUE_DIR, MYSQL_TABLE, SCANNER_CYCLE, SCANNER_IDLE_MODE, SCANNER_KEYS, SCANNER_SPEED,
         SCANNER_SUB_SYS, SCANNER_WALKERS_PER_DISK,
     };
+
+    #[test]
+    fn config_trace_file_hides_sts_identity_and_mapping_names_only() {
+        for (file, expected) in [
+            ("config/iam/sts/session-id/identity.json", "config/iam/sts/[redacted]"),
+            (
+                "config/iam/policydb/sts-users/session-id.json",
+                "config/iam/policydb/sts-users/[redacted]",
+            ),
+            ("config/iam/policydb/groups/operators.json", "config/iam/policydb/groups/operators.json"),
+            ("config/config.json", "config/config.json"),
+        ] {
+            assert_eq!(super::config_trace_file(file), expected);
+        }
+    }
 
     #[test]
     fn vector_maintenance_config_roundtrips_without_losing_account() {
