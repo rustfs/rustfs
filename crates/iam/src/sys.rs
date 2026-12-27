@@ -14,8 +14,10 @@
 
 mod policy_binding;
 mod policy_edit;
+mod user_edit;
 pub use policy_binding::{BindingChange, BindingTarget, PolicyBindingRecord, PreparedBindingChange};
 pub use policy_edit::{PolicyChange, PreparedPolicyChange};
+pub use user_edit::{PreparedUserChange, UserChange};
 
 use crate::error::Error as IamError;
 use crate::error::is_err_no_such_account;

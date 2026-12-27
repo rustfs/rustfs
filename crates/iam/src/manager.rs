@@ -2269,6 +2269,10 @@ where
             return Err(Error::InvalidArgument);
         }
 
+        // Validate after acquiring the same ordered parent locks as conditional
+        // group additions. A concurrent deletion must see the membership or
+        // finish before we check the published user and edit the group.
+        let _parents = self.lock_group_parents(members.iter().cloned().collect()).await;
         let cache = self.cache.snapshot();
         let users_cache = Arc::clone(&cache.users);
 

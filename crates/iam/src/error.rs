@@ -59,6 +59,12 @@ pub enum Error {
     #[error("policy in use")]
     PolicyInUse,
 
+    #[error("user revision mismatch")]
+    UserRevisionMismatch,
+
+    #[error("user in use")]
+    UserInUse,
+
     #[error("group not empty")]
     GroupNotEmpty,
 
@@ -145,6 +151,8 @@ impl Clone for Error {
             Error::PolicyInUse => Error::PolicyInUse,
             Error::PolicyAlreadyExists => Error::PolicyAlreadyExists,
             Error::PolicyRevisionMismatch => Error::PolicyRevisionMismatch,
+            Error::UserInUse => Error::UserInUse,
+            Error::UserRevisionMismatch => Error::UserRevisionMismatch,
             Error::GroupNotEmpty => Error::GroupNotEmpty,
             Error::GroupAlreadyExists => Error::GroupAlreadyExists,
             Error::GroupRevisionMismatch => Error::GroupRevisionMismatch,

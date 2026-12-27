@@ -1,23 +1,32 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! Read-only IAM directory. A policy binding may replace UserInfo.updated_at,
-//! so the legacy timestamp cannot serve as a user mutation precondition.
+//! User state is versioned by the identity object, independently of direct
+//! or inherited policy changes and the legacy UserInfo timestamp.
+
+mod mutations;
+use super::admin_v5::can_write_local_settings;
+pub(super) use mutations::UserMutationV5Handler;
 
 use super::iam_directory_v5::{self, DirectoryRequest, UserView};
 use super::pagination_v5::valid_id;
 use super::policy_preview_v5;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::utils::owned_json_response;
+use futures::{StreamExt as _, stream};
 use http::StatusCode;
 use matchit::Params;
 use rustfs_iam::error::Error as IamError;
 use rustfs_iam::mfa::store::admin_enrollment;
+use rustfs_iam::store::object::ObjectStore;
+use rustfs_iam::sys::IamSys;
 use rustfs_madmin::{AccountStatus, UserInfo};
 use rustfs_policy::policy::action::AdminAction;
 use rustfs_s3_types::{S3ErrorCode, S3Result, s3_error};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use time::{UtcOffset, format_description::well_known::Rfc3339};
+use uuid::Uuid;
 
 pub(super) struct ListUsersV5Handler;
 pub(super) struct GetUserV5Handler;
@@ -29,6 +38,17 @@ struct User {
     name: String,
     access_key: String,
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+}
+
+fn user_etag(deployment: Uuid, id: &str, revision: [u8; 16]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"users/");
+    digest.update(deployment.as_bytes());
+    digest.update(revision);
+    digest.update(id.as_bytes());
+    format!("\"{}\"", faster_hex::hex_string(&digest.finalize()))
 }
 
 impl User {
@@ -36,11 +56,23 @@ impl User {
         Self {
             name: iam_directory_v5::name("users", &access_key),
             access_key,
+            etag: None,
             status: match status {
                 AccountStatus::Enabled => "ENABLED",
                 AccountStatus::Disabled => "DISABLED",
             },
         }
+    }
+    async fn with_revision(mut self, iam: &IamSys<ObjectStore>, deployment: Option<Uuid>) -> Self {
+        // A legacy record without a physical generation can still be read.
+        // Never bind an old cache projection to a different stored status.
+        if let Some(deployment) = deployment
+            && let Ok((status, Some(revision))) = iam.user_status_with_revision(&self.access_key).await
+            && (status == AccountStatus::Enabled) == (self.status == "ENABLED")
+        {
+            self.etag = Some(user_etag(deployment, &self.access_key, revision));
+        }
+        self
     }
 }
 
@@ -55,8 +87,13 @@ struct ListUsersResponse {
 #[async_trait::async_trait]
 impl Operation for ListUsersV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let iam = iam_directory_v5::authorize(&req, AdminAction::ListUsersAdminAction).await?;
-        // Project one IAM cache snapshot. Neither pagination nor rendering needs per-user lookups.
+        let directory = DirectoryRequest::resolve(&req).await?;
+        directory.require(AdminAction::ListUsersAdminAction, None).await?;
+        let iam = directory.context()?.iam().handle();
+        let store = directory.context()?.object_store();
+        let deployment = can_write_local_settings(&store).then_some(store.id);
+        // Filter and page a single cache snapshot before reading generations.
+        // No lookups for rows outside this page or for related policies.
         let rows = iam
             .list_users()
             .await
@@ -65,6 +102,11 @@ impl Operation for ListUsersV5Handler {
             .map(|(id, info)| (id.clone(), User::basic(id, info.status)))
             .collect();
         let (users, next_page_token) = iam_directory_v5::page(&req, "ListUsers", rows)?;
+        let users = stream::iter(users.into_iter().map(|user| user.with_revision(&iam, deployment)))
+            .buffered(8)
+            .collect()
+            .await;
+        directory.context()?;
         owned_json_response(StatusCode::OK, &ListUsersResponse { users, next_page_token })
     }
 }
@@ -190,23 +232,30 @@ impl Operation for GetUserV5Handler {
         let (id, view) = iam_directory_v5::user(&req)?;
         let directory = DirectoryRequest::resolve(&req).await?;
         directory.require(AdminAction::GetUserAdminAction, Some(&id)).await?;
+        let iam = directory.context()?.iam().handle();
+        let store = directory.context()?.object_store();
+        let deployment = can_write_local_settings(&store).then_some(store.id);
         if view == UserView::Access {
             let snapshot = policy_preview_v5::user_snapshot(&directory, &id)?;
+            let user = User::basic(id.clone(), snapshot.info.status.clone())
+                .with_revision(&iam, deployment)
+                .await;
             let (policy_status, policy_preview) = policy_preview_v5::user_preview(&directory, &id, &snapshot).await;
             directory.context()?;
             return owned_json_response(
                 StatusCode::OK,
                 &UserAccess {
-                    user: User::basic(id, snapshot.info.status),
+                    user,
                     policy_status,
                     policy_preview,
                 },
             );
         }
         let info = user_info(&directory, &id).await?;
+        let user = User::basic(id.clone(), info.status).with_revision(&iam, deployment).await;
         if view == UserView::Basic {
             directory.context()?;
-            return owned_json_response(StatusCode::OK, &User::basic(id, info.status));
+            return owned_json_response(StatusCode::OK, &user);
         }
 
         let (mfa_status, mfa) =
@@ -248,7 +297,7 @@ impl Operation for GetUserV5Handler {
         owned_json_response(
             StatusCode::OK,
             &UserDetail {
-                user: User::basic(id, info.status),
+                user,
                 mfa_status,
                 mfa,
                 key_status,

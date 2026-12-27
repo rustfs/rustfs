@@ -1,0 +1,106 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+//! A user's object generation survives a restart and changes even when a
+//! replacement identity has exactly the same credentials as its predecessor.
+
+use super::{
+    DelegationOwnerIdentity, Error, IamObjectOptions, IamStore, LoadMode, NamespaceLocking, ObjectOperations, ObjectStore,
+    Result, UserIdentity, UserType, WriteCommitGuard, get_lock_acquire_timeout, get_user_identity_path,
+    read_config_preserve_empty_with_metadata_opts, save_iam_config_with_opts, validate_iam_record_name,
+    validate_regular_user_identity,
+};
+use std::sync::Arc;
+
+pub(crate) struct UserEdit {
+    api: Arc<IamStore>,
+    path: String,
+    guard: WriteCommitGuard,
+}
+
+impl ObjectStore {
+    pub(crate) async fn user_record(&self, name: &str) -> Result<(UserIdentity, Option<[u8; 16]>)> {
+        validate_iam_record_name(name)?;
+        let path = get_user_identity_path(name, UserType::Reg);
+        read(self.api(), name, &path, &LoadMode::Locked.read_opts()).await
+    }
+
+    pub(crate) async fn lock_user(&self, name: &str) -> Result<UserEdit> {
+        validate_iam_record_name(name)?;
+        let api = self.api();
+        let path = get_user_identity_path(name, UserType::Reg);
+        let lock = api.new_ns_lock(Self::BUCKET_NAME, &path).await?;
+        let guard = WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
+            .await
+            .map_err(Error::other)?;
+        Ok(UserEdit { api, path, guard })
+    }
+
+    pub(crate) async fn ensure_user_unbound(&self, name: &str) -> Result<()> {
+        // The caller holds the parent and policy gates. An empty binding is
+        // a generation marker, not an assignment.
+        match self
+            .load_mapped_policy_internal(name, UserType::Reg, false, LoadMode::Locked)
+            .await
+        {
+            Ok(_) => return Err(Error::UserInUse),
+            Err(Error::NoSuchPolicy) => {}
+            Err(err) => return Err(err),
+        }
+        if crate::mfa::store::blocks_user_deletion(self.api(), name).await? {
+            return Err(Error::UserInUse);
+        }
+        Ok(())
+    }
+}
+
+async fn read(api: Arc<IamStore>, name: &str, path: &str, opts: &IamObjectOptions) -> Result<(UserIdentity, Option<[u8; 16]>)> {
+    let (bytes, metadata) = read_config_preserve_empty_with_metadata_opts(api, path, opts)
+        .await
+        .map_err(Error::from)
+        .map_err(|err| match err {
+            Error::ConfigNotFound => Error::NoSuchUser(name.to_owned()),
+            other => other,
+        })?;
+    let mut identity: UserIdentity = ObjectStore::decode_iam_config_strict(&bytes)?;
+    validate_regular_user_identity(name, &mut identity)?;
+    if identity.credentials.is_temp() || identity.credentials.is_service_account() {
+        return Err(Error::IAMActionNotAllowed);
+    }
+    Ok((identity, metadata.data_dir.filter(|id| !id.is_nil()).map(|id| id.into_bytes())))
+}
+
+impl UserEdit {
+    fn options(&self) -> Result<IamObjectOptions> {
+        if self.guard.is_lock_lost() {
+            return Err(Error::other("user identity lock lost"));
+        }
+        let mut opts = IamObjectOptions::default();
+        opts.add_write_commit_guard(&self.guard);
+        Ok(opts)
+    }
+
+    pub(crate) async fn current(&self, name: &str) -> Result<(UserIdentity, [u8; 16])> {
+        let (identity, revision) = read(self.api.clone(), name, &self.path, &self.options()?).await?;
+        Ok((identity, revision.ok_or_else(|| Error::other("missing user generation"))?))
+    }
+
+    pub(crate) async fn save(&self, identity: &UserIdentity) -> Result<()> {
+        // Match save_regular_user_revision: invalidate delegated plugin
+        // authority on each actual write without rotating the STS generation.
+        let record = DelegationOwnerIdentity::new(identity.clone());
+        let bytes = ObjectStore::prepare_data_for_storage(&serde_json::to_vec(&record)?)?;
+        let mut opts = self.options()?;
+        opts.max_parity = true;
+        save_iam_config_with_opts(self.api.clone(), &self.path, bytes, &opts).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn delete(&self) -> Result<()> {
+        let mut opts = self.options()?;
+        opts.delete_prefix = true;
+        opts.delete_prefix_object = true;
+        self.api.delete_object(ObjectStore::BUCKET_NAME, &self.path, opts).await?;
+        Ok(())
+    }
+}

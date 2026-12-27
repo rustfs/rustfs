@@ -592,6 +592,47 @@
           "200": {"description": "User record for the requested view.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/User"}}}},
           "default": {"$ref": "#/components/responses/Error"}
         }
+      },
+      "delete": {
+        "operationId": "DeleteUser",
+        "description": "Delete an unreferenced local user with admin:DeleteUser. No body. Direct policies, group memberships, service accounts, unexpired sessions and active or pending MFA prevent deletion (412 USER_IN_USE). The request never cascades to related records. Requires a single server with namespace locks and inactive site replication. A stale generation returns 409 ETAG_MISMATCH. Optional requestId binds the caller, deployment, method and input.",
+        "parameters": [
+          {"name": "user", "in": "path", "required": true, "description": "Encode the original ID once as a single UTF-8 path segment (at most 255 bytes after decoding).", "schema": {"type": "string", "minLength": 1}},
+          {"name": "etag", "in": "query", "required": true, "schema": {"type": "string", "pattern": "^\"[0-9a-fA-F]{64}\"$"}},
+          {"name": "requestId", "in": "query", "required": false, "schema": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
+        ],
+        "responses": {
+          "200": {"description": "User deleted.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Empty"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/users/{user}:enable": {
+      "post": {
+        "operationId": "EnableUser",
+        "description": "Enable a local user with admin:EnableUser. Group memberships and policies are unchanged. Requires a single server with namespace locks and inactive site replication. A stale generation returns 409 ETAG_MISMATCH. Optional requestId binds the caller, deployment, method and input.",
+        "parameters": [
+          {"name": "user", "in": "path", "required": true, "description": "Encode the original ID once as a single UTF-8 path segment (at most 255 bytes after decoding).", "schema": {"type": "string", "minLength": 1}}
+        ],
+        "requestBody": {"required": true, "description": "Signed JSON up to 16 KiB.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UserStatusRequest"}}}},
+        "responses": {
+          "200": {"description": "User name, access key, status and etag only.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/User"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/users/{user}:disable": {
+      "post": {
+        "operationId": "DisableUser",
+        "description": "Disable a local user with admin:DisableUser. Group memberships and policies are unchanged. Requires a single server with namespace locks and inactive site replication. A stale generation returns 409 ETAG_MISMATCH. Optional requestId binds the caller, deployment, method and input.",
+        "parameters": [
+          {"name": "user", "in": "path", "required": true, "description": "Encode the original ID once as a single UTF-8 path segment (at most 255 bytes after decoding).", "schema": {"type": "string", "minLength": 1}}
+        ],
+        "requestBody": {"required": true, "description": "Signed JSON up to 16 KiB.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UserStatusRequest"}}}},
+        "responses": {
+          "200": {"description": "User name, access key, status and etag only.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/User"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
       }
     },
     "/groups": {
@@ -9956,13 +9997,23 @@
           "reason": {"type": "string", "enum": ["ENVIRONMENT_OVERRIDE", "INVALID_ENVIRONMENT", "RUNTIME_MISMATCH", "PERMISSION_DENIED"]}
         }
       },
+      "UserStatusRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["etag"],
+        "properties": {
+          "etag": {"type": "string", "pattern": "^\"[0-9a-fA-F]{64}\"$"},
+          "requestId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}
+        }
+      },
       "User": {
         "type": "object",
-        "description": "Read-only user identity. No write etag is available from the IAM directory snapshot.",
+        "description": "The optional etag identifies the local identity generation independently of related policy and group assignments. It is omitted when this generation cannot be confirmed.",
         "required": ["name", "accessKey", "status"],
         "properties": {
           "name": {"type": "string", "pattern": "^users/.+$"},
           "accessKey": {"type": "string", "minLength": 1},
+          "etag": {"type": "string", "pattern": "^\"[0-9a-fA-F]{64}\"$"},
           "status": {"type": "string", "enum": ["ENABLED", "DISABLED"]},
           "mfaStatus": {"$ref": "#/components/schemas/SectionStatus"},
           "mfa": {"$ref": "#/components/schemas/UserMfa"},

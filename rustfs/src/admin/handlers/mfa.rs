@@ -59,6 +59,8 @@ use hyper::Method;
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_iam::mfa::{MfaServiceError, MfaVerification, service as mfa_service};
+use rustfs_iam::store::object::ObjectStore;
+use rustfs_iam::sys::{BindingTarget, IamSys};
 use rustfs_madmin::account::{MfaChallengeResponse, MfaCodeRequest, MfaDisableRequest, UserMfaStatus};
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::Body;
@@ -246,6 +248,54 @@ impl Operation for AccountMfaStatusHandler {
     }
 }
 
+// Enrolling a new factor must not outlive the identity that requested it.
+// Pin the same parent as user deletion only after consuming the request body.
+struct EnrollmentOwner {
+    iam: Arc<IamSys<ObjectStore>>,
+    revision: Option<[u8; 16]>,
+}
+
+impl EnrollmentOwner {
+    async fn observe(req: &AdminRequest, store: &ECStore, caller: &CallerIdentity) -> S3Result<Option<Self>> {
+        if caller.credentials_source != rustfs_madmin::account::CredentialsSource::Iam
+            || !super::admin_v5::can_write_local_settings(store)
+        {
+            return Ok(None);
+        }
+        let iam = crate::admin::runtime_sources::app_context_from_envelope(req.envelope())
+            .filter(|app| app.iam().is_ready())
+            .ok_or_else(|| S3Error::new(S3ErrorCode::ServiceUnavailable))?
+            .iam()
+            .handle();
+        let (status, revision) = iam
+            .user_status_with_revision(&caller.access_key)
+            .await
+            .map_err(|_| S3Error::new(S3ErrorCode::AccessDenied))?;
+        if status != rustfs_madmin::AccountStatus::Enabled {
+            return Err(S3Error::new(S3ErrorCode::AccessDenied));
+        }
+        Ok(Some(Self { iam, revision }))
+    }
+
+    async fn pin<'a>(owner: Option<&'a Self>, id: &str) -> S3Result<Option<BindingTarget<'a>>> {
+        let Some(owner) = owner else { return Ok(None) };
+        let guard = owner
+            .iam
+            .lock_binding_target(id, false)
+            .await
+            .map_err(|_| S3Error::new(S3ErrorCode::ServiceUnavailable))?;
+        let (status, revision) = owner
+            .iam
+            .user_status_with_revision(id)
+            .await
+            .map_err(|_| S3Error::new(S3ErrorCode::AccessDenied))?;
+        if status != rustfs_madmin::AccountStatus::Enabled || revision != owner.revision {
+            return Err(S3Error::new(S3ErrorCode::AccessDenied));
+        }
+        Ok(Some(guard))
+    }
+}
+
 /// `POST /rustfs/admin/v3/account/mfa/enroll`
 pub struct AccountMfaEnrollHandler {}
 
@@ -255,6 +305,7 @@ impl Operation for AccountMfaEnrollHandler {
         let caller = resolve_self_service_caller(&req).await?;
         let audit = AccountAuditContext::from_envelope(req.envelope());
         let store = store_from_req(&req)?;
+        let owner = EnrollmentOwner::observe(&req, &store, &caller).await?;
         let path = req.uri().path().to_string();
         let now = OffsetDateTime::now_utc();
 
@@ -291,6 +342,7 @@ impl Operation for AccountMfaEnrollHandler {
             None
         };
 
+        let _parent = EnrollmentOwner::pin(owner.as_ref(), &caller.access_key).await?;
         let response = match mfa_service::enroll(store, &caller.access_key, current_code.as_deref(), now).await {
             Ok(response) => response,
             Err(err) => {
@@ -336,6 +388,7 @@ impl Operation for AccountMfaActivateHandler {
         let caller = resolve_self_service_caller(&req).await?;
         let audit = AccountAuditContext::from_envelope(req.envelope());
         let store = store_from_req(&req)?;
+        let owner = EnrollmentOwner::observe(&req, &store, &caller).await?;
         let path = req.uri().path().to_string();
 
         let body =
@@ -344,6 +397,7 @@ impl Operation for AccountMfaActivateHandler {
         let request: MfaCodeRequest = serde_json::from_slice(&body)
             .map_err(|e| s3::error(S3ErrorCode::InvalidRequest, format!("invalid activation request: {e}")))?;
 
+        let _parent = EnrollmentOwner::pin(owner.as_ref(), &caller.access_key).await?;
         let response = match mfa_service::activate(store, &caller.access_key, &request.code, OffsetDateTime::now_utc()).await {
             Ok(response) => response,
             Err(err) => {
@@ -882,6 +936,41 @@ mod tests {
             parse_user_mfa_query(&request("http://localhost/rustfs/admin/v3/user/mfa?accessKey=sinan")).expect("parse"),
             "sinan"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn enrollment_waiting_for_user_deletion_cannot_target_the_replacement() {
+        use rustfs_iam::store::{Store as _, object::IAM_CONFIG_PREFIX};
+        use rustfs_iam::sys::UserChange;
+        use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+        crate::app::gating_test_env::run_large_stack_test("mfa-owner-replacement", || async {
+            let (_directory, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            ObjectStore::new(store.clone())
+                .save_iam_config(serde_json::json!({"version":1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+                .await
+                .unwrap();
+            let iam = rustfs_iam::build_iam_sys(store).await.unwrap();
+            let name = format!("mfa-owner-{}", uuid::Uuid::new_v4().simple());
+            let input = AddOrUpdateUserReq {
+                secret_key: "mfa-owner-fixture".to_owned(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            };
+            iam.create_user(&name, &input).await.unwrap();
+            let owner = EnrollmentOwner {
+                iam: iam.clone(),
+                revision: iam.user_status_with_revision(&name).await.unwrap().1,
+            };
+            assert!(owner.revision.is_some());
+            let deletion = iam.prepare_user_change(&name, UserChange::Delete, |_| true).await.unwrap();
+            let mut waiting = Box::pin(EnrollmentOwner::pin(Some(&owner), &name));
+            assert!(futures::poll!(&mut waiting).is_pending());
+            deletion.commit().await.unwrap();
+            assert!(waiting.await.is_err());
+            iam.create_user(&name, &input).await.unwrap();
+            assert!(EnrollmentOwner::pin(Some(&owner), &name).await.is_err());
+        });
     }
 
     #[test]

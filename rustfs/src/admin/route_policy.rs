@@ -44,6 +44,7 @@ const DELETE_TABLE: AdminActionRef = AdminActionRef::new("DeleteTableAction");
 const DELETE_TABLE_NAMESPACE: AdminActionRef = AdminActionRef::new("DeleteTableNamespaceAction");
 const DELETE_USER: AdminActionRef = AdminActionRef::new("DeleteUserAdminAction");
 const DISABLE_GROUP: AdminActionRef = AdminActionRef::new("DisableGroupAdminAction");
+const DISABLE_USER: AdminActionRef = AdminActionRef::new("DisableUserAdminAction");
 const ENABLE_GROUP: AdminActionRef = AdminActionRef::new("EnableGroupAdminAction");
 const ENABLE_USER: AdminActionRef = AdminActionRef::new("EnableUserAdminAction");
 const EXPORT_BUCKET_METADATA: AdminActionRef = AdminActionRef::new("ExportBucketMetadataAction");
@@ -276,6 +277,19 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/users", LIST_USERS, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Delete, "/rustfs/admin/v5/users/{user}", DELETE_USER, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/users/{user}:enable",
+        ENABLE_USER,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/users/{user}:disable",
+        DISABLE_USER,
+        RouteRiskLevel::High,
+    ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/users/{user}/mfa", GET_USER, RouteRiskLevel::Sensitive),
     admin(
         HttpMethod::Get,

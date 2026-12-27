@@ -45,6 +45,8 @@ fn admin_v5_user_detail_checks_each_section_and_counts_only_owned_service_accoun
         let edge = assemble_s3_stack(&config, None, assembly(slot.clone())).unwrap();
         let get = |key: &str| answer(edge.clone(), request(key, PATH, DETAIL));
         let own = v5_json(get(USER).await, StatusCode::OK);
+        let revision = own["etag"].as_str().unwrap();
+        assert_eq!(revision.len(), 66);
         assert_eq!(own["serviceAccountCount"], "1");
         assert_eq!(own["keyStatus"]["state"], "AVAILABLE");
         for (status, field) in [
@@ -82,7 +84,7 @@ fn admin_v5_user_detail_checks_each_section_and_counts_only_owned_service_accoun
         assert_eq!(
             full,
             json!({
-                "name":"users/info-allowed","accessKey":USER,"status":"ENABLED",
+                "name":"users/info-allowed","accessKey":USER,"status":"ENABLED","etag":revision,
                 "mfaStatus":{"state":"AVAILABLE"},"mfa":{"name":"users/info-allowed/mfa","enabled":false},
                 "keyStatus":{"state":"AVAILABLE"},"serviceAccountCount":"1",
                 "groupStatus":{"state":"AVAILABLE"},"groupNames":["groups/private-team"],
@@ -97,7 +99,10 @@ fn admin_v5_user_detail_checks_each_section_and_counts_only_owned_service_accoun
         assert_eq!(empty["policies"], json!([]));
         assert_eq!(empty["serviceAccountCount"], "0");
         let basic = v5_json(answer(edge.clone(), request(READER, PATH, "view=BASIC")).await, StatusCode::OK);
-        assert_eq!(basic, json!({"name":"users/info-allowed","accessKey":USER,"status":"ENABLED"}));
+        assert_eq!(
+            basic,
+            json!({"name":"users/info-allowed","accessKey":USER,"status":"ENABLED","etag":revision})
+        );
 
         iam.set_policy(USER, policy(json!([{"Effect":"Deny","Action":"admin:ListServiceAccounts"}])))
             .await

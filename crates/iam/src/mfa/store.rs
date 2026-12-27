@@ -130,6 +130,12 @@ pub struct AccountEnrollment {
     pub recovery_codes_remaining: u32,
 }
 
+pub(crate) async fn blocks_user_deletion(api: Arc<IamStore>, access_key: &str) -> Result<bool> {
+    Ok(read_enrollment(api, access_key)
+        .await?
+        .is_some_and(|record| record.is_enabled() || record.has_pending_enrollment(OffsetDateTime::now_utc())))
+}
+
 /// Read enrollment from the supplied server's store without lazy writes or repairs.
 ///
 /// # Errors
@@ -354,6 +360,7 @@ mod tests {
         let id = "mfa-fixture";
         let path = record_path(id);
         assert_eq!(admin_enrollment(api.clone(), id).await.unwrap(), AdminEnrollment::default());
+        assert!(!blocks_user_deletion(api.clone(), id).await.unwrap());
         assert_eq!(account_enrollment(api.clone(), id).await.unwrap(), AccountEnrollment::default());
         let now = OffsetDateTime::UNIX_EPOCH;
         let mut record = MfaRecord::new(id, now);
@@ -362,8 +369,17 @@ mod tests {
         record.last_verified_at = Some(now + time::Duration::seconds(60));
         record.recovery_codes = crate::mfa::recovery::generate().stored;
         record.recovery_codes[0].used_at = record.last_verified_at;
+        let mut pending = MfaRecord::new(id, now);
+        for (when, blocked) in [(now, false), (OffsetDateTime::now_utc(), true)] {
+            pending.begin_enrollment(&crate::mfa::TotpSecret::generate(), when);
+            crate::save_iam_config(api.clone(), &path, serde_json::to_vec(&pending).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(blocks_user_deletion(api.clone(), id).await.unwrap(), blocked);
+        }
         let mut data = serde_json::to_vec(&record).unwrap();
         crate::save_iam_config(api.clone(), &path, data.clone()).await.unwrap();
+        assert!(blocks_user_deletion(api.clone(), id).await.unwrap());
         assert_eq!(
             admin_enrollment(api.clone(), id).await.unwrap(),
             AdminEnrollment {

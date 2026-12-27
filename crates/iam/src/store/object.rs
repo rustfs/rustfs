@@ -14,6 +14,7 @@
 
 pub(crate) mod policy_binding;
 pub(crate) mod policy_edit;
+pub(crate) mod user_edit;
 
 use super::{GroupEdit, GroupInfo, GroupRecord, MappedPolicy, Store, UserType};
 use crate::error::{Error, Result, is_err_config_not_found, is_err_no_such_group};
@@ -2361,6 +2362,114 @@ mod tests {
                 .is_err()
         );
         assert!(matches!(iam.policy_with_revision(id).await, Err(Error::NoSuchPolicy)));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn user_status_revision_preserves_children_assignments_and_sts_generation() {
+        use crate::{
+            manager::IamCache,
+            store::{Store, UserType},
+            sys::{IamSys, NewServiceAccountOpts, UserChange::*},
+        };
+        use rustfs_madmin::AccountStatus::{Disabled, Enabled};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let mut identity = plugin_delegation_identity();
+        identity.sts_generation = Some([9; 16]);
+        let id = identity.credentials.access_key.as_str();
+        store.save_regular_user_revision(id, &identity, None).await.unwrap();
+        let before = store.plugin_delegation_owner_revision(id).await.unwrap().0;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let first = iam.user_status_with_revision(id).await.unwrap().1.unwrap();
+        iam.add_users_to_group("ops", vec![id.to_owned()]).await.unwrap();
+        assert!(matches!(iam.prepare_user_change(id, Delete, |_| true).await, Err(Error::UserInUse)));
+        iam.policy_db_set(id, UserType::Reg, false, "readonly").await.unwrap();
+        iam.new_service_account(id, None, NewServiceAccountOpts::default())
+            .await
+            .unwrap();
+        let edit = iam.prepare_user_change(id, Status(Disabled), |v| v == first).await.unwrap();
+        let disabled = edit.commit().await.unwrap().unwrap();
+        assert_ne!(disabled, first);
+        let info = iam.get_user_info(id).await.unwrap();
+        assert_eq!(info.status, Disabled);
+        assert_eq!(info.member_of.unwrap(), ["ops"]);
+        assert_eq!(info.policy_name.as_deref(), Some("readonly"));
+        assert_eq!(iam.count_service_accounts(id).unwrap(), 1);
+        let persisted = store.regular_user_revision(id).await.unwrap().unwrap().0;
+        assert_eq!(persisted.sts_generation, identity.sts_generation);
+        assert_eq!(persisted.credentials.secret_key, identity.credentials.secret_key);
+        assert!(matches!(
+            iam.prepare_user_change(id, Status(Enabled), |v| v == first).await,
+            Err(Error::UserRevisionMismatch)
+        ));
+        let no_op = iam
+            .prepare_user_change(id, Status(Disabled), |v| v == disabled)
+            .await
+            .unwrap();
+        assert_eq!(no_op.commit().await.unwrap(), Some(disabled));
+        let edit = iam.prepare_user_change(id, Status(Enabled), |v| v == disabled).await.unwrap();
+        let enabled = edit.commit().await.unwrap().unwrap();
+        assert_ne!(enabled, disabled);
+        assert_ne!(enabled, first);
+        assert_ne!(before, store.plugin_delegation_owner_revision(id).await.unwrap().0);
+        iam.remove_users_from_group("ops", vec![id.to_owned()]).await.unwrap();
+        iam.policy_db_set(id, UserType::Reg, false, "").await.unwrap();
+        let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        assert_eq!(cold.user_status_with_revision(id).await.unwrap(), (Enabled, Some(enabled)));
+        assert!(matches!(cold.prepare_user_change(id, Delete, |_| true).await, Err(Error::UserInUse)));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn user_deletion_serializes_legacy_group_add_and_rejects_recreated_identity() {
+        use crate::{
+            manager::IamCache,
+            store::{Store, UserType},
+            sys::{IamSys, UserChange::*},
+        };
+        use rustfs_madmin::AccountStatus::Disabled;
+        use tokio::time::{Duration, timeout};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let identity = plugin_delegation_identity();
+        let id = identity.credentials.access_key.as_str();
+        store.save_regular_user_revision(id, &identity, None).await.unwrap();
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let first = iam.user_status_with_revision(id).await.unwrap().1.unwrap();
+        iam.policy_db_set(id, UserType::Reg, false, "readonly").await.unwrap();
+        assert!(matches!(iam.prepare_user_change(id, Delete, |_| true).await, Err(Error::UserInUse)));
+        iam.policy_db_set(id, UserType::Reg, false, "").await.unwrap();
+        iam.set_user_status(id, Disabled).await.unwrap();
+        assert!(matches!(
+            iam.prepare_user_change(id, Delete, |v| v == first).await,
+            Err(Error::UserRevisionMismatch)
+        ));
+        let second = iam.user_status_with_revision(id).await.unwrap().1.unwrap();
+        let edit = iam.prepare_user_change(id, Delete, |v| v == second).await.unwrap();
+
+        // A legacy addition used to validate only the cache before writing
+        // the group, so it could publish the membership after deletion.
+        let mut add = iam.add_users_to_group("concurrent", vec![id.to_owned(), id.to_owned()]);
+        assert!(futures::poll!(&mut add).is_pending());
+        assert_eq!(edit.commit().await.unwrap(), None);
+        assert!(matches!(timeout(Duration::from_secs(5), add).await.unwrap(), Err(Error::NoSuchUser(_))));
+        assert!(iam.get_user_info(id).await.is_err());
+        assert!(store.regular_user_revision(id).await.unwrap().is_none());
+        assert!(store.group_record("concurrent").await.is_err());
+
+        store.save_regular_user_revision(id, &identity, None).await.unwrap();
+        let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let third = cold.user_status_with_revision(id).await.unwrap().1.unwrap();
+        assert_ne!(third, first);
+        assert_ne!(third, second);
+        for action in [Delete, Status(Disabled)] {
+            assert!(matches!(
+                cold.prepare_user_change(id, action, |v| v == first || v == second).await,
+                Err(Error::UserRevisionMismatch)
+            ));
+        }
+        assert!(cold.get_user_info(id).await.unwrap().policy_name.is_none());
     }
 
     #[tokio::test]

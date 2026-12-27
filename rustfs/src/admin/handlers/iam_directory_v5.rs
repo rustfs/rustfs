@@ -78,6 +78,11 @@ impl<'a> DirectoryRequest<'a> {
         request_user_name(&self.caller.credentials)
     }
 
+    pub(super) fn is_current_user(&self, id: &str) -> bool {
+        self.signing_key() == id
+            || crate::admin::service::caller_identity::session_parent_identity(&self.caller.credentials) == Some(id)
+    }
+
     pub(super) fn access_key_provider(&self) -> &'static str {
         guess_user_provider(&self.caller.credentials)
     }
@@ -171,6 +176,15 @@ pub(super) fn member(req: &AdminRequest, collection: &str) -> S3Result<String> {
 
 pub(super) fn policy_target_id(path: &str) -> S3Result<String> {
     parse_member(path, None, "policies").map(|(id, _)| id)
+}
+
+pub(super) fn user_action_id(path: &str, action: &str) -> S3Result<String> {
+    let path = path.strip_suffix(action).ok_or_else(|| s3_error!(InvalidArgument))?;
+    let (id, _) = parse_member(path, None, "users")?;
+    if id.len() > MAX_IAM_PATH_SEGMENT_BYTES || id.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX) {
+        return Err(s3_error!(InvalidArgument));
+    }
+    Ok(id)
 }
 
 pub(super) fn group_action_id(path: &str, action: &str) -> S3Result<String> {

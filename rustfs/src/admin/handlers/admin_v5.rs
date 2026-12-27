@@ -146,7 +146,7 @@ use super::{
     tls_certificate::GetTlsCertificateV5Handler,
     upload_v5::{CreateUpload, DeleteUpload, GetUpload, WriteUpload},
     usage_v5::GetDataUsageV5Handler,
-    users_v5::{GetUserMfaV5Handler, GetUserV5Handler, ListUsersV5Handler},
+    users_v5::{GetUserMfaV5Handler, GetUserV5Handler, ListUsersV5Handler, UserMutationV5Handler},
     vector_keys_v5::CheckVectorKeysV5Handler,
     vector_query_v5::QueryVectorsByKeyV5Handler,
 };
@@ -584,6 +584,21 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/users", AdminOperation(&ListUsersV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/users/{user}", AdminOperation(&GetUserV5Handler))?;
+    router.insert(
+        Method::DELETE,
+        "/rustfs/admin/v5/users/{user}",
+        AdminOperation(&UserMutationV5Handler::Delete),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/users/{user}:enable",
+        AdminOperation(&UserMutationV5Handler::Enable),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/users/{user}:disable",
+        AdminOperation(&UserMutationV5Handler::Disable),
+    )?;
     router.insert(Method::GET, "/rustfs/admin/v5/users/{user}/mfa", AdminOperation(&GetUserMfaV5Handler))?;
     router.insert(
         Method::GET,
@@ -1273,6 +1288,15 @@ fn upload_state_changed_body() -> Bytes {
 
 pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResponse, StatusCode> {
     let status = error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status == StatusCode::PRECONDITION_FAILED && error.code().as_str() == "UserInUse" {
+        let body = error_details(
+            status,
+            "FAILED_PRECONDITION",
+            "USER_IN_USE",
+            "Resolve the user's dependencies before deleting the user.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::PRECONDITION_FAILED && error.code().as_str() == "PolicyInUse" {
         let body = error_details(status, "FAILED_PRECONDITION", "POLICY_IN_USE", "Remove the policy assignments first.");
         return Ok(AdminResponse::new(status, Body::from(body)));
@@ -1537,6 +1561,9 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "CheckAccountPermissions",
         "ListUsers",
         "GetUser",
+        "EnableUser",
+        "DisableUser",
+        "DeleteUser",
         "GetUserMfa",
         "ListServiceAccounts",
         "GetServiceAccount",
@@ -2031,7 +2058,7 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                         | "UpdateNotificationTarget"
                         | "DeleteNotificationTarget"
                         | "DeletePluginInstance"
-                ) && !is_policy_write(method)
+                ) && !is_local_iam_write(method)
             });
         }
         if !super::diagnostics::locks_v5::supported(store).await {
@@ -2155,15 +2182,23 @@ fn render_capabilities(enabled: Vec<&str>) -> Value {
     result
 }
 
-fn is_policy_write(method: &str) -> bool {
+fn is_local_iam_write(method: &str) -> bool {
     matches!(
         method,
-        "CreatePolicy" | "UpdatePolicy" | "DeletePolicy" | "AttachPolicies" | "DetachPolicies" | "ReplacePolicyBindings"
+        "EnableUser"
+            | "DisableUser"
+            | "DeleteUser"
+            | "CreatePolicy"
+            | "UpdatePolicy"
+            | "DeletePolicy"
+            | "AttachPolicies"
+            | "DetachPolicies"
+            | "ReplacePolicyBindings"
     )
 }
 
 fn requires_inactive_site_replication(method: &str) -> bool {
-    method == "ProvisionBucket" || super::groups_v5::is_group_write(method) || is_policy_write(method)
+    method == "ProvisionBucket" || super::groups_v5::is_group_write(method) || is_local_iam_write(method)
 }
 
 #[async_trait::async_trait]
@@ -2254,6 +2289,18 @@ mod tests {
             assert!(!methods.contains(&"CreateProfile"));
             assert!(methods.contains(&"StopProfile"));
         }
+    }
+
+    #[test]
+    fn user_writes_require_local_locks_and_inactive_site_replication() {
+        for method in ["EnableUser", "DisableUser", "DeleteUser"] {
+            assert!(local_methods(&[]).contains(&method));
+            assert!(!local_methods(&[method.to_owned()]).contains(&method));
+            assert!(!cluster_methods(&[]).contains(&method));
+            assert!(is_local_iam_write(method));
+            assert!(requires_inactive_site_replication(method));
+        }
+        assert!(!requires_inactive_site_replication("GetUser"));
     }
 
     #[test]

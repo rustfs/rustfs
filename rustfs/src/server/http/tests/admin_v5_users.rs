@@ -19,6 +19,22 @@ pub(super) fn policy(statements: Value) -> Policy {
     Policy::parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap()
 }
 
+// Check the storage generation separately from the exact summary fields.
+fn checked_user(mut value: Value) -> Value {
+    let verify = |user: &mut Value| {
+        let etag = user.as_object_mut().unwrap().remove("etag").unwrap();
+        let tag = etag.as_str().unwrap();
+        assert_eq!(tag.len(), 66);
+        assert!(tag.starts_with('"') && tag.ends_with('"') && tag.as_bytes()[1..65].iter().all(u8::is_ascii_hexdigit));
+    };
+    if let Some(users) = value.get_mut("users") {
+        users.as_array_mut().unwrap().iter_mut().for_each(verify);
+    } else {
+        verify(&mut value);
+    }
+    value
+}
+
 fn basic(id: &str, status: &str) -> Value {
     json!({"name":format!("users/{id}"),"accessKey":id,"status":status})
 }
@@ -51,15 +67,15 @@ fn admin_v5_users_require_list_permission_and_bind_each_page() {
 
         let exact = "filter=name%20%3D%20%22users%2Finfo-allowed%22";
         assert_eq!(
-            v5_json(get(READER, exact).await, StatusCode::OK),
+            checked_user(v5_json(get(READER, exact).await, StatusCode::OK)),
             json!({"users":[basic(USER, "ENABLED")]})
         );
         let selection = "filter=name%20%3A%20%22INFO-%22&orderBy=name%20desc";
-        let first = v5_json(get(READER, &format!("{selection}&pageSize=1")).await, StatusCode::OK);
+        let first = checked_user(v5_json(get(READER, &format!("{selection}&pageSize=1")).await, StatusCode::OK));
         assert_eq!(first["users"], json!([basic(READER, "ENABLED")]));
         let token = first["nextPageToken"].as_str().unwrap();
         let next = format!("{selection}&pageToken={token}&pageSize=10");
-        let rest = v5_json(get(READER, &next).await, StatusCode::OK);
+        let rest = checked_user(v5_json(get(READER, &next).await, StatusCode::OK));
         assert_eq!(
             rest,
             json!({"users":[
@@ -109,9 +125,12 @@ fn admin_v5_get_user_preserves_self_denials_and_scoped_admin_access() {
         let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
         let get = |key: &str, path: &str, query: &str| answer(edge.clone(), request(key, path, query));
         for query in ["", "view=BASIC"] {
-            assert_eq!(v5_json(get(USER, SELF, query).await, StatusCode::OK), basic(USER, "ENABLED"));
             assert_eq!(
-                v5_json(get(READER, OTHER, query).await, StatusCode::OK),
+                checked_user(v5_json(get(USER, SELF, query).await, StatusCode::OK)),
+                basic(USER, "ENABLED")
+            );
+            assert_eq!(
+                checked_user(v5_json(get(READER, OTHER, query).await, StatusCode::OK)),
                 basic("info-disabled", "DISABLED")
             );
         }
@@ -124,7 +143,7 @@ fn admin_v5_get_user_preserves_self_denials_and_scoped_admin_access() {
             v5_json(get(READER, SELF, query).await, StatusCode::BAD_REQUEST);
         }
         assert_eq!(
-            v5_json(get(READER, SELF, "view=ACCESS").await, StatusCode::OK),
+            checked_user(v5_json(get(READER, SELF, "view=ACCESS").await, StatusCode::OK)),
             json!({
                 "name": "users/info-allowed",
                 "accessKey": "info-allowed",
@@ -153,11 +172,14 @@ fn admin_v5_get_user_preserves_self_denials_and_scoped_admin_access() {
         let peer = assemble_s3_stack(&config, None, assembly(other_slot)).unwrap();
         v5_json(answer(peer.clone(), request(READER, SELF, "")).await, StatusCode::FORBIDDEN);
         assert_eq!(
-            v5_json(answer(peer, request(ROOT, OTHER, "")).await, StatusCode::OK),
+            checked_user(v5_json(answer(peer, request(ROOT, OTHER, "")).await, StatusCode::OK)),
             basic("info-disabled", "DISABLED")
         );
-        assert_eq!(v5_json(get(READER, OTHER, "").await, StatusCode::OK), basic("info-disabled", "ENABLED"));
-        assert_eq!(v5_json(get(READER, SELF, "").await, StatusCode::OK), basic(USER, "ENABLED"));
+        assert_eq!(
+            checked_user(v5_json(get(READER, OTHER, "").await, StatusCode::OK)),
+            basic("info-disabled", "ENABLED")
+        );
+        assert_eq!(checked_user(v5_json(get(READER, SELF, "").await, StatusCode::OK)), basic(USER, "ENABLED"));
         v5_json(get(USER, SELF, "").await, StatusCode::FORBIDDEN);
     });
 }
@@ -245,7 +267,7 @@ fn admin_v5_users_keep_delegated_identities_out_of_self_service() {
             let detail = v5_json(get(SELF, "view=DETAIL").await, status);
             v5_json(get(&format!("{SELF}/mfa"), "").await, StatusCode::FORBIDDEN);
             if restriction.is_none() {
-                assert_eq!(body, basic(USER, "ENABLED"));
+                assert_eq!(checked_user(body), basic(USER, "ENABLED"));
                 // An STS request for its parent is cross-user for explicit service-account listing.
                 assert_eq!(detail["keyStatus"]["state"], "PERMISSION_DENIED");
                 assert!(detail.get("serviceAccountCount").is_none());
@@ -256,7 +278,7 @@ fn admin_v5_users_keep_delegated_identities_out_of_self_service() {
             v5_json(get(USERS, "").await, StatusCode::FORBIDDEN);
             let session_path = format!("{USERS}/{}", session.access_key);
             v5_json(answer(edge.clone(), request(ROOT, &session_path, "")).await, StatusCode::NOT_FOUND);
-            let listing = v5_json(answer(edge.clone(), request(ROOT, USERS, "")).await, StatusCode::OK);
+            let listing = checked_user(v5_json(answer(edge.clone(), request(ROOT, USERS, "")).await, StatusCode::OK));
             let text = listing.to_string();
             for value in [
                 &service.access_key,
