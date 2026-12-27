@@ -71,11 +71,6 @@ pub(super) async fn authorize_list_tiers(req: &AdminRequest, caller: &Credential
     .await
 }
 
-async fn configs(app: &AppContext) -> Vec<TierConfig> {
-    let tier_config = app.tier_config().handle();
-    tier_config.read().await.list_tiers()
-}
-
 pub(super) fn tier_etag(deployment: uuid::Uuid, name: &str, revision: [u8; 32]) -> String {
     let digest = Sha256::new()
         .chain_update(b"rustfs.admin.v5.tier.v1\0")
@@ -86,8 +81,14 @@ pub(super) fn tier_etag(deployment: uuid::Uuid, name: &str, revision: [u8; 32]) 
     format!("\"{}\"", faster_hex::hex_string(&digest))
 }
 
-fn directory(configs: &[TierConfig], stamp: Option<(uuid::Uuid, [u8; 32])>) -> BTreeMap<String, TierChoice> {
-    configs
+// Lifecycle tokens resume in ListTiers. Both pages must hash the same revisioned rows.
+async fn directory(app: &AppContext) -> S3Result<(Vec<TierConfig>, BTreeMap<String, TierChoice>)> {
+    let store = app.object_store();
+    let deployment = store.id;
+    let (configs, revision) = TierConfigMgr::list_with_revision(store)
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))?;
+    let rows = configs
         .iter()
         .map(|tier| {
             (
@@ -95,11 +96,12 @@ fn directory(configs: &[TierConfig], stamp: Option<(uuid::Uuid, [u8; 32])>) -> B
                 TierChoice {
                     name: tier.name.clone(),
                     provider: tier.tier_type.clone(),
-                    etag: stamp.map(|(deployment, revision)| tier_etag(deployment, &tier.name, revision)),
+                    etag: revision.map(|stamp| tier_etag(deployment, &tier.name, stamp)),
                 },
             )
         })
-        .collect()
+        .collect();
+    Ok((configs, rows))
 }
 
 pub(super) async fn lifecycle_tier_choices(
@@ -107,7 +109,7 @@ pub(super) async fn lifecycle_tier_choices(
     app: &AppContext,
     references: &BTreeSet<&str>,
 ) -> S3Result<(Vec<TierChoice>, Vec<TierChoice>, Option<String>)> {
-    let rows = directory(&configs(app).await, None);
+    let (_, rows) = directory(app).await?;
     let linked = references.iter().filter_map(|key| rows.get(*key).cloned()).collect();
     let (_, page) = Query::default().page()?;
     let (page, token) = page.select(req, METHOD, &BASIC, rows)?;
@@ -242,12 +244,7 @@ impl Operation for ListTiersV5Handler {
 
         let query: Query = parse_query(req.uri().query())?;
         let (view, page) = query.page()?;
-        let store = app.object_store();
-        let deployment = store.id;
-        let (configs, revision) = TierConfigMgr::list_with_revision(store)
-            .await
-            .map_err(|_| s3_error!(ServiceUnavailable))?;
-        let rows = directory(&configs, revision.map(|stamp| (deployment, stamp)));
+        let (configs, rows) = directory(&app).await?;
         let response = if view == WITH_STATS {
             let configs: BTreeMap<_, _> = configs.iter().map(|config| (config.name.as_str(), config)).collect();
             let (tiers, next_page_token) = page.select_searching(&req, METHOD, &view, rows, |row, term| {

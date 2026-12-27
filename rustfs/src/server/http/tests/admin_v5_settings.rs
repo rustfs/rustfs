@@ -939,6 +939,8 @@ fn admin_v5_notification_rules_require_read_and_write_before_comparing_etags() {
 #[serial_test::serial]
 fn admin_v5_bucket_lifecycle_keeps_rule_versioning_and_tier_grants_independent() {
     use crate::admin::storage_api::bucket::metadata::{BUCKET_LIFECYCLE_CONFIG, BUCKET_VERSIONING_CONFIG};
+    use crate::admin::storage_api::runtime_sources::TierConfigMgr;
+    use crate::admin::storage_api::tier::{TierConfig, TierType};
 
     crate::app::gating_test_env::run_large_stack_test("admin-v5-bucket-lifecycle", || async {
         const PATH: &str = "/rustfs/admin/v5/buckets/settings-test/lifecycle";
@@ -1033,12 +1035,41 @@ fn admin_v5_bucket_lifecycle_keeps_rule_versioning_and_tier_grants_independent()
         assert!(versions.get("standardRules").is_none() && versions.get("hourly").is_none());
         assert_eq!(versions["versioning"], "ENABLED");
 
+        let manager = TierConfigMgr::new();
+        {
+            let mut tiers = manager.write().await;
+            for index in 0..51 {
+                let name = format!("COLD{index:02}");
+                tiers.tiers.insert(
+                    name.clone(),
+                    TierConfig {
+                        name,
+                        tier_type: TierType::S3,
+                        s3: Some(Default::default()),
+                        ..Default::default()
+                    },
+                );
+            }
+            tiers.save_tiering_config(env.ecstore.clone()).await.unwrap();
+        }
         let basic = v5_json(get(TIER_READER, TIERS, "view=BASIC").await, StatusCode::OK);
         assert!(basic.get("statsStatus").is_none());
         let with_tiers = v5_json(get(TIER_READER, PATH, "").await, StatusCode::OK);
         assert_eq!(with_tiers["sections"]["tiers"]["state"], "AVAILABLE");
         assert_eq!(basic["tiers"], with_tiers["tierChoices"]);
         assert_eq!(with_tiers["referencedTiers"], json!([]));
+        assert_eq!(basic["tiers"].as_array().unwrap().len(), 50);
+        assert!(basic["tiers"][0]["etag"].is_string());
+        let token = with_tiers["nextTierPageToken"].as_str().unwrap();
+        let next = format!("view=BASIC&pageToken={token}");
+        let last = v5_json(get(TIER_READER, TIERS, &next).await, StatusCode::OK);
+        assert_eq!(last["tiers"].as_array().unwrap().len(), 1);
+        assert_eq!(last["tiers"][0]["name"], "COLD50");
+        assert!(last.get("nextPageToken").is_none());
+        assert_eq!(get(ROOT, TIERS, &next).await.0, StatusCode::BAD_REQUEST);
+        manager.write().await.tiers.remove("COLD50");
+        manager.read().await.save_tiering_config(env.ecstore.clone()).await.unwrap();
+        assert_eq!(get(TIER_READER, TIERS, &next).await.0, StatusCode::BAD_REQUEST);
 
         config.admin_v5_disabled_methods = vec!["ListTiers".into()];
         let reduced = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
