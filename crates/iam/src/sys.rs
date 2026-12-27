@@ -3673,7 +3673,7 @@ where
             match plugin {
                 PolicyPluginState::Ready(client) => {
                     if matches!(effective_args.action, Action::S3Action(_)) {
-                        return self.eval_opa_prepared(&effective_args).await;
+                        return self.eval_opa_prepared(&effective_args, None).await;
                     }
                     return Ok(client.is_allowed(&effective_args).await);
                 }

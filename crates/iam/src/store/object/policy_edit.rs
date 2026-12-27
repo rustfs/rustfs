@@ -27,13 +27,13 @@ pub(crate) struct Record {
 impl ObjectStore {
     pub(crate) async fn policy_record(&self, name: &str) -> Result<Record> {
         validate_iam_record_name(name)?;
-        read(self.api(), &get_policy_doc_path(name), &LoadMode::Locked.read_opts()).await
+        read(self.api(), &get_policy_doc_path(name)?, &LoadMode::Locked.read_opts()).await
     }
 
     pub(crate) async fn lock_policy(&self, name: &str) -> Result<PolicyEdit> {
         validate_iam_record_name(name)?;
         let api = self.api();
-        let path = get_policy_doc_path(name);
+        let path = get_policy_doc_path(name)?;
         let lock = api.new_ns_lock(Self::BUCKET_NAME, &path).await?;
         let guard = WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
             .await
