@@ -453,9 +453,7 @@ where
         let (bucket, prefix) = parse_s3_path(&path_str)
             .map_err(|e| Error::new(ErrorKind::PermanentFileNotAvailable, format!("{}: {}", "Invalid path", e)))?;
 
-        let prefix = prefix
-            .map(|p| if p.ends_with('/') { p } else { format!("{p}/") })
-            .unwrap_or_default();
+        let prefix = path::retain_slash(prefix.as_deref().unwrap_or_default());
         let mut list_input = ListObjectsV2Input::builder()
             .bucket(BucketName::new(bucket).map_err(|e| {
                 Error::new(ErrorKind::PermanentFileNotAvailable, format!("Failed to build ListObjectsV2Input: {e}"))
@@ -496,7 +494,7 @@ where
                 if name.is_empty() || name.contains('/') {
                     continue;
                 }
-                let filename = Path::new(name)
+                let path = Path::new(name)
                     .file_name()
                     .ok_or_else(|| Error::new(ErrorKind::PermanentFileNotAvailable, format!("Invalid filename: {:?}", obj.key)))
                     .map(PathBuf::from)?;
@@ -507,34 +505,28 @@ where
                     .and_then(|value| value.replace_nanosecond(obj.last_modified.subsec_nanos()).ok())
                     .map(std::time::SystemTime::from);
 
-                let metadata = FtpsMetadata {
-                    size,
-                    modified,
-                    is_dir: false,
-                };
                 fileinfos.push(Fileinfo {
-                    path: filename,
-                    metadata,
+                    path,
+                    metadata: FtpsMetadata {
+                        size,
+                        modified,
+                        is_dir: false,
+                    },
                 });
             }
 
-            // Add directories (common prefixes)
-            for prefix in output.common_prefixes {
-                let prefix_str = prefix.prefix;
-                let dir_name = Path::new(prefix_str.trim_end_matches('/'))
+            for CommonPrefix { prefix } in output.common_prefixes {
+                let path = Path::new(&prefix)
                     .file_name()
-                    .ok_or_else(|| Error::new(ErrorKind::PermanentFileNotAvailable, format!("Invalid directory: {prefix_str}")))
+                    .ok_or_else(|| Error::new(ErrorKind::PermanentFileNotAvailable, format!("Invalid directory: {prefix}")))
                     .map(PathBuf::from)?;
-
-                let metadata = FtpsMetadata {
-                    size: 0,
-                    modified: Some(std::time::SystemTime::now()),
-                    is_dir: true,
-                };
-
                 fileinfos.push(Fileinfo {
-                    path: dir_name,
-                    metadata,
+                    path,
+                    metadata: FtpsMetadata {
+                        size: 0,
+                        modified: Some(std::time::SystemTime::now()),
+                        is_dir: true,
+                    },
                 });
             }
 
@@ -1192,7 +1184,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::parse_s3_path;
+    use crate::ftps::server::FtpsUser;
     use rustfs_utils::path;
+
+    fn listing_user() -> FtpsUser {
+        use crate::common::session::{Protocol, test_session};
+
+        FtpsUser {
+            username: "protocol-user".into(),
+            name: None,
+            session_context: test_session(Protocol::Ftps),
+        }
+    }
 
     fn first_listing_page() -> rustfs_gateway_types::dto::ListObjectsV2Output {
         use rustfs_gateway_types::ObjectKey;
@@ -1216,17 +1219,12 @@ mod tests {
     async fn listing_authorizes_each_page_and_includes_directory_only_tail() {
         use crate::common::dummy_storage::DummyBackend;
         use crate::common::gateway::with_test_auth_override;
-        use crate::common::session::{Protocol, test_session};
         use rustfs_gateway_types::dto::{CommonPrefix, ListObjectsV2Output};
         use unftp_core::storage::StorageBackend as _;
 
         let backend = DummyBackend::new();
         let driver = super::FtpsDriver::new(backend.clone());
-        let user = super::super::server::FtpsUser {
-            username: "protocol-user".into(),
-            name: None,
-            session_context: test_session(Protocol::Ftps),
-        };
+        let user = listing_user();
         backend.queue_list_objects_v2_ok(first_listing_page());
         backend.queue_list_objects_v2_ok(ListObjectsV2Output {
             common_prefixes: vec![CommonPrefix {
@@ -1269,14 +1267,9 @@ mod tests {
     async fn listing_rejects_incomplete_results() {
         use crate::common::dummy_storage::{DummyBackend, DummyError};
         use crate::common::gateway::with_test_auth_override;
-        use crate::common::session::{Protocol, test_session};
         use unftp_core::storage::StorageBackend as _;
 
-        let user = super::super::server::FtpsUser {
-            username: "protocol-user".into(),
-            name: None,
-            session_context: test_session(Protocol::Ftps),
-        };
+        let user = listing_user();
         for tail in [
             Err(DummyError::Injected("second page failed".into())),
             Ok(first_listing_page()),
