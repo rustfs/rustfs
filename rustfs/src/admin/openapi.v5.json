@@ -275,14 +275,14 @@
     "/operations": {
       "get": {
         "operationId": "ListOperations",
-        "description": "List the caller's receipts and authorized rebalance generations after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests, backfill starts, bucket metadata imports, site service account rotations, tier operations, legacy metadata repairs, site membership and repairs, transition reconciliation, recovery retries, pool reloads, scanner resets, object data cache flushes, diagnostic reports and rebalances. Read other export receipts by name. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
+        "description": "List the caller's receipts and authorized rebalance generations after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests, backfill starts, bucket metadata imports, site service account rotations, tier operations, legacy metadata repairs, site membership and repairs, transition reconciliation, recovery retries, pool reloads, scanner resets, object data cache flushes, speed tests, diagnostic reports and rebalances. Read other export receipts by name. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
         "parameters": [
           {
             "name": "target",
             "in": "query",
             "schema": {
               "type": "string",
-              "pattern": "^(groups|buckets|siteReplication|transitionState|transitionTransactions|recoveryRecords|tiers|storage|scanner|objectDataCache|rebalance|diagnosticReports|legacyReplicaMetadata|bucketMetadataImports|buckets/[^/]+(/replication|/backfill)?)$"
+              "pattern": "^(groups|buckets|siteReplication|transitionState|transitionTransactions|recoveryRecords|tiers|storage|scanner|objectDataCache|speedTests|rebalance|diagnosticReports|legacyReplicaMetadata|bucketMetadataImports|buckets/[^/]+(/replication|/backfill)?)$"
             }
           },
           {
@@ -338,7 +338,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-iam-export|flush-object-data-cache|scanner-reset|reload-pools)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+              "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-iam-export|flush-object-data-cache|scanner-reset|reload-pools|speed-test)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
             }
           }
         ],
@@ -3729,6 +3729,50 @@
             "409": {
               "$ref": "#/components/responses/Error",
               "description": "A conflicting data movement, active maintenance window or different run generation prevented admission."
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/speedTests": {
+        "post": {
+          "operationId": "CreateSpeedTest",
+          "description": "Sample online drives or measure transfers to registered peers. Requires admin:OBDInfo. The duration limits sampling time. A NET observation shares admission with the legacy network probe and measures at most 1 MiB in total. Other kinds are not available. Read the operation to obtain the result.",
+          "parameters": [
+            {
+              "name": "requestId",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                "format": "uuid"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 4 KiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateSpeedTestRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "The operation receipt. Use the returned name for polling.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Operation"
+                  }
+                }
+              }
             },
             "default": {
               "$ref": "#/components/responses/Error"
@@ -10019,6 +10063,9 @@
                 "$ref": "#/components/schemas/ObjectDataCache"
               },
               {
+                "$ref": "#/components/schemas/SpeedTest"
+              },
+              {
                 "type": "object",
                 "additionalProperties": false
               }
@@ -11474,6 +11521,69 @@
               "type": "string",
               "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
               "format": "uuid"
+            }
+          }
+        },
+        "CreateSpeedTestRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "duration",
+            "concurrency"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "DRIVE",
+                "NET"
+              ]
+            },
+            "duration": {
+              "type": "string",
+              "pattern": "^(?:0|[1-9]|[12][0-9]|30)(?:\\.[0-9]{1,9})?s$",
+              "description": "Positive duration of at most 30 seconds, with up to nine fractional digits."
+            },
+            "concurrency": {
+              "type": "integer",
+              "const": 1
+            },
+            "target": {
+              "type": "string",
+              "pattern": "^peer-[1-9][0-9]*$",
+              "description": "NET only. Select a registered cluster peer by alias. Omit to sample all registered peers."
+            }
+          }
+        },
+        "SpeedTest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "kind"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^speedTests/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "DRIVE",
+                "NET"
+              ]
+            },
+            "duration": {
+              "type": "string",
+              "pattern": "^(?:0|[1-9]|[12][0-9]|30)(?:\\.[0-9]{1,9})?s$",
+              "description": "Positive duration of at most 30 seconds, with up to nine fractional digits."
+            },
+            "bytesPerSecond": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$",
+              "description": "Measured bytes per second. Omitted when the drive observation has no throughput sample."
             }
           }
         },

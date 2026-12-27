@@ -35,6 +35,7 @@ use super::{
     decommission_v5::{CancelDecommissionV5Handler, ClearDecommissionV5Handler, CreateDecommissionV5Handler},
     delete_residue_v5::{DiscardDeleteResidueV5Handler, GetDeleteResidueV5Handler, ListDeleteResiduesV5Handler},
     diagnostics::locks_v5::{ForceUnlockV5Handler, ListLocksV5Handler},
+    diagnostics::speed_v5::CreateSpeedTestV5Handler,
     diagnostics_v5::{GetObjectDataCacheV5Handler, GetProfilingStatusV5Handler, GetTlsDiagnosticsV5Handler},
     groups_v5::{
         CreateGroupV5Handler, GetGroupV5Handler, GroupMutationV5Handler, ListGroupsV5Handler,
@@ -744,6 +745,7 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/cluster:startRebalance",
         AdminOperation(&StartRebalanceV5Handler),
     )?;
+    router.insert(Method::POST, "/rustfs/admin/v5/speedTests", AdminOperation(&CreateSpeedTestV5Handler))?;
     router.insert(
         Method::POST,
         "/rustfs/admin/v5/diagnosticReports",
@@ -1407,6 +1409,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "CancelDecommission",
         "ClearDecommission",
         "StartRebalance",
+        "CreateSpeedTest",
         "CreateDiagnosticReport",
         "CreateHealJob",
         "GetHealJob",
@@ -1571,6 +1574,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "ResetScannerUsage"
                     | "ReloadPools"
                     | "StartRebalance"
+                    | "CreateSpeedTest"
                     | "CreateDiagnosticReport"
                     | "CreateIamExport"
                     | "BatchModifyGroupMembers"
@@ -1693,6 +1697,7 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "GetRebalance"
                     | "StartRebalance"
                     | "CancelOperation"
+                    | "CreateSpeedTest"
                     | "CreateDiagnosticReport"
                     | "GetArtifact"
                     | "DownloadArtifact"
@@ -1994,6 +1999,7 @@ mod tests {
             ("GetOperation", "StartRebalance", "GetRebalance"),
             ("CancelOperation", "StartRebalance", "GetRebalance"),
             ("GetRebalance", "StartRebalance", "CancelOperation"),
+            ("GetOperation", "CreateSpeedTest", "GetScanner"),
             ("GetOperation", "CreateDiagnosticReport", "GetArtifact"),
             ("GetArtifact", "CreateDiagnosticReport", "DownloadArtifact"),
             ("DownloadArtifact", "CreateDiagnosticReport", "GetArtifact"),

@@ -328,6 +328,7 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         REBALANCE,
         RouteRiskLevel::High,
     ),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/speedTests", HEALTH_INFO, RouteRiskLevel::High),
     admin(HttpMethod::Post, "/rustfs/admin/v5/diagnosticReports", HEALTH_INFO, RouteRiskLevel::High),
     admin(HttpMethod::Post, "/rustfs/admin/v5/healJobs", HEAL, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v5/healJobs/{job}", HEAL, RouteRiskLevel::Sensitive),

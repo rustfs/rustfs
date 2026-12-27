@@ -296,6 +296,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
             "/v5/decommissions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:clear",
         ),
         admin_route(Method::POST, "/v5/cluster:startRebalance"),
+        admin_route(Method::POST, "/v5/speedTests"),
         admin_route(Method::POST, "/v5/diagnosticReports"),
         admin_route(Method::POST, "/v5/healJobs"),
         admin_route_sample(Method::GET, "/v5/healJobs/{job}", "/v5/healJobs/b953f371-9337-485b-88e7-55ea90ba3143"),
