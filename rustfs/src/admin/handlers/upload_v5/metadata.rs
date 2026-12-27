@@ -4,10 +4,11 @@
 use super::*;
 use zeroize::Zeroizing;
 
-pub(in crate::admin::handlers) struct MetadataUploads(Caller);
+pub(in crate::admin::handlers) struct ArchiveUploads(Caller);
 
 pub(in crate::admin::handlers) struct Archive {
     pub revision: Uuid,
+    pub expires: OffsetDateTime,
     pub digest: String,
     pub body: Zeroizing<Vec<u8>>,
 }
@@ -19,7 +20,18 @@ pub(in crate::admin::handlers) fn parse_name(name: &str) -> S3Result<Uuid> {
         .ok_or_else(|| s3_error!(InvalidArgument, "expected a bucket metadata upload"))
 }
 
-impl MetadataUploads {
+pub(in crate::admin::handlers) fn parse_kms_name(name: &str) -> S3Result<Uuid> {
+    name.strip_prefix("uploads/")
+        .and_then(|value| value.strip_prefix(KMS_UPLOAD_PREFIX))
+        .and_then(canonical_id)
+        .ok_or_else(|| s3_error!(InvalidArgument, "expected a KMS restore upload"))
+}
+
+impl ArchiveUploads {
+    pub(in crate::admin::handlers) async fn kms_restore(req: &mut AdminRequest) -> S3Result<Self> {
+        Caller::authenticate(req, Purpose::KmsRestore).await.map(Self)
+    }
+
     pub(in crate::admin::handlers) async fn authenticate(req: &mut AdminRequest) -> S3Result<Self> {
         Caller::authenticate(req, Purpose::BucketMetadataImport).await.map(Self)
     }
@@ -42,7 +54,7 @@ impl MetadataUploads {
             self.store().clone(),
             &self.0.record(id),
             &StorageObjectOptions::default(),
-            MAX_BUCKET_METADATA_IMPORT_SIZE + 128 * 1024,
+            self.0.purpose.limit() + 128 * 1024,
         )
         .await
         .map_err(|_| unavailable())?;
@@ -73,6 +85,7 @@ impl MetadataUploads {
             }
             Ok(Archive {
                 revision: upload.revision,
+                expires: upload.expires,
                 digest: upload.binding.sha256,
                 body,
             })

@@ -131,6 +131,11 @@ impl Artifact {
 
     fn operation_value(&self, id: Uuid) -> S3Result<Value> {
         self.require_active()?;
+        let artifact = self.view(id)?;
+        let response = match &self.source {
+            Source::KmsBackup { backup } => backup.view(artifact),
+            _ => artifact,
+        };
         Ok(json!({
             "name": format!("operations/{}{id}",self.source.purpose().operation_prefix()),
             "done": true,
@@ -141,7 +146,7 @@ impl Artifact {
                 "cancelable": false,
                 "resultsAvailable": false,
             },
-            "response": self.view(id)?,
+            "response": response,
         }))
     }
 }
@@ -306,6 +311,29 @@ impl DiffExport {
     pub(super) async fn publish(self, req: &mut AdminRequest, bytes: Vec<u8>) -> S3Result<AdminResponse> {
         publish(&self.caller, req, self.id, self.source, bytes).await
     }
+}
+
+/// The caller serializes the snapshot under the KMS service guard. Only the
+/// immutable encrypted artifact is published, so it doubles as the receipt.
+pub(super) async fn export_kms_backup(
+    req: &mut AdminRequest,
+    id: Uuid,
+    requested: Option<&str>,
+    prepare: impl std::future::Future<Output = S3Result<(super::kms_backup::v5::Backup, Vec<u8>)>> + Send,
+) -> S3Result<AdminResponse> {
+    let caller = Caller::authenticate(req, Purpose::KmsBackup).await?;
+    if let Some(artifact) = caller.read(id).await? {
+        caller.reauthorize(req, &artifact.source).await?;
+        let Source::KmsBackup { backup } = &artifact.source else {
+            return Err(unavailable());
+        };
+        if !backup.matches(requested) {
+            return Err(request_id_reused());
+        }
+        return artifact.operation(id);
+    }
+    let (backup, body) = prepare.await?;
+    publish(&caller, req, id, Source::KmsBackup { backup }, body).await
 }
 
 pub(super) async fn read_export_operation(

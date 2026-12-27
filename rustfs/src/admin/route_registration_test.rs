@@ -463,6 +463,10 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::POST, "/v5/kmsKeys/{key}:rotate"),
         admin_route(Method::POST, "/v5/kmsKeys/{key}:destroy"),
         admin_route(Method::POST, "/v5/kmsKeys/{key}:generateDataKey"),
+        admin_route(Method::POST, "/v5/kmsBackups"),
+        admin_route(Method::POST, "/v5/kmsRestores:validate"),
+        admin_route(Method::POST, "/v5/kmsRestores"),
+        admin_route(Method::POST, "/v5/kmsRestores/{restore}:abort"),
         admin_route(Method::GET, "/v5/kms/backupStatus"),
         admin_route(Method::GET, "/v5/tlsCertificate"),
         admin_route(Method::GET, "/v5/gatewayKeyInventory"),
@@ -1654,6 +1658,40 @@ fn kms_service_control_stops_do_not_affect_independent_or_legacy_routes() {
                 !missing
             );
             assert!(router.contains_compatible_route(Method::POST, &format!("/rustfs/admin/v3/kms/{legacy}")));
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn disabling_kms_media_dependencies_keeps_original_backup_and_restore_routes() {
+    for disabled in [
+        "GetArtifact",
+        "DownloadArtifact",
+        "GetOperation",
+        "CreateUpload",
+        "WriteUpload",
+        "GetUpload",
+        "ValidateKmsRestore",
+        "AbortKmsRestore",
+    ] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).expect("disable one method");
+        let enabled = |path| router.contains_compatible_route(Method::POST, path);
+        assert_eq!(
+            enabled("/rustfs/admin/v5/kmsBackups"),
+            !matches!(disabled, "GetArtifact" | "DownloadArtifact" | "GetOperation")
+        );
+        assert_eq!(
+            enabled("/rustfs/admin/v5/kmsRestores"),
+            matches!(disabled, "GetArtifact" | "DownloadArtifact")
+        );
+        assert_eq!(
+            enabled("/rustfs/admin/v5/kmsRestores:validate"),
+            !matches!(disabled, "CreateUpload" | "WriteUpload" | "GetUpload" | "ValidateKmsRestore")
+        );
+        for path in ["backup", "restore", "restore/abort", "restore/dry-run"] {
+            assert!(enabled(&format!("/rustfs/admin/v3/kms/{path}")));
         }
     }
 }

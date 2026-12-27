@@ -20,7 +20,7 @@
     "/uploads": {
       "post": {
         "operationId": "CreateUpload",
-        "description": "Reserve an encrypted 15-minute upload for the caller. IAM_IMPORT uses target iamImports and admin:ImportIAM. BUCKET_METADATA_IMPORT uses target bucketMetadataImports and admin:ImportBucketMetadata. Reusing a request ID with another binding is a conflict.",
+        "description": "Reserve an encrypted 15-minute upload for the caller. IAM_IMPORT uses target iamImports and admin:ImportIAM. BUCKET_METADATA_IMPORT uses target bucketMetadataImports and admin:ImportBucketMetadata. KMS_RESTORE uses target kmsRestores, at most 64 MiB and global kms:Restore. Reusing a request ID with another binding is a conflict.",
         "parameters": [
           {
             "name": "requestId",
@@ -70,7 +70,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?:bucket-metadata-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              "pattern": "^(?:bucket-metadata-|kms-restore-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             }
           }
         ],
@@ -100,7 +100,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?:bucket-metadata-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              "pattern": "^(?:bucket-metadata-|kms-restore-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             }
           },
           {
@@ -148,7 +148,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?:bucket-metadata-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              "pattern": "^(?:bucket-metadata-|kms-restore-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             }
           }
         ],
@@ -208,7 +208,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-|diagnostic-report-|profile-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-|diagnostic-report-|profile-|kms-backup-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             }
           }
         ],
@@ -245,7 +245,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-|diagnostic-report-|profile-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              "pattern": "^(?:bucket-metadata-|recovery-record-|replication-diff-|diagnostic-report-|profile-|kms-backup-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             }
           }
         ],
@@ -338,7 +338,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|stop-profile|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-iam-export|flush-object-data-cache|scanner-reset|reload-pools|speed-test)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+              "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|stop-profile|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-kms-backup|create-kms-restore|create-iam-export|flush-object-data-cache|scanner-reset|reload-pools|speed-test)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
             }
           }
         ],
@@ -6106,6 +6106,168 @@
           }
         }
       },
+      "/kmsBackups": {
+        "post": {
+          "operationId": "CreateKmsBackup",
+          "description": "Requires global kms:Backup. Export a Local snapshot on one node with a separately configured backup KEK. The ZIP contains manifest.json and the original sealed payloads in manifest order, stored without ZIP compression. At most 4096 members, 4 MiB of manifest and 64 MiB total. A requestId identifies a single immutable publication.",
+          "parameters": [
+            {
+              "name": "requestId",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": false,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateKmsBackupRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "KmsBackup result with a 15-minute, owner-bound Artifact. Reads and downloads recheck kms:Backup.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Operation"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/kmsRestores:validate": {
+        "post": {
+          "operationId": "ValidateKmsRestore",
+          "description": "Requires global kms:Restore. Inspect a KMS_RESTORE upload without consuming it or changing the target. Requires a stopped Local service on one node and an empty target. The optional observedGeneration is a lower bound, defaulting to the snapshot generation.",
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidateKmsRestoreRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Issues or a plan bound to the original upload, snapshot, caller, deployment, service revision and target. Read the confirmed backup ID, generation and policy from changes.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Validation"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/kmsRestores": {
+        "post": {
+          "operationId": "CreateKmsRestore",
+          "description": "Requires global kms:Restore. Recheck the original preview and explicit confirmations before consuming the upload. Only RESTORE_INTO_EMPTY_TARGET is supported. A repeated requestId reads the original operation without reapplying its upload.",
+          "parameters": [
+            {
+              "name": "requestId",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateKmsRestoreRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "KmsRestore on success or PARTIAL with INCOMPLETE when the interrupted cutover can be aborted. FAILED has an error. Check GetOperation for unconfirmed outcomes.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Operation"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/kmsRestores/{restore}:abort": {
+        "post": {
+          "operationId": "AbortKmsRestore",
+          "description": "Requires global kms:Restore and the original owner. Confirm the configured Local key directory and current restore etag. Only matching interrupted cutovers with an inactive service can be rolled back. Read GetOperation again after a service revision change.",
+          "parameters": [
+            {
+              "name": "restore",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AbortKmsRestoreRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Canceled restore. Its operation records cancellation.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/KmsRestore"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
       "/kms:rekey": {
         "post": {
           "operationId": "RekeyKms",
@@ -10309,20 +10471,22 @@
             "type": "string",
             "enum": [
               "IAM_IMPORT",
-              "BUCKET_METADATA_IMPORT"
+              "BUCKET_METADATA_IMPORT",
+              "KMS_RESTORE"
             ]
           },
           "target": {
             "type": "string",
             "enum": [
               "iamImports",
-              "bucketMetadataImports"
+              "bucketMetadataImports",
+              "kmsRestores"
             ]
           },
           "sizeBytes": {
             "type": "string",
             "pattern": "^[1-9][0-9]*$",
-            "description": "Decimal byte length. At most 104857600 for bucket metadata and 10485760 otherwise."
+            "description": "Decimal byte length. At most 104857600 for bucket metadata, 67108864 for a KMS restore, and 10485760 for IAM."
           },
           "sha256": {
             "type": "string",
@@ -10349,6 +10513,16 @@
                 "const": "bucketMetadataImports"
               }
             }
+          },
+          {
+            "properties": {
+              "purpose": {
+                "const": "KMS_RESTORE"
+              },
+              "target": {
+                "const": "kmsRestores"
+              }
+            }
           }
         ]
       },
@@ -10373,20 +10547,22 @@
             "type": "string",
             "enum": [
               "IAM_IMPORT",
-              "BUCKET_METADATA_IMPORT"
+              "BUCKET_METADATA_IMPORT",
+              "KMS_RESTORE"
             ]
           },
           "target": {
             "type": "string",
             "enum": [
               "iamImports",
-              "bucketMetadataImports"
+              "bucketMetadataImports",
+              "kmsRestores"
             ]
           },
           "sizeBytes": {
             "type": "string",
             "pattern": "^[1-9][0-9]*$",
-            "description": "Decimal byte length. At most 104857600 for bucket metadata and 10485760 otherwise."
+            "description": "Decimal byte length. At most 104857600 for bucket metadata, 67108864 for a KMS restore, and 10485760 for IAM."
           },
           "sha256": {
             "type": "string",
@@ -10429,6 +10605,16 @@
                 "const": "bucketMetadataImports"
               }
             }
+          },
+          {
+            "properties": {
+              "purpose": {
+                "const": "KMS_RESTORE"
+              },
+              "target": {
+                "const": "kmsRestores"
+              }
+            }
           }
         ]
       },
@@ -10448,7 +10634,7 @@
           "sizeBytes": {
             "type": "string",
             "pattern": "^[1-9][0-9]*$",
-            "description": "Decimal byte length. At most 104857600 for bucket metadata and 10485760 otherwise."
+            "description": "Decimal byte length. At most 104857600 for bucket metadata, 67108864 for a KMS restore, and 10485760 for IAM."
           },
           "sha256": {
             "type": "string",
@@ -12900,6 +13086,12 @@
                 "$ref": "#/components/schemas/Rebalance"
               },
               {
+                "$ref": "#/components/schemas/KmsBackup"
+              },
+              {
+                "$ref": "#/components/schemas/KmsRestore"
+              },
+              {
                 "$ref": "#/components/schemas/RekeyStatus"
               },
               {
@@ -15113,6 +15305,151 @@
             "failedObjects": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "failedBytes": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "updateTime": {"type": "string", "format": "date-time"}
+          }
+        },
+        "CreateKmsBackupRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "backupId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"
+            }
+          }
+        },
+        "ValidateKmsRestoreRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "upload"
+          ],
+          "properties": {
+            "upload": {
+              "type": "string",
+              "pattern": "^uploads/kms-restore-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            },
+            "observedGeneration": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            }
+          }
+        },
+        "CreateKmsRestoreRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "upload",
+            "planId",
+            "observedGeneration",
+            "confirmBackupId",
+            "confirmConflictPolicy"
+          ],
+          "properties": {
+            "upload": {
+              "type": "string",
+              "pattern": "^uploads/kms-restore-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            },
+            "planId": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "observedGeneration": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            "confirmBackupId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"
+            },
+            "confirmConflictPolicy": {
+              "type": "string",
+              "enum": [
+                "RESTORE_INTO_EMPTY_TARGET"
+              ]
+            }
+          }
+        },
+        "AbortKmsRestoreRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "confirmTargetKeyDir",
+            "etag"
+          ],
+          "properties": {
+            "confirmTargetKeyDir": {
+              "type": "string",
+              "minLength": 1
+            },
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-f]{64}\"$"
+            },
+            "requestId": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        },
+        "KmsBackup": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "snapshotGeneration",
+            "deploymentIdentity",
+            "manifestDigest",
+            "artifactCount"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^kmsBackups/[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"
+            },
+            "snapshotGeneration": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            "deploymentIdentity": {
+              "type": "string",
+              "minLength": 1
+            },
+            "manifestDigest": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "artifactCount": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 1,
+              "maximum": 4095
+            },
+            "artifact": {
+              "$ref": "#/components/schemas/Artifact"
+            }
+          }
+        },
+        "KmsRestore": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "progress",
+            "etag"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^kmsRestores/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            },
+            "progress": {
+              "$ref": "#/components/schemas/Progress"
+            },
+            "etag": {
+              "type": "string",
+              "pattern": "^\"[0-9a-f]{64}\"$"
+            }
           }
         },
         "Kms": {

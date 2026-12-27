@@ -11658,6 +11658,7 @@ dependencies = [
  "rustfs-security-governance",
  "rustfs-utils",
  "rustify",
+ "same-file",
  "serde",
  "serde_ignored",
  "serde_json",

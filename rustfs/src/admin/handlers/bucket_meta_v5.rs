@@ -16,7 +16,7 @@ use super::operation_claims_v5::{caller_digest, credential_digest};
 use super::pagination_v5::parse_query;
 use super::upload_v5::{
     canonical_id,
-    metadata::{MetadataUploads, parse_name},
+    metadata::{ArchiveUploads as MetadataUploads, parse_name},
     request_id, request_id_reused,
 };
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};

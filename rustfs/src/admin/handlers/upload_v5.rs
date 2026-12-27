@@ -22,7 +22,7 @@ use crate::storage::storage_api::{
 use http::{StatusCode, header};
 use matchit::Params;
 use rustfs_config::{MAX_BUCKET_METADATA_IMPORT_SIZE, MAX_IAM_IMPORT_SIZE};
-use rustfs_policy::policy::action::{Action, AdminAction};
+use rustfs_policy::policy::action::{Action, AdminAction, KmsAction};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use rustfs_utils::http::metadata_compat::{get_str_ref, insert_str};
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,7 @@ const MAX_CREATE_BODY: usize = 16 * 1024;
 const UPLOAD_METADATA: &str = "admin-v5-upload";
 const UPLOAD_LIFETIME: Duration = Duration::minutes(15);
 const BUCKET_UPLOAD_PREFIX: &str = "bucket-metadata-";
+const KMS_UPLOAD_PREFIX: &str = "kms-restore-";
 
 pub(super) struct CreateUpload;
 pub(super) struct GetUpload;
@@ -50,6 +51,7 @@ pub(super) struct DeleteUpload;
 enum Purpose {
     IamImport,
     BucketMetadataImport,
+    KmsRestore,
 }
 
 impl Purpose {
@@ -57,20 +59,23 @@ impl Purpose {
         match self {
             Self::IamImport => "iamImports",
             Self::BucketMetadataImport => "bucketMetadataImports",
+            Self::KmsRestore => "kmsRestores",
         }
     }
 
     fn action(self) -> Action {
-        Action::AdminAction(match self {
-            Self::IamImport => AdminAction::ImportIAMAction,
-            Self::BucketMetadataImport => AdminAction::ImportBucketMetadataAction,
-        })
+        match self {
+            Self::IamImport => Action::AdminAction(AdminAction::ImportIAMAction),
+            Self::BucketMetadataImport => Action::AdminAction(AdminAction::ImportBucketMetadataAction),
+            Self::KmsRestore => Action::KmsAction(KmsAction::RestoreAction),
+        }
     }
 
     fn limit(self) -> usize {
         match self {
             Self::IamImport => MAX_IAM_IMPORT_SIZE,
             Self::BucketMetadataImport => MAX_BUCKET_METADATA_IMPORT_SIZE,
+            Self::KmsRestore => super::kms_backup::v5::MAX_ARCHIVE_BYTES,
         }
     }
 
@@ -78,6 +83,7 @@ impl Purpose {
         match self {
             Self::IamImport => format!("uploads/{id}"),
             Self::BucketMetadataImport => format!("uploads/{BUCKET_UPLOAD_PREFIX}{id}"),
+            Self::KmsRestore => format!("uploads/{KMS_UPLOAD_PREFIX}{id}"),
         }
     }
 }
@@ -213,9 +219,12 @@ async fn read_create_request(req: &mut AdminRequest) -> S3Result<(Option<Uuid>, 
 
 fn upload_id(params: &Params<'_, '_>) -> S3Result<(Purpose, Uuid)> {
     let raw = params.get("upload").ok_or_else(not_found)?;
-    let (purpose, raw) = match raw.strip_prefix(BUCKET_UPLOAD_PREFIX) {
-        Some(id) => (Purpose::BucketMetadataImport, id),
-        None => (Purpose::IamImport, raw),
+    let (purpose, raw) = if let Some(id) = raw.strip_prefix(BUCKET_UPLOAD_PREFIX) {
+        (Purpose::BucketMetadataImport, id)
+    } else if let Some(id) = raw.strip_prefix(KMS_UPLOAD_PREFIX) {
+        (Purpose::KmsRestore, id)
+    } else {
+        (Purpose::IamImport, raw)
     };
     Ok((purpose, canonical_id(raw).ok_or_else(not_found)?))
 }
@@ -412,10 +421,13 @@ impl Operation for CreateUpload {
         let store = authenticate_settings_request(&mut req).await?;
         let (request, binding) = read_create_request(&mut req).await?;
         let caller = Caller::authorize(&req, store, binding.purpose).await?;
-        if binding.purpose == Purpose::BucketMetadataImport
-            && !deployment_methods(&req, &caller.store)
-                .await
-                .contains(&"CreateBucketMetadataImport")
+        let required = match binding.purpose {
+            Purpose::IamImport => None,
+            Purpose::BucketMetadataImport => Some("CreateBucketMetadataImport"),
+            Purpose::KmsRestore => Some("ValidateKmsRestore"),
+        };
+        if let Some(method) = required
+            && !deployment_methods(&req, &caller.store).await.contains(&method)
         {
             return Err(unavailable());
         }
@@ -649,6 +661,30 @@ mod tests {
         assert_eq!(binding.purpose.name(id), format!("uploads/{id}"));
         assert_eq!(binding.purpose.action(), Action::AdminAction(AdminAction::ImportIAMAction));
         binding.size_bytes = (MAX_IAM_IMPORT_SIZE + 1).to_string();
+        assert!(binding.size().is_err());
+        binding.size_bytes = "1".into();
+        binding.target = "bucketMetadataImports".into();
+        assert!(binding.size().is_err());
+    }
+
+    #[test]
+    fn kms_restore_upload_requires_its_own_name_scope_and_size() {
+        let id = Uuid::new_v4();
+        let name = Purpose::KmsRestore.name(id);
+        assert_eq!(metadata::parse_kms_name(&name).ok(), Some(id));
+        assert!(metadata::parse_name(&name).is_err());
+        for purpose in [Purpose::IamImport, Purpose::BucketMetadataImport] {
+            assert!(metadata::parse_kms_name(&purpose.name(id)).is_err());
+        }
+        assert_eq!(Purpose::KmsRestore.action(), Action::KmsAction(KmsAction::RestoreAction));
+        let mut binding = Binding {
+            purpose: Purpose::KmsRestore,
+            target: "kmsRestores".into(),
+            size_bytes: Purpose::KmsRestore.limit().to_string(),
+            sha256: "a".repeat(64),
+        };
+        assert_eq!(binding.size().ok(), Some(64 * 1024 * 1024));
+        binding.size_bytes = (Purpose::KmsRestore.limit() + 1).to_string();
         assert!(binding.size().is_err());
         binding.size_bytes = "1".into();
         binding.target = "bucketMetadataImports".into();

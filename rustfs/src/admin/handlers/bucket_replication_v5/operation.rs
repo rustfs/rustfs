@@ -347,6 +347,9 @@ impl Operation for GetOperationV5Handler {
         if let Some(operation) = read_export_operation(&mut req, store.clone(), name).await? {
             return Ok(operation);
         }
+        if let Some(operation) = crate::admin::handlers::kms_backup::v5::read_operation(&req, &store, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
         if let Some(operation) = imports::get(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }

@@ -672,6 +672,20 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/kms/rekeyStatus", KMS_REKEY, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/kmsBackups", KMS_BACKUP, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/kmsRestores:validate",
+        KMS_RESTORE,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/kmsRestores", KMS_RESTORE, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/kmsRestores/{restore}:abort",
+        KMS_RESTORE,
+        RouteRiskLevel::High,
+    ),
     admin(HttpMethod::Post, "/rustfs/admin/v5/kms:rekey", KMS_REKEY, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v5/storage", STORAGE_INFO, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/healthReport", HEALTH_INFO, RouteRiskLevel::Sensitive),
@@ -3943,6 +3957,14 @@ mod tests {
         assert_action(HttpMethod::Get, "/rustfs/admin/v3/kms/keys/{key_id}", KMS_DESCRIBE_KEY);
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/kms/backup", KMS_BACKUP);
         assert_action(HttpMethod::Get, "/rustfs/admin/v3/kms/backup", KMS_BACKUP);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsBackups", KMS_BACKUP);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsBackups", KMS_RESTORE);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsRestores:validate", KMS_RESTORE);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsRestores:validate", KMS_BACKUP);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsRestores", KMS_RESTORE);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsRestores", KMS_BACKUP);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsRestores/{restore}:abort", KMS_RESTORE);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsRestores/{restore}:abort", KMS_BACKUP);
         assert_action(HttpMethod::Get, "/rustfs/admin/v5/kms/backupStatus", KMS_BACKUP);
         assert_action(HttpMethod::Get, "/rustfs/admin/v5/kms/config", KMS_CONFIGURE);
         assert_not_action(HttpMethod::Get, "/rustfs/admin/v5/kms/config", KMS_SERVICE_CONTROL);

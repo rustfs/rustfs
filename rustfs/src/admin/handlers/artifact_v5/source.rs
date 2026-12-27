@@ -17,15 +17,17 @@ pub(super) enum Purpose {
     BucketMetadata,
     RecoveryRecord,
     ReplicationDiff,
+    KmsBackup,
 }
 
 impl Purpose {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Profile,
         Self::DiagnosticReport,
         Self::BucketMetadata,
         Self::RecoveryRecord,
         Self::ReplicationDiff,
+        Self::KmsBackup,
         Self::Iam,
     ];
 
@@ -37,6 +39,7 @@ impl Purpose {
             Self::BucketMetadata => "bucket-metadata-",
             Self::RecoveryRecord => "recovery-record-",
             Self::ReplicationDiff => "replication-diff-",
+            Self::KmsBackup => "kms-backup-",
         }
     }
 
@@ -48,6 +51,7 @@ impl Purpose {
             Self::BucketMetadata => "create-bucket-metadata-export-",
             Self::RecoveryRecord => "export-recovery-record-",
             Self::ReplicationDiff => "create-replication-diff-",
+            Self::KmsBackup => "create-kms-backup-",
         }
     }
 
@@ -74,13 +78,14 @@ impl Purpose {
             Self::BucketMetadata => "bucketMetadataExports",
             Self::RecoveryRecord => "recoveryRecords",
             Self::ReplicationDiff => "replicationDiffs",
+            Self::KmsBackup => "kmsBackups",
         }
     }
 
     pub(super) fn media_type(self) -> &'static str {
         match self {
             Self::DiagnosticReport | Self::Profile => "application/json",
-            Self::Iam | Self::BucketMetadata => "application/zip",
+            Self::Iam | Self::BucketMetadata | Self::KmsBackup => "application/zip",
             Self::RecoveryRecord | Self::ReplicationDiff => "application/json",
         }
     }
@@ -93,6 +98,7 @@ impl Purpose {
             Self::BucketMetadata => "attachment; filename=bucket-meta.zip",
             Self::RecoveryRecord => "attachment; filename=recovery-record.json",
             Self::ReplicationDiff => "attachment; filename=replication-diff.json",
+            Self::KmsBackup => "attachment; filename=kms-backup.zip",
         }
     }
 
@@ -104,6 +110,7 @@ impl Purpose {
             Self::BucketMetadata => "admin-v5-bucket-metadata-export",
             Self::RecoveryRecord => "admin-v5-recovery-record-export",
             Self::ReplicationDiff => "admin-v5-replication-diff",
+            Self::KmsBackup => "admin-v5-kms-backup",
         }
     }
 
@@ -122,12 +129,13 @@ impl Purpose {
             Self::Iam | Self::RecoveryRecord => MAX_IAM_IMPORT_SIZE,
             Self::BucketMetadata => MAX_BUCKET_METADATA_IMPORT_SIZE,
             Self::ReplicationDiff => 64 * 1024 * 1024,
+            Self::KmsBackup => super::super::kms_backup::v5::MAX_ARCHIVE_BYTES,
         }
     }
 
     pub(super) fn sealed_limit(self) -> usize {
         self.limit()
-            + if matches!(self, Self::BucketMetadata | Self::ReplicationDiff) {
+            + if matches!(self, Self::BucketMetadata | Self::ReplicationDiff | Self::KmsBackup) {
                 128 * 1024
             } else {
                 16 * 1024
@@ -140,13 +148,14 @@ impl Purpose {
 
     pub(super) async fn authorize_key(self, req: &AdminRequest, bucket: &str, key: &str) -> S3Result<()> {
         let action = match self {
-            Self::DiagnosticReport => AdminAction::HealthInfoAdminAction,
-            Self::Profile => AdminAction::ProfilingAdminAction,
-            Self::Iam => AdminAction::ExportIAMAction,
-            Self::ReplicationDiff if !bucket.is_empty() => AdminAction::ReplicationDiff,
-            Self::BucketMetadata if !bucket.is_empty() => AdminAction::ExportBucketMetadataAction,
+            Self::DiagnosticReport => Action::AdminAction(AdminAction::HealthInfoAdminAction),
+            Self::Profile => Action::AdminAction(AdminAction::ProfilingAdminAction),
+            Self::Iam => Action::AdminAction(AdminAction::ExportIAMAction),
+            Self::ReplicationDiff if !bucket.is_empty() => Action::AdminAction(AdminAction::ReplicationDiff),
+            Self::BucketMetadata if !bucket.is_empty() => Action::AdminAction(AdminAction::ExportBucketMetadataAction),
             Self::BucketMetadata | Self::ReplicationDiff => return Err(s3_error!(AccessDenied)),
-            Self::RecoveryRecord => AdminAction::SetTierAction,
+            Self::RecoveryRecord => Action::AdminAction(AdminAction::SetTierAction),
+            Self::KmsBackup => Action::KmsAction(rustfs_policy::policy::action::KmsAction::BackupAction),
         };
         let info = req.req_info().ok_or_else(|| s3_error!(AccessDenied))?;
         let cred = info.cred.as_ref().ok_or_else(|| s3_error!(AccessDenied))?;
@@ -154,7 +163,7 @@ impl Purpose {
             req.envelope(),
             cred,
             info.is_owner && cred.session_token.is_empty() && !cred.is_service_account(),
-            vec![Action::AdminAction(action)],
+            vec![action],
             AdminResourceScope::bucket_object(bucket, key),
         )
         .await
@@ -181,6 +190,9 @@ pub(super) enum Source {
     RecoveryRecord {
         observation: [u8; 32],
     },
+    KmsBackup {
+        backup: super::super::kms_backup::v5::Backup,
+    },
     ReplicationDiff {
         bucket: String,
         prefix: String,
@@ -204,11 +216,17 @@ impl Source {
             Self::BucketMetadata { .. } => Purpose::BucketMetadata,
             Self::RecoveryRecord { .. } => Purpose::RecoveryRecord,
             Self::ReplicationDiff { .. } => Purpose::ReplicationDiff,
+            Self::KmsBackup { .. } => Purpose::KmsBackup,
         }
     }
 
     pub(super) fn validate(&self, purpose: Purpose) -> S3Result<()> {
         if self.purpose() != purpose || matches!(self,Self::DiagnosticReport{report} if !report.valid()) {
+            return Err(unavailable());
+        }
+        if let Self::KmsBackup { backup } = self
+            && !backup.valid()
+        {
             return Err(unavailable());
         }
         if let Self::Profile { deployment, profile } = self
@@ -268,6 +286,11 @@ impl Source {
     }
 
     pub(super) async fn authorize_buckets(&self, req: &AdminRequest, store: &Arc<ECStore>) -> S3Result<()> {
+        if let Self::KmsBackup { backup } = self
+            && backup.deployment != store.id
+        {
+            return Err(not_found());
+        }
         if let Self::Profile { deployment, .. } = self
             && *deployment != store.id
         {

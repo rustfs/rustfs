@@ -72,6 +72,7 @@ use super::{
         CancelIntegrityJobV5Handler, CreateIntegrityJobV5Handler, GetBucketIntegrityInventoryV5Handler, GetIntegrityJobV5Handler,
         GetIntegrityReadinessV5Handler, PauseIntegrityJobV5Handler, ResumeIntegrityJobV5Handler,
     },
+    kms_backup::v5::KmsBackupV5Handler,
     kms_v5::{
         CreateKmsKeyV5Handler, GetKmsBackupStatusV5Handler, GetKmsConfigV5Handler, GetKmsKeyV5Handler, GetKmsStatusV5Handler,
         GetKmsV5Handler, KeyLifecycleV5Handler, KmsMetadataV5Handler, KmsServiceV5Handler, ListKmsKeysV5Handler,
@@ -1175,6 +1176,18 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/kms/rekeyStatus",
         AdminOperation(&GetKmsRekeyStatusV5Handler),
     )?;
+    router.insert(Method::POST, "/rustfs/admin/v5/kmsBackups", AdminOperation(&KmsBackupV5Handler::Backup))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kmsRestores:validate",
+        AdminOperation(&KmsBackupV5Handler::Validate),
+    )?;
+    router.insert(Method::POST, "/rustfs/admin/v5/kmsRestores", AdminOperation(&KmsBackupV5Handler::Restore))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kmsRestores/{restore}:abort",
+        AdminOperation(&KmsBackupV5Handler::Abort),
+    )?;
     router.insert(Method::POST, "/rustfs/admin/v5/kms:rekey", AdminOperation(&RekeyKmsV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/storage", AdminOperation(&GetStorageV5Handler))?;
     router.insert(
@@ -1904,6 +1917,10 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "RotateKmsKey",
         "DestroyKmsKey",
         "GenerateDataKey",
+        "CreateKmsBackup",
+        "ValidateKmsRestore",
+        "CreateKmsRestore",
+        "AbortKmsRestore",
         "GetKmsBackupStatus",
         "GetGatewayKeyInventory",
         "GetTlsCertificate",
@@ -2081,6 +2098,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "RekeyKms"
             ) || !disabled.iter().any(|disabled| disabled == "GetOperation")
         })
+        .filter(|name| !super::kms_backup::v5::dependency_disabled(name, disabled))
         .filter(|name| {
             *name != "RekeyKms"
                 || !disabled
@@ -2342,6 +2360,7 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
         if !super::kms_v5::rotation_available(req) {
             methods.retain(|method| *method != "RotateKmsKey");
         }
+        super::kms_backup::v5::retain_methods(req, &mut methods);
         super::kms_v5::retain_one_shot_methods(req, &mut methods);
         if !super::kms_v5::rekey_available(req) {
             methods.retain(|method| *method != "RekeyKms");
@@ -2621,6 +2640,34 @@ mod tests {
             );
             assert_eq!(local_methods(&["GetOperation".into()]).contains(&method), method != "ReloadKms");
             assert!(local_methods(&["GetKmsConfig".into()]).contains(&method));
+        }
+    }
+
+    #[test]
+    fn kms_recovery_is_local_and_requires_its_media_and_receipt_routes() {
+        for (method, dependencies) in [
+            ("CreateKmsBackup", &["GetOperation", "GetArtifact", "DownloadArtifact"][..]),
+            ("ValidateKmsRestore", &["CreateUpload", "WriteUpload", "GetUpload"][..]),
+            (
+                "CreateKmsRestore",
+                &[
+                    "CreateUpload",
+                    "WriteUpload",
+                    "GetUpload",
+                    "GetOperation",
+                    "ValidateKmsRestore",
+                    "AbortKmsRestore",
+                ][..],
+            ),
+            ("AbortKmsRestore", &["GetOperation"][..]),
+        ] {
+            assert!(local_methods(&[]).contains(&method));
+            assert!(!cluster_methods(&[]).contains(&method));
+            assert!(!local_methods(&[method.into()]).contains(&method));
+            for dependency in dependencies {
+                assert!(!local_methods(&[(*dependency).into()]).contains(&method));
+            }
+            assert!(local_methods(&["GetKmsKey".into()]).contains(&method));
         }
     }
 

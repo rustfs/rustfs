@@ -1067,6 +1067,11 @@ impl<T> S3Router<T> {
         {
             disabled.push("CreateObjectDeletion".into());
         }
+        for method in super::handlers::kms_backup::v5::METHODS {
+            if super::handlers::kms_backup::v5::dependency_disabled(method, methods) {
+                disabled.push(method.into());
+            }
+        }
         // These conditional writes require their corresponding revision read.
         // Match discovery even for a caller holding a previously read etag.
         for (read, update) in [
