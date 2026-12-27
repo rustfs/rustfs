@@ -3,6 +3,8 @@
 
 //! Read-only target lists. The optional module state has its own authorization.
 
+pub(super) mod subscriptions;
+
 use super::pagination_v5::{DirectoryPage, parse_query};
 pub(super) use super::target_directory_v5::TargetChoice;
 use super::target_directory_v5::{Target, audit_targets, notification_targets};

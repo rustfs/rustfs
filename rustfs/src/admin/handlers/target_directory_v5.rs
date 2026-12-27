@@ -80,7 +80,7 @@ enum View {
 }
 
 pub(super) async fn audit_targets(req: &AdminRequest, app: &AppContext) -> S3Result<BTreeMap<String, Target>> {
-    let config = read_config(req, app).await?;
+    let (config, _) = read_config(req, app).await?;
     project(View::Audit, config, std::env::vars_os())
 }
 
@@ -89,13 +89,36 @@ pub(super) async fn notification_targets(
     app: &AppContext,
     arn_only: bool,
 ) -> S3Result<BTreeMap<String, Target>> {
-    let config = read_config(req, app).await?;
-    let region = app.region().get().or_else(|| req.region()?.parse().ok());
-    let mut rows = project(View::Notification { region }, config, std::env::vars_os())?;
+    let (mut rows, _) = notification_directory(req, app).await?;
     if arn_only {
         retain_registered(&mut rows, app.notify().registered_targets().await)?;
     }
     Ok(rows)
+}
+
+async fn notification_directory(
+    req: &AdminRequest,
+    app: &AppContext,
+) -> S3Result<(BTreeMap<String, Target>, Option<uuid::Uuid>)> {
+    let (config, generation) = read_config(req, app).await?;
+    let region = app.region().get().or_else(|| req.region()?.parse().ok());
+    Ok((project(View::Notification { region }, config, std::env::vars_os())?, generation))
+}
+
+/// A disabled or unreachable destination can still own subscriptions.
+pub(super) async fn subscription_target(
+    req: &AdminRequest,
+    app: &AppContext,
+    key: &str,
+) -> S3Result<(String, Option<uuid::Uuid>)> {
+    let Some((kind, id)) = key.split_once(':') else { return Err(s3_error!(InvalidArgument)) };
+    if !valid_id(kind) || !valid_id(id) {
+        return Err(s3_error!(InvalidArgument));
+    }
+    let (mut directory, generation) = notification_directory(req, app).await?;
+    let target = directory.remove(key).ok_or_else(|| s3_error!(NoSuchKey))?;
+    let arn = target.arn.ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    Ok((arn, generation))
 }
 
 fn retain_registered(rows: &mut BTreeMap<String, Target>, active: Option<Vec<TargetID>>) -> S3Result<()> {
@@ -127,7 +150,7 @@ pub(super) async fn validate_notification_binding(req: &AdminRequest, app: &AppC
     Ok(())
 }
 
-async fn read_config(req: &AdminRequest, app: &AppContext) -> S3Result<Config> {
+async fn read_config(req: &AdminRequest, app: &AppContext) -> S3Result<(Config, Option<uuid::Uuid>)> {
     // A missing object means environment-only configuration. The older
     // read-without-migration helper can initialize a missing object on a GET.
     let persisted = read_optional_admin_server_config(app.object_store())
@@ -136,7 +159,9 @@ async fn read_config(req: &AdminRequest, app: &AppContext) -> S3Result<Config> {
     if !app_context_from_envelope(req.envelope()).is_some_and(|current| std::ptr::eq(current.as_ref(), app)) {
         return Err(s3_error!(ServiceUnavailable));
     }
-    Ok(persisted.map(|snapshot| snapshot.config).unwrap_or_default())
+    Ok(persisted
+        .map(|snapshot| (snapshot.config, snapshot.generation))
+        .unwrap_or_default())
 }
 
 fn safe_enable(value: &str) -> &'static str {

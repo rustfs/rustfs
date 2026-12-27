@@ -62,7 +62,7 @@ struct RemoveRequest {
     etag: String,
 }
 
-fn revision(row: &BucketMetadata) -> String {
+pub(super) fn revision(row: &BucketMetadata) -> String {
     let name = format!("buckets/{}/notifications", row.name);
     let mut digest = Sha256::new();
     digest.update(name.as_bytes());
