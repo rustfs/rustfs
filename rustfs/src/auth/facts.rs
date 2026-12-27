@@ -722,7 +722,24 @@ pub(crate) fn base_conditions(principal: &AuthzPrincipal<'_>, facts: &AuthzFacts
         {
             continue;
         }
-        args.insert(name.to_owned(), header_values(headers, name));
+        let mut values = header_values(headers, name);
+        if name == rustfs_sse::BUCKET_KEY_HEADER {
+            // S3 accepts any ASCII case for this boolean header and publishes the
+            // lowercase spelling, so conditions must evaluate the same canonical value.
+            for value in &mut values {
+                if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false") {
+                    value.make_ascii_lowercase();
+                }
+            }
+        }
+        if name == "x-amz-server-side-encryption-aws-kms-key-id" {
+            // Storage authorizes and records the key id reduced by
+            // `requested_sse_kms_key_id`; conditions must evaluate that same key id.
+            for value in &mut values {
+                *value = rustfs_sse::requested_sse_kms_key_id(std::mem::take(value));
+            }
+        }
+        args.insert(name.to_owned(), values);
     }
 
     args
