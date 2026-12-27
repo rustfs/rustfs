@@ -92,8 +92,9 @@ async fn flush_replay_preserves_original_node_and_checks_current_stats_authority
     assert!(
         matches!(row.scope(Some(key.clone())).await.unwrap(), Scope::Object(bucket, object) if bucket == "alpha" && object == "private+key")
     );
-    let mut rebound: Receipt = serde_json::from_slice(&serde_json::to_vec(&row).unwrap()).unwrap();
-    rebound.digest[0] ^= 1;
+    let mut changed = serde_json::to_value(&row).unwrap();
+    changed["digest"][0] = json!(changed["digest"][0].as_u64().unwrap() ^ 1);
+    let rebound: Receipt = serde_json::from_value(changed).unwrap();
     assert!(rebound.scope(Some(key)).await.is_err());
     let now = OffsetDateTime::now_utc();
     assert_eq!(row.render(true, now).unwrap()["metadata"]["state"], "RUNNING");
