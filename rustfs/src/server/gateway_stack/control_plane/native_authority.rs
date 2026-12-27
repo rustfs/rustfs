@@ -86,6 +86,9 @@ pub(super) async fn authorize(
             | ops::get_v5_buckets_by_bucket_usage::NAME
             | ops::get_v5_cluster::NAME
             | ops::get_v5_cluster_snapshot::NAME
+            | ops::get_v5_config_revisions::NAME
+            | ops::get_v5_config_schemas_by_schema::NAME
+            | ops::get_v5_config_sections_by_section::NAME
             | ops::get_v5_data_usage::NAME
             | ops::get_v5_decommissions::NAME
             | ops::get_v5_delete_residues::NAME
@@ -175,6 +178,7 @@ pub(super) async fn authorize(
             | ops::patch_v5_buckets_by_bucket_quota::NAME
             | ops::patch_v5_buckets_by_bucket_replication_targets_by_target::NAME
             | ops::patch_v5_buckets_by_bucket_settings::NAME
+            | ops::patch_v5_config_sections_by_section::NAME
             | ops::patch_v5_kms_config::NAME
             | ops::patch_v5_module_switches::NAME
             | ops::patch_v5_notification_targets_by_target::NAME
@@ -221,6 +225,7 @@ pub(super) async fn authorize(
             | ops::post_v5_buckets_migrate_quota_protocol::NAME
             | ops::post_v5_buckets_provision::NAME
             | ops::post_v5_cluster_start_rebalance::NAME
+            | ops::post_v5_config_sections_by_section_reset::NAME
             | ops::post_v5_decommissions::NAME
             | ops::post_v5_decommissions_by_decommission_cancel::NAME
             | ops::post_v5_decommissions_by_decommission_clear::NAME
@@ -291,8 +296,10 @@ pub(super) async fn authorize(
             | ops::post_v5_transition_state_reconcile::NAME
             | ops::post_v5_transition_transactions_by_transaction_reconcile::NAME
             | ops::post_v5_uploads::NAME
+            | ops::post_v5_users::NAME
             | ops::post_v5_users_by_user_disable::NAME
             | ops::post_v5_users_by_user_enable::NAME
+            | ops::post_v5_users_by_user_reset_secret::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::NAME
             | ops::put_media_v5_uploads_by_upload::NAME
@@ -487,6 +494,15 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         // the native vector actions to the live index and bucket incarnation.
         ops::get_v5_cluster::NAME => Some((ops::get_v5_cluster::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_cluster_snapshot::NAME => Some((ops::get_v5_cluster_snapshot::AUTH, None)),
+        ops::get_v5_config_revisions::NAME => {
+            Some((ops::get_v5_config_revisions::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
+        }
+        ops::get_v5_config_schemas_by_schema::NAME => {
+            Some((ops::get_v5_config_schemas_by_schema::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
+        }
+        ops::get_v5_config_sections_by_section::NAME => {
+            Some((ops::get_v5_config_sections_by_section::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
+        }
         ops::get_v5_data_usage::NAME => Some((ops::get_v5_data_usage::AUTH, None)),
         ops::get_v5_decommissions::NAME => Some((ops::get_v5_decommissions::AUTH, None)),
         ops::get_v5_delete_residues::NAME => Some((ops::get_v5_delete_residues::AUTH, Some(AdminAction::HealAdminAction))),
@@ -650,6 +666,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::patch_v5_audit_targets_by_target::NAME => {
             Some((ops::patch_v5_audit_targets_by_target::AUTH, Some(AdminAction::SetBucketTargetAction)))
         }
+        ops::patch_v5_config_sections_by_section::NAME => {
+            Some((ops::patch_v5_config_sections_by_section::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
+        }
         ops::patch_v5_kms_config::NAME => Some((ops::patch_v5_kms_config::AUTH, None)),
         ops::patch_v5_module_switches::NAME => {
             Some((ops::patch_v5_module_switches::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
@@ -689,6 +708,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_cluster_start_rebalance::NAME => {
             Some((ops::post_v5_cluster_start_rebalance::AUTH, Some(AdminAction::RebalanceAdminAction)))
         }
+        ops::post_v5_config_sections_by_section_reset::NAME => Some((
+            ops::post_v5_config_sections_by_section_reset::AUTH,
+            Some(AdminAction::ConfigUpdateAdminAction),
+        )),
         ops::post_v5_decommissions::NAME => Some((ops::post_v5_decommissions::AUTH, Some(AdminAction::DecommissionAdminAction))),
         ops::post_v5_decommissions_by_decommission_cancel::NAME => Some((
             ops::post_v5_decommissions_by_decommission_cancel::AUTH,
@@ -879,11 +902,15 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some(AdminAction::SetTierAction),
         )),
         ops::post_v5_uploads::NAME => Some((ops::post_v5_uploads::AUTH, None)),
+        ops::post_v5_users::NAME => Some((ops::post_v5_users::AUTH, Some(AdminAction::CreateUserAdminAction))),
         ops::post_v5_users_by_user_disable::NAME => {
             Some((ops::post_v5_users_by_user_disable::AUTH, Some(AdminAction::DisableUserAdminAction)))
         }
         ops::post_v5_users_by_user_enable::NAME => {
             Some((ops::post_v5_users_by_user_enable::AUTH, Some(AdminAction::EnableUserAdminAction)))
+        }
+        ops::post_v5_users_by_user_reset_secret::NAME => {
+            Some((ops::post_v5_users_by_user_reset_secret::AUTH, Some(AdminAction::CreateUserAdminAction)))
         }
         ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME => Some((
             ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::AUTH,
@@ -1774,6 +1801,41 @@ mod tests {
         assert_eq!(status::AUTH.actions(), &["admin:SiteReplicationInfo"]);
         for (name, auth, expected) in [
             (background::NAME, background::AUTH, Some(AdminAction::HealAdminAction)),
+            (
+                ops::get_v5_config_sections_by_section::NAME,
+                ops::get_v5_config_sections_by_section::AUTH,
+                Some(AdminAction::ConfigUpdateAdminAction),
+            ),
+            (
+                ops::get_v5_config_schemas_by_schema::NAME,
+                ops::get_v5_config_schemas_by_schema::AUTH,
+                Some(AdminAction::ConfigUpdateAdminAction),
+            ),
+            (
+                ops::get_v5_config_revisions::NAME,
+                ops::get_v5_config_revisions::AUTH,
+                Some(AdminAction::ConfigUpdateAdminAction),
+            ),
+            (
+                ops::patch_v5_config_sections_by_section::NAME,
+                ops::patch_v5_config_sections_by_section::AUTH,
+                Some(AdminAction::ConfigUpdateAdminAction),
+            ),
+            (
+                ops::post_v5_config_sections_by_section_reset::NAME,
+                ops::post_v5_config_sections_by_section_reset::AUTH,
+                Some(AdminAction::ConfigUpdateAdminAction),
+            ),
+            (
+                ops::post_v5_users::NAME,
+                ops::post_v5_users::AUTH,
+                Some(AdminAction::CreateUserAdminAction),
+            ),
+            (
+                ops::post_v5_users_by_user_reset_secret::NAME,
+                ops::post_v5_users_by_user_reset_secret::AUTH,
+                Some(AdminAction::CreateUserAdminAction),
+            ),
             (
                 ops::post_v5_audit_targets::NAME,
                 ops::post_v5_audit_targets::AUTH,

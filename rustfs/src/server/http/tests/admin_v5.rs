@@ -1044,6 +1044,9 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "SearchPolicyBindings",
             "GetStorageUnits",
             "GetModuleSwitches",
+            "GetConfigSection",
+            "GetConfigSchema",
+            "ListConfigRevisions",
             "ListExtensions",
             "ListExtensionInstances",
             "ListPlugins",
@@ -1243,8 +1246,21 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "UpdateNotificationTarget",
             "DeleteNotificationTarget",
             "DeletePluginInstance",
+            "UpdateConfigSection",
+            "ResetConfigSection",
+            "CreateAuditTarget",
+            "UpdateAuditTarget",
+            "DeleteAuditTarget",
+            "CreateNotificationTarget",
+            "UpdateNotificationTarget",
+            "DeleteNotificationTarget",
         ];
-        let policy_methods = [
+        let iam_methods = [
+            "CreateUser",
+            "ResetUserSecret",
+            "EnableUser",
+            "DisableUser",
+            "DeleteUser",
             "CreatePolicy",
             "UpdatePolicy",
             "DeletePolicy",
@@ -1253,7 +1269,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "ReplacePolicyBindings",
         ];
         // The fixture has no active site replication.
-        for method in settings_methods.into_iter().chain(policy_methods) {
+        for method in settings_methods.into_iter().chain(iam_methods) {
             assert_eq!(methods.iter().any(|m| m == method), settings_write, "{method}");
         }
         let profile_methods = ["CreateProfile", "StopProfile"];
@@ -1282,7 +1298,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             methods.len(),
             expected_methods.len()
                 + usize::from(namespace_locks)
-                + (settings_methods.len() + policy_methods.len()) * usize::from(settings_write)
+                + (settings_methods.len() + iam_methods.len()) * usize::from(settings_write)
                 + profile_methods.len() * usize::from(sampling)
                 + lock_methods.len() * usize::from(local_locks)
                 + engine_methods.len() * usize::from(cfg!(feature = "bucket-engines"))
