@@ -34,6 +34,7 @@ use super::{
     bucket_usage_v5::GetBucketUsageV5Handler,
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
     config_admin::reads_v5::{GetConfigSchemaV5Handler, GetConfigSectionV5Handler, ListConfigRevisionsV5Handler},
+    config_admin::writes_v5::{ResetConfigSectionV5Handler, UpdateConfigSectionV5Handler},
     decommission_v5::{CancelDecommissionV5Handler, ClearDecommissionV5Handler, CreateDecommissionV5Handler},
     delete_residue_v5::{DiscardDeleteResidueV5Handler, GetDeleteResidueV5Handler, ListDeleteResiduesV5Handler},
     diagnostics::locks_v5::{ForceUnlockV5Handler, ListLocksV5Handler},
@@ -699,6 +700,16 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::GET,
         "/rustfs/admin/v5/configSections/{section}",
         AdminOperation(&GetConfigSectionV5Handler),
+    )?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/configSections/{section}",
+        AdminOperation(&UpdateConfigSectionV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/configSections/{section}:reset",
+        AdminOperation(&ResetConfigSectionV5Handler),
     )?;
     router.insert(
         Method::GET,
@@ -1608,6 +1619,8 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "DetachPolicies",
         "ReplacePolicyBindings",
         "GetConfigSection",
+        "UpdateConfigSection",
+        "ResetConfigSection",
         "GetConfigSchema",
         "ListConfigRevisions",
         "GetStorageUnits",
@@ -1918,6 +1931,12 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
             !matches!(*name, "UpdateNotificationTarget" | "DeleteNotificationTarget")
                 || !disabled.iter().any(|method| method == "ListNotificationTargets")
         })
+        .filter(|name| {
+            !matches!(*name, "UpdateConfigSection" | "ResetConfigSection")
+                || !disabled
+                    .iter()
+                    .any(|method| matches!(method.as_str(), "GetConfigSection" | "GetConfigSchema"))
+        })
         .filter(|name| *name != "UpdateStorageUnits" || !disabled.iter().any(|method| method == "GetStorageUnits"))
         .filter(|name| *name != "UpdateModuleSwitches" || !disabled.iter().any(|method| method == "GetModuleSwitches"))
         .filter(|name| *name != "ForceUnlock" || !disabled.iter().any(|method| method == "ListLocks"))
@@ -2070,6 +2089,8 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                 !matches!(
                     *method,
                     "UpdateStorageUnits"
+                        | "UpdateConfigSection"
+                        | "ResetConfigSection"
                         | "UpdateModuleSwitches"
                         | "CreatePluginInstance"
                         | "UpdatePluginInstance"
@@ -2306,6 +2327,18 @@ mod tests {
             for read in reads {
                 assert!(local_methods(&[]).contains(&read));
                 assert_eq!(common.contains(&read), read != disabled);
+            }
+        }
+    }
+
+    #[test]
+    fn section_edits_require_both_reads_and_a_local_deployment() {
+        for method in ["UpdateConfigSection", "ResetConfigSection"] {
+            assert!(local_methods(&[]).contains(&method));
+            assert!(local_methods(&["ListConfigRevisions".to_owned()]).contains(&method));
+            assert!(!cluster_methods(&[]).contains(&method));
+            for dependency in ["GetConfigSection", "GetConfigSchema", method] {
+                assert!(!local_methods(&[dependency.to_owned()]).contains(&method));
             }
         }
     }

@@ -135,6 +135,16 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::POST, "/v5/account:beginMfaChallenge"),
         admin_route(Method::POST, "/v5/account:checkPermissions"),
         admin_route_sample(Method::GET, "/v5/configSections/{section}", "/v5/configSections/notify_webhook:primary"),
+        admin_route_sample(
+            Method::PATCH,
+            "/v5/configSections/{section}",
+            "/v5/configSections/identity_openid:primary",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/configSections/{section}:reset",
+            "/v5/configSections/identity_openid:primary:reset",
+        ),
         admin_route_sample(Method::GET, "/v5/configSchemas/{schema}", "/v5/configSchemas/scanner"),
         admin_route(Method::GET, "/v5/configRevisions"),
         admin_route(Method::GET, "/v5/storageUnits"),
@@ -1584,6 +1594,35 @@ fn v5_openapi_matches_registered_methods_and_paths() {
     router.disable_v5_methods(&["GetAccessKey".into()]).unwrap();
     assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/accessKeys/example"));
     assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v3/info-access-key"));
+}
+
+#[test]
+#[serial]
+fn section_writes_follow_disabled_schema_and_revision_reads() {
+    let section = "/rustfs/admin/v5/configSections/scanner";
+    let reset = "/rustfs/admin/v5/configSections/scanner:reset";
+    for disabled in [
+        "GetConfigSection",
+        "GetConfigSchema",
+        "UpdateConfigSection",
+        "ResetConfigSection",
+        "ListConfigRevisions",
+    ] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).unwrap();
+        let readable = !matches!(disabled, "GetConfigSection" | "GetConfigSchema");
+        assert_eq!(router.contains_compatible_route(Method::GET, section), disabled != "GetConfigSection");
+        assert_eq!(
+            router.contains_compatible_route(Method::PATCH, section),
+            readable && disabled != "UpdateConfigSection"
+        );
+        assert_eq!(
+            router.contains_compatible_route(Method::POST, reset),
+            readable && disabled != "ResetConfigSection"
+        );
+        assert!(router.contains_compatible_route(Method::PUT, "/rustfs/admin/v3/set-config-kv"));
+        assert!(router.contains_compatible_route(Method::DELETE, "/rustfs/admin/v3/del-config-kv"));
+    }
 }
 
 #[test]

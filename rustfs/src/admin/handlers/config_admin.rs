@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub(super) mod reads_v5;
+pub(super) mod writes_v5;
 
 use crate::admin::auth::authorize_admin_envelope;
 use crate::admin::handlers::supervise_admin_mutation;

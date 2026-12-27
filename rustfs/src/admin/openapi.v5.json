@@ -472,6 +472,27 @@
       }
     },
     "/configSections/{section}": {
+      "patch": {
+        "operationId": "UpdateConfigSection",
+        "description": "Requires admin:ConfigUpdate and, for actual OpenID changes, admin:ManageOpenIDConfig. Requires GetConfigSection and GetConfigSchema on a single node with namespace locks. Only scanner, heal, storage_class, s3vectors_maintenance and existing identity_openid sections are writable. Comments are read-only. Use the dedicated target operations for notifications and audit. Update only explicit values and write-only secrets. Omitted keys are unchanged. When changing a provider discovery URL, supply the credential for the new endpoint or explicitly clear the previous secret first. A stale etag returns 409 ETAG_MISMATCH. Reuse a requestId only for the identical request. If persistence or application is uncertain, reread the section before submitting a different change.",
+        "parameters": [
+          { "name": "section", "in": "path", "required": true, "description": "Existing writable subsystem or named OpenID provider in one path segment.", "schema": { "type": "string", "pattern": "^(scanner|heal|storage_class|s3vectors_maintenance|identity_openid(:[^/]+)?)$" } },
+          { "name": "updateMask", "in": "query", "required": true, "description": "Comma-separated paths, one per supplied key, such as values.speed or secrets.client_secret. No wildcard, duplicates or undeclared fields.", "schema": { "type": "string", "minLength": 1 } },
+          { "name": "requestId", "in": "query", "required": false, "schema": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UpdateConfigSectionRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "The persisted, redacted section. No acknowledgement of cluster-wide application is implied.",
+            "headers": { "X-RustFS-Config-Applied": { "description": "Only present for a confirmed dynamic reload.", "schema": { "type": "string", "enum": ["true"] } } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConfigSection" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      },
       "get": {
         "operationId": "GetConfigSection",
         "description": "Requires admin:ConfigUpdate. Read one stored configuration section with registered defaults. Environment overrides are excluded. Sensitive values and credential-bearing URLs are never returned.",
@@ -487,10 +508,31 @@
         }
       }
     },
+    "/configSections/{section}:reset": {
+      "post": {
+        "operationId": "ResetConfigSection",
+        "description": "Requires admin:ConfigUpdate and, for actual OpenID changes, admin:ManageOpenIDConfig. Requires GetConfigSection and GetConfigSchema on a single node with namespace locks. Only scanner, heal, storage_class, s3vectors_maintenance and existing identity_openid sections are writable. Comments are read-only. Use the dedicated target operations for notifications and audit. Reset only named keys to their registered defaults. An empty or omitted selection is invalid. A stale etag returns 409 ETAG_MISMATCH. Reuse a requestId only for the identical request. If persistence or application is uncertain, reread the section before submitting a different change.",
+        "parameters": [
+          { "name": "section", "in": "path", "required": true, "description": "Existing writable subsystem or named OpenID provider in one path segment.", "schema": { "type": "string", "pattern": "^(scanner|heal|storage_class|s3vectors_maintenance|identity_openid(:[^/]+)?)$" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ResetConfigSectionRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "The persisted, redacted section. No acknowledgement of cluster-wide application is implied.",
+            "headers": { "X-RustFS-Config-Applied": { "description": "Only present for a confirmed dynamic reload.", "schema": { "type": "string", "enum": ["true"] } } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConfigSection" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/configSchemas/{schema}": {
       "get": {
         "operationId": "GetConfigSchema",
-        "description": "Requires admin:ConfigUpdate. Read the registered keys and application mode of a subsystem without loading its settings.",
+        "description": "Requires admin:ConfigUpdate. Read the registered keys and application mode of a subsystem without loading its settings. Schema availability does not grant write access. Only scanner, heal, storage_class, s3vectors_maintenance and identity_openid are eligible for generic edits. Comment metadata is read-only. Notification and audit changes use dedicated target operations.",
         "parameters": [
           { "name": "schema", "in": "path", "required": true, "description": "Registered subsystem, for example scanner or notify_webhook.", "schema": { "type": "string", "minLength": 1 } }
         ],
@@ -10028,6 +10070,28 @@
           "values": { "type": "object", "description": "Public configuration values in their stored string representation.", "additionalProperties": { "type": "string" } },
           "secretKeys": { "type": "array", "description": "Names of withheld nonempty settings. An absent secret is never replaced by a placeholder.", "uniqueItems": true, "items": { "type": "string" } },
           "etag": { "type": "string", "pattern": "^\"[0-9a-f]{64}\"$" }
+        }
+      },
+      "UpdateConfigSectionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "etag"],
+        "anyOf": [{ "required": ["values"] }, { "required": ["secrets"] }],
+        "properties": {
+          "name": { "type": "string", "pattern": "^configSections/[^/]+$" },
+          "etag": { "type": "string", "pattern": "^\"[0-9a-f]{64}\"$" },
+          "values": { "type": "object", "minProperties": 1, "additionalProperties": { "type": "string", "minLength": 1 } },
+          "secrets": { "type": "object", "writeOnly": true, "description": "Sensitive keys only. Empty values and redaction markers are invalid. Use reset for an explicit clear.", "minProperties": 1, "additionalProperties": { "type": "string", "minLength": 1 } }
+        }
+      },
+      "ResetConfigSectionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["etag", "keys"],
+        "properties": {
+          "etag": { "type": "string", "pattern": "^\"[0-9a-f]{64}\"$" },
+          "keys": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+          "requestId": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" }
         }
       },
       "ConfigField": {

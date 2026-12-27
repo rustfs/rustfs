@@ -194,6 +194,18 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         CONFIG_UPDATE,
         RouteRiskLevel::High,
     ),
+    admin(
+        HttpMethod::Patch,
+        "/rustfs/admin/v5/configSections/{section}",
+        CONFIG_UPDATE,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/configSections/{section}:reset",
+        CONFIG_UPDATE,
+        RouteRiskLevel::High,
+    ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/configRevisions", CONFIG_UPDATE, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v5/extensions", SERVER_INFO, RouteRiskLevel::Sensitive),
     admin(
@@ -3754,6 +3766,8 @@ mod tests {
             assert_action(HttpMethod::Get, path, CONFIG_UPDATE);
             assert_not_action(HttpMethod::Get, path, SERVER_INFO);
         }
+        assert_action(HttpMethod::Patch, "/rustfs/admin/v5/configSections/{section}", CONFIG_UPDATE);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/configSections/{section}:reset", CONFIG_UPDATE);
         assert_action(HttpMethod::Patch, "/rustfs/admin/v5/storageUnits", CONFIG_UPDATE);
         assert_not_action(HttpMethod::Patch, "/rustfs/admin/v5/storageUnits", SERVER_INFO);
     }

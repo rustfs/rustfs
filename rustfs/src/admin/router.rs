@@ -1070,6 +1070,10 @@ impl<T> S3Router<T> {
         // These conditional writes require their corresponding revision read.
         // Match discovery even for a caller holding a previously read etag.
         for (read, update) in [
+            ("GetConfigSection", "UpdateConfigSection"),
+            ("GetConfigSection", "ResetConfigSection"),
+            ("GetConfigSchema", "UpdateConfigSection"),
+            ("GetConfigSchema", "ResetConfigSection"),
             ("GetStorageUnits", "UpdateStorageUnits"),
             ("GetModuleSwitches", "UpdateModuleSwitches"),
         ] {

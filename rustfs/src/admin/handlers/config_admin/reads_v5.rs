@@ -26,13 +26,13 @@ pub(in crate::admin::handlers) use history::ListConfigRevisionsV5Handler;
 pub(in crate::admin::handlers) struct GetConfigSectionV5Handler;
 pub(in crate::admin::handlers) struct GetConfigSchemaV5Handler;
 
-fn invalid() -> S3Error {
+pub(super) fn invalid() -> S3Error {
     s3_error!(InvalidArgument, "invalid configuration selector")
 }
-fn unavailable() -> S3Error {
+pub(super) fn unavailable() -> S3Error {
     s3_error!(ServiceUnavailable, "configuration unavailable")
 }
-fn missing() -> S3Error {
+pub(super) fn missing() -> S3Error {
     s3_error!(NoSuchKey, "configuration resource not found")
 }
 
@@ -51,30 +51,39 @@ async fn authorize(req: &AdminRequest, list: bool) -> S3Result<Arc<AppContext>> 
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Field {
-    key: String,
+pub(super) struct Field {
+    pub(super) key: String,
     #[serde(rename = "type")]
-    kind: &'static str,
-    sensitive: bool,
+    pub(super) kind: &'static str,
+    pub(super) sensitive: bool,
     restart_required: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    choices: Option<Vec<&'static str>>,
+    pub(super) choices: Option<Vec<&'static str>>,
+}
+
+impl Field {
+    pub(super) fn is_public_value(&self, value: &str) -> bool {
+        // Legacy KV entries can contain malformed URLs. A parse failure must
+        // not turn embedded userinfo or a query string into a public setting.
+        let private_url = (matches!(self.kind, "url" | "uri") || value.contains("://")) && value.contains(['@', '?', '#']);
+        !private_url && public_value(value)
+    }
 }
 
 #[derive(Serialize)]
-struct Schema {
+pub(super) struct Schema {
     name: String,
-    fields: Vec<Field>,
+    pub(super) fields: Vec<Field>,
 }
 
-fn defaults() -> S3Result<&'static HashMap<String, KVS>> {
+pub(super) fn defaults() -> S3Result<&'static HashMap<String, KVS>> {
     if DEFAULT_KVS.get().is_none() {
         init_admin_config_defaults();
     }
     DEFAULT_KVS.get().ok_or_else(unavailable)
 }
 
-fn schema(subsystem: &str) -> S3Result<Schema> {
+pub(super) fn schema(subsystem: &str) -> S3Result<Schema> {
     let kvs = defaults()?.get(subsystem).ok_or_else(missing)?;
     let help = lookup_help_subsystem(subsystem);
     let target = config_target_spec(subsystem);
@@ -121,7 +130,7 @@ fn schema(subsystem: &str) -> S3Result<Schema> {
     })
 }
 
-fn selector(id: &str) -> S3Result<(&str, &str)> {
+pub(super) fn selector(id: &str) -> S3Result<(&str, &str)> {
     let Some((subsystem, target)) = id.split_once(':') else {
         return valid_id(id).then_some((id, DEFAULT_DELIMITER)).ok_or_else(invalid);
     };
@@ -138,14 +147,14 @@ fn selector(id: &str) -> S3Result<(&str, &str)> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Section<'a> {
+pub(super) struct Section<'a> {
     name: String,
     values: BTreeMap<&'a str, &'a str>,
     secret_keys: Vec<&'a str>,
-    etag: String,
+    pub(super) etag: String,
 }
 
-fn section<'a>(
+pub(super) fn section<'a>(
     id: &str,
     kvs: &'a KVS,
     schema: &Schema,
@@ -177,10 +186,7 @@ fn section<'a>(
         mac.update(&[u8::from(kv.hidden_if_empty)]);
         let Ok(index) = schema.fields.binary_search_by(|f| f.key.as_str().cmp(name)) else { continue };
         let field = &schema.fields[index];
-        // Legacy KV entries can contain malformed URLs. A parse failure must
-        // not turn embedded userinfo or a query string into a public setting.
-        let private_url = (matches!(field.kind, "url" | "uri") || kv.value.contains("://")) && kv.value.contains(['@', '?', '#']);
-        if field.sensitive || kv.hidden_if_empty || private_url || !public_value(&kv.value) {
+        if field.sensitive || kv.hidden_if_empty || !field.is_public_value(&kv.value) {
             if !kv.value.trim().is_empty() {
                 secret_keys.push(name);
             }
