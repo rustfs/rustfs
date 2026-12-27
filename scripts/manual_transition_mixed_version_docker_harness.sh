@@ -473,6 +473,14 @@ wait_cluster_ready() {
   done
 }
 
+wait_old_node_ready() {
+  local index="$1" tag="$2"
+  wait_http_ok "$(hot_endpoint "$index")/health/ready" "${tag}-ready" || return 1
+  if [[ "$OLD_ADMIN_MODE" == dedicated ]]; then
+    wait_http_ok "$(hot_admin_endpoint "$index")/health/ready" "${tag}-admin-ready" || return 1
+  fi
+}
+
 create_bucket() {
   local endpoint="$1"
   local bucket="$2"
@@ -656,9 +664,11 @@ capture_old_node_readback() {
     node2_mode=dedicated
   fi
   curl_hot GET "$(hot_admin_endpoint 1 "$OLD_ADMIN_MODE")/rustfs/admin/v3/ilm/transition/jobs/${job_id}" \
+    --max-time "$WAIT_TIMEOUT_SECS" \
     -o "${OUT_DIR}/old-node-status.response" \
     -w "%{http_code}\n" >"${OUT_DIR}/old-node-status.http_code" || true
   curl_hot GET "$(hot_admin_endpoint 2 "$node2_mode")/rustfs/admin/v3/ilm/transition/jobs/${job_id}" \
+    --max-time "$WAIT_TIMEOUT_SECS" \
     -o "${OUT_DIR}/rollback-node2-status.response" \
     -w "%{http_code}\n" >"${OUT_DIR}/rollback-node2-status.http_code" || true
 }
@@ -667,6 +677,7 @@ head_probe() {
   local key
   key="$(head -n 1 "${OUT_DIR}/object-keys.txt")"
   curl_hot HEAD "$(hot_endpoint 3)/${JOB_BUCKET}/${key}" \
+    --head --max-time "$WAIT_TIMEOUT_SECS" \
     -D "${OUT_DIR}/head-object.headers" \
     -o /dev/null \
     -w "%{http_code}\n" >"${OUT_DIR}/head-object.http_code" || true
@@ -843,6 +854,7 @@ main() {
     return 1
   fi
   parse_positive_int "--object-count" "$OBJECT_COUNT"
+  parse_positive_int "WAIT_TIMEOUT_SECS" "$WAIT_TIMEOUT_SECS"
   validate_rollback_phase
   validate_old_node_phase
   require_cmd docker
@@ -874,11 +886,7 @@ main() {
   seed_objects
   if [[ "$OLD_NODE_PHASE" == "before-job" ]]; then
     replace_hot_node_with_old_image 1 before-job-old
-    wait_http_ok "$(hot_endpoint 1)/health" "node1-old-live" || true
-    wait_http_ok "$(hot_endpoint 1)/health/ready" "node1-old-ready" || true
-    if [[ "$OLD_ADMIN_MODE" == dedicated ]]; then
-      wait_http_ok "$(hot_admin_endpoint 1)/health/ready" "node1-old-admin-ready" || true
-    fi
+    wait_old_node_ready 1 node1-old
   fi
   # Keep probe objects ineligible during lifecycle setup and initial PUT.
   tag_objects_for_transition
@@ -889,7 +897,9 @@ main() {
     poll_terminal_status "$(cat "${OUT_DIR}/job-id.txt")" || true
     if [[ "$ROLLBACK_PHASE" == "after-terminal" ]]; then
       replace_hot_node_with_old_image 2 rollback-old
-      wait_http_ok "$(hot_endpoint 2)/health" "rollback-node2-live" || true
+    fi
+    if [[ "$ROLLBACK_PHASE" != none ]]; then
+      wait_old_node_ready 2 rollback-node2
     fi
     capture_old_node_readback "$(cat "${OUT_DIR}/job-id.txt")"
     head_probe
