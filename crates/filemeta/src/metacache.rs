@@ -150,6 +150,14 @@ impl MetaCacheEntry {
         !self.metadata.is_empty() && self.name.ends_with(SLASH_SEPARATOR)
     }
 
+    /// Whether the key is deleted although its newest version is an object: `current`, what
+    /// [`Self::to_fileinfo`] returns, is a delete marker, and the versions above it only wait for a
+    /// replication target to confirm their purge. [`Self::is_latest_delete_marker`] looks at the
+    /// newest version alone and does not see that.
+    pub fn is_deleted_below_purge(&self, current: &FileInfo) -> bool {
+        current.deleted && !self.clone().is_latest_delete_marker()
+    }
+
     pub fn is_latest_delete_marker(&mut self) -> bool {
         if let Some(cached) = &self.cached {
             return cached
@@ -3780,6 +3788,51 @@ mod tests {
         );
     }
 
+    /// The client deleted the key, wrote it again and removed that version by its id. Until the last site has confirmed
+    /// the removal the version stays on disk above the delete marker.
+    #[test]
+    fn a_key_deleted_below_a_pending_purge_is_recognised() {
+        let write = |fm: &mut FileMeta, seconds: i64, deleted: bool| {
+            let mut fi = if deleted {
+                FileInfo::default()
+            } else {
+                FileInfo::new("object", 2, 2)
+            };
+            fi.name = "object".to_string();
+            fi.version_id = Some(Uuid::from_u128(seconds as u128));
+            fi.mod_time = OffsetDateTime::from_unix_timestamp(1_700_000_000 + seconds).ok();
+            fi.deleted = deleted;
+            fm.add_version(fi).unwrap();
+        };
+        let entry = |fm: &FileMeta| MetaCacheEntry {
+            name: "object".to_string(),
+            metadata: fm.marshal_msg().unwrap(),
+            ..Default::default()
+        };
+        let mut fm = FileMeta::new();
+        write(&mut fm, 1, false);
+        write(&mut fm, 2, true);
+        let deleted = entry(&fm);
+        assert!(!deleted.is_deleted_below_purge(&deleted.to_fileinfo("bucket").unwrap()));
+
+        write(&mut fm, 3, false);
+        fm.delete_version(&FileInfo {
+            name: "object".to_string(),
+            version_id: Some(Uuid::from_u128(3)),
+            mark_deleted: true,
+            replication_state_internal: Some(crate::ReplicationState {
+                version_purge_status_internal: Some("target=PENDING;".to_string()),
+                purge_targets: crate::version_purge_statuses_map("target=PENDING;"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let purging = entry(&fm);
+        assert!(!purging.clone().is_latest_delete_marker());
+        assert!(purging.is_deleted_below_purge(&purging.to_fileinfo("bucket").unwrap()));
+    }
+
     #[test]
     fn is_latest_delete_marker_covers_cached_indexed_and_corrupt_envelopes() {
         let now = OffsetDateTime::from_unix_timestamp(1_705_312_300).expect("valid timestamp");
@@ -3898,7 +3951,10 @@ mod tests {
             .expect("scanner version decode");
         assert_eq!(scanned.free_versions.len(), 1);
         assert_eq!(scanned.versions.len(), 1);
-        assert!(!scanned.versions[0].is_latest, "free record occupies the original first position");
+        assert!(
+            scanned.versions[0].is_latest,
+            "a cleanup record is not a version, so lifecycle must not take the object below it for a noncurrent one"
+        );
         assert!(!entry.clone().is_latest_delete_marker(), "cleanup record is not a visible delete marker");
         let listed = entry.to_fileinfo("bucket").expect("LIST version decode");
         assert_eq!(listed.version_id, object.version_id);

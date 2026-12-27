@@ -1053,7 +1053,7 @@ fn listed_object_infos_chunk(
                 continue;
             }
         };
-        if !fi.version_purge_status().is_empty() {
+        if !fi.version_purge_status().is_empty() || entry.is_deleted_below_purge(&fi) {
             continue;
         }
         let versioned = versioning.is_some_and(|config| config.versioned(&entry.name));

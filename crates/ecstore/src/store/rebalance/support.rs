@@ -305,7 +305,7 @@ pub(super) fn resolve_latest_object_info_candidates(
 }
 
 pub(in crate::store) fn resolve_latest_object_info_candidates_with_pool_state(
-    candidates: Vec<LatestObjectInfoCandidate>,
+    mut candidates: Vec<LatestObjectInfoCandidate>,
     suspended_pools: &[bool],
     bucket: &str,
     object: &str,
@@ -337,6 +337,26 @@ pub(in crate::store) fn resolve_latest_object_info_candidates_with_pool_state(
             && !is_err_version_not_found(err)
         {
             return Err(err.clone());
+        }
+    }
+
+    // A version that only waits to be purged from a replication target is gone for clients. The current
+    // version is then the newest one that is left, which can lie in another pool. A copy of the purged
+    // version itself has the same time and is not such a version: the two conflict below.
+    let is_purged = |candidate: &LatestObjectInfoCandidate| {
+        candidate
+            .info
+            .as_ref()
+            .is_some_and(|info| !info.version_purge_status.is_empty())
+    };
+    if opts.version_id.is_none() {
+        let left = candidates
+            .iter()
+            .filter(|candidate| !is_purged(candidate))
+            .filter_map(latest_candidate_mod_time)
+            .max();
+        if left.is_some() {
+            candidates.retain(|candidate| !is_purged(candidate) || latest_candidate_mod_time(candidate) == left);
         }
     }
 

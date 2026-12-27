@@ -3244,7 +3244,10 @@ impl ObjectInfo {
                     }
                 };
 
-                if fi.as_ref().is_some_and(|fi| !fi.version_purge_status().is_empty()) {
+                if fi
+                    .as_ref()
+                    .is_some_and(|fi| !fi.version_purge_status().is_empty() || entry.is_deleted_below_purge(fi))
+                {
                     continue;
                 }
 

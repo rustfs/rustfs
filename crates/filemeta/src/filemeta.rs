@@ -1431,6 +1431,8 @@ impl FileMeta {
         let mut found = false;
         let mut found_free_version = None;
         let mut found_fi: Option<Result<FileInfo>> = None;
+        // The newest version that is deleted here and still has to be deleted on a replication target.
+        let mut purged_fi: Option<FileInfo> = None;
 
         for item in versions {
             let (header, ver_meta) = item?;
@@ -1479,13 +1481,12 @@ impl FileMeta {
                 continue;
             }
 
-            found = true;
             let succ_mod_time = match successor.take() {
                 Some(time) => time.decode()?,
                 None => None,
             };
 
-            found_fi = Some(
+            let decoded =
                 FileMetaVersion::decode_fileinfo_from_slice(ver_meta, volume, path, opts.all_parts, opts.include_part_checksums)
                     .and_then(|mut fi| {
                         fi.is_latest = is_latest;
@@ -1505,8 +1506,20 @@ impl FileMeta {
                         }
 
                         Ok(fi)
-                    }),
-            );
+                    });
+            if requested_version.is_none() && decoded.as_ref().is_ok_and(|fi| !fi.version_purge_status().is_empty()) {
+                // For the client this version is gone. The one below it is current again.
+                purged_fi = purged_fi.or(decoded.ok());
+                continue;
+            }
+            found = true;
+            found_fi = Some(decoded);
+        }
+
+        if !found && let Some(mut fi) = purged_fi {
+            // Nothing else is left. The caller answers for the deleted version.
+            fi.num_versions = non_free_versions;
+            return Ok(fi);
         }
 
         if !found {
@@ -1609,15 +1622,21 @@ impl FileMeta {
 
     fn finalize_file_info_versions(mut versions: Vec<FileInfo>, volume: &str, path: &str) -> FileInfoVersions {
         let num = versions.len();
+        // A version whose removal only waits for a replication target or for tier cleanup is gone
+        // for clients. It must not make the version below it look superseded: lifecycle would
+        // expire that one as noncurrent although it is the current version.
+        let removed = |fi: &FileInfo| fi.version_purge_status().is_pending() || fi.tier_free_version();
+        let latest = versions.iter().position(|fi| !removed(fi)).unwrap_or(0);
         let mut prev_mod_time = None;
         for (i, fi) in versions.iter_mut().enumerate() {
-            if i == 0 {
-                fi.is_latest = true;
-            } else {
+            fi.is_latest = i == latest;
+            if i > 0 {
                 fi.successor_mod_time = prev_mod_time;
             }
             fi.num_versions = num;
-            prev_mod_time = fi.mod_time;
+            if i == latest || !removed(fi) {
+                prev_mod_time = fi.mod_time;
+            }
         }
 
         if versions.is_empty() {
@@ -4131,6 +4150,68 @@ mod test {
             fm.versions.is_empty(),
             "delete-marker version purge should remove the local marker instead of rewriting purge metadata onto it"
         );
+    }
+
+    /// The version below one that is being purged is the current version. Lifecycle ranks by these
+    /// fields, so calling it noncurrent would expire the only version that clients still see.
+    #[test]
+    fn a_pending_version_purge_does_not_make_the_version_below_it_noncurrent() {
+        let base = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let ids: Vec<_> = (0..3).map(|_| Uuid::new_v4()).collect();
+        let mut fm = FileMeta::new();
+        for (i, id) in ids.iter().enumerate() {
+            let mut fi = FileInfo::new("object", 2, 2);
+            fi.version_id = Some(*id);
+            fi.mod_time = Some(base + time::Duration::seconds(i as i64));
+            fm.add_version(fi).unwrap();
+        }
+        let purge = |fm: &mut FileMeta, id: Uuid| {
+            fm.delete_version(&FileInfo {
+                name: "object".to_string(),
+                version_id: Some(id),
+                mark_deleted: true,
+                replication_state_internal: Some(ReplicationState {
+                    version_purge_status_internal: Some("target=PENDING;".to_string()),
+                    purge_targets: version_purge_statuses_map("target=PENDING;"),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        };
+        let ranks = |fm: &FileMeta| -> Vec<_> {
+            let versions = fm.get_file_info_versions("bucket", "object", false).unwrap().versions;
+            versions
+                .iter()
+                .map(|fi| {
+                    (
+                        fi.version_id.unwrap(),
+                        fi.is_latest,
+                        fi.successor_mod_time.map(|time| (time - base).whole_seconds()),
+                    )
+                })
+                .collect()
+        };
+
+        // The version a read without a version id gets, also from the raw buffer.
+        let current = |fm: &FileMeta| {
+            let fi = fm.into_fileinfo("bucket", "object", "", false, false, true).unwrap();
+            (fi.version_id.unwrap(), fi.version_purge_status().is_empty(), fi.is_latest)
+        };
+
+        // The newest is being purged: the second is current, and the oldest was superseded by it.
+        purge(&mut fm, ids[2]);
+        assert_eq!(current(&fm), (ids[1], true, true));
+        assert_eq!(ranks(&fm), [(ids[2], false, None), (ids[1], true, None), (ids[0], false, Some(1))]);
+        // With only one left it is current, whatever lies above it.
+        purge(&mut fm, ids[1]);
+        assert_eq!(ranks(&fm), [(ids[2], false, None), (ids[1], false, None), (ids[0], true, None)]);
+        assert_eq!(current(&fm), (ids[0], true, true));
+        // Nothing is left: the key keeps one latest version.
+        purge(&mut fm, ids[0]);
+        assert_eq!(current(&fm), (ids[2], false, true));
+        assert_eq!(ranks(&fm).iter().filter(|(_, latest, _)| *latest).count(), 1);
+        assert!(ranks(&fm)[0].1);
     }
 
     /// Regression for rustfs/backlog#2340: a version purge that still awaits

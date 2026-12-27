@@ -162,7 +162,8 @@ impl Evaluator {
                     _ => {}
                 }
 
-                if !obj.is_latest {
+                // A version that is already being purged is not one of those to keep.
+                if !obj.is_latest && !has_pending_version_purge(obj) {
                     match event.action {
                         IlmAction::DeleteVersionAction => {
                             // this noncurrent version will be expired, nothing to add
@@ -971,7 +972,7 @@ mod tests {
             replication_status: ReplicationStatusType::Completed,
             ..Default::default()
         };
-        let latest = ObjectOpts {
+        let latest = || ObjectOpts {
             version_id: Some(Uuid::new_v4()),
             is_latest: true,
             num_versions: 3,
@@ -981,12 +982,26 @@ mod tests {
         };
         let skipped_newer = noncurrent(TRANSITION_COMPLETE);
         let older = noncurrent("");
-        assert!(evaluator.skips_already_transitioned(&latest));
+        assert!(evaluator.skips_already_transitioned(&latest()));
         assert!(evaluator.skips_already_transitioned(&skipped_newer));
         assert!(!evaluator.skips_already_transitioned(&older));
 
+        let purged_newer = ObjectOpts {
+            version_purge_status: VersionPurgeStatusType::Pending,
+            ..noncurrent("")
+        };
         let events = evaluator
-            .eval(&[latest, skipped_newer, older])
+            .eval(&[latest(), purged_newer, noncurrent("")])
+            .await
+            .expect("transition-only rules should still evaluate the older versions");
+        assert_eq!(
+            events[2].action,
+            IlmAction::NoneAction,
+            "a version that is being purged must not take the place of one to keep"
+        );
+
+        let events = evaluator
+            .eval(&[latest(), skipped_newer, older])
             .await
             .expect("transition-only rules should still evaluate the older versions");
 
