@@ -39,7 +39,7 @@ fn record() -> Receipt {
 fn object_transfer_denies_an_unauthorized_replay_while_the_attempt_is_locked() {
     use crate::admin::operation::test_support::TestRequest;
     use crate::admin::runtime_sources::{AppContext, ServerContextSlot};
-    use crate::storage::storage_api::ecstore_bucket::metadata_sys::test_support::isolated_store_over_temp_disks;
+    use crate::admin::storage_api::contract::bucket::{BucketOperations as _, MakeBucketOptions};
     use rustfs_iam::store::{
         Store as _,
         object::{IAM_CONFIG_PREFIX, ObjectStore},
@@ -47,7 +47,11 @@ fn object_transfer_denies_an_unauthorized_replay_while_the_attempt_is_locked() {
     use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
 
     crate::app::gating_test_env::run_large_stack_test("transfer-denied-replay", || async {
-        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+        let plan: Plan = serde_json::from_value(input()).unwrap();
+        for bucket in [&plan.source.bucket, &plan.destination.bucket] {
+            store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        }
         ObjectStore::new(store.clone())
             .save_iam_config(json!({"version":1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
             .await
@@ -88,7 +92,7 @@ fn object_transfer_denies_an_unauthorized_replay_while_the_attempt_is_locked() {
         let replay = request();
         with_config_object_write_lock(store.clone(), key.lock(), move |_| async move {
             let error = CreateObjectTransferV5Handler.call(replay, Params::new()).await.unwrap_err();
-            assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+            assert_eq!(error.code(), &S3ErrorCode::AccessDenied, "{error}");
             assert!(key.read(&store).await.unwrap().is_none());
         })
         .await
