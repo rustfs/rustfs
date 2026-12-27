@@ -146,6 +146,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/runtimeCapabilities"),
         admin_route(Method::GET, "/v5/releaseInfo"),
         admin_route(Method::GET, "/v5/moduleSwitches"),
+        admin_route(Method::PATCH, "/v5/moduleSwitches"),
         admin_route(Method::GET, "/v5/auditTargets"),
         admin_route(Method::GET, "/v5/notificationTargets"),
         admin_route_sample(

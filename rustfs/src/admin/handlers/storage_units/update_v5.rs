@@ -7,13 +7,12 @@ use super::{
     AuthorizedStorageUnitsUpdate, MAX_BODY_SIZE, StorageUnitMode, UpdateStorageUnitsV5Handler, json_response, mode_from_config,
     storage_config_error, supervise_admin_mutation,
 };
-use crate::admin::handlers::admin_v5::{etag_mismatch, read_json_body_with_validated_query};
+use crate::admin::handlers::admin_v5::{can_write_local_settings, etag_mismatch, read_json_body_with_validated_query};
 use crate::admin::handlers::bucket_settings_v5::present_request_id;
 use crate::admin::handlers::mutation_receipt_v5::{Admission, Request};
 use crate::admin::handlers::pagination_v5::parse_query;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::storage_api::config::read_admin_server_config_snapshot;
-use crate::admin::storage_api::runtime::ECStore;
 use crate::storage::StorageError;
 use http::Method;
 use matchit::Params;
@@ -36,14 +35,6 @@ fn valid_etag(value: &str) -> bool {
             .and_then(|id| id.strip_suffix('"'))
             .and_then(|id| Uuid::parse_str(id).ok())
             .is_some_and(|id| !id.is_nil() && etag(id) == value)
-}
-
-pub(in crate::admin::handlers) fn can_update_storage_units(store: &ECStore) -> bool {
-    !store.id.is_nil()
-        && store
-            .weak_instance_ctx()
-            .upgrade()
-            .is_some_and(|ctx| !ctx.lock_manager().is_disabled())
 }
 
 #[derive(Deserialize)]
@@ -108,13 +99,13 @@ impl Operation for UpdateStorageUnitsV5Handler {
                 .await
                 .map_err(|_| s3_error!(ServiceUnavailable))?;
             let store = update.active_store()?;
-            if !can_update_storage_units(&store) {
-                return Err(s3_error!(ServiceUnavailable));
-            }
             // Pin the topology before taking the same local and distributed
             // config transaction locks as the v3 setter. Only the persisted
             // preference is confirmed; no peer runtime convergence is assumed.
             let _topology = store.try_pin_topology().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+            if !can_write_local_settings(&store) {
+                return Err(s3_error!(ServiceUnavailable));
+            }
             let snapshot = read_admin_server_config_snapshot(store.clone())
                 .await
                 .map_err(storage_config_error)?;

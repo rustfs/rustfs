@@ -71,7 +71,7 @@ use super::{
     kv_overview::GetKvOverviewV5Handler,
     kv_verify_v5::VerifyKvEntryReadV5Handler,
     mfa::BeginMfaChallengeV5Handler,
-    module_switch::GetModuleSwitchesV5Handler,
+    module_switch::{GetModuleSwitchesV5Handler, UpdateModuleSwitchesV5Handler},
     node_control_v5::{FreezeNodeV5Handler, RestartNodeV5Handler, StopNodeV5Handler, UnfreezeNodeV5Handler},
     object_data_cache::flush_v5::FlushObjectDataCacheV5Handler,
     object_deletion_v5::CreateObjectDeletionV5Handler,
@@ -649,6 +649,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::GET,
         "/rustfs/admin/v5/moduleSwitches",
         AdminOperation(&GetModuleSwitchesV5Handler),
+    )?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/moduleSwitches",
+        AdminOperation(&UpdateModuleSwitchesV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/auditTargets", AdminOperation(&ListAuditTargetsV5Handler))?;
     router.insert(
@@ -1371,6 +1376,15 @@ pub(super) fn single_node_deployment(store: &ECStore) -> bool {
         .is_some_and(|pools| all_endpoints_local(&pools))
 }
 
+pub(super) fn can_write_local_settings(store: &ECStore) -> bool {
+    !store.id.is_nil()
+        && single_node_deployment(store)
+        && store
+            .weak_instance_ctx()
+            .upgrade()
+            .is_some_and(|ctx| !ctx.lock_manager().is_disabled())
+}
+
 fn local_methods(disabled: &[String]) -> Vec<&'static str> {
     let methods = [
         "GetApiCapabilities",
@@ -1420,6 +1434,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetStorageUnits",
         "UpdateStorageUnits",
         "GetModuleSwitches",
+        "UpdateModuleSwitches",
         "ListAuditTargets",
         "ListNotificationTargets",
         "ListTargetSubscriptions",
@@ -1683,6 +1698,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         .filter(|name| *name != "CreateHealJob" || !disabled.iter().any(|method| method == "GetHealJob"))
         .filter(|name| *name != "UpdateKmsConfig" || !disabled.iter().any(|method| method == "GetKmsConfig"))
         .filter(|name| *name != "UpdateStorageUnits" || !disabled.iter().any(|method| method == "GetStorageUnits"))
+        .filter(|name| *name != "UpdateModuleSwitches" || !disabled.iter().any(|method| method == "GetModuleSwitches"))
         .filter(|name| *name != "ForceUnlock" || !disabled.iter().any(|method| method == "ListLocks"))
         .filter(|name| {
             let required = match *name {
@@ -1822,8 +1838,8 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
         if !super::groups_v5::can_delete_group(store) {
             methods.retain(|method| *method != "DeleteGroup");
         }
-        if !super::storage_units::can_update_storage_units(store) {
-            methods.retain(|method| *method != "UpdateStorageUnits");
+        if !can_write_local_settings(store) {
+            methods.retain(|method| !matches!(*method, "UpdateStorageUnits" | "UpdateModuleSwitches"));
         }
         if !super::diagnostics::locks_v5::supported(store).await {
             methods.retain(|method| !matches!(*method, "ListLocks" | "ForceUnlock"));
@@ -1930,6 +1946,9 @@ fn render_capabilities(enabled: Vec<&str>) -> Value {
     }
     if enabled.contains(&"CreateObjectZipDownload") {
         features.push("ZIP_PREFIX_SELECTION");
+    }
+    if enabled.contains(&"GetModuleSwitches") && enabled.contains(&"UpdateModuleSwitches") {
+        features.push("MODULE_CONVERGENCE");
     }
     let mut result = json!({
         "name": "apiCapabilities",
@@ -2214,11 +2233,14 @@ mod tests {
     }
 
     #[test]
-    fn storage_units_write_needs_the_read_and_a_local_deployment() {
+    fn settings_writes_need_their_read_and_a_local_deployment() {
         assert!(local_methods(&[]).contains(&"UpdateStorageUnits"));
         assert!(!local_methods(&["GetStorageUnits".to_owned()]).contains(&"UpdateStorageUnits"));
         assert!(local_methods(&["UpdateStorageUnits".to_owned()]).contains(&"GetStorageUnits"));
         assert!(!cluster_methods(&[]).contains(&"UpdateStorageUnits"));
+        assert!(!local_methods(&["GetModuleSwitches".to_owned()]).contains(&"UpdateModuleSwitches"));
+        assert!(local_methods(&["UpdateModuleSwitches".to_owned()]).contains(&"GetModuleSwitches"));
+        assert!(!cluster_methods(&[]).contains(&"UpdateModuleSwitches"));
     }
 
     #[test]
@@ -2237,6 +2259,7 @@ mod tests {
             ("GetBucketReplication", "ListReplicationTargets", "CANDIDATE_PAGING"),
             ("GetBucketNotifications", "ListNotificationTargets", "CANDIDATE_PAGING"),
             ("SaveBucketReplicationRule", "GetOperation", "SHARED_TARGET_CONFIRMATION"),
+            ("GetModuleSwitches", "UpdateModuleSwitches", "MODULE_CONVERGENCE"),
         ] {
             assert_eq!(render_capabilities(vec![read, list])["features"], json!([feature]));
             for method in [read, list] {
@@ -2287,7 +2310,8 @@ mod tests {
                     "OBJECT_DELETED_VIEW",
                     "SHARED_TARGET_CONFIRMATION",
                     "SITE_DRIFT_PAGING",
-                    "ZIP_PREFIX_SELECTION"
+                    "ZIP_PREFIX_SELECTION",
+                    "MODULE_CONVERGENCE"
                 ])
             );
         }
@@ -2306,7 +2330,8 @@ mod tests {
                 "OBJECT_DELETED_VIEW",
                 "SHARED_TARGET_CONFIRMATION",
                 "SITE_DRIFT_PAGING",
-                "ZIP_PREFIX_SELECTION"
+                "ZIP_PREFIX_SELECTION",
+                "MODULE_CONVERGENCE"
             ]),
         );
     }
@@ -2322,7 +2347,8 @@ mod tests {
                 "OBJECT_DELETED_VIEW",
                 "SHARED_TARGET_CONFIRMATION",
                 "SITE_DRIFT_PAGING",
-                "ZIP_PREFIX_SELECTION"
+                "ZIP_PREFIX_SELECTION",
+                "MODULE_CONVERGENCE"
             ])
         );
         assert_eq!(
@@ -2335,7 +2361,8 @@ mod tests {
                 "OBJECT_DELETED_VIEW",
                 "SHARED_TARGET_CONFIRMATION",
                 "SITE_DRIFT_PAGING",
-                "ZIP_PREFIX_SELECTION"
+                "ZIP_PREFIX_SELECTION",
+                "MODULE_CONVERGENCE"
             ])
         );
         assert_eq!(
@@ -2350,7 +2377,8 @@ mod tests {
                 "OBJECT_DELETED_VIEW",
                 "SHARED_TARGET_CONFIRMATION",
                 "SITE_DRIFT_PAGING",
-                "ZIP_PREFIX_SELECTION"
+                "ZIP_PREFIX_SELECTION",
+                "MODULE_CONVERGENCE"
             ])
         );
     }

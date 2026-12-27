@@ -16,7 +16,6 @@
 
 mod update_v5;
 
-pub(super) use update_v5::can_update_storage_units;
 pub struct UpdateStorageUnitsV5Handler;
 
 use super::supervise_admin_mutation;

@@ -4,13 +4,15 @@
 //! Conditional, single-node changes to notification and audit runtime gates.
 
 use super::{
-    AppContext, ECStore, MODULE_SWITCHES_SIGNAL_SUBSYSTEM, ModuleSwitch, PersistedModuleSwitches, UpdateModuleSwitchesV5Handler,
+    AppContext, MODULE_SWITCHES_SIGNAL_SUBSYSTEM, ModuleSwitch, PersistedModuleSwitches, UpdateModuleSwitchesV5Handler,
     apply_audit_module_switch_for_context, authorize_switches, finish_notification_update, mark_event_notifier_unreconciled,
     module_switch_etag, observed_switches, owned_json_response, preflight_dynamic_config_reload_for_context,
     refresh_notify_module_enabled, signal_dynamic_config_reload_checked_for_context, supervise_admin_mutation,
     with_notify_runtime_reconcile_lock,
 };
-use crate::admin::handlers::admin_v5::{etag_mismatch, read_json_body_with_validated_query, single_node_deployment, valid_etag};
+use crate::admin::handlers::admin_v5::{
+    can_write_local_settings, etag_mismatch, read_json_body_with_validated_query, valid_etag,
+};
 use crate::admin::handlers::bucket_settings_v5::present_request_id;
 use crate::admin::handlers::mutation_receipt_v5::{Admission, Request};
 use crate::admin::handlers::pagination_v5::parse_query;
@@ -24,15 +26,6 @@ use rustfs_s3_types::{S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
-
-pub(in crate::admin::handlers) fn can_update_module_switches(store: &ECStore) -> bool {
-    !store.id.is_nil()
-        && single_node_deployment(store)
-        && store
-            .weak_instance_ctx()
-            .upgrade()
-            .is_some_and(|ctx| !ctx.lock_manager().is_disabled())
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -265,7 +258,7 @@ impl Operation for UpdateModuleSwitchesV5Handler {
                 .map_err(|_| s3_error!(ServiceUnavailable))?;
             let store = context.object_store();
             let _topology = store.try_pin_topology().ok_or_else(|| s3_error!(ServiceUnavailable))?;
-            if !can_update_module_switches(&store) {
+            if !can_write_local_settings(&store) {
                 return Err(s3_error!(ServiceUnavailable));
             }
             let receipt = with_notify_runtime_reconcile_lock(commit(&req, &context, actor, delta, expected, request)).await?;

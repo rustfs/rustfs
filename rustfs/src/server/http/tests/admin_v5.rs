@@ -1193,8 +1193,10 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             .upgrade()
             .is_some_and(|ctx| !ctx.lock_manager().is_disabled());
         assert_eq!(methods.iter().any(|method| method == "DeleteGroup"), namespace_locks);
-        let storage_units_write = namespace_locks && !env.ecstore.id.is_nil();
-        assert_eq!(methods.iter().any(|method| method == "UpdateStorageUnits"), storage_units_write);
+        let settings_write = namespace_locks && !env.ecstore.id.is_nil();
+        for method in ["UpdateStorageUnits", "UpdateModuleSwitches"] {
+            assert_eq!(methods.iter().any(|m| m == method), settings_write);
+        }
         let lock_methods = ["ListLocks", "ForceUnlock"];
         let local_locks = !env.ecstore.setup_is_dist_erasure().await
             && env
@@ -1216,7 +1218,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             methods.len(),
             expected_methods.len()
                 + usize::from(namespace_locks)
-                + usize::from(storage_units_write)
+                + 2 * usize::from(settings_write)
                 + lock_methods.len() * usize::from(local_locks)
                 + engine_methods.len() * usize::from(cfg!(feature = "bucket-engines"))
                 + node_methods.len() * usize::from(cfg!(unix))
@@ -1227,24 +1229,25 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG"]
         })));
-        assert_eq!(
-            capabilities["features"],
-            json!([
-                "CLUSTER_SECTIONS",
-                "BUCKET_QUOTA_REQUEST_ID",
-                "BUCKET_SETTINGS_NAVIGATION",
-                "BUCKET_SETTINGS_CORS_WRITE",
-                "BUCKET_SETTINGS_ENCRYPTION_WRITE",
-                "BUCKET_SETTINGS_POLICY_WRITE",
-                "BUCKET_SETTINGS_OBJECT_LOCK_WRITE",
-                "BUCKET_SETTINGS_VERSIONING_WRITE",
-                "CANDIDATE_PAGING",
-                "OBJECT_DELETED_VIEW",
-                "SHARED_TARGET_CONFIRMATION",
-                "SITE_DRIFT_PAGING",
-                "ZIP_PREFIX_SELECTION"
-            ])
-        );
+        let mut features = vec![
+            "CLUSTER_SECTIONS",
+            "BUCKET_QUOTA_REQUEST_ID",
+            "BUCKET_SETTINGS_NAVIGATION",
+            "BUCKET_SETTINGS_CORS_WRITE",
+            "BUCKET_SETTINGS_ENCRYPTION_WRITE",
+            "BUCKET_SETTINGS_POLICY_WRITE",
+            "BUCKET_SETTINGS_OBJECT_LOCK_WRITE",
+            "BUCKET_SETTINGS_VERSIONING_WRITE",
+            "CANDIDATE_PAGING",
+            "OBJECT_DELETED_VIEW",
+            "SHARED_TARGET_CONFIRMATION",
+            "SITE_DRIFT_PAGING",
+            "ZIP_PREFIX_SELECTION",
+        ];
+        if settings_write {
+            features.push("MODULE_CONVERGENCE");
+        }
+        assert_eq!(capabilities["features"], json!(features));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "ListNotificationTargets", "views": ["FULL", "ARN"]
         })));

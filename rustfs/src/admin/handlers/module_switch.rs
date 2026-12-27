@@ -14,7 +14,6 @@
 
 mod update_v5;
 
-pub(super) use update_v5::can_update_module_switches;
 pub struct UpdateModuleSwitchesV5Handler;
 
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};

@@ -472,6 +472,58 @@
       }
     },
     "/moduleSwitches": {
+      "patch": {
+        "operationId": "UpdateModuleSwitches",
+        "description": "Change only the specified switches with admin:ConfigUpdate after negotiating MODULE_CONVERGENCE on a single node with namespace locks. Read the revision from GetModuleSwitches. An environment-owned selection returns 412. A changed generation returns 409 ETAG_MISMATCH. The reload state reports runtime application of the committed revision. Do not repeat a committed write to recover from an incomplete reload.",
+        "parameters": [
+          {
+            "name": "updateMask",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "switches"
+              ]
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 1 KiB.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateModuleSwitchesRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The committed revision and reloadState. Callers without admin:ServerInfo receive an empty switches array.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModuleSwitches"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
       "get": {
         "operationId": "GetModuleSwitches",
         "description": "Read the serving node's module switches with admin:ServerInfo. This operation does not reload configuration or attest to cluster-wide convergence.",
@@ -8679,7 +8731,7 @@
               }
             }
           },
-          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "BUCKET_QUOTA_REQUEST_ID identifies durable request IDs on quota update and clear. BUCKET_SETTINGS_NAVIGATION identifies the NAVIGATION view of GetBucketSettings. BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify conditional replace and clear support. BUCKET_SETTINGS_OBJECT_LOCK_WRITE identifies conditional default-retention updates on Object Lock enabled buckets. BUCKET_SETTINGS_VERSIONING_WRITE identifies conditional versioning status updates. CANDIDATE_PAGING requires the corresponding read and continuation methods: GetBucketLifecycle and ListTiers (BASIC), GetBucketReplication and ListReplicationTargets, or GetBucketNotifications and ListNotificationTargets (ARN). OBJECT_DELETED_VIEW enables deletedView on ListObjectEntries. SHARED_TARGET_CONFIRMATION enables confirmSharedChange on SaveBucketReplicationRule with GetOperation. SITE_DRIFT_PAGING enables drift filters and pagination on GetSiteReplicationStatus. ZIP_PREFIX_SELECTION enables prefixes on CreateObjectZipDownload. Check the corresponding methods and views before sending optional parameters. The caller still needs the operation-specific S3 permission." }
+          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "BUCKET_QUOTA_REQUEST_ID identifies durable request IDs on quota update and clear. BUCKET_SETTINGS_NAVIGATION identifies the NAVIGATION view of GetBucketSettings. BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify conditional replace and clear support. BUCKET_SETTINGS_OBJECT_LOCK_WRITE identifies conditional default-retention updates on Object Lock enabled buckets. BUCKET_SETTINGS_VERSIONING_WRITE identifies conditional versioning status updates. CANDIDATE_PAGING requires the corresponding read and continuation methods: GetBucketLifecycle and ListTiers (BASIC), GetBucketReplication and ListReplicationTargets, or GetBucketNotifications and ListNotificationTargets (ARN). OBJECT_DELETED_VIEW enables deletedView on ListObjectEntries. SHARED_TARGET_CONFIRMATION enables confirmSharedChange on SaveBucketReplicationRule with GetOperation. SITE_DRIFT_PAGING enables drift filters and pagination on GetSiteReplicationStatus. ZIP_PREFIX_SELECTION enables prefixes on CreateObjectZipDownload. MODULE_CONVERGENCE enables UpdateModuleSwitches with a committed revision and explicit reload state alongside GetModuleSwitches. Check the corresponding methods and views before sending optional parameters. The caller still needs the operation-specific S3 permission." }
         }
       },
       "Etag": { "type": "string", "pattern": "^\"[^\"]+\"$" },
@@ -8776,6 +8828,53 @@
           "etag": { "$ref": "#/components/schemas/Etag" }
         }
       },
+      "SwitchInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "module",
+          "enabled"
+        ],
+        "properties": {
+          "module": {
+            "type": "string",
+            "enum": [
+              "NOTIFY",
+              "AUDIT"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        }
+      },
+      "UpdateModuleSwitchesRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "etag",
+          "switches"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "moduleSwitches"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "switches": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 2,
+            "items": {
+              "$ref": "#/components/schemas/SwitchInput"
+            },
+            "description": "Include each changed module once. Duplicate module names are invalid even when enabled differs."
+          }
+        }
+      },
       "ModuleSwitches": {
         "type": "object",
         "required": ["name", "switches", "etag"],
@@ -8784,8 +8883,9 @@
           "switches": {"type": "array", "items": {"$ref": "#/components/schemas/ModuleSwitch"}},
           "etag": {
             "$ref": "#/components/schemas/Etag",
-            "description": "Identifies the stored generation or absence in this deployment. This read-only API accepts no write precondition."
-          }
+            "description": "Identifies a stored generation or initial absence for a conditional update in this deployment."
+          },
+          "reloadState": {"type": "string", "enum": ["COMPLETE", "INCOMPLETE", "UNKNOWN"], "description": "Returned by UpdateModuleSwitches. A read reports effective and persisted values independently and does not attest to convergence."}
         }
       },
       "ModuleSwitch": {
