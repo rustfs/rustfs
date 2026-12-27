@@ -205,7 +205,7 @@ fn build_complete_multipart_location(headers: &HeaderMap, envelope: &RequestEnve
         out.push_str(host);
     }
     out.push('/');
-    if host.is_none() || !envelope.virtual_hosted {
+    if host.is_none() || !envelope.virtual_hosted_location {
         out.push_str(&encode(bucket));
         out.push('/');
     }
@@ -1142,7 +1142,7 @@ mod tests {
             Uri::from_static("/data/Jan%20%2B%20%2520%20%E6%B5%8B.txt?uploadId=1"),
             extensions,
         );
-        envelope.virtual_hosted = true;
+        envelope.virtual_hosted_location = true;
 
         let location =
             build_complete_multipart_location(envelope.headers(), &envelope, "survey-address", "data/Jan + %20 测.txt");
