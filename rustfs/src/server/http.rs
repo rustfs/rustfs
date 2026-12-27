@@ -2119,9 +2119,10 @@ fn assemble_s3_stack(
     router.disable_v5_methods(&config.admin_v5_disabled_methods)?;
     router.set_management_listener(assembly.console_origin);
     if assembly.console_origin {
-        server_ctx
-            .admin_v5_peer_methods
-            .get_or_init(|| admin::handlers::admin_v5::cluster_methods(router.admin_v5_disabled_methods()));
+        server_ctx.admin_v5_peer_capabilities.get_or_init(|| {
+            let methods = admin::handlers::admin_v5::cluster_methods(router.admin_v5_disabled_methods());
+            admin::handlers::admin_v5::peer_capabilities(&methods)
+        });
     }
     let control_plane =
         GatewayEdgeService(GatewayStack::assemble_control_plane(assembly.clone(), Arc::new(router)).map_err(Error::other)?);

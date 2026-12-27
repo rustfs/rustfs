@@ -29,6 +29,7 @@ use super::global::{AppContext, get_global_app_context};
 use crate::app::storage_api::context::{BootstrapLocalTarget, ECStore, InstanceContext};
 use crate::storage_api::cluster::EndpointServerPools;
 use arc_swap::ArcSwapOption;
+use rustfs_protos::proto_gen::node_service::AdminV5PeerCapabilities;
 use std::borrow::Borrow;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::watch;
@@ -83,7 +84,7 @@ pub struct ServerContextSlot {
     // rustc repeats that work for each handler future carrying a request.
     bindings: Box<dyn Borrow<ServerBindings> + Send + Sync>,
     heal_topology_fingerprint: Arc<HealTopologyFingerprintCache>,
-    pub(crate) admin_v5_peer_methods: OnceLock<Vec<&'static str>>,
+    pub(crate) admin_v5_peer_capabilities: OnceLock<AdminV5PeerCapabilities>,
 }
 
 #[derive(Default)]
@@ -130,7 +131,7 @@ impl ServerContextSlot {
             text_build_requests: Arc::default(),
             bindings: Box::new(bindings),
             heal_topology_fingerprint: Arc::new(HealTopologyFingerprintCache::new()),
-            admin_v5_peer_methods: OnceLock::new(),
+            admin_v5_peer_capabilities: OnceLock::new(),
         }
     }
 

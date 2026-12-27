@@ -232,8 +232,8 @@ impl NodeService {
                     .server_ctx
                     .as_ref()
                     .filter(|slot| slot.installed_app_context().is_some())
-                    .and_then(|slot| slot.admin_v5_peer_methods.get())
-                    .map(|methods| crate::admin::handlers::admin_v5::peer_capabilities(methods));
+                    .and_then(|slot| slot.admin_v5_peer_capabilities.get())
+                    .cloned();
                 return Ok(Response::new(ServerInfoResponse {
                     success: capabilities.is_some(),
                     admin_v5_capabilities: capabilities,
