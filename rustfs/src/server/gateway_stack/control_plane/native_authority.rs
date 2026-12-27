@@ -47,6 +47,7 @@ pub(super) async fn authorize(
             | ops::delete_v5_buckets_by_bucket::NAME
             | ops::delete_v5_buckets_by_bucket_replication_targets_by_target::NAME
             | ops::delete_v5_groups_by_group::NAME
+            | ops::delete_v5_plugin_instances_by_instance::NAME
             | ops::delete_v5_policies_by_policy::NAME
             | ops::delete_v5_tiers_by_tier::NAME
             | ops::delete_v5_uploads_by_upload::NAME
@@ -172,6 +173,7 @@ pub(super) async fn authorize(
             | ops::patch_v5_buckets_by_bucket_settings::NAME
             | ops::patch_v5_kms_config::NAME
             | ops::patch_v5_module_switches::NAME
+            | ops::patch_v5_plugin_instances_by_instance::NAME
             | ops::patch_v5_policies_by_policy::NAME
             | ops::patch_v5_replication_sites_by_site::NAME
             | ops::patch_v5_site_replication::NAME
@@ -244,13 +246,19 @@ pub(super) async fn authorize(
             | ops::post_v5_object_transfers::NAME
             | ops::post_v5_object_zip_downloads::NAME
             | ops::post_v5_operations_by_operation_cancel::NAME
+            | ops::post_v5_plugin_instances::NAME
             | ops::post_v5_policies::NAME
+            | ops::post_v5_policy_bindings_attach::NAME
+            | ops::post_v5_policy_bindings_detach::NAME
+            | ops::post_v5_policy_bindings_replace::NAME
             | ops::post_v5_policy_bindings_search::NAME
             | ops::post_v5_pools_check_config::NAME
             | ops::post_v5_pools_enter_maintenance::NAME
             | ops::post_v5_pools_exit_maintenance::NAME
             | ops::post_v5_pools_preflight_reload::NAME
             | ops::post_v5_pools_reload::NAME
+            | ops::post_v5_profiles::NAME
+            | ops::post_v5_profiles_by_profile_stop::NAME
             | ops::post_v5_recovery_records_by_record_abandon_remote_cleanup::NAME
             | ops::post_v5_recovery_records_by_record_export::NAME
             | ops::post_v5_recovery_records_by_record_retry_transition::NAME
@@ -438,6 +446,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::delete_v5_groups_by_group::NAME => {
             Some((ops::delete_v5_groups_by_group::AUTH, Some(AdminAction::RemoveUserFromGroupAdminAction)))
         }
+        ops::delete_v5_plugin_instances_by_instance::NAME => Some((
+            ops::delete_v5_plugin_instances_by_instance::AUTH,
+            Some(AdminAction::SetBucketTargetAction),
+        )),
         ops::delete_v5_policies_by_policy::NAME => {
             Some((ops::delete_v5_policies_by_policy::AUTH, Some(AdminAction::DeletePolicyAdminAction)))
         }
@@ -620,6 +632,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::patch_v5_module_switches::NAME => {
             Some((ops::patch_v5_module_switches::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
         }
+        ops::patch_v5_plugin_instances_by_instance::NAME => {
+            Some((ops::patch_v5_plugin_instances_by_instance::AUTH, Some(AdminAction::SetBucketTargetAction)))
+        }
         ops::patch_v5_policies_by_policy::NAME => {
             Some((ops::patch_v5_policies_by_policy::AUTH, Some(AdminAction::CreatePolicyAdminAction)))
         }
@@ -730,7 +745,19 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_object_transfers::NAME => Some((ops::post_v5_object_transfers::AUTH, None)),
         ops::post_v5_object_zip_downloads::NAME => Some((ops::post_v5_object_zip_downloads::AUTH, None)),
         ops::post_v5_operations_by_operation_cancel::NAME => Some((ops::post_v5_operations_by_operation_cancel::AUTH, None)),
+        ops::post_v5_plugin_instances::NAME => {
+            Some((ops::post_v5_plugin_instances::AUTH, Some(AdminAction::SetBucketTargetAction)))
+        }
         ops::post_v5_policies::NAME => Some((ops::post_v5_policies::AUTH, Some(AdminAction::CreatePolicyAdminAction))),
+        ops::post_v5_policy_bindings_attach::NAME => {
+            Some((ops::post_v5_policy_bindings_attach::AUTH, Some(AdminAction::AttachPolicyAdminAction)))
+        }
+        ops::post_v5_policy_bindings_detach::NAME => {
+            Some((ops::post_v5_policy_bindings_detach::AUTH, Some(AdminAction::AttachPolicyAdminAction)))
+        }
+        ops::post_v5_policy_bindings_replace::NAME => {
+            Some((ops::post_v5_policy_bindings_replace::AUTH, Some(AdminAction::AttachPolicyAdminAction)))
+        }
         ops::post_v5_policy_bindings_search::NAME => Some((ops::post_v5_policy_bindings_search::AUTH, None)),
         ops::post_v5_pools_check_config::NAME => {
             Some((ops::post_v5_pools_check_config::AUTH, Some(AdminAction::DecommissionAdminAction)))
@@ -745,6 +772,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::post_v5_pools_preflight_reload::AUTH, Some(AdminAction::DecommissionAdminAction)))
         }
         ops::post_v5_pools_reload::NAME => Some((ops::post_v5_pools_reload::AUTH, Some(AdminAction::DecommissionAdminAction))),
+        ops::post_v5_profiles::NAME => Some((ops::post_v5_profiles::AUTH, Some(AdminAction::ProfilingAdminAction))),
+        ops::post_v5_profiles_by_profile_stop::NAME => {
+            Some((ops::post_v5_profiles_by_profile_stop::AUTH, Some(AdminAction::ProfilingAdminAction)))
+        }
         ops::post_v5_recovery_records_by_record_abandon_remote_cleanup::NAME => Some((
             ops::post_v5_recovery_records_by_record_abandon_remote_cleanup::AUTH,
             Some(AdminAction::SetTierAction),
@@ -1707,6 +1738,46 @@ mod tests {
         assert_eq!(status::AUTH.actions(), &["admin:SiteReplicationInfo"]);
         for (name, auth, expected) in [
             (background::NAME, background::AUTH, Some(AdminAction::HealAdminAction)),
+            (
+                ops::post_v5_policy_bindings_attach::NAME,
+                ops::post_v5_policy_bindings_attach::AUTH,
+                Some(AdminAction::AttachPolicyAdminAction),
+            ),
+            (
+                ops::post_v5_policy_bindings_detach::NAME,
+                ops::post_v5_policy_bindings_detach::AUTH,
+                Some(AdminAction::AttachPolicyAdminAction),
+            ),
+            (
+                ops::post_v5_policy_bindings_replace::NAME,
+                ops::post_v5_policy_bindings_replace::AUTH,
+                Some(AdminAction::AttachPolicyAdminAction),
+            ),
+            (
+                ops::post_v5_plugin_instances::NAME,
+                ops::post_v5_plugin_instances::AUTH,
+                Some(AdminAction::SetBucketTargetAction),
+            ),
+            (
+                ops::patch_v5_plugin_instances_by_instance::NAME,
+                ops::patch_v5_plugin_instances_by_instance::AUTH,
+                Some(AdminAction::SetBucketTargetAction),
+            ),
+            (
+                ops::delete_v5_plugin_instances_by_instance::NAME,
+                ops::delete_v5_plugin_instances_by_instance::AUTH,
+                Some(AdminAction::SetBucketTargetAction),
+            ),
+            (
+                ops::post_v5_profiles::NAME,
+                ops::post_v5_profiles::AUTH,
+                Some(AdminAction::ProfilingAdminAction),
+            ),
+            (
+                ops::post_v5_profiles_by_profile_stop::NAME,
+                ops::post_v5_profiles_by_profile_stop::AUTH,
+                Some(AdminAction::ProfilingAdminAction),
+            ),
             (
                 ops::post_v5_policies::NAME,
                 ops::post_v5_policies::AUTH,
