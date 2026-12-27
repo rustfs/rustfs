@@ -6,8 +6,9 @@
 use super::{
     admin_v5::{read_json_body, read_json_body_with_validated_query},
     mutation_receipt_v5::{Admission, Request},
+    operation_claims_v5::credential_digest,
     pagination_v5::{PageScope, page_size, parse_query},
-    plugin_delegation::{owner, response, storage_error},
+    plugin_delegation::{authorized_owner, owner, response, storage_error},
     plugin_delegations_v5::{VersionedObject, named_fields, now, present_string, valid_delegation_id},
 };
 use crate::admin::{
@@ -165,19 +166,20 @@ async fn events(req: &AdminRequest, record: &Delegation, id: Uuid) -> S3Result<A
 
 // Body reads and the Runner preflight can outlive a permission change.
 // Check the same live principal and immutable scope before claiming any write.
-async fn revalidate(req: &AdminRequest, record: &Delegation, action: AdminAction) -> S3Result<()> {
+async fn revalidate(req: &AdminRequest, record: &Delegation, action: AdminAction) -> S3Result<[u8; 32]> {
     let historical = action == AdminAction::CancelPluginRunAction;
-    let (iam, user) = owner(req, action).await?;
+    let (iam, credentials) = authorized_owner(req, action).await?;
     let live = if historical {
-        iam.read_owned_plugin_delegation(&user, &record.id).await
+        iam.read_owned_plugin_delegation(&credentials.access_key, &record.id).await
     } else {
-        iam.read_active_plugin_delegation(&user, &record.id, now()?).await
+        iam.read_active_plugin_delegation(&credentials.access_key, &record.id, now()?)
+            .await
     }
     .map_err(storage_error)?;
     if &live != record || live.restrictions.deployment != plugin_runner::configured_deployment()? {
         return Err(s3_error!(AccessDenied));
     }
-    Ok(())
+    Ok(credential_digest(&credentials))
 }
 
 async fn admit(
@@ -185,9 +187,12 @@ async fn admit(
     method: &'static str,
     request_id: Option<&str>,
     scope: &impl Serialize,
+    caller: [u8; 32],
 ) -> S3Result<Admission> {
     let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
-    Request::new(req, method, request_id, scope)?.begin(&store).await
+    Request::for_owner(req, method, request_id, scope, || Ok(caller))?
+        .begin(&store)
+        .await
 }
 
 fn saved_run(reference: &Value) -> S3Result<Uuid> {
@@ -219,9 +224,9 @@ async fn create(req: &mut AdminRequest, record: &Delegation) -> S3Result<AdminRe
     ) {
         return Err(s3_error!(AccessDenied));
     }
-    revalidate(req, record, AdminAction::SubmitPluginJobAction).await?;
+    let caller = revalidate(req, record, AdminAction::SubmitPluginJobAction).await?;
     let scope = (&record.id, &record.revision, instance, &body);
-    let id = match admit(req, "CreatePluginRun", query.request_id.as_deref(), &scope).await? {
+    let id = match admit(req, "CreatePluginRun", query.request_id.as_deref(), &scope, caller).await? {
         Admission::Replay(reference) => saved_run(&reference)?,
         Admission::Fresh(permit) => {
             let id = projection::submit(&SubmitRequest {
@@ -252,9 +257,9 @@ async fn replay(req: &mut AdminRequest, record: &Delegation, origin: Uuid) -> S3
         return Err(s3_error!(InvalidArgument));
     }
     let source = projection::get(record, origin).await?;
-    revalidate(req, record, AdminAction::ReplayPluginRunAction).await?;
+    let caller = revalidate(req, record, AdminAction::ReplayPluginRunAction).await?;
     let scope = (&record.id, &record.revision, origin, deadline, &body.idempotency_key);
-    let id = match admit(req, "ReplayPluginRun", body.request_id.as_deref(), &scope).await? {
+    let id = match admit(req, "ReplayPluginRun", body.request_id.as_deref(), &scope, caller).await? {
         Admission::Replay(reference) => saved_run(&reference)?,
         Admission::Fresh(permit) => {
             let id = projection::replay(&ReplayRequest {
@@ -288,9 +293,9 @@ async fn cancel(req: &mut AdminRequest, record: &Delegation, id: Uuid) -> S3Resu
         read_json_body(req).await?
     };
     let current = projection::get(record, id).await?;
-    revalidate(req, record, AdminAction::CancelPluginRunAction).await?;
+    let caller = revalidate(req, record, AdminAction::CancelPluginRunAction).await?;
     let scope = (&record.id, &record.revision, id);
-    let run = match admit(req, "CancelPluginRun", body.request_id.as_deref(), &scope).await? {
+    let run = match admit(req, "CancelPluginRun", body.request_id.as_deref(), &scope, caller).await? {
         Admission::Replay(reference) => {
             if saved_run(&reference)? != id || current.state != State::Cancelled {
                 return Err(s3_error!(ServiceUnavailable));
