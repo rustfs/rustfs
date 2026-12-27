@@ -19,7 +19,7 @@ use rustfs_gateway::{
     Body, BoxFuture, Decision, HandlerError, MintedTraces, RegionSet, RequestContextView, ServiceBuilder, SigV4Authenticator,
     decide_with,
 };
-use rustfs_gateway_adapter::{IamCredentials, RootCredentials};
+use rustfs_gateway_adapter::{IamCredentials, RootCredentials, credential_guard};
 use rustfs_gateway_core::DialectError;
 use rustfs_s3_types::S3Error;
 #[cfg(test)]
@@ -198,7 +198,8 @@ pub(crate) fn assemble(assembly: TablesAssembly) -> Result<TablesGateway, Tables
         server_ctx: Arc::clone(&assembly.server_ctx),
     });
     let root = Arc::new(live_root(Arc::clone(&assembly.server_ctx)));
-    let authenticator = SigV4Authenticator::new(Arc::new(IamCredentials::new(iam, root)), regions);
+    let authenticator =
+        SigV4Authenticator::with_guard_config(Arc::new(IamCredentials::new(iam, root)), regions, credential_guard());
     let builder = ServiceBuilder::for_service(SERVICE)
         .authenticator(authenticator)
         .authorizer(decide_with(|request| {
