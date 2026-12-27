@@ -204,7 +204,6 @@ pub(crate) struct DirectoryReadProgress {
     pub(crate) parent: String,
     pub(crate) physical: Physical,
     position: (u64, bool),
-    maintenance: Option<([u8; 32], u64)>,
 }
 impl DirectoryReadProgress {
     pub(crate) fn same_source(&self, other: &Self) -> bool {
@@ -212,13 +211,6 @@ impl DirectoryReadProgress {
     }
     pub(crate) fn extends(&self, older: &Self) -> bool {
         self.same_source(older) && self.position >= older.position
-    }
-    pub(crate) fn restarted_maintenance(&self, previous: &DirectoryProgress) -> bool {
-        self.parent == previous.parent
-            && self.physical == previous.physical
-            && self
-                .maintenance
-                .is_some_and(|(manifest, rewinds)| manifest == previous.manifest && rewinds > previous.maintenance_rewinds)
     }
 }
 
@@ -409,8 +401,6 @@ impl DirectoryCheckpoint {
             parent: self.parent.clone(),
             physical: physical.clone(),
             position: (self.entries_read, self.sealed),
-            maintenance: (self.sealed && self.maintenance_revisit.rewinds() > 0)
-                .then_some((manifest, self.maintenance_revisit.rewinds())),
         });
         let compacted = self
             .aggregate

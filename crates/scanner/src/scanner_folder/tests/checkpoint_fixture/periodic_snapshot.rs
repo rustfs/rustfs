@@ -36,6 +36,95 @@ fn prepare_scanner(scanner: &mut FolderScanner, cache: DataUsageCache) {
     scanner.sleeper = DynamicSleeper::new(rustfs_config::ScannerSpeed::Fastest);
 }
 
+#[tokio::test]
+#[serial]
+async fn periodic_maintenance_revisit_cannot_replace_a_saved_frontier_without_work() {
+    use super::super::super::directory_cursor::DirectoryCheckpoint;
+    use crate::data_usage_define::{MaintenancePolicies, MaintenancePolicy};
+
+    let (mut scanner, root) = build_test_scanner().await;
+    let _guard = TestGuard { temp_dir: Some(root) };
+    let mut cache = DataUsageCache::default();
+    cache.prepare_bucket_checkpoint("bucket", 11, 7, SOURCE, PLAN, bound_checkpoint().1);
+    cache.info.scan_progress.as_mut().expect("active sweep").requested_plan = DataUsageScanPlanDigest([97; 32]);
+    cache.info.scan_directory_source = Some("fixture-disk".to_owned());
+    cache.replace("bucket", "", DataUsageEntry::default());
+    cache.replace(
+        "bucket/z",
+        "bucket",
+        DataUsageEntry {
+            objects: 1,
+            size: 1,
+            ..Default::default()
+        },
+    );
+    cache.seal_scan_frontier(Some("bucket/z")).expect("saved linked prefix");
+    let [receipt, _] = DirectoryCheckpoint::storage_fixture(&cache.info, 4, [1, 1]).await;
+    scanner
+        .directory_checkpoints
+        .entry("bucket".to_owned())
+        .or_default()
+        .insert("fixture-disk".to_owned(), Arc::new(std::sync::Mutex::new(Some(receipt.clone()))));
+    cache.info.scan_directory_work = vec![receipt];
+    let store = FixtureStore::new();
+    let revisions = DataUsageCache::default()
+        .load_with_revisions(store.clone(), CACHE_NAME)
+        .await
+        .expect("initial revisions");
+    let revisions = cache
+        .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, &revisions, 0, CancellationToken::new())
+        .await
+        .expect("persist the pre-rewind frontier")
+        .expect("saved revision");
+    prepare_scanner(&mut scanner, cache);
+    scanner.maintenance_policies = MaintenancePolicies {
+        lifecycle: MaintenancePolicy::Active(DataUsageScanPlanDigest([98; 32])),
+        ..Default::default()
+    };
+    scanner.start_linked_maintenance_revisit();
+
+    let folder = CachedFolder {
+        name: "bucket".to_owned(),
+        parent: None,
+        object_heal_prob_div: 1,
+    };
+    assert!(
+        scanner
+            .checkpoint_snapshot(&folder, &hash_path("bucket"), &DataUsageEntry::default())
+            .is_none(),
+        "the same saved receipt is not periodic progress on a newly started revisit"
+    );
+    assert_eq!(store.strict_load().await.validated_scan_frontier(), Some("bucket/z"));
+
+    let mut root = DataUsageEntry::default();
+    root.add_child(&hash_path("bucket/a"));
+    scanner.new_cache.replace(
+        "bucket/a",
+        "bucket",
+        DataUsageEntry {
+            objects: 1,
+            size: 1,
+            ..Default::default()
+        },
+    );
+    scanner.record_completed_child("bucket/a");
+    let snapshot = scanner
+        .checkpoint_snapshot(&folder, &hash_path("bucket"), &root)
+        .expect("completed work can be persisted before reaching the old frontier");
+    snapshot
+        .save_with_revisions_for_epoch(store.clone(), CACHE_NAME, &revisions, 0, CancellationToken::new())
+        .await
+        .expect("persist the new frontier");
+    let saved = store.strict_load().await;
+    assert_eq!(saved.validated_scan_frontier(), Some("bucket/a"));
+    assert_eq!(saved.checked_flatten("bucket").expect("saved accounting").objects, 1);
+    scanner.last_revisit_checkpoint = Some(Arc::new(snapshot));
+    assert!(
+        scanner.checkpoint_snapshot(&folder, &hash_path("bucket"), &root).is_none(),
+        "the old baseline must not let a duplicate periodic position through"
+    );
+}
+
 async fn nested_periodic_snapshot(
     corrupt_first: bool,
     root_scalars: (usize, usize),
@@ -127,7 +216,7 @@ async fn nested_periodic_snapshot(
         .expect("walk pauses before third healthy object");
         assert_eq!(budget.progress().0, 2, "capture must precede ancestor unwind and further object reads");
         assert!(!parent.is_cancelled(), "periodic capture must not use cancellation linking");
-        snapshot
+        Arc::unwrap_or_clone(snapshot)
     };
     assert!(!snapshot.info.snapshot_complete);
     assert!(

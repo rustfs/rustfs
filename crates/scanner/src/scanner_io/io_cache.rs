@@ -1902,7 +1902,7 @@ impl ScannerIOCache for SetDisks {
                         "Scanner disk bucket cache ready"
                     );
 
-                    let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel::<DataUsageCache>(1);
+                    let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel::<Arc<DataUsageCache>>(1);
                     let (node_tx, mut node_rx) = crate::workload_admission::scanner_node_request_channel();
 
                     let resumed_watch_sweep = cache.has_scan_position();
@@ -2017,7 +2017,7 @@ impl ScannerIOCache for SetDisks {
                                         leader_epoch,
                                     },
                                     cache_name.as_str(),
-                                    &Arc::new(checkpoint),
+                                    &checkpoint,
                                     &mut revisions,
                                 )
                                 .await

@@ -805,7 +805,12 @@ impl DataUsageDurableProgress {
                 && (previous.source_frontier(active).is_some()
                     || (active == old && previous.raw.values().any(|page| page.committed_entries() > 0)))
         });
-        let linked_rewound = linked_rewind_started && (self.frontier.is_some() || self.enumeration_advanced_from(previous));
+        let linked_rewound = linked_rewind_started
+            && (self
+                .frontier
+                .as_deref()
+                .is_some_and(|now| previous.source_frontier(active) != Some(now))
+                || self.enumeration_advanced_from(previous));
         // A newly counted child may supersede the linked frontier without
         // authorizing loss of raw positions outside that child's subtree.
         let rewound_frontier = linked_rewound || (linked_rewind_started && self.counted_maintenance_rewind_from(previous));
@@ -829,7 +834,7 @@ impl DataUsageDurableProgress {
             });
         let restarted_directory = |before: &crate::scanner_folder::DirectoryProgress| {
             Some(before.physical.endpoint.as_str()) == active
-                && directory_progress_for(&self.listings, &before.parent, |entry| &entry.parent)
+                && directory_progress_for(&self.compacted, &before.parent, |entry| &entry.parent)
                     .any(|after| after.restarted_maintenance(before))
         };
         if switched {
@@ -865,7 +870,17 @@ impl DataUsageDurableProgress {
                 });
         }
         for before in &previous.listings {
-            if !directory_progress_for(&self.listings, &before.parent, |entry| &entry.parent).any(|after| after.extends(before))
+            let mut after = directory_progress_for(&self.listings, &before.parent, |entry| &entry.parent);
+            // A pending linked revisit can reopen a changed root from
+            // scratch. A fresh receipt for that root replaces its listing,
+            // but says nothing about compacted accounting or another replica.
+            let relisted_root = linked_rewound
+                && before.parent == self.bucket
+                && Some(before.physical.endpoint.as_str()) == active
+                && directory_progress_for(&self.listings, &before.parent, |entry| &entry.parent)
+                    .any(|entry| entry.physical.endpoint == before.physical.endpoint && !entry.same_source(before));
+            if !relisted_root
+                && !after.any(|entry| entry.extends(before))
                 && !self.covers_on(Some(&before.physical.endpoint), &before.parent)
             {
                 return false;

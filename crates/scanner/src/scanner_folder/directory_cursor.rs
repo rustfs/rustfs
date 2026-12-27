@@ -272,6 +272,7 @@ pub(super) struct DirectoryWork {
     pub(super) gap: bool,
     compacted: bool,
     maintenance_revisit: MaintenanceRevisit,
+    compacted_maintenance_rewind: bool,
     recorder: Option<Recorder>,
 }
 
@@ -282,7 +283,14 @@ impl DirectoryWork {
         }
     }
     pub(super) fn start_maintenance_revisit(&mut self, policies: MaintenancePolicies) -> bool {
-        self.maintenance_revisit.record(policies)
+        if !self.maintenance_revisit.record(policies) {
+            return false;
+        }
+        self.compacted_maintenance_rewind = self.compacted && self.names.through().is_some();
+        true
+    }
+    fn uncounted_maintenance_rewind(&self) -> bool {
+        self.compacted_maintenance_rewind && (!self.compacted || self.gap || self.names.through().is_none())
     }
     fn maybe_checkpoint(&mut self) {
         if let Some(recorder) = &mut self.recorder
@@ -293,7 +301,11 @@ impl DirectoryWork {
         }
     }
     pub(super) fn checkpoint(&self) {
-        if let Some(recorder) = &self.recorder {
+        // A replayed membership list cannot replace the subtotal it was
+        // copied from. Keep the last receipt until a new child is accounted.
+        if !self.uncounted_maintenance_rewind()
+            && let Some(recorder) = &self.recorder
+        {
             recorder.save(self);
         }
     }
@@ -821,7 +833,9 @@ impl Drop for ScannerDirectory {
         // An owner cancellation can still persist a partial cache. Keep its
         // last accepted native position while releasing the live reader.
         listing.work.checkpoint();
-        if self.budget.reason().is_none() {
+        // The retained receipt still owes the rewind; do not resume the
+        // uncommitted queue with an already-updated maintenance marker.
+        if self.budget.reason().is_none() || listing.work.uncounted_maintenance_rewind() {
             return;
         }
         let mut slots = PARKED.lock().unwrap_or_else(|p| p.into_inner());

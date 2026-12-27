@@ -309,6 +309,23 @@ async fn durable_maintenance_rewind_accepts_recounted_compacted_child_at_same_po
         "a sealed listing alone is not counted work"
     );
 
+    // Reusing an earlier sibling and retaining raw positions is not work
+    // inside the compacted directory. A listing without a subtotal must
+    // not replace a counted receipt even when those other positions match.
+    cache.info.scan_directory_work[0].clone_from(&counted);
+    cache.info.scan_directory_work[0].aggregate = None;
+    cache.info.scan_directory_work[0].digest = cache.info.scan_directory_work[0]
+        .checksum(cache.info.scan_directory_work[0].manifest())
+        .expect("sign listing without subtotal");
+    cache.info.scan_raw_enumeration_page_index = Some(raw("bucket/b/obj-000006"));
+    cache.seal_scan_frontier(Some("bucket/a")).expect("reseal reused sibling");
+    assert!(
+        !cache.durable_scan_progress().advanced_from(&before),
+        "unchanged enumeration and reused linked coverage cannot replace a subtotal"
+    );
+    cache.info.scan_raw_enumeration_page_index = None;
+    cache.seal_scan_frontier(None).expect("partway through the compacted child");
+
     assert_eq!(counted.display_usage(&cache.info).expect("six counted children").1.objects, 6);
     cache.info.scan_directory_work = vec![counted];
     let after = cache.durable_scan_progress();

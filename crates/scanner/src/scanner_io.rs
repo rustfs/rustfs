@@ -1868,7 +1868,7 @@ pub struct ScannerSourceTurnReceipt {
 pub struct ScannerDiskScanOptions {
     pub scan_mode: HealScanMode,
     pub prefix_scan_scope: Option<ScannerBucketPrefixScanScope>,
-    pub checkpoint_tx: Option<mpsc::Sender<DataUsageCache>>,
+    pub checkpoint_tx: Option<mpsc::Sender<Arc<DataUsageCache>>>,
     /// Local interruption state shared with the coordinator; not part of RPC or cache formats.
     pub local_stop: Option<Arc<ScannerLocalStop>>,
     /// Configured drive count of the owning erasure set, independent of transient offline slots.

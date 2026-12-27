@@ -1220,7 +1220,7 @@ async fn scan_and_persist_local_bucket_with_store(
         (supports_durable_progress && checkpoint_plan_digest.is_some()).then(|| cache.durable_scan_progress());
 
     let set_disks = scanner_set_disk_inventory(set.as_ref()).await;
-    let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel::<DataUsageCache>(1);
+    let (checkpoint_tx, mut checkpoint_rx) = mpsc::channel::<Arc<DataUsageCache>>(1);
     let (node_tx, mut node_rx) = crate::workload_admission::scanner_node_request_channel();
     let scan_ctx = ctx.child_token();
     #[cfg(feature = "e2e-test-hooks")]
@@ -1336,7 +1336,7 @@ async fn scan_and_persist_local_bucket_with_store(
                         leader_epoch,
                     },
                     &cache_name,
-                    &Arc::new(checkpoint),
+                    &checkpoint,
                     &mut revisions,
                 )
                 .await

@@ -136,6 +136,99 @@ async fn maintenance_revisit_keeps_the_reused_prefix_when_the_next_child_stops()
 }
 
 #[tokio::test]
+#[serial]
+async fn maintenance_revisit_compacted_zero_work_retains_subtotal() {
+    use super::super::checkpoint_fixture::write_checkpoint_object;
+
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let root = temp.path().join("disk");
+    crate::scanner_folder::TEST_FORCE_COMPACTION_WIDTH
+        .scope(16, async {
+            let mut cache = seed_flat_bucket(&root, 0).await;
+            write_checkpoint_object(&root, "a/0000", &[(None, 1)]).await;
+            for index in 0..40 {
+                write_checkpoint_object(&root, &format!("b/{index:04}"), &[(None, 1)]).await;
+            }
+            let subtotal = |cache: &DataUsageCache| {
+                cache
+                    .info
+                    .scan_directory_work
+                    .iter()
+                    .find(|receipt| receipt.parent() == "bucket/b")
+                    .and_then(|receipt| receipt.display_usage(&cache.info))
+                    .map(|(_, usage, _)| usage.objects)
+            };
+            let disk = open_fixture_disk(&root).await;
+            let scan = |cache, config| {
+                let budget = ScannerCycleBudget::new_with_progress_tracking(&CancellationToken::new(), config);
+                scan_data_folder(
+                    budget.token(),
+                    budget,
+                    vec![disk.clone()],
+                    disk.clone(),
+                    cache,
+                    None,
+                    HealScanMode::Normal,
+                    SCANNER_SLEEPER.clone(),
+                )
+            };
+            let config = ScannerCycleBudgetConfig {
+                max_objects: Some(6),
+                ..Default::default()
+            };
+            for _ in 0..5 {
+                let Err(ScannerError::PartialCache(partial)) = scan(cache, config).await else {
+                    panic!("the fixture must stop inside b");
+                };
+                cache = *partial;
+                if subtotal(&cache).is_some_and(|objects| objects > 2) {
+                    break;
+                }
+            }
+            let saved = subtotal(&cache)
+                .filter(|&objects| objects > 2)
+                .expect("b has a compacted subtotal");
+            assert_eq!(cache.checked_flatten("bucket/a").expect("completed sibling").objects, 1);
+            cache
+                .seal_scan_frontier(Some("bucket/a"))
+                .expect("seal the completed sibling");
+
+            let mut policy = (*keep_everything_rule()).clone();
+            policy.rules[0].filter.as_mut().expect("fixture filter").prefix = Some("b/".into());
+            cache.info.lifecycle = Some(Arc::new(policy));
+            cache.info.scan_progress.as_mut().expect("active sweep").requested_plan = crate::DataUsageScanPlanDigest([97; 32]);
+            let before = cache.durable_scan_progress();
+            let Err(ScannerError::PartialCache(paused)) = scan(
+                cache,
+                ScannerCycleBudgetConfig {
+                    max_directories: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            else {
+                panic!("the second turn must stop before b counts any children");
+            };
+            assert_eq!(subtotal(&paused), Some(saved), "a no-work rewind must not erase the subtotal");
+            assert!(!paused.durable_scan_progress().advanced_from(&before));
+            let Err(ScannerError::PartialCache(resumed)) = scan(
+                *paused,
+                ScannerCycleBudgetConfig {
+                    max_objects: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            else {
+                panic!("the next turn must resume the pending revisit");
+            };
+            assert_eq!(subtotal(&resumed), Some(1), "the warm resume must recount from the start of b");
+            assert!(resumed.durable_scan_progress().advanced_from(&before));
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn maintenance_revisit_can_replace_an_active_raw_only_position_once() {
     fn raw(parent: &str) -> RawEnumerationPageIndex {
         let mut index = RawEnumerationPageIndex::new(parent, 1).expect("page owner");
@@ -618,6 +711,7 @@ async fn linked_maintenance_keeps_late_mutation_pending_after_reusing_an_earlier
             assert_eq!(rule_evaluations("a/0000"), 1);
             write_checkpoint_object(&root, "a/0000", &[(Some(Uuid::from_u128(1)), 11)]).await;
             let marker = root.join("bucket/transient-empty-directory");
+            let before = first.outcome.durable_scan_progress();
             let second = BEFORE_VERIFY_CURRENT_HOOK
                 .scope(
                     std::cell::RefCell::new(Some((
@@ -630,6 +724,11 @@ async fn linked_maintenance_keeps_late_mutation_pending_after_reusing_an_earlier
             assert!(!second.finished);
             assert_eq!(rule_evaluations("a/0000"), 1, "the earlier child was already reused");
             assert!(second.outcome.completed_bucket_observation().is_none());
+            let after = second.outcome.durable_scan_progress();
+            assert!(
+                after.advanced_from(&before),
+                "the late revisit must survive the shutdown progress check: {before:?} -> {after:?}"
+            );
             let mut cache = second.outcome;
             assert!(cache.validated_scan_frontier().is_some(), "the next turn must adopt the revisit");
             assert_eq!(

@@ -396,6 +396,7 @@ async fn build_test_scanner() -> (FolderScanner, std::path::PathBuf) {
         last_checkpoint_objects: 0,
         last_checkpoint_at: crate::sys::ScannerRuntime::prod().now_instant(),
         last_checkpoint_build_time: Duration::ZERO,
+        last_revisit_checkpoint: None,
         update_current_path,
         budget: ScannerCycleBudget::new(&CancellationToken::new(), Default::default()),
         skip_heal: Arc::new(AtomicBool::new(false)),

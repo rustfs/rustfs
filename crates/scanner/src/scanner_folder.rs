@@ -1010,7 +1010,7 @@ pub struct FolderScanner {
     set_drive_count: Option<usize>,
 
     usage_updates: Option<ScannerUsageUpdates>,
-    checkpoint_tx: Option<mpsc::Sender<DataUsageCache>>,
+    checkpoint_tx: Option<mpsc::Sender<Arc<DataUsageCache>>>,
     checkpoint_ancestors: Vec<ScannerCheckpointAncestor>,
     checkpoint_depth: usize,
     checkpoint_objects: u64,
@@ -1020,6 +1020,7 @@ pub struct FolderScanner {
     last_checkpoint_objects: u64,
     last_checkpoint_at: ScannerInstant,
     last_checkpoint_build_time: Duration,
+    last_revisit_checkpoint: Option<Arc<DataUsageCache>>,
 
     update_current_path: UpdateCurrentPathFn,
 
@@ -1944,6 +1945,10 @@ impl FolderScanner {
         let snapshot = self.checkpoint_snapshot(folder, hash, into);
         self.last_checkpoint_build_time = self.sleeper.runtime().elapsed(self.last_checkpoint_at);
         if let Some(snapshot) = snapshot {
+            let snapshot = Arc::new(snapshot);
+            if self.revisit_maintenance {
+                self.last_revisit_checkpoint = Some(snapshot.clone());
+            }
             permit.send(snapshot);
         }
     }
@@ -1994,6 +1999,17 @@ impl FolderScanner {
             && snapshot.info.scan_raw_enumeration_page_index.is_none()
             && snapshot.info.scan_coverage_receipt.is_none()
             && snapshot.info.scan_directory_work.is_empty()
+        {
+            return None;
+        }
+        if self.revisit_maintenance
+            && !snapshot.durable_scan_progress().advanced_from(
+                &self
+                    .last_revisit_checkpoint
+                    .as_deref()
+                    .unwrap_or(&self.old_cache)
+                    .durable_scan_progress(),
+            )
         {
             return None;
         }
@@ -2779,9 +2795,10 @@ impl FolderScanner {
             Err(e) => return Err(ScannerError::Io(e)),
         };
         if dir_reader.as_ref().is_some_and(|reader| reader.directory_replaced) && self.resume_frontier.is_some() {
-            // Names from a replaced directory cannot validate the saved
-            // child prefix. Finish this walk only as an observation.
-            self.coverage_gap = true;
+            // A root revisit can discard all inherited coverage and start
+            // fresh. For a descendant, earlier work may already include
+            // links reused under the invalidated frontier.
+            self.coverage_gap |= !(self.revisit_maintenance && folder.parent.is_none());
             self.resume_frontier = None;
         }
         let mut pending_entry_progress = 0_u64;
@@ -3752,7 +3769,7 @@ pub(crate) async fn scan_data_folder_scoped(
     scan_mode: HealScanMode,
     sleeper: DynamicSleeper,
     prefix_scan_scope: Option<ScannerBucketPrefixScanScope>,
-    checkpoint_tx: Option<mpsc::Sender<DataUsageCache>>,
+    checkpoint_tx: Option<mpsc::Sender<Arc<DataUsageCache>>>,
     local_stop: Option<Arc<crate::scanner_io::ScannerLocalStop>>,
 ) -> Result<DataUsageCache, ScannerError> {
     scan_data_folder_scoped_with_set_width(
@@ -3785,7 +3802,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
     scan_mode: HealScanMode,
     sleeper: DynamicSleeper,
     prefix_scan_scope: Option<ScannerBucketPrefixScanScope>,
-    checkpoint_tx: Option<mpsc::Sender<DataUsageCache>>,
+    checkpoint_tx: Option<mpsc::Sender<Arc<DataUsageCache>>>,
     local_stop: Option<Arc<crate::scanner_io::ScannerLocalStop>>,
     maintenance_unavailable: MaintenanceUnavailable,
 ) -> Result<DataUsageCache, ScannerError> {
@@ -3939,6 +3956,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
         last_checkpoint_objects: 0,
         last_checkpoint_at: initial_checkpoint_at,
         last_checkpoint_build_time: Duration::ZERO,
+        last_revisit_checkpoint: None,
         update_current_path,
         budget: budget.clone(),
         skip_heal,
@@ -4040,14 +4058,13 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
                         .filter_map(|receipt| receipt.clone().downgrade_after_mutation(&scanner.old_cache.info)),
                 );
             }
+            let revisit_root_index = revisit_frontier
+                .as_ref()
+                .and_then(|_| scanner.old_cache.raw_enumeration_page_index_for_parent(&bucket_name))
+                .cloned();
             let new_cache = scanner.as_mut_new_cache();
             new_cache.force_compact(force_compact_limit_for_sweep(late_revisit));
             let revisit_frontier = revisit_frontier.filter(|path| path.len() <= 16 * 1024 && new_cache.find(path).is_some());
-            if revisit_frontier.is_some() {
-                // A fresh listing on this replica must not reject the link
-                // cursor because of an obsolete physical directory stamp.
-                revisit_directories.retain(|receipt| Some(receipt.endpoint()) != new_cache.info.scan_directory_source.as_deref());
-            }
             let revisit_pending = revisit_frontier.is_some() || !revisit_directories.is_empty();
             new_cache.info.last_update = Some(SystemTime::now());
             new_cache.info.next_cycle = next_cycle;
@@ -4098,6 +4115,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
                 new_cache.info.scan_directory_source = directory_source;
                 new_cache.info.scan_source_trees = source_trees;
                 new_cache.info.scan_directory_work = revisit_directories;
+                new_cache.info.scan_raw_enumeration_page_index = revisit_root_index;
                 new_cache.seal_scan_frontier(revisit_frontier.as_deref())?;
             }
             if had_scan_checkpoint {
@@ -4189,13 +4207,12 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
                     new_cache.info.scan_coverage_receipt = None;
                     new_cache.info.scan_coverage_measured_at = None;
                 }
-                if scanner.revisit_maintenance && !root_has_progress && {
+                if scanner.revisit_maintenance && scanner.last_revisit_checkpoint.is_none() && !root_has_progress && {
                     let previous = scanner.old_cache.durable_scan_progress();
                     let current = new_cache.durable_scan_progress();
                     !current.enumeration_advanced_from(&previous) && !current.counted_maintenance_rewind_from(&previous)
                 } {
-                    // A copied listing is not work from this rewind. Keep its
-                    // old position and policy state so the next turn can retry.
+                    directory_cursor::forget_bucket(&scanner.local_disk, &scanner.old_cache.info);
                     let mut paused = scanner.old_cache;
                     paused.info.pending_heals = std::mem::take(&mut new_cache.info.pending_heals);
                     paused.info.size_reconciliation = std::mem::take(&mut new_cache.info.size_reconciliation);
@@ -4212,6 +4229,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
                     || new_cache.info.scan_raw_enumeration_cursor.is_some()
                     || new_cache.info.scan_raw_enumeration_page_index.is_some()
                     || !new_cache.info.size_reconciliation.is_empty()
+                    || scanner.last_revisit_checkpoint.is_some()
                 {
                     if new_cache.root().is_some() {
                         // Interrupted sweeps seal a resume frontier after this.
@@ -4232,6 +4250,21 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
                         set_scan_checkpoint(new_cache, checkpoint_reason_from_budget(budget.reason()));
                     }
                     new_cache.seal_scan_frontier(coverage_frontier.as_deref())?;
+                    if let Some(saved) = scanner.last_revisit_checkpoint.take()
+                        && !new_cache
+                            .durable_scan_progress()
+                            .advanced_from(&saved.durable_scan_progress())
+                    {
+                        // A periodic snapshot may already be durable, or
+                        // still queued when the walk returns. Do not replace
+                        // it with an older position, including at zero work.
+                        directory_cursor::forget_bucket(&scanner.local_disk, &scanner.old_cache.info);
+                        let mut retained = Arc::unwrap_or_clone(saved);
+                        retained.info.snapshot_complete = false;
+                        retained.info.pending_heals = std::mem::take(&mut new_cache.info.pending_heals);
+                        retained.info.size_reconciliation = std::mem::take(&mut new_cache.info.size_reconciliation);
+                        *new_cache = retained;
+                    }
                     if new_cache.info.scan_progress.is_some() {
                         if let Some(checkpoint) = &new_cache.info.scan_checkpoint {
                             global_metrics().record_scanner_checkpoint_set(
@@ -4462,6 +4495,7 @@ mod size_reconciliation_reconcile_tests {
             last_checkpoint_objects: 0,
             last_checkpoint_at: ScannerRuntime::prod().now_instant(),
             last_checkpoint_build_time: Duration::ZERO,
+            last_revisit_checkpoint: None,
             update_current_path,
             budget: ScannerCycleBudget::new(&CancellationToken::new(), Default::default()),
             skip_heal: Arc::new(AtomicBool::new(false)),
