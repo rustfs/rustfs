@@ -19,7 +19,7 @@ pub(super) struct Key {
 
 impl Key {
     pub(super) fn new(access: &Access, method: &str, request: Option<Uuid>) -> Self {
-        Self::derive(access.store.id, method, access.caller, request.unwrap_or_else(Uuid::new_v4))
+        Self::derive(access.store.id, method, access.caller(), request.unwrap_or_else(Uuid::new_v4))
     }
 
     pub(super) fn derive(deployment: Uuid, method: &str, caller: [u8; 32], request: Uuid) -> Self {
@@ -106,6 +106,10 @@ impl Job {
             return Err(s3_error!(PreconditionFailed));
         }
         Ok(route)
+    }
+
+    pub(super) fn scope(&self) -> AdminResourceScope<'_> {
+        AdminResourceScope::bucket_object(&self.bucket, &self.prefix)
     }
 
     pub(super) fn path(&self) -> String {
@@ -258,6 +262,104 @@ impl Claim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "license"))]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ghsa_cq6h_heal_job_access_follows_the_stored_bucket_and_literal_prefix() {
+        use crate::admin::operation::test_support::TestRequest;
+        use crate::admin::runtime_sources::ServerContextSlot;
+        use rustfs_iam::store::{Store as _, UserType, object::IAM_CONFIG_PREFIX};
+        use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+        use rustfs_policy::policy::Policy;
+        use rustfs_s3_types::S3ErrorCode;
+
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .prefix("heal_v5_scope")
+            .disk_count(1)
+            .build()
+            .await;
+        crate::admin::storage_api::runtime::bootstrap_ctx().set_endpoints(env.endpoint_pools.clone());
+        let store = &env.ecstore;
+        rustfs_iam::store::object::ObjectStore::new(store.clone())
+            .save_iam_config(json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .unwrap();
+        let iam = rustfs_iam::build_iam_sys(store.clone()).await.unwrap();
+        let user = "heal-worker";
+        let secret = Uuid::new_v4().to_string();
+        iam.create_user(
+            user,
+            &AddOrUpdateUserReq {
+                secret_key: secret.clone(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+        iam.set_policy(user, Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"admin:Heal","Resource":"arn:aws:s3:::photos/public/*"}]}"#,
+        ).unwrap()).await.unwrap();
+        iam.policy_db_set(user, UserType::Reg, false, user).await.unwrap();
+        let context = Arc::new(AppContext::with_default_interfaces(
+            store.clone(),
+            iam.clone(),
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
+        ));
+        assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+            access_key: "heal-test-root".to_owned(),
+            secret_key: Uuid::new_v4().to_string(),
+            status: "on".to_owned(),
+            ..Default::default()
+        }));
+        let slot = ServerContextSlot::new();
+        assert!(slot.install(context));
+        let req = TestRequest::new(http::Method::GET, "/rustfs/admin/v5/healJobs/test")
+            .extension(slot)
+            .credentials(user, &secret, None)
+            .build();
+        let access = Access::authenticate(&req, GET).await.unwrap();
+        let input = Create {
+            bucket: Some("photos".into()),
+            prefix: Some("public/picture".into()),
+            ..Default::default()
+        }
+        .normalize()
+        .unwrap();
+        let key = Key::new(&access, CREATE, None);
+        let job = Job::new(key, &input, 1);
+        let owner = access.caller();
+        let claim = Claim::new(key, owner, digest(&input).unwrap(), Some(job));
+        let saved = store.clone();
+        with_config_object_write_lock(
+            store.clone(),
+            key.lock(),
+            move |guard| async move { claim.save(&saved, &guard, None).await },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let job = access.read_job(&req, key.id).await.expect("allowed stored prefix");
+        assert_eq!(job.path(), "photos/public/picture");
+        for scope in [
+            AdminResourceScope::bucket(""),
+            AdminResourceScope::bucket("photos"),
+            AdminResourceScope::bucket_object("photos", "private/picture"),
+            AdminResourceScope::bucket_object("other", "public/picture"),
+        ] {
+            assert_eq!(access.authorize(&req, scope).await.unwrap_err().code(), &S3ErrorCode::AccessDenied);
+        }
+        iam.set_policy(user, Policy::parse_config(
+                br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"admin:Heal","Resource":"*"},{"Effect":"Deny","Action":"admin:Heal","Resource":"arn:aws:s3:::photos/public/*"}]}"#,
+            ).unwrap()).await.unwrap();
+        let error = access
+            .read_job(&req, key.id)
+            .await
+            .err()
+            .expect("the current explicit deny applies");
+        assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+    }
 
     #[test]
     fn admission_claim_pins_the_deployment_caller_method_and_normalized_request() {

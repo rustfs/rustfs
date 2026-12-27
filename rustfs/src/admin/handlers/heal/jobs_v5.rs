@@ -15,7 +15,10 @@ use super::{
     require_cluster_heal_control_capability, route_cluster_heal_control, submit_cluster_heal_channel_command,
     validate_heal_request_mode, validate_heal_selector, validate_heal_start_options, validate_heal_target,
 };
-use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_context_and_scope};
+use crate::admin::auth::{
+    AdminResourceScope, authenticate_envelope_credentials_with_context,
+    authorize_authenticated_admin_envelope_with_context_and_scope,
+};
 use crate::admin::handlers::{
     admin_v5::{deployment_methods, etag_mismatch, read_json_body_with_validated_query, read_limited_json_body, valid_etag},
     bucket_settings_v5::present_value,
@@ -162,11 +165,12 @@ struct Cancel {
 struct Access {
     app: Arc<AppContext>,
     store: Arc<ECStore>,
-    caller: [u8; 32],
+    cred: rustfs_credentials::Credentials,
+    owner: bool,
 }
 
 impl Access {
-    async fn authorize(req: &AdminRequest, method: &'static str) -> S3Result<Self> {
+    async fn authenticate(req: &AdminRequest, method: &'static str) -> S3Result<Self> {
         if req.method()
             != if method == GET {
                 http::Method::GET
@@ -178,35 +182,61 @@ impl Access {
         }
         let app = app_context_from_envelope(req.envelope()).ok_or_else(unavailable)?;
         let store = object_store_from_envelope(req.envelope()).ok_or_else(unavailable)?;
-        let cred = authorize_admin_envelope_with_context_and_scope(
-            req.envelope(),
-            vec![Action::AdminAction(AdminAction::HealAdminAction)],
-            AdminResourceScope::bucket_object("", ""),
-        )
-        .await?;
+        let credentials = req
+            .credentials()
+            .ok_or_else(|| s3_error!(InvalidRequest, "authentication required"))?;
+        let (cred, owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
         if store.id.is_nil()
             || !Arc::ptr_eq(&store, &app.object_store())
             || !deployment_methods(req, &store).await.contains(&method)
         {
             return Err(unavailable());
         }
-        Ok(Self {
-            app,
-            store,
-            caller: credential_digest(&cred),
-        })
+        Ok(Self { app, store, cred, owner })
     }
 
-    async fn recheck(&self, req: &AdminRequest, method: &'static str, guard: &WriteCommitGuard) -> S3Result<()> {
-        let current = Self::authorize(req, method).await?;
+    fn caller(&self) -> [u8; 32] {
+        credential_digest(&self.cred)
+    }
+
+    async fn authorize(&self, req: &AdminRequest, scope: AdminResourceScope<'_>) -> S3Result<()> {
+        authorize_authenticated_admin_envelope_with_context_and_scope(
+            req.envelope(),
+            &self.cred,
+            self.owner,
+            vec![Action::AdminAction(AdminAction::HealAdminAction)],
+            scope,
+        )
+        .await
+    }
+
+    async fn read_job(&self, req: &AdminRequest, id: Uuid) -> S3Result<Job> {
+        let job = Job::read(&self.store, id).await;
+        // A caller without a global grant cannot use a missing record to probe job IDs.
+        let scope = match &job {
+            Ok(job) => job.scope(),
+            Err(_) => AdminResourceScope::bucket_object("", ""),
+        };
+        self.authorize(req, scope).await?;
+        job
+    }
+
+    async fn recheck(
+        &self,
+        req: &AdminRequest,
+        method: &'static str,
+        guard: &WriteCommitGuard,
+        scope: AdminResourceScope<'_>,
+    ) -> S3Result<()> {
+        let current = Self::authenticate(req, method).await?;
         if guard.is_lock_lost()
-            || current.caller != self.caller
+            || current.caller() != self.caller()
             || !Arc::ptr_eq(&current.app, &self.app)
             || !Arc::ptr_eq(&current.store, &self.store)
         {
             return Err(unavailable());
         }
-        Ok(())
+        current.authorize(req, scope).await
     }
 
     async fn status(&self, job: &Job, items: bool) -> S3Result<HealTaskStatusPayload> {
@@ -257,18 +287,24 @@ fn status_payload(response: &HealChannelResponse) -> S3Result<HealTaskStatusPayl
 #[async_trait::async_trait]
 impl Operation for CreateHealJobV5Handler {
     async fn call(&self, mut req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let access = Access::authorize(&req, CREATE).await?;
+        let access = Access::authenticate(&req, CREATE).await?;
         let query: CreateQuery = parse_query(req.uri().query())?;
         let input = read_json_body_with_validated_query::<Create>(&mut req, MAX_BODY)
             .await?
             .normalize()?;
+        access
+            .authorize(&req, AdminResourceScope::bucket_object(&input.bucket, &input.obj_prefix))
+            .await?;
         let key = Key::new(&access, CREATE, request_id(query.request_id.as_deref())?);
         let binding = digest(&input)?;
         let result = with_config_object_write_lock(access.store.clone(), key.lock(), move |guard| async move {
-            access.recheck(&req, CREATE, &guard).await?;
+            access
+                .recheck(&req, CREATE, &guard, AdminResourceScope::bucket_object(&input.bucket, &input.obj_prefix))
+                .await?;
             if let Some((claim, _)) = key.read(&access.store).await? {
-                claim.check(access.caller, binding)?;
+                claim.check(access.caller(), binding)?;
                 let job = claim.job()?;
+                access.authorize(&req, job.scope()).await?;
                 if claim.state == Disposition::Pending {
                     // A lost admission response can only be reconciled by observing
                     // this exact token. Never issue a second force-start.
@@ -284,9 +320,11 @@ impl Operation for CreateHealJobV5Handler {
             let mut start = build_heal_channel_request(&input);
             start.id = job.token.to_string();
             let id = start.id.clone();
-            let mut claim = Claim::new(key, access.caller, binding, Some(job));
+            let mut claim = Claim::new(key, access.caller(), binding, Some(job));
             let revision = claim.save(&access.store, &guard, None).await?;
-            access.recheck(&req, CREATE, &guard).await?;
+            access
+                .recheck(&req, CREATE, &guard, AdminResourceScope::bucket_object(&input.bucket, &input.obj_prefix))
+                .await?;
             let command = Envelope::start(start, new_heal_control_metadata(&route)?).map_err(|_| unavailable())?;
             let Outcome::Start { task_id, admission } =
                 route_cluster_heal_control(&access.app, &route, command, &id, true).await?
@@ -306,13 +344,13 @@ impl Operation for CreateHealJobV5Handler {
 #[async_trait::async_trait]
 impl Operation for GetHealJobV5Handler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let access = Access::authorize(&req, GET).await?;
+        let access = Access::authenticate(&req, GET).await?;
         if !req.body_is_known_empty() {
             return Err(s3_error!(InvalidArgument));
         }
         let page: Page = parse_query(req.uri().query())?;
         let id = job_id(params)?;
-        let job = Job::read(&access.store, id).await?;
+        let job = access.read_job(&req, id).await?;
         let scope = PageScope::new(&req, GET, &job.etag()?)?;
         let window = page.open(&scope)?;
         let payload = access.status(&job, window.needs_items()).await?;
@@ -324,8 +362,9 @@ impl Operation for GetHealJobV5Handler {
 #[async_trait::async_trait]
 impl Operation for CancelHealJobV5Handler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let access = Access::authorize(&req, CANCEL).await?;
+        let access = Access::authenticate(&req, CANCEL).await?;
         let id = job_id(params)?;
+        let job = access.read_job(&req, id).await?;
         let body: Cancel = read_limited_json_body(&mut req, MAX_BODY).await?;
         if !valid_etag(&body.etag) {
             return Err(s3_error!(InvalidArgument));
@@ -333,15 +372,14 @@ impl Operation for CancelHealJobV5Handler {
         let key = Key::new(&access, CANCEL, request_id(body.request_id.as_deref())?);
         let binding = digest(&(id, &body.etag))?;
         with_config_object_write_lock(access.store.clone(), key.lock(), move |guard| async move {
-            access.recheck(&req, CANCEL, &guard).await?;
+            access.recheck(&req, CANCEL, &guard, job.scope()).await?;
             let existing = key.read(&access.store).await?;
             if let Some((record, _)) = &existing {
-                record.check(access.caller, binding)?;
+                record.check(access.caller(), binding)?;
                 if record.state == Disposition::Accepted {
                     return Ok(());
                 }
             }
-            let job = Job::read(&access.store, id).await?;
             job.verify(&body.etag)?;
             let mut state = State::from_report(&access.status(&job, false).await?)?;
             if !matches!(state, State::Running | State::Cancelled) {
@@ -351,13 +389,13 @@ impl Operation for CancelHealJobV5Handler {
                 Some(pair) if state == State::Cancelled => pair,
                 Some(_) => return Err(unavailable()),
                 None => {
-                    let claim = Claim::new(key, access.caller, binding, None);
+                    let claim = Claim::new(key, access.caller(), binding, None);
                     let revision = claim.save(&access.store, &guard, None).await?;
                     (claim, revision)
                 }
             };
             if state == State::Running {
-                access.recheck(&req, CANCEL, &guard).await?;
+                access.recheck(&req, CANCEL, &guard, job.scope()).await?;
                 let route = job.route(&access.app)?;
                 let id = Uuid::new_v4().to_string();
                 let command = Envelope::cancel(id.clone(), new_heal_control_metadata(&route)?, job.path(), job.token.to_string())
