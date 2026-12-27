@@ -58,14 +58,14 @@ struct Selection {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct PolicyBinding {
+pub(in crate::admin::handlers) struct PolicyBinding {
     principal: String,
     policies: Vec<String>,
     etag: String,
 }
 
 impl PolicyBinding {
-    fn revision(deployment: Uuid, principal: &str, binding: &PolicyBindingRecord) -> String {
+    pub(in crate::admin::handlers) fn revision(deployment: Uuid, principal: &str, binding: &PolicyBindingRecord) -> String {
         let mut hash = Sha256::new();
         hash.update(b"rustfs.admin.v5.policy-binding.builtin.v2");
         hash.update(deployment.as_bytes());

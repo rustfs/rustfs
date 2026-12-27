@@ -371,6 +371,13 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         REMOVE_SERVICE_ACCOUNT,
         RouteRiskLevel::High,
     ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/policyBindings:batchReplace",
+        ATTACH_POLICY,
+        RouteRiskLevel::High,
+    ),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/users:batchDelete", DELETE_USER, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v5/groups", LIST_GROUPS, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Post, "/rustfs/admin/v5/groups", ADD_USER_TO_GROUP, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v5/groups/{group}", GET_GROUP, RouteRiskLevel::Sensitive),
@@ -3058,6 +3065,11 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
         HttpMethod::Post,
         "/rustfs/admin/v5/buckets/{bucket}/replication:removeRule",
         DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/serviceAccounts:batchDelete",
+        DeferredRoutePolicyReason::ContextualAuthorization,
     ),
     deferred(
         HttpMethod::Post,

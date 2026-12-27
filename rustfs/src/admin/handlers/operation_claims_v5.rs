@@ -216,6 +216,7 @@ pub(super) enum CancelTarget {
     Rebalance(Uuid),
     KmsRekey(Uuid),
     GroupBatch(Uuid),
+    PrincipalBatch(super::groups_v5::batch::Kind, Uuid),
     ObjectDeletion(Uuid),
 }
 

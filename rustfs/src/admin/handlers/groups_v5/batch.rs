@@ -1,7 +1,7 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! One conditional commit per group. Only the worker holding the original, authenticated
+//! One conditional commit per IAM target. Only the worker holding the original, authenticated
 //! request can start a change. A receipt never contains the request or caller credentials.
 
 use super::{checked_members, group_etag, standalone_write};
@@ -30,6 +30,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use uuid::Uuid;
 
+mod principals;
+pub(in crate::admin::handlers) use principals::{Kind, PrincipalBatchV5Handler};
 mod receipt;
 #[cfg(test)]
 mod tests;
@@ -43,6 +45,23 @@ pub(in crate::admin::handlers) fn operation_id(name: &str) -> Option<Uuid> {
     let raw = name.strip_prefix(OPERATION_PREFIX)?;
     let id = Uuid::try_parse(raw).ok()?;
     (uuid_v4(id) && id.hyphenated().to_string() == raw).then_some(id)
+}
+
+pub(in crate::admin::handlers) fn parse_operation(name: &str) -> Option<(Kind, Uuid)> {
+    if let Some(id) = operation_id(name) {
+        return Some((Kind::Groups, id));
+    }
+    [Kind::DeleteUsers, Kind::DeleteServiceAccounts, Kind::ReplaceBindings]
+        .into_iter()
+        .find_map(|kind| {
+            let raw = name.strip_prefix(kind.prefix())?;
+            crate::admin::handlers::upload_v5::canonical_id(raw).map(|id| (kind, id))
+        })
+}
+
+enum Entry {
+    Group(Delta),
+    Principal(principals::Item),
 }
 
 #[derive(Deserialize)]
@@ -100,9 +119,18 @@ impl Batch {
 struct Actions {
     add: bool,
     remove: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant: Option<principals::Grant>,
 }
 
 impl Actions {
+    fn valid(self, kind: Kind) -> bool {
+        match self.grant {
+            Some(grant) => grant.kind() == kind && !self.add && !self.remove,
+            None => kind == Kind::Groups && (self.add || self.remove),
+        }
+    }
+
     fn covers(self, delta: &Delta) -> bool {
         (delta.add.is_empty() || self.add) && (delta.remove.is_empty() || self.remove)
     }
@@ -139,6 +167,9 @@ impl Actions {
     }
 
     async fn require(self, directory: &DirectoryRequest<'_>) -> S3Result<()> {
+        if let Some(grant) = self.grant {
+            return grant.require(directory).await;
+        }
         if self.add {
             directory.require(AdminAction::AddUserToGroupAdminAction, None).await?;
         }
@@ -184,27 +215,38 @@ impl Operation for BatchModifyGroupMembersV5Handler {
         let mut batch: Batch = read_limited_json_body(&mut req, MAX_ADMIN_REQUEST_BODY_SIZE).await?;
         let digest = batch.normalize(|members| checked_members(&req, members))?;
         let actions = Actions::admit(&req, &batch.requests).await?;
-        let key = Key::new(&store, owner(&req).await?, batch.request_id);
-        let _guards = standalone_write(store.clone()).await?;
-        if let Some(receipt) = key.read(&store).await? {
-            return replay(&req, &store, receipt, digest).await;
+        let key = Key::new(&store, owner(&req).await?, batch.request_id, Kind::Groups);
+        submit(req, store, key, digest, actions, batch.requests.into_iter().map(Entry::Group).collect()).await
+    }
+}
+
+async fn submit(
+    req: AdminRequest,
+    store: Arc<ECStore>,
+    key: Key,
+    digest: [u8; 32],
+    actions: Actions,
+    requests: Vec<Entry>,
+) -> S3Result<AdminResponse> {
+    let _guards = standalone_write(store.clone()).await?;
+    if let Some(receipt) = key.read(&store).await? {
+        return replay(&req, &store, receipt, digest).await;
+    }
+    let worker = Worker::reserve()?;
+    let receipt = Receipt::new(key, digest, worker.id(), actions, requests.len());
+    match receipt.create(store.clone()).await {
+        Ok(()) => {
+            // Moving the request into the worker preserves the original context for
+            // authorization. Disconnecting the HTTP client cannot restart the job.
+            let response = receipt.render()?;
+            tokio::spawn(run(req, store, worker, receipt, requests));
+            owned_json_response(StatusCode::OK, &response)
         }
-        let worker = Worker::reserve()?;
-        let receipt = Receipt::new(key, digest, worker.id(), actions, batch.requests.len());
-        match receipt.create(store.clone()).await {
-            Ok(()) => {
-                // Moving the request into the worker preserves the original context for
-                // authorization. Disconnecting the HTTP client cannot restart the job.
-                let response = receipt.render()?;
-                tokio::spawn(run(req, store, worker, receipt, batch.requests));
-                owned_json_response(StatusCode::OK, &response)
-            }
-            Err(StorageError::PreconditionFailed) => {
-                let previous = key.read(&store).await?.ok_or_else(|| s3_error!(ServiceUnavailable))?;
-                replay(&req, &store, previous, digest).await
-            }
-            Err(_) => Err(s3_error!(ServiceUnavailable)),
+        Err(StorageError::PreconditionFailed) => {
+            let previous = key.read(&store).await?.ok_or_else(|| s3_error!(ServiceUnavailable))?;
+            replay(&req, &store, previous, digest).await
         }
+        Err(_) => Err(s3_error!(ServiceUnavailable)),
     }
 }
 
@@ -216,7 +258,7 @@ async fn replay(req: &AdminRequest, store: &Arc<ECStore>, receipt: Receipt, dige
     owned_json_response(StatusCode::OK, &receipt.observe(store).await?.render()?)
 }
 
-async fn run(mut req: AdminRequest, store: Arc<ECStore>, worker: Worker, receipt: Receipt, requests: Vec<Delta>) {
+async fn run(mut req: AdminRequest, store: Arc<ECStore>, worker: Worker, receipt: Receipt, requests: Vec<Entry>) {
     for (index, delta) in requests.into_iter().enumerate() {
         let Ok(_guards) = standalone_write(store.clone()).await else {
             return;
@@ -244,18 +286,21 @@ async fn run(mut req: AdminRequest, store: Arc<ECStore>, worker: Worker, receipt
     }
 }
 
-async fn apply(req: &mut AdminRequest, store: &Arc<ECStore>, receipt: &Receipt, delta: Delta) -> S3Result<Outcome> {
-    if !receipt.actions.covers(&delta) {
-        return Ok(Outcome::Denied);
-    }
+async fn apply(req: &mut AdminRequest, store: &Arc<ECStore>, receipt: &Receipt, entry: Entry) -> S3Result<Outcome> {
     let current = authenticate_settings_request(req).await?;
     if !Arc::ptr_eq(&current, store) || owner(req).await? != receipt.key.caller {
         return Err(s3_error!(AccessDenied));
     }
+    let delta = match entry {
+        Entry::Group(delta) if receipt.actions.grant.is_none() && receipt.actions.covers(&delta) => delta,
+        Entry::Group(_) => return Ok(Outcome::Denied),
+        Entry::Principal(item) => return principals::apply(req, store, receipt, item).await,
+    };
     let directory = DirectoryRequest::resolve(req).await?;
     Actions {
         add: !delta.add.is_empty(),
         remove: !delta.remove.is_empty(),
+        grant: None,
     }
     .require(&directory)
     .await?;
@@ -278,8 +323,8 @@ async fn apply(req: &mut AdminRequest, store: &Arc<ECStore>, receipt: &Receipt, 
     })
 }
 
-pub(in crate::admin::handlers) async fn get(req: &AdminRequest, store: &Arc<ECStore>, id: Uuid) -> S3Result<Receipt> {
-    let key = Key::new(store, owner(req).await?, id);
+pub(in crate::admin::handlers) async fn get(req: &AdminRequest, store: &Arc<ECStore>, kind: Kind, id: Uuid) -> S3Result<Receipt> {
+    let key = Key::new(store, owner(req).await?, id, kind);
     let receipt = key
         .read(store)
         .await?
@@ -291,16 +336,17 @@ pub(in crate::admin::handlers) async fn get(req: &AdminRequest, store: &Arc<ECSt
 pub(in crate::admin::handlers) async fn list_ids(
     store: Arc<ECStore>,
     caller: &[u8; 32],
+    kind: Kind,
     after: Option<Uuid>,
     continuation: Option<String>,
 ) -> Result<(Vec<Uuid>, Option<String>), StorageError> {
-    let prefix = receipt::prefix(store.id, caller);
+    let prefix = receipt::prefix(store.id, caller, kind);
     crate::admin::handlers::operation_claims_v5::list_operation_ids(store, prefix, after, continuation).await
 }
 
-pub(in crate::admin::handlers) async fn cancel(req: &AdminRequest, store: &Arc<ECStore>, id: Uuid) -> S3Result<()> {
+pub(in crate::admin::handlers) async fn cancel(req: &AdminRequest, store: &Arc<ECStore>, kind: Kind, id: Uuid) -> S3Result<()> {
     let _guards = standalone_write(store.clone()).await?;
-    let receipt = get(req, store, id).await?;
+    let receipt = get(req, store, kind, id).await?;
     if !receipt.done() {
         receipt.key.transition(store, Transition::Cancel).await?;
     }

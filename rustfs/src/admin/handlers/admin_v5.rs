@@ -47,7 +47,7 @@ use super::{
     gateway_key_inventory::GetGatewayKeyInventoryV5Handler,
     groups_v5::{
         CreateGroupV5Handler, DeleteGroupV5Handler, GetGroupV5Handler, GroupMutationV5Handler, ListGroupsV5Handler,
-        batch::BatchModifyGroupMembersV5Handler,
+        batch::{BatchModifyGroupMembersV5Handler, PrincipalBatchV5Handler},
     },
     heal::jobs_v5::{CancelHealJobV5Handler, CreateHealJobV5Handler, GetHealJobV5Handler},
     heal::responsibilities_v5::{
@@ -748,6 +748,21 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::POST,
         "/rustfs/admin/v5/identityProviders/{provider}:revokeTokens",
         AdminOperation(&IdentityProviderWriteV5Handler::RevokeTokens),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/policyBindings:batchReplace",
+        AdminOperation(&PrincipalBatchV5Handler::ReplaceBindings),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/users:batchDelete",
+        AdminOperation(&PrincipalBatchV5Handler::DeleteUsers),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/serviceAccounts:batchDelete",
+        AdminOperation(&PrincipalBatchV5Handler::DeleteServiceAccounts),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/groups", AdminOperation(&ListGroupsV5Handler))?;
     router.insert(Method::POST, "/rustfs/admin/v5/groups", AdminOperation(&CreateGroupV5Handler))?;
@@ -1847,6 +1862,9 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "ListGroups",
         "CreateGroup",
         "DeleteGroup",
+        "BatchReplacePolicyBindings",
+        "BatchDeleteUsers",
+        "BatchDeleteServiceAccounts",
         "BatchModifyGroupMembers",
         "AddGroupMembers",
         "RemoveGroupMembers",
@@ -2111,6 +2129,9 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "CreateSpeedTest"
                     | "CreateDiagnosticReport"
                     | "CreateIamExport"
+                    | "BatchReplacePolicyBindings"
+                    | "BatchDeleteUsers"
+                    | "BatchDeleteServiceAccounts"
                     | "BatchModifyGroupMembers"
                     | "ProvisionBucket"
                     | "CreateObjectDeletion"
@@ -2148,10 +2169,12 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         })
         .filter(|name| !matches!(*name, "StopKms" | "ReloadKms") || !disabled.iter().any(|method| method == "GetKms"))
         .filter(|name| {
-            *name != "CreateObjectDeletion"
-                || !disabled
-                    .iter()
-                    .any(|disabled| matches!(disabled.as_str(), "ListOperationResults" | "CancelOperation"))
+            !matches!(
+                *name,
+                "CreateObjectDeletion" | "BatchReplacePolicyBindings" | "BatchDeleteUsers" | "BatchDeleteServiceAccounts"
+            ) || !disabled
+                .iter()
+                .any(|disabled| matches!(disabled.as_str(), "ListOperationResults" | "CancelOperation"))
         })
         .filter(|name| {
             !matches!(*name, "RestartNode" | "StopNode") || (cfg!(unix) && !disabled.iter().any(|method| method == "GetCluster"))
@@ -2232,6 +2255,18 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                 *name,
                 "UpdateIdentityProvider" | "DeleteIdentityProvider" | "RevokeIdentityProviderTokens"
             ) || !disabled.iter().any(|method| method == "GetIdentityProvider")
+        })
+        .filter(|name| match *name {
+            "BatchDeleteUsers" => !disabled
+                .iter()
+                .any(|method| matches!(method.as_str(), "ListUsers" | "ListOperations")),
+            "BatchDeleteServiceAccounts" => !disabled
+                .iter()
+                .any(|method| matches!(method.as_str(), "ListServiceAccounts" | "ListOperations")),
+            "BatchReplacePolicyBindings" => !disabled
+                .iter()
+                .any(|method| matches!(method.as_str(), "SearchPolicyBindings" | "ListOperations")),
+            _ => true,
         })
         .filter(|name| *name != "ResetUserMfa" || !disabled.iter().any(|method| method == "GetUserMfa"))
         .filter(|name| *name != "ForceUnlock" || !disabled.iter().any(|method| method == "ListLocks"))
@@ -2582,6 +2617,9 @@ fn is_local_iam_write(method: &str) -> bool {
             | "ResetUserMfa"
             | "CreateServiceAccount"
             | "IssueServiceAccount"
+            | "BatchReplacePolicyBindings"
+            | "BatchDeleteUsers"
+            | "BatchDeleteServiceAccounts"
             | "CreateIdentityProvider"
             | "UpdateIdentityProvider"
             | "DeleteIdentityProvider"
@@ -2857,6 +2895,30 @@ mod tests {
         }
         assert!(local_methods(&["GetIdentityProvider".into()]).contains(&"ValidateIdentityProvider"));
         assert!(!requires_inactive_site_replication("ValidateIdentityProvider"));
+    }
+
+    #[test]
+    fn principal_batches_require_their_read_paths_and_local_writes() {
+        for (method, read) in [
+            ("BatchDeleteUsers", "ListUsers"),
+            ("BatchDeleteServiceAccounts", "ListServiceAccounts"),
+            ("BatchReplacePolicyBindings", "SearchPolicyBindings"),
+        ] {
+            assert!(local_methods(&[]).contains(&method));
+            assert!(!cluster_methods(&[]).contains(&method));
+            assert!(is_local_iam_write(method));
+            assert!(requires_inactive_site_replication(method));
+            for dependency in [
+                method,
+                read,
+                "GetOperation",
+                "ListOperations",
+                "ListOperationResults",
+                "CancelOperation",
+            ] {
+                assert!(!local_methods(&[dependency.to_owned()]).contains(&method));
+            }
+        }
     }
 
     #[test]

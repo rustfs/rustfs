@@ -69,7 +69,10 @@ struct ListCursor {
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 enum Family {
     SiteAdd,
+    DeleteServiceAccounts,
+    DeleteUsers,
     Groups,
+    ReplaceBindings,
     Import,
     Diagnostic,
     CacheFlush,
@@ -97,8 +100,19 @@ enum Family {
 }
 
 impl Family {
+    fn batch_kind(self) -> Option<batch::Kind> {
+        match self {
+            Self::Groups => Some(batch::Kind::Groups),
+            Self::DeleteUsers => Some(batch::Kind::DeleteUsers),
+            Self::DeleteServiceAccounts => Some(batch::Kind::DeleteServiceAccounts),
+            Self::ReplaceBindings => Some(batch::Kind::ReplaceBindings),
+            _ => None,
+        }
+    }
+
     fn standalone_target(self) -> Option<&'static str> {
         match self {
+            Self::DeleteServiceAccounts | Self::DeleteUsers | Self::ReplaceBindings => self.batch_kind().map(batch::Kind::target),
             Self::Import => Some("bucketMetadataImports"),
             Self::CacheFlush => Some("objectDataCache"),
             Self::SpeedTest => Some("speedTests"),
@@ -438,8 +452,8 @@ impl Operation for ListOperationResultsV5Handler {
                 .transpose()?;
             return deletions::results(&req, &store, id, size, state, query.page_token.as_deref()).await;
         }
-        if let Some(id) = batch::operation_id(name) {
-            let receipt = batch::get(&req, &store, id).await?;
+        if let Some((kind, id)) = batch::parse_operation(name) {
+            let receipt = batch::get(&req, &store, kind, id).await?;
             authorize(&req, AdminAction::GetGroupAdminAction).await?;
             let state = query
                 .filter
@@ -516,6 +530,9 @@ impl Operation for ListOperationsV5Handler {
                 *target,
                 "buckets"
                     | "siteReplication"
+                    | "users"
+                    | "serviceAccounts"
+                    | "policyBindings"
                     | "bucketMetadataImports"
                     | "legacyReplicaMetadata"
                     | "storage"
@@ -542,7 +559,8 @@ impl Operation for ListOperationsV5Handler {
         let state = query.filter.as_deref().map(filter_state).transpose()?;
         let size = page_size(query.page_size.as_deref())?;
         let caller_digest = caller_digest(&req)?;
-        let group_owner = if bucket.is_none() && standalone.is_none() {
+        let principal_batch = matches!(standalone, Some("users" | "serviceAccounts" | "policyBindings"));
+        let group_owner = if principal_batch || (bucket.is_none() && standalone.is_none()) {
             match batch::owner(&req).await {
                 Ok(owner) => Some(owner),
                 Err(error) if error.code() == &S3ErrorCode::AccessDenied => None,
@@ -551,7 +569,9 @@ impl Operation for ListOperationsV5Handler {
         } else {
             None
         };
-        let scope = if standalone.is_some() || (bucket.is_some() && !replication_only) {
+        let scope = if principal_batch {
+            PageScope::new(&req, "ListOperations", &(caller_digest, group_owner, &query.target, &state))?
+        } else if standalone.is_some() || (bucket.is_some() && !replication_only) {
             PageScope::new(&req, "ListOperations", &(caller_digest, &query.target, &state))?
         } else if bucket.is_some() {
             PageScope::new(&req, "ListOperations", &(caller_digest, bucket, &state))?
@@ -572,7 +592,10 @@ impl Operation for ListOperationsV5Handler {
         let mut more = false;
         'kinds: for family in [
             Family::SiteAdd,
+            Family::DeleteServiceAccounts,
+            Family::DeleteUsers,
             Family::Groups,
+            Family::ReplaceBindings,
             Family::Import,
             Family::Diagnostic,
             Family::CacheFlush,
@@ -608,14 +631,27 @@ impl Operation for ListOperationsV5Handler {
             {
                 continue;
             }
-            let Some(owner) = (if groups { group_owner } else { Some(caller_digest) }) else {
+            let Some(owner) = (if family.batch_kind().is_some() {
+                group_owner
+            } else {
+                Some(caller_digest)
+            }) else {
                 continue;
             };
             let start = cursor.as_ref().filter(|c| c.family() == family).map(|c| c.after);
             let mut continuation = None;
             loop {
                 let (ids, next) = match family {
-                    Family::Groups => batch::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::Groups | Family::DeleteServiceAccounts | Family::DeleteUsers | Family::ReplaceBindings => {
+                        batch::list_ids(
+                            store.clone(),
+                            &owner,
+                            family.batch_kind().ok_or_else(|| s3_error!(ServiceUnavailable))?,
+                            start,
+                            continuation,
+                        )
+                        .await
+                    }
                     Family::Deletion => deletions::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Import => imports::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::LegacyRepair => legacy::list_ids(store.clone(), &owner, start, continuation).await,
@@ -646,11 +682,15 @@ impl Operation for ListOperationsV5Handler {
                 .map_err(|_| s3_error!(ServiceUnavailable))?;
                 for id in ids {
                     let visible = match family {
-                        Family::Groups => match batch::get(&req, &store, id).await {
-                            Ok(receipt) if receipt.created <= admitted_by => receipt.render().map(Some),
-                            Ok(_) => Ok(None),
-                            Err(error) => Err(error),
-                        },
+                        Family::Groups | Family::DeleteServiceAccounts | Family::DeleteUsers | Family::ReplaceBindings => {
+                            match batch::get(&req, &store, family.batch_kind().ok_or_else(|| s3_error!(ServiceUnavailable))?, id)
+                                .await
+                            {
+                                Ok(receipt) if receipt.created <= admitted_by => receipt.render().map(Some),
+                                Ok(_) => Ok(None),
+                                Err(error) => Err(error),
+                            }
+                        }
                         Family::Deletion => deletions::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::Import => imports::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::LegacyRepair => legacy::visible(&req, &store, id, Some(admitted_by)).await,
@@ -756,6 +796,9 @@ mod tests {
     #[test]
     fn list_operations_selects_collections_and_preserves_exact_bucket_targets() {
         for (family, resource, filter) in [
+            (Family::DeleteUsers, "users", "users"),
+            (Family::DeleteServiceAccounts, "serviceAccounts", "serviceAccounts"),
+            (Family::ReplaceBindings, "policyBindings", "policyBindings"),
             (Family::Retry, "recoveryRecords/record", "recoveryRecords"),
             (Family::CacheFlush, "objectDataCache", "objectDataCache"),
             (Family::SpeedTest, "speedTests/one", "speedTests"),

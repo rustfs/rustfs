@@ -4,7 +4,7 @@
 //! A bounded receipt per caller and request. Persist intent before each IAM change,
 //! then its outcome. Losing a worker never gives a second worker permission to write.
 
-use super::{Actions, DirectoryRequest, LIMIT, OPERATION_PREFIX, uuid_v4};
+use super::{Actions, DirectoryRequest, Kind, LIMIT, uuid_v4};
 use crate::admin::handlers::admin_v5::single_node_deployment;
 use crate::admin::handlers::operation_claims_v5::{MAX_RECORD_BYTES, TERMINAL_RETENTION, write_operation_record};
 use crate::admin::operation::AdminRequest;
@@ -52,28 +52,32 @@ impl Drop for Worker {
 #[serde(deny_unknown_fields)]
 pub(super) struct Key {
     deployment: Uuid,
+    #[serde(default, skip_serializing_if = "Kind::is_groups")]
+    kind: Kind,
     pub(super) caller: [u8; 32],
     id: Uuid,
 }
 
-pub(super) fn prefix(deployment: Uuid, caller: &[u8; 32]) -> String {
+pub(super) fn prefix(deployment: Uuid, caller: &[u8; 32], kind: Kind) -> String {
     format!(
-        "admin-v5/operations/batch-modify-group-members/{deployment}/{}/",
+        "admin-v5/operations/{}/{deployment}/{}/",
+        kind.prefix().trim_end_matches('-'),
         faster_hex::hex_string(caller)
     )
 }
 
 impl Key {
-    pub(super) fn new(store: &ECStore, caller: [u8; 32], id: Uuid) -> Self {
+    pub(super) fn new(store: &ECStore, caller: [u8; 32], id: Uuid, kind: Kind) -> Self {
         Self {
             deployment: store.id,
+            kind,
             caller,
             id,
         }
     }
 
     fn path(self) -> String {
-        format!("{}{}.json", prefix(self.deployment, &self.caller), self.id)
+        format!("{}{}.json", prefix(self.deployment, &self.caller, self.kind), self.id)
     }
 
     async fn load(self, store: &Arc<ECStore>) -> S3Result<Option<(Receipt, String)>> {
@@ -146,15 +150,21 @@ pub(super) enum Outcome {
     NotFound,
     Conflict,
     Invalid,
+    InUse,
     Unavailable,
     Unconfirmed,
     Cancelled,
 }
 
 impl Outcome {
-    fn error(self) -> Option<Value> {
+    fn error(self, kind: Kind) -> Option<Value> {
         let (code, message) = match self {
             Self::Succeeded => return None,
+            Self::InUse => (9, "Remove dependencies before deleting the user."),
+            Self::Unconfirmed if !kind.is_groups() => (2, "Outcome unconfirmed. Check the target before retrying."),
+            Self::Invalid if !kind.is_groups() => (3, "Invalid change."),
+            Self::NotFound if !kind.is_groups() => (5, "Target or dependency not found."),
+            Self::Conflict if !kind.is_groups() => (10, "Target changed. Refresh before retrying."),
             Self::Cancelled => (1, "Change cancelled before execution."),
             Self::Unconfirmed => (2, "Outcome unconfirmed. Check membership before retrying."),
             Self::Invalid => (3, "Invalid membership change."),
@@ -216,7 +226,7 @@ impl Receipt {
             && uuid_v4(self.worker)
             && uuid_v4(self.key.id)
             && !self.key.deployment.is_nil()
-            && (self.actions.add || self.actions.remove)
+            && self.actions.valid(self.key.kind)
             && (1..=LIMIT).contains(&self.total)
             && self.results.len() <= self.total
             && !(self.applying && self.done())
@@ -225,7 +235,7 @@ impl Receipt {
 
     pub(super) async fn create(&self, store: Arc<ECStore>) -> Result<(), StorageError> {
         if !self.valid() {
-            return Err(StorageError::other("invalid group batch admission"));
+            return Err(StorageError::other("invalid IAM batch admission"));
         }
         let options = HTTPPreconditions {
             if_none_match: Some("*".to_owned()),
@@ -290,7 +300,7 @@ impl Receipt {
     }
 
     fn name(&self) -> String {
-        format!("operations/{OPERATION_PREFIX}{}", self.key.id)
+        format!("operations/{}{}", self.key.kind.prefix(), self.key.id)
     }
 
     pub(in crate::admin::handlers) fn render(&self) -> S3Result<Value> {
@@ -298,7 +308,7 @@ impl Receipt {
             .results
             .iter()
             .enumerate()
-            .filter_map(|(index, outcome)| outcome.error().map(|error| (index, error)))
+            .filter_map(|(index, outcome)| outcome.error(self.key.kind).map(|error| (index, error)))
             .collect();
         let succeeded = self.results.len() - failed.len();
         let state = if !self.done() {
@@ -319,7 +329,7 @@ impl Receipt {
         let mut result = json!({
             "name": self.name(), "done": self.done(),
             "metadata": {
-                "target": "groups", "state": state, "totalCount": self.total,
+                "target": self.key.kind.target(), "state": state, "totalCount": self.total,
                 "succeededCount": succeeded, "failedRequests": failed,
                 "createTime": self.created.format(&Rfc3339).map_err(|_| s3_error!(ServiceUnavailable))?,
                 "updateTime": self.updated.format(&Rfc3339).map_err(|_| s3_error!(ServiceUnavailable))?,
@@ -334,7 +344,7 @@ impl Receipt {
             } else if self.total == 1 || state == "CANCELLED" {
                 result["error"] = result["metadata"]["failedRequests"]["0"].clone();
             } else {
-                result["error"] = json!({"code": 10, "message": "No group change succeeded.", "details": []});
+                result["error"] = json!({"code": 10, "message": if self.key.kind.is_groups() {"No group change succeeded."} else {"No change succeeded."}, "details": []});
             }
         }
         Ok(result)
@@ -356,7 +366,7 @@ impl Receipt {
                     "sequence": (index + 1).to_string(), "state": outcome.state(),
                     "retryable": matches!(outcome, Outcome::Unavailable | Outcome::Cancelled),
                 });
-                if let Some(error) = outcome.error() {
+                if let Some(error) = outcome.error(self.key.kind) {
                     result["error"] = error;
                 }
                 result
@@ -371,11 +381,84 @@ mod tests {
 
     fn record(total: usize) -> Receipt {
         let key = Key {
+            kind: Kind::Groups,
             id: Uuid::new_v4(),
             caller: [1; 32],
             deployment: Uuid::new_v4(),
         };
-        Receipt::new(key, [2; 32], Uuid::new_v4(), Actions { add: true, remove: true }, total)
+        Receipt::new(
+            key,
+            [2; 32],
+            Uuid::new_v4(),
+            Actions {
+                add: true,
+                remove: true,
+                grant: None,
+            },
+            total,
+        )
+    }
+
+    #[test]
+    fn principal_batches_keep_group_receipts_compatible_and_isolate_each_grant() {
+        use super::super::principals::Grant;
+        let mut receipt = record(3);
+        let group = serde_json::to_value(&receipt).unwrap();
+        assert!(group["key"].get("kind").is_none());
+        assert!(group["actions"].get("grant").is_none());
+        assert!(serde_json::from_value::<Receipt>(group).unwrap().valid());
+        let key = receipt.key;
+        assert_eq!(
+            key.path(),
+            format!(
+                "admin-v5/operations/batch-modify-group-members/{}/{}/{}.json",
+                key.deployment,
+                faster_hex::hex_string(&key.caller),
+                key.id
+            )
+        );
+        let mut paths = HashSet::from([key.path()]);
+        for grant in [Grant::DeleteUsers, Grant::DeleteServiceAccounts, Grant::ReplaceBindings] {
+            receipt.key.kind = grant.kind();
+            assert!(!receipt.valid());
+            receipt.actions = Actions {
+                grant: Some(grant),
+                ..Actions::default()
+            };
+            assert!(receipt.valid());
+            assert!(paths.insert(receipt.key.path()));
+            let data = serde_json::to_vec(&receipt).unwrap();
+            let mut current: Receipt = serde_json::from_slice(&data).unwrap();
+            assert_eq!(current.actions.grant, Some(grant));
+            assert_eq!(current.render().unwrap()["metadata"]["target"], grant.kind().target());
+            assert_eq!(current.name(), format!("operations/{}{}", grant.kind().prefix(), key.id));
+            let worker = current.worker;
+            current.advance(Transition::Start(worker, 0)).unwrap();
+            current.advance(Transition::Finish(worker, 0, Outcome::Succeeded)).unwrap();
+            current.advance(Transition::Start(worker, 1)).unwrap();
+            current.advance(Transition::Finish(worker, 1, Outcome::Conflict)).unwrap();
+            current.advance(Transition::Cancel).unwrap();
+            let view = current.render().unwrap();
+            assert_eq!(view["metadata"]["state"], "PARTIAL");
+            assert_eq!(view["metadata"]["failedRequests"]["1"]["code"], 10);
+            assert_eq!(view["metadata"]["failedRequests"]["2"]["code"], 1);
+            assert_eq!(view["response"], json!({}));
+            assert_eq!(current.results(3, Some("FAILED"))[0]["inputIndex"], 1);
+            assert_eq!(current.results(3, Some("CANCELLED"))[0]["inputIndex"], 2);
+            current.actions.add = true;
+            assert!(!current.valid());
+        }
+        receipt.key.kind = Kind::DeleteServiceAccounts;
+        receipt.actions.grant = Some(Grant::DeleteOwnedAccounts);
+        let worker = receipt.worker;
+        receipt.advance(Transition::Start(worker, 0)).unwrap();
+        let mut recovery: Receipt = serde_json::from_slice(&serde_json::to_vec(&receipt).unwrap()).unwrap();
+        assert!(recovery.valid());
+        assert_eq!(recovery.actions.grant, Some(Grant::DeleteOwnedAccounts));
+        recovery.advance(Transition::Recover).unwrap();
+        assert_eq!(recovery.results, [Outcome::Unconfirmed, Outcome::Unavailable, Outcome::Unavailable]);
+        assert_eq!(recovery.render().unwrap()["error"]["code"], 2);
+        assert!(!recovery.advance(Transition::Start(worker, 1)).unwrap());
     }
 
     #[test]
@@ -481,7 +564,7 @@ mod tests {
             .unwrap();
             iam.create_group(group, Vec::new()).await.unwrap();
             let (_, original) = iam.get_group_description_with_revision(group).await.unwrap();
-            let key = Key::new(&store, [7; 32], Uuid::new_v4());
+            let key = Key::new(&store, [7; 32], Uuid::new_v4(), Kind::Groups);
             let worker = Worker::reserve().unwrap();
             let receipt = Receipt::new(
                 key,
@@ -490,6 +573,7 @@ mod tests {
                 Actions {
                     add: true,
                     remove: false,
+                    grant: None,
                 },
                 2,
             );
@@ -526,7 +610,7 @@ mod tests {
                     .done()
             );
             assert_eq!(iam.get_group_description_with_revision(group).await.unwrap().1, version);
-            let other_key = Key::new(&store, [8; 32], key.id);
+            let other_key = Key::new(&store, [8; 32], key.id, Kind::Groups);
             assert!(other_key.read(&store).await.unwrap().is_none());
         });
     }

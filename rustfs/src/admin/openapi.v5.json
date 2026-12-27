@@ -275,14 +275,14 @@
     "/operations": {
       "get": {
         "operationId": "ListOperations",
-        "description": "List the caller's receipts and authorized rebalance generations after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests, backfill starts, bucket metadata imports, site service account rotations, tier operations, legacy metadata repairs, site membership and repairs, transition reconciliation, recovery retries, pool reloads, scanner resets, object data cache flushes, speed tests, diagnostic reports, stopped thread profiles and rebalances. Read other export receipts by name. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
+        "description": "List the caller's receipts and authorized rebalance generations after checking permission on each original resource. Supports IAM batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests, backfill starts, bucket metadata imports, site service account rotations, tier operations, legacy metadata repairs, site membership and repairs, transition reconciliation, recovery retries, pool reloads, scanner resets, object data cache flushes, speed tests, diagnostic reports, stopped thread profiles and rebalances. Read other export receipts by name. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
         "parameters": [
           {
             "name": "target",
             "in": "query",
             "schema": {
               "type": "string",
-              "pattern": "^(groups|buckets|siteReplication|transitionState|transitionTransactions|recoveryRecords|tiers|storage|scanner|objectDataCache|speedTests|rebalance|diagnosticReports|profiles|legacyReplicaMetadata|bucketMetadataImports|buckets/[^/]+(/replication|/backfill)?)$"
+              "pattern": "^(groups|users|serviceAccounts|policyBindings|buckets|siteReplication|transitionState|transitionTransactions|recoveryRecords|tiers|storage|scanner|objectDataCache|speedTests|rebalance|diagnosticReports|profiles|legacyReplicaMetadata|bucketMetadataImports|buckets/[^/]+(/replication|/backfill)?)$"
             }
           },
           {
@@ -338,7 +338,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^((batch-modify-group-members|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|stop-profile|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-kms-backup|create-kms-restore|create-iam-export|flush-object-data-cache|scanner-reset|reload-pools|speed-test)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+              "pattern": "^((batch-delete-service-accounts|batch-delete-users|batch-modify-group-members|batch-replace-policy-bindings|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|stop-profile|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-kms-backup|create-kms-restore|create-iam-export|flush-object-data-cache|scanner-reset|reload-pools|speed-test)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
             }
           }
         ],
@@ -362,9 +362,9 @@
     "/operations/{operation}:cancel": {
       "post": {
         "operationId": "CancelOperation",
-        "description": "Request cancellation of the identified generation. Group membership batches and object deletions require the original caller and current permission on the selected resources. Only unstarted changes are cancelled. Rebalance requires admin:Rebalance, and a KMS rekey sweep requires kms:Rekey. Success acknowledges the request. Poll the operation for its outcome.",
+        "description": "Request cancellation of the identified generation. IAM batches and object deletions require the original caller and current permission on the selected resources. Only unstarted changes are cancelled. Rebalance requires admin:Rebalance, and a KMS rekey sweep requires kms:Rekey. Success acknowledges the request. Poll the operation for its outcome.",
         "parameters": [
-          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-modify-group-members|object-deletion|rebalance|kms-rekey)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
+          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-delete-service-accounts|batch-delete-users|batch-modify-group-members|batch-replace-policy-bindings|object-deletion|rebalance|kms-rekey)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
         ],
         "requestBody": {
           "content": {
@@ -396,9 +396,9 @@
     "/operations/{operation}/results": {
       "get": {
         "operationId": "ListOperationResults",
-        "description": "Page through recorded results of a replication rule save, object deletion or group membership batch. Requires ownership and current read permission on the original resource. Group and deletion results are limited to those completed at the first page. Tokens expire after 15 minutes.",
+        "description": "Page through recorded results of a replication rule save, object deletion or IAM batch. Requires ownership and current read permission on the original resource. IAM batch and deletion results are limited to those completed at the first page. Tokens expire after 15 minutes.",
         "parameters": [
-          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-modify-group-members|object-deletion|save-replication-rule)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}},
+          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-delete-service-accounts|batch-delete-users|batch-modify-group-members|batch-replace-policy-bindings|object-deletion|save-replication-rule)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}},
           {"name": "filter", "in": "query", "description": "A single equality on state. SUCCEEDED and FAILED apply to all results. Deletions also support SKIPPED and CANCELLED. Group batches support UNCONFIRMED and CANCELLED. Replication supports UNCONFIRMED.", "schema": {"type": "string"}},
           {"name": "pageSize", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 50}},
           {"name": "pageToken", "in": "query", "schema": {"type": "string"}}
@@ -824,6 +824,111 @@
           },
           "409": {"$ref": "#/components/responses/Error"},
           "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/policyBindings:batchReplace": {
+      "post": {
+        "operationId": "BatchReplacePolicyBindings",
+        "description": "Replace only the selected local users’ and groups’ direct assignments. Each target requires admin:AttachUserOrGroupPolicy. Explicit empty policy lists clear direct assignments. Inherited policies are unchanged. Standalone only with namespace locks and site replication off. The worker verifies the original identity, current permissions and generation for each item. Same-ID replay reads the original operation. Changed input returns 409. Interruption never reissues a mutation.",
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 1 MiB. A canonical UUIDv4 requestId and 1–100 distinct targets are required. Invalid structure or duplicate targets reject the whole request.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchReplacePolicyBindingsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A durable operation. Inspect metadata.failedRequests by the zero-based input index. When done, at least one success returns an empty response, otherwise error is set.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/users:batchDelete": {
+      "post": {
+        "operationId": "BatchDeleteUsers",
+        "description": "Delete the selected local users. Each users/{user} requires admin:DeleteUser. Reserved principals, the caller and identities with dependencies are protected as for DeleteUser. Standalone only with namespace locks and site replication off. The worker verifies the original identity, current permissions and generation for each item. Same-ID replay reads the original operation. Changed input returns 409. Interruption never reissues a mutation.",
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 1 MiB. A canonical UUIDv4 requestId and 1–100 distinct targets are required. Invalid structure or duplicate targets reject the whole request.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchDeleteUsersRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A durable operation. Inspect metadata.failedRequests by the zero-based input index. When done, at least one success returns an empty response, otherwise error is set.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/serviceAccounts:batchDelete": {
+      "post": {
+        "operationId": "BatchDeleteServiceAccounts",
+        "description": "Delete the selected serviceAccounts/{service_account} with admin:RemoveServiceAccount or the existing owner-only exception. The original self-service scope cannot expand while the task runs. Standalone only with namespace locks and site replication off. The worker verifies the original identity, current permissions and generation for each item. Same-ID replay reads the original operation. Changed input returns 409. Interruption never reissues a mutation.",
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 1 MiB. A canonical UUIDv4 requestId and 1–100 distinct targets are required. Invalid structure or duplicate targets reject the whole request.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchDeleteServiceAccountsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A durable operation. Inspect metadata.failedRequests by the zero-based input index. When done, at least one success returns an empty response, otherwise error is set.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       }
     },
@@ -11058,11 +11163,12 @@
           "name": {"type": "string", "pattern": "^groups/.+$"},
           "status": {"type": "string", "enum": ["ENABLED", "DISABLED"]},
           "etag": {"$ref": "#/components/schemas/Etag"},
+          "bindingEtag": {"$ref": "#/components/schemas/Etag", "description": "Direct policy assignment version for this group. On a supported local deployment, ListGroups includes it only with GetGroup permission."},
           "members": {"type": "array", "items": {"type": "string", "pattern": "^users/.+$"}, "description": "GetGroup only. Direct member resource names."},
           "memberCount": {
             "type": "string",
             "pattern": "^(0|[1-9][0-9]{0,19})$",
-            "description": "GetGroup only. Number of distinct direct members as an unsigned decimal string."
+            "description": "Number of distinct direct members as an unsigned decimal string. ListGroups includes this only with GetGroup permission."
           },
           "policies": {
             "type": "array",
@@ -11076,6 +11182,123 @@
         "additionalProperties": false,
         "required": ["etag"],
         "properties": {"etag": {"$ref": "#/components/schemas/Etag"}}
+      },
+      "BindingChange": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "principal",
+          "policies",
+          "etag"
+        ],
+        "properties": {
+          "principal": {
+            "type": "string",
+            "pattern": "^(users|groups)/[^/]+$",
+            "description": "Local user or group with a name of at most 250 UTF-8 bytes."
+          },
+          "policies": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 100,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^policies/[^/,]+$"
+            }
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$",
+            "description": "The direct assignment version returned by SearchPolicyBindings or by a group with bindingEtag."
+          }
+        }
+      },
+      "DeletePrincipal": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^(users|serviceAccounts)/[^/\\\\]+$"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          }
+        }
+      },
+      "BatchReplacePolicyBindingsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "requests",
+          "requestId"
+        ],
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "UUIDv4, scoped to the deployment, caller and method."
+          },
+          "requests": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/BindingChange"
+            }
+          }
+        }
+      },
+      "BatchDeleteUsersRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "requests",
+          "requestId"
+        ],
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "UUIDv4, scoped to the deployment, caller and method."
+          },
+          "requests": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/DeletePrincipal"
+            }
+          }
+        }
+      },
+      "BatchDeleteServiceAccountsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "requests",
+          "requestId"
+        ],
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "UUIDv4, scoped to the deployment, caller and method."
+          },
+          "requests": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/DeletePrincipal"
+            }
+          }
+        }
       },
       "BatchModifyGroupMembersRequest": {
         "type": "object",
@@ -16262,6 +16485,7 @@
               "type": "string",
               "pattern": "^serviceAccounts/[^/\\\\]+$"
             },
+            "etag": {"$ref": "#/components/schemas/Etag", "description": "ListServiceAccounts includes the current conditional generation only for a matching authorized row on a supported local deployment."},
             "accessKey": {
               "type": "string",
               "minLength": 1,

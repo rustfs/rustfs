@@ -105,7 +105,9 @@ impl<'a> DirectoryRequest<'a> {
         let deny_only = self_target.is_some_and(|id| match action {
             AdminAction::GetUserAdminAction => self.permits_self_service() && should_check_deny_only(id, cred),
             // An explicit list parent compares to the signing key before resolving the parent.
-            AdminAction::ListServiceAccountsAdminAction => self.service_account_self_target() == Some(id),
+            AdminAction::ListServiceAccountsAdminAction | AdminAction::RemoveServiceAccountAdminAction => {
+                self.service_account_self_target() == Some(id)
+            }
             _ => false,
         });
         let owner = self.caller.is_owner && cred.session_token.is_empty() && !cred.is_service_account();

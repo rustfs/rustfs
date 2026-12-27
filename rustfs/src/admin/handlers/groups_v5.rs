@@ -9,22 +9,25 @@ use super::admin_v5::{
 use super::iam_directory_v5::{MAX_IAM_PATH_SEGMENT_BYTES, authorize, group_action_id, member, name, page};
 use super::iam_error::iam_error_to_s3_error;
 use super::pagination_v5::{parse_query, valid_id};
+use super::policies::bindings_v5::PolicyBinding;
 use super::site_replication::SiteReplicationLifecycleGuard;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{app_context_from_envelope, object_store_from_envelope};
 use crate::admin::storage_api::ECStore;
 use crate::admin::utils::owned_json_response;
+use futures::{StreamExt as _, stream};
 use http::StatusCode;
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_iam::error::Error as IamError;
 use rustfs_iam::store::GroupChange;
 use rustfs_iam::sys::{STATUS_DISABLED, STATUS_ENABLED};
+use rustfs_iam::{store::object::ObjectStore, sys::IamSys};
 use rustfs_policy::policy::action::AdminAction;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -230,12 +233,37 @@ impl Operation for GroupMutationV5Handler {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Group {
     name: String,
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binding_etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    member_count: Option<String>,
 }
 
 impl Group {
+    async fn with_binding(mut self, iam: &IamSys<ObjectStore>, deployment: Uuid) -> Self {
+        let Some(id) = self.name.strip_prefix("groups/") else {
+            return self;
+        };
+        // Stay on this page. Do not mix a cached status with a revision
+        // belonging to a different incarnation of the group.
+        if let Ok((description, Some(revision))) = iam.get_group_description_with_revision(id).await
+            && Self::from_status(id, &description.status).is_ok_and(|current| current.status == self.status)
+        {
+            self.member_count = Some(description.members.into_iter().collect::<BTreeSet<_>>().len().to_string());
+            if id.len() <= 250
+                && let Ok(binding) = iam.policy_binding_record(id, true).await
+                && binding.principal_revision == revision
+            {
+                self.binding_etag = Some(PolicyBinding::revision(deployment, &self.name, &binding));
+            }
+        }
+        self
+    }
+
     fn from_status(id: &str, status: &str) -> S3Result<Self> {
         let status = match status {
             STATUS_ENABLED => "ENABLED",
@@ -245,6 +273,8 @@ impl Group {
         Ok(Self {
             name: name("groups", id),
             status,
+            binding_etag: None,
+            member_count: None,
         })
     }
 }
@@ -272,14 +302,27 @@ struct GroupDetails {
 #[async_trait::async_trait]
 impl Operation for ListGroupsV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let iam = authorize(&req, AdminAction::ListGroupsAdminAction).await?;
+        let directory = super::iam_directory_v5::DirectoryRequest::resolve(&req).await?;
+        directory.require(AdminAction::ListGroupsAdminAction, None).await?;
+        let iam = directory.context()?.iam().handle();
         let rows = iam
             .group_statuses()
             .map_err(|_| s3_error!(ServiceUnavailable))?
             .into_iter()
             .map(|(id, status)| Group::from_status(&id, &status).map(|group| (id, group)))
             .collect::<S3Result<BTreeMap<_, _>>>()?;
-        let (groups, next_page_token) = page(&req, "ListGroups", rows)?;
+        let (mut groups, next_page_token) = page(&req, "ListGroups", rows)?;
+        let store = directory.context()?.object_store();
+        if super::admin_v5::can_write_local_settings(&store)
+            && !directory.disabled("GetGroup")
+            && directory.require(AdminAction::GetGroupAdminAction, None).await.is_ok()
+        {
+            groups = stream::iter(groups.into_iter().map(|group| group.with_binding(&iam, store.id)))
+                .buffered(8)
+                .collect()
+                .await;
+            directory.context()?;
+        }
         owned_json_response(StatusCode::OK, &ListGroupsResponse { groups, next_page_token })
     }
 }
@@ -308,10 +351,23 @@ impl Operation for GetGroupV5Handler {
             .collect::<Vec<_>>();
         policies.sort_unstable();
         policies.dedup();
+        let mut group = Group::from_status(&id, &desc.status)?;
+        if super::admin_v5::can_write_local_settings(&store)
+            && id.len() <= 250
+            && let Ok(binding) = iam.policy_binding_record(&id, true).await
+            && Some(binding.principal_revision) == revision
+            && binding
+                .policies
+                .iter()
+                .map(|id| name("policies", id))
+                .eq(policies.iter().cloned())
+        {
+            group.binding_etag = Some(PolicyBinding::revision(store.id, &group.name, &binding));
+        }
         owned_json_response(
             StatusCode::OK,
             &GroupDetails {
-                group: Group::from_status(&id, &desc.status)?,
+                group,
                 etag: revision.map(|value| group_etag(store.id, &id, value)),
                 member_count: members.len().to_string(),
                 members,

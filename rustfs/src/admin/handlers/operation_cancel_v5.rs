@@ -43,8 +43,11 @@ pub(super) fn parse_target(name: &str) -> Option<CancelTarget> {
     if let Some(id) = deletions::operation_id(name) {
         return Some(CancelTarget::ObjectDeletion(id));
     }
-    if let Some(id) = batch::operation_id(name) {
-        return Some(CancelTarget::GroupBatch(id));
+    if let Some((kind, id)) = batch::parse_operation(name) {
+        return Some(match kind {
+            batch::Kind::Groups => CancelTarget::GroupBatch(id),
+            _ => CancelTarget::PrincipalBatch(kind, id),
+        });
     }
     let (raw, make_target): (_, fn(Uuid) -> CancelTarget) = if let Some(raw) = name.strip_prefix("rebalance-") {
         (raw, CancelTarget::Rebalance)
@@ -69,7 +72,8 @@ async fn authorize_target(req: &AdminRequest, store: &Arc<ECStore>, target: Canc
     match target {
         CancelTarget::Rebalance(_) => authorize(req, Action::AdminAction(AdminAction::RebalanceAdminAction)).await,
         CancelTarget::KmsRekey(_) => authorize(req, KMS_REKEY_ACTION).await,
-        CancelTarget::GroupBatch(id) => batch::get(req, store, id).await.map(|_| ()),
+        CancelTarget::GroupBatch(id) => batch::get(req, store, batch::Kind::Groups, id).await.map(|_| ()),
+        CancelTarget::PrincipalBatch(kind, id) => batch::get(req, store, kind, id).await.map(|_| ()),
         CancelTarget::ObjectDeletion(id) => deletions::get(req, store, id).await.map(|_| ()),
     }
 }
@@ -89,7 +93,7 @@ async fn authorize(req: &AdminRequest, action: Action) -> S3Result<()> {
 
 async fn cancellation_owner(req: &AdminRequest, target: CancelTarget) -> S3Result<[u8; 32]> {
     match target {
-        CancelTarget::GroupBatch(_) => batch::owner(req).await,
+        CancelTarget::GroupBatch(_) | CancelTarget::PrincipalBatch(..) => batch::owner(req).await,
         CancelTarget::Rebalance(_) | CancelTarget::KmsRekey(_) | CancelTarget::ObjectDeletion(_) => caller_digest(req),
     }
 }
@@ -176,7 +180,8 @@ pub(super) async fn read_managed_operation(
 ) -> S3Result<Value> {
     let name = format!("operations/{name}");
     let (resource, view, state, cancelable) = match target {
-        CancelTarget::GroupBatch(id) => return batch::get(req, store, id).await?.render(),
+        CancelTarget::GroupBatch(id) => return batch::get(req, store, batch::Kind::Groups, id).await?.render(),
+        CancelTarget::PrincipalBatch(kind, id) => return batch::get(req, store, kind, id).await?.render(),
         CancelTarget::ObjectDeletion(id) => return deletions::get(req, store, id).await?.render(),
         CancelTarget::Rebalance(id) => return super::rebalance::start_v5::operation(req, store, id).await,
         CancelTarget::KmsRekey(id) => {
@@ -209,7 +214,8 @@ pub(super) fn managed_operation(name: &str, resource: &str, view: Value, state: 
 
 async fn ensure_target(req: &AdminRequest, store: &Arc<ECStore>, target: CancelTarget) -> S3Result<()> {
     let exists = match target {
-        CancelTarget::GroupBatch(id) => return batch::get(req, store, id).await.map(|_| ()),
+        CancelTarget::GroupBatch(id) => return batch::get(req, store, batch::Kind::Groups, id).await.map(|_| ()),
+        CancelTarget::PrincipalBatch(kind, id) => return batch::get(req, store, kind, id).await.map(|_| ()),
         CancelTarget::ObjectDeletion(id) => return deletions::get(req, store, id).await.map(|_| ()),
         CancelTarget::Rebalance(id) => store
             .current_rebalance_id()
@@ -228,7 +234,8 @@ async fn dispatch(
     resume: bool,
 ) -> S3Result<()> {
     let id = match target {
-        CancelTarget::GroupBatch(id) => return batch::cancel(req, store, id).await,
+        CancelTarget::GroupBatch(id) => return batch::cancel(req, store, batch::Kind::Groups, id).await,
+        CancelTarget::PrincipalBatch(kind, id) => return batch::cancel(req, store, kind, id).await,
         CancelTarget::ObjectDeletion(id) => return deletions::cancel(req, store, id).await,
         CancelTarget::Rebalance(id) => id.to_string(),
         CancelTarget::KmsRekey(id) => {

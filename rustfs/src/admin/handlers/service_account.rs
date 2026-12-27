@@ -259,7 +259,7 @@ pub(super) fn may_use_owner_self_service_fallback(cred: &StoredCredentials) -> b
 ///    non-empty parent matching the caller's resolved identity (`request_user_name`).
 ///    A `None` target — meaning `get_service_account` failed with a not-found or
 ///    decode error — denies fail-closed (backlog#806).
-fn non_admin_may_access_owned_service_account(
+pub(super) fn non_admin_may_access_owned_service_account(
     caller: &StoredCredentials,
     target_parent_user: Option<&str>,
     no_explicit_deny: bool,

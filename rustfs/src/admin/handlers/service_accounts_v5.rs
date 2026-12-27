@@ -8,6 +8,7 @@ use super::pagination_v5::{DirectoryPage, parse_query, valid_id};
 use super::policy_preview_v5;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::utils::owned_json_response;
+use futures::{StreamExt as _, stream};
 use http::StatusCode;
 use matchit::Params;
 use rustfs_iam::sys::ServiceAccountSummary;
@@ -34,7 +35,7 @@ struct ListQuery {
     page_token: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Summary {
     name: String,
@@ -86,8 +87,17 @@ impl TryFrom<ServiceAccountSummary> for Summary {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct ListedAccount {
+    #[serde(flatten)]
+    summary: Summary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ListResponse {
-    service_accounts: Vec<Summary>,
+    service_accounts: Vec<ListedAccount>,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_page_token: Option<String>,
 }
@@ -146,6 +156,33 @@ impl Operation for ListServiceAccountsV5Handler {
                     .flatten()
                     .any(|value| value.to_lowercase().contains(&term))
             })?;
+        let ctx = directory.context()?;
+        let store = ctx.object_store();
+        let iam = ctx.iam().handle();
+        let root = ctx.action_credentials().get();
+        // Look up a generation only for an already authorized, selected row.
+        // Omit it if the owner or projected metadata changed since selection.
+        let deployment = super::admin_v5::can_write_local_settings(&store).then_some(store.id);
+        let service_accounts = stream::iter(service_accounts.into_iter().map(|summary| {
+            let iam = &iam;
+            let root = root.as_ref();
+            async move {
+                let mut etag = None;
+                if let (Some(deployment), Some(root)) = (deployment, root)
+                    && let Ok(Some(record)) = iam.service_account_version(&summary.access_key, root).await
+                    && let Some(generation) = record.generation
+                    && record.summary.parent_user == parent
+                    && Summary::try_from(record.summary).is_ok_and(|current| current == summary)
+                {
+                    etag = Some(service_etag(deployment, &summary.access_key, generation));
+                }
+                ListedAccount { summary, etag }
+            }
+        }))
+        .buffered(8)
+        .collect()
+        .await;
+        directory.context()?;
         owned_json_response(
             StatusCode::OK,
             &ListResponse {

@@ -46,7 +46,7 @@ struct User {
     etag: Option<String>,
 }
 
-fn user_etag(deployment: Uuid, id: &str, revision: [u8; 16]) -> String {
+pub(super) fn user_etag(deployment: Uuid, id: &str, revision: [u8; 16]) -> String {
     let mut digest = Sha256::new();
     digest.update(b"users/");
     digest.update(deployment.as_bytes());

@@ -27,9 +27,9 @@ pub(in crate::admin::handlers) struct AttachPoliciesV5Handler;
 pub(in crate::admin::handlers) struct DetachPoliciesV5Handler;
 pub(in crate::admin::handlers) struct ReplacePolicyBindingsV5Handler;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Mutation {
+pub(in crate::admin::handlers) struct Mutation {
     principal: String,
     policies: Vec<String>,
     etag: String,
@@ -38,6 +38,18 @@ struct Mutation {
 }
 
 impl Mutation {
+    pub(in crate::admin::handlers) fn normalize_batch(&mut self) -> S3Result<&str> {
+        if self.request_id.is_some() {
+            return Err(s3_error!(InvalidArgument));
+        }
+        self.normalize(BindingChange::Replace)?;
+        Ok(&self.principal)
+    }
+
+    pub(in crate::admin::handlers) fn into_batch(self) -> (String, Vec<String>, String) {
+        (self.principal, self.policies, self.etag)
+    }
+
     fn normalize(&mut self, change: BindingChange) -> S3Result<(&str, bool)> {
         if !valid_etag(&self.etag) || self.policies.len() > 100 || (change != BindingChange::Replace && self.policies.is_empty())
         {
