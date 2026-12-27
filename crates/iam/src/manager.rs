@@ -126,6 +126,14 @@ pub struct IamSyncMetricsSnapshot {
     pub sync_successes: u64,
 }
 
+// A virtual OIDC parent has no durable regular identity to collide with.
+pub(crate) fn is_virtual_parent_id(name: &str) -> bool {
+    name.len() == 43
+        && base64_simd::URL_SAFE_NO_PAD
+            .decode_to_vec(name.as_bytes())
+            .is_ok_and(|bytes| bytes.len() == 32)
+}
+
 impl<T> IamCache<T>
 where
     T: Store,
@@ -1697,13 +1705,7 @@ where
         updated_at: OffsetDateTime,
         allow_status_change: bool,
     ) -> Result<(OffsetDateTime, bool, tokio::sync::OwnedMutexGuard<crate::cache::MutationLockState>)> {
-        // A virtual OIDC parent is a canonical base64url-encoded SHA-256 digest.
-        // It has no stored user record to collide with in the checks below.
-        if access_key.len() == 43
-            && base64_simd::URL_SAFE_NO_PAD
-                .decode_to_vec(access_key.as_bytes())
-                .is_ok_and(|bytes| bytes.len() == 32)
-        {
+        if is_virtual_parent_id(access_key) {
             return Err(Error::AccessKeyAlreadyExists);
         }
         // The access key is a single durable IAM path component. Reject

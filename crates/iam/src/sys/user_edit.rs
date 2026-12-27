@@ -1,14 +1,14 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! Conditional mutations of existing, local IAM users only. No endpoint may
+//! Conditional mutations of local IAM users only. No endpoint may
 //! turn a stale edit into an upsert or a best-effort cascade.
 
-use super::{Error, IamSys, OffsetDateTime, Result, SITE_REPLICATOR_SERVICE_ACCOUNT, UserIdentity};
+use super::{Credentials, Error, IamSys, OffsetDateTime, Result, SITE_REPLICATOR_SERVICE_ACCOUNT, UserIdentity};
 use crate::cache::MutationLockState;
 use crate::store::object::{ObjectStore, user_edit::UserEdit, validate_iam_record_name};
 use rustfs_madmin::AccountStatus;
-use rustfs_policy::auth::{ACCOUNT_OFF, ACCOUNT_ON};
+use rustfs_policy::auth::{ACCOUNT_OFF, ACCOUNT_ON, contains_reserved_chars, is_access_key_valid, is_secret_key_valid};
 use tokio::sync::{MutexGuard, OwnedMutexGuard, RwLockWriteGuard};
 
 pub enum UserChange {
@@ -29,7 +29,135 @@ pub struct PreparedUserChange<'a> {
     _parent: OwnedMutexGuard<MutationLockState>,
 }
 
+#[must_use]
+pub struct PreparedUserCreation<'a> {
+    iam: &'a IamSys<ObjectStore>,
+    name: &'a str,
+    identity: UserIdentity,
+    edit: UserEdit,
+    _policies: RwLockWriteGuard<'a, ()>,
+    _sts: OwnedMutexGuard<MutationLockState>,
+    _service: MutexGuard<'a, ()>,
+    _parent: OwnedMutexGuard<MutationLockState>,
+}
+
+fn validate_target(name: &str) -> Result<()> {
+    validate_iam_record_name(name)?;
+    if name == SITE_REPLICATOR_SERVICE_ACCOUNT || crate::is_root_access_key(name) {
+        return Err(Error::IAMActionNotAllowed);
+    }
+    Ok(())
+}
+
 impl IamSys<ObjectStore> {
+    async fn ensure_unbound_user(&self, name: &str) -> Result<()> {
+        let cache = &self.store.cache;
+        let state = cache.snapshot();
+        if state
+            .user_group_memberships
+            .get(name)
+            .is_some_and(|groups| !groups.is_empty())
+            || state
+                .user_policies
+                .get(name)
+                .is_some_and(|mapping| !mapping.policies.is_empty())
+            || state.users.values().chain(state.sts_accounts.values()).any(|child| {
+                let cred = &child.credentials;
+                cred.parent_user == name && (cred.is_service_account() || !cred.is_expired())
+            })
+        {
+            return Err(Error::UserInUse);
+        }
+        drop(state);
+        self.store.api.ensure_user_unbound(name).await
+    }
+
+    /// Prepare a create-only identity under the same lock order as the legacy
+    /// upsert. A stale binding, child or enrollment must not be inherited.
+    ///
+    /// # Errors
+    /// Rejects invalid, reserved, occupied and still referenced names.
+    pub async fn prepare_user_creation<'a>(&'a self, name: &'a str, secret_key: String) -> Result<PreparedUserCreation<'a>> {
+        validate_target(name)?;
+        if !is_access_key_valid(name)
+            || contains_reserved_chars(name)
+            || name.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX)
+            || !is_secret_key_valid(&secret_key)
+        {
+            return Err(Error::InvalidArgument);
+        }
+        if crate::manager::is_virtual_parent_id(name) {
+            return Err(Error::AccessKeyAlreadyExists);
+        }
+        let cache = &self.store.cache;
+        let parent = cache.parent_mutation_lock(name).lock_owned().await;
+        let service = cache.service_account_mutation_lock().lock().await;
+        let sts = cache.sts_account_mutation_lock(name).lock_owned().await;
+        let policies = cache.policy_edit.write().await;
+        let state = cache.snapshot();
+        if state.users.contains_key(name) || state.sts_accounts.contains_key(name) {
+            return Err(Error::AccessKeyAlreadyExists);
+        }
+        drop(state);
+        self.store.api.ensure_no_derived_user(name).await?;
+        let edit = self.store.api.lock_user(name).await?;
+        match edit.current(name).await {
+            Err(Error::NoSuchUser(_)) => {}
+            Err(err) => return Err(err),
+            Ok(_) => return Err(Error::AccessKeyAlreadyExists),
+        }
+        self.ensure_unbound_user(name).await?;
+        let mut identity = UserIdentity::new(Credentials {
+            access_key: name.to_owned(),
+            secret_key,
+            status: ACCOUNT_ON.to_owned(),
+            ..Default::default()
+        });
+        identity.sts_generation = Some(rand::random());
+        Ok(PreparedUserCreation {
+            iam: self,
+            name,
+            identity,
+            edit,
+            _policies: policies,
+            _sts: sts,
+            _service: service,
+            _parent: parent,
+        })
+    }
+
+    /// Rotate the exact regular identity while preserving its status and access.
+    /// A missing count means the new generation was saved but session cleanup
+    /// could not be confirmed. The caller must supervise this through completion.
+    ///
+    /// # Errors
+    /// Rejects invalid, reserved, missing and changed users, or a failed save.
+    pub async fn reset_user_secret_if_revision(
+        &self,
+        name: &str,
+        secret_key: String,
+        matches: impl FnOnce([u8; 16]) -> bool + Send,
+    ) -> Result<Option<usize>> {
+        validate_target(name)?;
+        if !is_access_key_valid(name) || !is_secret_key_valid(&secret_key) {
+            return Err(Error::InvalidArgument);
+        }
+        let cache = &self.store.cache;
+        let _parent = cache.parent_mutation_lock(name).lock_owned().await;
+        let edit = self.store.api.lock_user(name).await?;
+        let (mut current, revision) = edit.current(name).await?;
+        if !matches(revision) {
+            return Err(Error::UserRevisionMismatch);
+        }
+        current.credentials.secret_key = secret_key;
+        current.sts_generation = Some(rand::random());
+        current.update_at = Some(OffsetDateTime::now_utc());
+        edit.save(&current, false).await?;
+        cache.add_or_update_user(name, &current, OffsetDateTime::now_utc());
+        drop(edit);
+        Ok(self.revoke_sts_sessions_for_parent(name).await.ok())
+    }
+
     /// Read the status and generation from one identity object. Missing
     /// generations on old objects never authorize a conditional mutation.
     ///
@@ -57,10 +185,7 @@ impl IamSys<ObjectStore> {
         change: UserChange,
         matches: impl FnOnce([u8; 16]) -> bool + Send,
     ) -> Result<PreparedUserChange<'a>> {
-        validate_iam_record_name(name)?;
-        if name == SITE_REPLICATOR_SERVICE_ACCOUNT || crate::is_root_access_key(name) {
-            return Err(Error::IAMActionNotAllowed);
-        }
+        validate_target(name)?;
         let cache = &self.store.cache;
         let parent = cache.parent_mutation_lock(name).lock_owned().await;
         let (service, policies) = if matches!(change, UserChange::Delete) {
@@ -75,24 +200,7 @@ impl IamSys<ObjectStore> {
             return Err(Error::UserRevisionMismatch);
         }
         if matches!(change, UserChange::Delete) {
-            let state = cache.snapshot();
-            if state
-                .user_group_memberships
-                .get(name)
-                .is_some_and(|groups| !groups.is_empty())
-                || state
-                    .user_policies
-                    .get(name)
-                    .is_some_and(|mapping| !mapping.policies.is_empty())
-                || state.users.values().chain(state.sts_accounts.values()).any(|child| {
-                    let cred = &child.credentials;
-                    cred.parent_user == name && (cred.is_service_account() || !cred.is_expired())
-                })
-            {
-                return Err(Error::UserInUse);
-            }
-            drop(state);
-            self.store.api.ensure_user_unbound(name).await?;
+            self.ensure_unbound_user(name).await?;
         }
         Ok(PreparedUserChange {
             iam: self,
@@ -105,6 +213,25 @@ impl IamSys<ObjectStore> {
             _service: service,
             _parent: parent,
         })
+    }
+}
+
+impl PreparedUserCreation<'_> {
+    /// Publish the new local identity and return its actual object generation.
+    ///
+    /// # Errors
+    /// Fails if creation lost its lock, collided, failed to persist or cannot be confirmed.
+    pub async fn commit(self) -> Result<[u8; 16]> {
+        self.edit.save(&self.identity, true).await?;
+        self.iam
+            .store
+            .cache
+            .add_or_update_user(self.name, &self.identity, OffsetDateTime::now_utc());
+        let (published, revision) = self.edit.current(self.name).await?;
+        if published.sts_generation != self.identity.sts_generation {
+            return Err(Error::other("unconfirmed user creation"));
+        }
+        Ok(revision)
     }
 }
 
@@ -134,7 +261,7 @@ impl PreparedUserChange<'_> {
         }
         self.current.credentials.status = status.to_owned();
         self.current.update_at = Some(OffsetDateTime::now_utc());
-        self.edit.save(&self.current).await?;
+        self.edit.save(&self.current, false).await?;
         cache.add_or_update_user(self.name, &self.current, OffsetDateTime::now_utc());
         let (published, revision) = self.edit.current(self.name).await?;
         if revision == self.revision || published.credentials.status != status {

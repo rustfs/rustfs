@@ -2366,6 +2366,132 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn user_creation_has_one_winner_and_rejects_cold_or_derived_collisions() {
+        use crate::{
+            manager::IamCache,
+            store::Store,
+            sys::{IamSys, NewServiceAccountOpts},
+        };
+        let (_temp, store) = plugin_delegation_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        // This independent cache predates both durable identities.
+        let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let id = "create-only";
+        let create = |secret: &'static str| {
+            let iam = &iam;
+            async move { iam.prepare_user_creation(id, secret.to_owned()).await?.commit().await }
+        };
+        let (first, second) = tokio::join!(create("first-fixture"), create("second-fixture"));
+        let (revision, winner) = match (first, second) {
+            (Ok(revision), Err(Error::AccessKeyAlreadyExists)) => (revision, "first-fixture"),
+            (Err(Error::AccessKeyAlreadyExists), Ok(revision)) => (revision, "second-fixture"),
+            _ => panic!("expected one exclusive user creation"),
+        };
+        let identity = store.regular_user_revision(id).await.unwrap().unwrap().0;
+        assert!(identity.sts_generation.is_some());
+        assert!(identity.credentials.secret_key == winner);
+        assert_eq!(iam.user_status_with_revision(id).await.unwrap().1, Some(revision));
+        assert!(
+            iam.get_user_info(id)
+                .await
+                .unwrap()
+                .policy_name
+                .is_none_or(|name| name.is_empty())
+        );
+
+        let child = "reserved-child";
+        iam.new_service_account(
+            id,
+            None,
+            NewServiceAccountOpts {
+                access_key: child.into(),
+                secret_key: "child-fixture".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        for name in [id, child, &"A".repeat(43)] {
+            assert!(matches!(
+                cold.prepare_user_creation(name, "never-used".into()).await,
+                Err(Error::AccessKeyAlreadyExists)
+            ));
+        }
+        assert!(store.regular_user_revision(child).await.unwrap().is_none());
+        assert_eq!(cold.user_status_with_revision(id).await.unwrap().1, Some(revision));
+        for invalid in ["", "ab", "has,comma", "has=equals", "path/component"] {
+            assert!(cold.prepare_user_creation(invalid, "never-used".into()).await.is_err());
+        }
+        assert!(cold.prepare_user_creation("short-secret", "short".into()).await.is_err());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn user_secret_rotation_fences_legacy_changes_and_preserves_status_assignments_and_children() {
+        use crate::{
+            manager::IamCache,
+            store::{Store, UserType},
+            sys::{IamSys, NewServiceAccountOpts, UserChange},
+        };
+        use rustfs_madmin::AccountStatus::Disabled;
+        let (_temp, store) = plugin_delegation_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let id = "reset-only";
+        let created = iam
+            .prepare_user_creation(id, "old-fixture".into())
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        iam.add_users_to_group("ops", vec![id.to_owned()]).await.unwrap();
+        iam.policy_db_set(id, UserType::Reg, false, "readonly").await.unwrap();
+        iam.new_service_account(id, None, NewServiceAccountOpts::default())
+            .await
+            .unwrap();
+        iam.set_user_status(id, Disabled).await.unwrap();
+        let (status, revision) = iam.user_status_with_revision(id).await.unwrap();
+        assert_eq!(status, Disabled);
+        let disabled = revision.unwrap();
+        assert_ne!(created, disabled);
+        let old = store.regular_user_revision(id).await.unwrap().unwrap().0;
+        assert!(matches!(
+            iam.reset_user_secret_if_revision(id, "never-used".into(), |r| r == created)
+                .await,
+            Err(Error::UserRevisionMismatch)
+        ));
+        assert_eq!(iam.user_status_with_revision(id).await.unwrap().1, Some(disabled));
+        assert_eq!(
+            iam.reset_user_secret_if_revision(id, "new-fixture".into(), |r| r == disabled)
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        let info = iam.get_user_info(id).await.unwrap();
+        assert_eq!(info.status, Disabled);
+        assert_eq!(info.member_of.unwrap(), ["ops"]);
+        assert_eq!(info.policy_name.as_deref(), Some("readonly"));
+        assert_eq!(iam.count_service_accounts(id).unwrap(), 1);
+        let after = store.regular_user_revision(id).await.unwrap().unwrap().0;
+        assert_ne!(old.sts_generation, after.sts_generation);
+        assert!(after.credentials.secret_key == "new-fixture");
+        let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let (status, revision) = cold.user_status_with_revision(id).await.unwrap();
+        assert_eq!(status, Disabled);
+        assert_ne!(revision, Some(disabled));
+        assert!(matches!(
+            cold.reset_user_secret_if_revision(id, "never-used".into(), |r| r == disabled)
+                .await,
+            Err(Error::UserRevisionMismatch)
+        ));
+        assert!(matches!(
+            cold.prepare_user_change(id, UserChange::Delete, |r| r == disabled).await,
+            Err(Error::UserRevisionMismatch)
+        ));
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn user_status_revision_preserves_children_assignments_and_sts_generation() {
         use crate::{
             manager::IamCache,

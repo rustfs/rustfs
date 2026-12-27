@@ -148,7 +148,7 @@ use super::{
     tls_certificate::GetTlsCertificateV5Handler,
     upload_v5::{CreateUpload, DeleteUpload, GetUpload, WriteUpload},
     usage_v5::GetDataUsageV5Handler,
-    users_v5::{GetUserMfaV5Handler, GetUserV5Handler, ListUsersV5Handler, UserMutationV5Handler},
+    users_v5::{GetUserMfaV5Handler, GetUserV5Handler, ListUsersV5Handler, UserCredentialV5Handler, UserMutationV5Handler},
     vector_keys_v5::CheckVectorKeysV5Handler,
     vector_query_v5::QueryVectorsByKeyV5Handler,
 };
@@ -585,6 +585,12 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&CheckAccountPermissionsV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/users", AdminOperation(&ListUsersV5Handler))?;
+    router.insert(Method::POST, "/rustfs/admin/v5/users", AdminOperation(&UserCredentialV5Handler::Create))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/users/{user}:resetSecret",
+        AdminOperation(&UserCredentialV5Handler::Reset),
+    )?;
     router.insert(Method::GET, "/rustfs/admin/v5/users/{user}", AdminOperation(&GetUserV5Handler))?;
     router.insert(
         Method::DELETE,
@@ -1320,12 +1326,16 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
             status,
             "FAILED_PRECONDITION",
             "USER_IN_USE",
-            "Resolve the user's dependencies before deleting the user.",
+            "Resolve the user's dependencies before changing this account.",
         );
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
     if status == StatusCode::PRECONDITION_FAILED && error.code().as_str() == "PolicyInUse" {
         let body = error_details(status, "FAILED_PRECONDITION", "POLICY_IN_USE", "Remove the policy assignments first.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "UserAlreadyExists" {
+        let body = error_details(status, "ALREADY_EXISTS", "USER_ALREADY_EXISTS", "The user already exists.");
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
     if status == StatusCode::CONFLICT && error.code().as_str() == "PolicyAlreadyExists" {
@@ -1588,6 +1598,8 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "CheckAccountPermissions",
         "ListUsers",
         "GetUser",
+        "CreateUser",
+        "ResetUserSecret",
         "EnableUser",
         "DisableUser",
         "DeleteUser",
@@ -2228,7 +2240,9 @@ fn render_capabilities(enabled: Vec<&str>) -> Value {
 fn is_local_iam_write(method: &str) -> bool {
     matches!(
         method,
-        "EnableUser"
+        "CreateUser"
+            | "ResetUserSecret"
+            | "EnableUser"
             | "DisableUser"
             | "DeleteUser"
             | "CreatePolicy"
@@ -2361,7 +2375,7 @@ mod tests {
 
     #[test]
     fn user_writes_require_local_locks_and_inactive_site_replication() {
-        for method in ["EnableUser", "DisableUser", "DeleteUser"] {
+        for method in ["CreateUser", "ResetUserSecret", "EnableUser", "DisableUser", "DeleteUser"] {
             assert!(local_methods(&[]).contains(&method));
             assert!(!local_methods(&[method.to_owned()]).contains(&method));
             assert!(!cluster_methods(&[]).contains(&method));

@@ -1,6 +1,7 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
+use super::super::UserCredentialV5Handler::{Create, Reset};
 use super::{UserMutationV5Handler::*, *};
 use crate::admin::operation::test_support::TestRequest;
 use proptest::prelude::*;
@@ -144,6 +145,7 @@ fn user_mutations_use_distinct_actions_and_never_replay_a_write_on_a_successor()
             ("enable", "admin:EnableUser"),
             ("disable", "admin:DisableUser"),
             ("delete", "admin:DeleteUser"),
+            ("create", "admin:CreateUser"),
         ] {
             let policy = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":action,"Resource":"*"}]});
             iam.set_policy(name, Policy::parse_config(policy.to_string().as_bytes()).unwrap())
@@ -209,5 +211,47 @@ fn user_mutations_use_distinct_actions_and_never_replay_a_write_on_a_successor()
             Some(StatusCode::CONFLICT)
         );
         assert_eq!(iam.get_user_info(target).await.unwrap().status, AccountStatus::Enabled);
+
+        let fresh = "new-test-target";
+        let key = Uuid::new_v4();
+        let signed = |url: &str, body: Value| {
+            TestRequest::new(Method::POST, url)
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .extension(slot.clone())
+                .credentials(actor, &input.secret_key, None)
+                .build()
+        };
+        let create = |secret: &str| {
+            let url = format!("/rustfs/admin/v5/users?userId={fresh}&requestId={key}");
+            Create.call(signed(&url, json!({"secretKey":secret})), Params::new())
+        };
+        let initial = || create("initial-fixture");
+        assert_eq!(initial().await.unwrap_err().status_code(), Some(StatusCode::FORBIDDEN));
+        iam.policy_db_set(actor, UserType::Reg, false, "create").await.unwrap();
+        let (first, second) = tokio::join!(initial(), initial());
+        let created = value(first).await;
+        assert_eq!(created, value(second).await);
+        assert_eq!(created.as_object().unwrap().len(), 4);
+        assert_eq!(created["name"], format!("users/{fresh}"));
+        assert_eq!(create("other-fixture").await.unwrap_err().status_code(), Some(StatusCode::CONFLICT));
+        let reset = || {
+            let url = format!("/rustfs/admin/v5/users/{fresh}:resetSecret");
+            let body = json!({"etag":created["etag"],"newSecretKey":"new-fixture"});
+            Reset.call(signed(&url, body), Params::new())
+        };
+        iam.policy_db_set(actor, UserType::Reg, false, "delete").await.unwrap();
+        assert_eq!(initial().await.unwrap_err().status_code(), Some(StatusCode::FORBIDDEN));
+        assert_eq!(reset().await.unwrap_err().status_code(), Some(StatusCode::FORBIDDEN));
+        iam.policy_db_set(actor, UserType::Reg, false, "create").await.unwrap();
+        assert_eq!(
+            value(reset().await).await,
+            json!({"sessionsRevoked":true,"propagationState":"NOT_CONFIGURED"})
+        );
+        let rotated = iam.user_status_with_revision(fresh).await.unwrap();
+        assert_eq!(reset().await.unwrap_err().status_code(), Some(StatusCode::CONFLICT));
+        assert_eq!(created, value(initial().await).await);
+        assert_eq!(iam.user_status_with_revision(fresh).await.unwrap(), rotated);
+        assert!(iam.get_user(fresh).await.unwrap().credentials.secret_key == "new-fixture");
     });
 }

@@ -87,11 +87,16 @@ impl UserMutationV5Handler {
     }
 }
 
-fn write_error(error: IamError) -> S3Error {
+pub(super) fn write_error(error: IamError) -> S3Error {
     match error {
         IamError::UserRevisionMismatch => etag_mismatch(),
         IamError::NoSuchUser(_) | IamError::IAMActionNotAllowed => s3_error!(NoSuchResource),
         IamError::InvalidArgument => s3_error!(InvalidArgument),
+        IamError::AccessKeyAlreadyExists => {
+            let mut error = S3Error::new(S3ErrorCode::Custom("UserAlreadyExists".into()));
+            error.set_status_code(StatusCode::CONFLICT);
+            error
+        }
         IamError::UserInUse => {
             let mut error = S3Error::new(S3ErrorCode::Custom("UserInUse".into()));
             error.set_status_code(StatusCode::PRECONDITION_FAILED);

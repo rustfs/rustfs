@@ -5,9 +5,9 @@
 //! replacement identity has exactly the same credentials as its predecessor.
 
 use super::{
-    DelegationOwnerIdentity, Error, IamObjectOptions, IamStore, LoadMode, NamespaceLocking, ObjectOperations, ObjectStore,
-    Result, UserIdentity, UserType, WriteCommitGuard, get_lock_acquire_timeout, get_user_identity_path,
-    read_config_preserve_empty_with_metadata_opts, save_iam_config_with_opts, validate_iam_record_name,
+    DelegationOwnerIdentity, Error, HTTPPreconditions, IamObjectOptions, IamStorageError, IamStore, LoadMode, NamespaceLocking,
+    ObjectOperations, ObjectStore, Result, UserIdentity, UserType, WriteCommitGuard, get_lock_acquire_timeout,
+    get_user_identity_path, read_config_preserve_empty_with_metadata_opts, save_iam_config_with_opts, validate_iam_record_name,
     validate_regular_user_identity,
 };
 use std::sync::Arc;
@@ -34,6 +34,16 @@ impl ObjectStore {
             .await
             .map_err(Error::other)?;
         Ok(UserEdit { api, path, guard })
+    }
+
+    pub(crate) async fn ensure_no_derived_user(&self, name: &str) -> Result<()> {
+        for kind in [UserType::Svc, UserType::Sts] {
+            let path = get_user_identity_path(name, kind);
+            if self.read_iam_record_with_revision::<UserIdentity>(&path).await?.is_some() {
+                return Err(Error::AccessKeyAlreadyExists);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn ensure_user_unbound(&self, name: &str) -> Result<()> {
@@ -85,15 +95,23 @@ impl UserEdit {
         Ok((identity, revision.ok_or_else(|| Error::other("missing user generation"))?))
     }
 
-    pub(crate) async fn save(&self, identity: &UserIdentity) -> Result<()> {
+    pub(crate) async fn save(&self, identity: &UserIdentity, create: bool) -> Result<()> {
         // Match save_regular_user_revision: invalidate delegated plugin
         // authority on each actual write without rotating the STS generation.
         let record = DelegationOwnerIdentity::new(identity.clone());
         let bytes = ObjectStore::prepare_data_for_storage(&serde_json::to_vec(&record)?)?;
         let mut opts = self.options()?;
         opts.max_parity = true;
-        save_iam_config_with_opts(self.api.clone(), &self.path, bytes, &opts).await?;
-        Ok(())
+        if create {
+            opts.http_preconditions = Some(HTTPPreconditions {
+                if_none_match: Some("*".into()),
+                ..Default::default()
+            });
+        }
+        match save_iam_config_with_opts(self.api.clone(), &self.path, bytes, &opts).await {
+            Err(IamStorageError::PreconditionFailed) if create => Err(Error::AccessKeyAlreadyExists),
+            other => other.map_err(Error::from),
+        }
     }
 
     pub(crate) async fn delete(&self) -> Result<()> {

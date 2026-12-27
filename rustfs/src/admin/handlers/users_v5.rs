@@ -4,8 +4,10 @@
 //! User state is versioned by the identity object, independently of direct
 //! or inherited policy changes and the legacy UserInfo timestamp.
 
+mod credentials;
 mod mutations;
 use super::admin_v5::can_write_local_settings;
+pub(super) use credentials::UserCredentialV5Handler;
 pub(super) use mutations::UserMutationV5Handler;
 
 use super::iam_directory_v5::{self, DirectoryRequest, UserView};
