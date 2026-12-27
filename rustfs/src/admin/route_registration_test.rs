@@ -2003,7 +2003,7 @@ fn test_admin_route_matrix_matches_registered_routes() {
     }
 }
 
-/// Compare actual registrations with the gateway's public declarations. Multiple query forms
+/// Compare registrations with the Gateway declarations for this host inventory. Multiple query forms
 /// share one registered path; a MinIO admin alias canonicalizes to the same path, while a table
 /// catalog alias is registered separately.
 #[test]
@@ -2018,7 +2018,7 @@ fn admin_route_census() {
         let path = super::route_table::canonicalize_admin_path(path);
         declared.insert(format!("{method}|{path}"));
     };
-    for row in native::ROUTES {
+    for row in native::host_routes() {
         register(row.method, row.path);
         if let Some(alias) = row.alias {
             register(row.method, alias);
