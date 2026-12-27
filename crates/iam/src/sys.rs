@@ -276,6 +276,13 @@ pub struct PreparedResourcePolicyAuth {
     resolve_identity: bool,
 }
 
+impl PreparedResourcePolicyAuth {
+    /// Local batch evaluation is unavailable while a policy plugin owns the decision.
+    pub fn requires_policy_plugin(&self) -> bool {
+        !self.resolve_identity
+    }
+}
+
 fn checked_resource_claim_policy_names(claims: &HashMap<String, Value>) -> Result<Vec<String>> {
     let Some(value) = claims.get(POLICYNAME) else {
         return Ok(Vec::new());

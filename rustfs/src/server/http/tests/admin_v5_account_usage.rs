@@ -172,12 +172,12 @@ fn admin_v5_account_usage_rejects_prefix_headers_and_preserves_write_only_scope(
             signed_request_with_headers(Signed::Header, Method::GET, USAGE, "view=snapshot", CALLER, USER_SECRET, headers);
         assert_eq!(v5_json(answer(edge.clone(), forged).await, StatusCode::OK), empty);
 
-        // Legacy accountinfo evaluates PutObject with an empty key. A policy
-        // restricted to object ARNs cannot satisfy that bucket-level probe.
+        // Both protocols expose a write-only bucket when a prefix grant
+        // permits at least one object and no bucket policy blocks it.
         let writer = Policy::parse_config(
             br#"{"Version":"2012-10-17","Statement":[
                 {"Effect":"Allow","Action":"s3:PutObject","Resource":[
-                    "arn:aws:s3:::acct-write","arn:aws:s3:::acct-write/*","arn:aws:s3:::acct-objects/*"
+                    "arn:aws:s3:::acct-write","arn:aws:s3:::acct-write/*","arn:aws:s3:::acct-objects/public/*"
                 ]}
             ]}"#,
         )
@@ -187,12 +187,50 @@ fn admin_v5_account_usage_rejects_prefix_headers_and_preserves_write_only_scope(
         assert_eq!(status, StatusCode::OK);
         let legacy: Value = serde_json::from_slice(&body).unwrap();
         let buckets = legacy["buckets"].as_array().unwrap();
-        assert_eq!(buckets.len(), 1);
-        assert_eq!(buckets[0]["name"], "acct-write");
-        assert_eq!(buckets[0]["access"], json!({"read":false,"write":true}));
+        assert_eq!(buckets.len(), 2);
+        for name in ["acct-write", "acct-objects"] {
+            let entry = buckets.iter().find(|bucket| bucket["name"] == name).unwrap();
+            assert_eq!(entry["access"], json!({"read":false,"write":true}));
+        }
+        assert_eq!(
+            v5_json(answer(edge.clone(), request(USAGE)).await, StatusCode::OK),
+            json!({"name":"account/usage","bucketCount":"2","entries":[{"prefix":"acct-objects"},{"prefix":"acct-write"}]})
+        );
+
+        for (bucket, effect, action, resource) in [
+            ("acct-objects", "Deny", "s3:PutObject", "arn:aws:s3:::acct-objects/*"),
+            ("acct-team", "Allow", "s3:ListBucket", "arn:aws:s3:::acct-team"),
+        ] {
+            let policy = json!({"Version":"2012-10-17","Statement":[{
+                "Effect":effect,"Principal":{"AWS":CALLER},"Action":action,"Resource":resource
+            }]});
+            env.ecstore
+                .update_bucket_metadata_config(
+                    bucket,
+                    crate::admin::storage_api::bucket::metadata::BUCKET_POLICY_CONFIG,
+                    serde_json::to_vec(&policy).unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let (status, _, body) = answer(edge.clone(), request("/rustfs/admin/v3/accountinfo")).await;
+        assert_eq!(status, StatusCode::OK);
+        let legacy: Value = serde_json::from_slice(&body).unwrap();
+        let buckets = legacy["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 2);
+        assert!(
+            buckets
+                .iter()
+                .any(|bucket| bucket["name"] == "acct-team" && bucket["access"]["read"] == true)
+        );
+        assert!(
+            buckets
+                .iter()
+                .any(|bucket| bucket["name"] == "acct-write" && bucket["access"]["write"] == true)
+        );
         assert_eq!(
             v5_json(answer(edge, request(USAGE)).await, StatusCode::OK),
-            json!({"name":"account/usage","bucketCount":"1","entries":[{"prefix":"acct-write"}]})
+            json!({"name":"account/usage","bucketCount":"2","entries":[{"prefix":"acct-team"},{"prefix":"acct-write"}]})
         );
     });
 }

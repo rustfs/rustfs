@@ -3,6 +3,7 @@
 
 //! Self-service usage. No cluster totals, other users' buckets or policy documents.
 
+use super::account_info::{PreparedBucketPolicyCheck, effective_account_info_owner};
 use crate::admin::auth::{
     action_credentials_from_envelope, authenticate_envelope_credentials_with_context, ready_iam_handle_from_envelope,
 };
@@ -100,10 +101,11 @@ async fn read(req: &AdminRequest) -> S3Result<AccountUsage> {
         &root.access_key,
         |user| iam.user_group_memberships(user),
     );
+    let owner = effective_account_info_owner(owner, &cred, &root.access_key);
     let base = Args {
         account: &cred.access_key,
         groups: &cred.groups,
-        action: Action::None,
+        action: Action::S3Action(S3Action::ListBucketAction),
         bucket: "",
         object: "",
         conditions: &conditions,
@@ -111,8 +113,10 @@ async fn read(req: &AdminRequest) -> S3Result<AccountUsage> {
         is_owner: owner,
         deny_only: false,
     };
-    let prepared = rustfs_iam::sys::with_scoped_root_credentials(Some(root), iam.prepare_auth(&base)).await;
-    if prepared.uses_policy_plugin() {
+    let prepared = rustfs_iam::sys::with_scoped_root_credentials(Some(root), iam.prepare_resource_policy_auth_for_args(&base))
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))?;
+    if prepared.requires_policy_plugin() {
         // An external evaluator has no equivalent batched resource decision.
         return Err(s3_error!(ServiceUnavailable));
     }
@@ -133,6 +137,13 @@ async fn read(req: &AdminRequest) -> S3Result<AccountUsage> {
     if !listing.topology_complete {
         return Err(s3_error!(ServiceUnavailable));
     }
+    let check = PreparedBucketPolicyCheck {
+        iam: &iam,
+        prepared: &prepared,
+        cred: &cred,
+        conditions: &conditions,
+        owner,
+    };
     let mut names = Vec::new();
     for bucket in listing.buckets {
         if BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) {
@@ -140,20 +151,12 @@ async fn read(req: &AdminRequest) -> S3Result<AccountUsage> {
         }
         // Preserve v3 accountinfo's read-or-write visibility. ListAllMyBuckets
         // alone does not grant access to individual bucket measurements.
-        for action in [
-            S3Action::ListBucketAction,
-            S3Action::GetBucketLocationAction,
-            S3Action::PutObjectAction,
-        ] {
-            let args = Args {
-                bucket: &bucket.name,
-                action: Action::S3Action(action),
-                ..base.clone()
-            };
-            if iam.eval_prepared(&prepared, &args).await {
-                names.push(bucket.name);
-                break;
-            }
+        if check
+            .access(&store, &bucket.name)
+            .await
+            .is_some_and(|(read, write)| read || write)
+        {
+            names.push(bucket.name);
         }
     }
     names.sort_unstable();
