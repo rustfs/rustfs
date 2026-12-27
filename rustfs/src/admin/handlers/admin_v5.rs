@@ -166,7 +166,10 @@ use super::{
         RetryTierCleanupV5Handler, UpdateTierV5Handler, VerifyTierV5Handler,
     },
     tier_lists_v5::ListTiersV5Handler,
-    tls_certificate::GetTlsCertificateV5Handler,
+    tls_certificate::{
+        GetTlsCertificateV5Handler,
+        publish_v5::{self as tls_publication, PublishTlsCertificateV5Handler},
+    },
     upload_v5::{CreateUpload, DeleteUpload, GetUpload, WriteUpload},
     usage_v5::GetDataUsageV5Handler,
     user::iam_import_v5::CreateIamImportV5Handler,
@@ -1265,6 +1268,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetTlsCertificateV5Handler),
     )?;
     router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/tlsCertificate:publish",
+        AdminOperation(&PublishTlsCertificateV5Handler),
+    )?;
+    router.insert(
         Method::GET,
         "/rustfs/admin/v5/kms/rekeyStatus",
         AdminOperation(&GetKmsRekeyStatusV5Handler),
@@ -2044,6 +2052,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "IssuePluginAttempt",
         "GetGatewayKeyInventory",
         "GetTlsCertificate",
+        "PublishTlsCertificate",
         "GetKmsRekeyStatus",
         "RekeyKms",
         "GetStorage",
@@ -2223,6 +2232,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
             ) || !disabled.iter().any(|disabled| disabled == "GetOperation")
         })
         .filter(|name| !super::kms_backup::v5::dependency_disabled(name, disabled))
+        .filter(|name| *name != "PublishTlsCertificate" || !tls_publication::dependency_disabled(disabled))
         .filter(|name| {
             *name != "RekeyKms"
                 || !disabled
@@ -2511,6 +2521,9 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
         }
         if !super::kms_v5::rotation_available(req) {
             methods.retain(|method| *method != "RotateKmsKey");
+        }
+        if !tls_publication::available(req, store) {
+            methods.retain(|method| *method != "PublishTlsCertificate");
         }
         super::kms_backup::v5::retain_methods(req, &mut methods);
         super::kms_v5::retain_one_shot_methods(req, &mut methods);
@@ -2867,6 +2880,23 @@ mod tests {
         }
         assert!(local_methods(&["UpdateKmsKey".into()]).contains(&"RotateKmsKey"));
         assert!(!cluster_methods(&[]).contains(&"RotateKmsKey"));
+    }
+
+    #[test]
+    fn certificate_publication_needs_local_media_status_and_operation_routes() {
+        assert!(local_methods(&[]).contains(&"PublishTlsCertificate"));
+        assert!(!cluster_methods(&[]).contains(&"PublishTlsCertificate"));
+        for disabled in [
+            "GetTlsCertificate",
+            "GetOperation",
+            "CreateUpload",
+            "GetUpload",
+            "WriteUpload",
+            "DeleteUpload",
+            "PublishTlsCertificate",
+        ] {
+            assert!(!local_methods(&[disabled.into()]).contains(&"PublishTlsCertificate"));
+        }
     }
 
     #[test]

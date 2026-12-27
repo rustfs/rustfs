@@ -1072,6 +1072,9 @@ impl<T> S3Router<T> {
                 disabled.push(method.into());
             }
         }
+        if super::handlers::tls_certificate::publish_v5::dependency_disabled(methods) {
+            disabled.push("PublishTlsCertificate".into());
+        }
         for method in super::handlers::kms_backup::v5::METHODS {
             if super::handlers::kms_backup::v5::dependency_disabled(method, methods) {
                 disabled.push(method.into());

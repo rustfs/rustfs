@@ -747,6 +747,12 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         TLS_CERTIFICATE_STATUS,
         RouteRiskLevel::Sensitive,
     ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/tlsCertificate:publish",
+        TLS_CERTIFICATE_PUBLISH,
+        RouteRiskLevel::High,
+    ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/kms/rekeyStatus", KMS_REKEY, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Post, "/rustfs/admin/v5/kmsBackups", KMS_BACKUP, RouteRiskLevel::High),
     admin(
@@ -4105,6 +4111,8 @@ mod tests {
         assert_action(HttpMethod::Get, "/rustfs/admin/v3/tls/certificate-state", TLS_CERTIFICATE_STATUS);
         assert_action(HttpMethod::Get, "/rustfs/admin/v5/tlsCertificate", TLS_CERTIFICATE_STATUS);
         assert_not_action(HttpMethod::Get, "/rustfs/admin/v5/tlsCertificate", TLS_CERTIFICATE_PUBLISH);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/tlsCertificate:publish", TLS_CERTIFICATE_PUBLISH);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/tlsCertificate:publish", TLS_CERTIFICATE_STATUS);
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/tls/certificate", TLS_CERTIFICATE_PUBLISH);
         assert_not_action(HttpMethod::Post, "/rustfs/admin/v3/tls/certificate", CONFIG_UPDATE);
         assert_not_action(HttpMethod::Get, "/rustfs/admin/v3/tls/certificate-state", TLS_CERTIFICATE_PUBLISH);

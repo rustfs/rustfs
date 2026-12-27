@@ -34,6 +34,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+pub(in crate::admin) mod publish_v5;
+
 pub fn register_tls_certificate_routes(router: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
     router.insert(
         Method::GET,

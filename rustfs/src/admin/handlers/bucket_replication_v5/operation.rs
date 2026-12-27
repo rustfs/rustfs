@@ -369,6 +369,9 @@ impl Operation for GetOperationV5Handler {
         {
             return Ok(operation);
         }
+        if let Some(operation) = crate::admin::handlers::tls_certificate::publish_v5::read_operation(&req, &store, name).await? {
+            return owned_json_response(StatusCode::OK, &operation);
+        }
         if let Some(operation) = crate::admin::handlers::kms_backup::v5::read_operation(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }

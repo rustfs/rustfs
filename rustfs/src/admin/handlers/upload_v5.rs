@@ -40,6 +40,7 @@ const UPLOAD_METADATA: &str = "admin-v5-upload";
 const UPLOAD_LIFETIME: Duration = Duration::minutes(15);
 const BUCKET_UPLOAD_PREFIX: &str = "bucket-metadata-";
 const KMS_UPLOAD_PREFIX: &str = "kms-restore-";
+const TLS_UPLOAD_PREFIX: &str = "tls-certificate-";
 
 pub(super) struct CreateUpload;
 pub(super) struct GetUpload;
@@ -52,6 +53,7 @@ enum Purpose {
     IamImport,
     BucketMetadataImport,
     KmsRestore,
+    TlsCertificatePublish,
 }
 
 impl Purpose {
@@ -60,6 +62,7 @@ impl Purpose {
             Self::IamImport => "iamImports",
             Self::BucketMetadataImport => "bucketMetadataImports",
             Self::KmsRestore => "kmsRestores",
+            Self::TlsCertificatePublish => "tlsCertificate",
         }
     }
 
@@ -68,6 +71,7 @@ impl Purpose {
             Self::IamImport => Action::AdminAction(AdminAction::ImportIAMAction),
             Self::BucketMetadataImport => Action::AdminAction(AdminAction::ImportBucketMetadataAction),
             Self::KmsRestore => Action::KmsAction(KmsAction::RestoreAction),
+            Self::TlsCertificatePublish => Action::AdminAction(AdminAction::TLSCertificatePublishAdminAction),
         }
     }
 
@@ -76,6 +80,7 @@ impl Purpose {
             Self::IamImport => MAX_IAM_IMPORT_SIZE,
             Self::BucketMetadataImport => MAX_BUCKET_METADATA_IMPORT_SIZE,
             Self::KmsRestore => super::kms_backup::v5::MAX_ARCHIVE_BYTES,
+            Self::TlsCertificatePublish => 128 * 1024,
         }
     }
 
@@ -84,6 +89,7 @@ impl Purpose {
             Self::IamImport => format!("uploads/{id}"),
             Self::BucketMetadataImport => format!("uploads/{BUCKET_UPLOAD_PREFIX}{id}"),
             Self::KmsRestore => format!("uploads/{KMS_UPLOAD_PREFIX}{id}"),
+            Self::TlsCertificatePublish => format!("uploads/{TLS_UPLOAD_PREFIX}{id}"),
         }
     }
 }
@@ -223,6 +229,8 @@ fn upload_id(params: &Params<'_, '_>) -> S3Result<(Purpose, Uuid)> {
         (Purpose::BucketMetadataImport, id)
     } else if let Some(id) = raw.strip_prefix(KMS_UPLOAD_PREFIX) {
         (Purpose::KmsRestore, id)
+    } else if let Some(id) = raw.strip_prefix(TLS_UPLOAD_PREFIX) {
+        (Purpose::TlsCertificatePublish, id)
     } else {
         (Purpose::IamImport, raw)
     };
@@ -284,9 +292,12 @@ impl Caller {
             AdminResourceScope::bucket_object("", ""),
         )
         .await?;
+        if purpose == Purpose::TlsCertificatePublish {
+            super::tls_certificate::publish_v5::transport(req, &store)?;
+        }
         let owner = faster_hex::hex_string(&match purpose {
             Purpose::IamImport => super::groups_v5::batch::owner(req).await?,
-            Purpose::BucketMetadataImport => caller_digest(req)?,
+            Purpose::BucketMetadataImport | Purpose::KmsRestore | Purpose::TlsCertificatePublish => caller_digest(req)?,
         });
         Ok(Self {
             store,
@@ -428,6 +439,7 @@ impl Operation for CreateUpload {
             Purpose::IamImport => None,
             Purpose::BucketMetadataImport => Some("CreateBucketMetadataImport"),
             Purpose::KmsRestore => Some("ValidateKmsRestore"),
+            Purpose::TlsCertificatePublish => Some("PublishTlsCertificate"),
         };
         if let Some(method) = required
             && !deployment_methods(&req, &caller.store).await.contains(&method)
@@ -478,6 +490,13 @@ impl Operation for WriteUpload {
         let caller = Caller::authenticate(&mut req, purpose).await?;
         no_query(&req)?;
         let StoredUpload { upload, .. } = caller.active_upload(id).await?;
+        if purpose == Purpose::TlsCertificatePublish
+            && !deployment_methods(&req, &caller.store)
+                .await
+                .contains(&"PublishTlsCertificate")
+        {
+            return Err(unavailable());
+        }
         if upload.state != State::Pending {
             return Err(conflict());
         }
@@ -667,6 +686,34 @@ mod tests {
         assert!(binding.size().is_err());
         binding.size_bytes = "1".into();
         binding.target = "bucketMetadataImports".into();
+        assert!(binding.size().is_err());
+    }
+
+    #[test]
+    fn tls_certificate_upload_requires_its_own_purpose_privilege_and_limit() {
+        let id = Uuid::new_v4();
+        let purpose = Purpose::TlsCertificatePublish;
+        assert_eq!(purpose.action(), Action::AdminAction(AdminAction::TLSCertificatePublishAdminAction));
+        assert_eq!(metadata::parse_tls_name(&purpose.name(id)).unwrap(), id);
+        for other in [Purpose::IamImport, Purpose::BucketMetadataImport, Purpose::KmsRestore] {
+            assert!(metadata::parse_tls_name(&other.name(id)).is_err());
+        }
+        let mut binding = Binding {
+            purpose,
+            target: "tlsCertificate".into(),
+            size_bytes: "131072".into(),
+            sha256: "0".repeat(64),
+        };
+        assert_eq!(binding.size().unwrap(), 128 * 1024);
+        assert_eq!(serde_json::to_value(&binding).unwrap()["purpose"], "TLS_CERTIFICATE_PUBLISH");
+        let mut expired = Upload::new(binding.clone());
+        expired.change_state(State::Ready);
+        expired.expires = OffsetDateTime::now_utc();
+        assert!(!expired.active());
+        binding.size_bytes = "131073".into();
+        assert!(binding.size().is_err());
+        binding.size_bytes = "1".into();
+        binding.target = "kmsRestores".into();
         assert!(binding.size().is_err());
     }
 

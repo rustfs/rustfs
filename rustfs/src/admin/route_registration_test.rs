@@ -491,6 +491,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::POST, "/v5/kmsRestores/{restore}:abort"),
         admin_route(Method::GET, "/v5/kms/backupStatus"),
         admin_route(Method::GET, "/v5/tlsCertificate"),
+        admin_route(Method::POST, "/v5/tlsCertificate:publish"),
         admin_route(Method::POST, "/v5/pluginDelegations"),
         admin_route_sample(
             Method::GET,
@@ -1807,6 +1808,26 @@ fn conditional_kms_key_writes_require_a_live_revision_route() {
         assert!(router.contains_compatible_route(Method::DELETE, "/rustfs/admin/v3/kms/keys/delete"));
         assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/cancel-deletion"));
         assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/rotate"));
+    }
+}
+
+#[test]
+#[serial]
+fn certificate_publication_requires_all_media_dependencies_without_removing_v3() {
+    for disabled in [
+        "GetTlsCertificate",
+        "GetOperation",
+        "CreateUpload",
+        "GetUpload",
+        "WriteUpload",
+        "DeleteUpload",
+        "PublishTlsCertificate",
+    ] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).unwrap();
+        assert!(!router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/tlsCertificate:publish"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/tls/certificate"));
+        assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v3/tls/certificate-state"));
     }
 }
 

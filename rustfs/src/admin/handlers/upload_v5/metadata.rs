@@ -27,7 +27,22 @@ pub(in crate::admin::handlers) fn parse_kms_name(name: &str) -> S3Result<Uuid> {
         .ok_or_else(|| s3_error!(InvalidArgument, "expected a KMS restore upload"))
 }
 
+pub(in crate::admin::handlers) fn parse_tls_name(name: &str) -> S3Result<Uuid> {
+    name.strip_prefix("uploads/")
+        .and_then(|value| value.strip_prefix(TLS_UPLOAD_PREFIX))
+        .and_then(canonical_id)
+        .ok_or_else(|| s3_error!(InvalidArgument, "expected a TLS certificate upload"))
+}
+
 impl ArchiveUploads {
+    pub(in crate::admin::handlers) async fn tls_publish(req: &mut AdminRequest) -> S3Result<Self> {
+        Caller::authenticate(req, Purpose::TlsCertificatePublish).await.map(Self)
+    }
+
+    pub(in crate::admin::handlers) async fn authorize_tls_operation(req: &AdminRequest, store: Arc<ECStore>) -> S3Result<Self> {
+        Caller::authorize(req, store, Purpose::TlsCertificatePublish).await.map(Self)
+    }
+
     pub(in crate::admin::handlers) async fn kms_restore(req: &mut AdminRequest) -> S3Result<Self> {
         Caller::authenticate(req, Purpose::KmsRestore).await.map(Self)
     }

@@ -20,7 +20,7 @@
     "/uploads": {
       "post": {
         "operationId": "CreateUpload",
-        "description": "Reserve an encrypted 15-minute upload for the caller. IAM_IMPORT uses target iamImports and admin:ImportIAM. BUCKET_METADATA_IMPORT uses target bucketMetadataImports and admin:ImportBucketMetadata. KMS_RESTORE uses target kmsRestores, at most 64 MiB and global kms:Restore. Reusing a request ID with another binding is a conflict.",
+        "description": "Reserve an encrypted 15-minute upload for the caller. IAM_IMPORT uses target iamImports and admin:ImportIAM. BUCKET_METADATA_IMPORT uses target bucketMetadataImports and admin:ImportBucketMetadata. KMS_RESTORE uses target kmsRestores, at most 64 MiB and global kms:Restore. Reusing a request ID with another binding is a conflict. TLS_CERTIFICATE_PUBLISH requires target tlsCertificate, at most 128 KiB and admin:TLSCertificatePublish over native TLS. Its body is the sealed v3 JSON envelope described by PublishTlsCertificate.",
         "parameters": [
           {
             "name": "requestId",
@@ -62,7 +62,7 @@
     "/uploads/{upload}": {
       "get": {
         "operationId": "GetUpload",
-        "description": "Read the state of an unexpired upload. Requires ownership and permission for its purpose.",
+        "description": "Read the state of an unexpired upload. Requires ownership and permission for its purpose. TLS certificate media also requires native TLS and admin:TLSCertificatePublish.",
         "parameters": [
           {
             "name": "upload",
@@ -70,7 +70,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?:bucket-metadata-|kms-restore-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              "pattern": "^(?:bucket-metadata-|kms-restore-|tls-certificate-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             }
           }
         ],
@@ -92,7 +92,7 @@
       },
       "delete": {
         "operationId": "DeleteUpload",
-        "description": "Discard an unused upload if its ETag matches. Reusing the request ID with a different upload or ETag is a conflict.",
+        "description": "Discard an unused upload if its ETag matches. Reusing the request ID with a different upload or ETag is a conflict. TLS certificate media also requires native TLS and admin:TLSCertificatePublish.",
         "parameters": [
           {
             "name": "upload",
@@ -100,7 +100,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?:bucket-metadata-|kms-restore-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              "pattern": "^(?:bucket-metadata-|kms-restore-|tls-certificate-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             }
           },
           {
@@ -140,7 +140,7 @@
       },
       "put": {
         "operationId": "WriteUpload",
-        "description": "Write one upload body. Ownership and purpose permission are rechecked before commit. A length or SHA-256 mismatch invalidates the upload.",
+        "description": "Write one upload body. Ownership and purpose permission are rechecked before commit. A length or SHA-256 mismatch invalidates the upload. TLS certificate media also requires native TLS and admin:TLSCertificatePublish.",
         "parameters": [
           {
             "name": "upload",
@@ -148,7 +148,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^(?:bucket-metadata-|kms-restore-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              "pattern": "^(?:bucket-metadata-|kms-restore-|tls-certificate-)?[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             }
           }
         ],
@@ -330,7 +330,7 @@
     "/operations/{operation}": {
       "get": {
         "operationId": "GetOperation",
-        "description": "Read an authorized operation by its returned name. Configuration restore results require the original caller, admin:ConfigUpdate and any federation authority required by that restore. Recheck the original permissions, resource and credential, including transition recovery and site membership. A missing or expired receipt returns 404.",
+        "description": "Read an authorized operation by its returned name. Configuration restore results require the original caller, admin:ConfigUpdate and any federation authority required by that restore. Recheck the original permissions, resource and credential, including transition recovery and site membership. A missing or expired receipt returns 404. TLS publication results require the original caller and admin:TLSCertificatePublish on the native TLS listener.",
         "parameters": [
           {
             "name": "operation",
@@ -338,7 +338,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^((batch-delete-service-accounts|batch-delete-users|batch-modify-group-members|batch-replace-policy-bindings|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|stop-profile|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-kms-backup|create-kms-restore|restore-config-revision|create-iam-export|create-iam-import|flush-object-data-cache|scanner-reset|reload-pools|speed-test)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+              "pattern": "^((batch-delete-service-accounts|batch-delete-users|batch-modify-group-members|batch-replace-policy-bindings|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|stop-profile|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-kms-backup|create-kms-restore|restore-config-revision|publish-tls-certificate|create-iam-export|create-iam-import|flush-object-data-cache|scanner-reset|reload-pools|speed-test)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
             }
           }
         ],
@@ -6562,6 +6562,38 @@
           }
         }
       },
+      "/tlsCertificate:publish": {
+        "post": {
+          "operationId": "PublishTlsCertificate",
+          "description": "Single-node native TLS with reload and a dedicated publication directory. Requires admin:TLSCertificatePublish. Upload one TLS_CERTIFICATE_PUBLISH object containing the v3 JSON fields schema_version (rustfs.tls-publish/v1alpha1), resource_id, expected_target_revision, issuance_id, certificate_pem and private_key_pem. Resource, revision and issuance must match this request. Use the original upload and requestId to recover the same operation. Never resend media to inspect progress. A confirmed result requires the active listener to observe the reserved certificate generation.",
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB. No certificate or private key bytes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublishTlsCertificateRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "SUCCEEDED contains TlsCertificate. RUNNING is awaiting listener reload. UNKNOWN preserves an unconfirmed publication. FAILED has an error. Query the returned operation name.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Operation"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
       "/kmsBackups": {
         "post": {
           "operationId": "CreateKmsBackup",
@@ -10983,7 +11015,8 @@
             "enum": [
               "IAM_IMPORT",
               "BUCKET_METADATA_IMPORT",
-              "KMS_RESTORE"
+              "KMS_RESTORE",
+              "TLS_CERTIFICATE_PUBLISH"
             ]
           },
           "target": {
@@ -10991,7 +11024,8 @@
             "enum": [
               "iamImports",
               "bucketMetadataImports",
-              "kmsRestores"
+              "kmsRestores",
+              "tlsCertificate"
             ]
           },
           "sizeBytes": {
@@ -11034,6 +11068,16 @@
                 "const": "kmsRestores"
               }
             }
+          },
+          {
+            "properties": {
+              "purpose": {
+                "const": "TLS_CERTIFICATE_PUBLISH"
+              },
+              "target": {
+                "const": "tlsCertificate"
+              }
+            }
           }
         ]
       },
@@ -11059,7 +11103,8 @@
             "enum": [
               "IAM_IMPORT",
               "BUCKET_METADATA_IMPORT",
-              "KMS_RESTORE"
+              "KMS_RESTORE",
+              "TLS_CERTIFICATE_PUBLISH"
             ]
           },
           "target": {
@@ -11067,7 +11112,8 @@
             "enum": [
               "iamImports",
               "bucketMetadataImports",
-              "kmsRestores"
+              "kmsRestores",
+              "tlsCertificate"
             ]
           },
           "sizeBytes": {
@@ -11124,6 +11170,16 @@
               },
               "target": {
                 "const": "kmsRestores"
+              }
+            }
+          },
+          {
+            "properties": {
+              "purpose": {
+                "const": "TLS_CERTIFICATE_PUBLISH"
+              },
+              "target": {
+                "const": "tlsCertificate"
               }
             }
           }
@@ -13969,6 +14025,9 @@
                 "$ref": "#/components/schemas/Kms"
               },
               {
+                "$ref": "#/components/schemas/TlsCertificate"
+              },
+              {
                 "type": "object",
                 "additionalProperties": false
               }
@@ -16808,6 +16867,40 @@
           "properties": {
             "name": {"type": "string", "const": "kms/backupStatus"},
             "state": {"type": "string", "enum": ["NOT_CONFIGURED", "UNSUPPORTED", "UNAVAILABLE", "READY"]}
+          }
+        },
+        "PublishTlsCertificateRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "resourceId",
+            "expectedTargetRevision",
+            "issuanceId",
+            "upload"
+          ],
+          "properties": {
+            "resourceId": {
+              "type": "string",
+              "const": "server-default"
+            },
+            "expectedTargetRevision": {
+              "type": "string",
+              "pattern": "^(?:bootstrap-[a-f0-9]{64}|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$"
+            },
+            "issuanceId": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+              "description": "Canonical, non-nil UUID of this certificate issuance."
+            },
+            "upload": {
+              "type": "string",
+              "pattern": "^uploads/tls-certificate-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            },
+            "requestId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
           }
         },
         "TlsCertificate": {
