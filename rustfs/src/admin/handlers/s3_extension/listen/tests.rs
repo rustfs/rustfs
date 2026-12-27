@@ -220,6 +220,37 @@ fn event_matches_listen_notification_decodes_object_key_before_filtering() {
 }
 
 #[test]
+fn listen_notification_distinguishes_spaces_from_literal_pluses() {
+    let keys = [
+        "Quarter+2%2Ffile+1.csv",
+        "Quarter+2%2Ffile%2B1.csv",
+        "Quarter%2B2%2Ffile+1.csv",
+        "Quarter%2B2%2Ffile%2B1.csv",
+        "Quarter%25202%2Ffile%25201.csv",
+    ];
+    for (query, expected) in [
+        ("prefix=Quarter%20", vec![keys[0], keys[1]]),
+        ("prefix=Quarter%2B", vec![keys[2], keys[3]]),
+        ("suffix=%201.csv", vec![keys[0], keys[2]]),
+        ("suffix=%2B1.csv", vec![keys[1], keys[3]]),
+        ("prefix=Quarter%2520", vec![keys[4]]),
+    ] {
+        let uri: Uri = format!("/demo-bucket?events=s3:ObjectCreated:Put&{query}")
+            .parse()
+            .expect("valid URI");
+        let filter = parse_listen_notification_filter(&uri, Some("demo-bucket")).expect("valid filter");
+        let matched: Vec<_> = keys
+            .into_iter()
+            .filter(|key| {
+                let event = NotificationEvent::new_test_event("demo-bucket", key, EventName::ObjectCreatedPut);
+                event_matches_listen_notification(&event, &filter)
+            })
+            .collect();
+        assert_eq!(matched, expected, "{query}");
+    }
+}
+
+#[test]
 fn serialize_listen_notification_gap_marks_gap_and_skipped_count() {
     let payload = serialize_listen_notification_gap(Some(7));
     let value: serde_json::Value = serde_json::from_slice(&payload).expect("gap document JSON");
