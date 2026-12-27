@@ -23,7 +23,9 @@ fn field(hash: &mut Sha256, value: &str) {
 
 fn digest(targets: &HashMap<String, KVS>) -> [u8; 32] {
     let mut hash = Sha256::new();
-    for (target, kvs) in targets.iter().collect::<BTreeMap<_, _>>() {
+    let mut ordered: Vec<_> = targets.iter().collect();
+    ordered.sort_unstable_by_key(|(name, _)| *name);
+    for (target, kvs) in ordered {
         field(&mut hash, target);
         let mut pairs: Vec<_> = kvs.0.iter().collect();
         pairs.sort_by_key(|kv| &kv.key);
