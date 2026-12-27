@@ -6539,6 +6539,333 @@
           }
         }
       },
+      "/pluginDelegations/{delegation}/runs": {
+        "post": {
+          "operationId": "CreatePluginRun",
+          "description": "Submit a versioned input within the active delegation. The original owner needs admin:SubmitPluginJob. A request ID supplements the Runner idempotency key.",
+          "parameters": [
+            {
+              "name": "delegation",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{32}$"
+              }
+            },
+            {
+              "name": "instanceId",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+              }
+            },
+            {
+              "name": "requestId",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatePluginRunRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Authorized result.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/PluginRun"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        },
+        "get": {
+          "operationId": "ListPluginRuns",
+          "description": "List owned runs with admin:ListPluginRuns, newest first. An optional state filter uses the form state = \"QUEUED\".",
+          "parameters": [
+            {
+              "name": "delegation",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{32}$"
+              }
+            },
+            {
+              "name": "filter",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            {
+              "name": "pageSize",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Defaults to 50, capped at 100."
+              }
+            },
+            {
+              "name": "pageToken",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Authorized result.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ListPluginRunsResponse"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/pluginDelegations/{delegation}/runs/{run}": {
+        "get": {
+          "operationId": "GetPluginRun",
+          "description": "Read the original owner's run with admin:GetPluginRun. The instance is pinned at admission.",
+          "parameters": [
+            {
+              "name": "delegation",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{32}$"
+              }
+            },
+            {
+              "name": "run",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Authorized result.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/PluginRun"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/pluginDelegations/{delegation}/runs/{run}/events": {
+        "get": {
+          "operationId": "ListPluginRunEvents",
+          "description": "Read committed events with admin:ListPluginRuns in ascending history order, including events outside the legacy window.",
+          "parameters": [
+            {
+              "name": "delegation",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{32}$"
+              }
+            },
+            {
+              "name": "run",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+              }
+            },
+            {
+              "name": "pageSize",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Defaults to 50, capped at 100."
+              }
+            },
+            {
+              "name": "pageToken",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Authorized result.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ListPluginRunEventsResponse"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/pluginDelegations/{delegation}/runs/{run}:cancel": {
+        "post": {
+          "operationId": "CancelPluginRun",
+          "description": "Cancel the original owner's run with admin:CancelPluginRun. A concurrent state or attempt change rejects the cancellation.",
+          "parameters": [
+            {
+              "name": "delegation",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{32}$"
+              }
+            },
+            {
+              "name": "run",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": false,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelPluginRunRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Authorized result.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/PluginRun"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
+      "/pluginDelegations/{delegation}/runs/{run}:replay": {
+        "post": {
+          "operationId": "ReplayPluginRun",
+          "description": "Replay an owned run under the same active delegation with admin:ReplayPluginRun. A new run refers to its immediate source.",
+          "parameters": [
+            {
+              "name": "delegation",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{32}$"
+              }
+            },
+            {
+              "name": "run",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplayPluginRunRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Authorized result.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/PluginRun"
+                  }
+                }
+              }
+            },
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          }
+        }
+      },
       "/gatewayKeyInventory": {
         "get": {
           "operationId": "GetGatewayKeyInventory",
@@ -17946,6 +18273,169 @@
           "expireTime": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "PluginRun": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "instanceId",
+          "state"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^pluginDelegations/[0-9a-f]{32}/runs/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "instanceId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "QUEUED",
+              "LEASED",
+              "RUNNING",
+              "RETRY_WAIT",
+              "SUCCEEDED",
+              "FAILED",
+              "CANCELLED"
+            ]
+          },
+          "originRun": {
+            "type": "string",
+            "pattern": "^pluginDelegations/[0-9a-f]{32}/runs/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "PluginRunEvent": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "time",
+          "state"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^pluginDelegations/[0-9a-f]{32}/runs/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/events/[1-9][0-9]*$"
+          },
+          "time": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "QUEUED",
+              "LEASED",
+              "RUNNING",
+              "RETRY_WAIT",
+              "SUCCEEDED",
+              "FAILED",
+              "CANCELLED"
+            ]
+          }
+        }
+      },
+      "CreatePluginRunRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "idempotencyKey",
+          "object"
+        ],
+        "properties": {
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Original Runner idempotency key, at most 1024 UTF-8 bytes."
+          },
+          "object": {
+            "$ref": "#/components/schemas/PluginInputObject"
+          }
+        }
+      },
+      "CancelPluginRunRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "ReplayPluginRunRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "idempotencyKey",
+          "deadline"
+        ],
+        "properties": {
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Original Runner idempotency key, at most 1024 UTF-8 bytes."
+          },
+          "deadline": {
+            "type": "string",
+            "format": "date-time",
+            "description": "RFC 3339 with microsecond precision or coarser."
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "ListPluginRunsResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "runs"
+        ],
+        "properties": {
+          "runs": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/PluginRun"
+            }
+          },
+          "nextPageToken": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "ListPluginRunEventsResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "events"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/PluginRunEvent"
+            }
+          },
+          "nextPageToken": {
+            "type": "string",
+            "minLength": 1
           }
         }
       },

@@ -96,11 +96,15 @@ pub(super) struct VersionedObject {
     pub(super) version_id: String,
 }
 
+pub(super) fn valid_delegation_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
 pub(super) fn delegation_id<'a>(path: &'a str, suffix: &str) -> S3Result<&'a str> {
     path.strip_prefix(COLLECTION)
         .and_then(|rest| rest.strip_prefix('/'))
         .and_then(|rest| rest.strip_suffix(suffix))
-        .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
+        .filter(|id| valid_delegation_id(id))
         .ok_or_else(|| s3_error!(InvalidArgument))
 }
 

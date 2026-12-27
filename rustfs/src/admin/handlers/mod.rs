@@ -104,6 +104,7 @@ pub(crate) mod pagination_v5;
 pub mod plugin_attempt;
 pub mod plugin_delegation;
 mod plugin_delegations_v5;
+mod plugin_runs_v5;
 pub mod plugins_catalog;
 pub mod plugins_instances;
 pub mod policies;

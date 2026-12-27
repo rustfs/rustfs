@@ -736,6 +736,42 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::High,
     ),
     admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs",
+        SUBMIT_PLUGIN_JOB,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}",
+        GET_PLUGIN_RUN,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs",
+        LIST_PLUGIN_RUNS,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}/events",
+        LIST_PLUGIN_RUNS,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}:cancel",
+        CANCEL_PLUGIN_RUN,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}:replay",
+        REPLAY_PLUGIN_RUN,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
         HttpMethod::Get,
         "/rustfs/admin/v5/gatewayKeyInventory",
         INSPECT_DATA,
@@ -4456,6 +4492,32 @@ mod tests {
             HttpMethod::Post,
             "/rustfs/admin/v5/pluginDelegations/{delegation}:issueAttempt",
             ISSUE_PLUGIN_ATTEMPT,
+        );
+        assert_action(
+            HttpMethod::Post,
+            "/rustfs/admin/v5/pluginDelegations/{delegation}/runs",
+            SUBMIT_PLUGIN_JOB,
+        );
+        assert_action(
+            HttpMethod::Get,
+            "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}",
+            GET_PLUGIN_RUN,
+        );
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/pluginDelegations/{delegation}/runs", LIST_PLUGIN_RUNS);
+        assert_action(
+            HttpMethod::Get,
+            "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}/events",
+            LIST_PLUGIN_RUNS,
+        );
+        assert_action(
+            HttpMethod::Post,
+            "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}:cancel",
+            CANCEL_PLUGIN_RUN,
+        );
+        assert_action(
+            HttpMethod::Post,
+            "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}:replay",
+            REPLAY_PLUGIN_RUN,
         );
         assert_action(HttpMethod::Get, "/rustfs/admin/v5/gatewayKeyInventory", INSPECT_DATA);
         assert_not_action(HttpMethod::Get, "/rustfs/admin/v5/gatewayKeyInventory", SERVER_INFO);

@@ -508,6 +508,36 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
             "/v5/pluginDelegations/{delegation}:issueAttempt",
             "/v5/pluginDelegations/0123456789abcdef0123456789abcdef:issueAttempt",
         ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/pluginDelegations/{delegation}/runs",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef/runs",
+        ),
+        admin_route_sample(
+            Method::GET,
+            "/v5/pluginDelegations/{delegation}/runs/{run}",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef/runs/4ec1cc6a-53ca-4a51-9370-801c08517df8",
+        ),
+        admin_route_sample(
+            Method::GET,
+            "/v5/pluginDelegations/{delegation}/runs",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef/runs",
+        ),
+        admin_route_sample(
+            Method::GET,
+            "/v5/pluginDelegations/{delegation}/runs/{run}/events",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef/runs/4ec1cc6a-53ca-4a51-9370-801c08517df8/events",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/pluginDelegations/{delegation}/runs/{run}:cancel",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef/runs/4ec1cc6a-53ca-4a51-9370-801c08517df8:cancel",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/pluginDelegations/{delegation}/runs/{run}:replay",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef/runs/4ec1cc6a-53ca-4a51-9370-801c08517df8:replay",
+        ),
         admin_route(Method::GET, "/v5/gatewayKeyInventory"),
         admin_route(Method::POST, "/v5/inspectionArchives"),
         admin_route(Method::GET, "/v5/kms/rekeyStatus"),

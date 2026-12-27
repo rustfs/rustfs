@@ -110,6 +110,7 @@ use super::{
     operation_cancel_v5::{CancelOperationV5Handler, GetKmsRekeyStatusV5Handler},
     plugin_attempt::Issue,
     plugin_delegations_v5::PluginDelegationV5Handler,
+    plugin_runs_v5::PluginRunV5Handler,
     plugins_instances::reads_v5::{
         GetPluginInstanceV5Handler, ListExtensionInstancesV5Handler, ListExtensionsV5Handler, ListPluginInstancesV5Handler,
         ListPluginsV5Handler,
@@ -1259,6 +1260,36 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&Issue::V5),
     )?;
     router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs",
+        AdminOperation(&PluginRunV5Handler::Create),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}",
+        AdminOperation(&PluginRunV5Handler::Get),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs",
+        AdminOperation(&PluginRunV5Handler::List),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}/events",
+        AdminOperation(&PluginRunV5Handler::Events),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}:cancel",
+        AdminOperation(&PluginRunV5Handler::Cancel),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}:replay",
+        AdminOperation(&PluginRunV5Handler::Replay),
+    )?;
+    router.insert(
         Method::GET,
         "/rustfs/admin/v5/gatewayKeyInventory",
         AdminOperation(&GetGatewayKeyInventoryV5Handler),
@@ -2056,6 +2087,12 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetPluginDelegation",
         "RevokePluginDelegation",
         "IssuePluginAttempt",
+        "CreatePluginRun",
+        "GetPluginRun",
+        "ListPluginRuns",
+        "ListPluginRunEvents",
+        "CancelPluginRun",
+        "ReplayPluginRun",
         "GetGatewayKeyInventory",
         "CreateInspectionArchive",
         "GetTlsCertificate",
