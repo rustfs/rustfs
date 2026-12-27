@@ -298,6 +298,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::POST, "/v5/siteReplication:testNetwork"),
         admin_route(Method::POST, "/v5/buckets/{bucket}:recover"),
         admin_route(Method::POST, "/v5/bucketMetadataExports"),
+        admin_route(Method::POST, "/v5/iamImports"),
         admin_route(Method::POST, "/v5/bucketMetadataImports"),
         admin_route(Method::POST, "/v5/replicationDiffs"),
         admin_route(Method::POST, "/v5/buckets/{bucket}:repairReplicaMetadata"),

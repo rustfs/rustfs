@@ -275,14 +275,14 @@
     "/operations": {
       "get": {
         "operationId": "ListOperations",
-        "description": "List the caller's receipts and authorized rebalance generations after checking permission on each original resource. Supports IAM batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests, backfill starts, bucket metadata imports, site service account rotations, tier operations, legacy metadata repairs, site membership and repairs, transition reconciliation, recovery retries, pool reloads, scanner resets, object data cache flushes, speed tests, diagnostic reports, stopped thread profiles and rebalances. Read other export receipts by name. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
+        "description": "List the caller's receipts and authorized rebalance generations after checking permission on each original resource. Supports IAM batches and imports, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests, backfill starts, bucket metadata imports, site service account rotations, tier operations, legacy metadata repairs, site membership and repairs, transition reconciliation, recovery retries, pool reloads, scanner resets, object data cache flushes, speed tests, diagnostic reports, stopped thread profiles and rebalances. Read other export receipts by name. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
         "parameters": [
           {
             "name": "target",
             "in": "query",
             "schema": {
               "type": "string",
-              "pattern": "^(groups|users|serviceAccounts|policyBindings|buckets|siteReplication|transitionState|transitionTransactions|recoveryRecords|tiers|storage|scanner|objectDataCache|speedTests|rebalance|diagnosticReports|profiles|legacyReplicaMetadata|bucketMetadataImports|buckets/[^/]+(/replication|/backfill)?)$"
+              "pattern": "^(groups|users|serviceAccounts|policyBindings|buckets|siteReplication|transitionState|transitionTransactions|recoveryRecords|tiers|storage|scanner|objectDataCache|speedTests|rebalance|diagnosticReports|profiles|legacyReplicaMetadata|bucketMetadataImports|iamImports|buckets/[^/]+(/replication|/backfill)?)$"
             }
           },
           {
@@ -338,7 +338,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^((batch-delete-service-accounts|batch-delete-users|batch-modify-group-members|batch-replace-policy-bindings|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|stop-profile|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-kms-backup|create-kms-restore|create-iam-export|flush-object-data-cache|scanner-reset|reload-pools|speed-test)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+              "pattern": "^((batch-delete-service-accounts|batch-delete-users|batch-modify-group-members|batch-replace-policy-bindings|object-deletion|object-transfer|provision-bucket|resume-bucket-provisioning|save-replication-rule|start-bucket-backfill|reconcile-transition-state|reconcile-transition-transaction|retry-transition-recovery|add-replication-sites|remove-replication-sites|tier-change|create-bucket-metadata-import|create-bucket-metadata-export|export-recovery-record|create-replication-diff|create-diagnostic-report|stop-profile|repair-legacy-replica-metadata|rotate-site-service-account|migrate-quota-protocol|test-site-network|rebalance|kms-rekey|create-kms-backup|create-kms-restore|create-iam-export|create-iam-import|flush-object-data-cache|scanner-reset|reload-pools|speed-test)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|repair-site-replication-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
             }
           }
         ],
@@ -396,9 +396,9 @@
     "/operations/{operation}/results": {
       "get": {
         "operationId": "ListOperationResults",
-        "description": "Page through recorded results of a replication rule save, object deletion or IAM batch. Requires ownership and current read permission on the original resource. IAM batch and deletion results are limited to those completed at the first page. Tokens expire after 15 minutes.",
+        "description": "Page through recorded results of a replication rule save, object deletion, IAM batch or IAM import. Recheck ownership and original permissions. IAM import results require admin:ImportIAM. Their target identifies the collection and inputIndex follows policy, user, group, service account, user binding, group binding and STS binding order with keys sorted inside each member. Results never include credentials or access keys. IAM import, batch and deletion results are limited to those completed at the first page. Tokens expire after 15 minutes.",
         "parameters": [
-          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-delete-service-accounts|batch-delete-users|batch-modify-group-members|batch-replace-policy-bindings|object-deletion|save-replication-rule)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}},
+          {"name": "operation", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(batch-delete-service-accounts|batch-delete-users|batch-modify-group-members|batch-replace-policy-bindings|create-iam-import|object-deletion|save-replication-rule)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}},
           {"name": "filter", "in": "query", "description": "A single equality on state. SUCCEEDED and FAILED apply to all results. Deletions also support SKIPPED and CANCELLED. Group batches support UNCONFIRMED and CANCELLED. Replication supports UNCONFIRMED.", "schema": {"type": "string"}},
           {"name": "pageSize", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 50}},
           {"name": "pageToken", "in": "query", "schema": {"type": "string"}}
@@ -9100,6 +9100,61 @@
         "responses": {
           "200": {
             "description": "Completed operation with an Artifact response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/iamImports": {
+      "post": {
+        "operationId": "CreateIamImport",
+        "description": "Requires admin:ImportIAM on a standalone deployment with namespace locks and inactive site replication. Send up to 16 KiB of signed JSON referencing a caller-owned IAM_IMPORT upload. Both legacy import formats use the same iam-assets ZIP members. Accept up to 4096 entries and 100 MiB expanded. A validation stores only a redacted report, never consumes the upload or changes IAM, and counts validated rows as skipped. A valid preview returns a planId bound to the original owner, deployment, upload generation and SHA-256. Apply with a distinct requestId before the upload expires. Failures stop dependent writes. Unconfirmed rows must be checked before any new import. A repeated requestId returns its original operation.",
+        "parameters": [
+          {
+            "name": "requestId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateIamImportRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Preview or completed import with an ImportReport response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted import. Poll the returned operation name.",
             "content": {
               "application/json": {
                 "schema": {
@@ -19273,6 +19328,46 @@
             },
             "description": "Explicit ordinary bucket names in archive order."
           }
+        }
+      },
+      "CreateIamImportRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "upload",
+          "validateOnly"
+        ],
+        "properties": {
+          "upload": {
+            "type": "string",
+            "pattern": "^uploads/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          },
+          "validateOnly": {
+            "type": "boolean"
+          },
+          "planId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "if": {
+          "properties": {
+            "validateOnly": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "not": {
+            "required": [
+              "planId"
+            ]
+          }
+        },
+        "else": {
+          "required": [
+            "planId"
+          ]
         }
       },
       "CreateBucketMetadataImportRequest": {

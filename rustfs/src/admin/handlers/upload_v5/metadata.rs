@@ -36,6 +36,14 @@ impl ArchiveUploads {
         Caller::authenticate(req, Purpose::BucketMetadataImport).await.map(Self)
     }
 
+    pub(in crate::admin::handlers) async fn authenticate_iam(req: &mut AdminRequest) -> S3Result<Self> {
+        Caller::authenticate(req, Purpose::IamImport).await.map(Self)
+    }
+
+    pub(in crate::admin::handlers) async fn reauthorize(&self, req: &mut AdminRequest) -> S3Result<()> {
+        self.0.reauthorize(req).await
+    }
+
     pub(in crate::admin::handlers) fn store(&self) -> &Arc<ECStore> {
         &self.0.store
     }

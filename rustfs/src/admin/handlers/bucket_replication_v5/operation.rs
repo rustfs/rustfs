@@ -30,6 +30,7 @@ use crate::admin::handlers::{
     site_replication::rotation_v5 as rotations,
     site_replication::{add_v5 as additions, removal_v5 as removals, repair_v5 as site_repairs},
     tier,
+    user::iam_import_v5 as iam_imports,
 };
 use crate::admin::storage_api::runtime::ECStore;
 use crate::storage::storage_api::ecstore_bucket::metadata_sys::ReplicationRuleRequest;
@@ -73,6 +74,7 @@ enum Family {
     DeleteUsers,
     Groups,
     ReplaceBindings,
+    IamImport,
     Import,
     Diagnostic,
     CacheFlush,
@@ -113,6 +115,7 @@ impl Family {
     fn standalone_target(self) -> Option<&'static str> {
         match self {
             Self::DeleteServiceAccounts | Self::DeleteUsers | Self::ReplaceBindings => self.batch_kind().map(batch::Kind::target),
+            Self::IamImport => Some("iamImports"),
             Self::Import => Some("bucketMetadataImports"),
             Self::CacheFlush => Some("objectDataCache"),
             Self::SpeedTest => Some("speedTests"),
@@ -364,6 +367,9 @@ impl Operation for GetOperationV5Handler {
         if let Some(operation) = crate::admin::handlers::kms_backup::v5::read_operation(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }
+        if let Some(id) = iam_imports::operation_id(name) {
+            return owned_json_response(StatusCode::OK, &iam_imports::get(&req, &store, id).await?.render()?);
+        }
         if let Some(operation) = imports::get(&req, &store, name).await? {
             return owned_json_response(StatusCode::OK, &operation);
         }
@@ -452,6 +458,18 @@ impl Operation for ListOperationResultsV5Handler {
                 .transpose()?;
             return deletions::results(&req, &store, id, size, state, query.page_token.as_deref()).await;
         }
+        if let Some(id) = iam_imports::operation_id(name) {
+            let receipt = iam_imports::get(&req, &store, id).await?;
+            let state = query
+                .filter
+                .as_deref()
+                .map(|expression| parse_state_filter(expression, &["SUCCEEDED", "SKIPPED", "FAILED", "UNCONFIRMED"]))
+                .transpose()?;
+            let scope = PageScope::new(&req, "ListOperationResults", &(batch::owner(&req).await?, name, &state))?;
+            return result_page(query, scope, size, Some(receipt.completed()), |upper| {
+                Ok(receipt.results(upper, state.as_deref()))
+            });
+        }
         if let Some((kind, id)) = batch::parse_operation(name) {
             let receipt = batch::get(&req, &store, kind, id).await?;
             if kind == batch::Kind::Groups {
@@ -535,6 +553,7 @@ impl Operation for ListOperationsV5Handler {
                     | "users"
                     | "serviceAccounts"
                     | "policyBindings"
+                    | "iamImports"
                     | "bucketMetadataImports"
                     | "legacyReplicaMetadata"
                     | "storage"
@@ -561,7 +580,7 @@ impl Operation for ListOperationsV5Handler {
         let state = query.filter.as_deref().map(filter_state).transpose()?;
         let size = page_size(query.page_size.as_deref())?;
         let caller_digest = caller_digest(&req)?;
-        let principal_batch = matches!(standalone, Some("users" | "serviceAccounts" | "policyBindings"));
+        let principal_batch = matches!(standalone, Some("users" | "serviceAccounts" | "policyBindings" | "iamImports"));
         let group_owner = if principal_batch || (bucket.is_none() && standalone.is_none()) {
             match batch::owner(&req).await {
                 Ok(owner) => Some(owner),
@@ -598,6 +617,7 @@ impl Operation for ListOperationsV5Handler {
             Family::DeleteUsers,
             Family::Groups,
             Family::ReplaceBindings,
+            Family::IamImport,
             Family::Import,
             Family::Diagnostic,
             Family::CacheFlush,
@@ -633,7 +653,7 @@ impl Operation for ListOperationsV5Handler {
             {
                 continue;
             }
-            let Some(owner) = (if family.batch_kind().is_some() {
+            let Some(owner) = (if family.batch_kind().is_some() || family == Family::IamImport {
                 group_owner
             } else {
                 Some(caller_digest)
@@ -655,6 +675,7 @@ impl Operation for ListOperationsV5Handler {
                         .await
                     }
                     Family::Deletion => deletions::list_ids(store.clone(), &owner, start, continuation).await,
+                    Family::IamImport => iam_imports::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::Import => imports::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::LegacyRepair => legacy::list_ids(store.clone(), &owner, start, continuation).await,
                     Family::SiteAdd => additions::list_ids(store.clone(), &owner, start, continuation).await,
@@ -694,6 +715,7 @@ impl Operation for ListOperationsV5Handler {
                             }
                         }
                         Family::Deletion => deletions::visible(&req, &store, id, Some(admitted_by)).await,
+                        Family::IamImport => iam_imports::visible(&req, &store, id, admitted_by).await,
                         Family::Import => imports::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::LegacyRepair => legacy::visible(&req, &store, id, Some(admitted_by)).await,
                         Family::SiteAdd => additions::visible(&req, &store, id, Some(admitted_by)).await,

@@ -377,6 +377,7 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         ATTACH_POLICY,
         RouteRiskLevel::High,
     ),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/iamImports", IMPORT_IAM, RouteRiskLevel::High),
     admin(HttpMethod::Post, "/rustfs/admin/v5/users:batchDelete", DELETE_USER, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v5/groups", LIST_GROUPS, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Post, "/rustfs/admin/v5/groups", ADD_USER_TO_GROUP, RouteRiskLevel::High),

@@ -18,7 +18,7 @@ mod service_edit;
 mod user_edit;
 pub use policy_binding::{BindingChange, BindingTarget, PolicyBindingRecord, PreparedBindingChange};
 pub use policy_edit::{PolicyChange, PreparedPolicyChange};
-pub use service_edit::{LockedServiceAccount, PreparedServiceAccount, ServiceAccountVersion};
+pub use service_edit::{ImportedServiceAccount, LockedServiceAccount, PreparedServiceAccount, ServiceAccountVersion};
 pub use user_edit::{PreparedUserAccess, PreparedUserChange, PreparedUserCreation, UserAccessRecord, UserChange};
 
 use crate::error::Error as IamError;

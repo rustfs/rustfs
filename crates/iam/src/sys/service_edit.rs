@@ -46,6 +46,51 @@ pub struct PreparedServiceAccount<'a> {
     next: Option<UserIdentity>,
 }
 
+/// Validated import material. Keep the identity private until its owner and
+/// physical record have been checked under the account mutation guards.
+#[must_use]
+pub struct ImportedServiceAccount(UserIdentity);
+
+impl ImportedServiceAccount {
+    /// Prepare the exact identity for a restore without writing IAM data.
+    ///
+    /// # Errors
+    /// Rejects generated, reserved or malformed credentials and invalid policy claims.
+    pub fn prepare(parent: &str, groups: Option<Vec<String>>, opts: NewServiceAccountOpts) -> Result<Self> {
+        if opts.allow_site_replicator_account || opts.access_key.is_empty() || opts.secret_key.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        let credentials = IamSys::<ObjectStore>::service_account_credentials(parent, groups, opts)?;
+        Ok(Self(UserIdentity::new(credentials)))
+    }
+
+    /// Restore a service identity in a single conditional write. The caller
+    /// must check ImportIAM and the archive's parent scope before admission.
+    ///
+    /// # Errors
+    /// A different owner, a concurrent replacement or a stale caller rejects the write.
+    pub async fn commit(self, iam: &IamSys<ObjectStore>, caller: &Credentials) -> Result<()> {
+        let mut next = self.0;
+        let name = next.credentials.access_key.clone();
+        let parent = next.credentials.parent_user.clone();
+        let locked = iam.lock_service_identity(&name, caller, Some(&parent), true).await?;
+        if let Some(current) = &locked.current
+            && (current.identity.credentials.parent_user != parent || current.generation.is_none())
+        {
+            return Err(Error::IAMActionNotAllowed);
+        }
+        iam.store.api.ensure_service_name_available(&name).await?;
+        next.update_at = Some(OffsetDateTime::now_utc());
+        PreparedServiceAccount {
+            locked,
+            next: Some(next),
+        }
+        .commit()
+        .await?;
+        Ok(())
+    }
+}
+
 impl IamSys<ObjectStore> {
     /// Read an independently authorized account, including legacy records that
     /// still lack a physical generation. Such records remain read-only.
@@ -77,6 +122,16 @@ impl IamSys<ObjectStore> {
         name: &'a str,
         caller: &'a Credentials,
         create_parent: Option<&'a str>,
+    ) -> Result<LockedServiceAccount<'a>> {
+        self.lock_service_identity(name, caller, create_parent, false).await
+    }
+
+    async fn lock_service_identity<'a>(
+        &'a self,
+        name: &'a str,
+        caller: &'a Credentials,
+        create_parent: Option<&'a str>,
+        restore: bool,
     ) -> Result<LockedServiceAccount<'a>> {
         validate_iam_record_name(name)?;
         let root = effective_root_credentials().ok_or(Error::IAMActionNotAllowed)?;
@@ -124,7 +179,14 @@ impl IamSys<ObjectStore> {
             }
             if let Some(target) = create_parent
                 && target != principal
-                && (target == root.access_key || !state.users.get(target).is_some_and(active_local))
+                && (target == root.access_key
+                    || !state.users.get(target).is_some_and(|user| {
+                        // A backup may contain disabled parents. Restoring their
+                        // children must neither enable them nor rebind a child.
+                        (restore || user.credentials.is_valid())
+                            && user.credentials.parent_user.is_empty()
+                            && user.credentials.session_token.is_empty()
+                    }))
             {
                 return Err(Error::IAMActionNotAllowed);
             }

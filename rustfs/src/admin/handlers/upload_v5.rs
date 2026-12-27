@@ -284,7 +284,10 @@ impl Caller {
             AdminResourceScope::bucket_object("", ""),
         )
         .await?;
-        let owner = faster_hex::hex_string(&caller_digest(req)?);
+        let owner = faster_hex::hex_string(&match purpose {
+            Purpose::IamImport => super::groups_v5::batch::owner(req).await?,
+            Purpose::BucketMetadataImport => caller_digest(req)?,
+        });
         Ok(Self {
             store,
             prefix: format!("admin-v5/media/uploads/{owner}"),

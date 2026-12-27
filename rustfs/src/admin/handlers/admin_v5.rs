@@ -163,6 +163,7 @@ use super::{
     tls_certificate::GetTlsCertificateV5Handler,
     upload_v5::{CreateUpload, DeleteUpload, GetUpload, WriteUpload},
     usage_v5::GetDataUsageV5Handler,
+    user::iam_import_v5::CreateIamImportV5Handler,
     users_v5::{
         GetUserMfaV5Handler, GetUserV5Handler, ListUsersV5Handler, ResetUserMfaV5Handler, SetUserAccessV5Handler,
         UserCredentialV5Handler, UserMutationV5Handler,
@@ -561,6 +562,7 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/bucketSetups/{setup}:resume",
         AdminOperation(&ResumeBucketProvisioningV5Handler),
     )?;
+    router.insert(Method::POST, "/rustfs/admin/v5/iamImports", AdminOperation(&CreateIamImportV5Handler))?;
     router.insert(Method::POST, "/rustfs/admin/v5/uploads", AdminOperation(&CreateUpload))?;
     router.insert(Method::GET, "/rustfs/admin/v5/uploads/{upload}", AdminOperation(&GetUpload))?;
     router.insert(Method::DELETE, "/rustfs/admin/v5/uploads/{upload}", AdminOperation(&DeleteUpload))?;
@@ -1838,6 +1840,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "CancelOperation",
         "ListOperations",
         "ListOperationResults",
+        "CreateIamImport",
         "CreateUpload",
         "GetUpload",
         "DeleteUpload",
@@ -2160,6 +2163,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "StartRebalance"
                     | "CreateSpeedTest"
                     | "CreateDiagnosticReport"
+                    | "CreateIamImport"
                     | "CreateIamExport"
                     | "BatchReplacePolicyBindings"
                     | "BatchDeleteUsers"
@@ -2289,6 +2293,12 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
             ) || !disabled.iter().any(|method| method == "GetIdentityProvider")
         })
         .filter(|name| match *name {
+            "CreateIamImport" => !disabled.iter().any(|method| {
+                matches!(
+                    method.as_str(),
+                    "CreateUpload" | "WriteUpload" | "GetUpload" | "ListOperationResults" | "ListOperations"
+                )
+            }),
             "BatchDeleteUsers" => !disabled
                 .iter()
                 .any(|method| matches!(method.as_str(), "ListUsers" | "ListOperations")),
@@ -2646,6 +2656,7 @@ fn is_local_iam_write(method: &str) -> bool {
     matches!(
         method,
         "CreateUser"
+            | "CreateIamImport"
             | "SetUserAccess"
             | "ResetUserSecret"
             | "ResetUserMfa"
@@ -2940,6 +2951,26 @@ mod tests {
         assert!(!cluster_methods(&[]).contains(&"SetUserAccess"));
         assert!(is_local_iam_write("SetUserAccess"));
         assert!(requires_inactive_site_replication("SetUserAccess"));
+    }
+
+    #[test]
+    fn iam_import_requires_staging_results_and_local_writes() {
+        assert!(local_methods(&[]).contains(&"CreateIamImport"));
+        assert!(!cluster_methods(&[]).contains(&"CreateIamImport"));
+        assert!(is_local_iam_write("CreateIamImport"));
+        assert!(requires_inactive_site_replication("CreateIamImport"));
+        for method in [
+            "CreateIamImport",
+            "CreateUpload",
+            "GetUpload",
+            "WriteUpload",
+            "GetOperation",
+            "ListOperations",
+            "ListOperationResults",
+        ] {
+            assert!(!local_methods(&[method.into()]).contains(&"CreateIamImport"), "{method}");
+        }
+        assert!(local_methods(&["CancelOperation".into()]).contains(&"CreateIamImport"));
     }
 
     #[test]

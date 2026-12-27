@@ -1005,6 +1005,8 @@ fn open_iam_import_archive(body: impl AsRef<[u8]>) -> S3Result<ZipArchive<Cursor
         .map_err(|e| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("invalid IAM import archive: {e}")))
 }
 
+pub(super) mod iam_import_v5;
+
 pub struct ImportIam {}
 #[async_trait::async_trait]
 impl Operation for ImportIam {

@@ -4327,6 +4327,49 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn iam_import_service_account_rejects_reparenting_without_deleting_the_previous_identity() {
+        use crate::{
+            manager::IamCache,
+            sys::{IamSys, ImportedServiceAccount, NewServiceAccountOpts},
+        };
+        let (_temp, store) = initialized_user_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let root = test_cred();
+        let key = "import-service";
+        let parent = "import-parent";
+        iam.prepare_user_creation(parent, "import-user-fixture".into())
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        let options = || NewServiceAccountOpts {
+            access_key: key.into(),
+            secret_key: "import-svc-fixture".into(),
+            status: Some("off".into()),
+            ..Default::default()
+        };
+        let restore = |owner: &str| ImportedServiceAccount::prepare(owner, None, options()).unwrap();
+        restore(parent).commit(&iam, &root).await.unwrap();
+        let original = iam.service_account_version(key, &root).await.unwrap().unwrap();
+        assert_eq!(original.summary.parent_user, parent);
+        assert!(!original.summary.enabled);
+        let mut invalid = options();
+        invalid.secret_key.clear();
+        assert!(ImportedServiceAccount::prepare(parent, None, invalid).is_err());
+        assert!(restore(&root.access_key).commit(&iam, &root).await.is_err());
+        let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let preserved = cold.service_account_version(key, &root).await.unwrap().unwrap();
+        assert_eq!(preserved.generation, original.generation);
+        assert_eq!(preserved.summary.parent_user, parent);
+        restore(parent).commit(&iam, &root).await.unwrap();
+        let updated = cold.service_account_version(key, &root).await.unwrap().unwrap();
+        assert_ne!(updated.generation, original.generation);
+        assert!(!updated.summary.enabled);
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn service_account_edit_preserves_cold_generations_and_rejects_legacy_or_recreated_targets() {
         use crate::{
             manager::IamCache,

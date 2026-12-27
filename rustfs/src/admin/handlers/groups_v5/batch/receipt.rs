@@ -25,10 +25,10 @@ use uuid::Uuid;
 // worker stopped from this process-local set after a topology change.
 static ACTIVE: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(Mutex::default);
 
-pub(super) struct Worker(Uuid);
+pub(in crate::admin::handlers) struct Worker(Uuid);
 
 impl Worker {
-    pub(super) fn reserve() -> S3Result<Self> {
+    pub(in crate::admin::handlers) fn reserve() -> S3Result<Self> {
         let mut workers = ACTIVE.lock();
         let id = Uuid::new_v4();
         if workers.len() >= 8 || !workers.insert(id) {
@@ -37,7 +37,11 @@ impl Worker {
         Ok(Self(id))
     }
 
-    pub(super) fn id(&self) -> Uuid {
+    pub(in crate::admin::handlers) fn active(id: Uuid) -> bool {
+        ACTIVE.lock().contains(&id)
+    }
+
+    pub(in crate::admin::handlers) fn id(&self) -> Uuid {
         self.0
     }
 }

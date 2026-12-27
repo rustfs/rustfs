@@ -1,0 +1,361 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+//! Both legacy import endpoints use the same seven ZIP members. The stored
+//! group and mapping versions, not the endpoint spelling, identify the data.
+
+use super::super::{
+    ALL_GROUPS_FILE, ALL_POLICIES_FILE, ALL_SVC_ACCTS_FILE, ALL_USERS_FILE, GROUP_POLICY_MAPPING_USER_TYPE,
+    GROUP_POLICY_MAPPINGS_FILE, IAM_ASSETS_DIR, IAM_EXPORT_FILES, STS_USER_POLICY_MAPPINGS_FILE, USER_POLICY_MAPPINGS_FILE,
+    imported_service_account_access_key_failure, imported_service_account_parent_allowed,
+    imported_service_account_reserved_failure, imported_service_account_status, open_iam_import_archive, read_import_member,
+    should_restore_group_as_disabled,
+};
+use super::{AdminAction, AdminRequest, Category, LIMIT, Outcome, S3Error, S3Result, s3_error, unavailable, valid_id};
+use crate::admin::handlers::iam_directory_v5::DirectoryRequest;
+use rustfs_config::MAX_IAM_IMPORT_EXPANDED_SIZE;
+use rustfs_credentials::Credentials;
+use rustfs_iam::{
+    error::Error as IamError,
+    store::{GroupInfo, MappedPolicy, UserType, object::ObjectStore},
+    sys::{IamSys, ImportedServiceAccount, NewServiceAccountOpts, SITE_REPLICATOR_SERVICE_ACCOUNT, STATUS_ENABLED},
+};
+use rustfs_madmin::{AddOrUpdateUserReq, SITE_REPL_API_VERSION, user::SRSvcAccCreate};
+use rustfs_policy::{
+    auth::{contains_reserved_chars, is_access_key_valid, is_secret_key_valid},
+    policy::{Policy, variables::MFA_VERIFIED_CLAIM},
+};
+use serde::de::{DeserializeOwned, Deserializer as _, Error as _, MapAccess, Visitor};
+use std::collections::{BTreeMap, BTreeSet};
+use zeroize::Zeroizing;
+
+type Iam = IamSys<ObjectStore>;
+
+enum Asset {
+    Policy(Box<Policy>),
+    User(AddOrUpdateUserReq),
+    Group(GroupInfo),
+    Service(Box<SRSvcAccCreate>),
+    Prepared(Box<ImportedServiceAccount>),
+    Binding(MappedPolicy),
+}
+
+pub(super) struct Change {
+    category: Category,
+    name: String,
+    asset: Asset,
+}
+
+fn invalid() -> S3Error {
+    s3_error!(InvalidArgument, "invalid or unsupported IAM archive")
+}
+
+// Reject duplicate keys before a map implementation can overwrite an entry.
+// Stop decoding at the operation budget, even for very small JSON objects.
+struct Rows<T>(std::marker::PhantomData<T>, usize);
+impl<'de, T: DeserializeOwned> Visitor<'de> for Rows<T> {
+    type Value = BTreeMap<String, T>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an IAM object")
+    }
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut rows = BTreeMap::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if rows.len() >= self.1 || rows.contains_key(&key) {
+                return Err(M::Error::custom("invalid IAM import entry"));
+            }
+            rows.insert(key, map.next_value::<T>()?);
+        }
+        Ok(rows)
+    }
+}
+
+fn decode<T: DeserializeOwned>(
+    data: &[u8],
+    rows: &mut Vec<Change>,
+    category: Category,
+    convert: impl Fn(T) -> Asset,
+) -> S3Result<()> {
+    let mut json = serde_json::Deserializer::from_slice(data);
+    let items = json
+        .deserialize_map(Rows::<T>(std::marker::PhantomData, LIMIT - rows.len()))
+        .map_err(|_| invalid())?;
+    json.end().map_err(|_| invalid())?;
+    rows.extend(items.into_iter().map(|(name, value)| Change {
+        category,
+        name,
+        asset: convert(value),
+    }));
+    Ok(())
+}
+
+pub(super) fn parse(data: &[u8]) -> S3Result<Vec<Change>> {
+    let mut zip = open_iam_import_archive(data).map_err(|_| invalid())?;
+    let mut members = BTreeMap::new();
+    for index in 0..zip.len() {
+        let member = zip.by_index(index).map_err(|_| invalid())?;
+        let file = member
+            .name()
+            .strip_prefix(IAM_ASSETS_DIR)
+            .and_then(|p| p.strip_prefix('/'))
+            .ok_or_else(invalid)?;
+        if file.is_empty() && member.is_dir() {
+            continue;
+        }
+        if !IAM_EXPORT_FILES.contains(&file) || members.insert(file.to_owned(), index).is_some() {
+            return Err(invalid());
+        }
+    }
+    if members.is_empty() {
+        return Err(invalid());
+    }
+    let mut budget = MAX_IAM_IMPORT_EXPANDED_SIZE;
+    let mut rows = Vec::new();
+    for &file in IAM_EXPORT_FILES {
+        let Some(&index) = members.get(file) else { continue };
+        let mut member = zip.by_index(index).map_err(|_| invalid())?;
+        if member.size() > budget {
+            return Err(s3_error!(EntityTooLarge));
+        }
+        let bytes = Zeroizing::new(read_import_member(&mut member, &mut budget).map_err(|_| invalid())?);
+        match file {
+            ALL_POLICIES_FILE => decode(&bytes, &mut rows, Category::Policies, Asset::Policy)?,
+            ALL_USERS_FILE => decode(&bytes, &mut rows, Category::Users, Asset::User)?,
+            ALL_GROUPS_FILE => decode(&bytes, &mut rows, Category::Groups, Asset::Group)?,
+            ALL_SVC_ACCTS_FILE => decode(&bytes, &mut rows, Category::ServiceAccounts, Asset::Service)?,
+            USER_POLICY_MAPPINGS_FILE => decode(&bytes, &mut rows, Category::UserPolicyBindings, Asset::Binding)?,
+            GROUP_POLICY_MAPPINGS_FILE => decode(&bytes, &mut rows, Category::GroupPolicyBindings, Asset::Binding)?,
+            STS_USER_POLICY_MAPPINGS_FILE => decode(&bytes, &mut rows, Category::StsPolicyBindings, Asset::Binding)?,
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(rows)
+}
+
+fn valid_name(name: &str) -> bool {
+    name.len() <= 250 && valid_id(name) && !name.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX)
+}
+
+fn regular_name(name: &str, root: &str) -> bool {
+    valid_name(name)
+        && name != root
+        && name != SITE_REPLICATOR_SERVICE_ACCOUNT
+        && is_access_key_valid(name)
+        && !contains_reserved_chars(name)
+}
+
+async fn regular(iam: &Iam, name: &str) -> Option<bool> {
+    match iam.is_temp_user(name).await {
+        Err(IamError::NoSuchUser(_)) => None,
+        Ok((false, _)) => Some(matches!(iam.is_service_account(name).await, Ok((false, _)))),
+        _ => Some(false),
+    }
+}
+
+fn prepare_service(
+    name: &str,
+    request: &SRSvcAccCreate,
+    root: &str,
+    caller: &Credentials,
+    owner: bool,
+) -> Option<ImportedServiceAccount> {
+    if imported_service_account_reserved_failure(name).is_some()
+        || imported_service_account_access_key_failure(name, &request.access_key).is_some()
+        || !imported_service_account_parent_allowed(root, &request.parent, caller, owner)
+        || !regular_name(name, root)
+        || name == request.parent
+        || name == caller.access_key
+        || !is_secret_key_valid(&request.secret_key)
+        || request
+            .api_version
+            .as_deref()
+            .is_some_and(|version| version != SITE_REPL_API_VERSION)
+    {
+        return None;
+    }
+    let session_policy = request
+        .session_policy
+        .as_str()
+        .map(|text| Policy::parse_config(text.as_bytes()))
+        .transpose()
+        .ok()?;
+    let mut claims = request.claims.clone();
+    if !owner {
+        rustfs_iam::sys::remove_verified_federated_policy(&mut claims);
+    }
+    claims.remove(MFA_VERIFIED_CLAIM);
+    let opts = NewServiceAccountOpts {
+        session_policy,
+        access_key: name.to_owned(),
+        secret_key: request.secret_key.clone(),
+        name: Some(request.name.clone()),
+        description: Some(request.description.clone()),
+        expiration: request.expiration,
+        allow_site_replicator_account: false,
+        claims: Some(claims),
+        status: Some(imported_service_account_status(&request.status)?),
+    };
+    let groups = (!request.groups.is_empty()).then(|| request.groups.clone());
+    ImportedServiceAccount::prepare(&request.parent, groups, opts).ok()
+}
+
+#[derive(Default)]
+struct Catalog {
+    users: BTreeSet<String>,
+    groups: BTreeSet<String>,
+    policies: BTreeMap<String, bool>,
+}
+
+impl Catalog {
+    async fn has_user(&self, iam: &Iam, name: &str) -> bool {
+        self.users.contains(name) || regular(iam, name).await == Some(true)
+    }
+
+    async fn check(&mut self, change: &mut Change, iam: &Iam, root: &str, caller: &Credentials, owner: bool) -> bool {
+        let name = &change.name;
+        if !valid_name(name) {
+            return false;
+        }
+        match &change.asset {
+            Asset::Policy(doc) => {
+                if name.contains(',') || (!doc.is_empty() && doc.validate().is_err()) {
+                    return false;
+                }
+                self.policies.insert(name.clone(), !doc.is_empty());
+                true
+            }
+            Asset::User(user) => {
+                regular_name(name, root)
+                    && is_secret_key_valid(&user.secret_key)
+                    && user.policy.as_deref().is_none_or(str::is_empty)
+                    && regular(iam, name).await != Some(false)
+                    && self.users.insert(name.clone())
+            }
+            Asset::Group(group) => {
+                if !matches!(group.version, 0 | 1)
+                    || contains_reserved_chars(name)
+                    || !(group.status.eq_ignore_ascii_case(STATUS_ENABLED) || should_restore_group_as_disabled(&group.status))
+                {
+                    return false;
+                }
+                for user in &group.members {
+                    if !regular_name(user, root) || !self.has_user(iam, user).await {
+                        return false;
+                    }
+                }
+                self.groups.insert(name.clone())
+            }
+            Asset::Service(request) => {
+                let Some(service) = prepare_service(name, request, root, caller, owner) else { return false };
+                if self.users.contains(name)
+                    || request.parent != root
+                        && request.parent != caller.parent_user
+                        && !self.has_user(iam, &request.parent).await
+                {
+                    return false;
+                }
+                match iam.is_service_account(name).await {
+                    Ok((true, parent)) if parent == request.parent => {}
+                    Err(IamError::NoSuchUser(_)) => {}
+                    _ => return false,
+                }
+                change.asset = Asset::Prepared(Box::new(service));
+                true
+            }
+            Asset::Binding(mapping) => {
+                if !matches!(mapping.version, 0 | 1) {
+                    return false;
+                }
+                let valid = match change.category {
+                    Category::GroupPolicyBindings => self.groups.contains(name) || iam.get_group_description(name).await.is_ok(),
+                    Category::UserPolicyBindings => self.has_user(iam, name).await,
+                    Category::StsPolicyBindings => regular(iam, name).await != Some(false) && name != root,
+                    _ => false,
+                };
+                if !valid {
+                    return false;
+                }
+                if !mapping.policies.is_empty() {
+                    for policy in mapping.policies.split(',') {
+                        if !valid_name(policy) {
+                            return false;
+                        }
+                        let exists = match self.policies.get(policy) {
+                            Some(present) => *present,
+                            None => iam.get_policy_doc(policy).await.is_ok(),
+                        };
+                        if !exists {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            Asset::Prepared(_) => false,
+        }
+    }
+}
+
+pub(super) async fn inspect(req: &AdminRequest, changes: &mut [Change]) -> S3Result<Vec<(Category, Outcome)>> {
+    let directory = DirectoryRequest::resolve(req).await?;
+    directory.require(AdminAction::ImportIAMAction, None).await?;
+    let context = directory.context()?;
+    let iam = context.iam().handle();
+    let root = context.action_credentials().get().ok_or_else(unavailable)?;
+    let caller = &directory.caller().credentials;
+    let owner = directory.caller().is_owner && caller.session_token.is_empty() && !caller.is_service_account();
+    let mut catalog = Catalog::default();
+    let mut entries = Vec::with_capacity(changes.len());
+    for change in changes {
+        let valid = catalog.check(change, &iam, &root.access_key, caller, owner).await;
+        entries.push((change.category, if valid { Outcome::Skipped } else { Outcome::Failed }));
+    }
+    Ok(entries)
+}
+
+impl Change {
+    pub(super) async fn apply(self, iam: &Iam, caller: &Credentials) -> Outcome {
+        let name = self.name.as_str();
+        let result = match self.asset {
+            Asset::Policy(policy) if policy.is_empty() => iam.delete_policy(name, true).await,
+            Asset::Policy(policy) => iam.set_policy(name, *policy).await.map(|_| ()),
+            Asset::User(user) => iam.create_user(name, &user).await.map(|_| ()),
+            Asset::Group(group) => {
+                let added = iam.add_users_to_group(name, group.members).await;
+                if added.is_ok()
+                    && should_restore_group_as_disabled(&group.status)
+                    && iam.set_group_status(name, false).await.is_err()
+                {
+                    return Outcome::Unconfirmed;
+                }
+                added.map(|_| ())
+            }
+            Asset::Prepared(service) => service.commit(iam, caller).await,
+            Asset::Binding(mapping) => {
+                let (kind, group) = match self.category {
+                    Category::UserPolicyBindings => (UserType::Reg, false),
+                    Category::GroupPolicyBindings => (GROUP_POLICY_MAPPING_USER_TYPE, true),
+                    Category::StsPolicyBindings => (UserType::Sts, false),
+                    _ => return Outcome::Failed,
+                };
+                iam.policy_db_set(name, kind, group, &mapping.policies).await.map(|_| ())
+            }
+            Asset::Service(_) => return Outcome::Failed,
+        };
+        match result {
+            Ok(()) => Outcome::Applied,
+            Err(
+                IamError::InvalidArgument
+                | IamError::AccessKeyAlreadyExists
+                | IamError::PolicyInUse
+                | IamError::UserRevisionMismatch
+                | IamError::NoSuchGroup(_)
+                | IamError::NoSuchPolicy
+                | IamError::NoSuchUser(_),
+            ) => Outcome::Failed,
+            // A user update can fail after committing credentials, for example
+            // during session revocation. Never describe such I/O as reversible.
+            Err(_) => Outcome::Unconfirmed,
+        }
+    }
+}
