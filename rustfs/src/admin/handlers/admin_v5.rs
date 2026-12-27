@@ -86,6 +86,7 @@ use super::{
         UpdateBucketMigrationV5Handler,
     },
     operation_cancel_v5::{CancelOperationV5Handler, GetKmsRekeyStatusV5Handler},
+    policies::bindings_v5::SearchPolicyBindingsV5Handler,
     policies_v5::{GetPolicyV5Handler, ListPoliciesV5Handler},
     pool_actions_v5::{
         CheckPoolConfigV5Handler, EnterPoolMaintenanceV5Handler, ExitPoolMaintenanceV5Handler, PreflightPoolReloadV5Handler,
@@ -632,6 +633,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/policies", AdminOperation(&ListPoliciesV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/policies/{policy}", AdminOperation(&GetPolicyV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/policyBindings:search",
+        AdminOperation(&SearchPolicyBindingsV5Handler),
+    )?;
     router.insert(Method::GET, "/rustfs/admin/v5/storageUnits", AdminOperation(&GetStorageUnitsV5Handler))?;
     router.insert(
         Method::GET,
@@ -1150,6 +1156,15 @@ fn upload_state_changed_body() -> Bytes {
 
 pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResponse, StatusCode> {
     let status = error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status == StatusCode::PRECONDITION_FAILED && error.code().as_str() == "LdapBindingSourceUnavailable" {
+        let body = error_details(
+            status,
+            "FAILED_PRECONDITION",
+            "LDAP_BINDING_SOURCE_UNAVAILABLE",
+            "LDAP policy bindings cannot be distinguished from built-in mappings.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code() == &S3ErrorCode::BucketNotEmpty {
         let body = error_details(status, "FAILED_PRECONDITION", "BUCKET_NOT_EMPTY", "The bucket is not empty.");
         return Ok(AdminResponse::new(status, Body::from(body)));
@@ -1385,6 +1400,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetGroup",
         "ListPolicies",
         "GetPolicy",
+        "SearchPolicyBindings",
         "GetStorageUnits",
         "GetModuleSwitches",
         "ListAuditTargets",

@@ -2653,6 +2653,11 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
         DeferredRoutePolicyReason::ContextualAuthorization,
     ),
     deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/policyBindings:search",
+        DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
         HttpMethod::Get,
         "/rustfs/admin/v5/serviceAccounts",
         DeferredRoutePolicyReason::ContextualAuthorization,

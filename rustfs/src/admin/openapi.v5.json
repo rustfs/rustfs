@@ -764,6 +764,38 @@
         }
       }
     },
+    "/policyBindings:search": {
+      "post": {
+        "operationId": "SearchPolicyBindings",
+        "description": "Search direct assignments to local users and groups with admin:ListGroups, admin:ListUsers or admin:ListUserPolicies. Selectors are sets. A matching policy selects the complete direct binding, without inherited entries. LDAP returns 412 LDAP_BINDING_SOURCE_UNAVAILABLE when the source cannot be distinguished.",
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 64 KiB.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SearchPolicyBindingsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A page of direct policy assignments.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchPolicyBindingsResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/auditTargets": {
       "get": {
         "operationId": "ListAuditTargets",
@@ -8758,6 +8790,96 @@
         "properties": {
           "policies": {"type": "array", "maxItems": 500, "items": {"$ref": "#/components/schemas/Policy"}},
           "nextPageToken": {"type": "string", "minLength": 1}
+        }
+      },
+      "SearchPolicyBindingsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "builtin",
+              "ldap"
+            ],
+            "default": "builtin"
+          },
+          "principals": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^(users|groups)/[^/]+$"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          },
+          "policies": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^policies/[^/,]+$"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          },
+          "pageSize": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "description": "Zero or omitted selects 50. Larger values are capped at 500."
+          },
+          "pageToken": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "PolicyBinding": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "principal",
+          "policies",
+          "etag"
+        ],
+        "properties": {
+          "principal": {
+            "type": "string",
+            "pattern": "^(users|groups)/[^/]+$"
+          },
+          "policies": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^policies/[^/,]+$"
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$"
+          }
+        }
+      },
+      "SearchPolicyBindingsResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "policyBindings"
+        ],
+        "properties": {
+          "policyBindings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PolicyBinding"
+            },
+            "maxItems": 500
+          },
+          "nextPageToken": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       },
       "AuditTarget": {

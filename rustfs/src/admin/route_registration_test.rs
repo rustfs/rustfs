@@ -252,6 +252,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route_sample(Method::POST, "/v5/groups/{group}:disable", "/v5/groups/example:disable"),
         admin_route(Method::GET, "/v5/policies"),
         admin_route_sample(Method::GET, "/v5/policies/{policy}", "/v5/policies/example"),
+        admin_route(Method::POST, "/v5/policyBindings:search"),
         admin_route(Method::GET, "/v5/cluster"),
         admin_route(Method::GET, "/v5/pools"),
         admin_route_sample(
