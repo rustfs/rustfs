@@ -30,7 +30,8 @@ fn fields(values: &KVS) -> S3Result<BTreeMap<&str, &str>> {
 // plugin destinations or keys that are no longer writable. Preserve unchanged
 // sections byte-for-byte, and reject any change outside the patch surface.
 pub(super) fn validated(before: &ServerConfig, mut next: ServerConfig) -> S3Result<ServerConfig> {
-    for name in before.0.keys().chain(next.0.keys()).collect::<BTreeSet<_>>() {
+    let added = next.0.keys().filter(|name| !before.0.contains_key(*name));
+    for name in before.0.keys().chain(added) {
         let old = before.0.get(name);
         let new = next.0.get(name);
         let targets = old

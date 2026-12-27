@@ -798,10 +798,7 @@ async fn download_identity_generation(req: &AdminRequest, info: &ReqInfo) -> S3R
             .map_err(|_| s3_error!(AccessDenied))?
             .filter(|v| v.summary.enabled && v.summary.parent_user == cred.parent_user)
             .and_then(|v| v.generation)
-    } else if info
-        .keystone_session_present
-        .unwrap_or_else(|| !cred.session_token.is_empty())
-    {
+    } else if info.keystone_session_present.unwrap_or(!cred.session_token.is_empty()) {
         // Session tokens are deliberately absent from the encrypted snapshot.
         // check_key also validates the issuing parent's current STS generation.
         let (user, valid) = iam.check_key(&cred.access_key).await.map_err(|_| s3_error!(AccessDenied))?;

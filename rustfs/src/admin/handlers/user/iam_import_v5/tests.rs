@@ -180,7 +180,8 @@ proptest! {
         let id=Uuid::new_v4();
         let invalid=Import{upload:format!("uploads/{id}{suffix}"),validate_only:true,plan_id:None};
         prop_assert!(invalid.upload_id().is_err());
-        prop_assert!(preview_id(&format!("{}{suffix}","1".repeat(64))).is_none());
+        let invalid_plan = format!("{}{suffix}", "1".repeat(64));
+        prop_assert!(preview_id(&invalid_plan).is_none());
         let _=archive::parse(&bytes);
         let _=archive::parse(&zip("iam-assets/users.json",&bytes));
     }
