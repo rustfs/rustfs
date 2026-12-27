@@ -70,6 +70,10 @@ impl<'a> DirectoryRequest<'a> {
         can_fallback_view_access_key_info(&self.caller.credentials, account)
     }
 
+    pub(super) fn caller(&self) -> &CallerIdentity {
+        &self.caller
+    }
+
     pub(super) fn signing_key(&self) -> &str {
         &self.caller.credentials.access_key
     }
@@ -191,6 +195,15 @@ pub(super) fn group_action_id(path: &str, action: &str) -> S3Result<String> {
     // Resolve the verb before decoding the ID. An encoded colon is part of a group name.
     let path = path.strip_suffix(action).ok_or_else(|| s3_error!(InvalidArgument))?;
     parse_member(path, None, "groups").map(|(id, _)| id)
+}
+
+pub(super) fn service_action_id(path: &str, action: &str) -> S3Result<String> {
+    let path = path.strip_suffix(action).ok_or_else(|| s3_error!(InvalidArgument))?;
+    let (id, _) = parse_member(path, None, "serviceAccounts")?;
+    if id.len() > MAX_IAM_PATH_SEGMENT_BYTES || id.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX) {
+        return Err(s3_error!(InvalidArgument));
+    }
+    Ok(id)
 }
 
 pub(super) fn service_account(req: &AdminRequest) -> S3Result<(String, bool)> {

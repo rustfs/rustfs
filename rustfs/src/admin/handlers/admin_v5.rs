@@ -131,6 +131,7 @@ use super::{
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
     scanner::reset_v5::{ResetScannerCycleV5Handler, ResetScannerUsageV5Handler},
     scanner_v5::{GetExpiryStatusV5Handler, GetScannerV5Handler, GetUsageRecoveryIntentV5Handler},
+    service_account::ServiceAccountWriteV5Handler,
     service_accounts_v5::{GetServiceAccountV5Handler, ListServiceAccountsV5Handler},
     site_replication::member_v5::UpdateReplicationSiteV5Handler,
     site_replication::rotation_v5::RotateSiteServiceAccountV5Handler,
@@ -672,6 +673,31 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::GET,
         "/rustfs/admin/v5/serviceAccounts/{service_account}",
         AdminOperation(&GetServiceAccountV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/serviceAccounts",
+        AdminOperation(&ServiceAccountWriteV5Handler::Create),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/serviceAccounts:issue",
+        AdminOperation(&ServiceAccountWriteV5Handler::Issue),
+    )?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/serviceAccounts/{service_account}",
+        AdminOperation(&ServiceAccountWriteV5Handler::Update),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/serviceAccounts/{service_account}:rotateSecret",
+        AdminOperation(&ServiceAccountWriteV5Handler::RotateSecret),
+    )?;
+    router.insert(
+        Method::DELETE,
+        "/rustfs/admin/v5/serviceAccounts/{service_account}",
+        AdminOperation(&ServiceAccountWriteV5Handler::Delete),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/accessKeys", AdminOperation(&ListAccessKeysV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/accessKeys/{key}", AdminOperation(&GetAccessKeyV5Handler))?;
@@ -1452,6 +1478,15 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
         let body = error_details(status, "FAILED_PRECONDITION", "POLICY_IN_USE", "Remove the policy assignments first.");
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "ServiceAccountAlreadyExists" {
+        let body = error_details(
+            status,
+            "ALREADY_EXISTS",
+            "SERVICE_ACCOUNT_ALREADY_EXISTS",
+            "The access key is already in use.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code().as_str() == "UserAlreadyExists" {
         let body = error_details(status, "ALREADY_EXISTS", "USER_ALREADY_EXISTS", "The user already exists.");
         return Ok(AdminResponse::new(status, Body::from(body)));
@@ -1743,6 +1778,11 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetUserMfa",
         "ListServiceAccounts",
         "GetServiceAccount",
+        "CreateServiceAccount",
+        "IssueServiceAccount",
+        "UpdateServiceAccount",
+        "RotateServiceAccountSecret",
+        "DeleteServiceAccount",
         "ListAccessKeys",
         "GetAccessKey",
         "SearchAccessKeys",
@@ -2115,6 +2155,10 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         })
         .filter(|name| *name != "UpdateStorageUnits" || !disabled.iter().any(|method| method == "GetStorageUnits"))
         .filter(|name| *name != "UpdateModuleSwitches" || !disabled.iter().any(|method| method == "GetModuleSwitches"))
+        .filter(|name| {
+            !matches!(*name, "UpdateServiceAccount" | "RotateServiceAccountSecret" | "DeleteServiceAccount")
+                || !disabled.iter().any(|method| method == "GetServiceAccount")
+        })
         .filter(|name| *name != "ResetUserMfa" || !disabled.iter().any(|method| method == "GetUserMfa"))
         .filter(|name| *name != "ForceUnlock" || !disabled.iter().any(|method| method == "ListLocks"))
         .filter(|name| {
@@ -2457,6 +2501,11 @@ fn is_local_iam_write(method: &str) -> bool {
         "CreateUser"
             | "ResetUserSecret"
             | "ResetUserMfa"
+            | "CreateServiceAccount"
+            | "IssueServiceAccount"
+            | "UpdateServiceAccount"
+            | "RotateServiceAccountSecret"
+            | "DeleteServiceAccount"
             | "EnableUser"
             | "DisableUser"
             | "DeleteUser"
@@ -2665,6 +2714,28 @@ mod tests {
             assert!(!methods.contains(&"CreateProfile"));
             assert!(methods.contains(&"StopProfile"));
         }
+    }
+
+    #[test]
+    fn service_account_writes_require_local_locks_and_inactive_site_replication() {
+        for method in [
+            "CreateServiceAccount",
+            "IssueServiceAccount",
+            "UpdateServiceAccount",
+            "RotateServiceAccountSecret",
+            "DeleteServiceAccount",
+        ] {
+            assert!(local_methods(&[]).contains(&method));
+            assert!(!local_methods(&[method.to_owned()]).contains(&method));
+            assert!(!cluster_methods(&[]).contains(&method));
+            assert!(is_local_iam_write(method));
+            assert!(requires_inactive_site_replication(method));
+            assert_eq!(
+                local_methods(&["GetServiceAccount".into()]).contains(&method),
+                matches!(method, "CreateServiceAccount" | "IssueServiceAccount")
+            );
+        }
+        assert!(!requires_inactive_site_replication("GetServiceAccount"));
     }
 
     #[test]

@@ -15,6 +15,7 @@
 pub(crate) mod initial_access;
 pub(crate) mod policy_binding;
 pub(crate) mod policy_edit;
+pub(crate) mod service_edit;
 pub(crate) mod user_edit;
 
 use super::{GroupEdit, GroupInfo, GroupRecord, MappedPolicy, Store, UserType};
@@ -1213,6 +1214,124 @@ impl ObjectStore {
     }
 }
 
+impl ObjectStore {
+    pub(crate) async fn service_record(
+        &self,
+        name: &str,
+        opts: &IamObjectOptions,
+    ) -> Result<Option<service_edit::ServiceRecord>> {
+        validate_iam_record_name(name)?;
+        let path = get_user_identity_path(name, UserType::Svc);
+        let (data, metadata) = match read_config_preserve_empty_with_metadata_opts(self.api(), &path, opts)
+            .await
+            .map_err(Error::from)
+        {
+            Ok(value) => value,
+            Err(err) if is_err_config_not_found(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let mut identity: UserIdentity = Self::decode_iam_config_strict(&data)?;
+        let revision = metadata
+            .etag
+            .filter(|tag| !tag.is_empty() && tag != "*")
+            .ok_or_else(|| Error::other("missing IAM identity revision"))?;
+        let generation = metadata.data_dir.filter(|id| !id.is_nil()).map(|id| id.into_bytes());
+        if identity.credentials.access_key.is_empty() {
+            identity.credentials.access_key = name.to_owned();
+        }
+        let claims = match identity.credentials.claims.take() {
+            Some(claims) => Some(claims),
+            None if !identity.credentials.session_token.is_empty() => Some(extract_jwt_claims_allow_expired(&identity)?),
+            None => None,
+        };
+        if let Some(claims) = claims {
+            crate::manager::hydrate_expiration_from_claims(&mut identity.credentials, &claims);
+            identity.credentials.claims = Some(claims);
+        }
+        let claim_parent_matches = identity
+            .credentials
+            .claims
+            .as_ref()
+            .and_then(|claims| claims.get("parent"))
+            .is_none_or(|parent| parent.as_str() == Some(identity.credentials.parent_user.as_str()));
+        if identity.credentials.access_key != name
+            || !identity.credentials.is_service_account()
+            || identity.credentials.parent_user.is_empty()
+            || !claim_parent_matches
+        {
+            return Err(Error::IAMActionNotAllowed);
+        }
+        Ok(Some(service_edit::ServiceRecord {
+            identity,
+            revision,
+            generation,
+        }))
+    }
+
+    async fn delete_service_record(&self, name: &str, revision: &str, mut identity_opts: IamObjectOptions) -> Result<()> {
+        validate_iam_record_name(name)?;
+        if revision.is_empty() || revision == "*" {
+            return Err(Error::IAMActionNotAllowed);
+        }
+
+        let policy_path = get_mapped_policy_path(name, UserType::Svc, false);
+        let policy_revision =
+            match read_config_preserve_empty_with_metadata_opts(self.api(), &policy_path, &LoadMode::Locked.read_opts())
+                .await
+                .map_err(Error::from)
+            {
+                Ok((_, metadata)) => metadata.etag.filter(|tag| !tag.is_empty() && tag != "*"),
+                Err(err) if is_err_config_not_found(&err) => None,
+                Err(err) => return Err(err),
+            };
+
+        // Conditionally delete the identity before touching any mapped policy. Keep `delete_prefix`
+        // false so ECStore evaluates `If-Match` against the current identity object revision.
+        let identity_path = get_user_identity_path(name, UserType::Svc);
+        identity_opts.http_preconditions = Some(HTTPPreconditions {
+            if_match: Some(revision.to_owned()),
+            ..Default::default()
+        });
+        match self
+            .api()
+            .delete_object(Self::BUCKET_NAME, &identity_path, identity_opts)
+            .await
+        {
+            Ok(_) => {}
+            Err(IamStorageError::PreconditionFailed) => return Err(Error::IAMActionNotAllowed),
+            Err(IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _)) => {
+                return Err(Error::NoSuchServiceAccount(name.to_owned()));
+            }
+            Err(err) => return Err(err.into()),
+        }
+
+        if let Some(policy_etag) = policy_revision {
+            let policy_opts = IamObjectOptions {
+                http_preconditions: Some(HTTPPreconditions {
+                    if_match: Some(policy_etag),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            match self.api().delete_object(Self::BUCKET_NAME, &policy_path, policy_opts).await {
+                Ok(_)
+                | Err(
+                    IamStorageError::PreconditionFailed | IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _),
+                ) => {}
+                Err(err) => {
+                    debug!(
+                        name = %MaskedAccessKey(name),
+                        error = ?err,
+                        "Failed to clean up service account mapped policy after conditional delete"
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl Store for ObjectStore {
     async fn load_bucket_tags(&self, bucket: &str) -> Result<HashMap<String, String>> {
@@ -1369,104 +1488,16 @@ impl Store for ObjectStore {
     }
 
     async fn service_account_revision(&self, name: &str) -> Result<Option<(UserIdentity, String)>> {
-        validate_iam_record_name(name)?;
-        let path = get_user_identity_path(name, UserType::Svc);
-        let Some((mut identity, revision)) = self.read_iam_record_with_revision::<UserIdentity>(&path).await? else {
-            return Ok(None);
-        };
-        if identity.credentials.access_key.is_empty() {
-            identity.credentials.access_key = name.to_owned();
-        }
-        let claims = match identity.credentials.claims.take() {
-            Some(claims) => Some(claims),
-            None if !identity.credentials.session_token.is_empty() => Some(extract_jwt_claims_allow_expired(&identity)?),
-            None => None,
-        };
-        if let Some(claims) = claims {
-            crate::manager::hydrate_expiration_from_claims(&mut identity.credentials, &claims);
-            identity.credentials.claims = Some(claims);
-        }
-        let claim_parent_matches = identity
-            .credentials
-            .claims
-            .as_ref()
-            .and_then(|claims| claims.get("parent"))
-            .is_none_or(|parent| parent.as_str() == Some(identity.credentials.parent_user.as_str()));
-        if identity.credentials.access_key != name
-            || !identity.credentials.is_service_account()
-            || identity.credentials.parent_user.is_empty()
-            || !claim_parent_matches
-        {
-            return Err(Error::IAMActionNotAllowed);
-        }
-        Ok(Some((identity, revision)))
+        Ok(self
+            .service_record(name, &LoadMode::Locked.read_opts())
+            .await?
+            .map(|record| (record.identity, record.revision)))
     }
 
     async fn delete_service_account_revision(&self, name: &str, revision: &str) -> Result<()> {
-        validate_iam_record_name(name)?;
-        if revision.is_empty() || revision == "*" {
-            return Err(Error::IAMActionNotAllowed);
-        }
-
-        let policy_path = get_mapped_policy_path(name, UserType::Svc, false);
-        let policy_revision =
-            match read_config_preserve_empty_with_metadata_opts(self.api(), &policy_path, &LoadMode::Locked.read_opts())
-                .await
-                .map_err(Error::from)
-            {
-                Ok((_, metadata)) => metadata.etag.filter(|tag| !tag.is_empty() && tag != "*"),
-                Err(err) if is_err_config_not_found(&err) => None,
-                Err(err) => return Err(err),
-            };
-
-        // Conditionally delete the identity before touching any mapped policy. Keep `delete_prefix`
-        // false so ECStore evaluates `If-Match` against the current identity object revision.
-        let identity_path = get_user_identity_path(name, UserType::Svc);
-        let identity_opts = IamObjectOptions {
-            http_preconditions: Some(HTTPPreconditions {
-                if_match: Some(revision.to_owned()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        match self
-            .api()
-            .delete_object(Self::BUCKET_NAME, &identity_path, identity_opts)
-            .await
-        {
-            Ok(_) => {}
-            Err(IamStorageError::PreconditionFailed) => return Err(Error::IAMActionNotAllowed),
-            Err(IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _)) => {
-                return Err(Error::NoSuchServiceAccount(name.to_owned()));
-            }
-            Err(err) => return Err(err.into()),
-        }
-
-        if let Some(policy_etag) = policy_revision {
-            let policy_opts = IamObjectOptions {
-                http_preconditions: Some(HTTPPreconditions {
-                    if_match: Some(policy_etag),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            match self.api().delete_object(Self::BUCKET_NAME, &policy_path, policy_opts).await {
-                Ok(_)
-                | Err(
-                    IamStorageError::PreconditionFailed | IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _),
-                ) => {}
-                Err(err) => {
-                    debug!(
-                        name = %MaskedAccessKey(name),
-                        error = ?err,
-                        "Failed to clean up service account mapped policy after conditional delete"
-                    );
-                }
-            }
-        }
-
-        Ok(())
+        self.delete_service_record(name, revision, IamObjectOptions::default()).await
     }
+
     async fn load_user_identity(&self, name: &str, user_type: UserType) -> Result<UserIdentity> {
         self.load_user_identity_with(name, user_type, LoadMode::Locked).await
     }
@@ -4292,6 +4323,174 @@ mod tests {
             cache.snapshot().users.contains_key(access_key),
             "load_all must retain expired service accounts"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn service_account_edit_preserves_cold_generations_and_rejects_legacy_or_recreated_targets() {
+        use crate::{
+            manager::IamCache,
+            store::{Store, UserType},
+            sys::{IamSys, NewServiceAccountOpts, UpdateServiceAccountOpts},
+        };
+        let (_temp, store) = plugin_delegation_store().await;
+        let root = test_cred();
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let key = "service-generation";
+        let parent = root.access_key.as_str();
+        let create = || NewServiceAccountOpts {
+            access_key: key.into(),
+            secret_key: "service-fixture".into(),
+            ..Default::default()
+        };
+        let change = || UpdateServiceAccountOpts {
+            name: Some("renamed".into()),
+            description: None,
+            expiration: None,
+            status: None,
+            secret_key: None,
+            session_policy: None,
+            parent_user: None,
+            allow_site_replicator_account: false,
+        };
+        let locked = iam.lock_service_account(key, &root, Some(parent)).await.unwrap();
+        assert!(locked.current(&root).unwrap().is_none());
+        let (first, generation) = locked.create(create()).await.unwrap().commit().await.unwrap().unwrap();
+        assert_eq!(first.parent_user, parent);
+        assert!(first.enabled && first.implied_policy);
+        assert_eq!(
+            cold.service_account_version(key, &root).await.unwrap().unwrap().generation,
+            Some(generation)
+        );
+        assert!(matches!(
+            cold.lock_service_account(key, &root, Some(parent))
+                .await
+                .unwrap()
+                .create(create())
+                .await,
+            Err(Error::AccessKeyAlreadyExists)
+        ));
+        let locked = iam.lock_service_account(key, &root, None).await.unwrap();
+        assert_eq!(locked.current(&root).unwrap().unwrap().access_key, key);
+        let edit = locked.change(Some(change()), |seen| seen == generation).unwrap();
+        let mut legacy = iam.update_service_account(key, change());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut legacy)
+                .await
+                .is_err()
+        );
+        let (new, version) = edit.commit().await.unwrap().unwrap();
+        assert_eq!(new.name.as_deref(), Some("renamed"));
+        assert_ne!(generation, version);
+        legacy.await.unwrap();
+        let changed = iam
+            .service_account_version(key, &root)
+            .await
+            .unwrap()
+            .unwrap()
+            .generation
+            .unwrap();
+        assert_ne!(changed, version);
+        for stale in [generation, version] {
+            assert!(matches!(
+                iam.lock_service_account(key, &root, None)
+                    .await
+                    .unwrap()
+                    .change(None, |seen| seen == stale),
+                Err(Error::UserRevisionMismatch)
+            ));
+        }
+        // Persist byte-identical contents through the old writer. A content
+        // hash alone cannot distinguish this replacement from the previous key.
+        let (same, hash) = store.service_account_revision(key).await.unwrap().unwrap();
+        let deletion = iam
+            .lock_service_account(key, &root, None)
+            .await
+            .unwrap()
+            .change(None, |seen| seen == changed)
+            .unwrap();
+        assert!(deletion.commit().await.unwrap().is_none());
+        assert!(store.service_account_revision(key).await.unwrap().is_none());
+        assert!(iam.get_user(key).await.is_none());
+        store.save_user_identity(key, UserType::Svc, same, None).await.unwrap();
+        let restored = cold.service_account_version(key, &root).await.unwrap().unwrap();
+        assert_eq!(restored.summary.parent_user, parent);
+        assert_ne!(restored.generation, Some(changed));
+        // Storage-level encryption may also randomize the raw content etag.
+        assert!(!hash.is_empty() && !restored.revision.is_empty());
+        assert!(matches!(
+            cold.lock_service_account(key, &root, None)
+                .await
+                .unwrap()
+                .change(Some(change()), |seen| seen == changed),
+            Err(Error::UserRevisionMismatch)
+        ));
+        assert!(store.service_account_revision(key).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn service_account_edit_checks_reserved_names_live_caller_and_delegated_scope() {
+        use crate::{
+            manager::IamCache,
+            store::Store,
+            sys::{IamSys, NewServiceAccountOpts, SITE_REPLICATOR_SERVICE_ACCOUNT},
+        };
+        let (_temp, store) = plugin_delegation_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let root = test_cred();
+        let parent = "delegated-parent";
+        let key = "delegated-service";
+        iam.prepare_user_creation(parent, "owned-fixture".into())
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        for reserved in [SITE_REPLICATOR_SERVICE_ACCOUNT, root.access_key.as_str()] {
+            assert!(matches!(
+                iam.lock_service_account(reserved, &root, None).await,
+                Err(Error::IAMActionNotAllowed)
+            ));
+        }
+        let mut caller = iam.get_user(parent).await.unwrap().credentials;
+        caller.secret_key = "different-fixture".into();
+        assert!(matches!(
+            iam.lock_service_account(key, &caller, Some(parent)).await,
+            Err(Error::IAMActionNotAllowed)
+        ));
+        assert!(matches!(
+            iam.lock_service_account(key, &root, Some("missing")).await,
+            Err(Error::IAMActionNotAllowed)
+        ));
+        let mut owner = root.clone();
+        owner.groups = Some(vec!["caller-only".into()]);
+        let change = iam.lock_service_account(key, &owner, Some(parent)).await.unwrap();
+        let edit = change
+            .create(NewServiceAccountOpts {
+                access_key: key.into(),
+                secret_key: "fixture-secret".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        edit.commit().await.unwrap();
+        let (account, _) = store.service_account_revision(key).await.unwrap().unwrap();
+        assert!(account.credentials.groups.is_none());
+        assert_eq!(account.credentials.parent_user, parent);
+        assert!(matches!(
+            iam.lock_service_account(parent, &root, Some(&root.access_key))
+                .await
+                .unwrap()
+                .create(NewServiceAccountOpts {
+                    access_key: parent.into(),
+                    secret_key: "occupied-fixture".into(),
+                    ..Default::default()
+                })
+                .await,
+            Err(Error::AccessKeyAlreadyExists)
+        ));
     }
 
     #[tokio::test]

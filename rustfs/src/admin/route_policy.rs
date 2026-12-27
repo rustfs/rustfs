@@ -751,6 +751,18 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/serviceAccounts",
+        CREATE_SERVICE_ACCOUNT,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/serviceAccounts:issue",
+        CREATE_SERVICE_ACCOUNT,
+        RouteRiskLevel::High,
+    ),
+    admin(
         HttpMethod::Put,
         "/rustfs/admin/v3/add-service-accounts",
         CREATE_SERVICE_ACCOUNT,
@@ -2920,6 +2932,21 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
         HttpMethod::Post,
         "/rustfs/admin/v5/policyBindings:search",
         DeferredRoutePolicyReason::MultipleActions,
+    ),
+    deferred(
+        HttpMethod::Patch,
+        "/rustfs/admin/v5/serviceAccounts/{service_account}",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/serviceAccounts/{service_account}:rotateSecret",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Delete,
+        "/rustfs/admin/v5/serviceAccounts/{service_account}",
+        DeferredRoutePolicyReason::ContextualAuthorization,
     ),
     deferred(
         HttpMethod::Get,

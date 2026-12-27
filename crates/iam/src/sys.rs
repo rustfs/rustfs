@@ -14,9 +14,11 @@
 
 mod policy_binding;
 mod policy_edit;
+mod service_edit;
 mod user_edit;
 pub use policy_binding::{BindingChange, BindingTarget, PolicyBindingRecord, PreparedBindingChange};
 pub use policy_edit::{PolicyChange, PreparedPolicyChange};
+pub use service_edit::{LockedServiceAccount, PreparedServiceAccount, ServiceAccountVersion};
 pub use user_edit::{PreparedUserChange, PreparedUserCreation, UserChange};
 
 use crate::error::Error as IamError;
@@ -1570,9 +1572,19 @@ where
         if !self.is_ready() {
             return Err(IamError::IamSysNotInitialized);
         }
-        let Some((mut identity, revision)) = self.store.service_account_revision(access_key).await? else {
+        let Some((identity, revision)) = self.store.service_account_revision(access_key).await? else {
             return Ok(None);
         };
+        let (summary, policy) = Self::service_projection(access_key, identity, &revision, root)?;
+        Ok(Some((summary, revision, policy)))
+    }
+
+    fn service_projection(
+        access_key: &str,
+        mut identity: UserIdentity,
+        revision: &str,
+        root: Option<&Credentials>,
+    ) -> Result<(ServiceAccountSummary, Option<Policy>)> {
         let account = &mut identity.credentials;
         if account.session_token.is_empty() || account.secret_key.is_empty() || revision.is_empty() || revision == "*" {
             return Err(IamError::IAMActionNotAllowed);
@@ -1600,7 +1612,7 @@ where
                 .ok_or(IamError::InvalidArgument)?;
             Some(decode_session_policy(encoded).map_err(|_| IamError::InvalidArgument)?)
         };
-        Ok(Some((summary, revision, policy)))
+        Ok((summary, policy))
     }
 
     pub fn list_service_accounts<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<Vec<Credentials>>> {
@@ -2473,6 +2485,55 @@ where
         Ok(Some(verified_claims))
     }
 
+    /// Check both delegated creation actions against one policy snapshot.
+    ///
+    /// # Errors
+    /// Returns access denied for an invalid or unapproved target.
+    pub async fn authorize_delegated_account(
+        &self,
+        target: &str,
+        caller: &Credentials,
+        conditions: &HashMap<String, Vec<String>>,
+        authenticated_owner: bool,
+    ) -> Result<()> {
+        use rustfs_policy::policy::{
+            SVC_TARGET_USER,
+            action::{Action, AdminAction},
+        };
+
+        if target.is_empty() || crate::is_root_access_key(target) || target == caller.access_key || target == caller.parent_user {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        // Bind the policy decision to the identity that will be written.
+        if !conditions
+            .get(SVC_TARGET_USER)
+            .is_some_and(|values| values.len() == 1 && values[0] == target)
+        {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        let mut args = Args {
+            account: &caller.access_key,
+            groups: &caller.groups,
+            action: Action::AdminAction(AdminAction::CreateServiceAccountAdminAction),
+            bucket: "",
+            conditions,
+            is_owner: authenticated_owner,
+            object: "",
+            claims: caller.claims_or_empty(),
+            deny_only: false,
+        };
+        // Both built-in decisions must use the same identity and policy revision.
+        let prepared = self.prepare_auth(&args).await;
+        if !self.eval_prepared(&prepared, &args).await {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        args.action = Action::AdminAction(AdminAction::CreateServiceAccountForUserAdminAction);
+        if !self.eval_prepared(&prepared, &args).await {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        Ok(())
+    }
+
     /// Issue a credential for a different local user. Both actions must allow the
     /// authenticated caller and the same resolved target. Once admitted, the
     /// write continues if the caller stops waiting.
@@ -2488,45 +2549,8 @@ where
         authenticated_owner: bool,
     ) -> BoxFuture<'a, ServiceAccountWithClaimsResult> {
         Box::pin(async move {
-            use rustfs_policy::policy::{
-                SVC_TARGET_USER,
-                action::{Action, AdminAction},
-            };
-
-            if target.is_empty()
-                || crate::is_root_access_key(target)
-                || target == caller.access_key
-                || target == caller.parent_user
-            {
-                return Err(IamError::IAMActionNotAllowed);
-            }
-            // Bind the policy decision to the identity that will be written.
-            if !conditions
-                .get(SVC_TARGET_USER)
-                .is_some_and(|values| values.len() == 1 && values[0] == target)
-            {
-                return Err(IamError::IAMActionNotAllowed);
-            }
-            let mut args = Args {
-                account: &caller.access_key,
-                groups: &caller.groups,
-                action: Action::AdminAction(AdminAction::CreateServiceAccountAdminAction),
-                bucket: "",
-                conditions,
-                is_owner: authenticated_owner,
-                object: "",
-                claims: caller.claims_or_empty(),
-                deny_only: false,
-            };
-            // Both built-in decisions must use the same identity and policy revision.
-            let prepared = self.prepare_auth(&args).await;
-            if !self.eval_prepared(&prepared, &args).await {
-                return Err(IamError::IAMActionNotAllowed);
-            }
-            args.action = Action::AdminAction(AdminAction::CreateServiceAccountForUserAdminAction);
-            if !self.eval_prepared(&prepared, &args).await {
-                return Err(IamError::IAMActionNotAllowed);
-            }
+            self.authorize_delegated_account(target, caller, conditions, authenticated_owner)
+                .await?;
             if self.check_key(target).await?.0.is_none() {
                 return Err(IamError::NoSuchUser(target.to_owned()));
             }
@@ -2582,7 +2606,7 @@ where
         &self,
         parent_user: &str,
         groups: Option<Vec<String>>,
-        mut opts: NewServiceAccountOpts,
+        opts: NewServiceAccountOpts,
         caller: &Credentials,
     ) -> Result<(Credentials, OffsetDateTime, HashMap<String, Value>)> {
         if parent_user != caller.access_key && parent_user != caller.parent_user {
@@ -2591,6 +2615,18 @@ where
 
         let parent_lock = self.store.cache.parent_mutation_lock(parent_user);
         let _parent_guard = parent_lock.lock().await;
+        let opts = self.caller_account_options(parent_user, opts, caller).await?;
+        let replication_claims = opts.claims.clone().unwrap_or_default();
+        let (credentials, updated_at) = self.new_service_account(parent_user, groups, opts).await?;
+        Ok((credentials, updated_at, replication_claims))
+    }
+
+    async fn caller_account_options(
+        &self,
+        parent_user: &str,
+        mut opts: NewServiceAccountOpts,
+        caller: &Credentials,
+    ) -> Result<NewServiceAccountOpts> {
         let federated_parent = if caller.is_service_account() {
             is_valid_verified_federated_policy(caller.claims_or_empty(), parent_user)
         } else {
@@ -2644,9 +2680,7 @@ where
             merge_derived_service_account_claims(opts.claims.get_or_insert_default(), source_claims, verified_federated_policy)?;
         }
 
-        let replication_claims = opts.claims.clone().unwrap_or_default();
-        let (credentials, updated_at) = self.new_service_account(parent_user, groups, opts).await?;
-        Ok((credentials, updated_at, replication_claims))
+        Ok(opts)
     }
 
     async fn oidc_policy_names(

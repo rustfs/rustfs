@@ -14,8 +14,10 @@ use rustfs_iam::sys::ServiceAccountSummary;
 use rustfs_policy::policy::{Policy, action::AdminAction};
 use rustfs_s3_types::{S3ErrorCode, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use time::{UtcOffset, format_description::well_known::Rfc3339};
+use uuid::Uuid;
 
 const COLLECTION: &str = "serviceAccounts";
 const LIST_ACTION: AdminAction = AdminAction::ListServiceAccountsAdminAction;
@@ -32,9 +34,9 @@ struct ListQuery {
     page_token: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Summary {
+pub(super) struct Summary {
     name: String,
     access_key: String,
     parent: String,
@@ -46,6 +48,15 @@ struct Summary {
     description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expire_time: Option<String>,
+}
+
+pub(super) fn service_etag(deployment: Uuid, id: &str, revision: [u8; 16]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"serviceAccounts/");
+    digest.update(deployment.as_bytes());
+    digest.update(revision);
+    digest.update(id.as_bytes());
+    format!("\"{}\"", faster_hex::hex_string(&digest.finalize()))
 }
 
 impl TryFrom<ServiceAccountSummary> for Summary {
@@ -164,17 +175,22 @@ impl Operation for GetServiceAccountV5Handler {
             .action_credentials()
             .get()
             .ok_or_else(|| s3_error!(ServiceUnavailable))?;
-        let loaded = context.iam().handle().service_account_detail(&id, Some(&root)).await;
+        let loaded = context.iam().handle().service_account_version(&id, &root).await;
         if owned_only
             && !loaded
                 .as_ref()
                 .ok()
                 .and_then(Option::as_ref)
-                .is_some_and(|(account, _, _)| account.parent_user == directory.parent_key())
+                .is_some_and(|record| record.summary.parent_user == directory.parent_key())
         {
             return Err(s3_error!(AccessDenied));
         }
-        let (account, revision, policy) = loaded
+        let rustfs_iam::sys::ServiceAccountVersion {
+            summary: account,
+            revision,
+            generation,
+            policy,
+        } = loaded
             .map_err(|_| s3_error!(ServiceUnavailable))?
             .ok_or_else(|| s3_error!(NoSuchResource))?;
         if !revision.bytes().all(|b| b.is_ascii_graphic() && b != b'"') {
@@ -191,7 +207,10 @@ impl Operation for GetServiceAccountV5Handler {
             StatusCode::OK,
             &Detail {
                 summary: account.try_into()?,
-                etag: format!("\"{revision}\""),
+                etag: generation.map_or_else(
+                    || format!("\"{revision}\""),
+                    |revision| service_etag(context.object_store().id, &id, revision),
+                ),
                 policy,
                 parent_policy_status,
                 parent_policy,

@@ -1083,7 +1083,22 @@ where
         }
         drop(cache);
 
-        let mut cr = ui.credentials.clone();
+        let u = Self::updated_service_account(name, ui.credentials, opts, updated_at, allow_past_expiration)?;
+        self.api
+            .save_user_identity(&u.credentials.access_key, UserType::Svc, u.clone(), None)
+            .await?;
+        self.update_user_with_claims(&u.credentials.access_key, u.clone(), true)?;
+
+        Ok(updated_at)
+    }
+
+    pub(crate) fn updated_service_account(
+        name: &str,
+        mut cr: Credentials,
+        opts: UpdateServiceAccountOpts,
+        updated_at: OffsetDateTime,
+        allow_past_expiration: bool,
+    ) -> Result<UserIdentity> {
         let current_secret_key = cr.secret_key.clone();
 
         if let Some(secret) = opts.secret_key {
@@ -1198,12 +1213,7 @@ where
 
         let mut u = UserIdentity::new(cr);
         u.update_at = Some(updated_at);
-        self.api
-            .save_user_identity(&u.credentials.access_key, UserType::Svc, u.clone(), None)
-            .await?;
-        self.update_user_with_claims(&u.credentials.access_key, u.clone(), true)?;
-
-        Ok(updated_at)
+        Ok(u)
     }
 
     pub async fn policy_db_get(&self, name: &str, groups: &Option<Vec<String>>) -> Result<Vec<String>> {
@@ -1807,6 +1817,11 @@ where
             .await?;
 
         let deleted_at = OffsetDateTime::now_utc();
+        self.forget_service_account(access_key, expected_parent, deleted_at);
+        Ok(deleted_at)
+    }
+
+    pub(crate) fn forget_service_account(&self, access_key: &str, expected_parent: &str, deleted_at: OffsetDateTime) {
         self.cache.with_write_lock(|cache| {
             if cache
                 .state()
@@ -1818,8 +1833,6 @@ where
                 cache.delete_user(access_key, deleted_at);
             }
         });
-
-        Ok(deleted_at)
     }
 
     pub async fn delete_service_account_with_revision(&self, access_key: &str) -> Result<OffsetDateTime> {
@@ -2120,7 +2133,7 @@ where
         Ok(updated_at)
     }
 
-    fn update_user_with_claims(&self, k: &str, u: UserIdentity, is_service_account: bool) -> Result<()> {
+    pub(crate) fn update_user_with_claims(&self, k: &str, u: UserIdentity, is_service_account: bool) -> Result<()> {
         let mut u = u;
         if is_service_account {
             if !u.credentials.session_token.is_empty() {
