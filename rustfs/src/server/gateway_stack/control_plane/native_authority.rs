@@ -51,6 +51,7 @@ pub(super) async fn authorize(
             | ops::delete_v5_notification_targets_by_target::NAME
             | ops::delete_v5_plugin_instances_by_instance::NAME
             | ops::delete_v5_policies_by_policy::NAME
+            | ops::delete_v5_service_accounts_by_service_account::NAME
             | ops::delete_v5_tiers_by_tier::NAME
             | ops::delete_v5_uploads_by_upload::NAME
             | ops::delete_v5_users_by_user::NAME
@@ -99,6 +100,7 @@ pub(super) async fn authorize(
             | ops::get_v5_expiry_status::NAME
             | ops::get_v5_extension_instances::NAME
             | ops::get_v5_extensions::NAME
+            | ops::get_v5_gateway_key_inventory::NAME
             | ops::get_v5_groups::NAME
             | ops::get_v5_groups_by_group::NAME
             | ops::get_v5_heal_jobs_by_job::NAME
@@ -189,6 +191,7 @@ pub(super) async fn authorize(
             | ops::patch_v5_plugin_instances_by_instance::NAME
             | ops::patch_v5_policies_by_policy::NAME
             | ops::patch_v5_replication_sites_by_site::NAME
+            | ops::patch_v5_service_accounts_by_service_account::NAME
             | ops::patch_v5_site_replication::NAME
             | ops::patch_v5_storage_units::NAME
             | ops::patch_v5_tiers_by_tier::NAME
@@ -254,14 +257,21 @@ pub(super) async fn authorize(
             | ops::post_v5_heal_responsibilities_by_responsibility_recheck::NAME
             | ops::post_v5_heal_responsibilities_by_responsibility_refresh::NAME
             | ops::post_v5_iam_exports::NAME
+            | ops::post_v5_kms_clear_cache::NAME
             | ops::post_v5_kms_keys::NAME
             | ops::post_v5_kms_keys_by_key_add_tags::NAME
             | ops::post_v5_kms_keys_by_key_cancel_deletion::NAME
+            | ops::post_v5_kms_keys_by_key_destroy::NAME
             | ops::post_v5_kms_keys_by_key_disable::NAME
             | ops::post_v5_kms_keys_by_key_enable::NAME
+            | ops::post_v5_kms_keys_by_key_generate_data_key::NAME
             | ops::post_v5_kms_keys_by_key_remove_tags::NAME
             | ops::post_v5_kms_keys_by_key_rotate::NAME
             | ops::post_v5_kms_keys_by_key_schedule_deletion::NAME
+            | ops::post_v5_kms_rekey::NAME
+            | ops::post_v5_kms_reload::NAME
+            | ops::post_v5_kms_start::NAME
+            | ops::post_v5_kms_stop::NAME
             | ops::post_v5_legacy_replica_metadata_repair::NAME
             | ops::post_v5_locks_by_lock_force_unlock::NAME
             | ops::post_v5_nodes_by_node_freeze::NAME
@@ -295,6 +305,9 @@ pub(super) async fn authorize(
             | ops::post_v5_replication_diffs::NAME
             | ops::post_v5_scanner_reset_cycle::NAME
             | ops::post_v5_scanner_reset_usage::NAME
+            | ops::post_v5_service_accounts::NAME
+            | ops::post_v5_service_accounts_by_service_account_rotate_secret::NAME
+            | ops::post_v5_service_accounts_issue::NAME
             | ops::post_v5_site_replication_add_sites::NAME
             | ops::post_v5_site_replication_edit_state::NAME
             | ops::post_v5_site_replication_remove_sites::NAME
@@ -502,6 +515,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::delete_v5_policies_by_policy::NAME => {
             Some((ops::delete_v5_policies_by_policy::AUTH, Some(AdminAction::DeletePolicyAdminAction)))
         }
+        ops::delete_v5_service_accounts_by_service_account::NAME => {
+            Some((ops::delete_v5_service_accounts_by_service_account::AUTH, None))
+        }
         ops::delete_v5_tiers_by_tier::NAME => Some((ops::delete_v5_tiers_by_tier::AUTH, Some(AdminAction::SetTierAction))),
         ops::delete_v5_uploads_by_upload::NAME => Some((ops::delete_v5_uploads_by_upload::AUTH, None)),
         ops::delete_v5_users_by_user::NAME => {
@@ -547,6 +563,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::get_v5_extension_instances::AUTH, Some(AdminAction::GetBucketTargetAction)))
         }
         ops::get_v5_extensions::NAME => Some((ops::get_v5_extensions::AUTH, Some(AdminAction::ServerInfoAdminAction))),
+        ops::get_v5_gateway_key_inventory::NAME => {
+            Some((ops::get_v5_gateway_key_inventory::AUTH, Some(AdminAction::InspectDataAction)))
+        }
         ops::get_v5_groups::NAME => Some((ops::get_v5_groups::AUTH, Some(AdminAction::ListGroupsAdminAction))),
         ops::get_v5_groups_by_group::NAME => Some((ops::get_v5_groups_by_group::AUTH, Some(AdminAction::GetGroupAdminAction))),
         ops::get_v5_heal_jobs_by_job::NAME => Some((ops::get_v5_heal_jobs_by_job::AUTH, Some(AdminAction::HealAdminAction))),
@@ -720,6 +739,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::patch_v5_replication_sites_by_site::NAME => {
             Some((ops::patch_v5_replication_sites_by_site::AUTH, Some(AdminAction::SiteReplicationAddAction)))
         }
+        ops::patch_v5_service_accounts_by_service_account::NAME => {
+            Some((ops::patch_v5_service_accounts_by_service_account::AUTH, None))
+        }
         ops::patch_v5_site_replication::NAME => {
             Some((ops::patch_v5_site_replication::AUTH, Some(AdminAction::SiteReplicationAddAction)))
         }
@@ -798,16 +820,25 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some(AdminAction::HealAdminAction),
         )),
         ops::post_v5_iam_exports::NAME => Some((ops::post_v5_iam_exports::AUTH, Some(AdminAction::ExportIAMAction))),
+        ops::post_v5_kms_clear_cache::NAME => Some((ops::post_v5_kms_clear_cache::AUTH, None)),
         ops::post_v5_kms_keys::NAME => Some((ops::post_v5_kms_keys::AUTH, None)),
         ops::post_v5_kms_keys_by_key_add_tags::NAME => Some((ops::post_v5_kms_keys_by_key_add_tags::AUTH, None)),
         ops::post_v5_kms_keys_by_key_cancel_deletion::NAME => Some((ops::post_v5_kms_keys_by_key_cancel_deletion::AUTH, None)),
+        ops::post_v5_kms_keys_by_key_destroy::NAME => Some((ops::post_v5_kms_keys_by_key_destroy::AUTH, None)),
         ops::post_v5_kms_keys_by_key_disable::NAME => Some((ops::post_v5_kms_keys_by_key_disable::AUTH, None)),
         ops::post_v5_kms_keys_by_key_enable::NAME => Some((ops::post_v5_kms_keys_by_key_enable::AUTH, None)),
+        ops::post_v5_kms_keys_by_key_generate_data_key::NAME => {
+            Some((ops::post_v5_kms_keys_by_key_generate_data_key::AUTH, None))
+        }
         ops::post_v5_kms_keys_by_key_remove_tags::NAME => Some((ops::post_v5_kms_keys_by_key_remove_tags::AUTH, None)),
         ops::post_v5_kms_keys_by_key_rotate::NAME => Some((ops::post_v5_kms_keys_by_key_rotate::AUTH, None)),
         ops::post_v5_kms_keys_by_key_schedule_deletion::NAME => {
             Some((ops::post_v5_kms_keys_by_key_schedule_deletion::AUTH, None))
         }
+        ops::post_v5_kms_rekey::NAME => Some((ops::post_v5_kms_rekey::AUTH, None)),
+        ops::post_v5_kms_reload::NAME => Some((ops::post_v5_kms_reload::AUTH, None)),
+        ops::post_v5_kms_start::NAME => Some((ops::post_v5_kms_start::AUTH, None)),
+        ops::post_v5_kms_stop::NAME => Some((ops::post_v5_kms_stop::AUTH, None)),
         ops::post_v5_legacy_replica_metadata_repair::NAME => Some((ops::post_v5_legacy_replica_metadata_repair::AUTH, None)),
         ops::post_v5_locks_by_lock_force_unlock::NAME => {
             Some((ops::post_v5_locks_by_lock_force_unlock::AUTH, Some(AdminAction::ForceUnlockAdminAction)))
@@ -894,6 +925,16 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_scanner_reset_usage::NAME => {
             Some((ops::post_v5_scanner_reset_usage::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
         }
+        ops::post_v5_service_accounts::NAME => {
+            Some((ops::post_v5_service_accounts::AUTH, Some(AdminAction::CreateServiceAccountAdminAction)))
+        }
+        ops::post_v5_service_accounts_by_service_account_rotate_secret::NAME => {
+            Some((ops::post_v5_service_accounts_by_service_account_rotate_secret::AUTH, None))
+        }
+        ops::post_v5_service_accounts_issue::NAME => Some((
+            ops::post_v5_service_accounts_issue::AUTH,
+            Some(AdminAction::CreateServiceAccountAdminAction),
+        )),
         ops::post_v5_site_replication_add_sites::NAME => {
             Some((ops::post_v5_site_replication_add_sites::AUTH, Some(AdminAction::SiteReplicationAddAction)))
         }
@@ -1783,6 +1824,66 @@ mod tests {
         for (name, auth, action, permission_expected) in [
             (config::NAME, config::AUTH, "kms:Configure", Permission::SectionRead),
             (
+                ops::patch_v5_service_accounts_by_service_account::NAME,
+                ops::patch_v5_service_accounts_by_service_account::AUTH,
+                "admin:UpdateServiceAccount",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_service_accounts_by_service_account_rotate_secret::NAME,
+                ops::post_v5_service_accounts_by_service_account_rotate_secret::AUTH,
+                "admin:UpdateServiceAccount",
+                Permission::SectionRead,
+            ),
+            (
+                ops::delete_v5_service_accounts_by_service_account::NAME,
+                ops::delete_v5_service_accounts_by_service_account::AUTH,
+                "admin:RemoveServiceAccount",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_kms_start::NAME,
+                ops::post_v5_kms_start::AUTH,
+                "kms:ServiceControl",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_kms_stop::NAME,
+                ops::post_v5_kms_stop::AUTH,
+                "kms:ServiceControl",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_kms_reload::NAME,
+                ops::post_v5_kms_reload::AUTH,
+                "kms:ServiceControl",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_kms_clear_cache::NAME,
+                ops::post_v5_kms_clear_cache::AUTH,
+                "kms:ClearCache",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_kms_keys_by_key_destroy::NAME,
+                ops::post_v5_kms_keys_by_key_destroy::AUTH,
+                "kms:DeleteKey",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_kms_keys_by_key_generate_data_key::NAME,
+                ops::post_v5_kms_keys_by_key_generate_data_key::AUTH,
+                "kms:GenerateDataKey",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_kms_rekey::NAME,
+                ops::post_v5_kms_rekey::AUTH,
+                "kms:Rekey",
+                Permission::SectionRead,
+            ),
+            (
                 ops::patch_v5_kms_keys_by_key::NAME,
                 ops::patch_v5_kms_keys_by_key::AUTH,
                 "kms:UpdateKeyDescription",
@@ -1907,6 +2008,21 @@ mod tests {
         assert_eq!(status::AUTH.actions(), &["admin:SiteReplicationInfo"]);
         for (name, auth, expected) in [
             (background::NAME, background::AUTH, Some(AdminAction::HealAdminAction)),
+            (
+                ops::get_v5_gateway_key_inventory::NAME,
+                ops::get_v5_gateway_key_inventory::AUTH,
+                Some(AdminAction::InspectDataAction),
+            ),
+            (
+                ops::post_v5_service_accounts::NAME,
+                ops::post_v5_service_accounts::AUTH,
+                Some(AdminAction::CreateServiceAccountAdminAction),
+            ),
+            (
+                ops::post_v5_service_accounts_issue::NAME,
+                ops::post_v5_service_accounts_issue::AUTH,
+                Some(AdminAction::CreateServiceAccountAdminAction),
+            ),
             (
                 ops::post_v5_users_by_user_reset_mfa::NAME,
                 ops::post_v5_users_by_user_reset_mfa::AUTH,
