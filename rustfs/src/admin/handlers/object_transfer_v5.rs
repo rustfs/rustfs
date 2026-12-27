@@ -139,6 +139,9 @@ impl Operation for CreateObjectTransferV5Handler {
         let plan: Plan = read_json_body_with_validated_query(&mut req, 64 * 1024).await?;
         plan.validate()?;
         let key = Key::new(&req, &store, id)?;
+        // A running transfer may hold the claim longer than the lock timeout.
+        // Reject revoked callers before waiting and recheck after acquiring it.
+        plan.authorize(&req).await?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         // Keep the same distributed claim across admission and execution. The
         // storage task, including multipart cleanup, survives an HTTP disconnect.

@@ -35,6 +35,68 @@ fn record() -> Receipt {
 }
 
 #[test]
+#[serial_test::serial]
+fn object_transfer_denies_an_unauthorized_replay_while_the_attempt_is_locked() {
+    use crate::admin::operation::test_support::TestRequest;
+    use crate::admin::runtime_sources::{AppContext, ServerContextSlot};
+    use crate::storage::storage_api::ecstore_bucket::metadata_sys::test_support::isolated_store_over_temp_disks;
+    use rustfs_iam::store::{
+        Store as _,
+        object::{IAM_CONFIG_PREFIX, ObjectStore},
+    };
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+
+    crate::app::gating_test_env::run_large_stack_test("transfer-denied-replay", || async {
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        ObjectStore::new(store.clone())
+            .save_iam_config(json!({"version":1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .unwrap();
+        let iam = rustfs_iam::build_iam_sys(store.clone()).await.unwrap();
+        let user = "transfer-no-access";
+        let credentials = AddOrUpdateUserReq {
+            secret_key: Uuid::new_v4().to_string(),
+            policy: None,
+            status: AccountStatus::Enabled,
+        };
+        iam.create_user(user, &credentials).await.unwrap();
+        let app = Arc::new(AppContext::with_default_interfaces(
+            store.clone(),
+            iam,
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
+        ));
+        assert!(app.publish_action_credentials(rustfs_credentials::Credentials {
+            access_key: "transfer-fixture-root".into(),
+            secret_key: Uuid::new_v4().to_string(),
+            status: "on".into(),
+            ..Default::default()
+        }));
+        let slot = ServerContextSlot::new();
+        assert!(slot.install(app));
+        let id = Uuid::new_v4();
+        let request = || {
+            TestRequest::new(Method::POST, format!("/rustfs/admin/v5/objectTransfers?requestId={id}"))
+                .header("content-type", "application/json")
+                .extension(slot.clone())
+                .credentials(user, &credentials.secret_key, None)
+                .body(input().to_string())
+                .build()
+        };
+        let mut original = request();
+        authenticate_settings_request(&mut original).await.unwrap();
+        let key = Key::new(&original, &store, id).unwrap();
+        let replay = request();
+        with_config_object_write_lock(store.clone(), key.lock(), move |_| async move {
+            let error = CreateObjectTransferV5Handler.call(replay, Params::new()).await.unwrap_err();
+            assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+            assert!(key.read(&store).await.unwrap().is_none());
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
 fn object_transfer_preserves_literal_keys_and_forbids_destination_selection_and_overwrite() {
     let plan: Plan = serde_json::from_value(input()).unwrap();
     plan.validate().unwrap();
