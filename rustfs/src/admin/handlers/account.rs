@@ -32,9 +32,9 @@ use super::account_audit::{
 };
 use super::iam_error::iam_error_to_s3_error;
 use super::owned_admin_json_response;
-use super::self_service_v5::{self, AccountWire};
 use super::site_replication::site_replication_iam_change_hook;
 use super::supervise_admin_mutation;
+use super::{admin_v5::read_limited_json_body, self_service_v5};
 use crate::admin::auth::{
     AdminResourceScope, SelfServiceMutation, action_credentials_from_envelope,
     authorize_authenticated_admin_envelope_with_context_and_scope, ready_iam_handle_from_envelope, validate_admin_request,
@@ -78,7 +78,7 @@ pub fn register_account_route(r: &mut S3Router<AdminOperation>) -> std::io::Resu
     r.insert(
         Method::POST,
         ACCOUNT_PASSWORD_ROUTE,
-        AdminOperation(&ChangeOwnPasswordHandler(AccountWire::Compatible)),
+        AdminOperation(&ChangeOwnPasswordHandler::Compatible),
     )?;
 
     Ok(())
@@ -482,7 +482,10 @@ impl Operation for GetAccountV5Handler {
 }
 
 /// `POST /rustfs/admin/v3/account/password`
-pub(super) struct ChangeOwnPasswordHandler(pub(super) AccountWire);
+pub(super) enum ChangeOwnPasswordHandler {
+    Compatible,
+    V5,
+}
 
 #[async_trait::async_trait]
 impl Operation for ChangeOwnPasswordHandler {
@@ -493,9 +496,9 @@ impl Operation for ChangeOwnPasswordHandler {
             .require_secret_key()
             .map_err(|_| s3::error(S3ErrorCode::AccessDenied, "the request credential carries no secret key"))?
             .to_string();
-        let caller = match self.0 {
-            AccountWire::Compatible => CallerIdentity::resolve_envelope(req.envelope()).await?,
-            AccountWire::V5 => CallerIdentity::resolve_envelope_with_context(req.envelope()).await?,
+        let caller = match self {
+            Self::Compatible => CallerIdentity::resolve_envelope(req.envelope()).await?,
+            Self::V5 => CallerIdentity::resolve_envelope_with_context(req.envelope()).await?,
         };
         let audit = AccountAuditContext::from_envelope(req.envelope());
 
@@ -513,20 +516,22 @@ impl Operation for ChangeOwnPasswordHandler {
             return Err(err);
         }
 
-        let iam_store = match self.0 {
-            AccountWire::Compatible => {
+        let iam_store = match self {
+            Self::Compatible => {
                 current_ready_iam_handle().map_err(|_| s3::error(S3ErrorCode::ServiceUnavailable, "iam unavailable"))?
             }
-            AccountWire::V5 => ready_iam_handle_from_envelope(Some(req.envelope()))?,
+            Self::V5 => ready_iam_handle_from_envelope(Some(req.envelope()))?,
         };
         SelfServiceMutation::Password
             .check_for_iam(iam_store.clone(), &req, &caller.credentials, caller.is_owner)
             .await?;
 
         let path = req.uri().path().to_string();
-        let request: ChangePasswordRequest = match self.0 {
-            AccountWire::V5 => self_service_v5::password(&mut req).await?,
-            AccountWire::Compatible => {
+        let request: ChangePasswordRequest = match self {
+            Self::V5 => read_limited_json_body::<self_service_v5::ChangePassword>(&mut req, self_service_v5::LIMIT)
+                .await?
+                .into(),
+            Self::Compatible => {
                 let body = read_compatible_admin_body(
                     req.take_body(),
                     MAX_ADMIN_REQUEST_BODY_SIZE,
@@ -655,7 +660,7 @@ impl Operation for ChangeOwnPasswordHandler {
         })
         .await?;
 
-        if self.0 == AccountWire::V5 {
+        if matches!(self, Self::V5) {
             // A successful IAM rotation also confirms session cleanup, even
             // when the caller had no outstanding sessions.
             return owned_json_response(StatusCode::OK, &serde_json::json!({"sessionsRevoked": true}));
@@ -956,7 +961,7 @@ mod tests {
         )
         .credentials_without_secret("account-user", None)
         .build();
-        let err = ChangeOwnPasswordHandler(AccountWire::Compatible)
+        let err = ChangeOwnPasswordHandler::Compatible
             .call(req, Params::new())
             .await
             .expect_err("a credential without a secret key cannot rotate its password");

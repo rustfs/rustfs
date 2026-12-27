@@ -4,8 +4,7 @@
 //! Only the registered route chooses a wire format. Both versions share the
 //! caller checks, second-factor verification, mutations and audit records.
 
-use super::admin_v5::read_limited_json_body;
-use crate::admin::operation::{AdminRequest, AdminResponse};
+use crate::admin::operation::AdminResponse;
 use crate::admin::storage_api::s3::S3Result;
 use crate::admin::utils::owned_json_response;
 use http::StatusCode;
@@ -15,62 +14,54 @@ use rustfs_madmin::account::{
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum AccountWire {
-    Compatible,
-    V5,
-}
-
-const LIMIT: usize = 16 * 1024;
+pub(super) const LIMIT: usize = 16 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ChangePassword {
+pub(super) struct ChangePassword {
     current_secret_key: String,
     new_secret_key: String,
 }
 
-pub(super) async fn password(req: &mut AdminRequest) -> S3Result<ChangePasswordRequest> {
-    let body: ChangePassword = read_limited_json_body(req, LIMIT).await?;
-    Ok(ChangePasswordRequest {
-        current_secret_key: body.current_secret_key,
-        new_secret_key: body.new_secret_key,
-    })
+impl From<ChangePassword> for ChangePasswordRequest {
+    fn from(body: ChangePassword) -> Self {
+        Self {
+            current_secret_key: body.current_secret_key,
+            new_secret_key: body.new_secret_key,
+        }
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FirstEnrollment {}
-
-pub(super) async fn first_enrollment(req: &mut AdminRequest) -> S3Result<()> {
-    let _: FirstEnrollment = read_limited_json_body(req, LIMIT).await?;
-    Ok(())
-}
+pub(super) struct FirstEnrollment {}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FactorProof {
+pub(super) struct FactorProof {
     current_secret_key: String,
     code: String,
 }
 
-pub(super) async fn proof(req: &mut AdminRequest) -> S3Result<MfaDisableRequest> {
-    let body: FactorProof = read_limited_json_body(req, LIMIT).await?;
-    Ok(MfaDisableRequest {
-        current_secret_key: body.current_secret_key,
-        code: body.code,
-    })
+impl From<FactorProof> for MfaDisableRequest {
+    fn from(body: FactorProof) -> Self {
+        Self {
+            current_secret_key: body.current_secret_key,
+            code: body.code,
+        }
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Code {
+pub(super) struct Code {
     code: String,
 }
 
-pub(super) async fn code(req: &mut AdminRequest) -> S3Result<MfaCodeRequest> {
-    let body: Code = read_limited_json_body(req, LIMIT).await?;
-    Ok(MfaCodeRequest { code: body.code })
+impl From<Code> for MfaCodeRequest {
+    fn from(body: Code) -> Self {
+        Self { code: body.code }
+    }
 }
 
 #[derive(Serialize)]
@@ -124,7 +115,8 @@ pub(super) fn recovery(value: RecoveryCodesResponse) -> S3Result<AdminResponse> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::admin::operation::test_support::TestRequest;
+    use crate::admin::handlers::admin_v5::read_limited_json_body;
+    use crate::admin::operation::{AdminRequest, test_support::TestRequest};
     use http::Method;
     use proptest::prelude::*;
 
@@ -140,27 +132,54 @@ mod tests {
     async fn account_proofs_use_only_the_signed_named_fields_within_the_wire_limit() {
         let mut input = String::from(r#"{"code":"123456"}"#);
         input.push_str(&" ".repeat(LIMIT - input.len()));
-        assert!(code(&mut request(&input, "")).await.is_ok());
+        assert!(read_limited_json_body::<Code>(&mut request(&input, ""), LIMIT).await.is_ok());
         input.push(' ');
-        assert!(code(&mut request(&input, "")).await.is_err());
-        assert!(code(&mut request(r#"{"code":"123456"}"#, "?requestId=unused")).await.is_err());
+        assert!(read_limited_json_body::<Code>(&mut request(&input, ""), LIMIT).await.is_err());
+        assert!(
+            read_limited_json_body::<Code>(&mut request(r#"{"code":"123456"}"#, "?requestId=unused"), LIMIT)
+                .await
+                .is_err()
+        );
         for invalid in [
             r#"["123456"]"#,
             r#"{"code":null}"#,
             r#"{"code":"a","code":"b"}"#,
             r#"{"code":"a","extra":true}"#,
         ] {
-            assert!(code(&mut request(invalid, "")).await.is_err());
+            assert!(
+                read_limited_json_body::<Code>(&mut request(invalid, ""), LIMIT)
+                    .await
+                    .is_err()
+            );
         }
         let both = r#"{"code":"123456","currentSecretKey":"fixture"}"#;
-        assert!(proof(&mut request(both, "")).await.is_ok());
-        assert!(first_enrollment(&mut request(both, "")).await.is_err());
-        assert!(proof(&mut request("{}", "")).await.is_err());
-        assert!(first_enrollment(&mut request("{}", "")).await.is_ok());
         assert!(
-            password(&mut request(r#"{"current_secret_key":"a","new_secret_key":"b"}"#, ""))
+            read_limited_json_body::<FactorProof>(&mut request(both, ""), LIMIT)
+                .await
+                .is_ok()
+        );
+        assert!(
+            read_limited_json_body::<FirstEnrollment>(&mut request(both, ""), LIMIT)
                 .await
                 .is_err()
+        );
+        assert!(
+            read_limited_json_body::<FactorProof>(&mut request("{}", ""), LIMIT)
+                .await
+                .is_err()
+        );
+        assert!(
+            read_limited_json_body::<FirstEnrollment>(&mut request("{}", ""), LIMIT)
+                .await
+                .is_ok()
+        );
+        assert!(
+            read_limited_json_body::<ChangePassword>(
+                &mut request(r#"{"current_secret_key":"a","new_secret_key":"b"}"#, ""),
+                LIMIT
+            )
+            .await
+            .is_err()
         );
     }
 

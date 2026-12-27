@@ -5,7 +5,7 @@
 
 use super::{
     access_keys_v5::{GetAccessKeyV5Handler, ListAccessKeysV5Handler, SearchAccessKeysV5Handler},
-    account::{GetAccountAdminStatusV5Handler, GetAccountMfaV5Handler, GetAccountV5Handler},
+    account::{ChangeOwnPasswordHandler, GetAccountAdminStatusV5Handler, GetAccountMfaV5Handler, GetAccountV5Handler},
     account_permissions::CheckAccountPermissionsV5Handler,
     account_usage_v5::GetAccountUsageV5Handler,
     artifact_v5::diagnostic_report_v5::CreateDiagnosticReportV5Handler,
@@ -77,7 +77,10 @@ use super::{
     },
     kv_overview::GetKvOverviewV5Handler,
     kv_verify_v5::VerifyKvEntryReadV5Handler,
-    mfa::BeginMfaChallengeV5Handler,
+    mfa::{
+        AccountMfaActivateHandler, AccountMfaDisableHandler, AccountMfaEnrollHandler, AccountMfaRecoveryCodesHandler,
+        BeginMfaChallengeV5Handler,
+    },
     module_switch::{GetModuleSwitchesV5Handler, UpdateModuleSwitchesV5Handler},
     node_control_v5::{FreezeNodeV5Handler, RestartNodeV5Handler, StopNodeV5Handler, UnfreezeNodeV5Handler},
     object_data_cache::flush_v5::FlushObjectDataCacheV5Handler,
@@ -126,7 +129,6 @@ use super::{
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
     scanner::reset_v5::{ResetScannerCycleV5Handler, ResetScannerUsageV5Handler},
     scanner_v5::{GetExpiryStatusV5Handler, GetScannerV5Handler, GetUsageRecoveryIntentV5Handler},
-    self_service_v5::AccountWire,
     service_accounts_v5::{GetServiceAccountV5Handler, ListServiceAccountsV5Handler},
     site_replication::member_v5::UpdateReplicationSiteV5Handler,
     site_replication::rotation_v5::RotateSiteServiceAccountV5Handler,
@@ -598,27 +600,27 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     router.insert(
         Method::POST,
         "/rustfs/admin/v5/account:changePassword",
-        AdminOperation(&super::account::ChangeOwnPasswordHandler(AccountWire::V5)),
+        AdminOperation(&ChangeOwnPasswordHandler::V5),
     )?;
     router.insert(
         Method::POST,
         "/rustfs/admin/v5/account/mfa:enroll",
-        AdminOperation(&super::mfa::AccountMfaEnrollHandler(AccountWire::V5)),
+        AdminOperation(&AccountMfaEnrollHandler::V5),
     )?;
     router.insert(
         Method::POST,
         "/rustfs/admin/v5/account/mfa:activate",
-        AdminOperation(&super::mfa::AccountMfaActivateHandler(AccountWire::V5)),
+        AdminOperation(&AccountMfaActivateHandler::V5),
     )?;
     router.insert(
         Method::POST,
         "/rustfs/admin/v5/account/mfa:disable",
-        AdminOperation(&super::mfa::AccountMfaDisableHandler(AccountWire::V5)),
+        AdminOperation(&AccountMfaDisableHandler::V5),
     )?;
     router.insert(
         Method::POST,
         "/rustfs/admin/v5/account/mfa:regenerateRecoveryCodes",
-        AdminOperation(&super::mfa::AccountMfaRecoveryCodesHandler(AccountWire::V5)),
+        AdminOperation(&AccountMfaRecoveryCodesHandler::V5),
     )?;
     router.insert(
         Method::POST,
