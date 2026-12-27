@@ -1433,7 +1433,7 @@ async fn test_sse_s3_header_policy_allows_encrypted_multipart() -> Result<(), Bo
     use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 
     init_logging();
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     let master_key = local_sse_master_key_value();
     env.start_rustfs_server_with_env(vec![], &[(LOCAL_SSE_MASTER_KEY_ENV, master_key.as_str())])
         .await?;
@@ -1461,7 +1461,8 @@ async fn test_sse_s3_header_policy_allows_encrypted_multipart() -> Result<(), Bo
     let user = "sse-multipart-writer";
     let secret = &Uuid::new_v4().to_string();
     let policy_name = "sse-multipart-writer-policy";
-    let (url, access_key, secret_key) = (env.url.as_str(), env.access_key.as_str(), env.secret_key.as_str());
+    let admin_url = env.management_url()?;
+    let (access_key, secret_key) = (env.access_key.as_str(), env.secret_key.as_str());
     admin_create_user(&env, user, secret).await?;
     let objects = format!("arn:aws:s3:::{bucket}/*");
     let policy = serde_json::json!({
@@ -1474,8 +1475,8 @@ async fn test_sse_s3_header_policy_allows_encrypted_multipart() -> Result<(), Bo
         ]
     })
     .to_string();
-    admin_add_canned_policy_via(AdminTransport::Signed, url, access_key, secret_key, policy_name, &policy).await?;
-    admin_attach_user_policy_via(AdminTransport::Signed, url, access_key, secret_key, policy_name, user).await?;
+    admin_add_canned_policy_via(AdminTransport::Signed, &admin_url, access_key, secret_key, policy_name, &policy).await?;
+    admin_attach_user_policy_via(AdminTransport::Signed, &admin_url, access_key, secret_key, policy_name, user).await?;
     let writer = env.create_s3_client_with_credentials(user, secret);
 
     let plain_put = writer
