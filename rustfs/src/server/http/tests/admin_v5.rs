@@ -1250,12 +1250,6 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "UpdateModuleSwitches",
             "CreatePluginInstance",
             "UpdatePluginInstance",
-            "CreateAuditTarget",
-            "UpdateAuditTarget",
-            "DeleteAuditTarget",
-            "CreateNotificationTarget",
-            "UpdateNotificationTarget",
-            "DeleteNotificationTarget",
             "DeletePluginInstance",
             "UpdateConfigSection",
             "ResetConfigSection",
@@ -1305,6 +1299,8 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         for method in engine_methods {
             assert_eq!(methods.iter().any(|m| m == method), cfg!(feature = "bucket-engines"));
         }
+        let unique: std::collections::HashSet<_> = methods.iter().map(|method| method.as_str().unwrap()).collect();
+        assert_eq!(unique.len(), methods.len(), "duplicate discovery method");
         assert_eq!(
             methods.len(),
             expected_methods.len()
