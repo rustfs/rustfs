@@ -23,7 +23,7 @@ use http::{Method, StatusCode};
 use matchit::Params;
 use rustfs_madmin::heal_commands::DeleteResidueInspection;
 use rustfs_policy::policy::action::{Action, AdminAction};
-use rustfs_s3_types::{S3Error, S3Result, s3_error};
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
