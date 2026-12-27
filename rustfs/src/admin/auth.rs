@@ -242,7 +242,7 @@ impl SelfServiceMutation {
         .boxed()
     }
 
-    async fn check_for_iam<S: Store>(
+    pub(super) async fn check_for_iam<S: Store>(
         &self,
         iam: Arc<IamSys<S>>,
         req: &AdminRequest,

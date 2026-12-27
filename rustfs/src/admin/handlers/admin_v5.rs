@@ -126,6 +126,7 @@ use super::{
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
     scanner::reset_v5::{ResetScannerCycleV5Handler, ResetScannerUsageV5Handler},
     scanner_v5::{GetExpiryStatusV5Handler, GetScannerV5Handler, GetUsageRecoveryIntentV5Handler},
+    self_service_v5::AccountWire,
     service_accounts_v5::{GetServiceAccountV5Handler, ListServiceAccountsV5Handler},
     site_replication::member_v5::UpdateReplicationSiteV5Handler,
     site_replication::rotation_v5::RotateSiteServiceAccountV5Handler,
@@ -591,6 +592,31 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetAccountAdminStatusV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/account/mfa", AdminOperation(&GetAccountMfaV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/account:changePassword",
+        AdminOperation(&super::account::ChangeOwnPasswordHandler(AccountWire::V5)),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/account/mfa:enroll",
+        AdminOperation(&super::mfa::AccountMfaEnrollHandler(AccountWire::V5)),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/account/mfa:activate",
+        AdminOperation(&super::mfa::AccountMfaActivateHandler(AccountWire::V5)),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/account/mfa:disable",
+        AdminOperation(&super::mfa::AccountMfaDisableHandler(AccountWire::V5)),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/account/mfa:regenerateRecoveryCodes",
+        AdminOperation(&super::mfa::AccountMfaRecoveryCodesHandler(AccountWire::V5)),
+    )?;
     router.insert(
         Method::POST,
         "/rustfs/admin/v5/account:beginMfaChallenge",
@@ -1611,6 +1637,11 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetAccountUsage",
         "GetAccountAdminStatus",
         "GetAccountMfa",
+        "ChangeAccountPassword",
+        "EnrollAccountMfa",
+        "ActivateAccountMfa",
+        "DisableAccountMfa",
+        "RegenerateMfaRecoveryCodes",
         "BeginMfaChallenge",
         "CheckAccountPermissions",
         "ListUsers",

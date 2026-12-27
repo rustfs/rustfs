@@ -3131,6 +3131,31 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     ),
     deferred(
         HttpMethod::Post,
+        "/rustfs/admin/v5/account:changePassword",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/account/mfa:enroll",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/account/mfa:activate",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/account/mfa:disable",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/account/mfa:regenerateRecoveryCodes",
+        DeferredRoutePolicyReason::ContextualAuthorization,
+    ),
+    deferred(
+        HttpMethod::Post,
         "/rustfs/admin/v5/account:beginMfaChallenge",
         DeferredRoutePolicyReason::CredentialOnly,
     ),
@@ -4030,6 +4055,11 @@ mod tests {
     #[test]
     fn self_service_mutation_routes_defer_policy_to_handlers() {
         for path in [
+            "/rustfs/admin/v5/account:changePassword",
+            "/rustfs/admin/v5/account/mfa:enroll",
+            "/rustfs/admin/v5/account/mfa:activate",
+            "/rustfs/admin/v5/account/mfa:disable",
+            "/rustfs/admin/v5/account/mfa:regenerateRecoveryCodes",
             "/rustfs/admin/v3/account/password",
             "/rustfs/admin/v3/account/mfa/enroll",
             "/rustfs/admin/v3/account/mfa/activate",

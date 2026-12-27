@@ -42,6 +42,7 @@
 use super::account_audit::{
     AccountAuditContext, AccountAuditFailure, AccountAuditOperation, AccountAuditRecord, MfaMethod, emit as emit_audit,
 };
+use super::self_service_v5::{self, AccountWire};
 use super::{admin_v5::json_headers, owned_admin_json_response};
 use crate::admin::auth::{AdminRequestOrigin, SelfServiceMutation, action_credentials_from_envelope, validate_admin_request};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -84,13 +85,25 @@ pub(crate) const USER_MFA_ROUTE: &str = "/rustfs/admin/v3/user/mfa";
 
 pub fn register_mfa_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
     r.insert(Method::GET, ACCOUNT_MFA_ROUTE, AdminOperation(&AccountMfaStatusHandler {}))?;
-    r.insert(Method::POST, ACCOUNT_MFA_ENROLL_ROUTE, AdminOperation(&AccountMfaEnrollHandler {}))?;
-    r.insert(Method::POST, ACCOUNT_MFA_ACTIVATE_ROUTE, AdminOperation(&AccountMfaActivateHandler {}))?;
-    r.insert(Method::POST, ACCOUNT_MFA_DISABLE_ROUTE, AdminOperation(&AccountMfaDisableHandler {}))?;
+    r.insert(
+        Method::POST,
+        ACCOUNT_MFA_ENROLL_ROUTE,
+        AdminOperation(&AccountMfaEnrollHandler(AccountWire::Compatible)),
+    )?;
+    r.insert(
+        Method::POST,
+        ACCOUNT_MFA_ACTIVATE_ROUTE,
+        AdminOperation(&AccountMfaActivateHandler(AccountWire::Compatible)),
+    )?;
+    r.insert(
+        Method::POST,
+        ACCOUNT_MFA_DISABLE_ROUTE,
+        AdminOperation(&AccountMfaDisableHandler(AccountWire::Compatible)),
+    )?;
     r.insert(
         Method::POST,
         ACCOUNT_MFA_RECOVERY_CODES_ROUTE,
-        AdminOperation(&AccountMfaRecoveryCodesHandler {}),
+        AdminOperation(&AccountMfaRecoveryCodesHandler(AccountWire::Compatible)),
     )?;
     r.insert(Method::GET, MFA_CHALLENGE_ROUTE, AdminOperation(&MfaChallengeHandler {}))?;
     r.insert(Method::GET, USER_MFA_ROUTE, AdminOperation(&UserMfaStatusHandler {}))?;
@@ -297,7 +310,7 @@ impl EnrollmentOwner {
 }
 
 /// `POST /rustfs/admin/v3/account/mfa/enroll`
-pub struct AccountMfaEnrollHandler {}
+pub(super) struct AccountMfaEnrollHandler(pub(super) AccountWire);
 
 #[async_trait::async_trait]
 impl Operation for AccountMfaEnrollHandler {
@@ -317,15 +330,24 @@ impl Operation for AccountMfaEnrollHandler {
             .await
             .map_err(map_service_error)?
         {
-            let body =
-                read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, &path, &caller.credentials.secret_key)
+            let request: MfaDisableRequest = match self.0 {
+                AccountWire::V5 => self_service_v5::proof(&mut req).await?,
+                AccountWire::Compatible => {
+                    let body = read_compatible_admin_body(
+                        req.take_body(),
+                        MAX_ADMIN_REQUEST_BODY_SIZE,
+                        &path,
+                        &caller.credentials.secret_key,
+                    )
                     .await?;
-            let request: MfaDisableRequest = serde_json::from_slice(&body).map_err(|e| {
-                s3::error(
-                    S3ErrorCode::InvalidRequest,
-                    format!("replacing an active second factor requires a code from it and the current secret key: {e}"),
-                )
-            })?;
+                    serde_json::from_slice(&body).map_err(|e| {
+                        s3::error(
+                            S3ErrorCode::InvalidRequest,
+                            format!("replacing an active second factor requires a code from it and the current secret key: {e}"),
+                        )
+                    })?
+                }
+            };
             ensure_current_secret_key(
                 req.envelope(),
                 &caller,
@@ -338,7 +360,12 @@ impl Operation for AccountMfaEnrollHandler {
         } else {
             // First-time enrollment has no input fields, but the stream must be
             // verified before the handler persists the pending factor.
-            read_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE).await?;
+            match self.0 {
+                AccountWire::Compatible => {
+                    read_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE).await?;
+                }
+                AccountWire::V5 => self_service_v5::first_enrollment(&mut req).await?,
+            }
             None
         };
 
@@ -375,12 +402,17 @@ impl Operation for AccountMfaEnrollHandler {
             "admin mfa state"
         );
 
-        owned_admin_json_response(&path, &caller.credentials.secret_key, StatusCode::OK, &response)
+        match self.0 {
+            AccountWire::V5 => self_service_v5::enrollment(response),
+            AccountWire::Compatible => {
+                owned_admin_json_response(&path, &caller.credentials.secret_key, StatusCode::OK, &response)
+            }
+        }
     }
 }
 
 /// `POST /rustfs/admin/v3/account/mfa/activate`
-pub struct AccountMfaActivateHandler {}
+pub(super) struct AccountMfaActivateHandler(pub(super) AccountWire);
 
 #[async_trait::async_trait]
 impl Operation for AccountMfaActivateHandler {
@@ -391,11 +423,20 @@ impl Operation for AccountMfaActivateHandler {
         let owner = EnrollmentOwner::observe(&req, &store, &caller).await?;
         let path = req.uri().path().to_string();
 
-        let body =
-            read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, &path, &caller.credentials.secret_key)
+        let request: MfaCodeRequest = match self.0 {
+            AccountWire::V5 => self_service_v5::code(&mut req).await?,
+            AccountWire::Compatible => {
+                let body = read_compatible_admin_body(
+                    req.take_body(),
+                    MAX_ADMIN_REQUEST_BODY_SIZE,
+                    &path,
+                    &caller.credentials.secret_key,
+                )
                 .await?;
-        let request: MfaCodeRequest = serde_json::from_slice(&body)
-            .map_err(|e| s3::error(S3ErrorCode::InvalidRequest, format!("invalid activation request: {e}")))?;
+                serde_json::from_slice(&body)
+                    .map_err(|e| s3::error(S3ErrorCode::InvalidRequest, format!("invalid activation request: {e}")))?
+            }
+        };
 
         let _parent = EnrollmentOwner::pin(owner.as_ref(), &caller.access_key).await?;
         let response = match mfa_service::activate(store, &caller.access_key, &request.code, OffsetDateTime::now_utc()).await {
@@ -431,12 +472,17 @@ impl Operation for AccountMfaActivateHandler {
                 .with_recovery_codes_remaining(response.recovery_codes.len() as u32),
         );
 
-        owned_admin_json_response(&path, &caller.credentials.secret_key, StatusCode::OK, &response)
+        match self.0 {
+            AccountWire::V5 => self_service_v5::recovery(response),
+            AccountWire::Compatible => {
+                owned_admin_json_response(&path, &caller.credentials.secret_key, StatusCode::OK, &response)
+            }
+        }
     }
 }
 
 /// `POST /rustfs/admin/v3/account/mfa/disable`
-pub struct AccountMfaDisableHandler {}
+pub(super) struct AccountMfaDisableHandler(pub(super) AccountWire);
 
 #[async_trait::async_trait]
 impl Operation for AccountMfaDisableHandler {
@@ -446,11 +492,20 @@ impl Operation for AccountMfaDisableHandler {
         let store = store_from_req(&req)?;
         let path = req.uri().path().to_string();
 
-        let body =
-            read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, &path, &caller.credentials.secret_key)
+        let request: MfaDisableRequest = match self.0 {
+            AccountWire::V5 => self_service_v5::proof(&mut req).await?,
+            AccountWire::Compatible => {
+                let body = read_compatible_admin_body(
+                    req.take_body(),
+                    MAX_ADMIN_REQUEST_BODY_SIZE,
+                    &path,
+                    &caller.credentials.secret_key,
+                )
                 .await?;
-        let request: MfaDisableRequest = serde_json::from_slice(&body)
-            .map_err(|e| s3::error(S3ErrorCode::InvalidRequest, format!("invalid disable request: {e}")))?;
+                serde_json::from_slice(&body)
+                    .map_err(|e| s3::error(S3ErrorCode::InvalidRequest, format!("invalid disable request: {e}")))?
+            }
+        };
 
         // Step-up: the second factor alone is not enough to remove the second
         // factor. The console signs with a short-lived STS session, so a
@@ -494,12 +549,15 @@ impl Operation for AccountMfaDisableHandler {
             "admin mfa state"
         );
 
-        Ok(empty_ok())
+        match self.0 {
+            AccountWire::Compatible => Ok(empty_ok()),
+            AccountWire::V5 => owned_json_response(StatusCode::OK, &serde_json::json!({})),
+        }
     }
 }
 
 /// `POST /rustfs/admin/v3/account/mfa/recovery-codes`
-pub struct AccountMfaRecoveryCodesHandler {}
+pub(super) struct AccountMfaRecoveryCodesHandler(pub(super) AccountWire);
 
 #[async_trait::async_trait]
 impl Operation for AccountMfaRecoveryCodesHandler {
@@ -509,11 +567,20 @@ impl Operation for AccountMfaRecoveryCodesHandler {
         let store = store_from_req(&req)?;
         let path = req.uri().path().to_string();
 
-        let body =
-            read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, &path, &caller.credentials.secret_key)
+        let request: MfaCodeRequest = match self.0 {
+            AccountWire::V5 => self_service_v5::code(&mut req).await?,
+            AccountWire::Compatible => {
+                let body = read_compatible_admin_body(
+                    req.take_body(),
+                    MAX_ADMIN_REQUEST_BODY_SIZE,
+                    &path,
+                    &caller.credentials.secret_key,
+                )
                 .await?;
-        let request: MfaCodeRequest = serde_json::from_slice(&body)
-            .map_err(|e| s3::error(S3ErrorCode::InvalidRequest, format!("invalid recovery-code request: {e}")))?;
+                serde_json::from_slice(&body)
+                    .map_err(|e| s3::error(S3ErrorCode::InvalidRequest, format!("invalid recovery-code request: {e}")))?
+            }
+        };
 
         let response =
             match mfa_service::regenerate_recovery_codes(store, &caller.access_key, &request.code, OffsetDateTime::now_utc())
@@ -546,7 +613,12 @@ impl Operation for AccountMfaRecoveryCodesHandler {
             .with_recovery_codes_remaining(response.recovery_codes.len() as u32),
         );
 
-        owned_admin_json_response(&path, &caller.credentials.secret_key, StatusCode::OK, &response)
+        match self.0 {
+            AccountWire::V5 => self_service_v5::recovery(response),
+            AccountWire::Compatible => {
+                owned_admin_json_response(&path, &caller.credentials.secret_key, StatusCode::OK, &response)
+            }
+        }
     }
 }
 
@@ -1050,7 +1122,7 @@ mod tests {
                     )
                     .build();
                 assert_eq!(
-                    AccountMfaEnrollHandler {}
+                    AccountMfaEnrollHandler(AccountWire::Compatible)
                         .call(restricted_enroll_req, Params::new())
                         .await
                         .expect_err("restricted STS must not enroll parent MFA")
@@ -1085,7 +1157,7 @@ mod tests {
                         .header("x-amz-security-token", &sts.session_token)
                         .credentials(&sts.access_key, &sts.secret_key, Some(&sts.session_token))
                         .build();
-                    let (status, _, mut body) = AccountMfaEnrollHandler {}
+                    let (status, _, mut body) = AccountMfaEnrollHandler(AccountWire::Compatible)
                         .call(req, Params::new())
                         .await
                         .expect("first-time enroll should succeed")
@@ -1101,7 +1173,7 @@ mod tests {
                         .credentials(&sts.access_key, &sts.secret_key, Some(&sts.session_token))
                         .body(serde_json::to_vec(&json!({ "code": code })).expect("serialize activate"))
                         .build();
-                    let (status, _, mut body) = AccountMfaActivateHandler {}
+                    let (status, _, mut body) = AccountMfaActivateHandler(AccountWire::Compatible)
                         .call(activate_req, Params::new())
                         .await
                         .expect("activate should succeed")
@@ -1143,7 +1215,7 @@ mod tests {
                     .body(b"{}".to_vec())
                     .build();
                 assert_eq!(
-                    AccountMfaEnrollHandler {}
+                    AccountMfaEnrollHandler(AccountWire::Compatible)
                         .call(empty_reenroll, Params::new())
                         .await
                         .expect_err("re-enroll without step-up payload must fail")
@@ -1164,7 +1236,7 @@ mod tests {
                     )
                     .build();
                 assert_eq!(
-                    AccountMfaEnrollHandler {}
+                    AccountMfaEnrollHandler(AccountWire::Compatible)
                         .call(wrong_secret_reenroll, Params::new())
                         .await
                         .expect_err("re-enroll with wrong secret key must fail")
@@ -1185,7 +1257,7 @@ mod tests {
                             .expect("serialize wrong-code payload"),
                         )
                         .build();
-                    let err = AccountMfaEnrollHandler {}
+                    let err = AccountMfaEnrollHandler(AccountWire::Compatible)
                         .call(wrong_code_req, Params::new())
                         .await
                         .expect_err("wrong step-up code must fail");
@@ -1203,7 +1275,7 @@ mod tests {
                     )
                     .build();
                 assert_eq!(
-                    AccountMfaEnrollHandler {}
+                    AccountMfaEnrollHandler(AccountWire::Compatible)
                         .call(locked_req, Params::new())
                         .await
                         .expect_err("locked identity must receive SlowDown even with a valid code")
@@ -1223,7 +1295,7 @@ mod tests {
                         .expect("serialize valid re-enroll payload"),
                     )
                     .build();
-                let (status, _, mut body) = AccountMfaEnrollHandler {}
+                let (status, _, mut body) = AccountMfaEnrollHandler(AccountWire::Compatible)
                     .call(valid_reenroll, Params::new())
                     .await
                     .expect("proven re-enrollment should succeed")

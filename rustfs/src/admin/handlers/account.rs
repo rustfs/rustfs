@@ -32,6 +32,7 @@ use super::account_audit::{
 };
 use super::iam_error::iam_error_to_s3_error;
 use super::owned_admin_json_response;
+use super::self_service_v5::{self, AccountWire};
 use super::site_replication::site_replication_iam_change_hook;
 use super::supervise_admin_mutation;
 use crate::admin::auth::{
@@ -74,7 +75,11 @@ pub(crate) const ACCOUNT_PASSWORD_ROUTE: &str = "/rustfs/admin/v3/account/passwo
 
 pub fn register_account_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
     r.insert(Method::GET, ACCOUNT_INFO_ROUTE, AdminOperation(&SelfAccountInfoHandler {}))?;
-    r.insert(Method::POST, ACCOUNT_PASSWORD_ROUTE, AdminOperation(&ChangeOwnPasswordHandler {}))?;
+    r.insert(
+        Method::POST,
+        ACCOUNT_PASSWORD_ROUTE,
+        AdminOperation(&ChangeOwnPasswordHandler(AccountWire::Compatible)),
+    )?;
 
     Ok(())
 }
@@ -477,7 +482,7 @@ impl Operation for GetAccountV5Handler {
 }
 
 /// `POST /rustfs/admin/v3/account/password`
-pub struct ChangeOwnPasswordHandler {}
+pub(super) struct ChangeOwnPasswordHandler(pub(super) AccountWire);
 
 #[async_trait::async_trait]
 impl Operation for ChangeOwnPasswordHandler {
@@ -488,7 +493,10 @@ impl Operation for ChangeOwnPasswordHandler {
             .require_secret_key()
             .map_err(|_| s3::error(S3ErrorCode::AccessDenied, "the request credential carries no secret key"))?
             .to_string();
-        let caller = CallerIdentity::resolve_envelope(req.envelope()).await?;
+        let caller = match self.0 {
+            AccountWire::Compatible => CallerIdentity::resolve_envelope(req.envelope()).await?,
+            AccountWire::V5 => CallerIdentity::resolve_envelope_with_context(req.envelope()).await?,
+        };
         let audit = AccountAuditContext::from_envelope(req.envelope());
 
         if let Err(err) = caller.ensure_credential_mutation_allowed() {
@@ -505,16 +513,31 @@ impl Operation for ChangeOwnPasswordHandler {
             return Err(err);
         }
 
+        let iam_store = match self.0 {
+            AccountWire::Compatible => {
+                current_ready_iam_handle().map_err(|_| s3::error(S3ErrorCode::ServiceUnavailable, "iam unavailable"))?
+            }
+            AccountWire::V5 => ready_iam_handle_from_envelope(Some(req.envelope()))?,
+        };
         SelfServiceMutation::Password
-            .check(&req, &caller.credentials, caller.is_owner)
+            .check_for_iam(iam_store.clone(), &req, &caller.credentials, caller.is_owner)
             .await?;
 
         let path = req.uri().path().to_string();
-        let body =
-            read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, &path, &caller.credentials.secret_key)
+        let request: ChangePasswordRequest = match self.0 {
+            AccountWire::V5 => self_service_v5::password(&mut req).await?,
+            AccountWire::Compatible => {
+                let body = read_compatible_admin_body(
+                    req.take_body(),
+                    MAX_ADMIN_REQUEST_BODY_SIZE,
+                    &path,
+                    &caller.credentials.secret_key,
+                )
                 .await?;
-        let request: ChangePasswordRequest = serde_json::from_slice(&body)
-            .map_err(|e| s3::error(S3ErrorCode::InvalidRequest, format!("invalid change-password request: {e}")))?;
+                serde_json::from_slice(&body)
+                    .map_err(|e| s3::error(S3ErrorCode::InvalidRequest, format!("invalid change-password request: {e}")))?
+            }
+        };
 
         // An STS session signs with its own secret. A direct IAM request must
         // have been signed with the same password the caller is replacing.
@@ -575,9 +598,6 @@ impl Operation for ChangeOwnPasswordHandler {
         // the secret write and the session revocation must not leave the old
         // sessions alive against a rotated secret.
         let sessions_revoked = supervise_admin_mutation("change own password", async move {
-            let iam_store =
-                current_ready_iam_handle().map_err(|_| s3::error(S3ErrorCode::InternalError, "iam is not initialized"))?;
-
             let rotation = match session_credentials.as_ref() {
                 Some(session) => {
                     iam_store
@@ -635,6 +655,11 @@ impl Operation for ChangeOwnPasswordHandler {
         })
         .await?;
 
+        if self.0 == AccountWire::V5 {
+            // A successful IAM rotation also confirms session cleanup, even
+            // when the caller had no outstanding sessions.
+            return owned_json_response(StatusCode::OK, &serde_json::json!({"sessionsRevoked": true}));
+        }
         owned_admin_json_response(
             &path,
             &caller.credentials.secret_key,
@@ -931,7 +956,7 @@ mod tests {
         )
         .credentials_without_secret("account-user", None)
         .build();
-        let err = ChangeOwnPasswordHandler {}
+        let err = ChangeOwnPasswordHandler(AccountWire::Compatible)
             .call(req, Params::new())
             .await
             .expect_err("a credential without a secret key cannot rotate its password");

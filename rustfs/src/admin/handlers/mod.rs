@@ -127,6 +127,7 @@ pub(crate) mod runtime_v5;
 pub(crate) mod s3_extension;
 pub mod scanner;
 mod scanner_v5;
+mod self_service_v5;
 pub mod service_account;
 mod service_accounts_v5;
 pub mod site_replication;

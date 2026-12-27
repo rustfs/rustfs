@@ -6068,6 +6068,61 @@
         }
       }
     },
+    "/account:changePassword": {
+      "post": {
+        "operationId": "ChangeAccountPassword",
+        "description": "Change the signing user's secret after validating the current secret. Both explicit password and user-creation denials apply.",
+        "requestBody": {"required": true, "description": "Signed JSON up to 16 KiB. Never retry automatically.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ChangeAccountPasswordRequest"}}}},
+        "responses": {
+          "200": {"description": "Session invalidation and local cleanup completed.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PasswordChange"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/account/mfa:enroll": {
+      "post": {
+        "operationId": "EnrollAccountMfa",
+        "description": "Begin enrollment with an empty object. Replacing an active factor requires both the current secret and the original factor.",
+        "requestBody": {"required": true, "description": "Signed JSON up to 16 KiB. Never retry automatically.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EnrollAccountMfaRequest"}}}},
+        "responses": {
+          "200": {"description": "One-time enrollment material. Do not cache or log this response.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MfaEnrollment"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/account/mfa:activate": {
+      "post": {
+        "operationId": "ActivateAccountMfa",
+        "description": "Confirm the pending factor with a fresh TOTP. The recovery codes are returned only once.",
+        "requestBody": {"required": true, "description": "Signed JSON up to 16 KiB. Never retry automatically.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AccountMfaCodeRequest"}}}},
+        "responses": {
+          "200": {"description": "One-time recovery codes. Do not cache or log this response.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RecoveryCodes"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/account/mfa:disable": {
+      "post": {
+        "operationId": "DisableAccountMfa",
+        "description": "Disable the signing identity's active factor with its current secret and a second proof.",
+        "requestBody": {"required": true, "description": "Signed JSON up to 16 KiB. Never retry automatically.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AccountMfaProofRequest"}}}},
+        "responses": {
+          "200": {"description": "The active factor was disabled.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Empty"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/account/mfa:regenerateRecoveryCodes": {
+      "post": {
+        "operationId": "RegenerateMfaRecoveryCodes",
+        "description": "Replace all recovery codes after verifying the current factor. The new codes are returned only once.",
+        "requestBody": {"required": true, "description": "Signed JSON up to 16 KiB. Never retry automatically.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AccountMfaCodeRequest"}}}},
+        "responses": {
+          "200": {"description": "One-time recovery codes. Do not cache or log this response.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RecoveryCodes"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/account:beginMfaChallenge": {
       "post": {
         "operationId": "BeginMfaChallenge",
@@ -15592,6 +15647,44 @@
           "activatedAt": {"type": "string", "format": "date-time"},
           "remainingCodes": {"type": "integer", "minimum": 0}
         }
+      },
+      "ChangeAccountPasswordRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["currentSecretKey", "newSecretKey"],
+        "properties": {"currentSecretKey": {"type": "string", "writeOnly": true}, "newSecretKey": {"type": "string", "writeOnly": true, "description": "At least 8 UTF-8 bytes and different from the current secret."}}
+      },
+      "EnrollAccountMfaRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {"currentSecretKey": {"type": "string", "writeOnly": true}, "code": {"type": "string", "writeOnly": true}},
+        "description": "Send an empty object for initial enrollment. Both fields are required to replace an active factor.",
+        "minProperties": 0,
+        "oneOf": [{"maxProperties": 0}, {"required": ["currentSecretKey", "code"]}]
+      },
+      "AccountMfaCodeRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code"],
+        "properties": {"code": {"type": "string", "writeOnly": true}}
+      },
+      "AccountMfaProofRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["currentSecretKey", "code"],
+        "properties": {"currentSecretKey": {"type": "string", "writeOnly": true}, "code": {"type": "string", "writeOnly": true}}
+      },
+      "MfaEnrollment": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["secretBase32", "otpauthUri", "qrSvg", "algorithm", "digits", "periodSeconds", "expireTime"],
+        "properties": {"secretBase32": {"type": "string"}, "otpauthUri": {"type": "string"}, "qrSvg": {"type": "string"}, "qrUtf8": {"type": "string"}, "algorithm": {"type": "string"}, "digits": {"type": "integer"}, "periodSeconds": {"type": "integer"}, "expireTime": {"type": "string", "format": "date-time"}}
+      },
+      "RecoveryCodes": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["recoveryCodes", "generateTime"],
+        "properties": {"recoveryCodes": {"type": "array", "items": {"type": "string"}}, "generateTime": {"type": "string", "format": "date-time"}}
       },
       "MfaChallenge": {
         "oneOf": [
