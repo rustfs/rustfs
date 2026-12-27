@@ -642,6 +642,18 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::High,
     ),
     admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/kmsKeys/{key}:destroy",
+        KMS_DELETE_KEY,
+        RouteRiskLevel::Critical,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/kmsKeys/{key}:generateDataKey",
+        KMS_GENERATE_DATA_KEY,
+        RouteRiskLevel::High,
+    ),
+    admin(
         HttpMethod::Get,
         "/rustfs/admin/v5/kms/backupStatus",
         KMS_BACKUP,
@@ -3916,6 +3928,10 @@ mod tests {
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys/{key}:scheduleDeletion", KMS_DELETE_KEY);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys/{key}:cancelDeletion", KMS_DELETE_KEY);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys/{key}:rotate", KMS_ROTATE_KEY);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys/{key}:destroy", KMS_DELETE_KEY);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys/{key}:generateDataKey", KMS_GENERATE_DATA_KEY);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys/{key}:destroy", KMS_GENERATE_DATA_KEY);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys/{key}:generateDataKey", KMS_DELETE_KEY);
         assert_action(HttpMethod::Get, "/rustfs/admin/v5/kmsKeys", KMS_LIST_KEYS);
         assert_action(HttpMethod::Get, "/rustfs/admin/v5/kmsKeys/{key}", KMS_DESCRIBE_KEY);
         assert_not_action(HttpMethod::Patch, "/rustfs/admin/v5/kms/config", KMS_SERVICE_CONTROL);
@@ -3966,7 +3982,10 @@ mod tests {
 
         assert_eq!(
             critical,
-            BTreeSet::from([route_key(HttpMethod::Delete, "/rustfs/admin/v3/kms/keys/delete")]),
+            BTreeSet::from([
+                route_key(HttpMethod::Delete, "/rustfs/admin/v3/kms/keys/delete"),
+                route_key(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys/{key}:destroy")
+            ]),
             "the Critical set changed; classify the new route deliberately or restore the old one"
         );
     }

@@ -683,6 +683,54 @@ impl KmsManager {
         result
     }
 
+    pub(crate) fn supports_conditional_destruction(&self) -> bool {
+        self.allow_immediate_deletion && self.reference_checker.is_some() && self.local_backup_client().is_some()
+    }
+
+    /// The server opt-in and explicit confirmation are mandatory even when
+    /// the caller has already obtained a current pending-deletion revision.
+    pub(crate) async fn destroy_local_key(
+        &self,
+        key_id: &str,
+        expected: &[u8; 32],
+        confirmation: &str,
+        context: &OperationContext,
+    ) -> Result<Option<()>> {
+        let started = Instant::now();
+        let result = async {
+            if key_id == crate::probe::PROBE_KEY_ID || self.reference_checker.is_none() {
+                return Err(KmsError::invalid_operation("key destruction is unavailable"));
+            }
+            let client = self
+                .local_backup_client()
+                .ok_or_else(|| KmsError::unsupported_capability("non-local", "conditional key destruction"))?;
+            self.check_deletion_request(&DeleteKeyRequest {
+                key_id: key_id.to_owned(),
+                force_immediate: Some(true),
+                confirm_key_id: Some(confirmation.to_owned()),
+                ..Default::default()
+            })?;
+            let check = async {
+                tokio::time::timeout(Duration::from_secs(30), self.refuse_referenced_immediate_deletion(key_id))
+                    .await
+                    .map_err(|_| KmsError::backend_error("key references unavailable"))?
+            };
+            let result = client.destroy_if_current(key_id, expected, check).await;
+            // A failed directory sync may still have published a tombstone.
+            self.bucket_keys.invalidate();
+            self.invalidate_cached_metadata(key_id).await;
+            result
+        }
+        .await;
+        if matches!(result, Ok(None)) {
+            let conflict = Err::<(), _>(KmsError::invalid_operation("key metadata revision changed"));
+            self.audit(KmsAuditOperation::DeleteKey, context, Some(key_id), started, &conflict);
+        } else {
+            self.audit(KmsAuditOperation::DeleteKey, context, Some(key_id), started, &result);
+        }
+        result
+    }
+
     /// Conditional state changes are supported only by a Local client. Keep
     /// the same audit identity and cache invalidation as ordinary key control.
     pub(crate) async fn update_local_key_state(
@@ -1826,6 +1874,127 @@ mod tests {
         );
 
         assert_key_material_intact(&manager, &key_id, &probe).await;
+    }
+
+    #[tokio::test]
+    async fn checked_destroy_requires_pending_revision_confirmation_opt_in_and_live_references() {
+        let temp_dir = tempdir().expect("temp dir");
+        let manager = deletion_manager(&temp_dir, true)
+            .await
+            .with_deletion_reference_checker(Some(Arc::new(StaticReferences(Vec::new()))));
+        let ctx = OperationContext::internal();
+        let key = create_named_key(&manager, "conditional-destroy").await;
+        let active = manager.observe_key_with_context(&key, &ctx).await.expect("active").revision;
+        assert!(matches!(
+            manager.destroy_local_key(&key, &active, &key, &ctx).await,
+            Err(KmsError::InvalidOperation { .. })
+        ));
+        schedule_deletion(&manager, &key).await;
+        let pending = manager.observe_key_with_context(&key, &ctx).await.expect("pending").revision;
+        assert_ne!(active, pending);
+        assert!(
+            manager
+                .destroy_local_key(&key, &active, &key, &ctx)
+                .await
+                .expect("stale")
+                .is_none()
+        );
+        assert!(matches!(
+            manager.destroy_local_key(&key, &pending, "conditional-destroy ", &ctx).await,
+            Err(KmsError::InvalidOperation { .. })
+        ));
+        let missing_checker = manager.clone().with_deletion_reference_checker(None);
+        let mut closed = manager.clone();
+        closed.allow_immediate_deletion = false;
+        for blocked in [closed, missing_checker] {
+            assert!(!blocked.supports_conditional_destruction());
+            assert!(matches!(
+                blocked.destroy_local_key(&key, &pending, &key, &ctx).await,
+                Err(KmsError::InvalidOperation { .. })
+            ));
+        }
+        for blocked in [
+            manager.clone().with_default_key_id(key.clone()),
+            manager
+                .clone()
+                .with_deletion_reference_checker(Some(Arc::new(StaticReferences(vec!["bucket:managed".into()])))),
+        ] {
+            assert!(matches!(
+                blocked.destroy_local_key(&key, &pending, &key, &ctx).await,
+                Err(KmsError::KeyStillReferenced { .. })
+            ));
+        }
+        assert_eq!(
+            manager
+                .observe_key_with_context(&key, &ctx)
+                .await
+                .expect("still pending")
+                .revision,
+            pending
+        );
+        manager
+            .cancel_key_deletion(CancelKeyDeletionRequest { key_id: key.clone() })
+            .await
+            .expect("legacy cancellation");
+        assert!(
+            manager
+                .destroy_local_key(&key, &pending, &key, &ctx)
+                .await
+                .expect("cancelled generation")
+                .is_none()
+        );
+        assert_eq!(
+            manager
+                .observe_key_with_context(&key, &ctx)
+                .await
+                .expect("active")
+                .metadata
+                .key_state,
+            KeyState::Enabled
+        );
+    }
+
+    #[tokio::test]
+    async fn checked_destroy_removes_only_one_pending_generation_and_invalidates_cache() {
+        let temp_dir = tempdir().expect("temp dir");
+        let manager = deletion_manager(&temp_dir, true)
+            .await
+            .with_deletion_reference_checker(Some(Arc::new(StaticReferences(Vec::new()))));
+        assert!(manager.supports_conditional_destruction());
+        let ctx = OperationContext::internal();
+        let key = create_named_key(&manager, "single-pending-generation").await;
+        schedule_deletion(&manager, &key).await;
+        let pending = manager.observe_key_with_context(&key, &ctx).await.expect("pending").revision;
+        let first = manager.destroy_local_key(&key, &pending, &key, &ctx);
+        let second = manager.destroy_local_key(&key, &pending, &key, &ctx);
+        let (first, second) = tokio::join!(first, second);
+        assert!(matches!(
+            (first, second),
+            (Ok(Some(())), Err(KmsError::KeyNotFound { .. })) | (Err(KmsError::KeyNotFound { .. }), Ok(Some(())))
+        ));
+        assert!(matches!(
+            manager.observe_key_with_context(&key, &ctx).await,
+            Err(KmsError::KeyNotFound { .. })
+        ));
+        let replacement = create_named_key(&manager, &key).await;
+        assert_eq!(replacement, key);
+        schedule_deletion(&manager, &key).await;
+        assert!(
+            manager
+                .destroy_local_key(&key, &pending, &key, &ctx)
+                .await
+                .expect("old generation")
+                .is_none()
+        );
+        assert_eq!(
+            manager
+                .observe_key_with_context(&key, &ctx)
+                .await
+                .expect("replacement")
+                .metadata
+                .key_state,
+            KeyState::PendingDeletion
+        );
     }
 
     /// The refusal is the only thing the checker adds: a fully authorized

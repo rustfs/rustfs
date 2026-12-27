@@ -275,6 +275,11 @@ impl ObjectEncryptionService {
         self.kms_manager.generate_data_key(request).await
     }
 
+    /// Whether this running instance can enforce the irreversible deletion gates.
+    pub fn supports_conditional_destruction(&self) -> bool {
+        self.kms_manager.supports_conditional_destruction()
+    }
+
     /// Get the default key ID
     ///
     /// # Returns

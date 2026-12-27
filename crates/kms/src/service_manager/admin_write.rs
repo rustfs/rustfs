@@ -137,6 +137,22 @@ impl KmsAdminWriteGuard<'_> {
             .await
     }
 
+    /// Keep reconfiguration and default-key changes out of the checked
+    /// destruction, including the final check of bucket references.
+    pub async fn destroy_local_key(
+        &mut self,
+        key_id: &str,
+        expected: &[u8; 32],
+        confirmation: &str,
+        context: &OperationContext,
+    ) -> Result<Option<()>> {
+        let state = self.owner.state.load_full();
+        running(&state)?
+            .manager
+            .destroy_local_key(key_id, expected, confirmation, context)
+            .await
+    }
+
     /// Rotate the observed key generation on the still-running provider.
     /// There is no fallback to an unconditional rotation.
     pub async fn rotate_if_current(

@@ -452,6 +452,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::POST, "/v5/kmsKeys/{key}:scheduleDeletion"),
         admin_route(Method::POST, "/v5/kmsKeys/{key}:cancelDeletion"),
         admin_route(Method::POST, "/v5/kmsKeys/{key}:rotate"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:destroy"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:generateDataKey"),
         admin_route(Method::GET, "/v5/kms/backupStatus"),
         admin_route(Method::GET, "/v5/tlsCertificate"),
         admin_route(Method::GET, "/v5/gatewayKeyInventory"),
@@ -1659,6 +1661,7 @@ fn conditional_kms_key_writes_require_a_live_revision_route() {
         ("ScheduleKmsKeyDeletion", Method::POST, ":scheduleDeletion"),
         ("CancelKmsKeyDeletion", Method::POST, ":cancelDeletion"),
         ("RotateKmsKey", Method::POST, ":rotate"),
+        ("DestroyKmsKey", Method::POST, ":destroy"),
     ];
     for disabled in [
         "GetKmsKey",
@@ -1671,6 +1674,8 @@ fn conditional_kms_key_writes_require_a_live_revision_route() {
         "ScheduleKmsKeyDeletion",
         "CancelKmsKeyDeletion",
         "RotateKmsKey",
+        "DestroyKmsKey",
+        "GenerateDataKey",
         "GetOperation",
     ] {
         let mut router = registered_admin_router();
@@ -1682,6 +1687,11 @@ fn conditional_kms_key_writes_require_a_live_revision_route() {
                 disabled != "GetKmsKey" && disabled != *name && !(disabled == "GetOperation" && *name == "RotateKmsKey")
             );
         }
+        assert_eq!(
+            router.contains_compatible_route(Method::POST, &format!("{key}:generateDataKey")),
+            disabled != "GenerateDataKey"
+        );
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/generate-data-key"));
         assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/tag"));
         assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/untag"));
         assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/enable"));

@@ -5907,6 +5907,44 @@
           }
         }
       },
+      "/kmsKeys/{key}:destroy": {
+        "post": {
+          "operationId": "DestroyKmsKey",
+          "description": "Irreversible removal using kms:DeleteKey. Only on a single node with running Local, GetKmsKey, server opt-in, and a matching persisted configuration. Confirm the raw key ID and the exact pending-deletion etag. The service default and bucket settings are checked again; historical object envelopes are not scanned. Never retry automatically; read the key after an uncertain result.",
+          "parameters": [{"name": "key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DestroyKmsKeyRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "The exact pending key has been permanently removed.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Empty"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kmsKeys/{key}:generateDataKey": {
+        "post": {
+          "operationId": "GenerateDataKey",
+          "description": "Generate one data key with kms:GenerateDataKey. Single-node Local, Static, Vault KV2 and Vault Transit only. Programmatic use only. Do not cache, log or retry. No operation or receipt is created, and a lost response cannot be recovered.",
+          "parameters": [{"name": "key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GenerateDataKeyRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "One-time data key; only the authenticated caller receives the plaintext.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DataKey"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/kmsKeys": {
         "get": {
           "operationId": "ListKmsKeys",
@@ -15132,6 +15170,34 @@
           "properties": {
             "key": {"type": "string", "minLength": 1, "maxLength": 2048, "description": "Raw key ID, not a URI path. No control characters, blank IDs or dot segments. Maximum 2048 UTF-8 bytes."},
             "requestId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}
+          }
+        },
+        "DestroyKmsKeyRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["etag", "confirmKeyId"],
+          "properties": {
+            "etag": {"type": "string", "pattern": "^\"[0-9a-f]{64}\"$"},
+            "confirmKeyId": {"type": "string", "minLength": 1, "maxLength": 2048}
+          }
+        },
+        "GenerateDataKeyRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["keySpec"],
+          "properties": {
+            "keySpec": {"type": "string", "enum": ["AES_256", "AES_128", "CHACHA20"]},
+            "encryptionContext": {"type": "object", "additionalProperties": {"type": "string"}}
+          }
+        },
+        "DataKey": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["keyId", "plaintextKey", "ciphertextBlob"],
+          "properties": {
+            "keyId": {"type": "string", "description": "Identifier returned by the generating backend."},
+            "plaintextKey": {"type": "string", "contentEncoding": "base64", "description": "One-time plaintext. Never log or persist this field."},
+            "ciphertextBlob": {"type": "string", "contentEncoding": "base64"}
           }
         },
         "ChangeKmsKeyStateRequest": {

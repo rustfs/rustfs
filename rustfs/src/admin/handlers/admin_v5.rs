@@ -75,7 +75,7 @@ use super::{
     kms_v5::{
         CreateKmsKeyV5Handler, GetKmsBackupStatusV5Handler, GetKmsConfigV5Handler, GetKmsKeyV5Handler, GetKmsStatusV5Handler,
         GetKmsV5Handler, KeyLifecycleV5Handler, KmsMetadataV5Handler, KmsServiceV5Handler, ListKmsKeysV5Handler,
-        RotateKmsKeyV5Handler, UpdateKmsConfigV5Handler,
+        OneShotKmsV5Handler, RotateKmsKeyV5Handler, UpdateKmsConfigV5Handler,
     },
     kv_overview::GetKvOverviewV5Handler,
     kv_verify_v5::VerifyKvEntryReadV5Handler,
@@ -1120,6 +1120,16 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&RotateKmsKeyV5Handler),
     )?;
     router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kmsKeys/{key}:destroy",
+        AdminOperation(&OneShotKmsV5Handler::Destroy),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kmsKeys/{key}:generateDataKey",
+        AdminOperation(&OneShotKmsV5Handler::GenerateDataKey),
+    )?;
+    router.insert(
         Method::GET,
         "/rustfs/admin/v5/kms/backupStatus",
         AdminOperation(&GetKmsBackupStatusV5Handler),
@@ -1851,6 +1861,8 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "ScheduleKmsKeyDeletion",
         "CancelKmsKeyDeletion",
         "RotateKmsKey",
+        "DestroyKmsKey",
+        "GenerateDataKey",
         "GetKmsBackupStatus",
         "GetGatewayKeyInventory",
         "GetTlsCertificate",
@@ -2080,7 +2092,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         .filter(|name| *name != "CreateHealJob" || !disabled.iter().any(|method| method == "GetHealJob"))
         .filter(|name| *name != "UpdateKmsConfig" || !disabled.iter().any(|method| method == "GetKmsConfig"))
         .filter(|name| {
-            !(is_conditional_kms_key_write(name) || *name == "RotateKmsKey")
+            !(is_conditional_kms_key_write(name) || matches!(*name, "RotateKmsKey" | "DestroyKmsKey"))
                 || !disabled.iter().any(|method| method == "GetKmsKey")
         })
         .filter(|name| {
@@ -2277,6 +2289,7 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
         if !super::kms_v5::rotation_available(req) {
             methods.retain(|method| *method != "RotateKmsKey");
         }
+        super::kms_v5::retain_one_shot_methods(req, &mut methods);
         if !super::groups_v5::can_delete_group(store) {
             methods.retain(|method| *method != "DeleteGroup");
         }
@@ -2295,6 +2308,8 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                         | "ScheduleKmsKeyDeletion"
                         | "CancelKmsKeyDeletion"
                         | "RotateKmsKey"
+                        | "DestroyKmsKey"
+                        | "GenerateDataKey"
                         | "StartKms"
                         | "StopKms"
                         | "ReloadKms"
@@ -2544,6 +2559,19 @@ mod tests {
             );
             assert_eq!(local_methods(&["GetOperation".into()]).contains(&method), method != "ReloadKms");
             assert!(local_methods(&["GetKmsConfig".into()]).contains(&method));
+        }
+    }
+
+    #[test]
+    fn one_shot_kms_operations_never_need_job_routes_or_other_key_mutations() {
+        for name in ["DestroyKmsKey", "GenerateDataKey"] {
+            assert!(local_methods(&[]).contains(&name));
+            for disabled in ["GetOperation", "ListKmsKeys", "ScheduleKmsKeyDeletion", "UpdateKmsKey"] {
+                assert!(local_methods(&[disabled.into()]).contains(&name));
+            }
+            assert_eq!(local_methods(&["GetKmsKey".into()]).contains(&name), name == "GenerateDataKey");
+            assert!(!local_methods(&[name.into()]).contains(&name));
+            assert!(!cluster_methods(&[]).contains(&name));
         }
     }
 

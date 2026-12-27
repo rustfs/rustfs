@@ -1078,6 +1078,7 @@ impl<T> S3Router<T> {
             ("GetKmsKey", "ScheduleKmsKeyDeletion"),
             ("GetKmsKey", "CancelKmsKeyDeletion"),
             ("GetKmsKey", "RotateKmsKey"),
+            ("GetKmsKey", "DestroyKmsKey"),
             ("GetOperation", "RotateKmsKey"),
             ("GetKms", "StopKms"),
             ("GetKms", "ReloadKms"),

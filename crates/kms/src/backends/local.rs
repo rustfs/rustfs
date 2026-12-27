@@ -1385,7 +1385,11 @@ impl LocalKmsClient {
     async fn load_master_key(&self, key_id: &str) -> Result<MasterKeyInfo> {
         let (stored_key, _key_material) = self.decode_stored_key(key_id).await?;
 
-        Ok(MasterKeyInfo {
+        Ok(Self::master_info(stored_key))
+    }
+
+    fn master_info(stored_key: StoredMasterKey) -> MasterKeyInfo {
+        MasterKeyInfo {
             key_id: stored_key.key_id,
             version: stored_key.version,
             algorithm: stored_key.algorithm,
@@ -1397,7 +1401,7 @@ impl LocalKmsClient {
             rotated_at: stored_key.rotated_at,
             created_by: stored_key.created_by,
             deletion_date: stored_key.deletion_date,
-        })
+        }
     }
 
     /// Save a master key to disk, durably replacing any existing file
@@ -1854,6 +1858,43 @@ impl LocalKmsClient {
         Ok(())
     }
 
+    /// Compare against the exact pending record and check live dependencies
+    /// before touching it. Legacy schedule/cancel use this same write lock.
+    pub(crate) async fn destroy_if_current(
+        &self,
+        key_id: &str,
+        expected: &[u8; 32],
+        check_references: impl Future<Output = Result<()>>,
+    ) -> Result<Option<()>> {
+        let _write_guard = self.lock_key_for_write(key_id).await;
+        let (stored, material) = self.decode_stored_key(key_id).await?;
+        let material = Zeroizing::new(material);
+        let key = Self::master_info(stored);
+        if local_key_metadata(key.clone()).revision()? != *expected {
+            return Ok(None);
+        }
+        if key.status != KeyStatus::PendingDeletion || key.deletion_date.is_none() {
+            return Err(destruction_requires_pending_deletion(key_id));
+        }
+        check_references.await?;
+        self.tombstone_and_remove(&key, Some(&material)).await?;
+        Ok(Some(()))
+    }
+
+    /// A crash after the durable tombstone must never leave a usable key.
+    /// Only legacy removal permits an already undecodable record.
+    async fn tombstone_and_remove(&self, key: &MasterKeyInfo, material: Option<&[u8]>) -> Result<()> {
+        if let Some(material) = material {
+            let mut tombstone = key.clone();
+            tombstone.status = KeyStatus::Deleted;
+            tombstone.deletion_date = Some(ZonedDateTime::now());
+            self.save_master_key(&tombstone, material).await?;
+        }
+        durable_file::remove_durably(self.master_key_path(&key.key_id)?)
+            .await
+            .map_err(|e| KmsError::internal_error(format!("Failed to delete key file: {e}")))
+    }
+
     /// Compare and apply a state change under the same lock used by legacy
     /// writers. A stale revision cannot even authorize an idempotent change.
     pub(crate) async fn update_key_state(
@@ -2179,26 +2220,18 @@ impl KmsBackend for LocalKmsBackend {
                 return Err(destruction_requires_pending_deletion(key_id));
             }
 
-            // Tombstone first: mark the record Deleted before removing the
-            // file, so a crash between the two steps leaves a key that is
-            // already unusable and whose removal can simply be re-run.
-            match self.client.decode_stored_key(key_id).await {
-                Ok((_stored, key_material)) => {
-                    let mut tombstone = master_key.clone();
-                    tombstone.status = KeyStatus::Deleted;
-                    tombstone.deletion_date = Some(ZonedDateTime::now());
-                    self.client.save_master_key(&tombstone, &key_material).await?;
-                }
+            let material = match self.client.decode_stored_key(key_id).await {
+                Ok((_stored, key_material)) => Some(Zeroizing::new(key_material)),
                 Err(error) => {
                     // A record whose material can no longer be decoded cannot be
                     // re-encrypted into a tombstone; proceed with the removal.
                     warn!(key_id, %error, "skipping tombstone for undecodable key record");
+                    None
                 }
-            }
-            let key_path = self.client.master_key_path(key_id)?;
-            durable_file::remove_durably(key_path)
-                .await
-                .map_err(|e| KmsError::internal_error(format!("Failed to delete key file: {e}")))?;
+            };
+            self.client
+                .tombstone_and_remove(&master_key, material.as_ref().map(|value| value.as_slice()))
+                .await?;
 
             debug!(key_id, "Local KMS key deleted immediately");
 
