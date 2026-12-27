@@ -192,8 +192,16 @@ async fn create(req: &mut AdminRequest) -> S3Result<AdminResponse> {
 impl Operation for PluginDelegationV5Handler {
     async fn call(&self, mut req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
         match self {
-            Self::Create if req.method() == Method::POST && req.uri().path() == COLLECTION => create(&mut req).await,
-            Self::Get if req.method() == Method::GET => {
+            Self::Create => {
+                if req.method() != Method::POST || req.uri().path() != COLLECTION {
+                    return Err(s3_error!(MethodNotAllowed));
+                }
+                create(&mut req).await
+            }
+            Self::Get => {
+                if req.method() != Method::GET {
+                    return Err(s3_error!(MethodNotAllowed));
+                }
                 let (iam, user) = owner(&req, AdminAction::GetPluginDelegationAction).await?;
                 if req.uri().query().is_some() || !req.body_is_known_empty() {
                     return Err(s3_error!(InvalidArgument));
@@ -205,7 +213,10 @@ impl Operation for PluginDelegationV5Handler {
                     .map_err(storage_error)?;
                 response(&delegation_view(&record)?)
             }
-            Self::Revoke if req.method() == Method::POST => {
+            Self::Revoke => {
+                if req.method() != Method::POST {
+                    return Err(s3_error!(MethodNotAllowed));
+                }
                 let (iam, user) = owner(&req, AdminAction::RevokePluginDelegationAction).await?;
                 let body: Revoke = read_json_body(&mut req).await?;
                 let id = delegation_id(req.uri().path(), ":revoke")?;
@@ -222,7 +233,6 @@ impl Operation for PluginDelegationV5Handler {
                 }
                 response(&empty)
             }
-            _ => Err(s3_error!(MethodNotAllowed)),
         }
     }
 }
