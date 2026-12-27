@@ -2870,7 +2870,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                             reason = "leader_lock_transient_error",
                             "Replication resync leader lock acquisition failed transiently; will retry"
                         );
-                        return Err(EcstoreError::other(format!("failed to acquire load_resync leader lock: {err}")));
+                        return Err(EcstoreError::Lock(err));
                     }
                 };
 
@@ -2967,10 +2967,9 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
         Box::pin(async move {
             let remaining = self.load_resync_buckets(buckets, cancellation_token).await?;
             if !remaining.is_empty() {
-                return Err(EcstoreError::other(format!(
-                    "replication resync metadata load deferred for {} bucket(s): {}",
-                    remaining.len(),
-                    remaining.join(",")
+                return Err(EcstoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "replication resync metadata load deferred",
                 )));
             }
             Ok(())
