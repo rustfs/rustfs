@@ -23,6 +23,8 @@
 //! backing infrastructure (replayable raw console lines, cross-node object
 //! speedtest harness).
 
+pub(super) mod locks_v5;
+
 use crate::admin::auth::authorize_admin_envelope;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
