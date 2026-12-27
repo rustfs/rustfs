@@ -8712,17 +8712,10 @@ impl Operation for SRPeerBucketOpsHandler {
                     )
                     .await
                     .map_err(ApiError::from)?;
-                let expected_incarnation_id = metadata_sys::capture_bucket_metadata_incarnation(&bucket)
-                    .await
-                    .map_err(ApiError::from)?;
-                metadata_sys::update_if_incarnation(
-                    &bucket,
-                    BUCKET_VERSIONING_CONFIG,
-                    bucket_versioning_xml()?,
-                    expected_incarnation_id,
-                )
-                .await
-                .map_err(ApiError::from)?;
+                // Repairs and retries send this for a bucket that exists. Leave its versioning config
+                // alone if it is enabled: a rewrite would drop the excluded prefixes and, stamped
+                // with this site's clock, win over the source's own config.
+                ensure_site_replication_bucket_versioning(&bucket).await?;
                 reload_bucket_metadata_on_peers(&bucket, "site_replication_make_bucket", false).await;
             }
             "configure-replication" => {
