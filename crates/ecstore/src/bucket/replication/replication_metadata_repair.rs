@@ -20,8 +20,9 @@ use super::replication_metadata_boundary::{BucketMetadata, ReplicationMetadataSt
 use super::replication_resyncer::{head_object_not_found, replica_identity};
 use super::replication_storage_boundary::{ObjectInfo, ObjectOperations as _, ObjectOptions, ReplicationObjectStore};
 use super::replication_tagging_boundary::ReplicationTagFilter;
-use super::replication_target_boundary::{ReplicaEvidence, ReplicaTagRepairError, ReplicationTargetStore, TargetClient};
-use crate::bucket::target::BucketTarget;
+use super::replication_target_boundary::{
+    BucketTarget, ReplicaEvidence, ReplicaTagRepairError, ReplicationTargetStore, TargetClient,
+};
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use futures::future::BoxFuture;
 use rustfs_gateway_types::cors_tagging::PersistedTag;
