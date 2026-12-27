@@ -7,7 +7,7 @@
 | 阶段 | 处理边界 | 现有实现 | 决策 |
 |---|---|---|---|
 | P0 | 从一块远程盘观察一次对象版本 | [ReadVersionService](../../crates/protos/src/node.proto) 提供可选的双向流，默认关闭 | 仅为 ReadVersion 引入双向流。保留单次 RPC 与请求合并。分别取得小对象 GET、PUT 的基线，独立判断是否满足推广条件 |
-| P1 | 普通 RenameData 发布，每块盘独立报告结果 | [RenameDataBatch](../../crates/protos/src/node.proto) 接收一个请求，流式返回多个结果 | 可信基线显示批量提交仍有明显派发开销，且逐操作写入安全契约通过评审后，再实施双向写入 |
+| P1 | 普通 RenameData 发布，每块盘独立报告结果 | [RenameDataBatch](../../crates/protos/src/node.proto) 接收一个请求，流式返回多个结果 | 双向写入默认关闭，按逐操作安全边界和端到端收益评估是否推广 |
 | P2 | 外部分片的范围读和文件写 | [InternodeDataTransport](../../crates/ecstore/src/cluster/rpc/internode_data_transport.rs) 默认使用 TCP/HTTP。[节点服务](../../rustfs/src/storage/rpc/node_service.rs) 对 ReadAt、WriteStream 返回未实现 | 先测量真实外部分片字节和时间成本，再决定是否需要新后端。证据不足时保留 HTTP |
 
 本文按存储操作划分阶段。[早期 gRPC 调优手册](../operations/internode-grpc-benchmark-runbook.md)的同名预设用于传输参数、通道隔离及编码优化，不能启用双向写入或文件传输。
@@ -81,9 +81,15 @@ Ready 后优先处理入站回复。若发送端先关闭，停止准入，尚�
 
 各读取传输复用同一磁盘读取、响应验证与类型化错误处理。仅由现有元数据汇总逻辑决定仲裁、缺失、最新版本及提前停止。保留位腐校验、内联重建、命名空间锁和修复决策。排队超限或取消无法证明磁盘故障或对象不存在。所有阶段均保持既有条带宽度、各存储类校验数、存储格式和持久化屏障。初始化、重启、重载和扩容均遵守[纠删码约束](erasure-coding.md)。
 
-## P1 RenameData 双向协议提案
+## P1 RenameData 实验性双向协议
 
-现有[重命名计划和结果汇总](../../crates/ecstore/src/set_disk/core/io_primitives.rs)按对端聚合一次操作中同源、同目标的合格槽位。[远程客户端](../../crates/ecstore/src/cluster/rpc/remote_disk.rs)每组发起一次调用，可提前收到逐盘结果。拟议的双向流还要在一条长连接会话中承载多次独立操作。现有批量开关不提供这一能力。
+现有[重命名计划和结果汇总](../../crates/ecstore/src/set_disk/core/io_primitives.rs)按对端聚合一次操作中同源、同目标的合格槽位。[远程客户端](../../crates/ecstore/src/cluster/rpc/remote_disk.rs)每组发起一次调用，可提前收到逐盘结果。实验性的 [RenameDataStream](../../crates/ecstore/src/cluster/rpc/rename_stream.rs) 可在同一条流中交错处理不同 PUT。保留批量开关并在参与节点上设置 `RUSTFS_EXPERIMENTAL_RENAME_DATA_STREAM=true` 后重启，仅对具备资格的前台 TLS 批次生效。超出帧预算的批次沿用原路径。
+
+[接收端](../../rustfs/src/storage/rpc/node_service/rename_stream.rs) 在 ID 0 的就绪帧中返回本次会话的 UUID。每次提交有递增的批次 ID，每个结果携带对应批次及原盘位索引。等待窗口受原派发期限约束。已发送后取消等待者仍保留配额，直到所有结果返回或会话终止。缺失结果按原协调器的不确定提交规则处理。
+
+实验会话仅在启用连接隔离且流级、连接级接收窗口都与控制连接一致时，复用现有批量连接池。其他情况继续使用控制连接。每个对端仍只建立一个认证会话。先取得对端和进程配额，再分配序号、并行签名，最后按原有截止时间等待顺序交接。取消可留下序号空洞，只有队首请求通过原有派发检查后才能交接。
+
+收到第一个有效盘位时，读循环释放未决表锁，再尝试轮询一次批次任务持有的同一结果处理过程。批次任务继续负责期限和剩余结果，未决表中的弱引用不会延长已取消任务的寿命。两条执行路径共用原有盘位校验、准入记账和归并逻辑。结果缺失仍按不确定提交处理。
 
 沿用 `ordinary_rename_batch_eligible` 作为客户端准入边界，接收端独立执行等价限制。分段上传、绑定对象代际的发布、删除标记、扫描租约、配额围栏和原生池元数据 CAS 均保留专用路径。对端不能借普通批次执行受保护操作。保留命名空间所有权、原始派发期限、磁盘准入及[持久化屏障](durability-barriers.md)。
 

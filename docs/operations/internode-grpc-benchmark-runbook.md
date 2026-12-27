@@ -100,6 +100,28 @@ Verify `RUSTFS_OBS_METRICS_EXPORT_ENABLED=true` and that the Collector exports t
 
 ### Slow synchronous rename slots
 
+With detailed PUT metrics enabled, `set_disk_rename_batch_rpc_open` measures a successful `RenameDataBatch` call from invoking the Tonic client through receipt of the response stream. Look for the stage in the local PUT summary or the `rustfs_s3_put_object_stage_duration_ms` histogram. One batch contributes one observation regardless of its width. Routing, admission and canonical body preparation precede this interval. The existing `client_stream_to_first` starts after it. A peer can start disk work before returning headers, so the opening time may include server work. Check fallback, missing results and quarantined slots separately. An opened stream counts neither as a completed write nor as a quorum vote.
+
+For the opt-in bidirectional route, `set_disk_rename_stream_submit` includes session acquisition, bounded window admission and local handoff. Here `client_stream_to_first` includes transport time after handoff. Compare the sum of opening or submission, first response and last response for matched groups. A smaller submission time alone cannot quantify savings. Keep the disk sync policy, endpoint layout and batch eligibility fixed, and check per-slot dispatch and outcome counters alongside S3 success.
+
+For the bidirectional path, use the following detailed PUT stages to locate delays. Each name below has the prefix `set_disk_rename_stream_`. Keep clocks local to each process. The stages overlap existing intervals, so adding them to the group total would double-count work.
+
+| Stage | Recorded interval |
+|---|---|
+| `credit_wait` | Successful submission's peer window and process permit acquisition, in that order |
+| `peer_wait` | Peer batch-window acquisition, included in `credit_wait` |
+| `process_wait` | Process-wide permit acquisition after peer admission, included in `credit_wait` |
+| `order_wait` | Time from completing the proof until the sender can hand off its frame in sequence |
+| `order_held` | Exclusive turn through pending registration, handoff and signalling the next sender |
+| `sign` | Session-bound batch digest, nonce generation and both proofs, computed before waiting for publication order |
+| `send_queue` | Sender handoff until Tonic pulls the frame for encoding, including any downstream backpressure |
+| `dispatch_queue` | Verified batch task submission until the runtime starts polling the disk task |
+| `first_ready` | First disk completion until the reply stream takes it from the batch queue |
+
+Compare each change separately against a warm session at the same concurrency, encoded batch size and sampling rate. Keep the peer window at 32 outside controlled experiments. Check lock time alongside signing time and compare the two permit waits before attributing a queue increase to the peer. Only successfully handed-off frames contribute sender timing samples.
+
+A Tonic poll can precede a socket write. A rising wire-queue time may include scheduling, buffering or flow control. Inspect it alongside admission counters, server timings, quorum latency and per-success CPU. Capture peer losses and timeouts separately because interrupted groups can have fewer timing samples.
+
 For a diagnostic run, enable `RUSTFS_OBS_PUT_STAGE_METRICS_ENABLED=true` with the local stage summary or metrics export. Add `rustfs_ecstore::rename_slot_diag=trace` to the log filter. A completed unary slot in the synchronous fanout emits `set_disk_rename_slot_slow` when its total time from fanout setup reaches 50 ms.
 
 Group slots by `fanout_id` and use `trace_id` to join the request trace when available. The configured pool, set, and disk indices identify the endpoint. `fanout_slot` is the position after shuffling. `before_disk_call_us` covers fanout setup, scheduling, and slot preparation. `disk_call_us` covers the local disk call or the coordinator's remote call, including remote execution. Consult peer timing and per-connection transport evidence to resolve a slow remote call.
@@ -307,4 +329,4 @@ For queue pressure compare `node_wait`, `queue_wait`, `queue_admitted` and `busy
 
 Start with four nodes and four drives each. Measure random and hot GET, PUT and mixed traffic at 4 KiB, 32 KiB, 128 KiB and 1 MiB, concurrency 1, 16, 64 and 128. Include concurrency 256 for small objects and 4 MiB and 16 MiB controls. Capture inline hits, fanout, queue wait, stream requests, cancellations, fallback, disk read, rename and quorum times, CPU per success, memory, errors, throughput and p99 including control calls. Check versioned, encrypted, range and external-body reads, slow drives, reconnect, TLS rotation and shutdown separately from steady state.
 
-Qualify repeated baselines before A1/B1/B2/A2 and A1/C1/C2/A2. Discard attribution if A2 throughput differs from A1 by more than 5% or maintenance or resource isolation changes. For promotion seek at least 10% higher 32 KiB GET throughput at high concurrency, target 5% lower CPU per success, and reject more than 3% regression in GET p99, low-concurrency latency, PUT or large-object throughput. Require no new errors, control-plane starvation, integrity failures or unbounded resource growth. Compare directly against batching before considering a default change.
+Record repeated baselines before A1/B1/B2/A2 and A1/C1/C2/A2. If a drift check fails, complete the remaining scheduled windows on the same configuration, retain every sample and report the failed gate. Investigate after the run, then make changes in a separate comparison. Integrity failures, lost resource isolation and exhausted budgets remain stop conditions. Discard attribution if A2 throughput differs from A1 by more than 5% or maintenance or resource isolation changes. For promotion seek at least 10% higher 32 KiB GET throughput at high concurrency, target 5% lower CPU per success, and reject more than 3% regression in GET p99, low-concurrency latency, PUT or large-object throughput. Require no new errors, control-plane starvation, integrity failures or unbounded resource growth. Compare directly against batching before considering a default change.
