@@ -22,7 +22,7 @@ Those scenarios still need cluster-specific setup and should be verified manuall
 ## Prerequisites
 
 - `mc` installed and configured with an alias that points to the cluster's S3 endpoint
-- `awscurl` for RustFS management requests
+- curl with `--aws-sigv4` support for RustFS management requests
 - A disposable cluster with at least two pools
 - A pool cmdline string that matches the admin API input, for example:
   `http://server{5...8}/disk{1...4}`

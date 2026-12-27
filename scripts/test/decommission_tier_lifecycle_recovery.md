@@ -32,7 +32,7 @@ after this manual flow is stable.
 
 - Docker with Compose support.
 - `mc` configured or available on `PATH`.
-- `awscurl` and Python 3 available on `PATH`.
+- `awscurl` for tier and lifecycle requests, curl with `--aws-sigv4` for pool operations, and Python 3 available on `PATH`.
 - The local RustFS image used by `docker-compose.decommission.yml`.
 
 If the RustFS image is not present, build it first:
