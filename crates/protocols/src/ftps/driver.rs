@@ -21,6 +21,7 @@ use rustfs_gateway_types::dto::*;
 use rustfs_gateway_types::{BucketName, ObjectKey, OpaqueString};
 use rustfs_utils::MaskedAccessKey;
 use rustfs_utils::path;
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -452,104 +453,102 @@ where
         let (bucket, prefix) = parse_s3_path(&path_str)
             .map_err(|e| Error::new(ErrorKind::PermanentFileNotAvailable, format!("{}: {}", "Invalid path", e)))?;
 
-        let prefix_with_slash = prefix.clone().map(|p| if p.ends_with('/') { p } else { format!("{}/", p) });
-
-        let list_input = ListObjectsV2Input::builder()
-            .bucket(BucketName::new(bucket.clone()).map_err(|e| {
+        let prefix = prefix
+            .map(|p| if p.ends_with('/') { p } else { format!("{p}/") })
+            .unwrap_or_default();
+        let mut list_input = ListObjectsV2Input::builder()
+            .bucket(BucketName::new(bucket).map_err(|e| {
                 Error::new(ErrorKind::PermanentFileNotAvailable, format!("Failed to build ListObjectsV2Input: {e}"))
             })?)
-            .prefix(prefix_with_slash.clone().unwrap_or_default())
+            .prefix(prefix.clone())
             .delimiter("/".to_string())
             .build();
 
-        self.storage
-            .authorize_list_objects(session_context, &list_input)
-            .await
-            .map_err(|_| Error::new(ErrorKind::PermanentFileNotAvailable, "Access denied"))?;
+        let mut fileinfos = Vec::new();
+        let mut seen_tokens = HashSet::new();
+        loop {
+            self.storage
+                .authorize_list_objects(session_context, &list_input)
+                .await
+                .map_err(|_| Error::new(ErrorKind::PermanentFileNotAvailable, "Access denied"))?;
 
-        match self.storage.list_objects_v2(session_context, list_input).await {
-            Ok(output) => {
-                let mut fileinfos = Vec::new();
+            let output = self
+                .storage
+                .list_objects_v2(session_context, list_input.clone())
+                .await
+                .map_err(|e| {
+                    error!(
+                        event = EVENT_FTPS_LIST_FAILED,
+                        component = LOG_COMPONENT_PROTOCOLS,
+                        subsystem = LOG_SUBSYSTEM_FTPS_DRIVER,
+                        result = "failed",
+                        bucket = %list_input.bucket.as_str(),
+                        "ftps list failed"
+                    );
+                    Error::new(ErrorKind::PermanentFileNotAvailable, format!("List failed: {e}"))
+                })?;
 
-                // Add files (objects)
-                for obj in output.contents {
-                    let key = obj.key;
-                    // Filter: only show files directly in current directory
-                    // Skip files in subdirectories (they should be accessed via cd)
-                    let should_show = match prefix_with_slash.as_deref() {
-                        None => {
-                            // Root directory: only show files without "/"
-                            !key.as_str().contains('/')
-                        }
-                        Some(prefix_with_slash) => {
-                            // Subdirectory: show files starting with prefix, excluding the
-                            // directory's own marker object (MKD creates one)
-                            key.as_str().starts_with(prefix_with_slash) && key.as_str() != prefix_with_slash
-                        }
-                    };
-
-                    if !should_show {
-                        continue;
-                    }
-
-                    let filename = PathBuf::from(key.as_str())
-                        .file_name()
-                        .ok_or_else(|| Error::new(ErrorKind::PermanentFileNotAvailable, format!("Invalid filename: {key:?}")))
-                        .map(PathBuf::from)?;
-
-                    let size = obj.size.max(0) as u64;
-                    let modified = time::OffsetDateTime::from_unix_timestamp(obj.last_modified.secs())
-                        .ok()
-                        .and_then(|value| value.replace_nanosecond(obj.last_modified.subsec_nanos()).ok())
-                        .map(std::time::SystemTime::from);
-
-                    let metadata = FtpsMetadata {
-                        size,
-                        modified,
-                        is_dir: false,
-                    };
-                    fileinfos.push(Fileinfo {
-                        path: filename,
-                        metadata,
-                    });
+            for obj in output.contents {
+                let Some(name) = obj.key.as_str().strip_prefix(&prefix) else {
+                    continue;
+                };
+                // Exclude the directory's own marker and descendants of its children.
+                if name.is_empty() || name.contains('/') {
+                    continue;
                 }
+                let filename = Path::new(name)
+                    .file_name()
+                    .ok_or_else(|| Error::new(ErrorKind::PermanentFileNotAvailable, format!("Invalid filename: {:?}", obj.key)))
+                    .map(PathBuf::from)?;
 
-                // Add directories (common prefixes)
-                for prefix in output.common_prefixes {
-                    let prefix_str = prefix.prefix;
-                    let dir_name = PathBuf::from(prefix_str.trim_end_matches('/'))
-                        .file_name()
-                        .ok_or_else(|| {
-                            Error::new(ErrorKind::PermanentFileNotAvailable, format!("Invalid directory: {prefix_str}"))
-                        })
-                        .map(PathBuf::from)?;
+                let size = obj.size.max(0) as u64;
+                let modified = time::OffsetDateTime::from_unix_timestamp(obj.last_modified.secs())
+                    .ok()
+                    .and_then(|value| value.replace_nanosecond(obj.last_modified.subsec_nanos()).ok())
+                    .map(std::time::SystemTime::from);
 
-                    let metadata = FtpsMetadata {
-                        size: 0,
-                        modified: Some(std::time::SystemTime::now()),
-                        is_dir: true,
-                    };
-
-                    fileinfos.push(Fileinfo {
-                        path: dir_name,
-                        metadata,
-                    });
-                }
-
-                Ok(fileinfos)
+                let metadata = FtpsMetadata {
+                    size,
+                    modified,
+                    is_dir: false,
+                };
+                fileinfos.push(Fileinfo {
+                    path: filename,
+                    metadata,
+                });
             }
-            Err(e) => {
-                error!(
-                    event = EVENT_FTPS_LIST_FAILED,
-                    component = LOG_COMPONENT_PROTOCOLS,
-                    subsystem = LOG_SUBSYSTEM_FTPS_DRIVER,
-                    path = %path_str,
-                    bucket = %prefix_with_slash.unwrap_or_default(),
-                    error = %e,
-                    "ftps list failed"
-                );
-                Err(Error::new(ErrorKind::PermanentFileNotAvailable, format!("{}: {}", "List failed", e)))
+
+            // Add directories (common prefixes)
+            for prefix in output.common_prefixes {
+                let prefix_str = prefix.prefix;
+                let dir_name = Path::new(prefix_str.trim_end_matches('/'))
+                    .file_name()
+                    .ok_or_else(|| Error::new(ErrorKind::PermanentFileNotAvailable, format!("Invalid directory: {prefix_str}")))
+                    .map(PathBuf::from)?;
+
+                let metadata = FtpsMetadata {
+                    size: 0,
+                    modified: Some(std::time::SystemTime::now()),
+                    is_dir: true,
+                };
+
+                fileinfos.push(Fileinfo {
+                    path: dir_name,
+                    metadata,
+                });
             }
+
+            if !output.is_truncated {
+                return Ok(fileinfos);
+            }
+            let token = output
+                .next_continuation_token
+                .filter(|token| !token.as_str().is_empty())
+                .ok_or_else(|| Error::new(ErrorKind::PermanentFileNotAvailable, "Missing listing cursor"))?;
+            if !seen_tokens.insert(token.clone()) {
+                return Err(Error::new(ErrorKind::PermanentFileNotAvailable, "Repeated listing cursor"));
+            }
+            list_input.continuation_token = Some(token);
         }
     }
 
@@ -1195,12 +1194,32 @@ mod tests {
     use super::parse_s3_path;
     use rustfs_utils::path;
 
+    fn first_listing_page() -> rustfs_gateway_types::dto::ListObjectsV2Output {
+        use rustfs_gateway_types::ObjectKey;
+        use rustfs_gateway_types::dto::{ListObjectsV2Output, Object};
+
+        ListObjectsV2Output {
+            contents: ["private/", "private/file"]
+                .into_iter()
+                .map(|key| Object {
+                    key: ObjectKey::new(key.to_owned()).expect("valid listing key"),
+                    ..Default::default()
+                })
+                .collect(),
+            is_truncated: true,
+            next_continuation_token: Some("next".into()),
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
-    async fn listing_authorizes_normalized_prefix_and_delimiter() {
+    async fn listing_authorizes_each_page_and_includes_directory_only_tail() {
         use crate::common::dummy_storage::DummyBackend;
         use crate::common::gateway::with_test_auth_override;
         use crate::common::session::{Protocol, test_session};
+        use rustfs_gateway_types::dto::{CommonPrefix, ListObjectsV2Output};
         use unftp_core::storage::StorageBackend as _;
+
         let backend = DummyBackend::new();
         let driver = super::FtpsDriver::new(backend.clone());
         let user = super::super::server::FtpsUser {
@@ -1208,25 +1227,74 @@ mod tests {
             name: None,
             session_context: test_session(Protocol::Ftps),
         };
-        with_test_auth_override(
+        backend.queue_list_objects_v2_ok(first_listing_page());
+        backend.queue_list_objects_v2_ok(ListObjectsV2Output {
+            common_prefixes: vec![CommonPrefix {
+                prefix: "private/sub/".into(),
+            }],
+            ..Default::default()
+        });
+        let entries = with_test_auth_override(
             |_, bucket, prefix| bucket == "bucket" && prefix == Some("private/"),
             driver.list(&user, "/bucket/private"),
         )
         .await
         .expect("normalized prefix satisfies conditional allow");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, std::path::Path::new("file"));
+        assert!(!entries[0].metadata.is_dir);
+        assert_eq!(entries[1].path, std::path::Path::new("sub"));
+        assert!(entries[1].metadata.is_dir);
         let authorized = backend.list_authorizations();
         let executed = backend.list_objects_calls();
-        assert_eq!(authorized.len(), 1);
-        assert_eq!(executed.len(), 1);
-        assert_eq!(authorized[0].prefix.as_deref(), Some("private/"));
-        assert_eq!(authorized[0].delimiter.as_deref(), Some("/"));
-        assert_eq!(authorized[0].prefix, executed[0].prefix);
-        assert_eq!(authorized[0].delimiter, executed[0].delimiter);
-        assert_eq!(authorized[0].max_keys, executed[0].max_keys);
+        assert_eq!(authorized.len(), 2);
+        assert_eq!(executed.len(), 2);
+        assert_eq!(executed[0].continuation_token, None);
+        assert_eq!(executed[1].continuation_token, Some("next".into()));
+        for (auth, request) in authorized.iter().zip(&executed) {
+            assert_eq!(auth.continuation_token, request.continuation_token);
+            assert_eq!(auth.prefix.as_deref(), Some("private/"));
+            assert_eq!(auth.delimiter.as_deref(), Some("/"));
+            assert_eq!(auth.prefix, request.prefix);
+            assert_eq!(auth.delimiter, request.delimiter);
+            assert_eq!(auth.max_keys, request.max_keys);
+        }
         let denied =
             with_test_auth_override(|_, _, prefix| prefix != Some("private/"), driver.list(&user, "/bucket/private")).await;
         assert!(denied.is_err(), "matching prefix deny blocks LIST");
-        assert_eq!(backend.list_objects_calls().len(), 1, "denied LIST cannot reach storage");
+        assert_eq!(backend.list_objects_calls().len(), 2, "denied LIST cannot reach storage");
+    }
+
+    #[tokio::test]
+    async fn listing_rejects_incomplete_results() {
+        use crate::common::dummy_storage::{DummyBackend, DummyError};
+        use crate::common::gateway::with_test_auth_override;
+        use crate::common::session::{Protocol, test_session};
+        use unftp_core::storage::StorageBackend as _;
+
+        let user = super::super::server::FtpsUser {
+            username: "protocol-user".into(),
+            name: None,
+            session_context: test_session(Protocol::Ftps),
+        };
+        for tail in [
+            Err(DummyError::Injected("second page failed".into())),
+            Ok(first_listing_page()),
+            Ok(rustfs_gateway_types::dto::ListObjectsV2Output {
+                is_truncated: true,
+                ..Default::default()
+            }),
+        ] {
+            let backend = DummyBackend::new();
+            backend.queue_list_objects_v2_ok(first_listing_page());
+            match tail {
+                Ok(page) => backend.queue_list_objects_v2_ok(page),
+                Err(error) => backend.queue_list_objects_v2_err(error),
+            }
+            let driver = super::FtpsDriver::new(backend);
+            let result = with_test_auth_override(|_, _, _| true, driver.list(&user, "/bucket/private")).await;
+            assert!(result.is_err(), "a failed page or stalled cursor must fail the entire listing");
+        }
     }
 
     /// GHSA-g3vq-vv42-f647: MKD creates a bucket, so it must clear the
