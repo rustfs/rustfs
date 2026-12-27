@@ -1337,6 +1337,31 @@ def check_fuzz_targets(root: Path) -> list[str]:
     if missing_paths:
         errors.append(f"fuzz path coverage missing direct dependency paths: {', '.join(missing_paths)}")
 
+    git_deps = {
+        name: (dep.get("git"), dep.get("rev"))
+        for name, dep in manifest.get("dependencies", {}).items()
+        if isinstance(dep, dict) and isinstance(dep.get("git"), str)
+    }
+    if git_deps:
+        workspace_manifest_path = root / "Cargo.toml"
+        if not workspace_manifest_path.is_file():
+            errors.append("Cargo.toml: missing workspace manifest to verify fuzz/Cargo.toml git pins")
+        else:
+            workspace_manifest = tomllib.loads(workspace_manifest_path.read_text())
+            ws_revs_by_git: dict[str, set[str]] = {}
+            for dep in workspace_manifest.get("workspace", {}).get("dependencies", {}).values():
+                if isinstance(dep, dict) and isinstance(dep.get("git"), str) and isinstance(dep.get("rev"), str):
+                    ws_revs_by_git.setdefault(dep["git"], set()).add(dep["rev"])
+            for dep_name, (git_url, rev) in sorted(git_deps.items()):
+                ws_revs = ws_revs_by_git.get(git_url)
+                if not isinstance(rev, str) or not rev:
+                    errors.append(f"fuzz/Cargo.toml: git dependency {dep_name!r} must pin an explicit rev")
+                elif ws_revs and (len(ws_revs) != 1 or rev not in ws_revs):
+                    errors.append(
+                        f"fuzz/Cargo.toml: git dependency {dep_name!r} rev {rev!r} does not match "
+                        f"workspace Cargo.toml pin {sorted(ws_revs)} for {git_url}"
+                    )
+
     mutants_config = root / ".config/security-rejection-mutants.toml"
     mutants_script = root / "scripts/security/check_rejection_mutants.py"
     if "rejection-mutants" in jobs:
@@ -6775,6 +6800,87 @@ class SelfTests(unittest.TestCase):
             self.assertEqual(len(errors), 2, errors)
             self.assertIn("nightly-fuzz-corpus must consume the selected target matrix", errors[0])
             self.assertIn("stage prebuilt binaries from the validated build target selection", errors[1])
+
+    def test_fuzz_git_pin_matches_workspace_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "fuzz").mkdir()
+            (root / "scripts/fuzz").mkdir(parents=True)
+            (root / ".github/workflows").mkdir(parents=True)
+            (root / "scripts/fuzz/run.sh").write_text('targets="one"\n')
+            (root / "scripts/fuzz/select_targets.py").write_text(
+                'ALL_TARGETS = ("one",)\nTARGET_PATH_RULES = {"one": ()}\n'
+            )
+            (root / ".github/workflows/fuzz.yml").write_text(
+                dedent("""\
+                    on:
+                      workflow_call:
+                    jobs:
+                      fuzz-build:
+                        strategy:
+                          matrix: ${{ fromJSON(needs.select-targets.outputs.build_matrix) }}
+                        steps:
+                          - env:
+                              FUZZ_TARGET: ${{ matrix.targets_csv }}
+                            run: BUILD_ONLY=1 ./scripts/fuzz/run.sh
+                          - name: Stage prebuilt fuzz binaries
+                            env:
+                              SELECTED_TARGETS_CSV: ${{ matrix.targets_csv }}
+                            run: |
+                              if ! [[ "$SELECTED_TARGETS_CSV" =~ ^[a-z0-9_]+(,[a-z0-9_]+)*$ ]]; then
+                                exit 1
+                              fi
+                              IFS=, read -r -a targets <<< "$SELECTED_TARGETS_CSV"
+                              for target in "${targets[@]}"; do
+                                install -Dm755 "fuzz/target/${CARGO_BUILD_TARGET}/release/${target}" "${binary_root}/${target}"
+                              done
+                      pr-fuzz-smoke:
+                        strategy:
+                          matrix:
+                            target: ${{ fromJSON(needs.select-targets.outputs.targets_json) }}
+                        steps:
+                          - env:
+                              FUZZ_TARGET: ${{ matrix.target }}
+                            run: ./scripts/fuzz/run.sh
+                      nightly-fuzz-corpus:
+                        strategy:
+                          matrix:
+                            target: ${{ fromJSON(needs.select-targets.outputs.targets_json) }}
+                        steps:
+                          - env:
+                              FUZZ_TARGET: ${{ matrix.target }}
+                            run: ./scripts/fuzz/run.sh
+                    """)
+            )
+            (root / "Cargo.toml").write_text(
+                '[workspace.dependencies]\n'
+                'rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "aaaa" }\n'
+            )
+            fuzz_manifest = root / "fuzz/Cargo.toml"
+            fuzz_manifest.write_text(
+                '[dependencies]\n'
+                'rustfs-gateway-sig = { git = "https://github.com/rustfs/gateway.git", rev = "aaaa" }\n'
+                '[[bin]]\nname = "one"\n'
+            )
+            self.assertEqual(check_fuzz_targets(root), [])
+
+            fuzz_manifest.write_text(
+                '[dependencies]\n'
+                'rustfs-gateway-sig = { git = "https://github.com/rustfs/gateway.git", rev = "bbbb" }\n'
+                '[[bin]]\nname = "one"\n'
+            )
+            errors = check_fuzz_targets(root)
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("does not match workspace Cargo.toml pin", errors[0])
+
+            fuzz_manifest.write_text(
+                '[dependencies]\n'
+                'rustfs-gateway-sig = { git = "https://github.com/rustfs/gateway.git" }\n'
+                '[[bin]]\nname = "one"\n'
+            )
+            errors = check_fuzz_targets(root)
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("must pin an explicit rev", errors[0])
 
     def test_s3_runner_rejects_unbounded_failure_locals(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

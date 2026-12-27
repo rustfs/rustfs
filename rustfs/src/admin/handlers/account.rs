@@ -58,9 +58,9 @@ use rustfs_utils::MaskedAccessKey;
 use time::OffsetDateTime;
 use tracing::{info, warn};
 
-const LOG_COMPONENT_ADMIN: &str = "admin";
-const LOG_SUBSYSTEM_ACCOUNT: &str = "account";
-const EVENT_ADMIN_ACCOUNT_STATE: &str = "admin_account_state";
+pub(super) const LOG_COMPONENT_ADMIN: &str = "admin";
+pub(super) const LOG_SUBSYSTEM_ACCOUNT: &str = "account";
+pub(super) const EVENT_ADMIN_ACCOUNT_STATE: &str = "admin_account_state";
 
 pub(crate) const ACCOUNT_INFO_ROUTE: &str = "/rustfs/admin/v3/account/info";
 pub(crate) const ACCOUNT_PASSWORD_ROUTE: &str = "/rustfs/admin/v3/account/password";

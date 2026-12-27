@@ -34,9 +34,13 @@ mod lifecycle_version_selection;
 #[cfg(feature = "core")]
 mod list_objects_v1_marker;
 #[cfg(feature = "core")]
+mod mrf_startup_replay_recovery;
+#[cfg(feature = "core")]
 mod multipart_list_parts_quorum;
 #[cfg(feature = "core")]
 mod multipool_and_admin_inputs;
+#[cfg(feature = "core")]
+mod post_policy_lifetime;
 #[cfg(feature = "s3-select")]
 mod s3_select;
 #[cfg(feature = "core")]
@@ -64,9 +68,13 @@ pub use lifecycle_version_selection::fuzz_lifecycle_version_selection;
 #[cfg(feature = "core")]
 pub use list_objects_v1_marker::fuzz_list_objects_v1_marker;
 #[cfg(feature = "core")]
+pub use mrf_startup_replay_recovery::fuzz_mrf_startup_replay_recovery;
+#[cfg(feature = "core")]
 pub use multipart_list_parts_quorum::fuzz_multipart_list_parts_quorum;
 #[cfg(feature = "core")]
 pub use multipool_and_admin_inputs::{fuzz_admin_inputs, fuzz_multipool_read_quorum};
+#[cfg(feature = "core")]
+pub use post_policy_lifetime::{fuzz_post_policy_lifetime, verify_post_policy_lifetime_boundaries};
 #[cfg(feature = "core")]
 pub use rustfs_ecstore::fuzz_exports::fuzz_delete_log_record;
 #[cfg(feature = "core")]
