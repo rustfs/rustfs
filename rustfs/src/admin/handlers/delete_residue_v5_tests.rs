@@ -186,3 +186,80 @@ proptest! {
         prop_assert!(bucket_filter(&extra).is_err());
     }
 }
+
+#[test]
+#[serial_test::serial]
+fn delete_residue_scope_follows_the_filter_and_sealed_object() {
+    use crate::admin::operation::test_support::TestRequest;
+    use crate::app::context::{AppContext, ServerContextSlot};
+    use crate::storage::storage_api::ecstore_bucket::metadata_sys::test_support::isolated_store_over_temp_disks;
+    use rustfs_iam::store::{
+        Store as _, UserType,
+        object::{IAM_CONFIG_PREFIX, ObjectStore},
+    };
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+    use rustfs_policy::policy::Policy;
+
+    crate::app::gating_test_env::run_large_stack_test("residue-scope", || async {
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        ObjectStore::new(store.clone())
+            .save_iam_config(json!({"version":1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .unwrap();
+        let iam = rustfs_iam::build_iam_sys(store.clone()).await.unwrap();
+        let user = "residue-operator";
+        let input = AddOrUpdateUserReq {
+            secret_key: Uuid::new_v4().to_string(),
+            policy: None,
+            status: AccountStatus::Enabled,
+        };
+        iam.create_user(user, &input).await.unwrap();
+        let policy = json!({"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"admin:Heal","Resource":"*"},
+            {"Effect":"Deny","Action":"admin:Heal","Resource":["arn:aws:s3:::denied-bucket/*","arn:aws:s3:::residue-assets/private/*"]}
+        ]});
+        iam.set_policy(user, Policy::parse_config(policy.to_string().as_bytes()).unwrap())
+            .await
+            .unwrap();
+        iam.policy_db_set(user, UserType::Reg, false, user).await.unwrap();
+        let slot = ServerContextSlot::new();
+        let app = Arc::new(AppContext::with_default_interfaces(
+            store,
+            iam,
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
+        ));
+        assert!(app.publish_action_credentials(rustfs_credentials::Credentials {
+            access_key: "residue-fixture-root".into(),
+            secret_key: Uuid::new_v4().to_string(),
+            status: "on".into(),
+            ..Default::default()
+        }));
+        assert!(slot.install(app));
+        let request = |method, path: &'static str| {
+            TestRequest::new(method, path)
+                .header("host", "localhost")
+                .extension(slot.clone())
+                .credentials(user, &input.secret_key, None)
+                .build()
+        };
+        let list = request(Method::GET, "/rustfs/admin/v5/deleteResidues?filter=bucket%3D%22denied-bucket%22");
+        heal_caller(&list, AdminResourceScope::bucket("")).await.unwrap();
+        let err = ListDeleteResiduesV5Handler.call(list, Params::new()).await.unwrap_err();
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+        let mut router = matchit::Router::new();
+        router.insert("/{residue}", ()).unwrap();
+        let (mut target, _) = fixture();
+        target.object = "private/item".into();
+        for (method, handler) in [
+            (Method::GET, &GetDeleteResidueV5Handler as &dyn Operation),
+            (Method::POST, &DiscardDeleteResidueV5Handler),
+        ] {
+            let req = request(method, "/rustfs/admin/v5/deleteResidues/opaque");
+            heal_caller(&req, AdminResourceScope::bucket(&target.bucket)).await.unwrap();
+            let encoded = format!("/{}", names(&req).unwrap().encode(&target).unwrap());
+            let err = handler.call(req, router.at(&encoded).unwrap().params).await.unwrap_err();
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+        }
+    });
+}

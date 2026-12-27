@@ -117,22 +117,23 @@ fn bucket_filter(filter: &str) -> S3Result<String> {
     Ok(bucket)
 }
 
-async fn authorize(req: &AdminRequest) -> S3Result<Context> {
+async fn heal_caller(req: &AdminRequest, scope: AdminResourceScope<'_>) -> S3Result<[u8; 32]> {
     let credential = authorize_admin_envelope_with_context_and_scope(
         req.envelope(),
         vec![Action::AdminAction(AdminAction::HealAdminAction)],
-        AdminResourceScope::bucket_object("", ""),
+        scope,
     )
     .await?;
+    Ok(super::operation_claims_v5::credential_digest(&credential))
+}
+
+async fn authorize(req: &AdminRequest, scope: AdminResourceScope<'_>) -> S3Result<Context> {
+    let owner = heal_caller(req, scope).await?;
     let app = app_context_from_envelope(req.envelope()).ok_or_else(unavailable)?;
     let store = app.object_store();
     recovery_identity::check(req.headers(), req.uri().query(), store.id)?;
     let pools = inventory(&app, false).await?;
-    let context = Context {
-        store,
-        pools,
-        owner: super::operation_claims_v5::credential_digest(&credential),
-    };
+    let context = Context { store, pools, owner };
     context.check(req)?;
     Ok(context)
 }
@@ -187,11 +188,16 @@ impl Context {
         Ok(buckets)
     }
 
-    async fn resolve(&self, req: &AdminRequest, id: &str) -> S3Result<(Target, usize)> {
-        let target: Target = names(req)?
-            .decode(Some(id))
-            .map_err(|_| s3_error!(InvalidArgument))?
-            .ok_or_else(|| s3_error!(InvalidArgument))?;
+    async fn visible(&self, req: &AdminRequest, scope: AdminResourceScope<'_>) -> S3Result<bool> {
+        match heal_caller(req, scope).await {
+            Ok(owner) if owner == self.owner => Ok(true),
+            Ok(_) => Err(s3_error!(AccessDenied)),
+            Err(err) if err.code() == &S3ErrorCode::AccessDenied => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn resolve(&self, target: &Target) -> S3Result<usize> {
         let pool = self
             .pools
             .names
@@ -206,7 +212,7 @@ impl Context {
         if live != Some(target.incarnation) {
             return Err(s3_error!(PreconditionFailed));
         }
-        Ok((target, pool))
+        Ok(pool)
     }
 
     async fn inspect(&self, target: &Target, pool: usize) -> S3Result<DeleteResidueInspection> {
@@ -229,6 +235,21 @@ impl Context {
 
 fn names(req: &AdminRequest) -> S3Result<PageScope> {
     PageScope::new(req, "DeleteResidue", &())
+}
+
+async fn authorize_target(req: &AdminRequest, id: Option<&str>) -> S3Result<(Context, Target)> {
+    let target = names(req).and_then(|scope| {
+        scope
+            .decode::<Target>(id)
+            .map_err(|_| s3_error!(InvalidArgument))?
+            .ok_or_else(|| s3_error!(InvalidArgument))
+    });
+    let scope = match &target {
+        Ok(target) => AdminResourceScope::bucket_object(&target.bucket, &target.object),
+        Err(_) => AdminResourceScope::bucket_object("", ""),
+    };
+    let context = authorize(req, scope).await?;
+    Ok((context, target?))
 }
 
 impl Target {
@@ -307,12 +328,20 @@ fn next_page(scope: &PageScope, position: Position, count: usize, values: Vec<Va
 #[async_trait::async_trait]
 impl Operation for ListDeleteResiduesV5Handler {
     async fn call(&self, req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let context = authorize(&req).await?;
+        let parsed = parse_query::<ListQuery>(req.uri().query()).and_then(|query| {
+            let filter = query.filter.as_deref().map(bucket_filter).transpose()?;
+            Ok((query, filter))
+        });
+        let bucket = parsed
+            .as_ref()
+            .ok()
+            .and_then(|(_, filter)| filter.as_deref())
+            .unwrap_or_default();
+        let context = authorize(&req, AdminResourceScope::bucket(bucket)).await?;
         if req.method() != Method::GET || !req.body_is_known_empty() {
             return Err(s3_error!(InvalidRequest));
         }
-        let query: ListQuery = parse_query(req.uri().query())?;
-        let filter = query.filter.as_deref().map(bucket_filter).transpose()?;
+        let (query, filter) = parsed?;
         // Each row needs an all-drive inspection. Bound both the scan and the
         // number of sequential inspections, independently of the caller's limit.
         let limit = page_size(query.page_size.as_deref())?.min(16) as u32;
@@ -322,6 +351,10 @@ impl Operation for ListDeleteResiduesV5Handler {
         let Some(bucket) = buckets.get(position.bucket) else {
             return context.response(&req, &json!({"deleteResidues":[]}));
         };
+        if filter.is_none() && !context.visible(&req, AdminResourceScope::bucket(bucket)).await? {
+            position.advance(None, 0);
+            return context.response(&req, &next_page(&scope, position, buckets.len(), Vec::new())?);
+        }
         let page = context
             .store
             .list_delete_residue_candidates(bucket, position.cursor, limit)
@@ -343,6 +376,12 @@ impl Operation for ListDeleteResiduesV5Handler {
         }
         let mut values = Vec::new();
         for (object, transactions) in candidates {
+            if !context
+                .visible(&req, AdminResourceScope::bucket_object(bucket, &object))
+                .await?
+            {
+                continue;
+            }
             let report = context
                 .store
                 .inspect_delete_residue(bucket, &object, source.pool, source.set)
@@ -375,12 +414,13 @@ impl Operation for ListDeleteResiduesV5Handler {
 #[async_trait::async_trait]
 impl Operation for GetDeleteResidueV5Handler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let context = authorize(&req).await?;
+        let id = params.get("residue");
+        let (context, target) = authorize_target(&req, id).await?;
         if req.method() != Method::GET || !req.body_is_known_empty() || req.uri().query().is_some() {
             return Err(s3_error!(InvalidRequest));
         }
-        let id = params.get("residue").ok_or_else(|| s3_error!(InvalidArgument))?;
-        let (target, pool) = context.resolve(&req, id).await?;
+        let id = id.ok_or_else(|| s3_error!(InvalidArgument))?;
+        let pool = context.resolve(&target).await?;
         let report = context.inspect(&target, pool).await?;
         context.response(&req, &target.projection(id, &report, true))
     }
@@ -389,7 +429,7 @@ impl Operation for GetDeleteResidueV5Handler {
 #[async_trait::async_trait]
 impl Operation for DiscardDeleteResidueV5Handler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let context = authorize(&req).await?;
+        let (context, target) = authorize_target(&req, params.get("residue")).await?;
         if req.method() != Method::POST || req.uri().query().is_some() {
             return Err(s3_error!(InvalidRequest));
         }
@@ -397,8 +437,7 @@ impl Operation for DiscardDeleteResidueV5Handler {
         if !valid_fingerprint(&body.expected_fingerprint) {
             return Err(s3_error!(InvalidArgument));
         }
-        let id = params.get("residue").ok_or_else(|| s3_error!(InvalidArgument))?;
-        let (target, pool) = context.resolve(&req, id).await?;
+        let pool = context.resolve(&target).await?;
         let request = Request::for_owner(
             &req,
             "DiscardDeleteResidue",
