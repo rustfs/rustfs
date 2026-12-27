@@ -185,6 +185,54 @@ fn admin_v5_targets_authorize_each_inventory_and_optional_module_even_when_empty
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_target_subscriptions_enforce_bucket_scoped_target_denies() {
+    use crate::admin::storage_api::bucket::metadata::BUCKET_NOTIFICATION_CONFIG;
+    use crate::app::storage_api::bucket::metadata_sys;
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-target-subscription-scope", || async {
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        save_admin_server_config(env.ecstore.clone(), &targets(&[("primary", "off")]))
+            .await
+            .unwrap();
+        let xml = br#"<NotificationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+            <QueueConfiguration><Id>photos</Id><Queue>arn:rustfs:sqs:us-east-1:primary:webhook</Queue>
+            <Event>s3:ObjectCreated:Put</Event></QueueConfiguration>
+        </NotificationConfiguration>"#;
+        for bucket in ["notify-hidden", "notify-visible"] {
+            env.make_bucket(bucket, false).await;
+            env.ecstore
+                .update_bucket_metadata_config(bucket, BUCKET_NOTIFICATION_CONFIG, xml.to_vec())
+                .await
+                .unwrap();
+        }
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        let statements = json!([
+            {"Effect":"Allow","Action":"admin:GetBucketTarget","Resource":"*"},
+            {"Effect":"Allow","Action":["s3:ListBucket","s3:GetBucketNotification"],"Resource":"arn:aws:s3:::notify-*"},
+            {"Effect":"Deny","Action":"admin:GetBucketTarget","Resource":"arn:aws:s3:::notify-hidden"}
+        ]);
+        iam.set_policy(READER, policy(statements)).await.unwrap();
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let path = "/rustfs/admin/v5/notificationTargets/webhook:primary/subscriptions";
+        let get = |key: &str, query: &str| answer(edge.clone(), request(path, key, query));
+
+        let owner = checked(get(ROOT, "").await, StatusCode::OK);
+        assert_eq!(owner["subscriptions"].as_array().unwrap().len(), 2);
+        assert_eq!(owner["subscriptions"][0]["bucket"], "notify-hidden");
+        let reader = checked(get(READER, "pageSize=1").await, StatusCode::OK);
+        assert_eq!(reader["subscriptions"], json!([owner["subscriptions"][1]]));
+        assert_eq!(reader["subscriptions"][0]["bucket"], "notify-visible");
+        assert!(reader.get("nextPageToken").is_none());
+        let hidden = checked(get(READER, "filter=bucket%20%3D%20%22notify-hidden%22").await, StatusCode::OK);
+        assert_eq!(hidden, json!({"subscriptions":[]}));
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_targets_redact_configuration_and_isolate_failure_without_probing() {
     crate::app::gating_test_env::run_large_stack_test("admin-v5-target-projection", || async {
         let (env, slot, _legacy) = admin_fixture().await;

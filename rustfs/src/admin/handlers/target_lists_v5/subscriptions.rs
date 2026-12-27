@@ -208,16 +208,23 @@ async fn visible_buckets(req: &AdminRequest, store: &Arc<ECStore>, filter: Optio
         return Err(unavailable());
     }
     let mut names = Vec::new();
-    for bucket in inventory.buckets {
+    'buckets: for bucket in inventory.buckets {
         if BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket.name) || filter.is_some_and(|f| !f.matches(&bucket.name))
         {
             continue;
         }
-        match access(req, &bucket.name, Action::S3Action(S3Action::ListBucketAction)).await {
-            Ok(()) => names.push(bucket.name),
-            Err(error) if error.code() == &S3ErrorCode::AccessDenied => {}
-            Err(_) => return Err(unavailable()),
+        // The admin authorizer accepts any action in one request. Require both before paging.
+        for action in [
+            Action::S3Action(S3Action::ListBucketAction),
+            Action::AdminAction(AdminAction::GetBucketTargetAction),
+        ] {
+            match access(req, &bucket.name, action).await {
+                Ok(()) => {}
+                Err(error) if error.code() == &S3ErrorCode::AccessDenied => continue 'buckets,
+                Err(_) => return Err(unavailable()),
+            }
         }
+        names.push(bucket.name);
     }
     names.sort_unstable();
     Ok(names)
