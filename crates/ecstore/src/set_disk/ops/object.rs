@@ -11357,8 +11357,8 @@ impl SetDisks {
                 insert_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TAGGING_TIMESTAMP, timestamp);
             }
         }
-        // Rotate even on equal PUTs and repeated DELETEs. Replication clocks
-        // have separate semantics and cannot distinguish all local tag edits.
+        // Rotate the revision even for identical PUT requests and repeated DELETE
+        // requests. Replication clocks cannot distinguish all local tag edits.
         insert_str(&mut fi.metadata, crate::object_api::TAG_REVISION_SUFFIX, Uuid::new_v4().to_string());
         fi.acknowledge_data_movement();
 
