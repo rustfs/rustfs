@@ -445,6 +445,48 @@ pub mod config {
             crate::config::com::read_config_preserve_empty_with_metadata_opts(api, file, opts).await
         }
 
+        /// Commit the exact configuration revision observed under this object's write guard.
+        ///
+        /// # Errors
+        /// Rejects lost locks, conflicting writes, or a missing committed generation.
+        pub async fn save_config_if_current_no_lock(
+            api: std::sync::Arc<crate::store::ECStore>,
+            file: &str,
+            data: Vec<u8>,
+            expected_etag: Option<String>,
+            guard: &crate::object_api::WriteCommitGuard,
+        ) -> crate::error::Result<uuid::Uuid> {
+            use crate::error::Error;
+            use crate::object_api::{ObjectOptions, WriteCompletion};
+            use crate::storage_api_contracts::object::HTTPPreconditions;
+            let condition = match expected_etag {
+                Some(etag) if !etag.trim().is_empty() => HTTPPreconditions {
+                    if_match: Some(etag),
+                    ..Default::default()
+                },
+                Some(_) => return Err(Error::CorruptedFormat),
+                None => HTTPPreconditions {
+                    if_none_match: Some("*".to_owned()),
+                    ..Default::default()
+                },
+            };
+            let mut options = ObjectOptions {
+                max_parity: true,
+                write_completion: WriteCompletion::TailDrained,
+                http_preconditions: Some(condition),
+                ..Default::default()
+            };
+            options.add_write_commit_guard(guard);
+            if guard.is_lock_lost() {
+                return Err(Error::other("configuration write lock was lost"));
+            }
+            let written = crate::config::com::save_config_with_opts_and_metadata(api, file, data, &options).await?;
+            if guard.is_lock_lost() {
+                return Err(Error::other("configuration write lock was lost"));
+            }
+            written.data_dir.filter(|id| !id.is_nil()).ok_or(Error::CorruptedFormat)
+        }
+
         /// Read a configuration record with a caller-supplied size limit, preserving empty records.
         ///
         /// # Errors

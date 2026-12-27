@@ -15,7 +15,7 @@
 use super::runtime_sources;
 use crate::storage_api::server::module_switch::{
     Error as StorageError, ObjectOptions, read_config, read_config_no_lock, read_config_preserve_empty_with_metadata_opts,
-    save_config_no_lock, with_config_object_read_lock, with_config_object_write_lock,
+    save_config_if_current_no_lock, save_config_no_lock, with_config_object_read_lock, with_config_object_write_lock,
 };
 use crate::storage_api::server::runtime_sources::ECStore;
 use serde::{Deserialize, Serialize};
@@ -80,6 +80,55 @@ pub(crate) struct ObservedModuleSwitches {
 }
 
 impl PersistedModuleSwitches {
+    /// Recheck the stored generation and publish only the committed change.
+    /// The runtime reconcile lock is held by the caller. Keep the same local
+    /// RMW -> object lock order as v3 writes and notifier refreshes.
+    pub(crate) async fn save_if_generation<T, F>(
+        self,
+        store: Arc<ECStore>,
+        expected: Option<uuid::Uuid>,
+        publish: F,
+    ) -> Result<(uuid::Uuid, T), StorageError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        serialize_module_switch_rmw(|| async move {
+            with_config_object_write_lock(store.clone(), MODULE_SWITCH_CONFIG_PATH.to_owned(), move |guard| async move {
+                let mut options = ObjectOptions {
+                    suppress_read_repair: true,
+                    ..Default::default()
+                };
+                options.add_write_commit_guard(&guard);
+                let (mut document, etag) =
+                    match read_config_preserve_empty_with_metadata_opts(store.clone(), MODULE_SWITCH_CONFIG_PATH, &options).await
+                    {
+                        Ok((data, info)) => {
+                            let generation = info.data_dir.filter(|id| !id.is_nil()).ok_or(StorageError::CorruptedFormat)?;
+                            if expected != Some(generation) {
+                                return Err(StorageError::PreconditionFailed);
+                            }
+                            let etag = info.etag.ok_or(StorageError::CorruptedFormat)?;
+                            let document: serde_json::Map<String, serde_json::Value> =
+                                serde_json::from_slice(&data).map_err(|_| StorageError::CorruptedFormat)?;
+                            (document, Some(etag))
+                        }
+                        Err(StorageError::ConfigNotFound) if expected.is_none() => (serde_json::Map::new(), None),
+                        Err(StorageError::ConfigNotFound) => return Err(StorageError::PreconditionFailed),
+                        Err(error) => return Err(error),
+                    };
+                document.insert("notify_enabled".into(), self.notify_enabled.into());
+                document.insert("audit_enabled".into(), self.audit_enabled.into());
+                let data = serde_json::to_vec(&document).map_err(|_| StorageError::CorruptedFormat)?;
+                let generation = save_config_if_current_no_lock(store, MODULE_SWITCH_CONFIG_PATH, data, etag, &guard).await?;
+                set_persisted_module_switches(self, true);
+                Ok((generation, publish()))
+            })
+            .await?
+        })
+        .await
+    }
+
     /// Observe this store and the published local gates without refreshing either cache.
     pub(crate) async fn observe_from(store: Arc<ECStore>) -> Result<ObservedModuleSwitches, StorageError> {
         // Use the same local-before-object lock order as a console update.
@@ -593,34 +642,97 @@ mod tests {
         set_persisted_module_switches(previous, previous_configured);
     }
 
+    async fn module_switch_test_store() -> (TempDir, CancellationToken, Arc<ECStore>) {
+        let temp_dir = TempDir::new().expect("module switch ordering temp dir");
+        let volume = temp_dir.path().join("disk");
+        tokio::fs::create_dir_all(&volume)
+            .await
+            .expect("create module switch test disk");
+        let (endpoint_pools, _) =
+            EndpointServerPools::from_volumes("127.0.0.1:29131", vec![volume.to_string_lossy().into_owned()])
+                .await
+                .expect("create module switch test endpoints");
+        let instance_ctx = new_instance_ctx();
+        init_local_disks_with_instance_ctx(&instance_ctx, endpoint_pools.clone())
+            .await
+            .expect("initialize module switch test disk");
+        let shutdown = CancellationToken::new();
+        let store = ECStore::new_with_instance_ctx(
+            "127.0.0.1:29131".parse().expect("module switch test address"),
+            endpoint_pools,
+            shutdown.clone(),
+            instance_ctx,
+        )
+        .await
+        .expect("create module switch test store");
+
+        (temp_dir, shutdown, store)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn module_switch_conditional_publish_rechecks_v3_and_competing_revisions() {
+        let previous = current_persisted_module_switches();
+        let previous_configured = persisted_module_switches_configured();
+        let (_temp_dir, shutdown, store) = module_switch_test_store().await;
+        let notify = PersistedModuleSwitches {
+            notify_enabled: true,
+            audit_enabled: false,
+        };
+        let audit = PersistedModuleSwitches {
+            notify_enabled: false,
+            audit_enabled: true,
+        };
+        let (initial, ()) = notify.save_if_generation(store.clone(), None, || ()).await.unwrap();
+        let current = PersistedModuleSwitches::observe_from(store.clone()).await.unwrap();
+        assert_eq!(current.persisted, Some((notify, initial)));
+        assert!(matches!(
+            audit.save_if_generation(store.clone(), None, || true).await,
+            Err(StorageError::PreconditionFailed)
+        ));
+
+        save_persisted_module_switches_to(store.clone(), audit, || ()).await.unwrap();
+        save_persisted_module_switches_to(store.clone(), notify, || ()).await.unwrap();
+        let (values, revision) = PersistedModuleSwitches::observe_from(store.clone())
+            .await
+            .unwrap()
+            .persisted
+            .unwrap();
+        assert_eq!(values, notify);
+        assert_ne!(revision, initial);
+        assert!(matches!(
+            audit.save_if_generation(store.clone(), Some(initial), || true).await,
+            Err(StorageError::PreconditionFailed)
+        ));
+        assert_eq!(current_persisted_module_switches(), notify);
+
+        let publishes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first = publishes.clone();
+        let second = publishes.clone();
+        let other = PersistedModuleSwitches::default();
+        let (left, right) = tokio::join!(
+            audit.save_if_generation(store.clone(), Some(revision), move || first.fetch_add(1, AtomicOrdering::SeqCst)),
+            other.save_if_generation(store.clone(), Some(revision), move || second.fetch_add(1, AtomicOrdering::SeqCst)),
+        );
+        let winner = match (left, right) {
+            (Ok((id, 0)), Err(StorageError::PreconditionFailed)) => (audit, id),
+            (Err(StorageError::PreconditionFailed), Ok((id, 0))) => (other, id),
+            _ => panic!("only one writer may commit and publish"),
+        };
+        assert_eq!(publishes.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(current_persisted_module_switches(), winner.0);
+        assert_eq!(PersistedModuleSwitches::observe_from(store).await.unwrap().persisted, Some(winner));
+        shutdown.cancel();
+        set_persisted_module_switches(previous, previous_configured);
+    }
+
     #[tokio::test]
     #[serial]
     async fn distributed_refresh_orders_old_true_before_new_false_publish() {
         temp_env::async_with_vars([(rustfs_config::ENV_NOTIFY_ENABLE, None::<&str>)], async {
             let previous = current_persisted_module_switches();
             let previous_configured = persisted_module_switches_configured();
-            let temp_dir = TempDir::new().expect("module switch ordering temp dir");
-            let volume = temp_dir.path().join("disk");
-            tokio::fs::create_dir_all(&volume)
-                .await
-                .expect("create module switch test disk");
-            let (endpoint_pools, _) =
-                EndpointServerPools::from_volumes("127.0.0.1:29131", vec![volume.to_string_lossy().into_owned()])
-                    .await
-                    .expect("create module switch test endpoints");
-            let instance_ctx = new_instance_ctx();
-            init_local_disks_with_instance_ctx(&instance_ctx, endpoint_pools.clone())
-                .await
-                .expect("initialize module switch test disk");
-            let shutdown = CancellationToken::new();
-            let store = ECStore::new_with_instance_ctx(
-                "127.0.0.1:29131".parse().expect("module switch test address"),
-                endpoint_pools,
-                shutdown.clone(),
-                instance_ctx,
-            )
-            .await
-            .expect("create module switch test store");
+            let (_temp_dir, shutdown, store) = module_switch_test_store().await;
 
             save_persisted_module_switches_to(
                 store.clone(),
