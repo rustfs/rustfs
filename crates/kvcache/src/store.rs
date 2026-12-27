@@ -816,7 +816,7 @@ impl KvStore {
         else {
             return Ok(false);
         };
-        self.append_locked(state, &mut writer, &selected.key, &[], now_ms, true)?;
+        self.append_locked(selected.drive, &mut writer, &selected.key, &[], now_ms, true)?;
         shard.remove(&selected.key);
         drop(shard);
         self.remove_live_bytes(&location);
