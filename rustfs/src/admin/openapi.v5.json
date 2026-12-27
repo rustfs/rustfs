@@ -5261,7 +5261,7 @@
       "/decommissions/{decommission}:cancel": {
         "post": {
           "operationId": "CancelDecommission",
-          "description": "Request a stop of this running or queued generation. Check ListDecommissions for the terminal state. Requires admin:Decommission, a single host with multiple pools and a signed JSON body up to 16 KiB. Reusing the same requestId replays the committed response only for an identical request from the same caller.",
+          "description": "Request a stop of this running or queued generation. Progress counters and checkpoint times do not invalidate its etag. A change of owner, state or blocking reason requires a new read. Check ListDecommissions for the terminal state. Requires admin:Decommission, a single host with multiple pools and a signed JSON body up to 16 KiB. Reusing the same requestId replays the committed response only for an identical request from the same caller.",
           "parameters": [
             {
               "name": "decommission",

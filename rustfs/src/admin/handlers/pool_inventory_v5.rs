@@ -118,7 +118,13 @@ fn decommission(deployment: Uuid, pool: &str, row: &PoolStatus) -> S3Result<Opti
         pool_state = "BLOCKED";
         progress["lastError"] = json!({"field":"decommission", "reason": reason});
     }
-    let revision = digest(&("rustfs.admin.v5.decommission-record", &name, &progress))?;
+    // Cancellation compares the durable and live rows under lock. Checkpoints
+    // can advance independently on both while the same worker is still active.
+    let revision = if reservation.released_at.is_none() {
+        digest(&("rustfs.admin.v5.decommission-control", &name, reservation.owner_nonce, state, reason))?
+    } else {
+        digest(&("rustfs.admin.v5.decommission-record", &name, &progress))?
+    };
     Ok(Some(Decommission {
         pool_state,
         value: json!({"name": name, "pools": [pool], "progress": progress, "etag": format!("\"{revision}\"")}),
@@ -366,6 +372,35 @@ mod tests {
             .unwrap()
             .generation += 1;
         assert_ne!(record.value["name"], decommission(id, "pools/a", &row).unwrap().unwrap().value["name"]);
+    }
+
+    #[test]
+    fn pool_decommission_cancel_revision_tracks_the_owner_and_state_not_checkpoints() {
+        let deployment = Uuid::from_u128(1);
+        let current = |row: &PoolStatus| decommission_value(deployment, "pools/a", row).unwrap();
+        let mut row = running_pool();
+        let running = current(&row);
+        row.last_update += time::Duration::seconds(1);
+        row.decommission.as_mut().unwrap().bytes_done = 4096;
+        let progressed = current(&row);
+        assert_eq!(progressed["etag"], running["etag"]);
+        assert_ne!(progressed["progress"]["updateTime"], running["progress"]["updateTime"]);
+        assert_eq!(progressed["progress"]["completed"], "4096");
+
+        let info = row.decommission.as_mut().unwrap();
+        info.capacity_reservation.as_mut().unwrap().owner_nonce = Uuid::from_u128(14);
+        let recovered = current(&row);
+        assert_eq!(recovered["name"], running["name"]);
+        assert_ne!(recovered["etag"], running["etag"]);
+
+        let info = row.decommission.as_mut().unwrap();
+        info.canceled = true;
+        info.capacity_reservation.as_mut().unwrap().released_at = Some(row.last_update);
+        let cancelled = current(&row);
+        assert_eq!(cancelled["progress"]["state"], "CANCELLED");
+        assert_ne!(cancelled["etag"], recovered["etag"]);
+        row.last_update += time::Duration::seconds(1);
+        assert_ne!(current(&row)["etag"], cancelled["etag"]);
     }
 
     #[test]
