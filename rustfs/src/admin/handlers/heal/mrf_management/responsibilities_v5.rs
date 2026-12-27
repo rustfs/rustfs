@@ -250,8 +250,9 @@ fn consume_page(
     }))
 }
 
-async fn list(req: AdminRequest, method: &'static str, node: Option<&str>) -> S3Result<AdminResponse> {
+async fn list(req: AdminRequest, method: &'static str, params: Option<Params<'_, '_>>) -> S3Result<AdminResponse> {
     authorize(&req, Method::GET).await?;
+    let node = params.as_ref().map(routed_node).transpose()?;
     let query: Query = parse_query(req.uri().query())?;
     let size = page_size(query.page_size.as_deref())?;
     let filter = query.filter.as_deref().map(filter_state).transpose()?;
@@ -406,7 +407,7 @@ pub(in crate::admin::handlers) struct ListNodeHealResponsibilitiesV5Handler;
 #[async_trait::async_trait]
 impl Operation for ListNodeHealResponsibilitiesV5Handler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        list(req, "ListNodeHealResponsibilities", Some(routed_node(&params)?)).await
+        list(req, "ListNodeHealResponsibilities", Some(params)).await
     }
 }
 
