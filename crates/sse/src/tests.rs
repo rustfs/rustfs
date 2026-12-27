@@ -1539,6 +1539,7 @@ fn test_strip_managed_encryption_metadata() {
     metadata.insert("x-amz-server-side-encryption".to_string(), "aws:kms".to_string());
     metadata.insert("x-amz-server-side-encryption-customer-algorithm".to_string(), "AES256".to_string());
     metadata.insert("x-amz-server-side-encryption-customer-key-md5".to_string(), "source-key-md5".to_string());
+    rustfs_utils::http::insert_str(&mut metadata, rustfs_utils::http::SUFFIX_BUCKET_KEY_INHERITED, "true".to_string());
     metadata.insert(SSEC_ORIGINAL_SIZE_HEADER.to_string(), "123".to_string());
     metadata.insert("x-rustfs-encryption-key".to_string(), "encrypted_key".to_string());
     metadata.insert(MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER.to_string(), "sealed".to_string());
@@ -1549,6 +1550,10 @@ fn test_strip_managed_encryption_metadata() {
     assert!(!metadata.contains_key("x-amz-server-side-encryption"));
     assert!(!metadata.contains_key("x-amz-server-side-encryption-customer-algorithm"));
     assert!(!metadata.contains_key("x-amz-server-side-encryption-customer-key-md5"));
+    assert!(!rustfs_utils::http::contains_key_str(
+        &metadata,
+        rustfs_utils::http::SUFFIX_BUCKET_KEY_INHERITED
+    ));
     assert!(!metadata.contains_key(SSEC_ORIGINAL_SIZE_HEADER));
     assert!(!metadata.contains_key("x-rustfs-encryption-key"));
     assert!(!metadata.contains_key(MINIO_INTERNAL_ENCRYPTION_KMS_SEALED_KEY_HEADER));

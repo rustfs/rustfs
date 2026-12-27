@@ -45,6 +45,31 @@ fn create_multipart_upload_metadata(
     metadata
 }
 
+/// Record how later multipart requests evaluate the Bucket Key condition.
+/// An explicit opt-out stores `"false"`, matching initiation. A Bucket Key
+/// inherited from the bucket encryption default keeps the stored `"true"`
+/// header for response headers, while an internal marker suppresses the
+/// condition key that initiation never sent. An omitted header with no
+/// inherited Bucket Key stays absent.
+fn record_bucket_key_condition_metadata(
+    metadata: &mut HashMap<String, String>,
+    sse_type: rustfs_sse::SSEType,
+    bucket_key_enabled: Option<bool>,
+) {
+    if sse_type != rustfs_sse::SSEType::SseKms {
+        return;
+    }
+    match bucket_key_enabled {
+        Some(false) => {
+            metadata.insert(rustfs_sse::BUCKET_KEY_HEADER.to_owned(), "false".to_owned());
+        }
+        None if rustfs_sse::stored_bucket_key_enabled(metadata) == Some(true) => {
+            insert_str(metadata, SUFFIX_BUCKET_KEY_INHERITED, "true".to_owned());
+        }
+        _ => {}
+    }
+}
+
 /// A multipart session advertises disk compression only when the staged-rollout
 /// switch (`RUSTFS_COMPRESSION_MULTIPART_ENABLED`) is on, the object key/headers
 /// qualify, AND the session is not an SSE-C ciphertext-passthrough replication
@@ -63,19 +88,6 @@ fn create_multipart_upload_metadata(
 /// Unlike single PUT there is no `MIN_DISK_COMPRESSIBLE_SIZE` floor here: the total
 /// object size is unknown at CreateMultipartUpload time, so tiny multipart objects pay
 /// the (harmless) framing overhead. This is a deliberate trade-off, not a bug.
-/// Record an explicit Bucket Key opt-out on an SSE-KMS upload so later multipart
-/// requests evaluate the same `"false"` condition value that initiation saw.
-/// An omitted header stays absent rather than being synthesized as `"false"`.
-fn record_explicit_bucket_key_disabled(
-    metadata: &mut HashMap<String, String>,
-    sse_type: rustfs_sse::SSEType,
-    bucket_key_enabled: Option<bool>,
-) {
-    if sse_type == rustfs_sse::SSEType::SseKms && bucket_key_enabled == Some(false) {
-        metadata.insert(rustfs_sse::BUCKET_KEY_HEADER.to_owned(), "false".to_owned());
-    }
-}
-
 fn should_advertise_session_compression(multipart_enabled: bool, ciphertext_passthrough: bool, disk_compressible: bool) -> bool {
     multipart_enabled && !ciphertext_passthrough && disk_compressible
 }
@@ -403,7 +415,7 @@ impl DefaultMultipartUsecase {
                     let ssekms_key_id = material.response_kms_key_id();
 
                     let mut encryption_metadata = encryption_material_to_metadata(&material)?;
-                    record_explicit_bucket_key_disabled(&mut encryption_metadata, material.sse_type, bucket_key_enabled);
+                    record_bucket_key_condition_metadata(&mut encryption_metadata, material.sse_type, bucket_key_enabled);
                     if material.key_kind == EncryptionKeyKind::Object {
                         mark_encrypted_multipart_metadata(&mut encryption_metadata);
                     }
@@ -707,17 +719,43 @@ mod tests {
     }
 
     #[test]
-    fn create_multipart_upload_records_explicit_bucket_key_disabled() {
+    fn create_multipart_upload_records_bucket_key_condition_metadata() {
         let mut metadata = HashMap::new();
-        record_explicit_bucket_key_disabled(&mut metadata, rustfs_sse::SSEType::SseKms, Some(false));
+        record_bucket_key_condition_metadata(&mut metadata, rustfs_sse::SSEType::SseKms, Some(false));
         assert_eq!(metadata.get(rustfs_sse::BUCKET_KEY_HEADER).map(String::as_str), Some("false"));
 
         let mut omitted = HashMap::new();
-        record_explicit_bucket_key_disabled(&mut omitted, rustfs_sse::SSEType::SseKms, None);
+        record_bucket_key_condition_metadata(&mut omitted, rustfs_sse::SSEType::SseKms, None);
         assert!(omitted.is_empty(), "an omitted header must stay absent");
 
+        let mut explicit_bucket_key = HashMap::from([
+            ("x-amz-server-side-encryption".to_owned(), "aws:kms".to_owned()),
+            (rustfs_sse::BUCKET_KEY_HEADER.to_owned(), "true".to_owned()),
+        ]);
+        record_bucket_key_condition_metadata(&mut explicit_bucket_key, rustfs_sse::SSEType::SseKms, Some(true));
+        assert!(
+            !rustfs_utils::http::contains_key_str(&explicit_bucket_key, SUFFIX_BUCKET_KEY_INHERITED),
+            "an explicit Bucket Key request must keep the condition value"
+        );
+
+        let mut inherited = HashMap::from([
+            ("x-amz-server-side-encryption".to_owned(), "aws:kms".to_owned()),
+            (rustfs_sse::BUCKET_KEY_HEADER.to_owned(), "true".to_owned()),
+        ]);
+        record_bucket_key_condition_metadata(&mut inherited, rustfs_sse::SSEType::SseKms, None);
+        assert_eq!(
+            rustfs_utils::http::get_str(&inherited, SUFFIX_BUCKET_KEY_INHERITED).as_deref(),
+            Some("true"),
+            "an inherited Bucket Key must be marked so later multipart conditions match initiation"
+        );
+        assert_eq!(
+            rustfs_sse::stored_bucket_key_enabled(&inherited),
+            Some(true),
+            "the stored Bucket Key marker must remain for responses and reads"
+        );
+
         let mut sse_s3 = HashMap::new();
-        record_explicit_bucket_key_disabled(&mut sse_s3, rustfs_sse::SSEType::SseS3, Some(false));
+        record_bucket_key_condition_metadata(&mut sse_s3, rustfs_sse::SSEType::SseS3, Some(false));
         assert!(sse_s3.is_empty(), "bucket-key conditions only apply to SSE-KMS");
     }
 

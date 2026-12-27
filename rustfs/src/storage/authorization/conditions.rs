@@ -681,11 +681,14 @@ pub(crate) async fn maybe_merge_object_tag_conditions<R: AuthorizationRequest + 
 /// Managed SSE headers whose values a later multipart operation evaluates from
 /// the upload created by `CreateMultipartUpload` (rustfs/rustfs#10519). An SSE-KMS
 /// bucket-key upload records `x-amz-server-side-encryption-bucket-key-enabled: true`
-/// in its metadata, so later requests evaluate that key from the upload too.
+/// in its metadata, so later requests evaluate that key from the upload too, unless
+/// the Bucket Key was inherited from the bucket default (`SUFFIX_BUCKET_KEY_INHERITED`):
+/// initiation sent no bucket-key condition key, so later requests omit it as well.
+const MULTIPART_SSE_BUCKET_KEY_HEADER: &str = "x-amz-server-side-encryption-bucket-key-enabled";
 const MULTIPART_SSE_CONDITION_HEADERS: [&str; 3] = [
     "x-amz-server-side-encryption",
     "x-amz-server-side-encryption-aws-kms-key-id",
-    "x-amz-server-side-encryption-bucket-key-enabled",
+    MULTIPART_SSE_BUCKET_KEY_HEADER,
 ];
 
 /// True when the bucket policy may evaluate a managed SSE condition key for this request.
@@ -733,7 +736,12 @@ fn multipart_sse_condition_values(metadata: &HashMap<String, String>) -> HashMap
     if metadata.contains_key("x-amz-server-side-encryption-customer-algorithm") {
         return values;
     }
+    let inherited_bucket_key =
+        rustfs_utils::http::get_str(metadata, rustfs_utils::http::SUFFIX_BUCKET_KEY_INHERITED).as_deref() == Some("true");
     for header in MULTIPART_SSE_CONDITION_HEADERS {
+        if header == MULTIPART_SSE_BUCKET_KEY_HEADER && inherited_bucket_key {
+            continue;
+        }
         if let Some(value) = metadata.get(header).filter(|value| !value.is_empty()) {
             values.insert(header.to_owned(), vec![value.clone()]);
         }
@@ -1238,6 +1246,22 @@ mod multipart_sse_tests {
             multipart_sse_condition_values(&kms_with_disabled_bucket_key).get("x-amz-server-side-encryption-bucket-key-enabled"),
             Some(&vec!["false".to_owned()]),
             "an explicit bucket-key opt-out is recorded on the upload and evaluated as false"
+        );
+        let mut inherited_bucket_key = HashMap::from([
+            ("x-amz-server-side-encryption".to_owned(), "aws:kms".to_owned()),
+            ("x-amz-server-side-encryption-aws-kms-key-id".to_owned(), "key-1".to_owned()),
+            ("x-amz-server-side-encryption-bucket-key-enabled".to_owned(), "true".to_owned()),
+        ]);
+        rustfs_utils::http::insert_str(
+            &mut inherited_bucket_key,
+            rustfs_utils::http::SUFFIX_BUCKET_KEY_INHERITED,
+            "true".to_owned(),
+        );
+        let inherited_values = multipart_sse_condition_values(&inherited_bucket_key);
+        assert_eq!(inherited_values.get("x-amz-server-side-encryption"), Some(&vec!["aws:kms".to_owned()]));
+        assert!(
+            !inherited_values.contains_key("x-amz-server-side-encryption-bucket-key-enabled"),
+            "a Bucket Key inherited from the bucket default must not add a condition key that initiation did not send"
         );
         let sse_s3 = HashMap::from([("x-amz-server-side-encryption".to_owned(), "AES256".to_owned())]);
         assert!(
