@@ -2390,6 +2390,17 @@ mod tests {
         assert!(matches!(iam.policy_with_revision(id).await, Err(Error::NoSuchPolicy)));
     }
 
+    async fn initialized_user_store() -> (tempfile::TempDir, ObjectStore) {
+        use crate::store::Store;
+
+        let (temp, store) = plugin_delegation_store().await;
+        store
+            .save_iam_config(serde_json::json!({"version": 1}), format!("{}/format.json", *super::IAM_CONFIG_PREFIX))
+            .await
+            .expect("seed IAM format config before creating service accounts");
+        (temp, store)
+    }
+
     #[tokio::test]
     #[serial]
     async fn user_creation_has_one_winner_and_rejects_cold_or_derived_collisions() {
@@ -2398,7 +2409,7 @@ mod tests {
             store::Store,
             sys::{IamSys, NewServiceAccountOpts},
         };
-        let (_temp, store) = plugin_delegation_store().await;
+        let (_temp, store) = initialized_user_store().await;
         let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
         // This independent cache predates both durable identities.
         let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
@@ -2464,7 +2475,7 @@ mod tests {
             sys::{IamSys, NewServiceAccountOpts, UserChange},
         };
         use rustfs_madmin::AccountStatus::Disabled;
-        let (_temp, store) = plugin_delegation_store().await;
+        let (_temp, store) = initialized_user_store().await;
         let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
         let id = "reset-only";
         let created = iam
@@ -2614,7 +2625,7 @@ mod tests {
         };
         use rustfs_madmin::AccountStatus::{Disabled, Enabled};
 
-        let (_temp, store) = plugin_delegation_store().await;
+        let (_temp, store) = initialized_user_store().await;
         let mut identity = plugin_delegation_identity();
         identity.sts_generation = Some([9; 16]);
         let id = identity.credentials.access_key.as_str();
