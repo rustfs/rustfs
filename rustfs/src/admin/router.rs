@@ -1055,6 +1055,16 @@ impl<T> S3Router<T> {
         {
             disabled.push("CreateObjectDeletion".into());
         }
+        // These conditional writes require their corresponding revision read.
+        // Match discovery even for a caller holding a previously read etag.
+        for (read, update) in [
+            ("GetStorageUnits", "UpdateStorageUnits"),
+            ("GetModuleSwitches", "UpdateModuleSwitches"),
+        ] {
+            if methods.iter().any(|method| method == read) {
+                disabled.push(update.into());
+            }
+        }
         if disabled.iter().any(|method| method == "ResumeBucketProvisioning") {
             disabled.push("ProvisionBucket".into());
         }

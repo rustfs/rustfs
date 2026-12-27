@@ -1500,6 +1500,26 @@ fn v5_openapi_matches_registered_methods_and_paths() {
 
 #[test]
 #[serial]
+fn settings_writes_follow_their_disabled_revision_read() {
+    let units = "/rustfs/admin/v5/storageUnits";
+    let switches = "/rustfs/admin/v5/moduleSwitches";
+    for (read, update, path, other) in [
+        ("GetStorageUnits", "UpdateStorageUnits", units, switches),
+        ("GetModuleSwitches", "UpdateModuleSwitches", switches, units),
+    ] {
+        for disabled in [read, update] {
+            let mut router = registered_admin_router();
+            router.disable_v5_methods(&[disabled.into()]).unwrap();
+            assert_eq!(router.contains_compatible_route(Method::GET, path), disabled == update);
+            assert!(!router.contains_compatible_route(Method::PATCH, path));
+            assert!(router.contains_compatible_route(Method::GET, other));
+            assert!(router.contains_compatible_route(Method::PATCH, other));
+        }
+    }
+}
+
+#[test]
+#[serial]
 fn test_admin_route_matrix_matches_registered_routes() {
     let router = registered_admin_router();
 
