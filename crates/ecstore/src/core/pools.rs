@@ -9302,6 +9302,10 @@ impl PoolMetaCasWriteOutcome {
     }
 }
 
+fn system_metadata_write_not_started(err: &Error) -> bool {
+    matches!(err, Error::Io(inner) if inner.get_ref().is_some_and(|source| source.is::<crate::set_disk::SystemMetadataWriteNotStarted>()))
+}
+
 async fn execute_pool_meta_object_cas<S>(
     pool: Arc<S>,
     object: &str,
@@ -9319,13 +9323,25 @@ where
     async move {
         let native_owner_repair = object == POOL_META_NAME && matches!(phase, "native_heal" | "prepare_cas");
         if object != POOL_META_IDENTITY_NAME && !native_owner_repair {
-            return execute_pool_meta_object_cas_once(pool, object, data, opts, fence, phase).await;
+            return execute_pool_meta_object_cas_once(pool, object, data, &opts, fence, phase).await;
         }
         // Repair only the exact payload already published by this owner. A
         // quorum read cannot discharge responsibility for a missing replica.
         let committed_payload = data;
         let mut outcome =
-            execute_pool_meta_object_cas_once(pool.clone(), object, committed_payload.clone(), opts, fence, phase).await;
+            execute_pool_meta_object_cas_once(pool.clone(), object, committed_payload.clone(), &opts, fence, phase).await;
+        // A later pool may still be reconnecting after another pool prepared.
+        // Replay only a proven pre-staging rejection, with the original CAS
+        // and transaction arm. Each dispatch rechecks the writer fence.
+        if object == POOL_META_NAME && phase == "prepare_cas" {
+            for delay_secs in [1, 2, 4] {
+                if !outcome.source.as_deref().is_some_and(system_metadata_write_not_started) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                outcome = execute_pool_meta_object_cas_once(pool.clone(), object, committed_payload.clone(), &opts, fence, phase).await;
+            }
+        }
         for delay_secs in [1, 2, 4] {
             if !outcome.source.as_deref().is_some_and(|err| {
                 matches!(err, Error::Io(inner) if inner.get_ref().is_some_and(|source| source.is::<crate::set_disk::SystemMetadataRepairRequired>()))
@@ -9357,7 +9373,7 @@ where
             .await;
             outcome = match repair_options {
                 Ok(opts) => {
-                    execute_pool_meta_object_cas_once(pool.clone(), object, committed_payload.clone(), opts, fence, phase)
+                    execute_pool_meta_object_cas_once(pool.clone(), object, committed_payload.clone(), &opts, fence, phase)
                         .await
                 }
                 Err(err) => PoolMetaCasWriteOutcome::not_dispatched(err),
@@ -9384,7 +9400,7 @@ async fn execute_pool_meta_object_cas_once<S>(
     pool: Arc<S>,
     object: &str,
     data: Vec<u8>,
-    opts: ObjectOptions,
+    opts: &ObjectOptions,
     fence: &PoolMetaPersistenceFence<'_>,
     phase: &'static str,
 ) -> PoolMetaCasWriteOutcome
@@ -9413,8 +9429,8 @@ where
             "no_lock": opts.no_lock,
         })
     });
-    let result = save_config_with_opts_and_metadata(pool, object, data, &opts).await;
-    let write_not_started = matches!(&result, Err(Error::Io(inner)) if inner.get_ref().is_some_and(|source| source.is::<crate::set_disk::SystemMetadataWriteNotStarted>()));
+    let result = save_config_with_opts_and_metadata(pool, object, data, opts).await;
+    let write_not_started = result.as_ref().is_err_and(system_metadata_write_not_started);
     let may_have_mutated = !write_not_started && !matches!(&result, Err(Error::PreconditionFailed));
     if matches!(&result, Err(Error::PreconditionFailed)) {
         record_pool_meta_stale_write_rejection(phase);
@@ -35206,11 +35222,12 @@ mod pools_tests {
             &fence,
             "identity_cas",
         );
+        let opts = ObjectOptions::default();
         let original = super::execute_pool_meta_object_cas_once(
             pool,
             POOL_META_IDENTITY_NAME,
             b"owned-identity".to_vec(),
-            ObjectOptions::default(),
+            &opts,
             &fence,
             "identity_cas",
         );
@@ -35375,6 +35392,8 @@ mod pools_tests {
         Healthy,
         Once,
         Always,
+        NotStartedOnce,
+        NotStartedAlways,
         Changed,
         Unreadable,
         TypedReadFailure,
@@ -35468,6 +35487,20 @@ mod pools_tests {
             let attempt = self.writes.fetch_add(1, Ordering::SeqCst);
             assert_eq!(opts.write_completion, crate::object_api::WriteCompletion::TailDrainedWithOwnerRepair);
             assert!(opts.max_parity && opts.no_lock);
+            if matches!(self.fault, IdentityRepairFault::NotStartedOnce | IdentityRepairFault::NotStartedAlways) {
+                assert_eq!(
+                    opts.http_preconditions
+                        .as_ref()
+                        .and_then(HTTPPreconditions::if_none_match_value),
+                    Some("*")
+                );
+                if attempt == 0 || self.fault == IdentityRepairFault::NotStartedAlways {
+                    return Err(Error::other(crate::set_disk::SystemMetadataWriteNotStarted(
+                        Error::InsufficientWriteQuorum(bucket.to_owned(), object.to_owned()),
+                    )));
+                }
+                return self.inner.put_object(bucket, object, data, opts).await;
+            }
             if attempt > 0 {
                 assert_eq!(
                     opts.http_preconditions
@@ -35600,6 +35633,45 @@ mod pools_tests {
             if fault == IdentityRepairFault::Always {
                 assert_eq!(started.elapsed(), StdDuration::from_secs(7), "repair backoff must be bounded");
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pool_meta_prepare_retries_only_unstaged_writes_after_an_earlier_prepare() {
+        let payload = b"pending-pool-meta";
+        for (fault, attempts, succeeds) in [
+            (IdentityRepairFault::NotStartedOnce, 2, true),
+            (IdentityRepairFault::NotStartedAlways, 4, false),
+        ] {
+            let state = super::PoolMetaWriteState::default();
+            let mut arm = state.arm_transaction();
+            let second = IdentityRepairStorage::new(fault);
+            for pool in [IdentityRepairStorage::new(IdentityRepairFault::Healthy), second.clone()] {
+                let result = save_pool_meta_object_cas(
+                    pool.clone(),
+                    POOL_META_NAME,
+                    payload.to_vec(),
+                    &PoolMetaCasToken::Missing,
+                    &PoolMetaPersistenceFence::OfflineRecovery,
+                    "prepare_cas",
+                    &mut arm,
+                )
+                .await;
+                if pool.fault == IdentityRepairFault::NotStartedAlways {
+                    result.expect_err("persistent quorum loss must fail");
+                    assert!(pool.inner.stored.lock().expect("metadata lock").is_none());
+                } else {
+                    result.expect("prepare should succeed once quorum is available");
+                    assert_eq!(pool.inner.stored.lock().expect("metadata lock").as_ref().expect("written").0, payload);
+                }
+            }
+            if succeeds {
+                arm.disarm();
+            }
+            drop(arm);
+            assert_eq!(state.ensure_write_safe("after prepare").is_ok(), succeeds);
+            assert_eq!(second.writes.load(Ordering::SeqCst), attempts);
+            assert_eq!(second.reads.load(Ordering::SeqCst), 0);
         }
     }
 
