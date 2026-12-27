@@ -3,7 +3,7 @@
 
 use super::{
     BucketMetadata, S3Result, edit_replication_rule, effective_role_target_arn, find_operator_rule, revision, rule_target,
-    s3_error, settings_etag_mismatch, site_replication_rule_deployment_id, target_etag, valid_id, valid_settings_etag,
+    settings_etag_mismatch, site_replication_rule_deployment_id, target_etag, valid_id, valid_settings_etag,
 };
 use crate::admin::handlers::replication::validate_remote_target_tls_settings;
 use crate::admin::storage_api::bucket::{
@@ -18,6 +18,7 @@ use rustfs_gateway_types::persistence::{
     PersistedOptionalReplicationStatus, PersistedReplicationAnd, PersistedReplicationDestination, PersistedReplicationFilter,
     PersistedReplicationRule, PersistedReplicationStatus, PersistedReplicationTag, parse_replication,
 };
+use rustfs_s3_types::s3_error;
 use serde::{Deserialize, Serialize};
 use uuid::{Uuid, Variant, Version};
 

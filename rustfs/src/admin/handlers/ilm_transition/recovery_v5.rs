@@ -12,6 +12,7 @@ use crate::admin::handlers::{
     upload_v5::request_id,
 };
 pub(in crate::admin::handlers) use abandon::AbandonRemoteCleanupV5Handler;
+use rustfs_s3_types::s3_error;
 
 pub(in crate::admin::handlers) struct ExportRecoveryRecordV5Handler;
 

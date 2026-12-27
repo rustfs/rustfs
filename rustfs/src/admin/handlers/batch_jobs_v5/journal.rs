@@ -7,6 +7,7 @@
 use super::*;
 use crate::admin::handlers::operation_claims_v5::{MAX_RECORD_BYTES, write_operation_record};
 use crate::storage::storage_api::{StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com};
+use rustfs_s3_types::s3_error;
 use serde::de::DeserializeOwned;
 
 pub(super) struct Scope {

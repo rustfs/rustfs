@@ -3,6 +3,7 @@
 
 use super::*;
 use proptest::prelude::*;
+use rustfs_s3_types::s3_error;
 
 fn body() -> Value {
     json!({"reason":"reset stale usage view","etag":format!("\"{}\"", "a".repeat(64)),"requestId":Uuid::new_v4(),"validateOnly":false})

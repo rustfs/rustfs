@@ -24,6 +24,7 @@ use crate::storage::{
         with_config_object_write_lock,
     },
 };
+use rustfs_s3_types::s3_error;
 use tokio::time::Instant;
 
 pub(in crate::admin::handlers) struct CreateInspectionArchiveV5Handler;

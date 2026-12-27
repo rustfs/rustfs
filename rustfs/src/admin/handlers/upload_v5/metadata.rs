@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 use super::*;
+use rustfs_s3_types::s3_error;
 use zeroize::Zeroizing;
 
 pub(in crate::admin::handlers) struct ArchiveUploads(Caller);

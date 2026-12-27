@@ -6,6 +6,7 @@ use crate::storage::storage_api::{
     StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_error::Error as StorageError,
     ecstore_object::WriteCompletion,
 };
+use rustfs_s3_types::s3_error;
 
 // A receipt holds at most the first public page, never the internal manifest,
 // target addresses or backend errors. Re-issue the cursor for this listener.

@@ -7,6 +7,7 @@ use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
     test_support::{isolated_store_over_temp_disks, open_store_over_temp_disks},
 };
 use proptest::prelude::*;
+use rustfs_s3_types::s3_error;
 use rustfs_site_replication::{
     SITE_REPLICATION_RETRY_QUEUE_LIMIT, SiteReplicationRetryEvent, settle_site_replication_retry_events,
 };

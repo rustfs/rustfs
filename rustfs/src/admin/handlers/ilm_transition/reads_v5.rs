@@ -4,6 +4,7 @@
 use super::jobs_v5::TierAccess;
 use super::*;
 use crate::admin::handlers::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
+use rustfs_s3_types::s3_error;
 use serde_json::{Value, json};
 
 pub(in crate::admin::handlers) struct GetTransitionJobV5Handler;

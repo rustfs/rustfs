@@ -19,6 +19,7 @@ use crate::admin::runtime_sources::AppContext;
 use crate::admin::storage_api::config::read_optional_admin_server_config;
 use crate::admin::utils::owned_json_response;
 use request::{Patch, PatchQuery, Reset};
+use rustfs_s3_types::s3_error;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};

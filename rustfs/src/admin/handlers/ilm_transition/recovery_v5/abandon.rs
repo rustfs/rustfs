@@ -13,6 +13,7 @@ use crate::storage::storage_api::{
     StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_object::WriteCommitGuard,
     with_config_object_write_lock,
 };
+use rustfs_s3_types::s3_error;
 
 pub(in crate::admin::handlers) struct AbandonRemoteCleanupV5Handler;
 

@@ -15,10 +15,11 @@
 use super::{
     AdminAction, AdminRequest, AdminResponse, Operation, Params, PeerAdminRequest, PeerConnection, PeerInfo, PeerSite, S3Result,
     SRInfo, StatusCode, current_deployment_id, current_region, owned_json_response, read_site_replication_json,
-    reject_site_replicator_on_public_admin, s3_error, site_replication_client_for, validate_site_replication_admin_request,
+    reject_site_replicator_on_public_admin, site_replication_client_for, validate_site_replication_admin_request,
 };
 use crate::admin::handlers::pagination_v5::parse_query;
 use crate::site_replication::HOST;
+use rustfs_s3_types::s3_error;
 use rustfs_site_replication::admin_endpoint::{
     EXPECTED_DEPLOYMENT_ID, SOURCE_DEPLOYMENT_ID, SiteAdminEndpoint, find_site_admin_endpoint, load_site_admin_endpoint,
     load_site_admin_endpoints, save_verified_site_admin_endpoint,

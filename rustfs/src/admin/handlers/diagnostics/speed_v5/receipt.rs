@@ -9,6 +9,7 @@ use crate::admin::handlers::{
 use crate::storage::storage_api::{
     StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_error::Error as StorageError,
 };
+use rustfs_s3_types::s3_error;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};

@@ -6,7 +6,7 @@
 use super::{
     AdminAction, AdminRequest, AdminResponse, CancellationToken, Deserialize, Duration, Method, NETWORK_PROBE_ADMISSION,
     NETWORK_PROBE_MAX_BYTES, NETWORK_PROBE_MAX_DURATION, Operation, Params, S3Error, S3Result, Serialize, StatusCode,
-    owned_json_response, s3_error,
+    owned_json_response,
 };
 use crate::admin::handlers::{
     admin_v5::{deployment_methods, read_json_body_with_validated_query},
@@ -22,6 +22,7 @@ use crate::storage::helper::spawn_detached_mutation_owner;
 use crate::storage::storage_api::{
     ECStore, ecstore_object::WriteCommitGuard, ecstore_rpc::NetworkPeerProbeClient, with_config_object_write_lock,
 };
+use rustfs_s3_types::s3_error;
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::{SemaphorePermit, oneshot};

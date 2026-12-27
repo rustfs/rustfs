@@ -6,6 +6,7 @@ use crate::admin::handlers::{
     groups_v5::batch::parse_operation, operation_cancel_v5::parse_target, operation_claims_v5::CancelTarget,
 };
 use proptest::prelude::*;
+use rustfs_s3_types::s3_error;
 use serde_json::{Value, json};
 
 fn tag() -> String {

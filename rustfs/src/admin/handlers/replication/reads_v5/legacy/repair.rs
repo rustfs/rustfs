@@ -24,6 +24,7 @@ use crate::storage::storage_api::{
 };
 use receipt::{Key, Receipt};
 pub(in crate::admin::handlers) use receipt::{list_ids, visible};
+use rustfs_s3_types::s3_error;
 use time::OffsetDateTime;
 
 pub(crate) struct RepairLegacyReplicaMetadataV5Handler;

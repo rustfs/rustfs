@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use rustfs_s3_types::s3_error;
 use serde_json::{Value, json};
 
 #[tokio::test]

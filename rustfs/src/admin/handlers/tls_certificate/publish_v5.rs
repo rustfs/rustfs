@@ -24,6 +24,7 @@ use crate::storage::{
         ecstore_error::Error as StorageError, ecstore_object::WriteCommitGuard, with_config_object_write_lock,
     },
 };
+use rustfs_s3_types::s3_error;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

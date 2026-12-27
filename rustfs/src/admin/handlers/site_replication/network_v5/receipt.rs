@@ -6,6 +6,7 @@ use crate::admin::handlers::operation_claims_v5::{
     MAX_RECORD_BYTES, TERMINAL_RETENTION, caller_digest, list_operation_ids, write_operation_record,
 };
 use crate::storage::storage_api::{StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com};
+use rustfs_s3_types::s3_error;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

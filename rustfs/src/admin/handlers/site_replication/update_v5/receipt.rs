@@ -6,6 +6,7 @@ use crate::storage::storage_api::{
     StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_error::Error as StorageError,
     ecstore_object::WriteCompletion,
 };
+use rustfs_s3_types::s3_error;
 
 const MAX_BYTES: usize = 1024 * 1024;
 

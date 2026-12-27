@@ -20,6 +20,7 @@ use crate::admin::handlers::upload_v5::{request_id, request_id_reused};
 use crate::admin::runtime_sources::app_context_from_envelope;
 use crate::admin::storage_api::bucket::{metadata_sys::BucketSettingsSnapshot, utils::check_valid_bucket_name_strict};
 use crate::storage::storage_api::{StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com};
+use rustfs_s3_types::s3_error;
 
 const BODY_LIMIT: usize = 16 * 1024;
 

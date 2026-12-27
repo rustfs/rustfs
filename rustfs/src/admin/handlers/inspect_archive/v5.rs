@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::storage::storage_api::ECStore;
+use rustfs_s3_types::s3_error;
 use time::OffsetDateTime;
 use uuid::Uuid;
 

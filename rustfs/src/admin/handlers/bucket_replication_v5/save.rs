@@ -9,8 +9,8 @@ use super::{
     Params, READ_RULES, S3Error, S3Result, StatusCode, StorageError, WRITE_RULES, acquire_site_removal_read_admission,
     app_context_from_envelope, authenticate_settings_request, authorize_admin, authorize_bucket_setting_read,
     authorize_bucket_setting_write, iam_access, lock_bucket_targets_metadata, notify_bucket_metadata_reload_with_context,
-    owned_json_response, prepare_replication_config_edit, read_json_body, s3_error, site_replication_bucket_meta_hook,
-    sr_bucket_meta_item, valid_bucket,
+    owned_json_response, prepare_replication_config_edit, read_json_body, site_replication_bucket_meta_hook, sr_bucket_meta_item,
+    valid_bucket,
 };
 use crate::admin::handlers::operation_claims_v5::{
     Admission, OperationBinding, OperationReceipt, SitePropagation, SitePropagationOutcome, caller_digest, claim_attempt_path,
@@ -24,7 +24,7 @@ use crate::admin::storage_api::bucket::target_sys::BucketTargetSys;
 use crate::storage::storage_api::ecstore_bucket::metadata_sys::ReplicationRuleRequest;
 use crate::storage::storage_api::{ECStore, ecstore_object::WriteCommitGuard, with_config_object_write_lock};
 use rustfs_policy::policy::action::Action;
-use rustfs_s3_types::S3ErrorCode;
+use rustfs_s3_types::{S3ErrorCode, s3_error};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use url::Host;

@@ -6,6 +6,7 @@ use crate::admin::handlers::operation_claims_v5::{TERMINAL_RETENTION, list_opera
 use crate::storage::storage_api::{
     StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_object::WriteCompletion,
 };
+use rustfs_s3_types::s3_error;
 
 // Update receipts contain the public projection of a configuration, which can
 // include a legacy CA bundle. Never store the update body or source credentials.

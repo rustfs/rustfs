@@ -4,6 +4,7 @@
 use super::super::{PeerInfo, adopt_add_commit_state};
 use super::*;
 use proptest::prelude::*;
+use rustfs_s3_types::s3_error;
 
 fn input_site(name: &str) -> Value {
     json!({"displayName":name,"s3Endpoint":format!("https://{name}.invalid"),"adminEndpoint":format!("https://admin-{name}.invalid"),

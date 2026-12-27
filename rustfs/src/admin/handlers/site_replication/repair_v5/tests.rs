@@ -3,6 +3,7 @@
 
 use super::*;
 use proptest::prelude::*;
+use rustfs_s3_types::s3_error;
 use rustfs_site_replication::{SiteReplicationRepairFamilyStatus, SiteReplicationRepairSiteStatus};
 
 fn prepare(value: Value) -> S3Result<SiteRepairSelection> {

@@ -16,6 +16,7 @@ use crate::admin::storage_api::bucket::{
 };
 use rustfs_config::{MAX_BUCKET_METADATA_IMPORT_EXPANDED_SIZE, MAX_BUCKET_METADATA_IMPORT_MEMBER_SIZE};
 use rustfs_gateway_types::persistence::PersistedVersioningConfiguration;
+use rustfs_s3_types::s3_error;
 use std::{
     collections::HashSet,
     io::{Cursor, Write},

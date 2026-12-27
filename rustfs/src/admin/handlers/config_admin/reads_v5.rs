@@ -17,6 +17,7 @@ use crate::admin::runtime_sources::AppContext;
 use crate::admin::service::config::is_dynamic_config_subsystem;
 use crate::admin::storage_api::config::{init_admin_config_defaults, read_optional_admin_server_config};
 use crate::admin::utils::owned_json_response;
+use rustfs_s3_types::s3_error;
 use rustfs_utils::crypto::{HmacSha256, KeyInit, Mac};
 use std::collections::BTreeMap;
 use std::sync::Arc;

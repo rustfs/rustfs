@@ -4,6 +4,7 @@
 use super::*;
 use crate::admin::handlers::kms_dynamic::load_kms_config_from_store;
 use receipt::{Outcome, Receipt};
+use rustfs_s3_types::s3_error;
 
 const EMPTY: &str = "RESTORE_INTO_EMPTY_TARGET";
 

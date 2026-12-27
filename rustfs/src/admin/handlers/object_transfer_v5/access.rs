@@ -14,6 +14,7 @@ use crate::storage::authorization::{
 use crate::storage::authorization_actions::versioned_read_action;
 use crate::storage::sse::{read_response_etag, validate_ssec_for_read};
 use http::header::IF_NONE_MATCH;
+use rustfs_s3_types::s3_error;
 
 impl ObjectRef {
     pub(super) fn encoded_path(&self) -> String {

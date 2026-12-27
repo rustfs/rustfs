@@ -11,6 +11,7 @@ use crate::admin::handlers::{
     operation_claims_v5::list_operation_ids,
 };
 use http::Method;
+use rustfs_s3_types::s3_error;
 use std::time::Duration as StdDuration;
 
 mod cleanup;

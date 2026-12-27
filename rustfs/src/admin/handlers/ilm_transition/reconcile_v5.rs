@@ -27,6 +27,7 @@ use crate::storage::storage_api::{StorageObjectOptions, ecstore_object::WriteCom
 use receipt::{Key, Receipt};
 pub(in crate::admin::handlers) use receipt::{get, recovery, state, transaction};
 pub(in crate::admin::handlers) use retry::RetryTransitionRecoveryV5Handler;
+use rustfs_s3_types::s3_error;
 use serde_json::{Value, json};
 
 const BODY_LIMIT: usize = 16 * 1024;

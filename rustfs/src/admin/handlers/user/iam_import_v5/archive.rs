@@ -11,7 +11,7 @@ use super::super::{
     imported_service_account_reserved_failure, imported_service_account_status, open_iam_import_archive, read_import_member,
     should_restore_group_as_disabled,
 };
-use super::{AdminAction, AdminRequest, Category, LIMIT, Outcome, S3Error, S3Result, s3_error, unavailable, valid_id};
+use super::{AdminAction, AdminRequest, Category, LIMIT, Outcome, S3Error, S3Result, unavailable, valid_id};
 use crate::admin::handlers::iam_directory_v5::DirectoryRequest;
 use rustfs_config::MAX_IAM_IMPORT_EXPANDED_SIZE;
 use rustfs_credentials::Credentials;
@@ -25,6 +25,7 @@ use rustfs_policy::{
     auth::{contains_reserved_chars, is_access_key_valid, is_secret_key_valid},
     policy::{Policy, variables::MFA_VERIFIED_CLAIM},
 };
+use rustfs_s3_types::s3_error;
 use serde::de::{DeserializeOwned, Deserializer as _, Error as _, MapAccess, Visitor};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;

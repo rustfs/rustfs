@@ -9,6 +9,7 @@ use crate::storage::storage_api::{
     ecstore_object::WriteCompletion, with_config_object_write_lock,
 };
 use parking_lot::Mutex;
+use rustfs_s3_types::s3_error;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::sync::LazyLock;

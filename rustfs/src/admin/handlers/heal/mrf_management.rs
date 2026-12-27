@@ -7,6 +7,7 @@ use crate::storage::rpc::node_service::mrf::{self, MrfOperation, MrfReply};
 use futures::future::BoxFuture;
 use futures_util::{StreamExt, stream};
 use rustfs_heal::heal::mrf_queue::management::MrfLifecycleSummary;
+use rustfs_s3_types::s3_error;
 use uuid::Uuid;
 
 pub(in crate::admin::handlers) mod responsibilities_v5;

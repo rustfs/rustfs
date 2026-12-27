@@ -9,6 +9,7 @@ use crate::admin::storage_api::bucket::AdminReplicationConfigExt as _;
 use crate::admin::storage_api::contract::list::ListOperations as _;
 use crate::admin::storage_api::object::StorageObjectOptions;
 use crate::admin::storage_api::replication::{ReplicationStatusType, inspect_legacy_replica_metadata_with_site_admin};
+use rustfs_s3_types::s3_error;
 use std::collections::BTreeSet;
 
 #[derive(Deserialize)]

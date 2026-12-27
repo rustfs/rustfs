@@ -6,6 +6,7 @@ use crate::admin::handlers::bucket_settings_v5::{named_fields, present_value};
 use crate::admin::storage_api::bucket::metadata_sys::{
     HourlyLifecycleFilter, HourlyLifecycleRule, HourlyLifecycleStatus, HourlyLifecycleTag,
 };
+use rustfs_s3_types::s3_error;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -12,7 +12,7 @@ use crate::admin::handlers::bucket_settings_v5::present_value;
 use crate::admin::handlers::operation_claims_v5::credential_digest;
 use crate::admin::handlers::upload_v5::{request_id, request_id_reused};
 use crate::storage::storage_api::{ECStore, ecstore_error::Error as StorageError, with_config_object_write_lock};
-use rustfs_s3_types::S3Error;
+use rustfs_s3_types::{S3Error, s3_error};
 use serde::Serialize;
 
 const BODY_LIMIT: usize = 16 * 1024;

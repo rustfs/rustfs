@@ -6,12 +6,13 @@
 
 use super::super::find_target;
 use super::{
-    Arc, BucketMetadata, BucketTarget, ECStore, Input, S3Result, StorageError, Uuid, WriteCommitGuard, s3_error,
-    settings_etag_mismatch, valid_id,
+    Arc, BucketMetadata, BucketTarget, ECStore, Input, S3Result, StorageError, Uuid, WriteCommitGuard, settings_etag_mismatch,
+    valid_id,
 };
 use crate::admin::handlers::operation_claims_v5::{MAX_RECORD_BYTES, write_operation_record};
 use crate::admin::handlers::upload_v5::request_id_reused;
 use crate::storage::storage_api::{StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com};
+use rustfs_s3_types::s3_error;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;

@@ -12,6 +12,7 @@ use crate::admin::handlers::{
 };
 use http::Method;
 use rustfs_connect::diagnostics::{ProfileError, RuntimeThreadSampler};
+use rustfs_s3_types::s3_error;
 use std::sync::Mutex;
 use std::time::Duration as StdDuration;
 use tokio::sync::{Semaphore, watch};

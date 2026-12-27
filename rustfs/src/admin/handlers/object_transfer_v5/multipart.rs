@@ -17,6 +17,7 @@ use crate::storage::access_owned::{
 use crate::storage::options::collect_object_metadata_btree;
 use crate::storage::storage_api::contract::multipart::MAX_MULTIPART_PART_NUMBER;
 use rustfs_gateway_types::{BucketName, ObjectKey, UploadIdClaim, dto};
+use rustfs_s3_types::s3_error;
 
 const MIB: u64 = 1024 * 1024;
 

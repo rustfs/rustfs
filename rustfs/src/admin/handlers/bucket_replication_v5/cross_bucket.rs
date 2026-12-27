@@ -11,6 +11,7 @@ use crate::admin::storage_api::contract::bucket::BucketOptions;
 use crate::admin::storage_api::runtime::ECStore;
 use crate::auth::get_scoped_admin_condition_values;
 use rustfs_policy::policy::Args;
+use rustfs_s3_types::s3_error;
 use serde::Serialize;
 use std::sync::Arc;
 

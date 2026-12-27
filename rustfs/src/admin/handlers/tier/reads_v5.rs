@@ -5,6 +5,7 @@ use super::*;
 use crate::admin::handlers::pagination_v5::parse_query;
 use crate::admin::runtime_sources::AppContext;
 use crate::admin::utils::owned_json_response;
+use rustfs_s3_types::s3_error;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

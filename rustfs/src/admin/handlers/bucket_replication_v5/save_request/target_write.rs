@@ -12,7 +12,7 @@ use super::super::{
 };
 use super::{
     BucketMetadata, BucketTarget, BucketTargetSys, Destination, PreparedDestination, S3Result, TargetCredentials, TargetInput,
-    TargetOptions, TargetPatch, TargetSource, Uuid, s3_error, valid_id, valid_settings_etag,
+    TargetOptions, TargetPatch, TargetSource, Uuid, valid_id, valid_settings_etag,
 };
 use crate::admin::handlers::admin_v5::read_json_body_with_validated_query;
 use crate::admin::handlers::bucket_settings_v5::{named_fields, present_value};
@@ -21,6 +21,7 @@ use crate::admin::handlers::pagination_v5::valid_escapes;
 use crate::admin::handlers::upload_v5::request_id;
 use crate::storage::storage_api::{ECStore, ecstore_object::WriteCommitGuard, with_config_object_write_lock};
 use percent_encoding::percent_decode_str;
+use rustfs_s3_types::s3_error;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 

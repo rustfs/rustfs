@@ -9,6 +9,7 @@ use crate::admin::handlers::operation_claims_v5::{MAX_RECORD_BYTES, write_operat
 use crate::storage::storage_api::{
     StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_object::WriteCommitGuard,
 };
+use rustfs_s3_types::s3_error;
 
 fn digest(value: &impl Serialize) -> S3Result<[u8; 32]> {
     let bytes = serde_json::to_vec(value).map_err(|_| unavailable())?;

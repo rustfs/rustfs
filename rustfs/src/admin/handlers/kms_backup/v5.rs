@@ -29,7 +29,7 @@ use crate::storage::{
     storage_api::{ECStore, ecstore_object::WriteCommitGuard, with_config_object_write_lock},
 };
 use rustfs_kms::backup::local_restore::attempt;
-use rustfs_s3_types::S3Error;
+use rustfs_s3_types::{S3Error, s3_error};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};

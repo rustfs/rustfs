@@ -15,7 +15,7 @@ use crate::admin::storage_api::replication::ReplicationStatusType;
 use crate::storage::storage_api::{
     contract::object::HTTPPreconditions, ecstore_config::com, ecstore_error::Error as StorageError, with_config_object_write_lock,
 };
-use rustfs_s3_types::{S3Error, S3ErrorCode};
+use rustfs_s3_types::{S3Error, S3ErrorCode, s3_error};
 use rustfs_utils::http::{SUFFIX_TAGGING_TIMESTAMP, get_consistent_str};
 use serde::{Deserialize, Serialize};
 use serde_json::json;

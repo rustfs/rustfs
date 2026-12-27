@@ -9,6 +9,7 @@ use crate::storage::storage_api::{
     StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_error::Error as StorageError,
 };
 use restore::Target;
+use rustfs_s3_types::s3_error;
 
 const PREFIX: &str = "create-kms-restore-";
 

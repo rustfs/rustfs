@@ -6,6 +6,7 @@ use crate::admin::handlers::operation_claims_v5::write_bounded_operation_record;
 use crate::storage::storage_api::{
     StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_error::Error as StorageError,
 };
+use rustfs_s3_types::s3_error;
 
 const MAX_RECORD: usize = 24 * 1024;
 

@@ -9,7 +9,7 @@ use super::request::{CreateBody, Tag, member_id};
 use super::{
     AdminRequest, AdminResponse, AppContext, Arc, DeleteQuery, Edit, KeyValue, MAX_ADMIN_REQUEST_BODY_SIZE, Method, Operation,
     Params, S3Result, Target, UpdateQuery, Value, authorize, execute, invalid, parse_query, read_json_body_with_validated_query,
-    s3_error, unavailable,
+    unavailable,
 };
 use crate::admin::handlers::{
     admin_v5::{etag_mismatch, valid_etag},
@@ -17,6 +17,7 @@ use crate::admin::handlers::{
     target_descriptor::canonical_target_instance_id,
     target_directory_v5::{self, valid_id},
 };
+use rustfs_s3_types::s3_error;
 use rustfs_targets::{TargetDomain, arn::TargetID, builtin_target_marketplace_manifest};
 use serde::{
     Deserialize,

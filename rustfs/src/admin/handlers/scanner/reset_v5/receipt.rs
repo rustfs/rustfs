@@ -8,6 +8,7 @@ use crate::admin::handlers::operation_claims_v5::{
     MAX_RECORD_BYTES, TERMINAL_RETENTION, list_operation_ids, write_operation_record,
 };
 use crate::storage::storage_api::{contract::object::HTTPPreconditions, ecstore_config::com};
+use rustfs_s3_types::s3_error;
 use time::format_description::well_known::Rfc3339;
 
 const PREFIX: &str = "scanner-reset-";

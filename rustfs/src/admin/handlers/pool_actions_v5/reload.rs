@@ -8,6 +8,7 @@ use super::*;
 use crate::admin::handlers::{operation_claims_v5::caller_digest, pagination_v5::PageScope, upload_v5::canonical_id};
 use crate::pool_reload::{Approval, Recovery, ReloadReceipt, apply_reload, read_reloads};
 use crate::storage_api::pool_reload::StorageError;
+use rustfs_s3_types::s3_error;
 use serde_json::json;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;

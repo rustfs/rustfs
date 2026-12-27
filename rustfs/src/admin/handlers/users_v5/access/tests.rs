@@ -4,6 +4,7 @@
 use super::*;
 use proptest::prelude::*;
 use rustfs_iam::sys::PolicyBindingRecord;
+use rustfs_s3_types::s3_error;
 
 fn change(value: Value) -> S3Result<Change> {
     let mut change: Change = serde_json::from_value(value).map_err(|_| s3_error!(InvalidArgument))?;

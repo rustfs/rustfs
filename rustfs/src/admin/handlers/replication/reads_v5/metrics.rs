@@ -8,6 +8,7 @@ use crate::admin::runtime_sources::{app_context_from_envelope, current_notificat
 use crate::admin::storage_api::bucket::AdminReplicationConfigExt as _;
 use crate::admin::storage_api::contract::bucket::BucketOptions;
 use crate::admin::storage_api::replication::BucketStats;
+use rustfs_s3_types::s3_error;
 use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 

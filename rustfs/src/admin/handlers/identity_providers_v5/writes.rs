@@ -10,7 +10,7 @@ mod tests;
 use super::{
     AdminAction, AdminRequest, AdminResponse, Config, IdentityProvider, Operation, Params, ProviderType, Revision, S3Result,
     StatusCode, binding, load_oidc_config_snapshot, owned_json_response, parse_query, project_at,
-    read_optional_admin_server_config, revision_key, s3_error,
+    read_optional_admin_server_config, revision_key,
 };
 use crate::admin::{
     handlers::{
@@ -38,7 +38,7 @@ use rustfs_iam::oidc::{
     OidcConfigError, OidcProviderConfigInput, build_upsert_provider_config, delete_persisted_provider_config,
     upsert_persisted_provider_config, validate_mutable_provider_id,
 };
-use rustfs_s3_types::{S3Error, S3ErrorCode};
+use rustfs_s3_types::{S3Error, S3ErrorCode, s3_error};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;

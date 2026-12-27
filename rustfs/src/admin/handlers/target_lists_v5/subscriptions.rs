@@ -23,7 +23,7 @@ use http::Method;
 use percent_encoding::percent_decode_str;
 use rustfs_gateway_types::persistence::parse_notification;
 use rustfs_policy::policy::action::{Action, S3Action};
-use rustfs_s3_types::S3Error;
+use rustfs_s3_types::{S3Error, s3_error};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::time::Duration;

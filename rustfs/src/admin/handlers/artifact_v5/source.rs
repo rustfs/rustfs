@@ -5,6 +5,7 @@ use super::diagnostic_report_v5::Binding;
 use super::*;
 use crate::admin::storage_api::bucket::{metadata::BucketMetadata, utils::check_valid_bucket_name_strict};
 use rustfs_config::MAX_BUCKET_METADATA_IMPORT_SIZE;
+use rustfs_s3_types::s3_error;
 use std::collections::HashSet;
 
 pub(super) const MAX_BUCKETS: usize = 1000;

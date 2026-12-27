@@ -13,6 +13,7 @@ use crate::admin::storage_api::bucket::metadata_sys::{BucketEngineSnapshot, read
 use crate::admin::storage_api::error::StorageError;
 use crate::bucket_engine::{BoundBucket, dispatch};
 use rustfs_bucket_engine::{EngineError, EngineObjectOperation, PreparedLocalDelete};
+use rustfs_s3_types::s3_error;
 
 pub(super) struct Binding {
     snapshot: BucketEngineSnapshot,

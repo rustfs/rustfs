@@ -7,6 +7,7 @@ use crate::on_demand_migration::{
     AzureSourceConfig, FilterConfig, GcsSourceConfig, ON_DEMAND_MIGRATION_CONFIG_VERSION, PolicyConfig, Provider, SourceConfig,
     SourceCredentials, TlsConfig,
 };
+use rustfs_s3_types::s3_error;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

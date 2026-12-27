@@ -26,6 +26,7 @@ use crate::storage::{
     },
 };
 use rustfs_gateway_types::persistence::PersistedVersioningConfiguration;
+use rustfs_s3_types::s3_error;
 use rustfs_utils::http::{SUFFIX_SOURCE_PROXY_REQUEST, SUFFIX_SOURCE_REPLICATION_CHECK, get_header};
 use serde_json::{json, value::RawValue};
 

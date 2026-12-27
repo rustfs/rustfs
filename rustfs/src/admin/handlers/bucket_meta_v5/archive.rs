@@ -18,6 +18,7 @@ use rustfs_config::{MAX_BUCKET_METADATA_IMPORT_EXPANDED_SIZE, MAX_BUCKET_METADAT
 use rustfs_gateway_types::persistence::PersistedObjectLockConfiguration;
 use rustfs_madmin::SRBucketMeta;
 use rustfs_policy::policy::{BucketPolicy, Validator as _};
+use rustfs_s3_types::s3_error;
 use std::collections::{HashMap, HashSet};
 
 fn invalid() -> S3Error {

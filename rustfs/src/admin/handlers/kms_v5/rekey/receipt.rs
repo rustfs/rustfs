@@ -5,6 +5,7 @@ use super::*;
 use crate::storage::storage_api::{
     StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_error::Error as StorageError,
 };
+use rustfs_s3_types::s3_error;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 enum Terminal {

@@ -4,6 +4,7 @@
 use super::*;
 use crate::admin::handlers::groups_v5::{group_etag, group_members};
 use proptest::prelude::*;
+use rustfs_s3_types::s3_error;
 use serde_json::{Value, json};
 
 fn delta(name: &str) -> Value {

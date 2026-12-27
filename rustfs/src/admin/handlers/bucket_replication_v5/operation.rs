@@ -3,7 +3,7 @@
 
 use super::{
     AdminRequest, AdminResponse, BucketSettingsSnapshot, Operation, Params, READ_RULES, S3Result, StatusCode,
-    authenticate_settings_request, authorize_bucket_setting_read, json, owned_json_response, s3_error, valid_bucket,
+    authenticate_settings_request, authorize_bucket_setting_read, json, owned_json_response, valid_bucket,
 };
 use crate::admin::handlers::artifact_v5::read_export_operation;
 use crate::admin::handlers::bucket_provision_v5 as provisioning;
@@ -35,7 +35,7 @@ use crate::admin::handlers::{
 use crate::admin::storage_api::runtime::ECStore;
 use crate::storage::storage_api::ecstore_bucket::metadata_sys::ReplicationRuleRequest;
 use rustfs_policy::policy::action::AdminAction;
-use rustfs_s3_types::S3ErrorCode;
+use rustfs_s3_types::{S3ErrorCode, s3_error};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;

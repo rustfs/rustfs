@@ -5,6 +5,7 @@ use super::*;
 use crate::storage::storage_api::{
     StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_error::Error as StorageError,
 };
+use rustfs_s3_types::s3_error;
 
 // The raw key ID can occupy 2048 bytes before JSON escaping. Never persist
 // provider credentials, key material, tags, descriptions or error details.

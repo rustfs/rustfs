@@ -4,6 +4,7 @@
 use super::*;
 use crate::admin::storage_api::rebalance::{RebalStatus, RebalanceStats};
 use proptest::prelude::*;
+use rustfs_s3_types::s3_error;
 use serde_json::json;
 
 #[tokio::test(start_paused = true)]

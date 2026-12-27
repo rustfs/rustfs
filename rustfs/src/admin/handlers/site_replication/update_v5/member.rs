@@ -12,6 +12,7 @@ use super::super::{
 use super::*;
 use crate::admin::handlers::admin_v5::single_node_deployment;
 use http::Uri;
+use rustfs_s3_types::s3_error;
 use rustfs_site_replication::admin_endpoint::SiteAdminEndpoint;
 use std::collections::{BTreeMap, BTreeSet};
 

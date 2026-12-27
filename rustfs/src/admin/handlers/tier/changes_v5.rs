@@ -17,6 +17,7 @@ use crate::admin::runtime_sources::AppContext;
 use crate::admin::utils::owned_json_response;
 use crate::storage::helper::spawn_detached_mutation_owner;
 use crate::storage::storage_api::ecstore_error::Error as StorageError;
+use rustfs_s3_types::s3_error;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

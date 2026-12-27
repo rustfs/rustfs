@@ -13,6 +13,7 @@ use crate::storage::storage_api::{
     StorageObjectInfo, contract::list::ListOperations as _, is_err_object_not_found, is_err_version_not_found,
 };
 use http::{HeaderMap, Method};
+use rustfs_s3_types::s3_error;
 use url::form_urlencoded;
 
 pub(super) async fn authorize_item(req: &AdminRequest, bucket: &str, item: &Item) -> S3Result<RequestEnvelope> {
