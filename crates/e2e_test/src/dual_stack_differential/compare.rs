@@ -174,6 +174,152 @@ pub(crate) const ACCEPTED_REFERENCE_CHANGES: &[AcceptedChange] = &[
         candidate_value: "MalformedPolicy",
         ruling: "rustfs/backlog#2684#issuecomment-7163283798 (commit 8f81762a6)",
     },
+    // 1.0.5 reference drift: behavior intentionally changed on main after 1.0.5 was released.
+    // Each ruling cites the merged change that introduced the candidate behavior.
+    AcceptedChange {
+        op: "CreateMultipartUpload",
+        case: "copy-target",
+        field: "header.x-amz-version-id",
+        reference_value: "<absent>",
+        candidate_value: "<version-id>",
+        ruling: "1.0.5 drift: CreateMultipartUpload reports version id (#10604, a6bdaa1ae)",
+    },
+    AcceptedChange {
+        op: "CreateMultipartUpload",
+        case: "normal",
+        field: "header.x-amz-version-id",
+        reference_value: "<absent>",
+        candidate_value: "<version-id>",
+        ruling: "1.0.5 drift: CreateMultipartUpload reports version id (#10604, a6bdaa1ae)",
+    },
+    AcceptedChange {
+        op: "GetBucketPolicy",
+        case: "normal",
+        field: "header.content-type",
+        reference_value: "<absent>",
+        candidate_value: "application/json",
+        ruling: "1.0.5 drift: gateway policy reads return JSON content type (d57e78137)",
+    },
+    AcceptedChange {
+        op: "GetBucketPolicyStatus",
+        case: "normal",
+        field: "body.is_public",
+        reference_value: "Some(false)",
+        candidate_value: "Some(true)",
+        ruling: "1.0.5 drift: policy status accounts for public GetObject grants (#9921, 001c2e816)",
+    },
+    AcceptedChange {
+        op: "GetObject",
+        case: "negative",
+        field: "header.content-range",
+        reference_value: "<absent>",
+        candidate_value: "bytes */23",
+        ruling: "1.0.5 drift: unsatisfied range reports the known object size (#10823, 5b71e3f5f)",
+    },
+    AcceptedChange {
+        op: "GetObjectLegalHold",
+        case: "absent-key",
+        field: "status",
+        reference_value: "500",
+        candidate_value: "404",
+        ruling: "1.0.5 drift: missing object legal hold returns NoSuchKey (#9654, 0ef63577e)",
+    },
+    AcceptedChange {
+        op: "GetObjectLegalHold",
+        case: "absent-key",
+        field: "error_code",
+        reference_value: "InternalError",
+        candidate_value: "NoSuchKey",
+        ruling: "1.0.5 drift: missing object legal hold returns NoSuchKey (#9654, 0ef63577e)",
+    },
+    AcceptedChange {
+        op: "GetPublicAccessBlock",
+        case: "unconfigured",
+        field: "status",
+        reference_value: "500",
+        candidate_value: "404",
+        ruling: "1.0.5 drift: unconfigured public access block returns 404 (#9844, 6270fe561)",
+    },
+    AcceptedChange {
+        op: "ListMultipartUploads",
+        case: "zero-max-uploads",
+        field: "status",
+        reference_value: "400",
+        candidate_value: "200",
+        ruling: "1.0.5 drift: zero max-uploads is accepted (#10414, 3643e3067)",
+    },
+    AcceptedChange {
+        op: "ListMultipartUploads",
+        case: "zero-max-uploads",
+        field: "error_code",
+        reference_value: "InvalidArgument",
+        candidate_value: "<absent>",
+        ruling: "1.0.5 drift: zero max-uploads is accepted (#10414, 3643e3067)",
+    },
+    AcceptedChange {
+        op: "ListObjectVersions",
+        case: "normal",
+        field: "body.versions",
+        reference_value: "[(Some(\"data.csv\"), Some(true), Some(25)), (Some(\"docs/a.txt\"), Some(false), Some(1)), (Some(\"docs/copy.txt\"), Some(false), Some(23)), (Some(\"docs/readme.txt\"), Some(true), Some(23)), (Some(\"logs/b.txt\"), Some(true), Some(1)), (Some(\"mpu/one.bin\"), Some(true), Some(13)), (Some(\"sse-c.txt\"), Some(true), Some(45))]",
+        candidate_value: "[(Some(\"data.csv\"), Some(true), Some(25)), (Some(\"docs/a.txt\"), Some(false), Some(1)), (Some(\"docs/copy.txt\"), Some(false), Some(23)), (Some(\"docs/readme.txt\"), Some(true), Some(23)), (Some(\"logs/b.txt\"), Some(true), Some(1)), (Some(\"mpu/one.bin\"), Some(true), Some(13)), (Some(\"sse-c.txt\"), Some(true), Some(12))]",
+        ruling: "1.0.5 drift: version listings report logical size for SSE-C objects (#9684, fc3a21672)",
+    },
+    AcceptedChange {
+        op: "ListObjects",
+        case: "raw-marker",
+        field: "body.next_marker",
+        reference_value: "Some(\"dir a/file+b%.txt\")",
+        candidate_value: "None",
+        ruling: "1.0.5 drift: V1 listings omit NextMarker without a delimiter (#10248, 3eeb8c9e5)",
+    },
+    AcceptedChange {
+        op: "ListObjects",
+        case: "request-marker",
+        field: "body.next_marker",
+        reference_value: "Some(\"markup &<>\\\"'\")",
+        candidate_value: "None",
+        ruling: "1.0.5 drift: V1 listings omit NextMarker without a delimiter (#10248, 3eeb8c9e5)",
+    },
+    AcceptedChange {
+        op: "ListObjects",
+        case: "url-encoded-marker",
+        field: "body.next_marker",
+        reference_value: "Some(\"dir%20a/file%2Bb%25.txt\")",
+        candidate_value: "None",
+        ruling: "1.0.5 drift: V1 listings omit NextMarker without a delimiter (#10248, 3eeb8c9e5)",
+    },
+    AcceptedChange {
+        op: "PutBucketNotificationConfiguration",
+        case: "normal",
+        field: "status",
+        reference_value: "500",
+        candidate_value: "200",
+        ruling: "1.0.5 drift: gateway serves PutBucketNotificationConfiguration successfully (cfdd4b268)",
+    },
+    AcceptedChange {
+        op: "PutBucketNotificationConfiguration",
+        case: "normal",
+        field: "error_code",
+        reference_value: "InternalError",
+        candidate_value: "<absent>",
+        ruling: "1.0.5 drift: gateway serves PutBucketNotificationConfiguration successfully (cfdd4b268)",
+    },
+    AcceptedChange {
+        op: "PutBucketNotificationConfiguration",
+        case: "normal",
+        field: "header.content-type",
+        reference_value: "application/xml",
+        candidate_value: "<absent>",
+        ruling: "1.0.5 drift: gateway serves PutBucketNotificationConfiguration successfully (cfdd4b268)",
+    },
+    AcceptedChange {
+        op: "SelectObjectContent",
+        case: "normal",
+        field: "header.content-type",
+        reference_value: "<absent>",
+        candidate_value: "application/vnd.amazon.event-stream",
+        ruling: "1.0.5 drift: SelectObjectContent returns event-stream content type (#10583, f7526997f)",
+    },
 ];
 
 /// One difference explicitly exempted by an [`AcceptedChange`] ruling in reference mode.
@@ -202,11 +348,35 @@ pub(crate) fn partition_differences(
         .iter()
         .map(|diff| accepted_changes.iter().find(|rule| rule.matches(diff)))
         .collect();
-    let unruled_cases: BTreeSet<(&str, &str)> = raw
+    let mut unruled_cases: BTreeSet<(&str, &str)> = raw
         .iter()
         .zip(&matched)
         .filter_map(|(diff, rule)| rule.is_none().then_some((diff.op.as_str(), diff.case.as_str())))
         .collect();
+    let mut ruled_fields: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    for rule in accepted_changes {
+        ruled_fields.entry((rule.op, rule.case)).or_default().insert(rule.field);
+    }
+    let mut matched_fields: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    for (diff, rule) in raw.iter().zip(&matched) {
+        if rule.is_some() {
+            matched_fields
+                .entry((diff.op.as_str(), diff.case.as_str()))
+                .or_default()
+                .insert(diff.field.as_str());
+        }
+    }
+    for ((op, case), fields) in &ruled_fields {
+        if fields.len() <= 1 {
+            continue;
+        }
+        let complete = matched_fields
+            .get(&(*op, *case))
+            .is_some_and(|matched| fields.is_subset(matched));
+        if !complete {
+            unruled_cases.insert((*op, *case));
+        }
+    }
     let rulings: Vec<Option<&'static str>> = raw
         .iter()
         .zip(&matched)
@@ -794,6 +964,73 @@ mod tests {
                 "ruling": "rustfs/backlog#2684#issuecomment-7163283798 (commit 8f81762a6)",
             }])
         );
+
+        // The reviewed 1.0.5 reference drift from the scheduled Dual-stack differential run.
+        let drift = [
+            (
+                "CreateMultipartUpload",
+                "copy-target",
+                "header.x-amz-version-id",
+                "<absent>",
+                "<version-id>",
+            ),
+            ("CreateMultipartUpload", "normal", "header.x-amz-version-id", "<absent>", "<version-id>"),
+            ("GetBucketPolicy", "normal", "header.content-type", "<absent>", "application/json"),
+            ("GetBucketPolicyStatus", "normal", "body.is_public", "Some(false)", "Some(true)"),
+            ("GetObject", "negative", "header.content-range", "<absent>", "bytes */23"),
+            ("GetObjectLegalHold", "absent-key", "status", "500", "404"),
+            ("GetObjectLegalHold", "absent-key", "error_code", "InternalError", "NoSuchKey"),
+            ("GetPublicAccessBlock", "unconfigured", "status", "500", "404"),
+            ("ListMultipartUploads", "zero-max-uploads", "status", "400", "200"),
+            ("ListMultipartUploads", "zero-max-uploads", "error_code", "InvalidArgument", "<absent>"),
+            (
+                "ListObjectVersions",
+                "normal",
+                "body.versions",
+                "[(Some(\"data.csv\"), Some(true), Some(25)), (Some(\"docs/a.txt\"), Some(false), Some(1)), (Some(\"docs/copy.txt\"), Some(false), Some(23)), (Some(\"docs/readme.txt\"), Some(true), Some(23)), (Some(\"logs/b.txt\"), Some(true), Some(1)), (Some(\"mpu/one.bin\"), Some(true), Some(13)), (Some(\"sse-c.txt\"), Some(true), Some(45))]",
+                "[(Some(\"data.csv\"), Some(true), Some(25)), (Some(\"docs/a.txt\"), Some(false), Some(1)), (Some(\"docs/copy.txt\"), Some(false), Some(23)), (Some(\"docs/readme.txt\"), Some(true), Some(23)), (Some(\"logs/b.txt\"), Some(true), Some(1)), (Some(\"mpu/one.bin\"), Some(true), Some(13)), (Some(\"sse-c.txt\"), Some(true), Some(12))]",
+            ),
+            ("ListObjects", "raw-marker", "body.next_marker", "Some(\"dir a/file+b%.txt\")", "None"),
+            ("ListObjects", "request-marker", "body.next_marker", "Some(\"markup &<>\\\"'\")", "None"),
+            (
+                "ListObjects",
+                "url-encoded-marker",
+                "body.next_marker",
+                "Some(\"dir%20a/file%2Bb%25.txt\")",
+                "None",
+            ),
+            ("PutBucketNotificationConfiguration", "normal", "status", "500", "200"),
+            ("PutBucketNotificationConfiguration", "normal", "error_code", "InternalError", "<absent>"),
+            (
+                "PutBucketNotificationConfiguration",
+                "normal",
+                "header.content-type",
+                "application/xml",
+                "<absent>",
+            ),
+            (
+                "SelectObjectContent",
+                "normal",
+                "header.content-type",
+                "<absent>",
+                "application/vnd.amazon.event-stream",
+            ),
+        ];
+        let drifted: Vec<_> = drift
+            .iter()
+            .map(|&(op, case, field, a, b)| Difference {
+                op: op.into(),
+                case: case.into(),
+                field: field.into(),
+                a: a.into(),
+                b: b.into(),
+            })
+            .collect();
+        let (drift_unruled, drift_accepted) =
+            partition_differences(drifted, ComparisonMode::Reference, ACCEPTED_REFERENCE_CHANGES);
+        assert!(drift_unruled.is_empty(), "expected 0 unruled drifts, got: {drift_unruled:?}");
+        assert_eq!(drift_accepted.len(), drift.len());
+        assert!(drift_accepted.iter().all(|change| !change.ruling.is_empty()));
     }
 
     #[test]
@@ -825,6 +1062,40 @@ mod tests {
                 b: "MalformedPolicy".into(),
             }]
         );
+    }
+
+    #[test]
+    fn accepted_reference_change_requires_every_ruled_field_for_a_multi_field_case() {
+        let reference = Observation::new("GetObjectLegalHold", "absent-key", 500, Some("InternalError".into()), []);
+        let complete = Observation::new("GetObjectLegalHold", "absent-key", 404, Some("NoSuchKey".into()), []);
+        let (unruled, accepted) = partition_differences(
+            compare(std::slice::from_ref(&reference), std::slice::from_ref(&complete)),
+            ComparisonMode::Reference,
+            ACCEPTED_REFERENCE_CHANGES,
+        );
+        assert!(unruled.is_empty(), "the complete ruled change is accepted: {unruled:?}");
+        assert_eq!(accepted.len(), 2, "both ruled fields are reported as accepted");
+
+        for (label, candidate, expected_unruled) in [
+            (
+                "status rolled back to 404 while error_code stayed at the reference value",
+                Observation::new("GetObjectLegalHold", "absent-key", 404, Some("InternalError".into()), []),
+                "status",
+            ),
+            (
+                "error_code rolled back to NoSuchKey while status stayed at the reference value",
+                Observation::new("GetObjectLegalHold", "absent-key", 500, Some("NoSuchKey".into()), []),
+                "error_code",
+            ),
+        ] {
+            let (unruled, accepted) = partition_differences(
+                compare(std::slice::from_ref(&reference), std::slice::from_ref(&candidate)),
+                ComparisonMode::Reference,
+                ACCEPTED_REFERENCE_CHANGES,
+            );
+            assert!(accepted.is_empty(), "`{label}` must not be accepted: {accepted:?}");
+            assert_eq!(fields(&unruled), [expected_unruled], "`{label}` must preserve the unruled difference");
+        }
     }
 
     #[test]

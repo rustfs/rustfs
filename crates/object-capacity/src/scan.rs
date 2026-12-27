@@ -20,7 +20,7 @@ use super::capacity_manager::{
 };
 use super::types::{CapacityDiskRef, CapacityScanResult, CapacityScanSummary};
 use crate::capacity_scope::CapacityScopeDisk;
-use futures::{StreamExt, stream};
+use futures::stream::{FuturesUnordered, StreamExt};
 use rustfs_io_metrics::capacity_metrics::{
     record_capacity_dynamic_timeout, record_capacity_scan_disk, record_capacity_scan_mode, record_capacity_scan_sampling,
     record_capacity_timeout_fallback,
@@ -33,6 +33,7 @@ use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use walkdir::WalkDir;
 
@@ -48,6 +49,11 @@ pub fn install_capacity_scan_budget(factory: CapacityScanBudgetFactory) {
 const MAX_CAPACITY_SCAN_CONCURRENCY: usize = 4;
 const CAPACITY_PROGRESS_CHECK_STRIDE: usize = 512;
 const CAPACITY_SCAN_ERROR_WARN_CAP: usize = 10;
+/// Bounded grace period to join a blocking walker after shutdown flips its
+/// cooperative cancellation flag. Healthy paced walkers wake within 25 ms;
+/// this cap prevents a kernel-wedged syscall from holding shutdown past its
+/// outer deadline.
+const SHUTDOWN_BLOCKING_SCAN_GRACE: Duration = Duration::from_millis(200);
 const LOG_COMPONENT_CAPACITY: &str = "capacity";
 const LOG_SUBSYSTEM_SCAN: &str = "scan";
 const LOG_SUBSYSTEM_SAMPLING: &str = "sampling";
@@ -62,6 +68,7 @@ const EVENT_CAPACITY_SCAN_METADATA_FAILED: &str = "capacity_scan_metadata_failed
 const EVENT_CAPACITY_SCAN_SAMPLING_APPLIED: &str = "capacity_scan_sampling_applied";
 const EVENT_CAPACITY_SCAN_EXACT_COMPLETED: &str = "capacity_scan_exact_completed";
 const EVENT_CAPACITY_SCAN_HARD_TIMEOUT: &str = "capacity_scan_hard_timeout";
+const EVENT_CAPACITY_SCAN_CANCELLED: &str = "capacity_scan_cancelled";
 const RUSTFS_META_BUCKET: &str = ".rustfs.sys";
 const RUSTFS_META_TMP_DIR: &str = "tmp";
 const RUSTFS_META_TMP_TRASH_DIR: &str = ".trash";
@@ -212,10 +219,18 @@ fn is_tmp_trash_metadata_not_found(scan_root: &Path, entry_path: &Path, error_ki
         && components.all(|component| matches!(component, Component::Normal(_)))
 }
 
-async fn scan_disk_used_capacity(disk: CapacityDiskRef, limits: ScanLimits) -> DiskScanOutcome {
+fn shutdown_cancelled_io_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Interrupted, "capacity scan cancelled by shutdown")
+}
+
+async fn scan_disk_used_capacity_with_shutdown(
+    disk: CapacityDiskRef,
+    limits: ScanLimits,
+    shutdown: CancellationToken,
+) -> DiskScanOutcome {
     let disk_label = disk_metric_label(&disk);
     let start = Instant::now();
-    let result = get_dir_size_async(Path::new(&disk.drive_path), limits).await;
+    let result = get_dir_size_async_with_shutdown(Path::new(&disk.drive_path), limits, &shutdown).await;
     let disk = CapacityScopeDisk {
         endpoint: disk.endpoint,
         drive_path: disk.drive_path,
@@ -232,6 +247,17 @@ async fn scan_disk_used_capacity(disk: CapacityDiskRef, limits: ScanLimits) -> D
 async fn calculate_data_dir_used_capacity_report(
     disks: &[CapacityDiskRef],
 ) -> Result<CapacityScanReport, Box<dyn std::error::Error + Send + Sync>> {
+    calculate_data_dir_used_capacity_report_with_shutdown(disks, &CancellationToken::new()).await
+}
+
+async fn calculate_data_dir_used_capacity_report_with_shutdown(
+    disks: &[CapacityDiskRef],
+    shutdown: &CancellationToken,
+) -> Result<CapacityScanReport, Box<dyn std::error::Error + Send + Sync>> {
+    if shutdown.is_cancelled() {
+        return Err(shutdown_cancelled_io_error().into());
+    }
+
     let start = Instant::now();
     let mut total_used = 0u64;
     let mut total_files = 0usize;
@@ -247,15 +273,32 @@ async fn calculate_data_dir_used_capacity_report(
 
     let concurrency_limit = disks.len().clamp(1, MAX_CAPACITY_SCAN_CONCURRENCY);
     let limits = ScanLimits::from_env();
-    let mut scans = stream::iter(
-        disks
-            .iter()
-            .cloned()
-            .map(|disk| scan_disk_used_capacity(disk, limits.clone())),
-    )
-    .buffer_unordered(concurrency_limit);
+    let mut pending_disks = disks.iter().cloned();
+    let mut scans = FuturesUnordered::new();
 
-    while let Some(outcome) = scans.next().await {
+    for disk in pending_disks.by_ref().take(concurrency_limit) {
+        scans.push(scan_disk_used_capacity_with_shutdown(disk, limits.clone(), shutdown.clone()));
+    }
+
+    let mut cancelled_by_shutdown = false;
+    while !scans.is_empty() {
+        let outcome = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                cancelled_by_shutdown = true;
+                break;
+            }
+            next = scans.next() => match next {
+                Some(outcome) => outcome,
+                None => break,
+            },
+        };
+
+        if shutdown.is_cancelled() {
+            cancelled_by_shutdown = true;
+            break;
+        }
+
         match outcome.result {
             Ok(scan) => {
                 record_capacity_scan_disk(
@@ -314,6 +357,22 @@ async fn calculate_data_dir_used_capacity_report(
                 has_failure = true;
             }
         }
+
+        if let Some(disk) = pending_disks.next() {
+            if shutdown.is_cancelled() {
+                cancelled_by_shutdown = true;
+                break;
+            }
+            scans.push(scan_disk_used_capacity_with_shutdown(disk, limits.clone(), shutdown.clone()));
+        }
+    }
+
+    if cancelled_by_shutdown || shutdown.is_cancelled() {
+        // Stop spawning any subsequent waves and drain only the already-active
+        // scans so each flips its cancellation flag and exits within the
+        // bounded blocking-worker grace period.
+        while scans.next().await.is_some() {}
+        return Err(shutdown_cancelled_io_error().into());
     }
 
     if !has_success {
@@ -434,11 +493,27 @@ pub async fn refresh_capacity_with_scope(
     disks: impl AsRef<[CapacityDiskRef]>,
     dirty_subset: bool,
 ) -> Result<CapacityUpdate, String> {
+    refresh_capacity_with_scope_with_shutdown(disks, dirty_subset, CancellationToken::new()).await
+}
+
+#[hotpath::measure]
+pub(crate) async fn refresh_capacity_with_scope_with_shutdown(
+    disks: impl AsRef<[CapacityDiskRef]>,
+    dirty_subset: bool,
+    shutdown: CancellationToken,
+) -> Result<CapacityUpdate, String> {
     let disks = disks.as_ref();
+    if shutdown.is_cancelled() {
+        return Err(shutdown_cancelled_io_error().to_string());
+    }
     let scan_started_at = Instant::now();
-    let report = calculate_data_dir_used_capacity_report(disks)
+    let report = calculate_data_dir_used_capacity_report_with_shutdown(disks, &shutdown)
         .await
         .map_err(|e| e.to_string())?;
+
+    if shutdown.is_cancelled() {
+        return Err(shutdown_cancelled_io_error().to_string());
+    }
 
     if dirty_subset && report.summary.had_partial_errors {
         return Err("dirty subset refresh had partial errors".to_string());
@@ -732,22 +807,82 @@ impl Drop for ScanCancellationGuard {
     }
 }
 
+#[cfg(test)]
 async fn get_dir_size_async(path: &Path, limits: ScanLimits) -> Result<CapacityScanResult, std::io::Error> {
+    get_dir_size_async_with_shutdown(path, limits, &CancellationToken::new()).await
+}
+
+async fn get_dir_size_async_with_shutdown(
+    path: &Path,
+    limits: ScanLimits,
+    shutdown: &CancellationToken,
+) -> Result<CapacityScanResult, std::io::Error> {
+    if shutdown.is_cancelled() {
+        return Err(shutdown_cancelled_io_error());
+    }
+
     let path = path.to_path_buf();
     let budget = outer_scan_budget(&limits);
 
-    // The blocking thread cannot be killed; on ceiling expiry the caller (and
-    // with it the refresh singleflight) is released with an error while
-    // `cancelled` asks the walker to exit at its next entry, bounding the
-    // thread leak to the single wedged syscall (backlog#1017 S02).
+    // The blocking thread cannot be killed; on ceiling expiry or shutdown the
+    // caller (and with it the refresh singleflight) is released while
+    // `cancelled` asks the walker to exit at its next entry, bounding any
+    // thread leak to a wedged syscall (backlog#1017 S02).
     let cancelled = Arc::new(AtomicBool::new(false));
     let scan_cancelled = cancelled.clone();
-    let scan = tokio::task::spawn_blocking(move || scan_dir_blocking(&path, &limits, &scan_cancelled));
+    let mut scan = tokio::task::spawn_blocking(move || scan_dir_blocking(&path, &limits, &scan_cancelled));
     let cancel_on_drop = ScanCancellationGuard(cancelled);
 
-    match tokio::time::timeout(budget, scan).await {
-        Ok(join_result) => join_result.map_err(std::io::Error::other)?,
-        Err(_) => {
+    let hard_timeout = tokio::time::sleep(budget);
+    tokio::pin!(hard_timeout);
+
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {
+            cancel_on_drop.cancel();
+            match tokio::time::timeout(SHUTDOWN_BLOCKING_SCAN_GRACE, &mut scan).await {
+                Ok(Ok(_)) => {
+                    debug!(
+                        event = EVENT_CAPACITY_SCAN_CANCELLED,
+                        component = LOG_COMPONENT_CAPACITY,
+                        subsystem = LOG_SUBSYSTEM_SCAN,
+                        result = "cancelled",
+                        worker_exited = true,
+                        "capacity scan cancelled by shutdown"
+                    );
+                }
+                Ok(Err(join_err)) => {
+                    warn!(
+                        event = EVENT_CAPACITY_SCAN_CANCELLED,
+                        component = LOG_COMPONENT_CAPACITY,
+                        subsystem = LOG_SUBSYSTEM_SCAN,
+                        result = "worker_join_failed",
+                        worker_exited = true,
+                        error = %join_err,
+                        "capacity scan blocking walker failed while cancelling for shutdown"
+                    );
+                }
+                Err(_) => {
+                    warn!(
+                        event = EVENT_CAPACITY_SCAN_CANCELLED,
+                        component = LOG_COMPONENT_CAPACITY,
+                        subsystem = LOG_SUBSYSTEM_SCAN,
+                        result = "grace_expired",
+                        grace_ms = SHUTDOWN_BLOCKING_SCAN_GRACE.as_millis() as u64,
+                        worker_exited = false,
+                        "capacity scan shutdown grace expired while blocking walker remained busy; walker asked to stop"
+                    );
+                }
+            }
+            Err(shutdown_cancelled_io_error())
+        }
+        join_result = &mut scan => {
+            if shutdown.is_cancelled() {
+                return Err(shutdown_cancelled_io_error());
+            }
+            join_result.map_err(std::io::Error::other)?
+        }
+        _ = &mut hard_timeout => {
             cancel_on_drop.cancel();
             warn!(
                 event = EVENT_CAPACITY_SCAN_HARD_TIMEOUT,
@@ -778,7 +913,56 @@ fn wait_for_capacity_budget(wait: Duration, cancelled: &AtomicBool) {
     }
 }
 
+#[cfg(test)]
+pub(crate) type TestScanBudgetFactory = Arc<dyn Fn(&Path) -> Box<dyn Fn() -> Duration> + Send + Sync>;
+
+#[cfg(test)]
+fn test_scan_budgets() -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, TestScanBudgetFactory>> {
+    static BUDGETS: OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, TestScanBudgetFactory>>> =
+        OnceLock::new();
+    BUDGETS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+pub(crate) struct ScopedTestScanBudget {
+    paths: Vec<std::path::PathBuf>,
+}
+
+#[cfg(test)]
+impl ScopedTestScanBudget {
+    pub(crate) fn new(entries: Vec<(std::path::PathBuf, TestScanBudgetFactory)>) -> Self {
+        let mut paths = Vec::with_capacity(entries.len());
+        let mut guard = test_scan_budgets().lock().unwrap_or_else(|err| err.into_inner());
+        for (path, budget) in entries {
+            paths.push(path.clone());
+            guard.insert(path, budget);
+        }
+        Self { paths }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedTestScanBudget {
+    fn drop(&mut self) {
+        let mut guard = test_scan_budgets().lock().unwrap_or_else(|err| err.into_inner());
+        for path in &self.paths {
+            guard.remove(path);
+        }
+    }
+}
+
 fn scan_dir_blocking(path: &Path, limits: &ScanLimits, cancelled: &AtomicBool) -> Result<CapacityScanResult, std::io::Error> {
+    #[cfg(test)]
+    let test_budget = test_scan_budgets()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(path)
+        .cloned();
+    #[cfg(test)]
+    if let Some(factory) = test_budget {
+        return scan_directory_with_budget(path, limits, cancelled, Some(move |root: &Path| factory(root)));
+    }
+
     scan_directory_with_budget(path, limits, cancelled, CAPACITY_SCAN_BUDGET.get().copied())
 }
 
@@ -837,6 +1021,12 @@ fn scan_directory_with_budget(
         // surfaced instead of silently counting zero.
         let resolved_root = std::fs::canonicalize(path)
             .map_err(|err| std::io::Error::new(err.kind(), format!("failed to resolve scan root {path:?}: {err}")))?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "capacity scan cancelled before walking",
+            ));
+        }
         let path = resolved_root.as_path();
 
         // Opt-in scans that rejected a mount must not count its whole filesystem on timeout.
@@ -907,6 +1097,9 @@ fn scan_directory_with_budget(
                 let half_budget_elapsed = match progress_monitor.update_and_check_timeout(file_count, avg_size) {
                     Ok(half_elapsed) => half_elapsed,
                     Err(e) => {
+                        if cancelled.load(Ordering::Relaxed) {
+                            return Err(e);
+                        }
                         if let Some(result) = timeout_fallback_estimate(
                             fallback_mount_path,
                             "timeout",
@@ -1072,6 +1265,13 @@ fn scan_directory_with_budget(
             }
         }
 
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("capacity scan cancelled ({file_count} files seen)"),
+            ));
+        }
+
         if entries_visited > last_progress_check_entries {
             let exact_count = file_count.min(effective_threshold);
             let avg_size = if exact_count > 0 {
@@ -1081,6 +1281,9 @@ fn scan_directory_with_budget(
             };
 
             if let Err(e) = progress_monitor.update_and_check_timeout(file_count, avg_size) {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(e);
+                }
                 if let Some(result) = timeout_fallback_estimate(
                     fallback_mount_path,
                     "final_timeout",
@@ -1726,6 +1929,270 @@ mod tests {
         drop(guard);
 
         assert!(cancelled.load(Ordering::Relaxed));
+    }
+
+    struct WorkerExitCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for WorkerExitCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn get_dir_size_async_with_shutdown_cancels_paced_scan_and_joins_worker() {
+        let temp_dir = tempfile::TempDir::new().expect("create paced scan tempdir");
+        std::fs::write(temp_dir.path().join("object.bin"), b"payload").expect("write test fixture");
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let exited = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let exited_for_budget = exited.clone();
+
+        let _budget_guard = ScopedTestScanBudget::new(vec![(
+            temp_dir.path().to_path_buf(),
+            Arc::new(move |_: &Path| {
+                let entered_tx = entered_tx.clone();
+                let exit_guard = WorkerExitCounter(exited_for_budget.clone());
+                Box::new(move || {
+                    let _keep = &exit_guard;
+                    if let Some(tx) = entered_tx.lock().unwrap_or_else(|err| err.into_inner()).take() {
+                        let _ = tx.send(());
+                    }
+                    Duration::from_secs(30)
+                })
+            }),
+        )]);
+
+        let shutdown = CancellationToken::new();
+        let scan_shutdown = shutdown.clone();
+        let scan_path = temp_dir.path().to_path_buf();
+        let scan_task = tokio::spawn(async move {
+            get_dir_size_async_with_shutdown(&scan_path, tight_limits(Duration::from_secs(60)), &scan_shutdown).await
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("paced blocking walker should start")
+            .expect("walker start signal should succeed");
+
+        let start = Instant::now();
+        shutdown.cancel();
+        let err = tokio::time::timeout(Duration::from_millis(500), scan_task)
+            .await
+            .expect("shutdown should cancel paced scan promptly")
+            .expect("scan task should not panic")
+            .expect_err("shutdown-cancelled scan must return an error, not a timeout fallback");
+
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "healthy paced scan should exit well under 500ms"
+        );
+        assert_eq!(
+            exited.load(Ordering::SeqCst),
+            1,
+            "blocking walker must exit before shutdown-cancelled scan returns"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_dir_size_async_with_shutdown_bounds_wait_for_wedged_worker() {
+        let temp_dir = tempfile::TempDir::new().expect("create wedged scan tempdir");
+        std::fs::write(temp_dir.path().join("object.bin"), b"payload").expect("write test fixture");
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        let exited = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let exited_for_budget = exited.clone();
+        let (worker_done_tx, worker_done_rx) = tokio::sync::oneshot::channel();
+        let worker_done_tx = Arc::new(std::sync::Mutex::new(Some(worker_done_tx)));
+
+        struct ReleaseNotify {
+            exited: Arc<std::sync::atomic::AtomicUsize>,
+            done_tx: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+        }
+        impl Drop for ReleaseNotify {
+            fn drop(&mut self) {
+                self.exited.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = self.done_tx.lock().unwrap_or_else(|err| err.into_inner()).take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let _budget_guard = ScopedTestScanBudget::new(vec![(
+            temp_dir.path().to_path_buf(),
+            Arc::new(move |_: &Path| {
+                let entered_tx = entered_tx.clone();
+                let release_rx = release_rx.clone();
+                let notify = ReleaseNotify {
+                    exited: exited_for_budget.clone(),
+                    done_tx: worker_done_tx.clone(),
+                };
+                Box::new(move || {
+                    let _keep = &notify;
+                    if let Some(tx) = entered_tx.lock().unwrap_or_else(|err| err.into_inner()).take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx.lock().unwrap_or_else(|err| err.into_inner()).take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    Duration::ZERO
+                })
+            }),
+        )]);
+
+        let shutdown = CancellationToken::new();
+        let scan_shutdown = shutdown.clone();
+        let scan_path = temp_dir.path().to_path_buf();
+        let scan_task = tokio::spawn(async move {
+            get_dir_size_async_with_shutdown(&scan_path, tight_limits(Duration::from_secs(60)), &scan_shutdown).await
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("wedged worker should enter blocking section")
+            .expect("wedged start notification should succeed");
+
+        let start = Instant::now();
+        shutdown.cancel();
+        let err = tokio::time::timeout(Duration::from_millis(750), scan_task)
+            .await
+            .expect("shutdown grace must bound wait for wedged blocking worker")
+            .expect("scan task should not panic")
+            .expect_err("wedged shutdown-cancelled scan must return an error");
+
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert!(
+            start.elapsed() >= SHUTDOWN_BLOCKING_SCAN_GRACE,
+            "shutdown should wait the configured grace before giving up on a wedged worker"
+        );
+        assert_eq!(exited.load(Ordering::SeqCst), 0, "wedged worker is still blocked until released");
+
+        // Once the wedged call eventually unblocks, the cancellation flag is
+        // already set so the walker exits cleanly on the next check.
+        release_tx.send(()).expect("release simulated wedged blocking call");
+        tokio::time::timeout(Duration::from_secs(1), worker_done_rx)
+            .await
+            .expect("released worker should exit promptly")
+            .expect("worker completion signal should succeed");
+        assert_eq!(exited.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn get_dir_size_async_with_shutdown_already_cancelled_skips_worker() {
+        let temp_dir = tempfile::TempDir::new().expect("create cancelled scan tempdir");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_budget = calls.clone();
+
+        let _budget_guard = ScopedTestScanBudget::new(vec![(
+            temp_dir.path().to_path_buf(),
+            Arc::new(move |_: &Path| {
+                calls_for_budget.fetch_add(1, Ordering::SeqCst);
+                Box::new(|| Duration::ZERO)
+            }),
+        )]);
+
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+
+        let err = get_dir_size_async_with_shutdown(temp_dir.path(), tight_limits(Duration::from_secs(60)), &shutdown)
+            .await
+            .expect_err("pre-cancelled shutdown scan must fail immediately");
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "pre-cancelled scan must not spawn a blocking walker");
+    }
+
+    #[tokio::test]
+    async fn calculate_report_with_shutdown_discards_partial_wave_and_skips_next_wave() {
+        let temp = tempfile::TempDir::new().expect("create multi-disk report tempdir");
+        let mut disks = Vec::new();
+        let mut budgets: Vec<(std::path::PathBuf, TestScanBudgetFactory)> = Vec::new();
+        let (paced_ready_tx, mut paced_ready_rx) = tokio::sync::mpsc::unbounded_channel();
+        let exited_paced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let disk5_started = Arc::new(AtomicBool::new(false));
+
+        for idx in 0..6 {
+            let dir = temp.path().join(format!("disk-{idx}"));
+            std::fs::create_dir(&dir).expect("create disk root");
+            std::fs::write(dir.join("object.bin"), b"payload-data").expect("write object fixture");
+            disks.push(CapacityDiskRef {
+                endpoint: format!("node-{idx}"),
+                drive_path: dir.display().to_string(),
+            });
+
+            if idx == 0 {
+                // Disk 0 finishes quickly before shutdown so the report has
+                // partial results in progress when shutdown arrives.
+                budgets.push((dir, Arc::new(|_: &Path| Box::new(|| Duration::ZERO))));
+            } else if idx < 5 {
+                let tx = paced_ready_tx.clone();
+                let exited = exited_paced.clone();
+                budgets.push((
+                    dir,
+                    Arc::new(move |_: &Path| {
+                        let tx = tx.clone();
+                        let exit_guard = WorkerExitCounter(exited.clone());
+                        let first = std::cell::Cell::new(true);
+                        Box::new(move || {
+                            let _keep = &exit_guard;
+                            if first.replace(false) {
+                                let _ = tx.send(idx);
+                            }
+                            Duration::from_secs(30)
+                        })
+                    }),
+                ));
+            } else {
+                let started = disk5_started.clone();
+                budgets.push((
+                    dir,
+                    Arc::new(move |_: &Path| {
+                        started.store(true, Ordering::SeqCst);
+                        Box::new(|| Duration::ZERO)
+                    }),
+                ));
+            }
+        }
+        let _budget_guard = ScopedTestScanBudget::new(budgets);
+
+        let shutdown = CancellationToken::new();
+        let report_shutdown = shutdown.clone();
+        let report_disks = disks.clone();
+        let report_task =
+            tokio::spawn(
+                async move { calculate_data_dir_used_capacity_report_with_shutdown(&report_disks, &report_shutdown).await },
+            );
+
+        // Disks 1..=4 all entering pacing proves disk 0 already finished and
+        // disk 4 replaced it while disk 5 remains queued.
+        for _ in 0..4 {
+            tokio::time::timeout(Duration::from_secs(2), paced_ready_rx.recv())
+                .await
+                .expect("four paced disks should enter pacing")
+                .expect("paced channel should remain open");
+        }
+
+        shutdown.cancel();
+        let err = tokio::time::timeout(Duration::from_millis(500), report_task)
+            .await
+            .expect("multi-disk report should cancel promptly on shutdown")
+            .expect("report task should not panic")
+            .expect_err("cancelled multi-disk report must not return partial results");
+
+        assert!(err.to_string().contains("shutdown"), "unexpected shutdown error message: {err}");
+        assert!(
+            !disk5_started.load(Ordering::SeqCst),
+            "subsequent disk wave must never start after shutdown"
+        );
+        assert_eq!(
+            exited_paced.load(Ordering::SeqCst),
+            4,
+            "all active blocking workers should exit before cancelled report returns"
+        );
     }
 
     #[cfg(unix)]

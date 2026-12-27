@@ -107,6 +107,7 @@ fn exercise_sse_and_tls_invariants(u: &mut Unstructured<'_>, raw: &[u8]) {
             .get("x-amz-server-side-encryption-aws-kms-key-id")
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
+        let bucket_key_enabled: Option<bool> = u.arbitrary().unwrap_or(None);
         let write_ok = validate_sse_headers_for_write(
             alg.as_deref(),
             kms_key_id.as_ref(),
@@ -115,11 +116,12 @@ fn exercise_sse_and_tls_invariants(u: &mut Unstructured<'_>, raw: &[u8]) {
             ssec_key.as_ref(),
             ssec_md5.as_ref(),
             u.arbitrary().unwrap_or(false),
+            bucket_key_enabled,
         );
 
         // Mutual-exclusion security invariant: SSE-C headers must NEVER co-exist with managed SSE headers!
         let has_any_ssec = ssec_alg.is_some() || ssec_key.is_some() || ssec_md5.is_some();
-        let has_any_managed = alg.is_some() || kms_key_id.is_some() || ctx.is_some();
+        let has_any_managed = alg.is_some() || kms_key_id.is_some() || ctx.is_some() || bucket_key_enabled.is_some();
         if has_any_ssec && has_any_managed {
             assert!(
                 write_ok.is_err(),

@@ -50,11 +50,15 @@ mod lock_and_config;
 #[cfg(feature = "core")]
 mod migration_site_replication;
 #[cfg(feature = "core")]
+mod mrf_startup_replay_recovery;
+#[cfg(feature = "core")]
 mod multipart_list_parts_quorum;
 #[cfg(feature = "core")]
 mod multipool_and_admin_inputs;
 #[cfg(feature = "core")]
 mod multiprotocol;
+#[cfg(feature = "core")]
+mod post_policy_lifetime;
 #[cfg(feature = "core")]
 mod rio_v2;
 #[cfg(feature = "core")]
@@ -110,11 +114,15 @@ pub use lock_and_config::fuzz_distributed_lock_and_config;
 #[cfg(feature = "core")]
 pub use migration_site_replication::fuzz_migration_and_site_replication;
 #[cfg(feature = "core")]
+pub use mrf_startup_replay_recovery::fuzz_mrf_startup_replay_recovery;
+#[cfg(feature = "core")]
 pub use multipart_list_parts_quorum::fuzz_multipart_list_parts_quorum;
 #[cfg(feature = "core")]
 pub use multipool_and_admin_inputs::{fuzz_admin_inputs, fuzz_multipool_read_quorum};
 #[cfg(feature = "core")]
 pub use multiprotocol::fuzz_multiprotocol_wire;
+#[cfg(feature = "core")]
+pub use post_policy_lifetime::{fuzz_post_policy_lifetime, verify_post_policy_lifetime_boundaries};
 #[cfg(feature = "core")]
 pub use rio_v2::fuzz_rio_v2_compress_and_dare;
 #[cfg(feature = "core")]

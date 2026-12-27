@@ -1101,39 +1101,6 @@ pub fn send_retry_request_if_peer_current<'a>(
     body: Value,
 ) -> BoxFuture<'a, S3Result<bool>> {
     Box::pin(async move {
-        let peer = peer.clone();
-        let transport = transport.clone();
-        let path = path.to_string();
-        let access_key = access_key.to_string();
-        let secret_key = secret_key.to_string();
-        with_site_replication_state_read_lock(host, move |state| async move {
-            let current = state
-                .peers
-                .get(&peer.deployment_id)
-                .is_some_and(|current| same_identity_endpoint(&current.endpoint, &peer.endpoint));
-            if !current {
-                return Ok(false);
-            }
-            PeerAdminRequest::put(host, &transport.connection, &path, &access_key)
-                .with_client(&transport.client)
-                .send(&secret_key, &body)
-                .await?;
-            Ok(true)
-        })
-        .await
-    })
-}
-
-fn send_peer_edit_retry_if_peer_current<'a>(
-    host: &'static dyn SiteReplicationHost,
-    peer: &'a PeerInfo,
-    transport: &'a PeerTransport,
-    path: &'a str,
-    access_key: &'a str,
-    secret_key: &'a str,
-    body: Value,
-) -> BoxFuture<'a, S3Result<bool>> {
-    Box::pin(async move {
         let peer_owned = peer.clone();
         let current = with_site_replication_state_read_lock(host, move |state| async move {
             Ok(state
@@ -1145,11 +1112,11 @@ fn send_peer_edit_retry_if_peer_current<'a>(
         if !current {
             return Ok(false);
         }
-        // A peer-edit handler takes its own site's state write lock. Releasing
-        // this site's read lock before the request prevents simultaneous A -> B
-        // and B -> A retries from waiting on each other's write lock. The edit
-        // generation carried by `path` fences a delivery overtaken by a newer
-        // topology commit after this check.
+        // A replay receiver may take its own site's state write transaction
+        // (IAM item apply, peer edit). Releasing this site's read lock before
+        // the request prevents simultaneous A -> B and B -> A retries from
+        // waiting on each other's write lock. Peer edits carry a generation
+        // fence in `path`, and IAM items are judged by their source stamp.
         PeerAdminRequest::put(host, &transport.connection, path, access_key)
             .with_client(&transport.client)
             .send(secret_key, &body)
@@ -2209,7 +2176,7 @@ pub fn drain_one_site_replication_retry_event<'a>(
                     let body = serde_json::to_value(body).map_err(|err| {
                         S3Error::with_message(S3ErrorCode::InternalError, format!("serialize retry peer edit failed: {err}"))
                     })?;
-                    match send_peer_edit_retry_if_peer_current(host, peer, transport, &edit_path, access_key, secret_key, body)
+                    match send_retry_request_if_peer_current(host, peer, transport, &edit_path, access_key, secret_key, body)
                         .await
                     {
                         Ok(true) => {}
