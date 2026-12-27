@@ -92,9 +92,11 @@ fn secret_binding(key: &[u8], secret: &str) -> S3Result<[u8; 32]> {
 }
 
 fn created(id: &str, receipt: &Value) -> S3Result<AdminResponse> {
-    let etag = receipt
-        .as_str()
-        .filter(|value| valid_etag(value))
+    let fields = receipt.as_object().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    let etag = fields
+        .get("etag")
+        .and_then(Value::as_str)
+        .filter(|value| fields.len() == 1 && valid_etag(value))
         .ok_or_else(|| s3_error!(ServiceUnavailable))?;
     let mut user = User::basic(id.to_owned(), AccountStatus::Enabled);
     user.etag = Some(etag.to_owned());
@@ -212,7 +214,7 @@ impl Operation for UserCredentialV5Handler {
                 Admission::Fresh(permit) => permit,
             };
             let revision = edit.commit().await.map_err(write_error)?;
-            let receipt = Value::String(user_etag(store.id, &id, revision));
+            let receipt = json!({"etag":user_etag(store.id, &id, revision)});
             permit.finish(&receipt).await?;
             created(&id, &receipt)
         })

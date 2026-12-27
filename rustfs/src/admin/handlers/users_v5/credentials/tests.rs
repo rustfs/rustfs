@@ -95,7 +95,10 @@ async fn user_credential_receipts_bind_the_secret_and_only_return_public_fields(
     assert!(secret_binding(b"", "fixture-a").is_err());
     assert!(created("target", &json!({"secretKey":"fixture-a"})).is_err());
     let etag = user_etag(Uuid::new_v4(), "target", [3; 16]);
-    let (status, _, mut body) = created("target", &json!(etag)).unwrap().into_parts();
+    assert!(created("target", &json!(etag)).is_err());
+    assert!(created("target", &json!({"etag":"invalid"})).is_err());
+    assert!(created("target", &json!({"etag":etag,"secretKey":"fixture-a"})).is_err());
+    let (status, _, mut body) = created("target", &json!({"etag":etag})).unwrap().into_parts();
     assert_eq!(status, StatusCode::OK);
     let value: Value = serde_json::from_slice(&body.store_all_limited(4096).await.unwrap()).unwrap();
     assert_eq!(value, json!({"name":"users/target","accessKey":"target","status":"ENABLED","etag":etag}));
