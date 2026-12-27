@@ -1015,6 +1015,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetModuleSwitches",
             "ListAuditTargets",
             "ListNotificationTargets",
+            "ListTargetSubscriptions",
             "GetBucketQuotaStats",
             "GetRuntimeCapabilities",
             "GetReleaseInfo",

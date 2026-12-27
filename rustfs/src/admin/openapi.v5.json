@@ -803,6 +803,67 @@
         }
       }
     },
+    "/notificationTargets/{target}/subscriptions": {
+      "get": {
+        "operationId": "ListTargetSubscriptions",
+        "description": "List subscriptions for one configured target on a single-node deployment. Requires admin:GetBucketTarget and checks s3:ListBucket and s3:GetBucketNotification on each bucket. Each request examines at most 50 visible bucket configurations, or fewer for small page sizes. Continue while nextPageToken is present, even when the current page has no matches.",
+        "parameters": [
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "description": "The kind:id suffix from the notification target name, encoded as a single path segment.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "filter",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Use bucket = \"photos\" for an exact name or bucket : \"photo\" for a substring."
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "description": "Zero or omitted selects 50. Values above 500 are limited to 500.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 50
+            }
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "description": "Opaque token from the previous page. Page size may change.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of authorized subscription rules without destination settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListTargetSubscriptionsResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/notificationTargets": {
       "get": {
         "operationId": "ListNotificationTargets",
@@ -8734,6 +8795,52 @@
           "settings": {"type": "object", "additionalProperties": false, "description": "Redacted. No connection details or provider settings are exposed."},
           "source": {"type": "string", "enum": ["CONFIG", "ENV", "MIXED"]},
           "lastError": {"$ref": "#/components/schemas/Finding"}
+        }
+      },
+      "Subscription": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "bucket",
+          "events"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^notificationTargets/[^/]+/subscriptions/[0-9a-f]{64}$"
+          },
+          "bucket": {
+            "type": "string",
+            "minLength": 1
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1
+          }
+        }
+      },
+      "ListTargetSubscriptionsResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "subscriptions"
+        ],
+        "properties": {
+          "subscriptions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Subscription"
+            },
+            "maxItems": 500
+          },
+          "nextPageToken": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       },
       "ListNotificationTargetsResponse": {

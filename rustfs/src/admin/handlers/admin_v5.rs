@@ -119,6 +119,7 @@ use super::{
     },
     site_resync_v5::{CancelSiteResyncV5Handler, CreateSiteResyncV5Handler, GetSiteResyncV5Handler},
     storage_units::GetStorageUnitsV5Handler,
+    target_lists_v5::subscriptions::ListTargetSubscriptionsV5Handler,
     target_lists_v5::{ListAuditTargetsV5Handler, ListNotificationTargetsV5Handler},
     temporary_accounts_v5::GetTemporaryAccountV5Handler,
     tier::{
@@ -642,6 +643,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::GET,
         "/rustfs/admin/v5/notificationTargets",
         AdminOperation(&ListNotificationTargetsV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/notificationTargets/{target}/subscriptions",
+        AdminOperation(&ListTargetSubscriptionsV5Handler),
     )?;
     router.insert(
         Method::GET,
@@ -1383,6 +1389,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetModuleSwitches",
         "ListAuditTargets",
         "ListNotificationTargets",
+        "ListTargetSubscriptions",
         "GetKvOverview",
         "VerifyKvEntryRead",
         "GetBucketQuotaStats",
