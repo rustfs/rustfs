@@ -2025,27 +2025,46 @@ impl RustFSTestClusterEnvironment {
 
     /// Start every cluster node with a specific RustFS binary.
     ///
-    /// Upgrade compatibility tests use this to initialize a cluster with a
-    /// pinned previous release before replacing nodes with the workspace build.
+    /// Launchers can opt into the same management listeners as the workspace server.
     pub async fn start_with_binary(&mut self, binary_path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.start_cluster(binary_path, false).await
+    }
+
+    /// A full rollback keeps the reserved ports, but the previous release only serves the shared listener.
+    pub(crate) async fn start_with_previous_binary(
+        &mut self,
+        binary_path: &Path,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.start_cluster(binary_path, true).await
+    }
+
+    async fn start_cluster(
+        &mut self,
+        binary_path: &Path,
+        legacy_listener: bool,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if !self.all_stopped() {
             return Err("stop all cluster nodes before starting the cluster".into());
         }
-        if is_workspace_server(binary_path) {
+        if !legacy_listener && is_workspace_server(binary_path) {
             self.enable_management_listeners().await?;
         }
-        let result = self.start_all_nodes(binary_path).await;
+        let result = self.start_all_nodes(binary_path, legacy_listener).await;
         if result.is_err() {
             self.stop();
         }
         result
     }
 
-    async fn start_all_nodes(&mut self, binary_path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    async fn start_all_nodes(
+        &mut self,
+        binary_path: &Path,
+        legacy_listener: bool,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let volumes_arg = self.build_volumes_arg();
 
         for node_idx in 0..self.nodes.len() {
-            self.spawn_node(node_idx, binary_path, &volumes_arg, false)?;
+            self.spawn_node(node_idx, binary_path, &volumes_arg, legacy_listener)?;
         }
 
         for node_idx in 0..self.nodes.len() {

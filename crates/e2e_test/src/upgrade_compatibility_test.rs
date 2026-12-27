@@ -2724,7 +2724,8 @@ async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts
     cluster.set_env("RUST_LOG", "rustfs=warn,rustfs_notify=warn");
     cluster.set_env(ALL_DRIVES_STORAGE_CLASS_ENV.0, ALL_DRIVES_STORAGE_CLASS_ENV.1);
     configure_cluster_logs(&mut cluster)?;
-    cluster.start_with_binary(&previous_binary).await?;
+    cluster.start_with_previous_binary(&previous_binary).await?;
+    assert!(cluster.nodes.iter().all(|node| node.admin_url() == node.url));
     cluster.create_test_bucket(MIXED_BUCKET).await?;
     prepare_previous_release_baseline(&mut cluster, &previous_binary).await?;
     exercise_homogeneous_multipart(&cluster, "homogeneous-previous").await?;
@@ -2762,6 +2763,7 @@ async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts
 
     cluster.stop_node(3)?;
     cluster.start_node_from_binary(3, &current_binary).await?;
+    assert!(cluster.nodes.iter().all(|node| node.admin_url() != node.url));
     let clients = cluster.create_all_clients()?;
     wait_for_drive_readmission(&clients, MIXED_BUCKET, "homogeneous-current", DRIVE_READMISSION_TIMEOUT).await?;
     let completed_pending = finish_pending_multipart(&clients, &pending, pending_parts.concat()).await?;
@@ -2833,7 +2835,8 @@ async fn rolling_upgrade_from_previous_release_preserves_mixed_version_contracts
     } else {
         Vec::new()
     };
-    cluster.start_with_binary(&previous_binary).await?;
+    cluster.start_with_previous_binary(&previous_binary).await?;
+    assert!(cluster.nodes.iter().all(|node| node.admin_url() == node.url));
     // On 1.0.5 even a successful all-drive write can overlap startup Heal.
     // Do not kill the next peer while a worker can still hold an object lock.
     if wait != RollbackWait::None {
