@@ -181,6 +181,26 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     admin(HttpMethod::Get, "/rustfs/admin/v5/moduleSwitches", SERVER_INFO, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Patch, "/rustfs/admin/v5/moduleSwitches", CONFIG_UPDATE, RouteRiskLevel::High),
     admin(HttpMethod::Patch, "/rustfs/admin/v5/storageUnits", CONFIG_UPDATE, RouteRiskLevel::High),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/extensions", SERVER_INFO, RouteRiskLevel::Sensitive),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/extensionInstances",
+        GET_BUCKET_TARGET,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/plugins", SERVER_INFO, RouteRiskLevel::Sensitive),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/pluginInstances",
+        GET_BUCKET_TARGET,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/pluginInstances/{instance}",
+        GET_BUCKET_TARGET,
+        RouteRiskLevel::Sensitive,
+    ),
     admin(
         HttpMethod::Get,
         "/rustfs/admin/v5/auditTargets",

@@ -86,6 +86,10 @@ use super::{
         UpdateBucketMigrationV5Handler,
     },
     operation_cancel_v5::{CancelOperationV5Handler, GetKmsRekeyStatusV5Handler},
+    plugins_instances::reads_v5::{
+        GetPluginInstanceV5Handler, ListExtensionInstancesV5Handler, ListExtensionsV5Handler, ListPluginInstancesV5Handler,
+        ListPluginsV5Handler,
+    },
     policies::bindings_v5::SearchPolicyBindingsV5Handler,
     policies::mutations_v5::{CreatePolicyV5Handler, DeletePolicyV5Handler, UpdatePolicyV5Handler},
     policies_v5::{GetPolicyV5Handler, ListPoliciesV5Handler},
@@ -666,6 +670,23 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::PATCH,
         "/rustfs/admin/v5/moduleSwitches",
         AdminOperation(&UpdateModuleSwitchesV5Handler),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/extensions", AdminOperation(&ListExtensionsV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/extensionInstances",
+        AdminOperation(&ListExtensionInstancesV5Handler),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/plugins", AdminOperation(&ListPluginsV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/pluginInstances",
+        AdminOperation(&ListPluginInstancesV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/pluginInstances/{instance}",
+        AdminOperation(&GetPluginInstanceV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/auditTargets", AdminOperation(&ListAuditTargetsV5Handler))?;
     router.insert(
@@ -1458,6 +1479,11 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "UpdateStorageUnits",
         "GetModuleSwitches",
         "UpdateModuleSwitches",
+        "ListExtensions",
+        "ListExtensionInstances",
+        "ListPlugins",
+        "ListPluginInstances",
+        "GetPluginInstance",
         "ListAuditTargets",
         "ListNotificationTargets",
         "ListTargetSubscriptions",

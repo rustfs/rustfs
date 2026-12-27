@@ -1098,6 +1098,243 @@
         }
       }
     },
+    "/extensions": {
+      "get": {
+        "operationId": "ListExtensions",
+        "description": "Single-node deployment. Requires admin:ServerInfo. Reports only built-in schema declarations, without instance settings or execution privileges.",
+        "parameters": [
+          {
+            "name": "filter",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Use name = \"extensions/builtin:webhook\" for an exact resource or name : \"webhook\" for a case-insensitive ID substring."
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "description": "Zero or omitted selects 50. Values above 500 are limited to 500.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 50
+            }
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "description": "Opaque token from the previous page. Page size may change.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Extension page.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListExtensionsResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/extensionInstances": {
+      "get": {
+        "operationId": "ListExtensionInstances",
+        "description": "Single-node deployment. Requires admin:GetBucketTarget at the directory and again on the canonical v4 instance ID. Extension and plugin views apply the same resource check. No connection probes.",
+        "parameters": [
+          {
+            "name": "filter",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Use name = \"extensionInstances/builtin:webhook:notify:primary\" for an exact resource or name : \"webhook\" for a case-insensitive ID substring. Alternatively use one equality test on domain (AUDIT or NOTIFY), service (such as \"webhook\"), source (CONFIG, ENV, MIXED or RUNTIME), or state (DISABLED or UNKNOWN). Values are quoted strings."
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "description": "Zero or omitted selects 50. Values above 500 are limited to 500.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 50
+            }
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "description": "Opaque token from the previous page. Page size may change.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ExtensionInstance page.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListExtensionInstancesResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/plugins": {
+      "get": {
+        "operationId": "ListPlugins",
+        "description": "Single-node deployment. Requires admin:ServerInfo. Reports only built-in schema declarations, without instance settings or execution privileges.",
+        "parameters": [
+          {
+            "name": "filter",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Use name = \"plugins/builtin:webhook\" for an exact resource or name : \"webhook\" for a case-insensitive ID substring."
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "description": "Zero or omitted selects 50. Values above 500 are limited to 500.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 50
+            }
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "description": "Opaque token from the previous page. Page size may change.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Plugin page.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListPluginsResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/pluginInstances": {
+      "get": {
+        "operationId": "ListPluginInstances",
+        "description": "Single-node deployment. Requires admin:GetBucketTarget at the directory and again on the canonical v4 instance ID. Extension and plugin views apply the same resource check. No connection probes.",
+        "parameters": [
+          {
+            "name": "filter",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Use name = \"pluginInstances/builtin:webhook:notify:primary\" for an exact resource or name : \"webhook\" for a case-insensitive ID substring. Alternatively use one equality test on domain (AUDIT or NOTIFY), service (such as \"webhook\"), source (CONFIG, ENV, MIXED or RUNTIME), or state (DISABLED or UNKNOWN). Values are quoted strings."
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "description": "Zero or omitted selects 50. Values above 500 are limited to 500.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 50
+            }
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "description": "Opaque token from the previous page. Page size may change.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PluginInstance page.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListPluginInstancesResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/pluginInstances/{instance}": {
+      "get": {
+        "operationId": "GetPluginInstance",
+        "description": "Single-node deployment. Requires admin:GetBucketTarget at the directory and again on the canonical v4 instance ID. Extension and plugin views apply the same resource check. No connection probes.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "instance",
+            "required": true,
+            "description": "The exact v4 canonical ID, e.g. builtin:webhook:notify:primary, encoded once as a single path segment.",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PluginInstance detail.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PluginInstance"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/notificationTargets/{target}/subscriptions": {
       "get": {
         "operationId": "ListTargetSubscriptions",
@@ -9391,6 +9628,202 @@
               "type": "string"
             },
             "minItems": 1
+          }
+        }
+      },
+      "Extension": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "version",
+          "capabilities"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      },
+      "Plugin": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "version",
+          "capabilities"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      },
+      "ExtensionInstance": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "extension",
+          "state"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "extension": {
+            "type": "string",
+            "minLength": 1
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "UNKNOWN",
+              "DISABLED"
+            ],
+            "description": "DISABLED indicates a disabled instance. UNKNOWN makes no connectivity claim. Reading this directory never probes the endpoint."
+          }
+        }
+      },
+      "PluginInstance": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "plugin",
+          "keyValues",
+          "state",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "plugin": {
+            "type": "string",
+            "minLength": 1
+          },
+          "keyValues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Tag"
+            },
+            "description": "Declared provider fields only, sorted by key. Nonempty manifest secrets use the existing ***redacted*** placeholder. Credential-bearing URLs and URLs with a query or fragment are omitted."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "UNKNOWN",
+              "DISABLED"
+            ],
+            "description": "DISABLED indicates a disabled instance. UNKNOWN makes no connectivity claim. Reading this directory never probes the endpoint."
+          },
+          "etag": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Quoted revision binding the canonical instance ID, saved generation when present and effective configuration including environment overrides. This is not a write capability."
+          }
+        }
+      },
+      "ListExtensionsResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "extensions"
+        ],
+        "properties": {
+          "extensions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Extension"
+            }
+          },
+          "nextPageToken": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "ListExtensionInstancesResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "extensionInstances"
+        ],
+        "properties": {
+          "extensionInstances": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionInstance"
+            }
+          },
+          "nextPageToken": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "ListPluginsResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "plugins"
+        ],
+        "properties": {
+          "plugins": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Plugin"
+            }
+          },
+          "nextPageToken": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "ListPluginInstancesResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "pluginInstances"
+        ],
+        "properties": {
+          "pluginInstances": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PluginInstance"
+            }
+          },
+          "nextPageToken": {
+            "type": "string",
+            "minLength": 1
           }
         }
       },

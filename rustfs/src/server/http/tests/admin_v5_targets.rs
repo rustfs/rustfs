@@ -324,3 +324,81 @@ fn admin_v5_targets_scope_the_directory_and_cursors_to_the_serving_instance() {
         }
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_plugin_reads_apply_the_same_instance_denies_and_preserve_saved_secrets() {
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-plugin-reads", || async {
+        let (env, slot, _legacy) = admin_fixture().await;
+        let _restore = RestoreSwitches::capture();
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        let read = json!({"Effect":"Allow","Action":"admin:GetBucketTarget","Resource":"*"});
+        let deny =
+            json!({"Effect":"Deny","Action":"admin:GetBucketTarget","Resource":"arn:aws:s3:::builtin:webhook:notify:private"});
+        iam.set_policy(READER, policy(json!([read, deny]))).await.unwrap();
+        iam.set_policy(BOTH, policy(json!([{"Effect":"Allow","Action":"admin:ServerInfo","Resource":"*"}])))
+            .await
+            .unwrap();
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = false;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let get = |path: &str, key: &str, query: &str| answer(edge.clone(), request(path, key, query));
+        for (path, field) in [
+            ("/rustfs/admin/v5/extensions", "extensions"),
+            ("/rustfs/admin/v5/plugins", "plugins"),
+        ] {
+            checked(get(path, READER, "").await, StatusCode::FORBIDDEN);
+            let first = checked(get(path, BOTH, "pageSize=1").await, StatusCode::OK);
+            assert_eq!(first[field].as_array().unwrap().len(), 1);
+            assert!(first["nextPageToken"].is_string());
+        }
+        let plugins = "/rustfs/admin/v5/pluginInstances";
+        let extensions = "/rustfs/admin/v5/extensionInstances";
+        for path in [plugins, extensions] {
+            checked(get(path, BOTH, "").await, StatusCode::FORBIDDEN);
+            checked(get(path, READER, "pageSize=-1").await, StatusCode::BAD_REQUEST);
+        }
+        assert!(
+            read_optional_admin_server_config(env.ecstore.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        save_admin_server_config(env.ecstore.clone(), &targets(&[("public", "on"), ("private", "off")]))
+            .await
+            .unwrap();
+        let generation = || read_admin_server_config_snapshot(env.ecstore.clone());
+        let before = generation().await.unwrap().generation().unwrap();
+        for (path, field) in [(plugins, "pluginInstances"), (extensions, "extensionInstances")] {
+            let page = v5_json(get(path, READER, "").await, StatusCode::OK);
+            let rows = page[field].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            assert!(
+                rows.iter()
+                    .any(|row| row["name"] == format!("{field}/builtin:webhook:audit:private"))
+            );
+            assert!(!page.to_string().contains("builtin:webhook:notify:private"));
+            assert!(!page.to_string().contains(TOKEN));
+            let notify = v5_json(get(path, READER, "filter=domain%3D%22NOTIFY%22").await, StatusCode::OK);
+            assert_eq!(notify[field].as_array().unwrap().len(), 1);
+            assert_eq!(notify[field][0]["name"], format!("{field}/builtin:webhook:notify:public"));
+        }
+        let private = format!("{plugins}/builtin:webhook:notify:private");
+        let public = format!("{plugins}/builtin:webhook:notify:public");
+        checked(get(&private, READER, "").await, StatusCode::FORBIDDEN);
+        checked(get(&public, BOTH, "").await, StatusCode::FORBIDDEN);
+        checked(get(&public, READER, "pageSize=1").await, StatusCode::BAD_REQUEST);
+        let detail = v5_json(get(&public, READER, "").await, StatusCode::OK);
+        assert!(!detail.to_string().contains(TOKEN));
+        assert!(
+            detail["keyValues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["key"] == WEBHOOK_AUTH_TOKEN && item["value"] == "***redacted***")
+        );
+        let saved = v5_json(get(plugins, READER, "filter=state%3D%22UNKNOWN%22").await, StatusCode::OK);
+        assert!(saved["pluginInstances"].as_array().unwrap().contains(&detail));
+        assert_eq!(generation().await.unwrap().generation(), Some(before));
+    });
+}

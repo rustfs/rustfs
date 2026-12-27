@@ -147,6 +147,15 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/releaseInfo"),
         admin_route(Method::GET, "/v5/moduleSwitches"),
         admin_route(Method::PATCH, "/v5/moduleSwitches"),
+        admin_route(Method::GET, "/v5/extensions"),
+        admin_route(Method::GET, "/v5/extensionInstances"),
+        admin_route(Method::GET, "/v5/plugins"),
+        admin_route(Method::GET, "/v5/pluginInstances"),
+        admin_route_sample(
+            Method::GET,
+            "/v5/pluginInstances/{instance}",
+            "/v5/pluginInstances/builtin:webhook:notify:primary",
+        ),
         admin_route(Method::GET, "/v5/auditTargets"),
         admin_route(Method::GET, "/v5/notificationTargets"),
         admin_route_sample(
