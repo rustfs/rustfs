@@ -275,7 +275,7 @@
     "/operations": {
       "get": {
         "operationId": "ListOperations",
-        "description": "List the caller's receipts and authorized rebalance generations after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests, backfill starts, bucket metadata imports, site service account rotations, tier operations, legacy metadata repairs, site membership and repairs, transition reconciliation, recovery retries, pool reloads, scanner resets, object data cache flushes, speed tests, diagnostic reports and rebalances. Read other export receipts by name. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
+        "description": "List the caller's receipts and authorized rebalance generations after checking permission on each original resource. Supports group membership batches, object deletions and transfers, bucket provisioning, replication rule saves, quota migrations, site network tests, backfill starts, bucket metadata imports, site service account rotations, tier operations, legacy metadata repairs, site membership and repairs, transition reconciliation, recovery retries, pool reloads, scanner resets, object data cache flushes, speed tests, diagnostic reports, stopped thread profiles and rebalances. Read other export receipts by name. Ordered by operation name. Each page reads current state and permissions for receipts admitted by the first page. Continuation tokens expire after 15 minutes.",
         "parameters": [
           {
             "name": "target",

@@ -91,9 +91,9 @@ enum Family {
     ScannerReset,
     SpeedTest,
     Backfill,
+    Profile,
     Network,
     Tier,
-    Profile,
 }
 
 impl Family {
@@ -585,9 +585,9 @@ impl Operation for ListOperationsV5Handler {
             Family::ScannerReset,
             Family::SpeedTest,
             Family::Backfill,
+            Family::Profile,
             Family::Network,
             Family::Tier,
-            Family::Profile,
         ] {
             let groups = family == Family::Groups;
             if (replication_only && family != Family::Replication)
@@ -733,6 +733,16 @@ mod tests {
     use crate::storage::storage_api::ecstore_bucket::metadata_sys::ReplicationRuleCommit;
     use http::Method;
     use proptest::prelude::*;
+
+    #[test]
+    fn profile_cursor_preserves_lexical_operation_order() {
+        // Cursor families are serialized by name, including pre-profile tokens.
+        let cursor = |name: &str| serde_json::from_value::<Family>(json!(name)).unwrap();
+        let profile = cursor("Profile");
+        assert!(cursor("Backfill") < profile);
+        assert!(profile < cursor("Network"));
+        assert!(profile < cursor("Tier"));
+    }
 
     #[test]
     fn list_operations_selects_collections_and_preserves_exact_bucket_targets() {
