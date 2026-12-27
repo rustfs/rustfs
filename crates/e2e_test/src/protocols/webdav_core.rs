@@ -759,6 +759,7 @@ pub async fn test_webdav_core_operations() -> Result<()> {
         );
         info!("PASS: WebDAV authentication failure (GHSA-3p3x) test successful");
 
+        propfind_lists_all_s3_pages(&client, &base_url, &admin_base_url).await?;
         info!("WebDAV core tests passed");
         Ok(())
     }
@@ -776,28 +777,16 @@ async fn test_webdav_core_operations_direct() -> Result<()> {
     test_webdav_core_operations().await
 }
 
-#[tokio::test]
-async fn propfind_lists_all_s3_pages() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use crate::common::RustFSTestEnvironment;
+async fn propfind_lists_all_s3_pages(client: &Client, base_url: &str, s3_url: &str) -> Result<()> {
+    use crate::common::build_test_s3_config;
     use aws_sdk_s3::primitives::ByteStream;
     use futures::{StreamExt, TryStreamExt, stream};
     use quick_xml::{Reader, events::Event};
 
-    let mut env = RustFSTestEnvironment::new().await?;
-    let address = format!("127.0.0.1:{}", RustFSTestEnvironment::find_available_port().await?);
-    env.start_rustfs_server_from_binary_without_cleanup(
-        &rustfs_binary_path_with_features(Some("webdav")),
-        vec![],
-        &[
-            ("RUSTFS_WEBDAV_ENABLE", "true"),
-            ("RUSTFS_WEBDAV_ADDRESS", &address),
-            ("RUSTFS_WEBDAV_TLS_ENABLED", "false"),
-        ],
-    )
-    .await?;
+    let config = build_test_s3_config(s3_url, DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY, None, "webdav");
+    let s3 = aws_sdk_s3::Client::from_conf(config);
     let bucket = "webdav-pages";
-    env.create_test_bucket(bucket).await?;
-    let s3 = env.create_s3_client();
+    s3.create_bucket().bucket(bucket).send().await?;
     let put = |key: String| {
         s3.put_object()
             .bucket(bucket)
@@ -836,11 +825,10 @@ async fn propfind_lists_all_s3_pages() -> Result<(), Box<dyn std::error::Error +
     expected.dedup();
     assert_eq!(expected.len(), 1003);
 
-    let client = create_client();
     for depth in ["0", "1"] {
         let response = client
-            .request(Method::from_bytes(b"PROPFIND")?, format!("http://{address}{path}"))
-            .basic_auth(&env.access_key, Some(&env.secret_key))
+            .request(Method::from_bytes(b"PROPFIND")?, format!("{base_url}{path}"))
+            .header("Authorization", basic_auth_header())
             .header("Depth", depth)
             .send()
             .await?;

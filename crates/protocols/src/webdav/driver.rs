@@ -150,6 +150,11 @@ struct DirectoryListing {
     pending_empty_files: BTreeMap<String, WebDavDirEntry>,
 }
 
+fn direct_child_name<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+    key.strip_prefix(prefix)
+        .filter(|name| !name.is_empty() && !name.contains('/'))
+}
+
 impl DirectoryListing {
     fn finish_page(&mut self, page: ListObjectsV2Output, mut entries: Vec<WebDavDirEntry>) -> FsResult<Vec<WebDavDirEntry>> {
         self.input.continuation_token = if page.is_truncated {
@@ -1532,10 +1537,7 @@ where
                 let mut entries = Vec::new();
                 for obj in &page.contents {
                     let key = obj.key.as_str();
-                    let Some(name) = key.strip_prefix(prefix) else { continue };
-                    if name.is_empty() || name.contains('/') {
-                        continue;
-                    }
+                    let Some(name) = direct_child_name(key, prefix) else { continue };
 
                     let modified = timestamp_to_system_time(obj.last_modified);
                     let entry = WebDavDirEntry {
@@ -1558,8 +1560,10 @@ where
 
                 // Add directories (common prefixes)
                 for dir in &page.common_prefixes {
+                    let Some(dir_name) = dir.prefix.strip_suffix('/').and_then(|key| direct_child_name(key, prefix)) else {
+                        continue;
+                    };
                     listing.pending_empty_files.remove(&dir.prefix);
-                    let dir_name = dir.prefix.strip_prefix(prefix).unwrap_or(&dir.prefix).trim_end_matches('/');
                     entries.push(WebDavDirEntry {
                         name: dir_name.to_owned(),
                         metadata: WebDavMetaData {
@@ -2954,9 +2958,9 @@ mod tests {
             ..Default::default()
         });
         backend.queue_list_objects_v2_ok(ListObjectsV2Output {
-            common_prefixes: vec![CommonPrefix {
-                prefix: "logs/sub/".into(),
-            }],
+            common_prefixes: ["logs/", "logs/sub/", "logs/sub/nested/", "other/"]
+                .map(|prefix| CommonPrefix { prefix: prefix.into() })
+                .into(),
             contents: vec![object("logs/z", 0)],
             ..Default::default()
         });
