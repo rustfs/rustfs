@@ -78,8 +78,8 @@ async fn generate_data_key_only_returns_one_uncached_response_and_checks_the_out
         let value: Value = serde_json::from_slice(&wire).expect("JSON response");
         assert_eq!(value.as_object().expect("object").len(), 3);
         assert!(value["keyId"] == "unit");
-        assert!(value["plaintextKey"] == STANDARD.encode_to_string(&vec![0; length]));
-        assert!(value["ciphertextBlob"] == STANDARD.encode_to_string(&[1; 20]));
+        assert!(value["plaintextKey"] == STANDARD.encode_to_string(vec![0; length]));
+        assert!(value["ciphertextBlob"] == STANDARD.encode_to_string([1; 20]));
     }
 }
 
