@@ -5,11 +5,11 @@
 
 ## Roll Out Iceberg Metadata Retention
 
-Leave `RUSTFS_TABLE_CATALOG_METADATA_LOG_RETENTION_FLEET_CONFIRMED` at its default of `false` during a rolling upgrade. Table properties alone do not enable automatic trimming. Set the flag to `true` on all nodes only after all serving nodes, maintenance workers and rollback targets support [metadata retention records](../architecture/compat-cleanup-register.md). Older releases can reject commit fingerprints and cleanup records or fail to replay a trimmed commit.
+Leave `RUSTFS_TABLE_CATALOG_METADATA_LOG_RETENTION_FLEET_CONFIRMED` at its default of `false` during a rolling upgrade. Table properties alone do not enable automatic trimming. Set the flag to `true` on all nodes only after all serving nodes, maintenance workers and rollback targets support [metadata retention records](../architecture/compat-cleanup-register.md). Older releases can reject commit fingerprints or fail to replay a trimmed commit.
 
-With the flag enabled, catalog-generated metadata retains the newest `write.metadata.previous-versions-max` history entries (default 100, minimum 1). Check the new head's `metadata-log` after the next commit. Trimming leaves old files in place by default. To request best-effort deletion of files dropped by future commits, set the table property `write.metadata.delete-after-commit.enabled` to `true`. The committing principal needs `s3:GetObject` and `s3:DeleteObject` on those files. Protected or still referenced metadata can remain.
+With the flag enabled, catalog-generated metadata retains the newest `write.metadata.previous-versions-max` history entries (default 100, minimum 1). Check the new head's `metadata-log` after the next commit. Trimming leaves old files in place by default. To request best-effort deletion of files dropped by future commits, set the table property `write.metadata.delete-after-commit.enabled` to `true`. The committing principal needs `s3:GetObject` and `s3:DeleteObject` on those files. Post-commit deletion is bounded inline best-effort per commit. Remaining files, including those skipped due to transient errors, fall back to periodic table metadata maintenance GC according to its configuration and retention protections. Protected or still referenced metadata can remain.
 
-Turning the fleet flag off stops new retention writes. Existing cleanup work can still run, and the flag cannot restore deleted files or remove persisted compatibility requirements. To stop deletion for a table, set `write.metadata.delete-after-commit.enabled` to `false` before disabling the fleet flag.
+Turning the fleet flag off stops new retention writes and inline post-commit deletes. The flag cannot restore deleted files or remove persisted commit fingerprints.
 
 ## Disable A Table Catalog
 

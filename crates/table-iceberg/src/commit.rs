@@ -308,7 +308,8 @@ pub trait IcebergCatalogCommit: Send + Sync {
         publication: &(dyn IcebergGraphPublication + Sync),
     ) -> TableCatalogStoreResult<TableCommitResult>;
 
-    /// Deletes eligible dropped metadata and hands off candidates outside the inline budget.
+    /// Attempts bounded inline best-effort deletion of eligible dropped metadata.
+    /// Remaining candidates can be reclaimed by periodic table metadata maintenance.
     ///
     /// # Errors
     /// Returns storage or publication errors for the cleanup only. The commit is already published.

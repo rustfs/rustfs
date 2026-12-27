@@ -131,7 +131,8 @@ where
 ///
 /// # Errors
 /// Propagates read, parser task, and delete errors, including a failed ETag precondition.
-pub fn delete_owned_table_metadata_object<'a, B>(
+#[cfg(test)]
+pub(crate) fn delete_owned_table_metadata_object<'a, B>(
     backend: &'a B,
     table_bucket: &'a str,
     object: &'a str,

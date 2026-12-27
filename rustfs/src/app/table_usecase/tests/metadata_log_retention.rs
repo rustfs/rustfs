@@ -4,9 +4,8 @@
 use super::*;
 use crate::table_catalog::{
     ICEBERG_METADATA_DELETE_AFTER_COMMIT_ENABLED_PROPERTY, ICEBERG_METADATA_PREVIOUS_VERSIONS_MAX_PROPERTY, IdentifierSegment,
-    Namespace, ObjectTableCatalogStore, PostCommitMetadataCleanupBudget, TableMaintenanceConfig,
-    TableMetadataCleanupAuthorization, TableMetadataCleanupBacklogDrainResult, TableSnapshotExpirationConfig,
-    default_table_metadata_file_path, read_table_metadata_value,
+    Namespace, ObjectTableCatalogStore, TableSnapshotExpirationConfig, default_table_metadata_file_path,
+    read_table_metadata_value,
 };
 use serde_json::{Value, json};
 
@@ -732,218 +731,43 @@ async fn rollback_rejects_missing_direct_history_and_preserves_backup_eligibilit
 }
 
 #[tokio::test]
-async fn inline_denial_is_excluded_from_a_large_paged_backlog() {
+async fn large_history_trim_bounds_inline_cleanup_without_sidecars_and_skips_denied_objects() {
     let table = TestTable::new().await;
-    let history = table.seed_history(500, &[]).await;
-    let authorizer = TableCommitObjectBackend::test(
-        table.backend.clone(),
-        Arc::new(tokio::sync::Mutex::new(Vec::new())),
-        Some(history[0].clone()),
-    );
+    let history = table.seed_history(40, &[]).await;
+    let authorized_objects = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let authorizer =
+        TableCommitObjectBackend::test(table.backend.clone(), Arc::clone(&authorized_objects), Some(history[0].clone()));
     let response = table
-        .commit_with(&authorizer, update_properties("bounded", retention_properties("100")))
+        .commit_with(&authorizer, update_properties("bounded", retention_properties("1")))
         .await;
+    assert_eq!(metadata_log_keys(&response.metadata), vec![object_key(&table.initial.metadata_location)]);
+    assert!(table.exists(&response.metadata_location).await);
     {
         let state = table.backend.state.lock().await;
         for attempts in [&state.read_attempts, &state.delete_attempts] {
-            let total: usize = history
-                .iter()
-                .map(|key| attempts.get(&(BUCKET.to_string(), key.clone())).copied().unwrap_or(0))
-                .sum();
-            assert_eq!(total, 15);
-            assert!(!attempts.contains_key(&(BUCKET.to_string(), history[0].clone())));
+            for (index, key) in history.iter().enumerate() {
+                assert_eq!(
+                    attempts.get(&(BUCKET.to_string(), key.clone())).copied().unwrap_or(0),
+                    usize::from((1..16).contains(&index)),
+                    "wrong number of inline attempts for {key}",
+                );
+            }
         }
     }
-    let backlog = table
-        .store
-        .get_table_metadata_cleanup_backlog(BUCKET, "analytics", "events")
-        .await
-        .expect("read backlog")
-        .expect("backlog exists");
-    assert_eq!(backlog.authorization, TableMetadataCleanupAuthorization::RequiresMaintenanceOrCallerAuth);
-    assert_eq!(backlog.pending_candidates, history[16..272]);
-    assert_eq!(backlog.pending_pages.len(), 1);
-    let allow_all = TableCommitObjectBackend::test(table.backend.clone(), Arc::new(tokio::sync::Mutex::new(Vec::new())), None);
-    let retained = metadata_log_keys(&response.metadata);
-    let mut deleted = 0;
-    for index in 0..10 {
-        let result = table
-            .store
-            .drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer(
-                BUCKET,
-                "analytics",
-                "events",
-                PostCommitMetadataCleanupBudget::MAINTENANCE,
-                &allow_all,
-            )
-            .await
-            .expect("drain a bounded batch");
-        assert!(result.inspected <= 64 && result.deleted <= 64);
-        deleted += result.deleted;
-        if !result.remaining {
-            assert!(index > 0, "large backlog should take multiple batches");
-            break;
+    {
+        let authorized = authorized_objects.lock().await;
+        assert!(authorized.contains(&(history[0].clone(), S3Action::DeleteObjectAction)));
+        for key in &history[16..] {
+            assert!(
+                !authorized.iter().any(|(object, _)| object == key),
+                "overflow candidate {key} was authorized inline"
+            );
         }
     }
-    assert_eq!(deleted, history.len() - 99 - 16);
-    assert!(
-        table
-            .store
-            .get_table_metadata_cleanup_backlog(BUCKET, "analytics", "events")
-            .await
-            .expect("read backlog")
-            .is_none()
-    );
+    assert_no_cleanup_sidecar_writes(&table.backend).await;
     for (index, key) in history.iter().enumerate() {
-        assert_eq!(table.exists(key).await, index == 0 || retained.contains(key), "wrong retention for {key}");
+        assert_eq!(table.exists(key).await, index == 0 || index >= 16, "wrong retention for {key}");
     }
-}
-
-#[tokio::test]
-async fn per_object_denial_is_excluded_from_small_deferred_batch() {
-    let table = TestTable::new().await;
-    let history = table.seed_history(20, &[]).await;
-    let backend = TableCommitObjectBackend::test(
-        table.backend.clone(),
-        Arc::new(tokio::sync::Mutex::new(Vec::new())),
-        Some(history[17].clone()),
-    );
-    table
-        .commit_with(&backend, update_properties("denied-deferred", retention_properties("1")))
-        .await;
-    for key in &history[..16] {
-        assert!(!table.exists(key).await, "{key} should be deleted inline");
-    }
-    let backlog = table
-        .store
-        .get_table_metadata_cleanup_backlog(BUCKET, "analytics", "events")
-        .await
-        .expect("read backlog")
-        .expect("authorized candidates should be deferred");
-    assert_eq!(backlog.authorization, TableMetadataCleanupAuthorization::Authorized);
-    assert_eq!(backlog.pending_candidates, [16, 18, 19].map(|index| history[index].clone()));
-    assert!(backlog.pending_pages.is_empty());
-    let drained = table
-        .store
-        .drain_table_metadata_cleanup_backlog_batch(BUCKET, "analytics", "events")
-        .await
-        .expect("drain");
-    assert_eq!(drained.deleted, 3);
-    assert!(!drained.remaining);
-    for (index, key) in history.iter().enumerate() {
-        assert_eq!(table.exists(key).await, index == 17, "wrong retention for {key}");
-    }
-}
-
-#[tokio::test]
-async fn denied_cleanup_cannot_enqueue_work_when_the_first_unchecked_candidate_is_denied() {
-    let table = TestTable::new().await;
-    let history = table.seed_history(81, &[]).await;
-    let backend = TableCommitObjectBackend::test(
-        table.backend.clone(),
-        Arc::new(tokio::sync::Mutex::new(Vec::new())),
-        Some(history[16].clone()),
-    );
-    table
-        .commit_with(&backend, update_properties("denied-handoff", retention_properties("1")))
-        .await;
-    assert!(!table.exists(&history[15]).await);
-    assert!(table.exists(&history[16]).await);
-    assert!(table.exists(&history[17]).await);
-    assert!(
-        table
-            .store
-            .get_table_metadata_cleanup_backlog(BUCKET, "analytics", "events")
-            .await
-            .expect("read backlog")
-            .is_none()
-    );
-}
-
-#[tokio::test]
-async fn unchecked_backlog_requires_maintenance_authority_or_per_object_caller_authorization() {
-    let table = TestTable::new().await;
-    let history = table.seed_history(500, &[]).await;
-    let backend = TableCommitObjectBackend::test(
-        table.backend.clone(),
-        Arc::new(tokio::sync::Mutex::new(Vec::new())),
-        Some(history[300].clone()),
-    );
-    table
-        .commit_with(&backend, update_properties("unchecked", retention_properties("1")))
-        .await;
-    let backlog = table
-        .store
-        .get_table_metadata_cleanup_backlog(BUCKET, "analytics", "events")
-        .await
-        .expect("read backlog")
-        .expect("unchecked candidates should be deferred");
-    assert_eq!(backlog.authorization, TableMetadataCleanupAuthorization::RequiresMaintenanceOrCallerAuth);
-    assert_eq!(backlog.pending_pages.len(), 1);
-    let blocked = TableMetadataCleanupBacklogDrainResult {
-        remaining: true,
-        ..Default::default()
-    };
-    let drain = || {
-        table
-            .store
-            .drain_table_metadata_cleanup_backlog_batch(BUCKET, "analytics", "events")
-    };
-    assert_eq!(drain().await.expect("check disabled drain"), blocked);
-    assert!(table.exists(&history[16]).await);
-
-    for batch in 0..5 {
-        let result = table
-            .store
-            .drain_table_metadata_cleanup_backlog_batch_with_budget_and_authorizer(
-                BUCKET,
-                "analytics",
-                "events",
-                PostCommitMetadataCleanupBudget::MAINTENANCE,
-                &backend,
-            )
-            .await
-            .expect("caller can drain by checking each candidate");
-        assert!(result.remaining);
-        assert_eq!(result.deleted, if batch < 4 { 64 } else { 63 });
-    }
-    assert!(table.exists(&history[300]).await);
-    assert!(!table.exists(&history[301]).await);
-    assert!(table.exists(&history[336]).await);
-
-    let mut config = TableMaintenanceConfig {
-        background_enabled: true,
-        delete_enabled: true,
-        worker_paused: true,
-        ..TableMaintenanceConfig::default()
-    };
-    table
-        .store
-        .put_table_maintenance_config(BUCKET, "analytics", "events", config.clone())
-        .await
-        .expect("pause the worker");
-    assert_eq!(drain().await.expect("check paused drain"), blocked);
-    assert!(table.exists(&history[336]).await);
-
-    config.worker_paused = false;
-    table
-        .store
-        .put_table_maintenance_config(BUCKET, "analytics", "events", config)
-        .await
-        .expect("enable maintenance deletion");
-    table
-        .store
-        .run_table_metadata_maintenance_worker_once(BUCKET, "analytics", "events", "authorized-drain".into())
-        .await
-        .expect("enabled worker should drain the first page batch");
-    assert!(!table.exists(&history[336]).await);
-    assert!(table.exists(&history[300]).await);
-    assert!(table.exists(&history[400]).await);
-    assert_eq!(drain().await.expect("drain next page batch").deleted, 64);
-    let last = drain().await.expect("drain last page batch");
-    assert_eq!(last.deleted, 36);
-    assert!(!last.remaining);
-    assert!(table.exists(&history[300]).await);
 }
 
 #[tokio::test]
@@ -1243,7 +1067,7 @@ async fn assert_no_cleanup_sidecar_writes(backend: &TestTableCatalogObjectBacken
             .await
             .put_attempts
             .keys()
-            .all(|(_, key)| !key.ends_with("/metadata-cleanup-backlog.json") && !key.contains("/backlog-pages/"))
+            .all(|(_, key)| !key.contains("metadata-cleanup-backlog") && !key.contains("backlog-pages"))
     );
 }
 

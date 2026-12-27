@@ -775,10 +775,6 @@ impl<B: crate::table_catalog::TableCatalogObjectBackend> TableCommitGraphPublica
 impl<B: crate::table_catalog::TableCatalogObjectBackend> crate::table_catalog::PostCommitMetadataCleanupAuthorizer
     for TableCommitObjectBackend<B>
 {
-    fn is_preauthorized(&self) -> bool {
-        matches!(self.authorization, TableCommitObjectAuthorization::Preauthorized)
-    }
-
     async fn authorize_candidate_read(&self, bucket: &str, object: &str) -> crate::table_catalog::TableCatalogStoreResult<()> {
         self.check_authorization(bucket, object, S3Action::GetObjectAction)
             .await
