@@ -1329,9 +1329,11 @@ fn admin_v5_replication_sections_are_independent_and_target_cursor_stays_bucket_
 
         config.admin_v5_disabled_methods.push("CreateReplicationTarget".into());
         let disabled = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
-        v5_json(
-            answer(disabled, signed(TARGETS, "", AUTHORITY, ROOT, ROOT_SECRET, Signed::Header)).await,
-            StatusCode::NOT_FOUND,
-        );
+        for path in [TARGETS, CROSS] {
+            v5_json(
+                answer(disabled.clone(), signed(path, "", AUTHORITY, ROOT, ROOT_SECRET, Signed::Header)).await,
+                StatusCode::NOT_FOUND,
+            );
+        }
     });
 }
