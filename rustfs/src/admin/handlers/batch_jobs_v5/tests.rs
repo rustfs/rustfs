@@ -98,7 +98,17 @@ async fn batch_job_records_isolate_caller_run_incarnation_and_deployment() {
     assert!(job.validate(Uuid::new_v4(), &scope.caller, id).is_err());
     assert!(job.validate(scope.store.id, &scope.caller, Uuid::new_v4()).is_err());
     assert_ne!(scope.prefix(), other.prefix());
-    assert!(job.check_replay(&same).is_err());
+    assert_eq!(job.check_replay(&same).unwrap_err().code(), &S3ErrorCode::ServiceUnavailable);
+    let mut record = serde_json::to_value(&job).unwrap();
+    for (phase, expected) in [
+        ("Invalid", S3ErrorCode::InvalidArgument),
+        ("Conflict", S3ErrorCode::OperationAborted),
+    ] {
+        record["phase"] = json!(phase);
+        let saved: Job = serde_json::from_value(record.clone()).unwrap();
+        saved.validate(scope.store.id, &scope.caller, id).unwrap();
+        assert_eq!(saved.check_replay(&same).unwrap_err().code(), &expected);
+    }
     let changed = Job::new(&scope, id, Uuid::new_v4(), spec());
     assert_eq!(job.check_replay(&changed).unwrap_err().code().as_str(), "RequestIdReused");
     let mut status = BucketReplicationResyncStatus::new();

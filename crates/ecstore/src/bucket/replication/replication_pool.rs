@@ -6766,8 +6766,13 @@ mod tests {
         let peer = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("node-b", shared))).await;
         let bucket = "batch-conditional-cancel";
         let arn = "arn:target";
-        let old = test_resync_opts(bucket, arn, "old");
-        let next = test_resync_opts(bucket, arn, "next");
+        // The wire format maps the Unix epoch to an absent cutoff. Use a
+        // real cutoff so dropping it actually changes the cancellation key.
+        let cutoff = Some(OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap());
+        let mut old = test_resync_opts(bucket, arn, "old");
+        old.resync_before = cutoff;
+        let mut next = test_resync_opts(bucket, arn, "next");
+        next.resync_before = cutoff;
         assert!(first.clone().admit_bucket_resync(old.clone()).await.expect("admit old run"));
         first
             .resyncer
@@ -6797,6 +6802,7 @@ mod tests {
         );
         let active = first.read_durable_bucket_resync_status(bucket).await.expect("read successor");
         assert_eq!(active.targets_map[arn].resync_id, "next");
+        assert_eq!(active.targets_map[arn].resync_before_date, cutoff);
         assert_eq!(active.targets_map[arn].resync_status, ResyncStatusType::ResyncPending);
         let successor = active.targets_map[arn].start_time.unwrap();
         let mut mismatched = next.clone();
