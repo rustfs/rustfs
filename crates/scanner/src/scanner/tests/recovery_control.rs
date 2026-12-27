@@ -508,6 +508,35 @@ async fn scanner_recovery_intent_accept_is_durable_and_idempotent() {
 
 #[tokio::test]
 #[serial]
+async fn scanner_recovery_intent_read_waits_for_the_transition_writer() {
+    let (_dir, store) = setup_scanner_cycle_store().await;
+    let id = "d".repeat(64);
+    let path = format!(".usage.v2.recovery-intents/{id}.json");
+    let record = synthetic_recovery_intent_record(id.clone(), "running");
+    save_config(store.clone(), &path, serde_json::to_vec(&record).expect("encode intent"))
+        .await
+        .expect("persist running intent");
+
+    let lock = store.new_ns_lock(RUSTFS_META_BUCKET, &path).await.expect("intent lock");
+    let writer = lock
+        .get_write_lock_quiet(Duration::from_secs(1))
+        .await
+        .expect("hold the transition writer");
+    let mut read = Box::pin(get_scanner_usage_recovery_intent(store, &id));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut read).await.is_err(),
+        "a status read must not access an intent while the writer is replacing its shards"
+    );
+    drop(writer);
+    let observed = tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .expect("the same read should resume after the writer releases the lock")
+        .expect("read intent after transition");
+    assert_eq!(observed, Some(record));
+}
+
+#[tokio::test]
+#[serial]
 async fn scanner_recovery_intent_accept_requires_confirmed_readback() {
     let (_dir, store) = setup_scanner_cycle_store().await;
     let _fault = recovery_intent_accept_fault::corrupt_next_accept_readback();

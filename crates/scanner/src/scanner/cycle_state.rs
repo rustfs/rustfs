@@ -883,17 +883,10 @@ async fn read_recovery_intent_record_with_revision(
     storeapi: Arc<impl ScannerObjectIO>,
     path: &str,
 ) -> Result<Option<(ScannerRecoveryIntentRecord, DataUsageCacheRevision)>, ScannerError> {
+    // A transition replaces multiple shards. Read one generation under the object lock,
+    // then release it with the reader before attempting the conditional write.
     let mut reader = match storeapi
-        .get_object_reader(
-            RUSTFS_META_BUCKET,
-            path,
-            None,
-            http::HeaderMap::new(),
-            &ScannerObjectOptions {
-                no_lock: true,
-                ..Default::default()
-            },
-        )
+        .get_object_reader(RUSTFS_META_BUCKET, path, None, http::HeaderMap::new(), &ScannerObjectOptions::default())
         .await
     {
         Ok(reader) => reader,
