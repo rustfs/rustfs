@@ -55,8 +55,12 @@ async fn set_user_access_preserves_disabled_identity_and_serializes_legacy_remov
     assert_eq!(result.groups, ["second"]);
     assert_eq!(result.direct.policies, ["readwrite"]);
     assert_ne!(result.direct.mapping_revision, before.direct.mapping_revision);
-    let current = iam.user_access_record(user).await.unwrap();
-    assert_eq!(current.direct.mapping_revision, result.direct.mapping_revision);
+    // The pinned removal is next in the parent lock's FIFO queue. Read the
+    // persisted mapping directly until we poll the removal to completion.
+    let current = iam.policy_binding_record(user, false).await.unwrap();
+    assert_eq!(current.principal_revision, result.direct.principal_revision);
+    assert_eq!(current.mapping_revision, result.direct.mapping_revision);
+    assert_eq!(current.policies, ["readwrite"]);
     let (preserved, after) = store.user_record(user).await.unwrap();
     assert_eq!(after, revision);
     assert_eq!(identity.sts_generation, preserved.sts_generation);
@@ -71,6 +75,8 @@ async fn set_user_access_preserves_disabled_identity_and_serializes_legacy_remov
     assert_eq!(view.user_policies[user].policies, "readwrite");
     timeout(Duration::from_secs(8), legacy).await.unwrap().unwrap();
     let removed = iam.user_access_record(user).await.unwrap();
+    assert_eq!(removed.direct.mapping_revision, result.direct.mapping_revision);
+    assert_eq!(removed.status, AccountStatus::Disabled);
     assert!(removed.groups.is_empty());
     assert!(matches!(
         iam.prepare_user_access(user, &["first".into()], &[], None, |record| record.groups == result.groups)
