@@ -107,6 +107,7 @@ pub(super) async fn authorize(
             | ops::get_v5_nodes_by_node_heal_responsibilities::NAME
             | ops::get_v5_nodes_by_node_heal_responsibilities_by_responsibility::NAME
             | ops::get_v5_notification_targets::NAME
+            | ops::get_v5_notification_targets_by_target_subscriptions::NAME
             | ops::get_v5_object_data_cache::NAME
             | ops::get_v5_operations::NAME
             | ops::get_v5_operations_by_operation::NAME
@@ -231,6 +232,7 @@ pub(super) async fn authorize(
             | ops::post_v5_object_transfers::NAME
             | ops::post_v5_object_zip_downloads::NAME
             | ops::post_v5_operations_by_operation_cancel::NAME
+            | ops::post_v5_policy_bindings_search::NAME
             | ops::post_v5_pools_check_config::NAME
             | ops::post_v5_pools_enter_maintenance::NAME
             | ops::post_v5_pools_exit_maintenance::NAME
@@ -250,6 +252,7 @@ pub(super) async fn authorize(
             | ops::post_v5_site_replication_test_network::NAME
             | ops::post_v5_site_resyncs::NAME
             | ops::post_v5_site_resyncs_by_resync_cancel::NAME
+            | ops::post_v5_speed_tests::NAME
             | ops::post_v5_tiers::NAME
             | ops::post_v5_tiers_by_tier_mutations_by_mutation_cancel::NAME
             | ops::post_v5_tiers_by_tier_retry_cleanup::NAME
@@ -480,6 +483,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_notification_targets::NAME => {
             Some((ops::get_v5_notification_targets::AUTH, Some(AdminAction::GetBucketTargetAction)))
         }
+        ops::get_v5_notification_targets_by_target_subscriptions::NAME => Some((
+            ops::get_v5_notification_targets_by_target_subscriptions::AUTH,
+            Some(AdminAction::GetBucketTargetAction),
+        )),
         ops::get_v5_object_data_cache::NAME => {
             Some((ops::get_v5_object_data_cache::AUTH, Some(AdminAction::ServerInfoAdminAction)))
         }
@@ -682,6 +689,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_object_transfers::NAME => Some((ops::post_v5_object_transfers::AUTH, None)),
         ops::post_v5_object_zip_downloads::NAME => Some((ops::post_v5_object_zip_downloads::AUTH, None)),
         ops::post_v5_operations_by_operation_cancel::NAME => Some((ops::post_v5_operations_by_operation_cancel::AUTH, None)),
+        ops::post_v5_policy_bindings_search::NAME => Some((ops::post_v5_policy_bindings_search::AUTH, None)),
         ops::post_v5_pools_check_config::NAME => {
             Some((ops::post_v5_pools_check_config::AUTH, Some(AdminAction::DecommissionAdminAction)))
         }
@@ -743,6 +751,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             ops::post_v5_site_resyncs_by_resync_cancel::AUTH,
             Some(AdminAction::SiteReplicationResyncAction),
         )),
+        ops::post_v5_speed_tests::NAME => Some((ops::post_v5_speed_tests::AUTH, Some(AdminAction::HealthInfoAdminAction))),
         ops::post_v5_tiers::NAME => Some((ops::post_v5_tiers::AUTH, Some(AdminAction::SetTierAction))),
         ops::post_v5_tiers_by_tier_mutations_by_mutation_cancel::NAME => Some((
             ops::post_v5_tiers_by_tier_mutations_by_mutation_cancel::AUTH,
@@ -1639,6 +1648,10 @@ mod tests {
         };
         let bucket = BucketName::new("other-bucket").unwrap();
         assert_eq!(background::AUTH.actions(), &["admin:Heal"]);
+        assert_eq!(
+            ops::post_v5_policy_bindings_search::AUTH.actions(),
+            &["admin:ListGroups", "admin:ListUsers", "admin:ListUserPolicies"]
+        );
         assert_eq!(summary::AUTH.actions(), &["admin:Heal"]);
         assert_eq!(cache::AUTH.actions(), &["admin:ServerInfo"]);
         assert_eq!(profiling::AUTH.actions(), &["admin:Profiling"]);
@@ -1652,6 +1665,16 @@ mod tests {
         assert_eq!(status::AUTH.actions(), &["admin:SiteReplicationInfo"]);
         for (name, auth, expected) in [
             (background::NAME, background::AUTH, Some(AdminAction::HealAdminAction)),
+            (
+                ops::post_v5_speed_tests::NAME,
+                ops::post_v5_speed_tests::AUTH,
+                Some(AdminAction::HealthInfoAdminAction),
+            ),
+            (
+                ops::get_v5_notification_targets_by_target_subscriptions::NAME,
+                ops::get_v5_notification_targets_by_target_subscriptions::AUTH,
+                Some(AdminAction::GetBucketTargetAction),
+            ),
             (
                 ops::get_v5_heal_responsibilities::NAME,
                 ops::get_v5_heal_responsibilities::AUTH,
@@ -1818,6 +1841,7 @@ mod tests {
             (storage::NAME, storage::AUTH, Some(AdminAction::StorageInfoAdminAction)),
             (health::NAME, health::AUTH, Some(AdminAction::HealthInfoAdminAction)),
             (snapshot::NAME, snapshot::AUTH, None),
+            (ops::post_v5_policy_bindings_search::NAME, ops::post_v5_policy_bindings_search::AUTH, None),
             (usage::NAME, usage::AUTH, None),
             (
                 ops::get_v5_legacy_replica_metadata::NAME,
