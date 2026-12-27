@@ -449,6 +449,11 @@ impl Operation for SetPolicyForUserOrGroup {
             return Err(s3_error!(InternalError, "iam is not initialized"));
         };
 
+        let binding_target = iam_store
+            .lock_binding_target(&query.user_or_group, query.is_group)
+            .await
+            .map_err(iam_error_to_s3_error)?;
+
         if !query.is_group {
             match iam_store.is_temp_user(&query.user_or_group).await {
                 Ok((ok, _)) => {
@@ -543,6 +548,7 @@ impl Operation for SetPolicyForUserOrGroup {
                 S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
             })?;
 
+        drop(binding_target);
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "policy-mapping".to_string(),
             policy_mapping: Some(SRPolicyMapping {
@@ -941,6 +947,15 @@ pub(crate) fn handle_builtin_policy_association(
             return Err(s3_error!(InternalError, "iam not init"));
         };
 
+        let target = if assoc_req.user.is_empty() {
+            &assoc_req.group
+        } else {
+            &assoc_req.user
+        };
+        let binding_target = iam_store
+            .lock_binding_target(target, assoc_req.user.is_empty())
+            .await
+            .map_err(iam_error_to_s3_error)?;
         let (target_name, is_group, existing_policies) = if !assoc_req.user.is_empty() {
             match iam_store.is_temp_user(&assoc_req.user).await {
                 Ok((true, _)) => return Err(s3_error!(InvalidArgument, "temp user can't set policy")),
@@ -1049,6 +1064,7 @@ pub(crate) fn handle_builtin_policy_association(
                 S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
             })?;
 
+        drop(binding_target);
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "policy-mapping".to_string(),
             policy_mapping: Some(SRPolicyMapping {
@@ -1589,6 +1605,125 @@ mod tests {
         let (status, _, mut body) = response.into_parts();
         assert_eq!(status, StatusCode::OK);
         Ok(serde_json::from_slice(&body.store_all_limited(8192).await.unwrap()).unwrap())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn policy_binding_changes_are_scoped_versioned_and_replay_only_with_current_grants() {
+        use crate::app::context::ServerContextSlot;
+        use bindings_v5::edit::{AttachPoliciesV5Handler, DetachPoliciesV5Handler, ReplacePolicyBindingsV5Handler};
+        use serde_json::{Value, json};
+
+        async fn body(response: S3Result<AdminResponse>) -> Value {
+            let (status, _, mut payload) = response.unwrap().into_parts();
+            assert_eq!(status, StatusCode::OK);
+            serde_json::from_slice(&payload.store_all_limited(8192).await.unwrap()).unwrap()
+        }
+
+        crate::app::gating_test_env::run_large_stack_test("policy-assignment", || async {
+            let caller = "binding-editor";
+            let fixture =
+                service_account_admin_fixture("binding-owner", "owner-fixture", caller, "binding-child", "child-fixture-secret")
+                    .await;
+            let iam = &fixture.iam;
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(Arc::clone(&fixture.context)));
+            let local = "binding-target";
+            iam.create_user(
+                local,
+                &AddOrUpdateUserReq {
+                    secret_key: "target-fixture-secret".into(),
+                    status: AccountStatus::Enabled,
+                    policy: None,
+                },
+            )
+            .await
+            .unwrap();
+            iam.create_group("team", vec![local.into()]).await.unwrap();
+            iam.create_group("empty", vec![]).await.unwrap();
+            iam.policy_db_set("team", UserType::Reg, true, "readwrite").await.unwrap();
+            for (id, action) in [
+                ("list-users", "admin:ListUsers"),
+                ("list-groups", "admin:ListGroups"),
+                ("list-mappings", "admin:ListUserPolicies"),
+                ("attach", "admin:AttachUserOrGroupPolicy"),
+            ] {
+                let doc = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":action,"Resource":"*"}]});
+                iam.set_policy(id, Policy::parse_config(doc.to_string().as_bytes()).unwrap())
+                    .await
+                    .unwrap();
+            }
+            let request = |verb: &str, value: &Value| {
+                TestRequest::new(Method::POST, format!("/rustfs/admin/v5/policyBindings:{verb}"))
+                    .header("host", "admin.test")
+                    .header("content-type", "application/json")
+                    .credentials(caller, "parent-user-secret", None)
+                    .extension(slot.clone())
+                    .body(serde_json::to_vec(value).unwrap())
+                    .build()
+            };
+            let selection =
+                json!({"principals":["users/binding-target", "groups/empty", "users/binding-child", "users/missing"]});
+            let search = || search_policy_bindings(request("search", &selection));
+            iam.policy_db_set(caller, UserType::Reg, false, "list-mappings")
+                .await
+                .unwrap();
+            assert_eq!(search().await.unwrap(), json!({"policyBindings":[]}));
+            iam.policy_db_set(caller, UserType::Reg, false, "list-groups").await.unwrap();
+            let groups = search().await.unwrap();
+            assert_eq!(groups["policyBindings"].as_array().unwrap().len(), 1);
+            assert_eq!(groups["policyBindings"][0]["principal"], "groups/empty");
+            iam.policy_db_set(caller, UserType::Reg, false, "list-users").await.unwrap();
+            let users = search().await.unwrap();
+            assert_eq!(users["policyBindings"].as_array().unwrap().len(), 1);
+            let first = &users["policyBindings"][0];
+            assert_eq!(first["principal"], "users/binding-target");
+            assert_eq!(first["policies"], json!([]));
+            let input = json!({"principal":first["principal"],"policies":["policies/readonly"],"etag":first["etag"],"requestId":uuid::Uuid::new_v4()});
+            let attach = || AttachPoliciesV5Handler.call(request("attach", &input), Params::new());
+            assert_eq!(attach().await.unwrap_err().status_code(), Some(StatusCode::FORBIDDEN));
+            iam.policy_db_set(caller, UserType::Reg, false, "attach").await.unwrap();
+            let (left, right) = tokio::join!(attach(), attach());
+            let result = body(left).await;
+            assert_eq!(result, body(right).await);
+            assert_eq!(result["policies"], json!(["policies/readonly"]));
+            assert_ne!(first["etag"], result["etag"]);
+            let mut conflicting = input.clone();
+            conflicting["policies"] = json!(["policies/writeonly"]);
+            assert_eq!(
+                AttachPoliciesV5Handler
+                    .call(request("attach", &conflicting), Params::new())
+                    .await
+                    .unwrap_err()
+                    .code()
+                    .as_str(),
+                "RequestIdReused"
+            );
+            let change = |policy: &str, row: &Value| json!({"principal":row["principal"],"policies":[policy],"etag":row["etag"]});
+            let detach = |policy, row| DetachPoliciesV5Handler.call(request("detach", &change(policy, row)), Params::new());
+            assert_eq!(body(detach("policies/readwrite", &result).await).await, result);
+            assert_eq!(iam.get_group_description("team").await.unwrap().policy, "readwrite");
+            let detached = body(detach("policies/readonly", &result).await).await;
+            assert_eq!(detached["policies"], json!([]));
+            assert_ne!(detached["etag"], first["etag"]);
+            assert_eq!(detach("policies/readonly", &result).await.unwrap_err().code().as_str(), "EtagMismatch");
+            let replace = |value: &Value| ReplacePolicyBindingsV5Handler.call(request("replace", value), Params::new());
+            let mut next = change("policies/writeonly", &detached);
+            let updated = body(replace(&next).await).await;
+            assert_eq!(updated["policies"], json!(["policies/writeonly"]));
+            next["policies"] = json!([]);
+            next["etag"] = updated["etag"].clone();
+            iam.policy_db_set(local, UserType::Reg, false, "writeonly").await.unwrap();
+            assert_eq!(replace(&next).await.unwrap_err().code().as_str(), "EtagMismatch");
+            iam.policy_db_set(caller, UserType::Reg, false, "list-users").await.unwrap();
+            assert_eq!(attach().await.unwrap_err().status_code(), Some(StatusCode::FORBIDDEN));
+            let fresh = search().await.unwrap();
+            next["etag"] = fresh["policyBindings"][0]["etag"].clone();
+            iam.policy_db_set(caller, UserType::Reg, false, "attach").await.unwrap();
+            assert_eq!(body(replace(&next).await).await["policies"], json!([]));
+            assert_eq!(body(attach().await).await, result);
+            assert!(iam.get_mapped_policy_record(local, UserType::Reg, false).await.is_none());
+        });
     }
 
     #[tokio::test]

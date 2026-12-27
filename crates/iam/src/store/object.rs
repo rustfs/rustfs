@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod policy_binding;
 pub(crate) mod policy_edit;
 
 use super::{GroupEdit, GroupInfo, GroupRecord, MappedPolicy, Store, UserType};
@@ -1130,6 +1131,11 @@ impl ObjectStore {
                 }
             })?;
 
+        // An empty regular mapping retains an object generation for conditional
+        // edits. It grants nothing and must remain absent from the legacy cache.
+        if user_type == UserType::Reg && info.policies.is_empty() {
+            return Err(Error::NoSuchPolicy);
+        }
         Ok(info)
     }
 
@@ -1143,7 +1149,7 @@ impl ObjectStore {
         let mut futures = Vec::with_capacity(names.len());
 
         for name in names {
-            let policy_name = name.trim_end_matches(".json");
+            let policy_name = name.strip_suffix(".json").unwrap_or(name);
             futures.push(async move {
                 match self.load_mapped_policy_internal(policy_name, user_type, is_group, mode).await {
                     Ok(p) => Ok(p),
@@ -1630,6 +1636,14 @@ impl Store for ObjectStore {
         self.save_iam_config(mapped_policy, get_mapped_policy_path(name, user_type, is_group))
             .await
     }
+    async fn clear_regular_binding(&self, name: &str, is_group: bool, updated_at: time::OffsetDateTime) -> Result<()> {
+        // Replacing, then clearing a direct assignment must not resurrect an
+        // earlier empty etag. Principal deletion still removes the object.
+        let mut empty = MappedPolicy::new("");
+        empty.update_at = updated_at;
+        self.save_mapped_policy(name, UserType::Reg, is_group, empty, None).await
+    }
+
     async fn delete_mapped_policy(&self, name: &str, user_type: UserType, is_group: bool) -> Result<()> {
         self.delete_iam_config(get_mapped_policy_path(name, user_type, is_group))
             .await
@@ -1683,8 +1697,12 @@ impl Store for ObjectStore {
             }
 
             if let Some(item) = v.item {
-                let name = item.trim_end_matches(".json");
-                self.load_mapped_policy(name, user_type, is_group, m).await?;
+                let name = item.strip_suffix(".json").unwrap_or(&item);
+                if let Err(err) = self.load_mapped_policy(name, user_type, is_group, m).await
+                    && !is_err_no_such_policy(&err)
+                {
+                    return Err(err);
+                }
             }
         }
         let _ = ctx.cancel(); // TODO: check if this is needed
@@ -1803,7 +1821,7 @@ impl Store for ObjectStore {
                         continue;
                     }
 
-                    let name = chunk[idx].trim_end_matches(".json").to_owned();
+                    let name = chunk[idx].strip_suffix(".json").unwrap_or(&chunk[idx]).to_owned();
                     debug!(user = %name, "IAM user policy loaded");
                     user_policies_cache.insert(name, p);
                 }
@@ -1814,7 +1832,7 @@ impl Store for ObjectStore {
         let mut group_policies_cache = CacheEntity::default();
         if let Some(item_name_list) = listed_config_items.get(POLICY_DB_GROUPS_LIST_KEY) {
             for item in item_name_list.iter() {
-                let name = item.trim_end_matches(".json");
+                let name = item.strip_suffix(".json").unwrap_or(&item);
 
                 debug!(group = %name, "IAM group policy loaded");
                 if let Err(err) = self
@@ -2343,6 +2361,204 @@ mod tests {
                 .is_err()
         );
         assert!(matches!(iam.policy_with_revision(id).await, Err(Error::NoSuchPolicy)));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn binding_revision_keeps_empty_assignment_generations_across_legacy_writes_and_reload() {
+        use crate::{
+            manager::IamCache,
+            store::{Store, UserType},
+            sys::{BindingChange::*, IamSys},
+        };
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let mut identity = plugin_delegation_identity();
+        let id = "binding.json";
+        identity.credentials.access_key = id.to_owned();
+        store.save_regular_user_revision(id, &identity, None).await.unwrap();
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        iam.create_group(id, vec![]).await.unwrap();
+        let fixed = time::OffsetDateTime::UNIX_EPOCH;
+        for group in [false, true] {
+            let empty = iam.policy_binding_record(id, group).await.unwrap();
+            assert!(empty.mapping_revision.is_none() && empty.policies.is_empty());
+            let target = iam.lock_binding_target(id, group).await.unwrap();
+            let edit = target
+                .prepare(Attach, &["readonly".into()], |row| {
+                    row.principal_revision == empty.principal_revision && row.mapping_revision.is_none()
+                })
+                .await
+                .unwrap();
+            let attached = edit.commit().await.unwrap();
+            assert_eq!(attached.policies, ["readonly"]);
+            let replay = iam
+                .lock_binding_target(id, group)
+                .await
+                .unwrap()
+                .prepare(Attach, &["readonly".into()], |_| true)
+                .await
+                .unwrap()
+                .commit()
+                .await
+                .unwrap();
+            assert_eq!(replay.mapping_revision, attached.mapping_revision);
+            iam.policy_db_set_at(id, UserType::Reg, group, "readonly", fixed)
+                .await
+                .unwrap();
+            let first = iam.policy_binding_record(id, group).await.unwrap();
+            iam.policy_db_set_at(id, UserType::Reg, group, "readonly", fixed)
+                .await
+                .unwrap();
+            let second = iam.policy_binding_record(id, group).await.unwrap();
+            assert_ne!(first.mapping_revision, second.mapping_revision);
+            let target = iam.lock_binding_target(id, group).await.unwrap();
+            assert!(matches!(
+                target
+                    .prepare(Detach, &["readonly".into()], |r| r.mapping_revision == first.mapping_revision)
+                    .await,
+                Err(Error::PolicyRevisionMismatch)
+            ));
+            let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+            assert_eq!(
+                cold.get_mapped_policy_record(id, UserType::Reg, group)
+                    .await
+                    .unwrap()
+                    .policies,
+                "readonly"
+            );
+            assert!(cold.get_mapped_policy_record("binding", UserType::Reg, group).await.is_none());
+
+            iam.policy_db_set(id, UserType::Reg, group, "").await.unwrap();
+            let cleared = iam.policy_binding_record(id, group).await.unwrap();
+            assert!(cleared.policies.is_empty() && cleared.mapping_revision.is_some());
+            assert_ne!(cleared.mapping_revision, second.mapping_revision);
+            let target = iam.lock_binding_target(id, group).await.unwrap();
+            assert!(matches!(
+                target
+                    .prepare(Attach, &["readonly".into()], |r| r.mapping_revision == empty.mapping_revision)
+                    .await,
+                Err(Error::PolicyRevisionMismatch)
+            ));
+            let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+            assert!(cold.get_mapped_policy_record(id, UserType::Reg, group).await.is_none());
+            assert_eq!(
+                cold.policy_binding_record(id, group).await.unwrap().mapping_revision,
+                cleared.mapping_revision
+            );
+            let mut all = std::collections::HashMap::new();
+            store.load_mapped_policies(UserType::Reg, group, &mut all).await.unwrap();
+            assert!(!all.contains_key(id));
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn binding_revision_excludes_recreated_identities_and_external_mappings() {
+        use crate::{
+            manager::IamCache,
+            store::{Store, UserType},
+            sys::{BindingChange::*, IamSys},
+        };
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let identity = plugin_delegation_identity();
+        let id = &identity.credentials.access_key;
+        store.save_regular_user_revision(id, &identity, None).await.unwrap();
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        iam.create_group(id, vec![]).await.unwrap();
+        iam.policy_db_set(id, UserType::Sts, false, "writeonly").await.unwrap();
+        iam.policy_db_set("external", UserType::Sts, false, "readonly").await.unwrap();
+        let external = iam.lock_binding_target("external", false).await.unwrap();
+        assert!(matches!(
+            external.prepare(Attach, &["readwrite".into()], |_| true).await,
+            Err(Error::NoSuchUser(_))
+        ));
+        for group in [false, true] {
+            let old = iam.policy_binding_record(id, group).await.unwrap();
+            assert!(old.policies.is_empty());
+            if group {
+                iam.remove_users_from_group(id, vec![]).await.unwrap();
+                iam.create_group(id, vec![]).await.unwrap();
+            } else {
+                iam.delete_user(id, false).await.unwrap();
+                store.save_regular_user_revision(id, &identity, None).await.unwrap();
+            }
+            let target = iam.lock_binding_target(id, group).await.unwrap();
+            assert!(matches!(
+                target
+                    .prepare(Attach, &["readonly".into()], |r| r.principal_revision == old.principal_revision)
+                    .await,
+                Err(Error::PolicyRevisionMismatch)
+            ));
+            assert!(iam.policy_binding_record(id, group).await.unwrap().policies.is_empty());
+        }
+        assert_eq!(
+            iam.get_mapped_policy_record("external", UserType::Sts, false)
+                .await
+                .unwrap()
+                .policies,
+            "readonly"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn binding_revision_serializes_legacy_changes_and_never_applies_a_partial_set() {
+        use crate::{
+            manager::IamCache,
+            store::{MappedPolicy, Store, UserType},
+            sys::{BindingChange::*, IamSys, PolicyChange},
+        };
+        use tokio::time::{Duration, timeout};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let group = "binding-race";
+        iam.create_group(group, vec![]).await.unwrap();
+        iam.set_group_status(group, false).await.unwrap();
+        iam.set_policy("custom", policy_fixture()).await.unwrap();
+        for invalid in [
+            vec![],
+            vec!["readonly".into(), "missing".into()],
+            vec!["readonly".into(); 2],
+            vec!["bad,name".into()],
+        ] {
+            let target = iam.lock_binding_target(group, true).await.unwrap();
+            assert!(target.prepare(Attach, &invalid, |_| true).await.is_err());
+            assert!(
+                iam.policy_binding_record(group, true)
+                    .await
+                    .unwrap()
+                    .mapping_revision
+                    .is_none()
+            );
+        }
+        let target = iam.lock_binding_target(group, true).await.unwrap();
+        let edit = target
+            .prepare(Attach, &["readonly".into(), "custom".into()], |_| true)
+            .await
+            .unwrap();
+        {
+            let direct = store.save_mapped_policy(group, UserType::Reg, true, MappedPolicy::new("writeonly"), None);
+            let v3 = iam.policy_db_set(group, UserType::Reg, true, "writeonly");
+            let legacy_delta = iam.lock_binding_target(group, true);
+            let remove = iam.remove_users_from_group(group, vec![]);
+            let document = iam.prepare_policy_change("custom", PolicyChange::Delete, |_| true);
+            tokio::pin!(direct, v3, legacy_delta, remove, document);
+            let budget = Duration::from_millis(60);
+            assert!(timeout(budget, &mut legacy_delta).await.is_err());
+            assert!(timeout(budget, &mut direct).await.is_err());
+            assert!(timeout(budget, &mut v3).await.is_err());
+            assert!(timeout(budget, &mut remove).await.is_err());
+            assert!(timeout(budget, &mut document).await.is_err());
+            let committed = timeout(Duration::from_secs(5), edit.commit()).await.unwrap().unwrap();
+            assert_eq!(committed.policies, ["custom", "readonly"]);
+            // Cancel the parked contenders before reading the same objects.
+        }
+        let cached = iam.get_mapped_policy_record(group, UserType::Reg, true).await.unwrap();
+        assert_eq!(cached.policies, "custom,readonly");
+        assert_eq!(iam.get_group_description(group).await.unwrap().status, "disabled");
     }
 
     #[tokio::test]

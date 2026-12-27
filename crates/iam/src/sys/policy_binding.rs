@@ -1,0 +1,176 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+//! Direct assignments only. A user never inherits an editable binding from a
+//! group, a service account or an external identity with a matching name.
+
+use super::{Error, IamSys, MappedPolicy, OffsetDateTime, Result};
+use crate::cache::MutationLockState;
+use crate::storage_api::object_store::WriteCommitGuard;
+use crate::store::object::{ObjectStore, policy_binding::BindingEdit, validate_iam_record_name};
+use rustfs_policy::policy::default::DEFAULT_POLICIES;
+use std::collections::BTreeSet;
+use tokio::sync::{OwnedMutexGuard, RwLockWriteGuard};
+
+pub use crate::store::object::policy_binding::PolicyBindingRecord;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BindingChange {
+    Attach,
+    Detach,
+    Replace,
+}
+
+/// Keep the legacy read-modify-write and the conditional edit in the same
+/// order as user deletion and group creation. Release before replication.
+#[must_use]
+pub struct BindingTarget<'a> {
+    iam: &'a IamSys<ObjectStore>,
+    name: String,
+    group: Option<WriteCommitGuard>,
+    _parent: Option<OwnedMutexGuard<MutationLockState>>,
+}
+
+#[must_use]
+pub struct PreparedBindingChange<'a> {
+    target: BindingTarget<'a>,
+    _documents: RwLockWriteGuard<'a, ()>,
+    edit: BindingEdit,
+    current: PolicyBindingRecord,
+    next: Vec<String>,
+}
+
+impl IamSys<ObjectStore> {
+    /// Read a standalone principal and direct assignment. Never infer local
+    /// account ownership from the mapping or an STS parent alone.
+    ///
+    /// # Errors
+    /// Returns missing, nonlocal, unreadable or unversioned records.
+    pub async fn policy_binding_record(&self, name: &str, group: bool) -> Result<PolicyBindingRecord> {
+        self.store.api.binding_record(name, group, None, None).await
+    }
+
+    /// Pin an assignment target before reading a legacy binding or checking
+    /// the version supplied by a conditional writer.
+    ///
+    /// # Errors
+    /// Rejects invalid names and unavailable group transactions.
+    pub async fn lock_binding_target(&self, name: &str, group: bool) -> Result<BindingTarget<'_>> {
+        validate_iam_record_name(name)?;
+        let (group, parent) = if group {
+            (Some(self.store.api.binding_group_guard(name).await?), None)
+        } else {
+            (None, Some(self.store.cache.parent_mutation_lock(name).lock_owned().await))
+        };
+        Ok(BindingTarget {
+            iam: self,
+            name: name.to_owned(),
+            group,
+            _parent: parent,
+        })
+    }
+}
+
+impl<'a> BindingTarget<'a> {
+    /// Validate all targets before a receipt is admitted. Only use on a
+    /// standalone instance with its topology and site state pinned.
+    ///
+    /// # Errors
+    /// Rejects unknown targets, missing policies, stale or malformed edits.
+    pub async fn prepare(
+        self,
+        change: BindingChange,
+        policies: &[String],
+        matches: impl FnOnce(&PolicyBindingRecord) -> bool + Send,
+    ) -> Result<PreparedBindingChange<'a>> {
+        let store = &self.iam.store;
+        let group = self.group.is_some();
+        let name = self.name.as_str();
+        if name.len() > 250 || policies.len() > 100 || (policies.is_empty() && change != BindingChange::Replace) {
+            return Err(Error::InvalidArgument);
+        }
+        let mut selected = BTreeSet::new();
+        for policy in policies {
+            validate_iam_record_name(policy)?;
+            if policy.len() > 255
+                || policy.contains(',')
+                || policy.trim() != policy
+                || policy.chars().any(char::is_control)
+                || !selected.insert(policy.clone())
+            {
+                return Err(Error::InvalidArgument);
+            }
+        }
+
+        // Always take the document gate before any identity or mapping
+        // object lock. A concurrent policy deletion checks those same mappings.
+        let documents = store.cache.policy_edit.write().await;
+        let edit = store.api.lock_binding(name, group).await?;
+        let current = store
+            .api
+            .binding_record(name, group, Some(&edit), self.group.as_ref())
+            .await?;
+        if !matches(&current) {
+            return Err(Error::PolicyRevisionMismatch);
+        }
+        let mut next: BTreeSet<_> = current.policies.iter().cloned().collect();
+        match change {
+            BindingChange::Attach => next.extend(selected),
+            BindingChange::Detach => next.retain(|policy| !selected.contains(policy)),
+            BindingChange::Replace => next = selected,
+        }
+        // Match the legacy mapping precondition, including built-in policies.
+        // Check the persisted document as well as the currently published one.
+        for policy in &next {
+            validate_iam_record_name(policy)?;
+            if !store.cache.snapshot().policy_docs.contains_key(policy) {
+                return Err(Error::NoSuchPolicy);
+            }
+            if !DEFAULT_POLICIES.iter().any(|(id, _)| *id == policy.as_str()) {
+                store.api.policy_record(policy).await?;
+            }
+        }
+        Ok(PreparedBindingChange {
+            target: self,
+            _documents: documents,
+            edit,
+            current,
+            next: next.into_iter().collect(),
+        })
+    }
+}
+
+impl PreparedBindingChange<'_> {
+    /// Commit only the mapping under the original locks. An empty set has its
+    /// own storage generation but is absent from all authorization caches.
+    ///
+    /// # Errors
+    /// Storage, lost lock or unconfirmed publication errors are propagated.
+    pub async fn commit(self) -> Result<PolicyBindingRecord> {
+        if self.current.policies == self.next {
+            return Ok(self.current);
+        }
+        let store = &self.target.iam.store;
+        let name = self.target.name.as_str();
+        let transaction = self.target.group.as_ref();
+        let group = transaction.is_some();
+        let mapping = MappedPolicy::new(&self.next.join(","));
+        store.api.save_binding(name, group, &mapping, &self.edit, transaction).await?;
+        let now = OffsetDateTime::now_utc();
+        match (group, self.next.is_empty()) {
+            (true, true) => store.cache.delete_group_policy(name, now),
+            (false, true) => store.cache.delete_user_policy(name, now),
+            (true, false) => store.cache.add_or_update_group_policy(name, &mapping, now),
+            (false, false) => store.cache.add_or_update_user_policy(name, &mapping, now),
+        }
+        let result = store.api.binding_record(name, group, Some(&self.edit), transaction).await?;
+        if result.principal_revision != self.current.principal_revision
+            || result.mapping_revision == self.current.mapping_revision
+            || result.mapping_revision.is_none()
+            || result.policies != self.next
+        {
+            return Err(Error::other("unconfirmed direct policy binding"));
+        }
+        Ok(result)
+    }
+}

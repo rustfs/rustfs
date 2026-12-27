@@ -158,6 +158,10 @@ pub trait Store: Clone + Send + Sync + 'static {
         item: MappedPolicy,
         ttl: Option<usize>,
     ) -> Result<()>;
+    /// Remove a direct assignment without removing the principal itself.
+    async fn clear_regular_binding(&self, name: &str, is_group: bool, _updated_at: OffsetDateTime) -> Result<()> {
+        self.delete_mapped_policy(name, UserType::Reg, is_group).await
+    }
     async fn delete_mapped_policy(&self, name: &str, user_type: UserType, is_group: bool) -> Result<()>;
     async fn load_mapped_policy(
         &self,

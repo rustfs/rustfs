@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod policy_binding;
 mod policy_edit;
+pub use policy_binding::{BindingChange, BindingTarget, PolicyBindingRecord, PreparedBindingChange};
 pub use policy_edit::{PolicyChange, PreparedPolicyChange};
 
 use crate::error::Error as IamError;

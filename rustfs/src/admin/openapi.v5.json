@@ -1027,10 +1027,55 @@
         }
       }
     },
+    "/policyBindings:attach": {
+      "post": {
+        "operationId": "AttachPolicies",
+        "description": "Add the selected policies. Existing direct grants are retained. Requires admin:AttachUserOrGroupPolicy and the current direct binding etag for this local user or group. Available on a standalone server with locks and no site replication. A replay checks current permission before returning the original direct assignment.",
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 64 KiB.",
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PolicyBindingDelta"}}}
+        },
+        "responses": {
+          "200": {"description": "Complete direct policy names and their binding revision.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PolicyBinding"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/policyBindings:detach": {
+      "post": {
+        "operationId": "DetachPolicies",
+        "description": "Remove only the selected direct policies. Inherited grants are unchanged. Requires admin:AttachUserOrGroupPolicy and the current direct binding etag for this local user or group. Available on a standalone server with locks and no site replication. A replay checks current permission before returning the original direct assignment.",
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 64 KiB.",
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PolicyBindingDelta"}}}
+        },
+        "responses": {
+          "200": {"description": "Complete direct policy names and their binding revision.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PolicyBinding"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/policyBindings:replace": {
+      "post": {
+        "operationId": "ReplacePolicyBindings",
+        "description": "Replace the complete direct policy set. Only an explicit empty array clears all direct grants. Requires admin:AttachUserOrGroupPolicy and the current direct binding etag for this local user or group. Available on a standalone server with locks and no site replication. A replay checks current permission before returning the original direct assignment.",
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 64 KiB.",
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReplacePolicyBindingsRequest"}}}
+        },
+        "responses": {
+          "200": {"description": "Complete direct policy names and their binding revision.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PolicyBinding"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/policyBindings:search": {
       "post": {
         "operationId": "SearchPolicyBindings",
-        "description": "Search direct assignments to local users and groups with admin:ListGroups, admin:ListUsers or admin:ListUserPolicies. Selectors are sets. A matching policy selects the complete direct binding, without inherited entries. LDAP returns 412 LDAP_BINDING_SOURCE_UNAVAILABLE when the source cannot be distinguished.",
+        "description": "Search direct assignments to local users and groups with admin:ListGroups, admin:ListUsers or admin:ListUserPolicies. Selectors are sets. On a standalone server with locks, explicitly selected principals without a direct grant are also returned when there is no policy filter and the caller may list that kind of principal. A matching policy selects the complete direct binding, without inherited entries. LDAP returns 412 LDAP_BINDING_SOURCE_UNAVAILABLE when the source cannot be distinguished.",
         "requestBody": {
           "required": true,
           "description": "Signed JSON up to 64 KiB.",
@@ -9553,6 +9598,28 @@
           }
         }
       },
+      "PolicyBindingDelta": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["principal", "policies", "etag"],
+        "properties": {
+          "principal": {"type": "string", "pattern": "^(users|groups)/[^/]+$", "description": "Local user or group with a name of at most 250 UTF-8 bytes."},
+          "policies": {"type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": true, "items": {"type": "string", "pattern": "^policies/[^/,]+$"}},
+          "etag": {"type": "string", "pattern": "^\"[0-9a-fA-F]{64}\"$"},
+          "requestId": {"type": "string", "format": "uuid", "description": "Canonical UUIDv4 identifying this logical change."}
+        }
+      },
+      "ReplacePolicyBindingsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["principal", "policies", "etag"],
+        "properties": {
+          "principal": {"type": "string", "pattern": "^(users|groups)/[^/]+$", "description": "Local user or group with a name of at most 250 UTF-8 bytes."},
+          "policies": {"type": "array", "minItems": 0, "maxItems": 100, "uniqueItems": true, "items": {"type": "string", "pattern": "^policies/[^/,]+$"}},
+          "etag": {"type": "string", "pattern": "^\"[0-9a-fA-F]{64}\"$"},
+          "requestId": {"type": "string", "format": "uuid", "description": "Canonical UUIDv4 identifying this logical change."}
+        }
+      },
       "PolicyBinding": {
         "type": "object",
         "additionalProperties": false,
@@ -9572,7 +9639,6 @@
               "type": "string",
               "pattern": "^policies/[^/,]+$"
             },
-            "minItems": 1,
             "uniqueItems": true
           },
           "etag": {

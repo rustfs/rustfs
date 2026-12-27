@@ -90,7 +90,10 @@ use super::{
         GetPluginInstanceV5Handler, ListExtensionInstancesV5Handler, ListExtensionsV5Handler, ListPluginInstancesV5Handler,
         ListPluginsV5Handler,
     },
-    policies::bindings_v5::SearchPolicyBindingsV5Handler,
+    policies::bindings_v5::{
+        SearchPolicyBindingsV5Handler,
+        edit::{AttachPoliciesV5Handler, DetachPoliciesV5Handler, ReplacePolicyBindingsV5Handler},
+    },
     policies::mutations_v5::{CreatePolicyV5Handler, DeletePolicyV5Handler, UpdatePolicyV5Handler},
     policies_v5::{GetPolicyV5Handler, ListPoliciesV5Handler},
     pool_actions_v5::{
@@ -654,6 +657,21 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::POST,
         "/rustfs/admin/v5/policyBindings:search",
         AdminOperation(&SearchPolicyBindingsV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/policyBindings:attach",
+        AdminOperation(&AttachPoliciesV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/policyBindings:detach",
+        AdminOperation(&DetachPoliciesV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/policyBindings:replace",
+        AdminOperation(&ReplacePolicyBindingsV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/storageUnits", AdminOperation(&GetStorageUnitsV5Handler))?;
     router.insert(
@@ -1477,6 +1495,9 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "UpdatePolicy",
         "DeletePolicy",
         "SearchPolicyBindings",
+        "AttachPolicies",
+        "DetachPolicies",
+        "ReplacePolicyBindings",
         "GetStorageUnits",
         "UpdateStorageUnits",
         "GetModuleSwitches",
@@ -2017,7 +2038,10 @@ fn render_capabilities(enabled: Vec<&str>) -> Value {
 }
 
 fn is_policy_write(method: &str) -> bool {
-    matches!(method, "CreatePolicy" | "UpdatePolicy" | "DeletePolicy")
+    matches!(
+        method,
+        "CreatePolicy" | "UpdatePolicy" | "DeletePolicy" | "AttachPolicies" | "DetachPolicies" | "ReplacePolicyBindings"
+    )
 }
 
 fn requires_inactive_site_replication(method: &str) -> bool {
@@ -2100,7 +2124,14 @@ mod tests {
 
     #[test]
     fn policy_writes_require_local_locks_and_inactive_site_replication() {
-        for method in ["CreatePolicy", "UpdatePolicy", "DeletePolicy"] {
+        for method in [
+            "CreatePolicy",
+            "UpdatePolicy",
+            "DeletePolicy",
+            "AttachPolicies",
+            "DetachPolicies",
+            "ReplacePolicyBindings",
+        ] {
             assert!(local_methods(&[]).contains(&method));
             assert!(!local_methods(&[method.to_owned()]).contains(&method));
             assert!(!cluster_methods(&[]).contains(&method));

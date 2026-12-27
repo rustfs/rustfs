@@ -1449,7 +1449,12 @@ where
         }
 
         if policy.is_empty() {
-            if let Err(err) = self.api.delete_mapped_policy(name, user_type, is_group).await
+            let result = if user_type == UserType::Reg {
+                self.api.clear_regular_binding(name, is_group, updated_at).await
+            } else {
+                self.api.delete_mapped_policy(name, user_type, is_group).await
+            };
+            if let Err(err) = result
                 && !is_err_no_such_policy(&err)
             {
                 return Err(err);
