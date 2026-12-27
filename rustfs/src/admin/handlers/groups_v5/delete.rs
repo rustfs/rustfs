@@ -249,7 +249,7 @@ mod tests {
         #[test]
         fn delete_group_query_cannot_change_the_target_or_repeat_a_selector(id in "[a-z0-9+]{1,32}", extra in "[A-Za-z]{0,16}") {
             let revision = format!("etag=%22{}%22", "b".repeat(64));
-            prop_assert_eq!(target(&request(&id,&revision)).unwrap().0,id.clone());
+            prop_assert_eq!(target(&request(&id,&revision)).unwrap().0,id.as_str());
             let query = format!("{revision}&etag={extra}");
             prop_assert!(target(&request(&id,&query)).is_err());
         }
