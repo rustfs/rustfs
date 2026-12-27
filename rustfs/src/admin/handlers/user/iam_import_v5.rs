@@ -16,7 +16,7 @@ use crate::admin::handlers::bucket_settings_v5::present_value;
 use crate::admin::handlers::groups_v5::{batch, standalone_write};
 use crate::admin::handlers::iam_directory_v5::authorize;
 use crate::admin::handlers::pagination_v5::{parse_query, valid_id};
-use crate::admin::handlers::upload_v5::{canonical_id, metadata::MetadataUploads, request_id, request_id_reused};
+use crate::admin::handlers::upload_v5::{canonical_id, metadata::ArchiveUploads, request_id, request_id_reused};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::app_context_from_envelope;
 use crate::admin::utils::owned_json_response;
@@ -99,7 +99,7 @@ struct Plan {
 impl Plan {
     async fn inspect(
         req: &mut AdminRequest,
-        uploads: &MetadataUploads,
+        uploads: &ArchiveUploads,
         key: Key,
         input: Import,
         upload: Uuid,
@@ -149,7 +149,7 @@ impl Plan {
     async fn execute(
         mut self,
         req: &mut AdminRequest,
-        uploads: &MetadataUploads,
+        uploads: &ArchiveUploads,
         lock: &WriteCommitGuard,
         mut revision: String,
     ) -> S3Result<Value> {
@@ -196,7 +196,7 @@ impl Plan {
 #[async_trait::async_trait]
 impl Operation for CreateIamImportV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let uploads = MetadataUploads::authenticate_iam(&mut req).await?;
+        let uploads = ArchiveUploads::authenticate_iam(&mut req).await?;
         let store = uploads.store().clone();
         let query: Query = parse_query(req.uri().query())?;
         let input: Import = read_json_body_with_validated_query(&mut req, 16 * 1024).await?;
