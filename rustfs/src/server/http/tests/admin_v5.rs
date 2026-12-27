@@ -1234,6 +1234,17 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             .is_some_and(|ctx| !ctx.lock_manager().is_disabled());
         assert_eq!(methods.iter().any(|method| method == "DeleteGroup"), namespace_locks);
         let settings_write = namespace_locks && !env.ecstore.id.is_nil();
+        let batch_jobs = settings_write && crate::admin::runtime_sources::current_replication_pool_handle().is_some();
+        let batch_methods = [
+            "ListBatchJobs",
+            "GetBatchJob",
+            "GetBatchJobStatus",
+            "CreateBatchJob",
+            "CancelBatchJob",
+        ];
+        for method in batch_methods {
+            assert_eq!(methods.iter().any(|m| m == method), batch_jobs, "{method}");
+        }
         let settings_methods = [
             "UpdateStorageUnits",
             "UpdateModuleSwitches",
@@ -1298,6 +1309,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             methods.len(),
             expected_methods.len()
                 + usize::from(namespace_locks)
+                + batch_methods.len() * usize::from(batch_jobs)
                 + (settings_methods.len() + iam_methods.len()) * usize::from(settings_write)
                 + profile_methods.len() * usize::from(sampling)
                 + lock_methods.len() * usize::from(local_locks)

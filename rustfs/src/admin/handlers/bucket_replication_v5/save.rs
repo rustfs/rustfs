@@ -311,7 +311,10 @@ async fn authorize_save(
     Ok(())
 }
 
-pub(super) async fn check_target_not_owned_by_site(current: Option<&BucketTargets>, target: &BucketTarget) -> S3Result<()> {
+pub(in crate::admin::handlers) async fn check_target_not_owned_by_site(
+    current: Option<&BucketTargets>,
+    target: &BucketTarget,
+) -> S3Result<()> {
     let previous = current.and_then(|targets| targets.targets.iter().find(|previous| previous.arn == target.arn));
     if configured_peer_target(target).await
         || (match previous {

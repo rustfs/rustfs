@@ -12,6 +12,10 @@ use super::{
     artifact_v5::profile_v5::{self, CreateProfileV5Handler, StopProfileV5Handler},
     artifact_v5::{CreateBucketMetadataExportV5Handler, CreateIamExport, DownloadArtifact, GetArtifact},
     background_heal_v5::GetBackgroundHealV5Handler,
+    batch_jobs_v5::{
+        CancelBatchJobV5Handler, CreateBatchJobV5Handler, GetBatchJobStatusV5Handler, GetBatchJobV5Handler,
+        ListBatchJobsV5Handler,
+    },
     bucket_delete_v5::DeleteBucketV5Handler,
     bucket_lifecycle_v5::{GetBucketLifecycleV5Handler, RemoveBucketLifecycleRuleV5Handler, SaveBucketLifecycleRuleV5Handler},
     bucket_meta_v5::CreateBucketMetadataImportV5Handler,
@@ -339,6 +343,19 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::GET,
         "/rustfs/admin/v5/tiers/{tier}/mutations/{mutation}",
         AdminOperation(&GetTierMutationV5Handler),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/batchJobs", AdminOperation(&ListBatchJobsV5Handler))?;
+    router.insert(Method::GET, "/rustfs/admin/v5/batchJobs/{job}", AdminOperation(&GetBatchJobV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/batchJobs/{job}/status",
+        AdminOperation(&GetBatchJobStatusV5Handler),
+    )?;
+    router.insert(Method::POST, "/rustfs/admin/v5/batchJobs", AdminOperation(&CreateBatchJobV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/batchJobs/{job}:cancel",
+        AdminOperation(&CancelBatchJobV5Handler),
     )?;
     router.insert(
         Method::GET,
@@ -1792,6 +1809,11 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "VerifyTier",
         "GetLatestTierMutation",
         "GetTierMutation",
+        "ListBatchJobs",
+        "GetBatchJob",
+        "GetBatchJobStatus",
+        "CreateBatchJob",
+        "CancelBatchJob",
         "GetTransitionJob",
         "GetTransitionTransaction",
         "GetTransitionState",
@@ -1974,6 +1996,13 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
                     .iter()
                     .any(|method| matches!(method.as_str(), "GetPoolMaintenance" | "ExitPoolMaintenance"))
         })
+        .filter(|name| match *name {
+            "CreateBatchJob" => !disabled
+                .iter()
+                .any(|m| matches!(m.as_str(), "GetBatchJob" | "GetBatchJobStatus" | "CancelBatchJob")),
+            "CancelBatchJob" => !disabled.iter().any(|m| m == "GetBatchJob"),
+            _ => true,
+        })
         .filter(|name| *name != "ProvisionBucket" || !disabled.iter().any(|disabled| disabled == "ResumeBucketProvisioning"))
         .filter(|name| !disabled.iter().any(|disabled| disabled == name))
         .collect()
@@ -2083,6 +2112,23 @@ fn local_pool_methods(disabled: &[String], pools: usize) -> Vec<&'static str> {
     methods
 }
 
+fn retain_available_batch_jobs(methods: &mut Vec<&'static str>, store: &ECStore) {
+    if store.id.is_nil()
+        || crate::admin::runtime_sources::current_replication_pool_handle().is_none()
+        || !store
+            .weak_instance_ctx()
+            .upgrade()
+            .is_some_and(|ctx| !ctx.lock_manager().is_disabled())
+    {
+        methods.retain(|name| {
+            !matches!(
+                *name,
+                "ListBatchJobs" | "GetBatchJob" | "GetBatchJobStatus" | "CreateBatchJob" | "CancelBatchJob"
+            )
+        });
+    }
+}
+
 pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> Vec<&'static str> {
     let Some(endpoints) = store.instance_endpoint_snapshot() else {
         return Vec::new();
@@ -2090,6 +2136,7 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
     let disabled = req.disabled_v5_methods.as_deref().unwrap_or_default();
     if all_endpoints_local(&endpoints) {
         let mut methods = local_pool_methods(disabled, store.pools.len());
+        retain_available_batch_jobs(&mut methods, store);
         if !profile_v5::supported(store) {
             methods.retain(|method| !matches!(*method, "CreateProfile" | "StopProfile"));
         }
@@ -2354,6 +2401,28 @@ mod tests {
             for dependency in ["GetConfigSection", "GetConfigSchema", method] {
                 assert!(!local_methods(&[dependency.to_owned()]).contains(&method));
             }
+        }
+    }
+
+    #[test]
+    fn batch_job_submission_requires_a_readable_and_cancelable_worker() {
+        assert!(local_methods(&[]).contains(&"CreateBatchJob"));
+        for dependency in ["GetBatchJob", "GetBatchJobStatus", "CancelBatchJob"] {
+            let methods = local_methods(&[dependency.to_owned()]);
+            assert!(!methods.contains(&dependency));
+            assert!(!methods.contains(&"CreateBatchJob"));
+            assert!(methods.contains(&"ListBatchJobs"));
+        }
+        assert!(!local_methods(&["GetBatchJob".to_owned()]).contains(&"CancelBatchJob"));
+        // A peer cannot stop the node-local resync worker.
+        for method in [
+            "ListBatchJobs",
+            "GetBatchJob",
+            "GetBatchJobStatus",
+            "CreateBatchJob",
+            "CancelBatchJob",
+        ] {
+            assert!(!cluster_methods(&[]).contains(&method));
         }
     }
 

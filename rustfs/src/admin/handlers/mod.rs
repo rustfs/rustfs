@@ -25,6 +25,7 @@ pub mod audit;
 mod audit_runtime_config;
 mod background_heal_v5;
 pub mod batch_job;
+mod batch_jobs_v5;
 mod bucket_delete_v5;
 mod bucket_lifecycle_v5;
 pub mod bucket_meta;

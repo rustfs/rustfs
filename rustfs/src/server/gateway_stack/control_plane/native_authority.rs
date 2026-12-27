@@ -65,6 +65,9 @@ pub(super) async fn authorize(
             | ops::get_v5_artifacts_by_artifact::NAME
             | ops::get_v5_audit_targets::NAME
             | ops::get_v5_background_heal::NAME
+            | ops::get_v5_batch_jobs::NAME
+            | ops::get_v5_batch_jobs_by_job::NAME
+            | ops::get_v5_batch_jobs_by_job_status::NAME
             | ops::get_v5_bucket_summaries::NAME
             | ops::get_v5_buckets_by_bucket_backfill::NAME
             | ops::get_v5_buckets_by_bucket_durability::NAME
@@ -192,6 +195,8 @@ pub(super) async fn authorize(
             | ops::post_v5_account_begin_mfa_challenge::NAME
             | ops::post_v5_account_check_permissions::NAME
             | ops::post_v5_audit_targets::NAME
+            | ops::post_v5_batch_jobs::NAME
+            | ops::post_v5_batch_jobs_by_job_cancel::NAME
             | ops::post_v5_bucket_metadata_exports::NAME
             | ops::post_v5_bucket_metadata_imports::NAME
             | ops::post_v5_bucket_setups_by_setup_resume::NAME
@@ -489,6 +494,13 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_artifacts_by_artifact::NAME => Some((ops::get_v5_artifacts_by_artifact::AUTH, None)),
         ops::get_v5_audit_targets::NAME => Some((ops::get_v5_audit_targets::AUTH, Some(AdminAction::GetBucketTargetAction))),
         ops::get_v5_background_heal::NAME => Some((ops::get_v5_background_heal::AUTH, Some(AdminAction::HealAdminAction))),
+        ops::get_v5_batch_jobs::NAME => Some((ops::get_v5_batch_jobs::AUTH, Some(AdminAction::ListBatchJobsAction))),
+        ops::get_v5_batch_jobs_by_job::NAME => {
+            Some((ops::get_v5_batch_jobs_by_job::AUTH, Some(AdminAction::DescribeBatchJobAction)))
+        }
+        ops::get_v5_batch_jobs_by_job_status::NAME => {
+            Some((ops::get_v5_batch_jobs_by_job_status::AUTH, Some(AdminAction::DescribeBatchJobAction)))
+        }
         ops::get_v5_bucket_summaries::NAME => Some((ops::get_v5_bucket_summaries::AUTH, None)),
         // Vector bucket and index names are not S3 resources. The handler binds
         // the native vector actions to the live index and bucket incarnation.
@@ -697,6 +709,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::post_v5_access_keys_search::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
         }
         ops::post_v5_audit_targets::NAME => Some((ops::post_v5_audit_targets::AUTH, Some(AdminAction::SetBucketTargetAction))),
+        ops::post_v5_batch_jobs::NAME => Some((ops::post_v5_batch_jobs::AUTH, Some(AdminAction::StartBatchJobAction))),
+        ops::post_v5_batch_jobs_by_job_cancel::NAME => {
+            Some((ops::post_v5_batch_jobs_by_job_cancel::AUTH, Some(AdminAction::CancelBatchJobAction)))
+        }
         ops::post_v5_bucket_metadata_exports::NAME => Some((ops::post_v5_bucket_metadata_exports::AUTH, None)),
         ops::post_v5_bucket_metadata_imports::NAME => Some((ops::post_v5_bucket_metadata_imports::AUTH, None)),
         ops::post_v5_bucket_setups_by_setup_resume::NAME => Some((ops::post_v5_bucket_setups_by_setup_resume::AUTH, None)),
@@ -1801,6 +1817,31 @@ mod tests {
         assert_eq!(status::AUTH.actions(), &["admin:SiteReplicationInfo"]);
         for (name, auth, expected) in [
             (background::NAME, background::AUTH, Some(AdminAction::HealAdminAction)),
+            (
+                ops::get_v5_batch_jobs::NAME,
+                ops::get_v5_batch_jobs::AUTH,
+                Some(AdminAction::ListBatchJobsAction),
+            ),
+            (
+                ops::get_v5_batch_jobs_by_job::NAME,
+                ops::get_v5_batch_jobs_by_job::AUTH,
+                Some(AdminAction::DescribeBatchJobAction),
+            ),
+            (
+                ops::get_v5_batch_jobs_by_job_status::NAME,
+                ops::get_v5_batch_jobs_by_job_status::AUTH,
+                Some(AdminAction::DescribeBatchJobAction),
+            ),
+            (
+                ops::post_v5_batch_jobs::NAME,
+                ops::post_v5_batch_jobs::AUTH,
+                Some(AdminAction::StartBatchJobAction),
+            ),
+            (
+                ops::post_v5_batch_jobs_by_job_cancel::NAME,
+                ops::post_v5_batch_jobs_by_job_cancel::AUTH,
+                Some(AdminAction::CancelBatchJobAction),
+            ),
             (
                 ops::get_v5_config_sections_by_section::NAME,
                 ops::get_v5_config_sections_by_section::AUTH,

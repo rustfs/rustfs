@@ -7594,6 +7594,223 @@
         }
       }
     },
+    "/batchJobs": {
+      "get": {
+        "operationId": "ListBatchJobs",
+        "description": "Requires admin:ListBatchJobs. Read one bounded page of jobs owned by the authenticated caller. A filtered page can be empty and have a continuation token.",
+        "parameters": [
+          {
+            "name": "filter",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "An equality on kind or state, or both joined with AND. For example, kind = \"REPLICATE\" AND state = \"RUNNING\"."
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            }
+          },
+          {
+            "name": "pageToken",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 16384
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListBatchJobsResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "CreateBatchJob",
+        "description": "Requires admin:StartBatchJob and s3:ResetBucketReplicationState on the source bucket. Accepts up to 16 KiB of signed JSON. On single-node deployments, REPLICATE processes existing objects through one independent configured target. Validation does not reserve a job or start a worker. A request ID identifies the original job for this caller. An interrupted admission is never resubmitted.",
+        "parameters": [
+          {
+            "name": "validateOnly",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "requestId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateBatchJobRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchJob"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/batchJobs/{job}": {
+      "get": {
+        "operationId": "GetBatchJob",
+        "description": "Requires admin:DescribeBatchJob. Read the original caller-owned job without credentials or remote connection settings.",
+        "parameters": [
+          {
+            "name": "job",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchJob"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/batchJobs/{job}/status": {
+      "get": {
+        "operationId": "GetBatchJobStatus",
+        "description": "Requires admin:DescribeBatchJob. Read progress from the durable replication intent or the terminal result retained when a successor starts. UNKNOWN means the original run cannot be established.",
+        "parameters": [
+          {
+            "name": "job",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Progress"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/batchJobs/{job}:cancel": {
+      "post": {
+        "operationId": "CancelBatchJob",
+        "description": "Requires admin:CancelBatchJob and s3:ResetBucketReplicationState on the source bucket. Request cancellation of only the active run matching the job revision. Acceptance does not imply all in-flight work has drained. Objects already replicated remain at the destination.",
+        "parameters": [
+          {
+            "name": "job",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelBatchJobRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/transitionJobs/{job}": {
       "get": {
         "operationId": "GetTransitionJob",
@@ -14119,7 +14336,7 @@
           "additionalProperties": false,
           "required": ["state"],
           "properties": {
-            "state": {"type": "string", "enum": ["IDLE", "WAITING_FOR_REPLACEMENT", "RUNNING", "INCOMPLETE", "UNRECOVERABLE", "TRANSFERRED", "CLEANUP_PENDING", "COMPLETED", "MIXED", "UNKNOWN"]},
+            "state": {"type": "string", "enum": ["IDLE", "WAITING_FOR_REPLACEMENT", "RUNNING", "INCOMPLETE", "UNRECOVERABLE", "TRANSFERRED", "CLEANUP_PENDING", "COMPLETED", "MIXED", "UNKNOWN", "PENDING", "CANCELED", "FAILED"]},
             "completed": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "total": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "lastError": {"$ref": "#/components/schemas/Finding"},
@@ -16925,6 +17142,124 @@
           "updateTime": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "BatchReplicationSpec": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bucket",
+          "targetArn"
+        ],
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 63
+          },
+          "targetArn": {
+            "type": "string",
+            "pattern": "^arn:",
+            "maxLength": 1024,
+            "description": "Configured replication target with existing-object replication enabled. Site-managed targets are excluded."
+          }
+        }
+      },
+      "BatchJob": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "kind",
+          "specification",
+          "state",
+          "etag"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Caller-scoped job name. A validation result uses batchJobs/- and cannot be fetched or canceled."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "REPLICATE"
+            ]
+          },
+          "specification": {
+            "$ref": "#/components/schemas/BatchReplicationSpec"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "VALIDATED",
+              "PENDING",
+              "RUNNING",
+              "COMPLETED",
+              "CANCELED",
+              "FAILED",
+              "UNKNOWN"
+            ]
+          },
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$"
+          }
+        }
+      },
+      "ListBatchJobsResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "batchJobs"
+        ],
+        "properties": {
+          "batchJobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BatchJob"
+            }
+          },
+          "nextPageToken": {
+            "type": "string"
+          }
+        }
+      },
+      "CreateBatchJobRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "specification"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "REPLICATE"
+            ]
+          },
+          "specification": {
+            "$ref": "#/components/schemas/BatchReplicationSpec"
+          }
+        }
+      },
+      "CancelBatchJobRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "etag"
+        ],
+        "properties": {
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-fA-F]{64}\"$"
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
           }
         }
       },

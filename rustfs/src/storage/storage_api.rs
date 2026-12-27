@@ -1033,12 +1033,26 @@ impl StorageReplicationPoolHandle {
         Box::pin(async move { self.inner.get_bucket_resync_status(bucket).await })
     }
 
-    #[cfg(test)]
     pub(crate) fn read_durable_bucket_resync_status<'a>(
         &'a self,
         bucket: &'a str,
     ) -> BoxFuture<'a, Result<ecstore_bucket::replication::BucketReplicationResyncStatus>> {
         Box::pin(async move { self.inner.read_durable_bucket_resync_status(bucket).await })
+    }
+
+    pub(crate) fn read_batch_result<'a>(
+        &'a self,
+        opts: &'a ecstore_bucket::replication::ResyncOpts,
+    ) -> BoxFuture<'a, Result<ecstore_bucket::replication::BucketReplicationResyncStatus>> {
+        Box::pin(async move { self.inner.read_batch_result(opts).await })
+    }
+
+    pub(crate) fn cancel_bucket_resync_run(
+        &self,
+        opts: ecstore_bucket::replication::ResyncOpts,
+        started: time::OffsetDateTime,
+    ) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move { self.inner.clone().cancel_bucket_resync_run(opts, started).await })
     }
 
     pub(crate) fn cancel_bucket_resync<'a>(&'a self, opts: ecstore_bucket::replication::ResyncOpts) -> BoxFuture<'a, Result<()>> {

@@ -163,7 +163,7 @@ impl Operation for ReplicationExtension {
             ReplicationExtRoute::ResetStart => {
                 ensure_replication_config_exists(bucket).await?;
                 let target = parse_reset_start_target(req.uri())?;
-                let target = start_replication_resync(bucket, &target).await?;
+                let target = start_replication_resync(bucket, &target, None, false).await?;
                 owned_json_response(StatusCode::OK, &ReplicationResetResponse { targets: vec![target] })
             }
         }
@@ -524,9 +524,31 @@ fn build_replication_reset_status_response(
     )
 }
 
+/// Batch jobs can only use a preconfigured, independent target. Admission must
+/// still hold the original bucket's metadata guard when the reset is committed.
+pub(in crate::admin::handlers) async fn batch_resync(
+    bucket: &str,
+    arn: &str,
+    run: String,
+    before: OffsetDateTime,
+    incarnation: Uuid,
+    validate_only: bool,
+) -> S3Result<()> {
+    let reset = ReplicationResetStartRequest {
+        arn: arn.to_owned(),
+        reset_id: run,
+        reset_before: Some(before),
+    };
+    start_replication_resync(bucket, &reset, Some(incarnation), validate_only)
+        .await
+        .map(|_| ())
+}
+
 fn start_replication_resync<'a>(
     bucket: &'a str,
     reset: &'a ReplicationResetStartRequest,
+    incarnation: Option<Uuid>,
+    validate_only: bool,
 ) -> BoxFuture<'a, S3Result<ReplicationResetTarget>> {
     Box::pin(async move {
         let Some(pool) = current_replication_pool_handle() else {
@@ -534,14 +556,30 @@ fn start_replication_resync<'a>(
         };
 
         let _targets_guard = lock_bucket_targets_metadata(bucket).await;
-        let transaction_guard = metadata_sys::acquire_bucket_metadata_transaction_lock(bucket)
-            .await
-            .map_err(ApiError::from)?;
+        let transaction_guard = match incarnation {
+            Some(id) => metadata_sys::acquire_bucket_metadata_transaction_lock_for_incarnation(bucket, id).await,
+            None => metadata_sys::acquire_bucket_metadata_transaction_lock(bucket).await,
+        }
+        .map_err(ApiError::from)?;
         let (config, _) = metadata_sys::get_replication_config(bucket).await.map_err(ApiError::from)?;
         let resolved_arn = resolve_replication_reset_target_arn(&config, &reset.arn)?;
         let targets = metadata_sys::list_bucket_targets_from_disk(bucket)
             .await
             .map_err(ApiError::from)?;
+        if incarnation.is_some() {
+            let mut matches = targets.targets.iter().filter(|target| target.arn == reset.arn);
+            let target = matches.next().ok_or_else(|| s3_error!(InvalidRequest))?;
+            if matches.next().is_some() {
+                return Err(s3_error!(InvalidRequest));
+            }
+            crate::admin::handlers::bucket_replication_v5::check_target_not_owned_by_site(None, target).await?;
+            if validate_only {
+                return Ok(ReplicationResetTarget {
+                    arn: resolved_arn,
+                    reset_id: reset.reset_id.clone(),
+                });
+            }
+        }
         let opts = replication::resync_opts(bucket, resolved_arn.clone(), &reset.reset_id, reset.reset_before);
         let admission_pool = pool.clone();
         let activation_pool = pool.clone();
