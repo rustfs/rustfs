@@ -153,18 +153,31 @@ impl Destination {
         rows.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         Ok(Matches { revision, rows })
     }
+}
 
-    async fn load(&self, req: &mut AdminRequest, store: &Arc<ECStore>, bucket: &str) -> S3Result<Option<Matches>> {
-        let snapshot = BucketSettingsSnapshot::read(store.clone(), bucket)
+trait RuleSource {
+    fn load(&mut self, bucket: &str) -> impl Future<Output = S3Result<Option<Matches>>> + Send;
+}
+
+struct BucketRules<'a> {
+    target: &'a Destination,
+    req: &'a mut AdminRequest,
+    store: &'a Arc<ECStore>,
+}
+
+impl RuleSource for BucketRules<'_> {
+    async fn load(&mut self, bucket: &str) -> S3Result<Option<Matches>> {
+        let snapshot = BucketSettingsSnapshot::read(self.store.clone(), bucket)
             .await
             .map_err(|_| unavailable())?;
-        match authorize_bucket_setting_read(req.envelope_mut(), bucket, GET_RULES, &snapshot).await {
+        match authorize_bucket_setting_read(self.req.envelope_mut(), bucket, GET_RULES, &snapshot).await {
             Ok(()) => {}
             Err(error) if error.code() == &S3ErrorCode::AccessDenied => return Ok(None),
             Err(_) => return Err(unavailable()),
         }
         let row = snapshot.metadata().ok_or_else(unavailable)?;
-        self.matches(bucket, row.bucket_incarnation_id, revision(row), &row.notification_config_xml)
+        self.target
+            .matches(bucket, row.bucket_incarnation_id, revision(row), &row.notification_config_xml)
             .map(Some)
     }
 }
@@ -221,7 +234,7 @@ async fn scan(
     names: &[String],
     size: usize,
     cursor: Option<Position>,
-    mut load: impl AsyncFnMut(&str) -> S3Result<Option<Matches>>,
+    mut source: impl RuleSource,
 ) -> S3Result<(Vec<Subscription>, Option<Position>)> {
     if cursor.as_ref().is_some_and(|c| c.bucket >= names.len()) {
         return Err(invalid_page_token());
@@ -229,7 +242,7 @@ async fn scan(
     let mut position = cursor.unwrap_or_default();
     let mut rows = Vec::with_capacity(size);
     for bucket in names.iter().skip(position.bucket).take(size.min(MAX_BUCKETS_PER_PAGE)) {
-        let Some(matched) = load(bucket).await? else {
+        let Some(matched) = source.load(bucket).await? else {
             if position.within.is_some() {
                 return Err(invalid_page_token());
             }
@@ -292,7 +305,12 @@ async fn list(mut req: AdminRequest, raw: &str) -> S3Result<AdminResponse> {
         ),
     )?;
     let cursor = scope.decode(query.page_token.as_deref())?;
-    let (subscriptions, next) = scan(&names, size, cursor, async |bucket| target.load(&mut req, &store, bucket).await).await?;
+    let source = BucketRules {
+        target: &target,
+        req: &mut req,
+        store: &store,
+    };
+    let (subscriptions, next) = scan(&names, size, cursor, source).await?;
     if topology != store.topology_generation()
         || published != sys.summary_generation(&store)
         || !Arc::ptr_eq(&store, &app.object_store())

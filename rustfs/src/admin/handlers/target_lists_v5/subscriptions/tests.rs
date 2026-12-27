@@ -73,15 +73,21 @@ fn subscriptions_require_exact_arn_and_expose_only_the_resource_and_events() {
     assert!(target.matches("photos", id, "r1".into(), duplicate.as_bytes()).is_err());
 }
 
+impl<F: FnMut(&str) -> S3Result<Option<Matches>> + Send> RuleSource for F {
+    async fn load(&mut self, bucket: &str) -> S3Result<Option<Matches>> {
+        self(bucket)
+    }
+}
+
 #[tokio::test]
 async fn subscriptions_charge_every_examined_bucket_without_prefetching_the_next_page() {
     let names: Vec<_> = (0..100).map(|i| format!("photos-{i:03}")).collect();
     let mut examined = Vec::new();
-    let (rows, cursor) = scan(&[], 10, None, async |_| panic!("empty inventory cannot read rules"))
+    let (rows, cursor) = scan(&[], 10, None, |_: &str| panic!("empty inventory cannot read rules"))
         .await
         .unwrap();
     assert!(rows.is_empty() && cursor.is_none());
-    let (first, cursor) = scan(&names, 1, None, async |name: &str| {
+    let (first, cursor) = scan(&names, 1, None, |name: &str| {
         examined.push(name.to_owned());
         sample(name, "r1")
     })
@@ -89,7 +95,7 @@ async fn subscriptions_charge_every_examined_bucket_without_prefetching_the_next
     .unwrap();
     assert_eq!(examined, ["photos-000"]);
     assert_eq!(first.len(), 1);
-    let (next, cursor) = scan(&names, 2, cursor, async |name: &str| {
+    let (next, cursor) = scan(&names, 2, cursor, |name: &str| {
         examined.push(name.to_owned());
         sample(name, "r1")
     })
@@ -99,7 +105,7 @@ async fn subscriptions_charge_every_examined_bucket_without_prefetching_the_next
     assert_eq!(next.len(), 2);
     assert!(next.iter().all(|row| row.name != first[0].name));
     examined.clear();
-    let (rows, cursor) = scan(&names, 500, cursor, async |name: &str| {
+    let (rows, cursor) = scan(&names, 500, cursor, |name: &str| {
         examined.push(name.to_owned());
         if name.ends_with('0') {
             return Ok(None);
@@ -111,7 +117,7 @@ async fn subscriptions_charge_every_examined_bucket_without_prefetching_the_next
     assert!(rows.is_empty());
     assert_eq!(examined, &names[1..51]);
     examined.clear();
-    let (rows, cursor) = scan(&names, 500, cursor, async |name: &str| {
+    let (rows, cursor) = scan(&names, 500, cursor, |name: &str| {
         examined.push(name.to_owned());
         Ok(None)
     })
@@ -125,12 +131,12 @@ async fn subscriptions_charge_every_examined_bucket_without_prefetching_the_next
 async fn subscriptions_recheck_access_and_revision_on_partial_bucket_resume() {
     let names = ["photos".to_owned()];
     for changed in [true, false] {
-        let (_, cursor) = scan(&names, 1, None, async |name| sample(name, "r1")).await.unwrap();
-        let result = scan(&names, 2, cursor, async |name| if changed { sample(name, "r2") } else { Ok(None) }).await;
+        let (_, cursor) = scan(&names, 1, None, |name: &str| sample(name, "r1")).await.unwrap();
+        let result = scan(&names, 2, cursor, |name: &str| if changed { sample(name, "r2") } else { Ok(None) }).await;
         let Err(error) = result else { panic!("a stale partial bucket must never resume") };
         assert_eq!(error.code(), &S3ErrorCode::Custom("InvalidPageToken".into()));
     }
-    assert!(scan(&names, 1, None, async |_| Err(unavailable())).await.is_err());
+    assert!(scan(&names, 1, None, |_: &str| Err(unavailable())).await.is_err());
 }
 
 #[test]
