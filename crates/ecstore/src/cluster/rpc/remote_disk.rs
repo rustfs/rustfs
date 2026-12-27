@@ -1362,7 +1362,7 @@ impl RenameBatchCallGuard {
 
     fn into_stream(
         mut self,
-        inner: Streaming<RenameDataBatchResult>,
+        inner: RenameReplies,
         expected_mask: u16,
         dispatch_deadline: Option<RenameDispatchDeadline>,
     ) -> RemoteRenameBatchStream {
@@ -1408,8 +1408,22 @@ pub(crate) struct RemoteRenameBatchOutcome {
     pub result: Result<RenameDataResp>,
 }
 
+enum RenameReplies {
+    Batch(Streaming<RenameDataBatchResult>),
+    Session(super::rename_stream::Replies),
+}
+
+impl RenameReplies {
+    async fn message(&mut self) -> std::result::Result<Option<RenameDataBatchResult>, tonic::Status> {
+        match self {
+            Self::Batch(stream) => stream.message().await,
+            Self::Session(replies) => Ok(replies.rx.recv().await),
+        }
+    }
+}
+
 pub(crate) struct RemoteRenameBatchStream {
-    inner: Streaming<RenameDataBatchResult>,
+    inner: RenameReplies,
     expected_mask: u16,
     seen_mask: u16,
     admission: Option<RenameAdmissionGrant>,
@@ -1421,6 +1435,13 @@ pub(crate) struct RemoteRenameBatchStream {
 }
 
 impl RemoteRenameBatchStream {
+    pub(crate) fn first_reply(&self) -> Option<super::rename_stream::FirstReply> {
+        match &self.inner {
+            RenameReplies::Session(replies) => Some(replies.first.clone()),
+            RenameReplies::Batch(_) => None,
+        }
+    }
+
     fn terminate_ambiguous(&mut self, error: Error) -> Error {
         if !self.terminal {
             let missing = (self.expected_mask & !self.seen_mask).count_ones() as usize;
@@ -1772,6 +1793,7 @@ impl Drop for QuorumProbeFlightGuard<'_> {
 #[derive(Debug)]
 pub(crate) struct PeerHealthState {
     reads: super::read_version_stream::PeerReads,
+    writes: super::rename_stream::PeerWrites,
     progress_atomic: AtomicU64,
     degraded_flag: AtomicBool,
     inner: std::sync::Mutex<PeerTimeoutInner>,
@@ -1783,6 +1805,7 @@ impl Default for PeerHealthState {
         let (recovery_probe_tx, _) = tokio::sync::watch::channel(0_u64);
         Self {
             reads: Default::default(),
+            writes: Default::default(),
             progress_atomic: AtomicU64::new(0),
             degraded_flag: AtomicBool::new(false),
             inner: std::sync::Mutex::new(PeerTimeoutInner::default()),
@@ -5133,7 +5156,7 @@ impl RemoteDisk {
         }
         let post_dispatch_deadline = dispatch_deadline.clone();
         let prepared = before_rename_dispatch(dispatch_deadline, async {
-            let routing = super::client::node_service_rename_batch_client(
+            let routing = super::client::prepare_rename_batch_client(
                 &self.addr,
                 TonicInterceptor::Signature(gen_tonic_signature_interceptor()),
             );
@@ -5160,7 +5183,7 @@ impl RemoteDisk {
         })
         .await
         .ok_or(RenameBatchStartError::NotDispatched(DiskError::DiskNotFound))?;
-        let (mut client, mut guard) = prepared?;
+        let (batch_client, mut guard) = prepared?;
         let mut request_items = Vec::with_capacity(items.len());
         for item in items {
             let item_index = u32::try_from(item.slot)
@@ -5180,6 +5203,40 @@ impl RemoteDisk {
             dst_path: dst_path.to_owned(),
             items: request_items,
         });
+        if rustfs_protos::rename_stream_enabled()
+            && self.addr.starts_with("https://")
+            && !current_rpc_background_request()
+            && request.get_ref().fits_rename_stream()
+        {
+            let started = rustfs_io_metrics::put_stage_timer();
+            let channel =
+                before_rename_dispatch(post_dispatch_deadline.clone(), self.peer_health.writes.channel(&self.addr, deadline))
+                    .await
+                    .ok_or(RenameBatchStartError::NotDispatched(DiskError::Timeout))?
+                    .map_err(RenameBatchStartError::NotDispatched)?;
+            if let Some(channel) = channel {
+                let submission = channel.submit(request.into_inner(), expected_mask, deadline, || {
+                    if tokio::time::Instant::now() >= deadline
+                        || rename_dispatch_deadline_reached(post_dispatch_deadline.as_ref())
+                    {
+                        return Err(DiskError::Timeout);
+                    }
+                    guard.mark_dispatched();
+                    Ok(())
+                });
+                let replies = before_rename_dispatch(post_dispatch_deadline.clone(), submission)
+                    .await
+                    .ok_or(RenameBatchStartError::NotDispatched(DiskError::Timeout))?
+                    .map_err(RenameBatchStartError::NotDispatched)?;
+                let stream = guard.into_stream(RenameReplies::Session(replies), expected_mask, post_dispatch_deadline);
+                rustfs_io_metrics::record_put_object_stage_duration_from(
+                    rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_STREAM_SUBMIT,
+                    started,
+                );
+                return Ok(stream);
+            }
+        }
+        let mut client = batch_client();
         let canonical_body = rustfs_protos::canonical_rename_data_batch_request_body(request.get_ref())
             .map_err(Error::other)
             .map_err(RenameBatchStartError::NotDispatched)?;
@@ -5197,8 +5254,16 @@ impl RemoteDisk {
             result = self.execute_peer_batch_with_timeout(
                 "rename_data_batch",
                 || async {
+                    let open_started = rustfs_io_metrics::put_stage_timer();
                     match client.rename_data_batch(request).await {
-                        Ok(response) => Ok(response),
+                        Ok(response) => {
+                            // The existing stream-to-first timer starts only after we receive the response headers.
+                            rustfs_io_metrics::record_put_object_stage_duration_from(
+                                rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_BATCH_RPC_OPEN,
+                                open_started,
+                            );
+                            Ok(response)
+                        }
                         Err(status) if status.code() == Code::Unimplemented => Err(DiskError::UnsupportedDisk),
                         Err(status) => Err(status.into()),
                     }
@@ -5214,7 +5279,7 @@ impl RemoteDisk {
             Err(error) => return Err(RenameBatchStartError::MayHavePublished(error)),
             Ok(response) => response,
         };
-        Ok(guard.into_stream(response.into_inner(), expected_mask, post_dispatch_deadline))
+        Ok(guard.into_stream(RenameReplies::Batch(response.into_inner()), expected_mask, post_dispatch_deadline))
     }
 
     pub(crate) async fn rename_data_borrowed_with_fence(
@@ -8939,10 +9004,23 @@ mod tests {
             let file_infos = vec![sample_rename_data_file_info(), sample_rename_data_file_info()];
 
             for (object, calls) in [("object", 1), ("other-object", 2)] {
+                let recorder = crate::test_metrics::CapturingRecorder::default();
+                let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+                let previous = rustfs_io_metrics::put_stage_metrics_enabled();
+                rustfs_io_metrics::set_put_stage_metrics_enabled(true);
                 let result = remote
                     .start_rename_data_batch("tmp", "source", "bucket", object, rename_batch_client_items(&file_infos), None)
                     .await;
+                rustfs_io_metrics::set_put_stage_metrics_enabled(previous);
                 assert!(matches!(result, Err(RenameBatchStartError::UnsupportedBeforeStream)));
+                assert!(
+                    recorder
+                        .histogram_values(
+                            "rustfs_s3_put_object_stage_duration_ms",
+                            &[("stage", "set_disk_rename_batch_rpc_open")]
+                        )
+                        .is_empty()
+                );
                 assert_eq!(
                     peer.peer.rename_batch_calls(),
                     calls,
@@ -8974,12 +9052,27 @@ mod tests {
             let remote = remote_disk_for_addr(&peer.addr).await;
             let gate = Arc::clone(remote.rename_admission.as_ref().expect("rename admission enabled"));
 
-            for width in [2_usize, 4] {
+            for (width, enabled) in [(2_usize, false), (4, true)] {
                 let file_infos = (0..width).map(|_| sample_rename_data_file_info()).collect::<Vec<_>>();
-                let mut stream = remote
+                let recorder = crate::test_metrics::CapturingRecorder::default();
+                let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+                let previous = rustfs_io_metrics::put_stage_metrics_enabled();
+                rustfs_io_metrics::set_put_stage_metrics_enabled(enabled);
+                let result = remote
                     .start_rename_data_batch("tmp", "source", "bucket", "object", rename_batch_client_items(&file_infos), None)
-                    .await
-                    .unwrap_or_else(|_| panic!("{width}-item real batch must start"));
+                    .await;
+                rustfs_io_metrics::set_put_stage_metrics_enabled(previous);
+                let mut stream = result.unwrap_or_else(|_| panic!("{width}-item real batch must start"));
+                assert_eq!(
+                    recorder
+                        .histogram_values(
+                            "rustfs_s3_put_object_stage_duration_ms",
+                            &[("stage", "set_disk_rename_batch_rpc_open")]
+                        )
+                        .len(),
+                    usize::from(enabled),
+                    "one sample per opened batch before consuming any disk results"
+                );
                 assert_eq!(
                     gate.available_permits(),
                     rustfs_protos::INTERNODE_CONTROL_RPC_CONCURRENCY_LIMIT - width,
@@ -17797,7 +17890,7 @@ mod tests {
         let mut codec = tonic_prost::ProstCodec::<RenameDataBatchResult, RenameDataBatchResult>::default();
         let inner = Streaming::new_empty(codec.decoder(), http_body_util::Empty::<Bytes>::new());
         let mut stream = RemoteRenameBatchStream {
-            inner,
+            inner: RenameReplies::Batch(inner),
             expected_mask: 0b1111,
             seen_mask: 0b0001,
             admission: Some(admission),
@@ -17847,7 +17940,7 @@ mod tests {
         let inner = Streaming::new_response(codec.decoder(), pending_body, http::StatusCode::OK, None, None);
         let (tx, rx) = tokio::sync::watch::channel(None);
         let mut stream = RemoteRenameBatchStream {
-            inner,
+            inner: RenameReplies::Batch(inner),
             expected_mask: 0b1111,
             seen_mask: 0b0001,
             admission: Some(admission),
@@ -17894,7 +17987,7 @@ mod tests {
         let mut codec = tonic_prost::ProstCodec::<RenameDataBatchResult, RenameDataBatchResult>::default();
         let inner = Streaming::new_empty(codec.decoder(), http_body_util::Empty::<Bytes>::new());
         let stream = RemoteRenameBatchStream {
-            inner,
+            inner: RenameReplies::Batch(inner),
             expected_mask: 0b1111,
             seen_mask: 0b0001,
             admission: Some(admission),

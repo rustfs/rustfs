@@ -3720,6 +3720,113 @@ pub fn gen_tonic_signature_headers(
     Ok(headers)
 }
 
+// Bind the operation to the TLS session's server-issued nonce. The ordinary
+// batch canonical form covers disk identities, item order and FileInfo bytes.
+fn rename_stream_digest(
+    frame: &rustfs_protos::proto_gen::node_service::RenameStreamRequest,
+    session: Uuid,
+) -> std::io::Result<String> {
+    use rustfs_protos::CanonicalBodySink;
+    let batch = frame
+        .batch
+        .as_ref()
+        .ok_or_else(|| std::io::Error::other("missing rename batch"))?;
+    if session.is_nil() || frame.request_id == 0 || !(1..=16).contains(&batch.items.len()) {
+        return Err(std::io::Error::other("invalid rename frame"));
+    }
+    let digest = hash_canonical_body(|sink| {
+        sink.update(b"rustfs-rename-stream-frame-v1\0");
+        sink.update(session.as_bytes());
+        sink.update(&frame.request_id.to_be_bytes());
+        sink.update(&frame.expires_at_ms.to_be_bytes());
+        rustfs_protos::write_canonical_rename_data_batch_request_body(batch, sink)
+    })
+    .map_err(std::io::Error::other)?;
+    Ok(hex_simd::encode_to_string(digest, hex_simd::AsciiCase::Lower))
+}
+
+pub(super) fn sign_rename_stream_frame(
+    frame: &mut rustfs_protos::proto_gen::node_service::RenameStreamRequest,
+    session: Uuid,
+    audience: &str,
+    epoch: Uuid,
+) -> std::io::Result<()> {
+    if audience.is_empty() || epoch.is_nil() || current_rpc_background_request() {
+        return Err(std::io::Error::other("Invalid foreground rename signing scope"));
+    }
+    let digest = rename_stream_digest(frame, session)?;
+    let path = rustfs_protos::RENAME_STREAM_PATH;
+    let (service, rpc_method) = parse_tonic_rpc_path(path)?;
+    let templates = shared_rpc_hmac_templates()?;
+    let timestamp = OffsetDateTime::now_utc().unix_timestamp().to_string();
+    let nonce = Uuid::new_v4().to_string();
+    let replay_nonce = Uuid::new_v4();
+
+    // Frames carry only the foreground v2 and replay proofs. Reuse the
+    // canonical MAC inputs without constructing legacy HTTP metadata.
+    let mut signature = templates.v2(false);
+    update_signature_v2_body(
+        &mut signature,
+        SignatureV2Scope {
+            background: false,
+            audience,
+            service,
+            rpc_method,
+            timestamp: &timestamp,
+            nonce: &nonce,
+            content_sha256: &digest,
+        },
+    );
+    let mut replay = templates.replay_v3(false);
+    update_replay_scope_body(
+        &mut replay,
+        ReplayScope {
+            background: false,
+            audience,
+            path,
+            timestamp: &timestamp,
+            nonce: replay_nonce,
+            content_sha256: &digest,
+            boot_epoch: epoch,
+        },
+    );
+    frame.timestamp = timestamp;
+    frame.nonce = nonce;
+    frame.signature = base64_simd::STANDARD.encode_to_string(signature.finalize().into_bytes());
+    frame.replay_nonce = replay_nonce.to_string();
+    frame.replay_signature = base64_simd::STANDARD.encode_to_string(replay.finalize().into_bytes());
+    Ok(())
+}
+
+/// Recompute the session-bound digest and consume the ordinary v2 and v3
+/// nonce pair before the receiver may enqueue any disk operation.
+pub fn verify_rename_stream_frame(
+    frame: &rustfs_protos::proto_gen::node_service::RenameStreamRequest,
+    session: Uuid,
+    audience: &str,
+    peer: Option<IpAddr>,
+) -> std::io::Result<()> {
+    let digest = rename_stream_digest(frame, session)?;
+    let mut headers = HeaderMap::with_capacity(9);
+    for (name, value) in [
+        (TIMESTAMP_HEADER_NAME, &frame.timestamp),
+        (RPC_NONCE_HEADER_NAME, &frame.nonce),
+        (RPC_SIGNATURE_V2_HEADER_NAME, &frame.signature),
+        (RPC_REPLAY_SCOPE_NONCE_HEADER_NAME, &frame.replay_nonce),
+        (RPC_REPLAY_SCOPE_SIGNATURE_HEADER_NAME, &frame.replay_signature),
+        (RPC_CONTENT_SHA256_HEADER_NAME, &digest),
+    ] {
+        headers.insert(name, HeaderValue::from_bytes(value.as_bytes()).map_err(std::io::Error::other)?);
+    }
+    headers.insert(RPC_AUTH_VERSION_HEADER_NAME, HeaderValue::from_static(RPC_AUTH_VERSION_V2));
+    headers.insert(
+        RPC_REPLAY_SCOPE_VERSION_HEADER_NAME,
+        HeaderValue::from_static(RPC_REPLAY_SCOPE_VERSION_V3),
+    );
+    headers.insert(RPC_BOOT_EPOCH_HEADER_NAME, boot_epoch_header_value()?);
+    verify_tonic_replay_scope_signature(audience, rustfs_protos::RENAME_STREAM_PATH, &headers, peer)
+}
+
 /// Streaming SHA-256 sink for canonical RPC request bodies, eliminating intermediate `Vec<u8>`
 /// allocations and copies on hot-path mutations such as `rename_data` and `delete_version`.
 #[derive(Default)]
