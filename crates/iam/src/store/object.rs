@@ -1832,7 +1832,7 @@ impl Store for ObjectStore {
         let mut group_policies_cache = CacheEntity::default();
         if let Some(item_name_list) = listed_config_items.get(POLICY_DB_GROUPS_LIST_KEY) {
             for item in item_name_list.iter() {
-                let name = item.strip_suffix(".json").unwrap_or(&item);
+                let name = item.strip_suffix(".json").unwrap_or(item);
 
                 debug!(group = %name, "IAM group policy loaded");
                 if let Err(err) = self
