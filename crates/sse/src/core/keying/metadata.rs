@@ -290,6 +290,7 @@ pub fn strip_managed_encryption_metadata(metadata: &mut HashMap<String, String>)
     for key in KEYS.iter() {
         metadata.remove(*key);
     }
+    rustfs_utils::http::metadata_compat::remove_str(metadata, rustfs_utils::http::SUFFIX_BUCKET_KEY_INHERITED);
     rustfs_utils::http::metadata_compat::remove_str(metadata, rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG);
     rustfs_utils::http::metadata_compat::remove_str(metadata, rustfs_utils::http::SUFFIX_SSE_S3_ETAG);
 }

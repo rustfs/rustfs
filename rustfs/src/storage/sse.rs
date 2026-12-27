@@ -373,6 +373,7 @@ pub(crate) fn extract_ssekms_context_from_headers(headers: &HeaderMap) -> Result
     Ok(rustfs_sse::extract_ssekms_context_from_headers(headers)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_sse_headers_for_write(
     server_side_encryption: Option<&str>,
     ssekms_key_id: Option<&String>,
@@ -381,6 +382,7 @@ pub(crate) fn validate_sse_headers_for_write(
     sse_customer_key: Option<&String>,
     sse_customer_key_md5: Option<&String>,
     require_sse_customer_key: bool,
+    bucket_key_enabled: Option<bool>,
 ) -> Result<(), ApiError> {
     Ok(rustfs_sse::validate_sse_headers_for_write(
         server_side_encryption,
@@ -390,6 +392,7 @@ pub(crate) fn validate_sse_headers_for_write(
         sse_customer_key,
         sse_customer_key_md5,
         require_sse_customer_key,
+        bucket_key_enabled,
     )?)
 }
 
