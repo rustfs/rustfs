@@ -7731,17 +7731,21 @@ impl Operation for SiteReplicationAddHandler {
         let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationAddAction).await?;
         reject_site_replicator_on_public_admin(&cred)?;
         let replicate_ilm_expiry = sr_add_replicate_ilm_expiry(req.uri());
-        let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
+        let known_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
+        let addressed_endpoint = site_replication_addressed_endpoint(req.uri(), req.headers(), req.client_info());
         let lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
         let local_registration = match current_deployment_id() {
             Some(id) => admin_endpoint::registered_peer(&id).await?,
             None => None,
         };
         let require_registered = local_registration.is_some();
-        let local_endpoint = local_registration.map_or(local_endpoint, |binding| binding.data_origin().to_owned());
         let sites: Vec<PeerSite> = read_site_replication_json(req, &cred.secret_key, true).await?;
+        let local_endpoint = move |state: &SiteReplicationState, sites: &[PeerSite]| match local_registration {
+            Some(binding) => binding.data_origin().to_owned(),
+            None => local_endpoint_for_add(state, known_endpoint, addressed_endpoint, sites),
+        };
         let admin_access_key = cred.access_key.clone();
-        let initial_sync_errors = execute_site_add(
+        let initial_sync_errors = execute_site_add_from(
             sites,
             admin_access_key,
             local_endpoint,
@@ -7764,12 +7768,45 @@ impl Operation for SiteReplicationAddHandler {
     }
 }
 
-// Both protocols use the same bucket barrier, two-phase join and bootstrap.
-// V5 additionally pins the registered transports and journals its progress.
+/// The endpoint this site goes by in an `add` that starts from `state`, see [`add_local_endpoint`].
+fn local_endpoint_for_add(state: &SiteReplicationState, known: String, addressed: Option<String>, sites: &[PeerSite]) -> String {
+    // A site that is left alone keeps its own record, which nobody updates any more.
+    let local = current_deployment_id()
+        .filter(|_| state.enabled())
+        .and_then(|id| state.peers.get(&id));
+    add_local_endpoint(local.map(|peer| peer.endpoint.as_str()), known, addressed, sites)
+}
+
+// For a site whose endpoint does not depend on the state, see `execute_site_add_from`.
 async fn execute_site_add(
-    mut sites: Vec<PeerSite>,
+    sites: Vec<PeerSite>,
     admin_access_key: String,
     local_endpoint: String,
+    require_registered: bool,
+    replicate_ilm_expiry: bool,
+    lifecycle_guard: SiteReplicationLifecycleGuard,
+    admission: Option<std::sync::Arc<add_v5::Admission>>,
+) -> S3Result<SiteReplicationErrorSummary> {
+    execute_site_add_from(
+        sites,
+        admin_access_key,
+        move |_, _| local_endpoint,
+        require_registered,
+        replicate_ilm_expiry,
+        lifecycle_guard,
+        admission,
+    )
+    .await
+}
+
+// Both protocols use the same bucket barrier, two-phase join and bootstrap.
+// V5 additionally pins the registered transports and journals its progress.
+// `local_endpoint` tells the endpoint of this site from the state that the add
+// starts from, once no other topology change can come in between.
+async fn execute_site_add_from(
+    mut sites: Vec<PeerSite>,
+    admin_access_key: String,
+    local_endpoint: impl FnOnce(&SiteReplicationState, &[PeerSite]) -> String + Send + 'static,
     require_registered: bool,
     replicate_ilm_expiry: bool,
     lifecycle_guard: SiteReplicationLifecycleGuard,
@@ -7795,6 +7832,7 @@ async fn execute_site_add(
             if pending_endpoint_refresh(&current_state).is_some() {
                     return Err(s3_error!(InvalidRequest, "endpoint target refresh is pending"));
                 }
+                let local_endpoint = local_endpoint(&current_state, &sites);
                 let local_peer = local_peer_for_add(local_endpoint, &current_state, &mut sites);
                 validate_add_sites(&current_state, &sites, &local_peer)?;
                 let preflight_infos = add_preflight_infos(&sites, &current_state, &local_peer, admission.as_deref()).await?;

@@ -82,7 +82,7 @@ pub(crate) use rustfs_site_replication::{
     SiteRemovalPeerResponse, SiteRemovalPlan, SiteReplicationBootstrapPlan, SiteReplicationDeleteBucketIntent,
     SiteReplicationRepairExecutionRequest, SiteReplicationRepairMode, SiteReplicationRepairPreflight,
     SiteReplicationRepairRequest, SiteReplicationRetryEvent, SiteReplicationRuntime, SiteReplicationState, StateCommit,
-    admit_site_removal, bucket_versioning_xml, decode_bucket_meta_wire_option, decode_bucket_meta_wire_value,
+    add_local_endpoint, admit_site_removal, bucket_versioning_xml, decode_bucket_meta_wire_option, decode_bucket_meta_wire_value,
     encode_service_account_replication_policy, finish_site_removal, iam_deletion_mark, iam_group_deletion_mark_entity,
     iam_group_member_deletion_mark_entity, iam_item_deletion_mark_entities, iam_policy_deletion_mark_entity,
     iam_policy_mapping_deletion_mark_entity, iam_user_deletion_mark_entity, infer_site_name, is_derived_site_replication_rule,
@@ -1280,6 +1280,14 @@ pub(crate) fn site_replication_local_endpoint(
     client_info: Option<&rustfs_trusted_proxies::ClientInfo>,
 ) -> String {
     rustfs_site_replication::site_replication_local_endpoint(&HOST, uri, headers, trusted_proxy_origin(client_info))
+}
+
+pub(crate) fn site_replication_addressed_endpoint(
+    uri: &Uri,
+    headers: &HeaderMap,
+    client_info: Option<&rustfs_trusted_proxies::ClientInfo>,
+) -> Option<String> {
+    rustfs_site_replication::site_replication_addressed_endpoint(&HOST, uri, headers, trusted_proxy_origin(client_info))
 }
 
 pub(crate) fn local_peer_at_endpoint(endpoint: String, state: &SiteReplicationState) -> PeerInfo {

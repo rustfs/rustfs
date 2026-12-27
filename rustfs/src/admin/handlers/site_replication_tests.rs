@@ -4713,6 +4713,47 @@ fn test_add_renames_an_already_named_local_site_only_when_the_request_names_it()
     assert_eq!(console_request[0].name, "stored-name");
 }
 
+// The peers replicate to the endpoint that the group has stored. An add that comes in at another address must not
+// replace it on all of them.
+#[tokio::test]
+#[serial]
+async fn test_add_to_a_group_sends_the_stored_endpoint_of_the_local_site() {
+    let _context = crate::app::gating_test_env::shared_gating_ambient().await;
+    let local_id = current_deployment_id().expect("the store has a deployment id");
+    let member = |deployment_id: &str, name: &str| PeerInfo {
+        deployment_id: deployment_id.to_string(),
+        ..peer(name, &format!("https://s3-{name}.example.com"))
+    };
+    let state = SiteReplicationState {
+        name: "a".to_string(),
+        peers: BTreeMap::from([
+            (local_id.clone(), member(&local_id, "a")),
+            ("b-dep".to_string(), member("b-dep", "b")),
+        ]),
+        ..Default::default()
+    };
+    // The console leaves the local site out and is opened by the address of the server.
+    let mut sites = vec![
+        named_site("b", "https://s3-b.example.com"),
+        named_site("c", "https://s3-c.example.com"),
+    ];
+    let endpoint_of = |state: &SiteReplicationState| {
+        let addressed = "http://10.0.0.1:9000".to_string();
+        local_endpoint_for_add(state, "http://127.0.0.1:9000".to_string(), Some(addressed), &sites)
+    };
+    let mut left_alone = state.clone();
+    left_alone.peers.remove("b-dep");
+    assert_eq!(
+        endpoint_of(&left_alone),
+        "http://10.0.0.1:9000",
+        "no peer replicates to the endpoint in the record that a decommission has left behind"
+    );
+    let endpoint = endpoint_of(&state);
+    let local_peer = local_peer_for_add(endpoint, &state, &mut sites);
+    let joined = merge_add_sites(state, local_peer, sites, &[], "svc-ak".to_string(), "root".to_string(), false);
+    assert_eq!(joined.peers[&local_id].endpoint, "https://s3-a.example.com");
+}
+
 // Removal addresses sites by name, and naming the local site removes the whole configuration, so a
 // name shared by two sites would let a removal meant for a peer dissolve the topology.
 #[test]

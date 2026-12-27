@@ -3877,6 +3877,127 @@ fn test_site_replication_local_endpoint_rejects_untrusted_non_local_host() {
     assert_eq!(endpoint, "http://127.0.0.1:9000");
 }
 
+/// The local endpoint of an `add` sent to `host` that lists sites at `listed`. The test server knows itself as loopback and
+/// as local-site.example.com, both on port 9000.
+fn add_local_endpoint_for(host: &'static str, trusted_origin: TrustedProxyOrigin<'_>, listed: &[&str]) -> String {
+    let uri = Uri::from_static("/rustfs/admin/v3/site-replication/add");
+    let mut headers = HeaderMap::new();
+    headers.insert("host", HeaderValue::from_static(host));
+    headers.insert("x-forwarded-host", HeaderValue::from_static("forged.example.com"));
+    let sites: Vec<PeerSite> = listed
+        .iter()
+        .map(|endpoint| PeerSite {
+            endpoint: endpoint.to_string(),
+            ..PeerSite::default()
+        })
+        .collect();
+    add_local_endpoint(
+        None,
+        site_replication_local_endpoint(&TEST_HOST, &uri, &headers, trusted_origin),
+        site_replication_addressed_endpoint(&TEST_HOST, &uri, &headers, trusted_origin),
+        &sites,
+    )
+}
+
+#[test]
+fn test_add_recognises_the_local_site_by_the_address_the_operator_used() {
+    let direct = TrustedProxyOrigin::default();
+    for (host, listed, expected) in [
+        // Volumes given as paths name no host: the site is known to operators by its IP only.
+        (
+            "10.0.0.1:9000",
+            ["http://10.0.0.1:9000/", "http://10.0.0.2:9000"],
+            "http://10.0.0.1:9000/",
+        ),
+        // A load balancer in front of the site, on a port the server does not listen on.
+        (
+            "lb-a.example.com:8080",
+            ["http://lb-b.example.com:8080", "http://lb-a.example.com:8080"],
+            "http://lb-a.example.com:8080",
+        ),
+        // It terminates TLS and passes only the host on.
+        (
+            "lb-a.example.com",
+            ["https://lb-a.example.com", "https://lb-b.example.com"],
+            "https://lb-a.example.com",
+        ),
+        // An address the server vouches for itself wins over the one the request was sent to.
+        (
+            "10.0.0.2:9000",
+            ["http://127.0.0.1:9000", "http://10.0.0.2:9000"],
+            "http://127.0.0.1:9000",
+        ),
+    ] {
+        assert_eq!(add_local_endpoint_for(host, direct, &listed), expected, "request sent to {host}");
+    }
+}
+
+#[test]
+fn test_add_completes_a_request_without_the_local_site_with_a_reachable_address() {
+    let remote = ["http://10.0.0.2:9000"];
+    let direct = TrustedProxyOrigin::default();
+    assert_eq!(
+        add_local_endpoint_for("10.0.0.1:9001", direct, &remote),
+        "http://10.0.0.1:9000",
+        "console port"
+    );
+    assert_eq!(
+        add_local_endpoint_for("local-site.example.com:9001", direct, &remote),
+        "http://local-site.example.com:9000"
+    );
+    let proxied = TrustedProxyOrigin {
+        scheme: Some("https"),
+        host: Some("s3.example.com"),
+    };
+    assert_eq!(add_local_endpoint_for("10.0.0.1:9000", proxied, &remote), "https://s3.example.com");
+
+    // The near end of a tunnel is no address for a peer. The volume list may name one.
+    for tunnel in ["http://localhost:18080", "http://127.0.0.1:18080", "http://[::1]:18080"] {
+        assert_eq!(
+            add_local_endpoint(None, "http://node1.example.com:9000".to_string(), Some(tunnel.to_string()), &[]),
+            "http://node1.example.com:9000",
+            "{tunnel}"
+        );
+    }
+}
+
+/// The peers of a group replicate to the endpoint that they have stored for this site.
+#[test]
+fn test_add_to_a_group_keeps_the_stored_endpoint_of_the_local_site() {
+    let local_endpoint = |stored: &str, addressed: &str, listed: &[&str]| {
+        let sites: Vec<PeerSite> = listed
+            .iter()
+            .map(|endpoint| PeerSite {
+                endpoint: endpoint.to_string(),
+                ..PeerSite::default()
+            })
+            .collect();
+        add_local_endpoint(Some(stored), "http://127.0.0.1:9000".to_string(), Some(addressed.to_string()), &sites)
+    };
+    let (load_balancer, by_ip) = ("https://s3-a.example.com", "http://10.0.0.1:9000");
+    let others = ["https://s3-b.example.com", "https://s3-c.example.com"];
+    assert_eq!(
+        local_endpoint(load_balancer, by_ip, &others),
+        load_balancer,
+        "the request leaves the local site out"
+    );
+    assert_eq!(
+        local_endpoint(load_balancer, by_ip, &["https://s3-a.example.com/", others[0], others[1]]),
+        "https://s3-a.example.com/",
+        "listed under its stored endpoint, sent to another address"
+    );
+    assert_eq!(
+        local_endpoint(load_balancer, by_ip, &[by_ip, others[0], others[1]]),
+        by_ip,
+        "the operator lists it under another address"
+    );
+    assert_eq!(
+        local_endpoint("http://127.0.0.1:9000", by_ip, &others),
+        by_ip,
+        "no peer reaches a stored loopback address"
+    );
+}
+
 #[test]
 fn test_site_replication_local_endpoint_rejects_forwarded_non_http_scheme() {
     let uri: Uri = "/rustfs/admin/v3/site-replication/status".parse().unwrap();
