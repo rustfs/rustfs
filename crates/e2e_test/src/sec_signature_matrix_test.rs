@@ -807,8 +807,7 @@ fn assert_dual_stack_rejection(
 }
 
 /// Asserts an intentional gateway HTTP/auth tightening (`rustfs/backlog#2684` `R-069` single-`Host`
-/// and single-`Authorization` framing, query/form credential-parse normalization, and session-token
-/// failure masking):
+/// and single-`Authorization` framing, scope enforcement, credential parsing and session-token masking):
 /// - Against a released `1.0.5` (`s3s`) reference binary (`pair.is_reference_binary`), asserts the
 ///   exact historical `(status, <Code>)` on Side A and the hardened `(status, <Code>)` on Side B.
 /// - In `SameBinary` mode, both sides run `gateway` and must match `expected_gateway`.
@@ -1028,33 +1027,27 @@ async fn sec_signature_matrix_sigv4_header() -> TestResult {
         (400, "InvalidRequest"),
     );
 
-    // (7) wrong_service_scope: under rustfs/backlog#2684 (GW-SIG items 1-2,
-    // `accept_legacy_rustfs_signing_services`), `s3`, `sts`, and `s3tables` are verified across
-    // routes, while any other AWS service scope (`ec2`, `kms`) is refused with 501 NotImplemented.
-    for compat_service in ["sts", "s3tables"] {
+    // GetObject requires the S3 signing service. The S3 Tables alias only applies to catalog routes.
+    for (service, reference) in [
+        ("sts", (200, None)),
+        ("s3tables", (200, None)),
+        ("ec2", (501, Some("NotImplemented"))),
+        ("kms", (501, Some("NotImplemented"))),
+    ] {
         let (leg, gw) = send_pair(&pair, |env| {
             let mut p = SigV4Params::get_probe(env);
-            p.service = compat_service;
+            p.service = service;
             p.build_header_signed(false, true)
         })
         .await?;
-        assert_eq!((leg.status, gw.status), (200, 200), "#2684 GW-SIG {compat_service} parity");
-    }
-    for bad_service in ["ec2", "kms"] {
-        let (leg, gw) = send_pair(&pair, |env| {
-            let mut p = SigV4Params::get_probe(env);
-            p.service = bad_service;
-            p.build_header_signed(false, true)
-        })
-        .await?;
-        assert_dual_stack_rejection(
+        assert_gateway_hardening_delta(
+            &pair,
             scheme,
-            &format!("wrong_service_scope_{bad_service}"),
-            pair.legacy_label,
+            &format!("wrong_service_scope_{service}"),
             &leg,
             &gw,
-            &[501],
-            Some(&["NotImplemented"]),
+            reference,
+            (400, "AuthorizationHeaderMalformed"),
         );
     }
 
@@ -1989,14 +1982,15 @@ async fn sec_signature_matrix_anonymous() -> TestResult {
         body: sts_body.clone(),
     })
     .await?;
-    assert_dual_stack_rejection(
+    // AssumeRole now requires header authentication before credential lookup.
+    assert_gateway_hardening_delta(
+        &pair,
         scheme,
         "wrong_service_scope_sts",
-        pair.legacy_label,
         &leg,
         &gw,
-        &[400],
-        Some(&["InvalidRequest"]),
+        (400, Some("InvalidRequest")),
+        (403, "AccessDenied"),
     );
 
     let (leg, gw) = send_admin_pair(&pair, |_| RawHttpRequest {
