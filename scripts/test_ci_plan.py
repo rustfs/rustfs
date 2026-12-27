@@ -277,7 +277,6 @@ fi
     def release_metadata_base(self):
         self.repo.write(gate.POLICY_PATH, json.dumps(dict(self.repo.policy, rollout='enforced')))
         files = {
-            'flake.nix': '{ pkgs }: {\n  rustfs = pkgs.buildRustPackage {\n    pname = "rustfs";\n    version = "1.0.4";\n    src = ./.;\n  };\n  clientVersion = "0.1.36";\n}\n',
             'helm/rustfs/Chart.yaml': 'apiVersion: v2\nname: rustfs\nversion: "1.0.4"\nappVersion: "1.0.4"\n',
             'rustfs.spec': 'Name: rustfs\nVersion: 1.0.4\nRelease: 1\n%build\ncargo build --release\n%changelog\n* Mon Oct 26 2026 Maintainer <maintainer@example.invalid>\n- Update RPM package to RustFS 1.0.4\n',
         }
@@ -336,9 +335,6 @@ fi
     def test_installation_metadata_does_not_hide_build_or_malformed_changes(self):
         baseline, files = self.release_metadata_base()
         cases = [
-            ('flake.nix', files['flake.nix'].replace('src = ./.;', 'src = ./other;')),
-            ('flake.nix', files['flake.nix'].replace('0.1.36', '0.1.37')),
-            ('flake.nix', files['flake.nix'].replace('1.0.4', '${builtins.readFile ./version}')),
             ('helm/rustfs/Chart.yaml', files['helm/rustfs/Chart.yaml'] + 'dependencies: []\n'),
             ('helm/rustfs/Chart.yaml', files['helm/rustfs/Chart.yaml'].replace('appVersion: "1.0.4"', 'appVersion: "1.0.5"')),
             ('helm/rustfs/Chart.yaml', files['helm/rustfs/Chart.yaml'] + 'version: "1.0.5"\n'),
@@ -354,13 +350,25 @@ fi
                 self.repo.write(path, content)
                 self.assertTrue(self.repo.plan(self.repo.commit(), base=baseline)['full_validation'])
 
-    def test_installation_metadata_rejects_normalization_marker_collisions(self):
-        _, files = self.release_metadata_base()
-        old = files['flake.nix'].replace('  clientVersion =', '  second = pkgs.buildRustPackage {\n    pname = "rustfs";\n    version = "<version>";\n    src = ./other;\n  };\n  clientVersion =')
+    def test_nix_changes_always_require_full_validation(self):
+        self.repo.write(gate.POLICY_PATH, json.dumps(dict(self.repo.policy, rollout='enforced')))
+        old = '    pname = "rustfs";\n    version = "1.0.4";\n    src = ./.;\n    clientVersion = "0.1.36";\n'
         self.repo.write('flake.nix', old)
         baseline = self.repo.commit()
-        new = old.replace('version = "1.0.4"', 'version = "<version>"').replace('version = "<version>";\n    src = ./other;', 'version = "1.0.5";\n    src = ./other;')
-        self.repo.write('flake.nix', new)
+        for before, after in [('1.0.4', '1.0.5'), ('0.1.36', '0.1.37'), ('./.;', './other;'),
+                              ('"1.0.4"', '(builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version')]:
+            with self.subTest(before=before, after=after):
+                self.repo.write('flake.nix', old.replace(before, after))
+                self.assertTrue(self.repo.plan(self.repo.commit(), base=baseline)['full_validation'])
+
+    def test_installation_metadata_rejects_normalization_marker_collisions(self):
+        _, files = self.release_metadata_base()
+        path = 'helm/rustfs/Chart.yaml'
+        old = files[path] + 'version: "<version>"\nappVersion: "<version>"\n'
+        self.repo.write(path, old)
+        baseline = self.repo.commit()
+        new = old.replace('<version>', '1.0.5').replace('1.0.4', '<version>')
+        self.repo.write(path, new)
         self.assertTrue(self.repo.plan(self.repo.commit(), base=baseline)['full_validation'])
 
     def test_installation_metadata_rejects_missing_files_symlinks_and_mode_changes(self):
@@ -382,15 +390,15 @@ fi
 
     def test_installation_metadata_cannot_override_code_or_explicit_full_policy(self):
         baseline, files = self.release_metadata_base()
-        self.repo.write('flake.nix', files['flake.nix'].replace('1.0.4', '1.0.5'))
+        self.repo.write('helm/rustfs/Chart.yaml', files['helm/rustfs/Chart.yaml'].replace('1.0.4', '1.0.5'))
         self.repo.write('leaf/src/lib.rs', '// changed implementation\n')
         plan = self.repo.plan(self.repo.commit(), base=baseline)
         self.assertEqual(plan['mode'], 'full')
         self.assertEqual(plan['packages'], ['consumer', 'core', 'leaf', 'rustfs'])
         self.repo.git('reset', '--hard', baseline)
-        self.repo.write('flake.nix', files['flake.nix'].replace('1.0.4', '1.0.5'))
+        self.repo.write('helm/rustfs/Chart.yaml', files['helm/rustfs/Chart.yaml'].replace('1.0.4', '1.0.5'))
         head = self.repo.commit()
-        policy = dict(self.repo.policy, rollout='enforced', full_paths=['flake.nix'])
+        policy = dict(self.repo.policy, rollout='enforced', full_paths=['helm/rustfs/Chart.yaml'])
         with patch.object(gate, 'read_policy', return_value=policy):
             self.assertTrue(self.repo.plan(head, base=baseline)['full_validation'])
         with patch.object(gate, 'read_policy', return_value=self.repo.policy):
