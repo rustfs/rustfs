@@ -106,20 +106,16 @@ async fn inverted_query_reads_uncached_fragment_twice_across_score_windows() {
         .copied()
         .unwrap_or_default();
     let capacity = budget.available_permits();
-    let over_budget = source
-        .search(&inv, &[("title", "amber")], NonZeroUsize::MIN, None, usize::MAX)
-        .await;
+    let over_budget = source.prepare(&inv, &[("title", "amber")], NonZeroUsize::MIN, usize::MAX, None);
     assert!(over_budget.is_err(), "overflowing demand must fail before I/O");
     let held = budget
         .clone()
         .acquire_many_owned(u32::try_from(capacity).unwrap())
         .await
         .unwrap();
-    let query = || source.search(&inv, &[("title", "amber")], NonZeroUsize::new(2).unwrap(), None, 0);
-    assert!(matches!(
-        futures::FutureExt::now_or_never(query()),
-        Some(Err(crate::lance::DatasetError::TextQuerySaturated))
-    ));
+    let top_k = NonZeroUsize::new(2).expect("positive limit");
+    let prepare = || source.prepare(&inv, &[("title", "amber")], top_k, 0, None);
+    assert!(matches!(prepare(), Err(crate::lance::DatasetError::TextQuerySaturated)));
     assert_eq!(
         fixture
             .backend
@@ -133,7 +129,10 @@ async fn inverted_query_reads_uncached_fragment_twice_across_score_windows() {
         before
     );
     drop(held);
-    let (results, _) = query().await.unwrap();
+    let (results, _) = source
+        .search(&inv, prepare().expect("admitted query"), top_k, None)
+        .await
+        .expect("search");
     assert_eq!(results.iter().map(|row| row.key.as_str()).collect::<Vec<_>>(), ["k00000", "k65536"]);
     assert_eq!(fixture.backend.state.lock().await.read_attempts[&key] - before, 2);
     assert_eq!(budget.available_permits(), capacity);

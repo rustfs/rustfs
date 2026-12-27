@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BinaryHeap, HashSet},
     num::NonZeroUsize,
     sync::Arc,
+    time::Duration,
 };
 
 use lance::{
@@ -38,13 +39,63 @@ use crate::{
 pub(in crate::lance) const PROJECTION_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const SCORE_WINDOW_ROWS: u32 = 65_536;
 const MIB: usize = 1024 * 1024;
-// A ten-field fragment can reference ten 64 MiB artifacts. Leave room for one active
-// decoder beside those projections and cap smaller simultaneous searches at eight.
+// Reserve room for the projection cache and a small decoder while the snapshot
+// is unknown. Only this initial reservation can wait, before taking catalog locks.
 const QUERY_BUDGET_MIB: usize = 1024;
-const MAX_ACTIVE_SEARCHES: usize = 8;
+const UPFRONT_MIB: u32 = 32;
+const ADMISSION_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub(in crate::lance) fn new_budget() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(QUERY_BUDGET_MIB))
+}
+
+/// Initial reservation for a single text or hybrid search. Dropping it returns
+/// the capacity to the originating node, including on cancellation.
+pub struct TextQueryPermit(OwnedSemaphorePermit);
+
+impl TextQueryPermit {
+    pub(in crate::lance) async fn acquire(budget: &Arc<Semaphore>) -> Result<Self, DatasetError> {
+        tokio::time::timeout(ADMISSION_TIMEOUT, budget.clone().acquire_many_owned(UPFRONT_MIB))
+            .await
+            .map_err(|_| DatasetError::TextQuerySaturated)?
+            .map(Self)
+            .map_err(|_| DatasetError::TextQuerySaturated)
+    }
+
+    // Snapshot readers already hold bucket and GC guards. Return unused capacity
+    // immediately and never queue for additional permits under those guards.
+    fn resize(budget: &Arc<Semaphore>, upfront: Option<Self>, bytes: usize) -> Result<OwnedSemaphorePermit, DatasetError> {
+        let units = bytes.div_ceil(MIB);
+        if units > QUERY_BUDGET_MIB {
+            return Err(LanceManifestError::ReadLimitExceeded {
+                length: bytes as u64,
+                limit: (QUERY_BUDGET_MIB * MIB) as u64,
+            }
+            .into());
+        }
+        let reserve = |count| {
+            budget
+                .clone()
+                .try_acquire_many_owned(u32::try_from(count).map_err(|_| DatasetError::InvalidOffset)?)
+                .map_err(|_| DatasetError::TextQuerySaturated)
+        };
+        let Some(Self(mut permit)) = upfront.filter(|p| Arc::ptr_eq(p.0.semaphore(), budget)) else {
+            return reserve(units);
+        };
+        let held = permit.num_permits();
+        if units > held {
+            permit.merge(reserve(units - held)?);
+        } else if units < held {
+            drop(permit.split(held - units));
+        }
+        Ok(permit)
+    }
+}
+
+pub(in crate::lance) struct TextPlan<'a> {
+    stats: QueryStatistics<'a>,
+    available: usize,
+    permit: Arc<OwnedSemaphorePermit>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -163,30 +214,34 @@ impl TextSource<'_> {
         Ok(projected)
     }
 
-    pub(in crate::lance) async fn search(
+    pub(in crate::lance) fn prepare<'a>(
         &self,
         manifest: &InvertedIndexManifest,
-        fields: &[(&str, &str)],
+        fields: &[(&'a str, &str)],
         top_k: NonZeroUsize,
-        filter: Option<ValidatedFilter>,
-        mut available: usize,
-    ) -> Result<(Vec<TextMatch>, TextQueryObservation), DatasetError> {
-        let mut stats = text::query_statistics(self.config, fields, top_k)?;
-        let mut obs = TextQueryObservation::default();
+        available: usize,
+        upfront: Option<TextQueryPermit>,
+    ) -> Result<Option<TextPlan<'a>>, DatasetError> {
+        let stats = text::query_statistics(self.config, fields, top_k)?;
         if stats.is_empty() {
-            return Ok((Vec::new(), obs));
+            return Ok(None);
         }
-        // Reserve the cache, the largest fragment's projections, and one decoder (wire buffer,
-        // validation scratch). Acquire everything at once so competing queries never hold partial grants.
+        // Include the cache, the largest fragment's projections, and one decoder
+        // (wire buffer and validation scratch). Uncovered fragments use the scan.
         let mut largest = 0;
         let mut working_set = 0;
-        for fragment in self.dataset.manifest().fragments.iter() {
+        'fragments: for fragment in self.dataset.manifest().fragments.iter() {
             let mut size = 0usize;
-            for reference in stats.keys().filter_map(|field| manifest.artifact_for(field, fragment.id)) {
+            let mut decoder = 0;
+            for field in stats.keys() {
+                let Some(reference) = manifest.artifact_for(field, fragment.id) else {
+                    continue 'fragments;
+                };
                 let bytes = usize::try_from(reference.size_bytes).map_err(|_| DatasetError::InvalidOffset)?;
-                largest = largest.max(bytes);
+                decoder = decoder.max(bytes);
                 size = size.saturating_add(bytes);
             }
+            largest = largest.max(decoder);
             working_set = working_set.max(size);
         }
         let term_bytes = stats.values().fold(0usize, |total, field| {
@@ -196,22 +251,30 @@ impl TextSource<'_> {
             .saturating_add(working_set)
             .saturating_add(largest.saturating_mul(3))
             .saturating_add(term_bytes);
-        let units = bytes.div_ceil(MIB).max(QUERY_BUDGET_MIB / MAX_ACTIVE_SEARCHES);
-        if units > QUERY_BUDGET_MIB {
-            return Err(LanceManifestError::ReadLimitExceeded {
-                length: bytes as u64,
-                limit: (QUERY_BUDGET_MIB * MIB) as u64,
-            }
-            .into());
-        }
-        // The caller already pins a snapshot under bucket and GC read locks. Never queue
-        // behind another bucket while holding those locks. A saturated request can retry.
-        let permit = Arc::new(
-            self.budget
-                .clone()
-                .try_acquire_many_owned(u32::try_from(units).map_err(|_| DatasetError::InvalidOffset)?)
-                .map_err(|_| DatasetError::TextQuerySaturated)?,
-        );
+        let permit = TextQueryPermit::resize(self.budget, upfront, bytes)?;
+        Ok(Some(TextPlan {
+            stats,
+            available,
+            permit: Arc::new(permit),
+        }))
+    }
+
+    pub(in crate::lance) async fn search(
+        &self,
+        manifest: &InvertedIndexManifest,
+        plan: Option<TextPlan<'_>>,
+        top_k: NonZeroUsize,
+        filter: Option<ValidatedFilter>,
+    ) -> Result<(Vec<TextMatch>, TextQueryObservation), DatasetError> {
+        let mut obs = TextQueryObservation::default();
+        let Some(TextPlan {
+            mut stats,
+            mut available,
+            permit,
+        }) = plan
+        else {
+            return Ok((Vec::new(), obs));
+        };
         let terms: Vec<Arc<HashSet<String>>> = stats
             .values()
             .map(|scorer| Arc::new(scorer.token_docs.keys().cloned().collect()))
@@ -384,5 +447,59 @@ impl Ranking<'_> {
             text::rank(&mut self.best, candidate, self.top_k);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn text_admission_waits_only_upfront_and_releases_cancelled_reservations() {
+        let budget = new_budget();
+        let mut held = budget
+            .clone()
+            .try_acquire_many_owned(u32::try_from(QUERY_BUDGET_MIB).expect("bounded budget"))
+            .expect("idle budget");
+        let start = tokio::time::Instant::now();
+        assert!(matches!(TextQueryPermit::acquire(&budget).await, Err(DatasetError::TextQuerySaturated)));
+        assert_eq!(start.elapsed(), ADMISSION_TIMEOUT);
+
+        {
+            let cancelled = TextQueryPermit::acquire(&budget);
+            tokio::pin!(cancelled);
+            assert!(futures::poll!(&mut cancelled).is_pending());
+            drop(held.split(1));
+        }
+        assert_eq!(budget.available_permits(), 1);
+
+        let pending = TextQueryPermit::acquire(&budget);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        drop(held.split(UPFRONT_MIB as usize - 1));
+        let upfront = pending.await.expect("capacity released during wait");
+        assert!(matches!(
+            TextQueryPermit::resize(&budget, Some(upfront), (UPFRONT_MIB as usize + 1) * MIB),
+            Err(DatasetError::TextQuerySaturated)
+        ));
+        assert_eq!(budget.available_permits(), UPFRONT_MIB as usize);
+        drop(held);
+        assert_eq!(budget.available_permits(), QUERY_BUDGET_MIB);
+    }
+
+    #[tokio::test]
+    async fn text_reservations_track_concurrent_small_and_large_queries() {
+        let budget = new_budget();
+        let mut active = Vec::new();
+        for _ in 0..16 {
+            let permit = TextQueryPermit::acquire(&budget).await.expect("small query");
+            active.push(TextQueryPermit::resize(&budget, Some(permit), PROJECTION_CACHE_BYTES + 1).expect("small decoder"));
+        }
+        assert_eq!(budget.available_permits(), QUERY_BUDGET_MIB - 16 * 17);
+        let permit = TextQueryPermit::acquire(&budget).await.expect("large query");
+        let large = TextQueryPermit::resize(&budget, Some(permit), 256 * MIB).expect("large decoder");
+        assert_eq!(budget.available_permits(), QUERY_BUDGET_MIB - 16 * 17 - 256);
+        drop((large, active));
+        assert_eq!(budget.available_permits(), QUERY_BUDGET_MIB);
     }
 }

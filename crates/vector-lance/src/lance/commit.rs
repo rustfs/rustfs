@@ -248,6 +248,16 @@ impl Drop for LanceNumericProofCache {
 }
 
 impl LanceNumericProofCache {
+    /// Reserve text query capacity before binding an index or acquiring its read guards.
+    ///
+    /// # Errors
+    /// Returns `DatasetError::TextQuerySaturated` if capacity remains unavailable
+    /// until the admission deadline. Cancelling the wait releases queued capacity.
+    pub async fn acquire_text_query_upfront(&self) -> Result<super::TextQueryPermit, DatasetError> {
+        let budget = self.text_query_budget.get_or_init(super::inverted::query::new_budget);
+        super::TextQueryPermit::acquire(budget).await
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn saturate_text_query_budget_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
         let budget = self.text_query_budget.get_or_init(super::inverted::query::new_budget);
@@ -1228,6 +1238,7 @@ pub struct DatasetSnapshot<B: TableCatalogObjectBackend> {
     descriptor_ann_partitions: Option<u32>,
 }
 
+type TextSearchResult = Result<(Vec<super::TextMatch>, super::TextQueryObservation), DatasetError>;
 type LanceBatchStream = BoxStream<'static, Result<Vec<ProjectedVector>, DatasetError>>;
 type LanceMeteredBatchStream = BoxStream<'static, Result<dataset::MeteredVectorBatch, DatasetError>>;
 
@@ -1336,23 +1347,44 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
         fields: &'a [(&'a str, &'a str)],
         top_k: std::num::NonZeroUsize,
         filter: Option<crate::filter::ValidatedFilter>,
-    ) -> BoxFuture<'a, Result<(Vec<super::TextMatch>, super::TextQueryObservation), DatasetError>> {
-        Box::pin(async move {
-            let result = if let Some(manifest) = self.inverted_manifest()? {
-                let source = super::inverted::query::TextSource {
-                    budget: self
-                        .owner
-                        .numeric_proofs
-                        .text_query_budget
-                        .get_or_init(super::inverted::query::new_budget),
-                    dataset: &self.dataset,
-                    objects: &self.owner.objects,
-                    resource: &self.owner.resource,
-                    config: &self.info.index.search,
-                };
-                source
-                    .search(&manifest, fields, top_k, filter, super::inverted::query::PROJECTION_CACHE_BYTES)
-                    .await?
+    ) -> BoxFuture<'a, TextSearchResult> {
+        Box::pin(async move { self.prepare_text_search(fields, top_k, filter, None)?.await })
+    }
+
+    /// Size the reservation against the committed manifest before running either
+    /// part of a hybrid query. The returned future owns the reservation until the
+    /// search and any outstanding blocking decodes finish.
+    ///
+    /// # Errors
+    /// Invalid manifests, query parameters and insufficient capacity fail during
+    /// preparation. The future reports read, verification and operation guard errors.
+    pub fn prepare_text_search<'a>(
+        &'a self,
+        fields: &'a [(&'a str, &'a str)],
+        top_k: std::num::NonZeroUsize,
+        filter: Option<crate::filter::ValidatedFilter>,
+        upfront: Option<super::TextQueryPermit>,
+    ) -> Result<BoxFuture<'a, TextSearchResult>, DatasetError> {
+        let indexed = if let Some(manifest) = self.inverted_manifest()? {
+            let source = super::inverted::query::TextSource {
+                budget: self
+                    .owner
+                    .numeric_proofs
+                    .text_query_budget
+                    .get_or_init(super::inverted::query::new_budget),
+                dataset: &self.dataset,
+                objects: &self.owner.objects,
+                resource: &self.owner.resource,
+                config: &self.info.index.search,
+            };
+            let plan = source.prepare(&manifest, fields, top_k, super::inverted::query::PROJECTION_CACHE_BYTES, upfront)?;
+            Some((source, manifest, plan))
+        } else {
+            None
+        };
+        Ok(Box::pin(async move {
+            let result = if let Some((source, manifest, plan)) = indexed {
+                source.search(&manifest, plan, top_k, filter).await?
             } else {
                 let (matches, rows_read) =
                     super::text::search_with_rows_read(&self.dataset, &self.info.index.search, fields, top_k, filter).await?;
@@ -1370,7 +1402,7 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
             };
             self.owner.check_guard()?;
             Ok(result)
-        })
+        }))
     }
 
     pub async fn text_matches_with_observation(
@@ -1718,6 +1750,7 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
 
     /// Read, SHA-256 checksum-verify, and decode every persisted inverted index artifact
     /// referenced by this committed snapshot.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn read_inverted_index(&self) -> BoxFuture<'_, Result<Option<super::inverted::SnapshotInvertedIndex>, DatasetError>> {
         Box::pin(async move {
             let Some(inverted_manifest) = self.inverted_manifest()? else {
@@ -1738,6 +1771,7 @@ impl<B: TableCatalogObjectBackend> DatasetSnapshot<B> {
 
     /// Verify this snapshot's persisted inverted index artifacts field-by-field and fragment-by-fragment
     /// against a fresh ground-truth inverted index rebuilt from scratch over the live dataset.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn verify_inverted_index_against_ground_truth(
         &self,
     ) -> BoxFuture<'_, Result<super::inverted::InvertedGroundTruthReport, DatasetError>> {

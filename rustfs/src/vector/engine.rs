@@ -27,9 +27,9 @@ pub(crate) use super::lance::{
     LanceNumericProofCache as VectorEngineCache, LanceOperationContext as VectorOperationContext, ListVectorsMemoryBudget,
     ListVectorsPagePermit, ManagedManifestObjects as ManagedVectorObjects, ManagedObjectIoSnapshot as VectorIoSnapshot,
     ManifestIoLimits as VectorIoLimits, ManifestPrepareRequest as VectorPrepareRequest, MeteredVectorBatch, ProjectedVector,
-    SearchConfiguration, VectorIndexManifestSpec as VectorIndexSpec, VectorIndexMode, VectorProjection, VectorRecord,
-    decode_initialization_payload, encode_initialization_payload, estimate_decoded_vector_bytes, plan_initial_manifest,
-    validate_record_keys,
+    SearchConfiguration, TextQueryPermit, VectorIndexManifestSpec as VectorIndexSpec, VectorIndexMode, VectorProjection,
+    VectorRecord, decode_initialization_payload, encode_initialization_payload, estimate_decoded_vector_bytes,
+    plan_initial_manifest, validate_record_keys,
 };
 #[cfg(test)]
 pub(crate) use super::lance::{LIST_VECTORS_DEFAULT_MEMORY_BUDGET_BYTES, LIST_VECTORS_MAX_DECODED_BYTES};
@@ -102,6 +102,7 @@ pub(crate) trait VectorSnapshotOps: Send + Sync {
         fields: &[(&str, &str)],
         top_k: NonZeroUsize,
         filter: Option<ValidatedFilter>,
+        text_permit: Option<TextQueryPermit>,
     ) -> Result<(Vec<QueryMatch>, QueryExecutionObservation), VectorDatasetError>;
 
     async fn hydrate_rows(
@@ -288,16 +289,21 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
         fields: &[(&str, &str)],
         top_k: NonZeroUsize,
         filter: Option<ValidatedFilter>,
+        text_permit: Option<TextQueryPermit>,
     ) -> Result<(Vec<QueryMatch>, QueryExecutionObservation), VectorDatasetError> {
         use crate::table_catalog::{
             VectorIndexKind, VectorQueryFallbackReason, VectorQueryIndexState, VectorQueryMode, VectorTextQueryStats,
         };
 
+        // Finish sizing the text reservation before starting potentially expensive
+        // vector work. A saturated hybrid request must not run either search.
+        let text_search = if fields.is_empty() {
+            None
+        } else {
+            Some(self.inner.prepare_text_search(fields, top_k, filter.clone(), text_permit)?)
+        };
         let (vector_matches, vector_obs) = if let Some(query) = query {
-            let (rows, obs) = self
-                .inner
-                .query_matches_with_observation(query, top_k, filter.clone())
-                .await?;
+            let (rows, obs) = self.inner.query_matches_with_observation(query, top_k, filter).await?;
             (rows, Some(obs))
         } else {
             (Vec::new(), None)
@@ -312,7 +318,7 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
                 fused: None,
             })
             .collect();
-        if fields.is_empty() {
+        let Some(text_search) = text_search else {
             let obs = vector_obs.map_or(
                 QueryExecutionObservation {
                     mode: VectorQueryMode::ExactScan,
@@ -340,8 +346,8 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
                 },
             );
             return Ok((vectors, obs));
-        }
-        let (text_matches, text_obs) = self.inner.search_text(fields, top_k, filter).await?;
+        };
+        let (text_matches, text_obs) = text_search.await?;
         let text = VectorTextQueryStats {
             text_rows_scanned: text_obs.text_rows_scanned,
             indexed_fragments: text_obs.indexed_fragments,

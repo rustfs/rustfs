@@ -42,18 +42,61 @@ async fn seed_index(client: &SigV4WireClient) -> (String, String) {
 #[test]
 #[serial_test::serial]
 fn inverted_query_saturation_returns_503_without_blocking_delete() {
+    use crate::table_catalog::{VectorQueryMode, VectorQueryOutcome};
+
+    const CONCURRENCY: usize = 16;
     run_inverted_index_test("inverted-query-saturation", || async {
         let fixture = Fixture::new().await;
         let server = SdkServer::new(&fixture).await;
         let client = server.wire_client(&fixture.credentials);
         let result = AssertUnwindSafe(async {
             let (bucket, arn) = seed_index(&client).await;
-            let query = json!({"indexArn": arn, "topK": 1, "queryTexts": [{"metadataKey": "title", "text": "fern"}]});
-            ok(&client, "QueryVectors", query.clone()).await;
-            let held = fixture.app.vector_numeric_proof_cache().saturate_text_query_budget_for_test();
+            let text = json!({"indexArn": arn, "topK": 5, "returnScores": true,
+                "queryTexts": [{"metadataKey": "title", "text": "fern"}]});
+            let mut hybrid = text.clone();
+            hybrid["queryVector"] = json!({"float32": [0]});
+            let cache = fixture.app.vector_numeric_proof_cache();
+            let previous = fixture.service.diagnostics().snapshot().total_queries_recorded;
+
+            // Leave just one sixteenth of the node budget for a small indexed request.
+            let mut held = cache.saturate_text_query_budget_for_test();
+            drop(
+                held.split(held.num_permits() / CONCURRENCY)
+                    .expect("release one query's share"),
+            );
+            let expected = ok(&client, "QueryVectors", hybrid.clone()).await;
+            assert!(expected["vectors"][0]["scores"]["fused"].is_number());
+            drop(held);
+
+            let requests = (0..CONCURRENCY).map(|_| ok(&client, "QueryVectors", hybrid.clone()));
+            for response in futures_util::future::join_all(requests).await {
+                assert_eq!(response, expected);
+            }
+            let mut records = fixture.service.diagnostics().snapshot().queries;
+            records.retain(|record| record.sequence > previous);
+            assert_eq!(records.len(), CONCURRENCY + 1);
+            for record in records {
+                assert_eq!(record.mode, VectorQueryMode::Hybrid);
+                assert_eq!(record.text.path(), "inverted");
+                assert_eq!(record.text.text_rows_scanned, 0);
+            }
+
+            let held = cache.saturate_text_query_budget_for_test();
             tokio::time::timeout(Duration::from_secs(15), async {
-                let response = client.call("QueryVectors", query).await;
-                assert_eq!(response.status, http::StatusCode::SERVICE_UNAVAILABLE, "{}", response.json);
+                for (query, mode) in [(text, VectorQueryMode::FullText), (hybrid, VectorQueryMode::Hybrid)] {
+                    let response = client.call("QueryVectors", query).await;
+                    assert_eq!(response.status, http::StatusCode::SERVICE_UNAVAILABLE, "{}", response.json);
+                    let diagnostics = fixture.service.diagnostics().snapshot();
+                    let rejected = diagnostics.queries.last().expect("rejected query diagnostic");
+                    assert_eq!(rejected.mode, mode);
+                    assert_eq!(rejected.outcome, VectorQueryOutcome::ExecutionError);
+                    assert_eq!(rejected.catalog_generation, None);
+                    assert_eq!(rejected.manifest_version, None);
+                    assert_eq!(rejected.io_read_ops, 0);
+                }
+                let vector = json!({"indexArn": arn, "topK": 1, "queryVector": {"float32": [0]}});
+                let nearest = ok(&client, "QueryVectors", vector).await;
+                assert_eq!(nearest["vectors"][0]["key"], "row-000");
                 ok(&client, "DeleteIndex", json!({"indexArn": arn})).await;
                 ok(&client, "DeleteVectorBucket", json!({"vectorBucketName": bucket})).await;
             })
@@ -106,7 +149,10 @@ async fn check_query_pages(fixture: &Fixture, client: &SigV4WireClient, mut quer
     let mut unscored = query.clone();
     unscored["returnScores"] = json!(false);
     query["nextToken"] = first["nextToken"].clone();
+    // Continuations reuse the stored ranking even when new text queries cannot start.
+    let held = fixture.app.vector_numeric_proof_cache().saturate_text_query_budget_for_test();
     let last = ok(client, "QueryVectors", query.clone()).await;
+    drop(held);
     let tail = last["vectors"].as_array().unwrap();
     assert_eq!(tail.len(), 2);
     assert!(last.get("nextToken").is_none());

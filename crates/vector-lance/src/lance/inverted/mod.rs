@@ -9,6 +9,7 @@ pub(crate) mod coverage;
 pub mod format;
 pub(super) mod query;
 
+#[cfg(any(test, feature = "test-support"))]
 pub use builder::build_ground_truth_from_dataset;
 pub use coverage::{FieldInvertedConfiguration, InvertedArtifactRef, InvertedIndexManifest};
 pub use format::{
@@ -287,6 +288,7 @@ pub(in crate::lance) async fn verify_candidate_artifact(
 }
 
 /// Read and verify every inverted index artifact referenced by `inverted_manifest`.
+#[cfg(any(test, feature = "test-support"))]
 pub(in crate::lance) async fn read_snapshot_inverted_index(
     objects: &ManagedObjectStore,
     resource: &CatalogResourceIdentity,

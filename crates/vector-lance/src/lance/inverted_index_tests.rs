@@ -841,10 +841,13 @@ async fn inverted_index_unpublished_candidates_invisible_and_tampered_artifact_f
                 config: &snap.info().index.search,
             };
             let before = snap.io_snapshot();
+            let plan = source
+                .prepare(&inv, &[("title", "beta")], NonZeroUsize::MIN, 0, None)
+                .expect("prepare uncached search");
             let (reread, observed) = source
-                .search(&inv, &[("title", "beta")], NonZeroUsize::MIN, None, 0)
+                .search(&inv, plan, NonZeroUsize::MIN, None)
                 .await
-                .unwrap();
+                .expect("search without a projection cache");
             assert_eq!(reread[0].scores, hits[0].scores);
             assert_eq!(reread[0].key, hits[0].key);
             assert_eq!(observed, observation);
