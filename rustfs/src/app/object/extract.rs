@@ -2387,6 +2387,7 @@ impl DefaultObjectUsecase {
             sse_customer_key,
             sse_customer_key_md5,
             ssekms_key_id,
+            bucket_key_enabled,
             storage_class,
             tagging,
             website_redirect_location,
@@ -2407,6 +2408,26 @@ impl DefaultObjectUsecase {
             let original_sse = server_side_encryption.or(extract_server_side_encryption_from_headers(envelope.headers())?);
             (sse_customer_algorithm, sse_customer_key, sse_customer_key_md5, original_sse)
         };
+        let bucket_key_enabled = match bucket_key_enabled {
+            Some(value) => Some(value),
+            None if is_post_object => None,
+            None => super::shared::optional_header_bool(envelope.headers(), rustfs_sse::BUCKET_KEY_HEADER)?,
+        };
+        let ssekms_context = if is_post_object {
+            None
+        } else {
+            extract_ssekms_context_from_headers(envelope.headers())?
+        };
+        validate_sse_headers_for_write(
+            original_sse.as_deref(),
+            ssekms_key_id.as_ref(),
+            ssekms_context.as_ref(),
+            sse_customer_algorithm.as_ref(),
+            sse_customer_key.as_ref(),
+            sse_customer_key_md5.as_ref(),
+            true,
+            bucket_key_enabled,
+        )?;
         let bucket_sse_config = load_bucket_default_sse_config(&bucket).await?;
         let (effective_sse, effective_kms_key_id) = resolve_bucket_default_sse(
             bucket_sse_config.as_ref().map(|(config, _timestamp)| config),
@@ -2420,20 +2441,6 @@ impl DefaultObjectUsecase {
         {
             return Err(s3_error!(NotImplemented, "SSE-KMS is not supported for extract uploads"));
         }
-        let ssekms_context = if is_post_object {
-            None
-        } else {
-            extract_ssekms_context_from_headers(envelope.headers())?
-        };
-        validate_sse_headers_for_write(
-            effective_sse.as_deref(),
-            effective_kms_key_id.as_ref(),
-            ssekms_context.as_ref(),
-            sse_customer_algorithm.as_ref(),
-            sse_customer_key.as_ref(),
-            sse_customer_key_md5.as_ref(),
-            true,
-        )?;
         let Some(body) = body else {
             return Err(with_archive_error_message(s3_error!(IncompleteBody)));
         };
