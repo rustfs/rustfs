@@ -236,11 +236,29 @@ struct Position {
     within: Option<(String, usize)>,
 }
 
+struct PageBudget {
+    size: usize,
+    remaining: usize,
+}
+
+impl PageBudget {
+    fn new(size: usize) -> Self {
+        Self {
+            size,
+            remaining: size.min(MAX_BUCKETS_PER_PAGE),
+        }
+    }
+
+    fn can_restart(&self, query: &Query) -> bool {
+        query.page_token.is_none() && self.remaining > 0
+    }
+}
+
 // Each inspected bucket consumes budget, even when the caller cannot see its
 // rules or there are no matches. Sparse pages can return an empty continuation.
 async fn scan(
     names: &[String],
-    size: usize,
+    budget: &mut PageBudget,
     cursor: Option<Position>,
     mut source: impl RuleSource,
 ) -> S3Result<(Vec<Subscription>, Option<Position>)> {
@@ -248,8 +266,10 @@ async fn scan(
         return Err(invalid_page_token());
     }
     let mut position = cursor.unwrap_or_default();
+    let size = budget.size;
     let mut rows = Vec::with_capacity(size);
-    for bucket in names.iter().skip(position.bucket).take(size.min(MAX_BUCKETS_PER_PAGE)) {
+    for bucket in names.iter().skip(position.bucket).take(budget.remaining) {
+        budget.remaining -= 1;
         let Some(matched) = source.load(bucket).await? else {
             if position.within.is_some() {
                 return Err(invalid_page_token());
@@ -286,54 +306,74 @@ async fn list(mut req: AdminRequest, raw: &str) -> S3Result<AdminResponse> {
     }
     let query: Query = parse_query(req.uri().query())?;
     let filter = query.filter.as_deref().map(Filter::parse).transpose()?;
-    let size = page_size(query.page_size.as_deref())?;
+    let mut budget = PageBudget::new(page_size(query.page_size.as_deref())?);
     let key = target_key(raw)?;
-    let (arn, generation) = subscription_target(&req, &app, &key).await?;
-    let target = Destination { key, arn };
     let topology = store.topology_generation();
     let sys = store.instance_bucket_metadata_sys().await.map_err(|_| unavailable())?;
-    let published = sys.summary_generation(&store);
-    let names = visible_buckets(&req, &store, filter.as_ref()).await?;
-    let mut digest = Sha256::new();
-    for name in &names {
-        digest.update(name.as_bytes());
-        digest.update([0]);
+    // A completed PUT can still reclaim its old metadata while the first
+    // page is being built. Discard an unstable page, never rebase a cursor.
+    for attempt in 0..2 {
+        if attempt > 0 {
+            if !budget.can_restart(&query) || topology != store.topology_generation() {
+                return Err(unavailable());
+            }
+            let current = authenticate_settings_request(&mut req).await?;
+            if !Arc::ptr_eq(&store, &current) {
+                return Err(unavailable());
+            }
+            access(&req, "", Action::AdminAction(AdminAction::GetBucketTargetAction)).await?;
+        }
+        let published = sys.summary_generation(&store);
+        let (arn, generation) = subscription_target(&req, &app, &key).await?;
+        let target = Destination { key: key.clone(), arn };
+        let names = visible_buckets(&req, &store, filter.as_ref()).await?;
+        let mut digest = Sha256::new();
+        for name in &names {
+            digest.update(name.as_bytes());
+            digest.update([0]);
+        }
+        let scope = PageScope::new(
+            &req,
+            "ListTargetSubscriptions",
+            &(
+                &target.key,
+                &target.arn,
+                generation,
+                topology,
+                published,
+                &filter,
+                faster_hex::hex_string(&digest.finalize()),
+            ),
+        )?;
+        let cursor = scope.decode(query.page_token.as_deref())?;
+        if published != sys.summary_generation(&store) {
+            continue;
+        }
+        let source = BucketRules {
+            target: &target,
+            req: &mut req,
+            store: &store,
+        };
+        let (subscriptions, next) = scan(&names, &mut budget, cursor, source).await?;
+        if topology != store.topology_generation()
+            || !Arc::ptr_eq(&store, &app.object_store())
+            || !app_context_from_envelope(req.envelope()).is_some_and(|current| Arc::ptr_eq(&current, &app))
+        {
+            return Err(unavailable());
+        }
+        if published != sys.summary_generation(&store) {
+            continue;
+        }
+        let next_page_token = next.as_ref().map(|cursor| scope.encode(cursor)).transpose()?;
+        return owned_json_response(
+            StatusCode::OK,
+            &Page {
+                subscriptions,
+                next_page_token,
+            },
+        );
     }
-    let scope = PageScope::new(
-        &req,
-        "ListTargetSubscriptions",
-        &(
-            &target.key,
-            &target.arn,
-            generation,
-            topology,
-            published,
-            filter,
-            faster_hex::hex_string(&digest.finalize()),
-        ),
-    )?;
-    let cursor = scope.decode(query.page_token.as_deref())?;
-    let source = BucketRules {
-        target: &target,
-        req: &mut req,
-        store: &store,
-    };
-    let (subscriptions, next) = scan(&names, size, cursor, source).await?;
-    if topology != store.topology_generation()
-        || published != sys.summary_generation(&store)
-        || !Arc::ptr_eq(&store, &app.object_store())
-        || !app_context_from_envelope(req.envelope()).is_some_and(|current| Arc::ptr_eq(&current, &app))
-    {
-        return Err(unavailable());
-    }
-    let next_page_token = next.as_ref().map(|cursor| scope.encode(cursor)).transpose()?;
-    owned_json_response(
-        StatusCode::OK,
-        &Page {
-            subscriptions,
-            next_page_token,
-        },
-    )
+    Err(unavailable())
 }
 
 #[async_trait::async_trait]

@@ -83,11 +83,11 @@ impl<F: FnMut(&str) -> S3Result<Option<Matches>> + Send> RuleSource for F {
 async fn subscriptions_charge_every_examined_bucket_without_prefetching_the_next_page() {
     let names: Vec<_> = (0..100).map(|i| format!("photos-{i:03}")).collect();
     let mut examined = Vec::new();
-    let (rows, cursor) = scan(&[], 10, None, |_: &str| panic!("empty inventory cannot read rules"))
+    let (rows, cursor) = scan(&[], &mut PageBudget::new(10), None, |_: &str| panic!("empty inventory cannot read rules"))
         .await
         .unwrap();
     assert!(rows.is_empty() && cursor.is_none());
-    let (first, cursor) = scan(&names, 1, None, |name: &str| {
+    let (first, cursor) = scan(&names, &mut PageBudget::new(1), None, |name: &str| {
         examined.push(name.to_owned());
         sample(name, "r1")
     })
@@ -95,7 +95,7 @@ async fn subscriptions_charge_every_examined_bucket_without_prefetching_the_next
     .unwrap();
     assert_eq!(examined, ["photos-000"]);
     assert_eq!(first.len(), 1);
-    let (next, cursor) = scan(&names, 2, cursor, |name: &str| {
+    let (next, cursor) = scan(&names, &mut PageBudget::new(2), cursor, |name: &str| {
         examined.push(name.to_owned());
         sample(name, "r1")
     })
@@ -105,7 +105,7 @@ async fn subscriptions_charge_every_examined_bucket_without_prefetching_the_next
     assert_eq!(next.len(), 2);
     assert!(next.iter().all(|row| row.name != first[0].name));
     examined.clear();
-    let (rows, cursor) = scan(&names, 500, cursor, |name: &str| {
+    let (rows, cursor) = scan(&names, &mut PageBudget::new(500), cursor, |name: &str| {
         examined.push(name.to_owned());
         if name.ends_with('0') {
             return Ok(None);
@@ -117,7 +117,7 @@ async fn subscriptions_charge_every_examined_bucket_without_prefetching_the_next
     assert!(rows.is_empty());
     assert_eq!(examined, &names[1..51]);
     examined.clear();
-    let (rows, cursor) = scan(&names, 500, cursor, |name: &str| {
+    let (rows, cursor) = scan(&names, &mut PageBudget::new(500), cursor, |name: &str| {
         examined.push(name.to_owned());
         Ok(None)
     })
@@ -128,15 +128,62 @@ async fn subscriptions_charge_every_examined_bucket_without_prefetching_the_next
 }
 
 #[tokio::test]
+async fn discarded_subscription_pages_share_one_configuration_read_budget() {
+    let initial: Query = parse_query(None).unwrap();
+    let resumed: Query = parse_query(Some("pageToken=existing")).unwrap();
+    for size in [1, 2, 50, 500] {
+        let names = (0..100).map(|i| format!("photos-{i:03}")).collect::<Vec<_>>();
+        let mut budget = PageBudget::new(size);
+        let mut examined = Vec::new();
+        let (discarded, _) = scan(&names[..1], &mut budget, None, |name: &str| {
+            examined.push(name.to_owned());
+            sample(name, "r1")
+        })
+        .await
+        .unwrap();
+        assert!(!discarded.is_empty());
+        assert!(!budget.can_restart(&resumed));
+        if size == 1 {
+            assert!(!budget.can_restart(&initial));
+            assert_eq!(examined.len(), 1);
+            continue;
+        }
+        assert!(budget.can_restart(&initial));
+
+        // Re-evaluation no longer grants access to the first bucket.
+        let (fresh, next) = scan(&names, &mut budget, None, |name: &str| {
+            examined.push(name.to_owned());
+            Ok(None)
+        })
+        .await
+        .unwrap();
+        assert!(fresh.is_empty());
+        let limit = size.min(MAX_BUCKETS_PER_PAGE);
+        assert_eq!(examined.len(), limit);
+        assert_eq!(next.unwrap().bucket, limit - 1);
+        assert_eq!(budget.remaining, 0);
+    }
+}
+
+#[tokio::test]
 async fn subscriptions_recheck_access_and_revision_on_partial_bucket_resume() {
     let names = ["photos".to_owned()];
     for changed in [true, false] {
-        let (_, cursor) = scan(&names, 1, None, |name: &str| sample(name, "r1")).await.unwrap();
-        let result = scan(&names, 2, cursor, |name: &str| if changed { sample(name, "r2") } else { Ok(None) }).await;
+        let (_, cursor) = scan(&names, &mut PageBudget::new(1), None, |name: &str| sample(name, "r1"))
+            .await
+            .unwrap();
+        let result = scan(&names, &mut PageBudget::new(2), cursor, |name: &str| {
+            if changed { sample(name, "r2") } else { Ok(None) }
+        })
+        .await;
         let Err(error) = result else { panic!("a stale partial bucket must never resume") };
         assert_eq!(error.code(), &S3ErrorCode::Custom("InvalidPageToken".into()));
     }
-    assert!(scan(&names, 1, None, |_: &str| Err(unavailable())).await.is_err());
+    assert!(
+        scan(&names, &mut PageBudget::new(1), None, |_: &str| Err(unavailable()))
+            .await
+            .is_err()
+    );
 }
 
 #[test]
