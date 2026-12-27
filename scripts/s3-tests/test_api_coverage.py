@@ -21,6 +21,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -40,6 +41,38 @@ class ImplementedOperationsTests(unittest.TestCase):
 
     def rows(self, items: str) -> None:
         self.write("write", f"const ROWS: &[OpRow] = &[{items}];")
+
+    def run_report(self, *args: str) -> str:
+        self.rows("row::<dto::GetObject>()")
+        report = self.root / "report.md"
+        with patch.object(api_coverage, "project_root", return_value=self.root), patch(
+            "sys.argv", ["api_coverage.py", *args, "--output", str(report)]
+        ):
+            self.assertEqual(api_coverage.main(), 0)
+        return report.read_text(encoding="utf-8")
+
+    def test_default_report_uses_pinned_trait(self) -> None:
+        git_url = "https://github.com/s3s-project/s3s"
+        rev = "a" * 40
+        (self.root / "rustfs/Cargo.toml").write_text(
+            f'[dependencies]\ns3s = {{ git = "{git_url}", rev = "{rev}" }}', encoding="utf-8"
+        )
+        trait = self.root / "s3_trait.rs"
+        trait.write_text("trait S3 { async fn put_object(&self); }", encoding="utf-8")
+        with patch.object(api_coverage, "locate_trait_source", return_value=trait) as locate:
+            report = self.run_report()
+        locate.assert_called_once_with(git_url, rev)
+        self.assertIn(f"s3s trait revision: `{rev}`", report)
+        self.assertIn("## Missing operations (1)\n\n- `put_object`", report)
+
+    def test_local_report_without_manifest_or_network(self) -> None:
+        trait = self.root / "s3_trait.rs"
+        trait.write_text("trait S3 { async fn get_object(&self); }", encoding="utf-8")
+        with patch("subprocess.run") as run:
+            report = self.run_report("--s3s-trait", str(trait))
+        run.assert_not_called()
+        self.assertIn(f"local file: `{trait}`", report)
+        self.assertIn("## Implemented operations (1)\n\n- `get_object`", report)
 
     def test_only_installed_rows_count(self) -> None:
         self.rows("row::<dto::ListObjectsV2>(), super::post::ROW,")
