@@ -1623,6 +1623,24 @@ where
         Box::pin(async move { self.store.list_temp_accounts(access_key).await })
     }
 
+    /// Include service accounts that outlive the STS session used to issue them.
+    pub fn has_oidc_provider_references(&self, provider: &str) -> bool {
+        let snapshot = self.store.cache.snapshot();
+        snapshot.sts_accounts.values().chain(snapshot.users.values()).any(|identity| {
+            let credential = &identity.credentials;
+            !credential.is_expired() && oidc_provider_matches(credential, provider)
+        })
+    }
+
+    /// Revoke only the original OIDC sessions for this parent on a standalone server
+    /// with site replication disabled.
+    ///
+    /// # Errors
+    /// Returns an error on invalid selectors or a failure reading or deleting a session.
+    pub fn revoke_local_oidc_sessions<'a>(&'a self, provider: &'a str, parent: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.store.revoke_local_oidc_sessions(provider, parent))
+    }
+
     pub fn list_sts_accounts<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<Vec<Credentials>>> {
         Box::pin(async move { self.store.list_sts_accounts(access_key).await })
     }
@@ -3912,6 +3930,11 @@ pub fn is_rustfs_oidc_claims(claims: &HashMap<String, Value>) -> bool {
             .get("sub")
             .and_then(Value::as_str)
             .is_some_and(|subject| !subject.is_empty())
+}
+
+pub(crate) fn oidc_provider_matches(credential: &Credentials, provider: &str) -> bool {
+    let claims = credential.claims_or_empty();
+    is_rustfs_oidc_claims(claims) && claims.get("oidc_provider").and_then(Value::as_str) == Some(provider)
 }
 
 fn has_verified_federated_policy(claims: &HashMap<String, Value>) -> bool {

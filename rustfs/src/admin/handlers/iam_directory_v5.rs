@@ -178,6 +178,11 @@ pub(super) fn member(req: &AdminRequest, collection: &str) -> S3Result<String> {
     parse_member(req.uri().path(), req.uri().query(), collection).map(|(id, _)| id)
 }
 
+pub(super) fn provider_target_id(path: &str, action: &str) -> S3Result<String> {
+    let path = path.strip_suffix(action).ok_or_else(|| s3_error!(InvalidArgument))?;
+    parse_member(path, None, "identityProviders").map(|(id, _)| id)
+}
+
 pub(super) fn policy_target_id(path: &str) -> S3Result<String> {
     parse_member(path, None, "policies").map(|(id, _)| id)
 }

@@ -58,7 +58,9 @@ use super::{
     heal_summary_v5::GetHealSummaryV5Handler,
     health_report_v5::GetHealthReportV5Handler,
     hourly_v5::{GetHourlyLifecycleV5Handler, UpdateHourlyLifecycleV5Handler},
-    identity_providers_v5::{GetIdentityProviderV5Handler, ListIdentityProvidersV5Handler},
+    identity_providers_v5::{
+        GetIdentityProviderV5Handler, ListIdentityProvidersV5Handler, writes::IdentityProviderWriteV5Handler,
+    },
     ilm_transition::{
         AbandonRemoteCleanupV5Handler, CancelTransitionJobV5Handler, CreateTransitionJobV5Handler, ExportRecoveryRecordV5Handler,
         GetRecoveryRecordV5Handler, GetTransitionJobV5Handler, GetTransitionStateV5Handler, GetTransitionTransactionV5Handler,
@@ -721,6 +723,31 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::GET,
         "/rustfs/admin/v5/identityProviders/{provider}",
         AdminOperation(&GetIdentityProviderV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/identityProviders",
+        AdminOperation(&IdentityProviderWriteV5Handler::Create),
+    )?;
+    router.insert(
+        Method::PATCH,
+        "/rustfs/admin/v5/identityProviders/{provider}",
+        AdminOperation(&IdentityProviderWriteV5Handler::Update),
+    )?;
+    router.insert(
+        Method::DELETE,
+        "/rustfs/admin/v5/identityProviders/{provider}",
+        AdminOperation(&IdentityProviderWriteV5Handler::Delete),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/identityProviders:validate",
+        AdminOperation(&IdentityProviderWriteV5Handler::Validate),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/identityProviders/{provider}:revokeTokens",
+        AdminOperation(&IdentityProviderWriteV5Handler::RevokeTokens),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/groups", AdminOperation(&ListGroupsV5Handler))?;
     router.insert(Method::POST, "/rustfs/admin/v5/groups", AdminOperation(&CreateGroupV5Handler))?;
@@ -1492,6 +1519,15 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
         let body = error_details(status, "FAILED_PRECONDITION", "POLICY_IN_USE", "Remove the policy assignments first.");
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "IdentityProviderAlreadyExists" {
+        let body = error_details(
+            status,
+            "ALREADY_EXISTS",
+            "IDENTITY_PROVIDER_ALREADY_EXISTS",
+            "The identity provider already exists.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code().as_str() == "ServiceAccountAlreadyExists" {
         let body = error_details(
             status,
@@ -1803,6 +1839,11 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetTemporaryAccount",
         "ListIdentityProviders",
         "GetIdentityProvider",
+        "CreateIdentityProvider",
+        "UpdateIdentityProvider",
+        "DeleteIdentityProvider",
+        "ValidateIdentityProvider",
+        "RevokeIdentityProviderTokens",
         "ListGroups",
         "CreateGroup",
         "DeleteGroup",
@@ -2186,6 +2227,12 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
             !matches!(*name, "UpdateServiceAccount" | "RotateServiceAccountSecret" | "DeleteServiceAccount")
                 || !disabled.iter().any(|method| method == "GetServiceAccount")
         })
+        .filter(|name| {
+            !matches!(
+                *name,
+                "UpdateIdentityProvider" | "DeleteIdentityProvider" | "RevokeIdentityProviderTokens"
+            ) || !disabled.iter().any(|method| method == "GetIdentityProvider")
+        })
         .filter(|name| *name != "ResetUserMfa" || !disabled.iter().any(|method| method == "GetUserMfa"))
         .filter(|name| *name != "ForceUnlock" || !disabled.iter().any(|method| method == "ListLocks"))
         .filter(|name| {
@@ -2535,6 +2582,10 @@ fn is_local_iam_write(method: &str) -> bool {
             | "ResetUserMfa"
             | "CreateServiceAccount"
             | "IssueServiceAccount"
+            | "CreateIdentityProvider"
+            | "UpdateIdentityProvider"
+            | "DeleteIdentityProvider"
+            | "RevokeIdentityProviderTokens"
             | "UpdateServiceAccount"
             | "RotateServiceAccountSecret"
             | "DeleteServiceAccount"
@@ -2784,6 +2835,28 @@ mod tests {
             assert!(!methods.contains(&"CreateProfile"));
             assert!(methods.contains(&"StopProfile"));
         }
+    }
+
+    #[test]
+    fn oidc_writes_require_standalone_and_the_current_provider_read_path() {
+        for method in [
+            "CreateIdentityProvider",
+            "UpdateIdentityProvider",
+            "DeleteIdentityProvider",
+            "RevokeIdentityProviderTokens",
+        ] {
+            assert!(local_methods(&[]).contains(&method));
+            assert!(!local_methods(&[method.to_owned()]).contains(&method));
+            assert!(!cluster_methods(&[]).contains(&method));
+            assert!(is_local_iam_write(method));
+            assert!(requires_inactive_site_replication(method));
+            assert_eq!(
+                local_methods(&["GetIdentityProvider".into()]).contains(&method),
+                method == "CreateIdentityProvider"
+            );
+        }
+        assert!(local_methods(&["GetIdentityProvider".into()]).contains(&"ValidateIdentityProvider"));
+        assert!(!requires_inactive_site_replication("ValidateIdentityProvider"));
     }
 
     #[test]

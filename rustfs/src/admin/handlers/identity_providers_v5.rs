@@ -1,11 +1,14 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! Protected identity-provider configuration. No discovery, validation or LDAP bind.
+//! Read-only projections never initiate discovery, validation or LDAP binds.
+
+pub(super) mod writes;
 
 use super::iam_directory_v5::{DirectoryRequest, member, name};
 use super::idp_compat::ldap_config_entries;
 use super::pagination_v5::{DirectoryPage, parse_query, valid_id};
+use super::plugins_instances::reads_v5::revision_key;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::storage_api::config::read_optional_admin_server_config;
 use crate::admin::utils::owned_json_response;
@@ -15,8 +18,11 @@ use rustfs_config::server_config::Config;
 use rustfs_iam::oidc::{OidcProviderConfigSource, load_oidc_config_snapshot};
 use rustfs_policy::policy::action::AdminAction;
 use rustfs_s3_types::{S3Result, s3_error};
+use rustfs_utils::crypto::{HmacSha256, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const COLLECTION: &str = "identityProviders";
 
@@ -73,6 +79,8 @@ struct IdentityProvider {
     enabled: bool,
     credentials_configured: bool,
     settings: Settings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
 }
 
 // No generic KVS serialization. An effective provider may come entirely from
@@ -112,10 +120,50 @@ async fn directory(
     let snapshot = read_optional_admin_server_config(request.context()?.object_store())
         .await
         .map_err(|_| s3_error!(ServiceUnavailable))?;
-    project(snapshot.as_ref().map(|read| &read.config), provider_type)
+    let app = request.context()?;
+    let revision = Revision {
+        deployment: app.object_store().id,
+        generation: snapshot.as_ref().and_then(|read| read.generation),
+        key: &revision_key(app)?,
+    };
+    project_at(snapshot.as_ref().map(|read| &read.config), provider_type, Some(&revision))
 }
 
+struct Revision<'a> {
+    deployment: Uuid,
+    generation: Option<Uuid>,
+    key: &'a [u8],
+}
+
+fn binding(key: &[u8], domain: &[u8], value: &impl Serialize) -> S3Result<[u8; 32]> {
+    let unavailable = || s3_error!(ServiceUnavailable);
+    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key).map_err(|_| unavailable())?;
+    mac.update(domain);
+    mac.update(&Zeroizing::new(serde_json::to_vec(value).map_err(|_| unavailable())?));
+    Ok(mac.finalize().into_bytes().into())
+}
+
+impl Revision<'_> {
+    fn tag(&self, id: &str, source: &str, effective: &impl Serialize) -> S3Result<String> {
+        let digest = binding(
+            self.key,
+            b"rustfs.admin.v5.identity-provider.v1",
+            &(self.deployment, self.generation, id, source, effective),
+        )?;
+        Ok(format!("\"{}\"", faster_hex::hex_string(&digest)))
+    }
+}
+
+#[cfg(test)]
 fn project(config: Option<&Config>, provider_type: Option<ProviderType>) -> S3Result<BTreeMap<String, IdentityProvider>> {
+    project_at(config, provider_type, None)
+}
+
+fn project_at(
+    config: Option<&Config>,
+    provider_type: Option<ProviderType>,
+    revision: Option<&Revision<'_>>,
+) -> S3Result<BTreeMap<String, IdentityProvider>> {
     let mut rows = BTreeMap::new();
     if provider_type != Some(ProviderType::Oidc) {
         for (id, enabled, kvs) in ldap_config_entries(config) {
@@ -130,6 +178,7 @@ fn project(config: Option<&Config>, provider_type: Option<ProviderType>) -> S3Re
                     .find(|kv| kv.key == "lookup_bind_password")
                     .is_some_and(|kv| !kv.value.trim().is_empty()),
                 settings: Settings::Ldap {},
+                etag: revision.map(|rev| rev.tag(&key, "LDAP", &kvs.0)).transpose()?,
             };
             rows.insert(key, row);
         }
@@ -140,16 +189,33 @@ fn project(config: Option<&Config>, provider_type: Option<ProviderType>) -> S3Re
         for provider in load_oidc_config_snapshot(config).into_providers() {
             let config = provider.config;
             let key = ProviderType::Oidc.key(&config.id)?;
+            let source = match provider.source {
+                OidcProviderConfigSource::Env => "ENV",
+                OidcProviderConfigSource::Persisted => "PERSISTED",
+            };
+            // Bind hidden configuration too, including environment-only providers
+            // which may have no persistent generation at all.
+            let etag = revision
+                .map(|rev| {
+                    rev.tag(
+                        &key,
+                        source,
+                        &(
+                            writes::input::effective_settings(&config),
+                            config.client_secret.as_deref(),
+                            config.enabled,
+                        ),
+                    )
+                })
+                .transpose()?;
             let row = IdentityProvider {
                 name: name(COLLECTION, &key),
                 provider_type: ProviderType::Oidc,
                 enabled: config.enabled,
                 credentials_configured: config.client_secret.as_deref().is_some_and(|v| !v.trim().is_empty()),
+                etag,
                 settings: Settings::Oidc {
-                    source: match provider.source {
-                        OidcProviderConfigSource::Env => "ENV",
-                        OidcProviderConfigSource::Persisted => "PERSISTED",
-                    },
+                    source,
                     display_name: config.display_name,
                     hide_from_ui: config.hide_from_ui,
                     redirect_uri_dynamic: config.redirect_uri_dynamic,

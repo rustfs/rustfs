@@ -893,6 +893,55 @@ where
         Ok(ret)
     }
 
+    /// Callers must fence this local-only operation against topology and site changes.
+    pub(crate) async fn revoke_local_oidc_sessions(&self, provider: &str, parent: &str) -> Result<()> {
+        if provider.is_empty() || parent.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        // Retain the original immutable session set, not a list of reusable access keys.
+        let sessions = Arc::clone(&self.cache.snapshot().sts_accounts);
+        for (key, session) in sessions.iter() {
+            let original = &session.credentials;
+            if original.parent_user != parent
+                || !original.is_temp()
+                || original.is_service_account()
+                || !crate::sys::oidc_provider_matches(original, provider)
+            {
+                continue;
+            }
+            let lock = self.cache.sts_account_mutation_lock(key);
+            let _guard = lock.lock().await;
+            // A successor with the same access key is never a member of the original batch.
+            let current = match self.api.load_user_identity(key, UserType::Sts).await {
+                Ok(user) => user,
+                Err(error) if is_err_no_such_user(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            use subtle::ConstantTimeEq as _;
+            if !bool::from(
+                current
+                    .credentials
+                    .session_token
+                    .as_bytes()
+                    .ct_eq(original.session_token.as_bytes()),
+            ) || !bool::from(
+                current
+                    .credentials
+                    .secret_key
+                    .as_bytes()
+                    .ct_eq(original.secret_key.as_bytes()),
+            ) || current.sts_generation != session.sts_generation
+                || current.credentials.parent_user != parent
+                || current.credentials.access_key != *key
+                || current.credentials.is_service_account()
+            {
+                continue;
+            }
+            self.remove_identity_locked(key, UserType::Sts).await?;
+        }
+        Ok(())
+    }
+
     pub async fn list_sts_accounts(&self, access_key: &str) -> Result<Vec<Credentials>> {
         Ok(self.list_sts_accounts_matching(|parent| !access_key.is_empty() && parent == access_key))
     }
@@ -1922,6 +1971,10 @@ where
             self.cache.delete_user_policy(access_key, OffsetDateTime::now_utc());
         }
 
+        self.remove_identity_locked(access_key, utype).await
+    }
+
+    async fn remove_identity_locked(&self, access_key: &str, utype: UserType) -> Result<OffsetDateTime> {
         if let Err(err) = self.api.delete_user_identity(access_key, utype).await
             && !is_err_no_such_user(&err)
         {
@@ -3700,6 +3753,41 @@ mod tests {
             iam.sts_policy_db_get(parent, &None).await.expect("STS lookup should succeed"),
             vec!["oidc-policy"]
         );
+    }
+
+    #[tokio::test]
+    async fn oidc_revocation_requires_the_same_provider_parent_and_stored_session() {
+        let store = DelayedTempUserVisibilityStore::new(0);
+        let cache = Arc::new(build_test_iam_cache(store.clone()));
+        let iam = crate::sys::IamSys::new(cache.clone());
+        let mut credential = build_test_temp_credentials();
+        credential.claims = Some(HashMap::from([
+            ("iss".into(), json!("rustfs-oidc")),
+            ("sub".into(), json!("external-subject")),
+            ("oidc_provider".into(), json!("corp")),
+        ]));
+        let user = UserIdentity::from(credential.clone());
+        let parent = &credential.parent_user;
+        cache
+            .cache
+            .add_or_update_sts_account(&credential.access_key, &user, OffsetDateTime::now_utc());
+        *store.saved_user.lock().unwrap() = Some(user.clone());
+        assert!(iam.has_oidc_provider_references("corp"));
+        assert!(!iam.has_oidc_provider_references("corp-second"));
+        iam.revoke_local_oidc_sessions("corp-second", parent).await.unwrap();
+        iam.revoke_local_oidc_sessions("corp", "another-principal").await.unwrap();
+        assert_eq!(store.load_attempts.load(Ordering::SeqCst), 0);
+        let mut successor = user.clone();
+        successor.credentials.session_token = "successor-session".into();
+        *store.saved_user.lock().unwrap() = Some(successor);
+        iam.revoke_local_oidc_sessions("corp", parent).await.unwrap();
+        assert!(store.saved_user.lock().unwrap().is_some());
+        assert!(iam.has_oidc_provider_references("corp"));
+        *store.saved_user.lock().unwrap() = Some(user);
+        iam.revoke_local_oidc_sessions("corp", parent).await.unwrap();
+        assert!(store.saved_user.lock().unwrap().is_none());
+        assert!(!iam.has_oidc_provider_references("corp"));
+        assert!(iam.list_sts_accounts(parent).await.unwrap().is_empty());
     }
 
     #[tokio::test]
