@@ -4990,7 +4990,7 @@
     "/buckets/{bucket}/settings": {
       "get": {
         "operationId": "GetBucketSettings",
-        "description": "Reads the selected settings from one bucket metadata revision. Omit sections for all seven or repeat sections for distinct names. Each section checks its S3 read action independently. Quota uses the same access and projection as GetBucketQuota FULL. No eligible section returns 403.",
+        "description": "Reads the selected settings from one bucket metadata revision. Omit sections for all seven or repeat sections for distinct names. Each section checks its S3 read action independently. Quota uses the same access and projection as GetBucketQuota FULL. No eligible read returns 403 unless the caller selected NAVIGATION and has admin:SetBucketQuota. Such an editor receives only denied section states and display hints, without values or etags.",
         "parameters": [
           {
             "name": "bucket",
@@ -5000,6 +5000,18 @@
               "type": "string",
               "pattern": "^[^/]+$"
             }
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "NAVIGATION"
+              ]
+            },
+            "description": "Mutually exclusive with sections. Requires BUCKET_SETTINGS_NAVIGATION and requests all seven sections with caller-specific navigation hints."
           },
           {
             "name": "sections",
@@ -8566,7 +8578,7 @@
               }
             }
           },
-          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "BUCKET_QUOTA_REQUEST_ID identifies durable request IDs on quota update and clear. BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify conditional replace and clear support. BUCKET_SETTINGS_OBJECT_LOCK_WRITE identifies conditional default-retention updates on Object Lock enabled buckets. BUCKET_SETTINGS_VERSIONING_WRITE identifies conditional versioning status updates. The caller still needs the operation-specific S3 permission." }
+          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "BUCKET_QUOTA_REQUEST_ID identifies durable request IDs on quota update and clear. BUCKET_SETTINGS_NAVIGATION identifies the NAVIGATION view of GetBucketSettings. BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify conditional replace and clear support. BUCKET_SETTINGS_OBJECT_LOCK_WRITE identifies conditional default-retention updates on Object Lock enabled buckets. BUCKET_SETTINGS_VERSIONING_WRITE identifies conditional versioning status updates. The caller still needs the operation-specific S3 permission." }
         }
       },
       "Etag": { "type": "string", "pattern": "^\"[^\"]+\"$" },
@@ -13874,6 +13886,20 @@
         "properties": {
           "name": { "type": "string", "pattern": "^buckets/[^/]+/settings$" },
           "sections": { "$ref": "#/components/schemas/SettingsStatus" },
+          "navigation": {
+            "type": "array",
+            "uniqueItems": true,
+            "description": "Available only with view=NAVIGATION. Adjacent pages the caller can open. OBJECTS may indicate a potential upload grant. Never use this field to authorize a request.",
+            "items": {
+              "type": "string",
+              "enum": [
+                "OBJECTS",
+                "EVENTS",
+                "LIFECYCLE",
+                "REPLICATION"
+              ]
+            }
+          },
           "allowedActions": {
             "type": "array", "uniqueItems": true,
             "description": "Current caller's settings actions when sections is omitted. An empty list enables no controls. These hints never authorize a later request. Ignore unrecognized actions.",

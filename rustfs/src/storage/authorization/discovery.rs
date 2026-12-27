@@ -29,6 +29,7 @@ use crate::auth::facts::{AuthzTarget, build_args};
 use crate::error::ApiError;
 use crate::storage::denial_audit::DenialAuditor;
 use crate::storage::storage_api::contract::bucket::{BucketOperations, BucketOptions};
+use crate::storage::storage_api::ecstore_bucket::metadata_sys::BucketSettingsSnapshot;
 use crate::storage::{StorageError, is_err_bucket_not_found};
 use rustfs_iam::{
     store::object::ObjectStore,
@@ -289,6 +290,14 @@ pub(crate) fn log_list_buckets_iam_explicit_deny<R: AuthorizationRequest + ?Size
 /// Discoverability hint for an action with an unknown exact target. This does not authorize
 /// an object, and the normal exact-object gate must still run before the operation.
 pub(crate) async fn s3_action_potential<R: AuthorizationRequest + ?Sized>(req: &R, action: Action) -> S3Result<bool> {
+    s3_action_potential_with_settings(req, action, None).await
+}
+
+pub(super) async fn s3_action_potential_with_settings<R: AuthorizationRequest + ?Sized>(
+    req: &R,
+    action: Action,
+    settings: Option<&BucketSettingsSnapshot>,
+) -> S3Result<bool> {
     use rustfs_policy::policy::probe::{bucket_policy_action_potential, bucket_policy_blocks_action_potential};
     let info = req.req_info().ok_or_else(missing_req_info_error)?;
     let cred = info
@@ -321,10 +330,18 @@ pub(crate) async fn s3_action_potential<R: AuthorizationRequest + ?Sized>(req: &
         return Ok(iam_potential);
     }
     let store = request_object_store(req)?;
-    let policy = match store.get_bucket_policy(bucket).await {
-        Ok((policy, _)) => policy,
-        Err(error) if error == StorageError::ConfigNotFound || is_err_bucket_not_found(&error) => return Ok(iam_potential),
-        Err(_) => return Err(rustfs_s3_types::s3_error!(NotImplemented, "permission query is unavailable")),
+    let policy = if let Some(snapshot) = settings {
+        match snapshot.policy_for_authorization(&store, bucket) {
+            Ok(Some(policy)) => policy.clone(),
+            Ok(None) => return Ok(iam_potential),
+            Err(_) => return Err(rustfs_s3_types::s3_error!(ServiceUnavailable)),
+        }
+    } else {
+        match store.get_bucket_policy(bucket).await {
+            Ok((policy, _)) => policy,
+            Err(error) if error == StorageError::ConfigNotFound || is_err_bucket_not_found(&error) => return Ok(iam_potential),
+            Err(_) => return Err(rustfs_s3_types::s3_error!(NotImplemented, "permission query is unavailable")),
+        }
     };
     let bucket_args = BucketPolicyArgs {
         bucket,

@@ -37,6 +37,10 @@ fn admin_v5_settings_enforces_native_bucket_policy_iam_and_conditions() {
             br#"{"Version":"2012-10-17","Statement":[
             {"Effect":"Allow","Action":"s3:GetBucketTagging","Resource":"arn:aws:s3:::settings-*"},
             {"Effect":"Allow","Action":["s3:PutBucketTagging","s3:PutBucketCors"],"Resource":"arn:aws:s3:::settings-test"},
+            {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::settings-test/images/*"},
+            {"Effect":"Allow","Action":"s3:GetBucketNotification","Resource":"arn:aws:s3:::settings-test"},
+            {"Effect":"Allow","Action":"s3:GetBucketLifecycle","Resource":"arn:aws:s3:::settings-other"},
+            {"Effect":"Deny","Action":"s3:GetReplicationConfiguration","Resource":"arn:aws:s3:::settings-test"},
             {"Effect":"Allow","Action":"s3:DeleteBucketCors","Resource":"arn:aws:s3:::settings-other"},
             {"Effect":"Allow","Action":"s3:PutBucketVersioning","Resource":"arn:aws:s3:::settings-test",
                 "Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}},
@@ -60,6 +64,19 @@ fn admin_v5_settings_enforces_native_bucket_policy_iam_and_conditions() {
 
         for path in [SETTINGS, MISSING] {
             v5_json(get("list-allowed", path, "").await, StatusCode::FORBIDDEN);
+            v5_json(get("list-allowed", path, "view=NAVIGATION").await, StatusCode::FORBIDDEN);
+            v5_json(get("quota-writer", path, "").await, StatusCode::FORBIDDEN);
+            let editor = v5_json(get("quota-writer", path, "view=NAVIGATION").await, StatusCode::OK);
+            assert_eq!(editor["allowedActions"], json!(["admin:SetBucketQuota"]));
+            assert_eq!(editor["navigation"], json!([]));
+            assert_eq!(editor.as_object().unwrap().len(), 4);
+            let sections = editor["sections"].as_object().unwrap();
+            assert_eq!(sections.len(), 7);
+            assert!(
+                sections
+                    .values()
+                    .all(|section| section == &json!({"state": "PERMISSION_DENIED"}))
+            );
         }
         v5_json(get(READER, MISSING, "sections=tags").await, StatusCode::NOT_FOUND);
         v5_json(get(READER, SETTINGS, "sections=policy").await, StatusCode::FORBIDDEN);
@@ -70,12 +87,23 @@ fn admin_v5_settings_enforces_native_bucket_policy_iam_and_conditions() {
             "sections=Tags",
             "sections=tags&sections=tags",
             "sections=tags&view=FULL",
+            "sections=tags&view=NAVIGATION",
+            "view=NAVIGATION&view=NAVIGATION",
+            "view=NAVIGATION&",
+            "view=navigation",
         ] {
             v5_json(get(READER, SETTINGS, invalid).await, StatusCode::BAD_REQUEST);
         }
         let partial = v5_json(get(READER, SETTINGS, "sections=tags&sections=policy").await, StatusCode::OK);
         assert!(partial.get("allowedActions").is_none());
         let full = v5_json(get(READER, SETTINGS, "").await, StatusCode::OK);
+        assert!(full.get("navigation").is_none() && partial.get("navigation").is_none());
+        let page = v5_json(get(READER, SETTINGS, "view=NAVIGATION").await, StatusCode::OK);
+        assert_eq!(page["navigation"], json!(["OBJECTS", "EVENTS"]));
+        assert_eq!(page["allowedActions"], full["allowedActions"]);
+        assert_eq!(page["sections"], full["sections"]);
+        let root_page = v5_json(get(ROOT, SETTINGS, "view=NAVIGATION").await, StatusCode::OK);
+        assert_eq!(root_page["navigation"], json!(["OBJECTS", "EVENTS", "LIFECYCLE", "REPLICATION"]));
         assert_eq!(full["allowedActions"], json!(["s3:PutBucketCors", "s3:PutBucketTagging"]));
         let quota_reader = v5_json(get("quota-allowed", SETTINGS, "").await, StatusCode::OK);
         assert_eq!(quota_reader["allowedActions"], json!([]));

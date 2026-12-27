@@ -358,6 +358,40 @@ pub(crate) async fn authorize_bucket_setting_read(
     authorize_bucket_setting_snapshot(req, bucket, action, snapshot).await
 }
 
+/// Navigation hints only. A possible upload never grants access to an object.
+pub(crate) async fn bucket_navigation_hint(
+    req: &mut dyn AuthorizationRequest,
+    action: S3Action,
+    snapshot: &BucketSettingsSnapshot,
+) -> bool {
+    if !req.permission_probe() || req.internal_object_authorization() || req.server_context().is_none() {
+        return false;
+    }
+    let Some(info) = req.req_info() else { return false };
+    if info.cred.is_none()
+        || info.bucket.as_deref().is_none_or(str::is_empty)
+        || info.object.is_some()
+        || info.version_id.is_some()
+    {
+        return false;
+    }
+    match action {
+        S3Action::PutObjectAction => {
+            super::discovery::s3_action_potential_with_settings(req, Action::S3Action(action), Some(snapshot))
+                .await
+                .unwrap_or(false)
+        }
+        S3Action::ListBucketAction
+        | S3Action::GetBucketNotificationAction
+        | S3Action::GetBucketLifecycleAction
+        | S3Action::GetReplicationConfigurationAction => {
+            let Ok(facts) = policy_request_facts(req, Action::S3Action(action), None) else { return false };
+            authorize_request_with_facts(req, &facts, false, Some(snapshot)).await.is_ok()
+        }
+        _ => false,
+    }
+}
+
 /// Authorizes one settings mutation against the snapshot the write will compare.
 pub(crate) async fn authorize_bucket_setting_write(
     req: &mut dyn AuthorizationRequest,

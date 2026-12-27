@@ -21,7 +21,7 @@ use crate::app::bucket_usecase::{
     replace_bucket_cors, replace_bucket_encryption, replace_bucket_object_lock_retention, replace_bucket_policy,
     replace_bucket_tags, replace_bucket_versioning_status,
 };
-use crate::storage::authorization::{authorize_bucket_setting_read, authorize_bucket_setting_write};
+use crate::storage::authorization::{authorize_bucket_setting_read, authorize_bucket_setting_write, bucket_navigation_hint};
 use crate::storage::req_info::ReqInfo;
 use http::StatusCode;
 use matchit::Params;
@@ -283,6 +283,16 @@ fn sections(query: Option<&str>) -> S3Result<Vec<Section>> {
     Ok(selected)
 }
 
+fn settings_read(query: Option<&str>) -> S3Result<(Vec<Section>, bool)> {
+    if let Some(raw) = query
+        && !raw.contains('&')
+        && form_urlencoded::parse(raw.as_bytes()).any(|(key, value)| key == "view" && value == "NAVIGATION")
+    {
+        return Ok((SECTIONS.to_vec(), true));
+    }
+    Ok((sections(query)?, false))
+}
+
 pub(super) async fn iam_access(req: &AdminRequest, bucket: &str, actions: Vec<Action>) -> S3Result<()> {
     let info = req.req_info().ok_or_else(|| s3_error!(AccessDenied))?;
     let cred = info.cred.as_ref().ok_or_else(|| s3_error!(AccessDenied))?;
@@ -501,12 +511,56 @@ async fn allowed_actions(req: &mut AdminRequest, bucket: &str, snapshot: &Bucket
     allowed
 }
 
+// Match the signed S3 requests that the adjacent bucket pages would make.
+// Only the objects entry may be shown on a potential, key-scoped upload grant.
+async fn navigation(req: &AdminRequest, bucket: &str, snapshot: &BucketSettingsSnapshot) -> Vec<&'static str> {
+    let Some(caller) = req.req_info() else { return Vec::new() };
+    let mut entries = Vec::new();
+    for (entry, action) in [
+        ("OBJECTS", S3Action::ListBucketAction),
+        ("OBJECTS", S3Action::PutObjectAction),
+        ("EVENTS", S3Action::GetBucketNotificationAction),
+        ("LIFECYCLE", S3Action::GetBucketLifecycleAction),
+        ("REPLICATION", S3Action::GetReplicationConfigurationAction),
+    ] {
+        if entries.last() == Some(&entry) {
+            continue;
+        }
+        let method = if action == S3Action::PutObjectAction {
+            http::Method::PUT
+        } else {
+            http::Method::GET
+        };
+        let path = if action == S3Action::ListBucketAction {
+            "/?prefix="
+        } else {
+            "/"
+        };
+        let info = ReqInfo {
+            cred: caller.cred.clone(),
+            is_owner: caller.is_owner,
+            bucket: Some(bucket.to_owned()),
+            suppress_denial_log: true,
+            suppress_denial_audit: true,
+            ..Default::default()
+        };
+        let mut probe = req
+            .envelope()
+            .fork_for_permission_probe(method, http::Uri::from_static(path), info);
+        probe.set_permission_probe_auth_type(crate::auth::facts::AuthTypeCondition::RestHeader);
+        if bucket_navigation_hint(&mut probe, action, snapshot).await {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
 #[async_trait::async_trait]
 impl Operation for GetBucketSettingsV5Handler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidBucketName))?;
         check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
-        let selected = sections(req.uri().query())?;
+        let (selected, include_navigation) = settings_read(req.uri().query())?;
         let store = authenticate_settings_request(&mut req).await?;
         let Ok(snapshot) = BucketSettingsSnapshot::read(Arc::clone(&store), bucket).await else {
             return unavailable(&req, bucket, &selected).await;
@@ -554,10 +608,21 @@ impl Operation for GetBucketSettingsV5Handler {
             if !failed.is_empty() {
                 return unavailable(&req, bucket, &failed).await;
             }
-            return Err(s3_error!(AccessDenied));
+            if !include_navigation {
+                return Err(s3_error!(AccessDenied));
+            }
         }
-        if req.uri().query().is_none_or(str::is_empty) {
-            result["allowedActions"] = json!(allowed_actions(&mut req, bucket, &snapshot).await);
+        if include_navigation || req.uri().query().is_none_or(str::is_empty) {
+            let actions = allowed_actions(&mut req, bucket, &snapshot).await;
+            // A quota editor may open the configuration editor, but cannot see
+            // quota usage, data or revisions from denied settings.
+            if !granted && !actions.contains(&"admin:SetBucketQuota") {
+                return Err(s3_error!(AccessDenied));
+            }
+            result["allowedActions"] = json!(actions);
+        }
+        if include_navigation {
+            result["navigation"] = json!(navigation(&req, bucket, &snapshot).await);
         }
         #[cfg(feature = "bucket-engines")]
         if ["policy", "tags"]
@@ -1119,6 +1184,11 @@ mod tests {
             let query = query.finish();
             let valid = first != value && SECTIONS.iter().any(|&(name, _)| name == value);
             proptest::prop_assert_eq!(sections(Some(&query)).is_ok(), valid);
+            proptest::prop_assert_eq!(settings_read(Some(&query)).is_ok(), valid);
+            let view = form_urlencoded::Serializer::new(String::new()).append_pair("view", &value).finish();
+            proptest::prop_assert_eq!(settings_read(Some(&view)).is_ok(), value == "NAVIGATION");
+            let mixed = format!("view=NAVIGATION&{query}");
+            proptest::prop_assert!(settings_read(Some(&mixed)).is_err());
             let trailing = format!("{query}&");
             proptest::prop_assert!(sections(Some(&trailing)).is_err());
         }

@@ -63,7 +63,7 @@ pub(crate) use decision::{
     authorize_bucket_setting_write, authorize_bucket_tag_deletion, authorize_missing_object_disclosure, authorize_object_request,
     authorize_replication_only_put_headers, authorize_request, authorize_request_core,
     authorize_request_with_location_constraint, authorize_staged_multipart_part, authorize_write_etag_condition,
-    iam_authorization_error,
+    bucket_navigation_hint, iam_authorization_error,
 };
 pub(crate) use discovery::{
     log_list_buckets_iam_explicit_deny, log_list_buckets_iam_implicit_deny, prepare_list_buckets_iam_authorization,
