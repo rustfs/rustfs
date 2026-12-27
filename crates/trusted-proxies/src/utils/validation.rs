@@ -56,9 +56,10 @@ impl ValidationUtils {
                 return false;
             }
 
-            if let Some(ip_part) = Self::extract_ip_part(ip_str)
-                && IpAddr::from_str(ip_part).is_err()
-            {
+            let Some(ip_part) = Self::extract_ip_part(ip_str) else {
+                return false;
+            };
+            if IpAddr::from_str(ip_part).is_err() {
                 return false;
             }
         }
@@ -205,5 +206,17 @@ impl ValidationUtils {
         }
 
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ValidationUtils;
+
+    #[test]
+    fn reject_unclosed_bracket_in_x_forwarded_for() {
+        assert!(!ValidationUtils::validate_x_forwarded_for("[2001:db8::1"));
+        assert!(!ValidationUtils::validate_x_forwarded_for("10.0.0.1, [2001:db8::1"));
+        assert!(ValidationUtils::validate_x_forwarded_for("[2001:db8::1]:8080, 10.0.0.1"));
     }
 }

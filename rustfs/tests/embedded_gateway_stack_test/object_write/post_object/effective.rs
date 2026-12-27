@@ -188,6 +188,107 @@ fn gateway_post_effective_encryption_policy_observes_wire_fallback() {
 
 #[test]
 #[serial_test::serial]
+fn gateway_post_effective_policy_sees_bucket_key_form_field() {
+    stack::with_stack(stack::GATEWAY, |server| async move {
+        const BUCKET: &str = "browser-post-effective-bucket-key";
+        const USER: &str = "postbucketkeywriter";
+        stack::create_bucket_in_the_store(BUCKET).await;
+        stack::create_user_without_a_policy(USER).await;
+        let iam = stack::get_global_app_context().expect("server context").iam().handle();
+        let document = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": "s3:PutObject",
+                    "Resource": format!("arn:aws:s3:::{BUCKET}/allow/*"),
+                    "Condition": {
+                        "StringEquals": {"s3:x-amz-server-side-encryption-bucket-key-enabled": "true"}
+                    }
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": "s3:PutObject",
+                    "Resource": format!("arn:aws:s3:::{BUCKET}/deny/*")
+                },
+                {
+                    "Effect": "Deny",
+                    "Action": "s3:PutObject",
+                    "Resource": format!("arn:aws:s3:::{BUCKET}/deny/*"),
+                    "Condition": {
+                        "StringEquals": {"s3:x-amz-server-side-encryption-bucket-key-enabled": "false"}
+                    }
+                }
+            ]
+        });
+        let policy = rustfs_policy::policy::Policy::parse_config(document.to_string().as_bytes()).expect("valid policy");
+        iam.set_policy(USER, policy).await.expect("install policy");
+        iam.policy_db_set(USER, rustfs_iam::store::UserType::Reg, false, USER)
+            .await
+            .expect("attach policy");
+        let endpoint = server.endpoint();
+        let caller = WireClient {
+            endpoint: &endpoint,
+            access_key: USER,
+            secret_key: stack::USER_SECRET_KEY,
+        };
+
+        // A form that asks for the Bucket Key satisfies the Allow condition at
+        // preflight and reaches the unsupported POST SSE-KMS execution path.
+        let allowed = caller
+            .post_form(
+                BUCKET,
+                &[
+                    ("key", "allow/with-bucket-key"),
+                    ("x-amz-server-side-encryption", "aws:kms"),
+                    ("x-amz-server-side-encryption-bucket-key-enabled", "true"),
+                ],
+                &[],
+                true,
+                true,
+            )
+            .await;
+        assert_eq!(allowed.status, 501, "{}", allowed.body);
+        assert!(allowed.body.contains("<Code>NotImplemented</Code>"), "{}", allowed.body);
+
+        // An explicit opt-out must reach the Deny gate before execution.
+        let denied = caller
+            .post_form(
+                BUCKET,
+                &[
+                    ("key", "deny/without-bucket-key"),
+                    ("x-amz-server-side-encryption", "aws:kms"),
+                    ("x-amz-server-side-encryption-bucket-key-enabled", "false"),
+                ],
+                &[],
+                true,
+                true,
+            )
+            .await;
+        assert_eq!(denied.status, 403, "{}", denied.body);
+        assert!(denied.body.contains("<Code>AccessDenied</Code>"), "{}", denied.body);
+
+        // Omitting the form field leaves the Allow condition unsatisfied.
+        let omitted = caller
+            .post_form(
+                BUCKET,
+                &[
+                    ("key", "allow/omitted-bucket-key"),
+                    ("x-amz-server-side-encryption", "aws:kms"),
+                ],
+                &[],
+                true,
+                true,
+            )
+            .await;
+        assert_eq!(omitted.status, 403, "{}", omitted.body);
+        assert!(omitted.body.contains("<Code>AccessDenied</Code>"), "{}", omitted.body);
+        server.shutdown().await;
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn gateway_post_stores_the_authorized_form_metadata_and_bucket_retention() {
     stack::with_stack(stack::GATEWAY, |server| async move {
         use aws_sdk_s3::types::{

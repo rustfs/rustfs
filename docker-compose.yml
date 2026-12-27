@@ -73,18 +73,19 @@ services:
       - RUSTFS_ACCESS_KEY=${RUSTFS_ACCESS_KEY:-rustfsadmin}
       - RUSTFS_SECRET_KEY=${RUSTFS_SECRET_KEY:-rustfsadmin}
       - RUSTFS_OBS_LOGGER_LEVEL=info
-      - RUSTFS_TLS_PATH=/opt/tls
+      # Optional TLS: place the certificates in ./deploy/certs and uncomment
+      # the line below. The health check switches to HTTPS when it is set.
+      # - RUSTFS_TLS_PATH=/opt/tls
       - RUSTFS_OBS_ENDPOINT=http://otel-collector:4318
       - OTEL_RESOURCE_ATTRIBUTES=${OTEL_RESOURCE_ATTRIBUTES:-rustfs.cluster.id=rustfs-dev}
     volumes:
       - ./deploy/data/pro:/data
       - ./deploy/logs:/app/logs
-      # TLS configuration directory.
-      # Place at least:
+      # TLS configuration directory (see deploy/certs/README.md). Place at least:
       # - /opt/tls/ca.crt
       # - /opt/tls/rustfs_cert.pem
       # - /opt/tls/rustfs_key.pem
-      - ./deploy/data/certs/:/opt/tls
+      - ./deploy/certs/:/opt/tls
       # Permission baseline:
       # - rustfs-init grants /data and /app/logs to RUSTFS_HOST_UID:RUSTFS_HOST_GID (default 10001:10001)
       # - keep TLS files under /opt/tls readable by that user

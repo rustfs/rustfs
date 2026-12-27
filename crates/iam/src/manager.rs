@@ -383,6 +383,15 @@ where
             }
         }
 
+        if users_map.is_empty()
+            && user_policy_map.is_empty()
+            && sts_users_map.is_empty()
+            && sts_policy_map.is_empty()
+            && policy_docs_map.is_empty()
+        {
+            return Ok(());
+        }
+
         self.cache.with_write_lock(|cache| {
             let now = OffsetDateTime::now_utc();
             for (key, user) in users_map.iter() {
@@ -1629,6 +1638,7 @@ where
         let policies_cache = Arc::clone(&cache.user_policies);
         let group_members = Arc::clone(&cache.user_group_memberships);
         let group_policy_cache = Arc::clone(&cache.group_policies);
+        let groups_cache = Arc::clone(&cache.groups);
         let policy_docs_cache = Arc::clone(&cache.policy_docs);
         drop(cache);
 
@@ -1642,12 +1652,14 @@ where
             let mut policies = Vec::new();
             if let Some(p) = policies_cache.get(k) {
                 policies.push(p.policies.clone());
-
-                if let Some(groups) = group_members.get(k) {
-                    for group in groups {
-                        if let Some(p) = group_policy_cache.get(group) {
-                            policies.push(p.policies.clone());
-                        }
+            }
+            if let Some(groups) = group_members.get(k) {
+                for group in groups {
+                    if groups_cache.get(group).filter(|v| v.status == STATUS_DISABLED).is_some() {
+                        continue;
+                    }
+                    if let Some(p) = group_policy_cache.get(group) {
+                        policies.push(p.policies.clone());
                     }
                 }
             }

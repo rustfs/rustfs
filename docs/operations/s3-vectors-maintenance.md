@@ -45,6 +45,16 @@ After a configuration change commits, the server queues the affected index and i
 
 If status remains `BUILDING`, check the worker's IAM and KMS access, storage quota and maintenance job records. The default worker uses `sys:vector-maintenance`. A configured worker needs `s3vectors:GetVectors`, `s3vectors:PutVectors` and access to the index encryption key. Preserve the Catalog, manifests and job records during recovery. Restarting a node with Vector HTTP enabled resumes discovery. Storage for earlier versions and abandoned candidates remains subject to the normal retention rules and periodic garbage collection.
 
+### Full-text and hybrid query execution
+
+After [enabling inverted index writes](rolling-restart.md), a committed fragment may contain a separate inverted file for each searchable field. Readers automatically use these files for the fields in `queryTexts`. A fragment missing coverage for any requested field with searchable terms is scanned once for statistics and once for scoring. Older snapshots without inverted files use the same scan across all fragments. A missing or corrupt file referenced by the selected snapshot fails the query.
+
+Each query reads and verifies the complete selected files, retaining postings for the requested terms. It combines document frequencies and field lengths across the snapshot before applying metadata filters. Only matching rows need key lookups and optional filter metadata. The query ranks equal scores by key, uses the same reciprocal rank fusion for hybrid results, and saves the ranking and scores for continuation pages. A fully covered query avoids scanning `text_terms`. Actual I/O depends on file sizes, field count and selectivity.
+
+Each node shares a 1 GiB budget for inverted query decoding and projections. A new full-text or hybrid request waits up to 250 ms for an initial 32 MiB reservation before taking bucket and GC read locks. Once the snapshot is open, the reader adjusts the reservation to the selected files, decoder and cache. It returns unused capacity immediately. If the wait expires or extra capacity is unavailable, the request returns HTTP 503 before starting vector search. Vector-only queries and continuation pages do not use this budget.
+
+Use `rustfs_vector_query_text_total` with `mode=full_text` or `mode=hybrid` to distinguish `text_path=inverted`, `partial`, `scan` and `none` (no fragments visited). Check `rustfs_vector_query_text_rows_scanned_total` for the two scan passes and `rustfs_vector_query_text_fragments_total` with `source=indexed` or `source=scanned` for fragment counts. The vector part of a hybrid query reports ANN usage separately. Continuation pages reuse saved results and do not repeat the search.
+
 ## Adaptive indexing, publications, and sliding-window GC
 
 All maintenance publications commit atomically through `ObjectBackedCatalog`; the current Catalog head—never object listing—selects the live dataset version:

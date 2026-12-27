@@ -30,12 +30,13 @@ use crate::auth::get_session_token;
 use crate::runtime_sources::ServerContextSlot;
 use crate::server::gateway_stack::{EarlyAuthHandoff, OwnedKeystoneIdentity};
 use crate::server::stack::OriginalS3Path;
+use crate::server::strip_valid_port_suffix;
 use crate::shared_types::{NativeTlsTransport, RemoteAddr};
 use crate::storage_api::server::http::access::{AccessMarkers, VerifiedSignature};
 use crate::storage_api::server::http::request_context::RequestContext;
 use http::{HeaderMap, HeaderValue, Uri};
 use rustfs_gateway::sig::{SigFamily, SigLocation};
-use rustfs_gateway::{IdentityOrigin, RequestContextView, RequestPrincipal};
+use rustfs_gateway::{AddressingStyle, IdentityOrigin, RequestContextView, RequestPrincipal};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
 use rustfs_trusted_proxies::ClientInfo;
 use std::sync::Arc;
@@ -142,6 +143,14 @@ impl RequestEnvelope {
             service,
         };
         let mut envelope = Self::from_direct_parts(head, parts);
+        // A proxy can expose a path-style endpoint while routing to a bucket-specific host.
+        envelope.virtual_hosted_location = matches!(context.addressing(), AddressingStyle::VirtualHosted { .. })
+            && envelope
+                .client_info()
+                .and_then(ClientInfo::trusted_forwarded_host)
+                .is_none_or(|forwarded| {
+                    strip_valid_port_suffix(forwarded).eq_ignore_ascii_case(strip_valid_port_suffix(context.host()))
+                });
         if let Some(conditions) = multipart_sse_conditions {
             envelope.install_multipart_sse_conditions(conditions);
         }
@@ -244,8 +253,8 @@ mod tests {
     use http::{Method, Request, StatusCode, Version};
     use http_body_util::{BodyExt, Empty};
     use rustfs_gateway::{
-        Credentials, Handler, HandlerResult, OperationCodec, RegionSet, Req, Resp, ServiceBuilder, SigV4Authenticator,
-        StaticCredentials, allow_when, dto,
+        Credentials, Handler, HandlerResult, LegacyRustfsVirtualHosts, OperationCodec, RegionSet, Req, Resp, ServiceBuilder,
+        SigV4Authenticator, StaticCredentials, allow_when, dto,
     };
     use std::net::{IpAddr, SocketAddr};
     use std::sync::Mutex;
@@ -290,6 +299,7 @@ mod tests {
             .with(Credentials::new(SIGNER_ACCESS_KEY, SIGNER_SECRET_KEY.as_bytes()).expect("a valid key"));
         let service = ServiceBuilder::new()
             .rustfs_profile()
+            .host_resolver(LegacyRustfsVirtualHosts::new(["localhost"]).expect("valid test domain"))
             .authenticator(SigV4Authenticator::new(Arc::new(credentials), regions).rustfs_profile())
             .authorizer(allow_when(|request| request.operation == O::NAME))
             .register::<O, _>(Arc::clone(&probe))
@@ -574,6 +584,36 @@ mod tests {
         let anon_conditions = build_conditions(&AuthzPrincipal::new(&anon_cred, ""), &anon_facts);
         assert_eq!(anon_conditions.get("authType"), Some(&vec!["Anonymous".to_owned()]));
         assert!(!anon_conditions.contains_key("signatureversion"));
+    }
+
+    #[tokio::test]
+    async fn from_gateway_only_omits_the_bucket_for_the_routed_virtual_host() {
+        let server_ctx = ServerContextSlot::new();
+        let virtual_host = "photos.localhost:9000";
+        let path_host = "localhost:9000";
+        for (host, path, forwarded, expected) in [
+            (virtual_host, "/key?uploads", None, true),
+            (path_host, "/photos/key?uploads", None, false),
+            (virtual_host, "/key?uploads", Some("photos.localhost:443"), true),
+            (path_host, "/photos/key?uploads", Some("photos.s3.example.com"), false),
+            (virtual_host, "/key?uploads", Some("storage.example.com"), false),
+        ] {
+            let mut request = Request::builder().method(Method::POST).uri(path).header("host", host);
+            if let Some(forwarded) = forwarded {
+                request = request.extension(ClientInfo::from_trusted_proxy(
+                    IpAddr::from(CLIENT),
+                    Some(forwarded.to_owned()),
+                    Some("https".to_owned()),
+                    SocketAddr::from(PEER).ip(),
+                    1,
+                    rustfs_trusted_proxies::ValidationMode::Lenient,
+                    Vec::new(),
+                ));
+            }
+            let request = request.body(Empty::new()).expect("static request");
+            let envelope = envelope_of::<dto::CreateMultipartUpload>(request, &server_ctx).await;
+            assert_eq!(envelope.virtual_hosted_location, expected, "host={host}, forwarded={forwarded:?}");
+        }
     }
 
     #[tokio::test]
