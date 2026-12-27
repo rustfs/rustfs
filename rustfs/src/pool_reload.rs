@@ -2291,7 +2291,7 @@ fn active_volumes_from_runtime(runtime: &PoolReloadRuntime, endpoints: &Endpoint
 pub(crate) fn lock_maintenance_for_rebalance(
     store: Arc<ECStore>,
 ) -> BoxFuture<'static, Result<rustfs_lock::NamespaceLockGuard, StorageError>> {
-    use crate::storage::storage_api::{RUSTFS_META_BUCKET, contract::namespace::NamespaceLocking as _, get_lock_acquire_timeout};
+    use crate::storage_api::pool_reload::{NamespaceLocking as _, RUSTFS_META_BUCKET, get_lock_acquire_timeout};
 
     Box::pin(async move {
         let lock = store.new_ns_lock(RUSTFS_META_BUCKET, POOL_MAINTENANCE_CONFIG_FILE).await?;

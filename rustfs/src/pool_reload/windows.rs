@@ -6,7 +6,7 @@
 //! the native state, never caller digests or replay data.
 
 use super::*;
-use crate::storage_api::pool_reload::{save_config_no_lock, with_config_object_write_lock};
+use crate::storage_api::pool_reload::{RebalStatus, RebalanceMeta, save_config_no_lock, with_config_object_write_lock};
 use uuid::Uuid;
 
 const RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
@@ -199,7 +199,6 @@ async fn save_inner(
             // A remote start can commit after enter_window's initial check.
             // Under the window writer, read rebalance.bin without refreshing
             // runtime state or acquiring start_gate in the reverse order.
-            use crate::admin::storage_api::rebalance::{RebalStatus, RebalanceMeta};
             let current = RebalanceMeta::read_admin_snapshot(&store).await.map_err(|_| unavailable())?;
             if let Some(run) = current
                 && (run.stop_requested
@@ -260,7 +259,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn pool_window_rechecks_the_persisted_rebalance_even_when_the_local_runtime_is_cold() {
-        use crate::admin::storage_api::rebalance::{RebalStatus, RebalanceInfo, RebalanceMeta, RebalanceStats};
+        use crate::storage_api::pool_reload::{RebalanceInfo, RebalanceStats, test_store_with_persisted_rebalance_meta};
         crate::app::gating_test_env::run_large_stack_test("pool-window-rebalance-cold", || async {
             let run = RebalanceMeta {
                 id: Uuid::new_v4().to_string(),
@@ -275,8 +274,7 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            let (_dirs, store) =
-                crate::admin::storage_api::ecstore_rebalance::test_util::test_store_with_persisted_rebalance_meta(run).await;
+            let (_dirs, store) = test_store_with_persisted_rebalance_meta(run).await;
             *store.rebalance_meta.write().await = None;
             let state = PoolMaintenanceState {
                 epoch: 1,

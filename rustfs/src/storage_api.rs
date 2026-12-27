@@ -592,6 +592,7 @@ pub(crate) mod table {
 }
 
 pub(crate) mod pool_reload {
+    pub(crate) use super::storage_contracts::NamespaceLocking;
     pub(crate) use crate::storage::storage_api::ecstore_config::com::{
         read_config, read_config_limited_preserve_empty_with_metadata_opts,
     };
@@ -601,6 +602,11 @@ pub(crate) mod pool_reload {
         NotificationSys, has_decommission_target_fence_fleet_proof, trigger_fleet_capability_probe_refresh,
     };
     pub(crate) use crate::storage::storage_api::ecstore_object::WriteCommitGuard;
+    pub(crate) use crate::storage::storage_api::ecstore_rebalance::{RebalStatus, RebalanceMeta};
+    #[cfg(test)]
+    pub(crate) use crate::storage::storage_api::ecstore_rebalance::{
+        RebalanceInfo, RebalanceStats, test_util::test_store_with_persisted_rebalance_meta,
+    };
     pub(crate) use crate::storage::storage_api::ecstore_rpc::PeerRestClient;
     pub(crate) use crate::storage::storage_api::ecstore_runtime::current_ctx;
     pub(crate) use crate::storage::storage_api::ecstore_storage::{
@@ -609,7 +615,8 @@ pub(crate) mod pool_reload {
     };
     pub(crate) use crate::storage::storage_api::heal_control_startup_consumer::compute_heal_topology_fingerprint;
     pub(crate) use crate::storage::storage_api::{
-        StorageError, StorageObjectOptions, get_global_notification_sys, save_config_no_lock, with_config_object_write_lock,
+        RUSTFS_META_BUCKET, StorageError, StorageObjectOptions, get_global_notification_sys, get_lock_acquire_timeout,
+        save_config_no_lock, with_config_object_write_lock,
     };
 }
 
