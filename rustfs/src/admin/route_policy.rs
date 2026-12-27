@@ -182,6 +182,19 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     admin(HttpMethod::Get, "/rustfs/admin/v5/moduleSwitches", SERVER_INFO, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Patch, "/rustfs/admin/v5/moduleSwitches", CONFIG_UPDATE, RouteRiskLevel::High),
     admin(HttpMethod::Patch, "/rustfs/admin/v5/storageUnits", CONFIG_UPDATE, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/configSections/{section}",
+        CONFIG_UPDATE,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/configSchemas/{schema}",
+        CONFIG_UPDATE,
+        RouteRiskLevel::High,
+    ),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/configRevisions", CONFIG_UPDATE, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v5/extensions", SERVER_INFO, RouteRiskLevel::Sensitive),
     admin(
         HttpMethod::Get,
@@ -3733,6 +3746,14 @@ mod tests {
         assert_action(HttpMethod::Patch, "/rustfs/admin/v5/moduleSwitches", CONFIG_UPDATE);
         assert_not_action(HttpMethod::Patch, "/rustfs/admin/v5/moduleSwitches", SERVER_INFO);
         assert_action(HttpMethod::Put, "/rustfs/admin/v3/storage-units", CONFIG_UPDATE);
+        for path in [
+            "/rustfs/admin/v5/configSections/{section}",
+            "/rustfs/admin/v5/configSchemas/{schema}",
+            "/rustfs/admin/v5/configRevisions",
+        ] {
+            assert_action(HttpMethod::Get, path, CONFIG_UPDATE);
+            assert_not_action(HttpMethod::Get, path, SERVER_INFO);
+        }
         assert_action(HttpMethod::Patch, "/rustfs/admin/v5/storageUnits", CONFIG_UPDATE);
         assert_not_action(HttpMethod::Patch, "/rustfs/admin/v5/storageUnits", SERVER_INFO);
     }

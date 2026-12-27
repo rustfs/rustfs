@@ -33,6 +33,7 @@ use super::{
     bucket_summaries_v5::ListBucketSummariesV5Handler,
     bucket_usage_v5::GetBucketUsageV5Handler,
     cluster_v5::{GetClusterSnapshotV5Handler, GetClusterV5Handler, GetStorageV5Handler},
+    config_admin::reads_v5::{GetConfigSchemaV5Handler, GetConfigSectionV5Handler, ListConfigRevisionsV5Handler},
     decommission_v5::{CancelDecommissionV5Handler, ClearDecommissionV5Handler, CreateDecommissionV5Handler},
     delete_residue_v5::{DiscardDeleteResidueV5Handler, GetDeleteResidueV5Handler, ListDeleteResiduesV5Handler},
     diagnostics::locks_v5::{ForceUnlockV5Handler, ListLocksV5Handler},
@@ -693,6 +694,21 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::POST,
         "/rustfs/admin/v5/policyBindings:replace",
         AdminOperation(&ReplacePolicyBindingsV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/configSections/{section}",
+        AdminOperation(&GetConfigSectionV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/configSchemas/{schema}",
+        AdminOperation(&GetConfigSchemaV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/configRevisions",
+        AdminOperation(&ListConfigRevisionsV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/storageUnits", AdminOperation(&GetStorageUnitsV5Handler))?;
     router.insert(
@@ -1591,6 +1607,9 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "AttachPolicies",
         "DetachPolicies",
         "ReplacePolicyBindings",
+        "GetConfigSection",
+        "GetConfigSchema",
+        "ListConfigRevisions",
         "GetStorageUnits",
         "UpdateStorageUnits",
         "GetModuleSwitches",
@@ -1981,6 +2000,9 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "GetBackgroundHeal"
                     | "GetHealSummary"
                     | "GetReplacementRecovery"
+                    | "GetConfigSection"
+                    | "GetConfigSchema"
+                    | "ListConfigRevisions"
                     | "GetObjectDataCache"
                     | "GetProfilingStatus"
                     | "GetTlsDiagnostics"
@@ -2273,6 +2295,19 @@ mod tests {
             capabilities(false, &[]),
             json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []})
         );
+    }
+
+    #[test]
+    fn configuration_reads_are_independently_negotiated_across_peers() {
+        let reads = ["GetConfigSection", "GetConfigSchema", "ListConfigRevisions"];
+        for disabled in reads {
+            let peer = peer_capabilities(&cluster_methods(&[disabled.to_owned()]));
+            let common = intersect_peer_methods(cluster_methods(&[]), &[peer]);
+            for read in reads {
+                assert!(local_methods(&[]).contains(&read));
+                assert_eq!(common.contains(&read), read != disabled);
+            }
+        }
     }
 
     #[test]

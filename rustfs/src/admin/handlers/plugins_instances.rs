@@ -112,6 +112,13 @@ fn audit_target_specs() -> &'static [AdminTargetSpec] {
     &AUDIT_TARGET_SPECS
 }
 
+pub(super) fn config_target_spec(subsystem: &str) -> Option<&'static AdminTargetSpec> {
+    notification_target_specs()
+        .iter()
+        .chain(audit_target_specs())
+        .find(|spec| spec.subsystem == subsystem)
+}
+
 const REDACTED_SECRET_VALUE: &str = "***redacted***";
 
 /// Secret fields for an instance, resolved from the plugin manifest carried by

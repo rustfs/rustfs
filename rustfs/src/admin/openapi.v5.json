@@ -471,6 +471,56 @@
         }
       }
     },
+    "/configSections/{section}": {
+      "get": {
+        "operationId": "GetConfigSection",
+        "description": "Requires admin:ConfigUpdate. Read one stored configuration section with registered defaults. Environment overrides are excluded. Sensitive values and credential-bearing URLs are never returned.",
+        "parameters": [
+          { "name": "section", "in": "path", "required": true, "description": "Subsystem or subsystem:target as one segment, for example scanner or notify_webhook:primary. Omit the target for the default instance.", "schema": { "type": "string", "minLength": 1 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "A caller-visible section with a revision covering stored values, including withheld settings.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConfigSection" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/configSchemas/{schema}": {
+      "get": {
+        "operationId": "GetConfigSchema",
+        "description": "Requires admin:ConfigUpdate. Read the registered keys and application mode of a subsystem without loading its settings.",
+        "parameters": [
+          { "name": "schema", "in": "path", "required": true, "description": "Registered subsystem, for example scanner or notify_webhook.", "schema": { "type": "string", "minLength": 1 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Configuration schema for the given subsystem.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConfigSchema" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/configRevisions": {
+      "get": {
+        "operationId": "ListConfigRevisions",
+        "description": "Requires admin:ConfigUpdate. List archived section references in ascending revision name order. The time cutoff is fixed by the first page. A filtered page can be empty with a continuation token. History never includes stored settings or secret values.",
+        "parameters": [
+          { "name": "filter", "in": "query", "required": false, "schema": { "type": "string", "description": "One exact section match, for example section = \"configSections/scanner\"." } },
+          { "name": "pageSize", "in": "query", "description": "Zero or omitted selects 50. At most 64 history files are inspected per call.", "schema": { "type": "integer", "minimum": 0, "default": 50 } },
+          { "name": "pageToken", "in": "query", "description": "Opaque cursor bound to the caller, listener, deployment and filter for 15 minutes. The page size may change.", "schema": { "type": "string", "minLength": 1 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Archived revisions without configuration data.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ListConfigRevisionsResponse" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/moduleSwitches": {
       "patch": {
         "operationId": "UpdateModuleSwitches",
@@ -9967,6 +10017,57 @@
             },
             "description": "Include each changed module once. Duplicate module names are invalid even when enabled differs."
           }
+        }
+      },
+      "ConfigSection": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "values", "secretKeys", "etag"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^configSections/[^/]+$" },
+          "values": { "type": "object", "description": "Public configuration values in their stored string representation.", "additionalProperties": { "type": "string" } },
+          "secretKeys": { "type": "array", "description": "Names of withheld nonempty settings. An absent secret is never replaced by a placeholder.", "uniqueItems": true, "items": { "type": "string" } },
+          "etag": { "type": "string", "pattern": "^\"[0-9a-f]{64}\"$" }
+        }
+      },
+      "ConfigField": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "type", "sensitive", "restartRequired"],
+        "properties": {
+          "key": { "type": "string", "minLength": 1 },
+          "type": { "type": "string", "description": "Value format from configuration help. String is the native KV representation for fields without a narrower type." },
+          "sensitive": { "type": "boolean" },
+          "restartRequired": { "type": "boolean", "description": "Indicates that the subsystem does not support dynamic reload. This is not a report of node convergence." },
+          "choices": { "type": "array", "items": { "type": "string" }, "uniqueItems": true }
+        }
+      },
+      "ConfigSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "fields"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^configSchemas/[^/]+$" },
+          "fields": { "type": "array", "items": { "$ref": "#/components/schemas/ConfigField" } }
+        }
+      },
+      "ConfigRevision": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "createTime", "sections"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^configRevisions/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" },
+          "createTime": { "type": "string", "format": "date-time" },
+          "sections": { "type": "array", "description": "Recognized resource names recorded in this snapshot. These are not necessarily the settings that changed.", "uniqueItems": true, "items": { "type": "string", "pattern": "^configSections/[^/]+$" } }
+        }
+      },
+      "ListConfigRevisionsResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["configRevisions"],
+        "properties": {
+          "configRevisions": { "type": "array", "items": { "$ref": "#/components/schemas/ConfigRevision" } },
+          "nextPageToken": { "type": "string", "minLength": 1 }
         }
       },
       "ModuleSwitches": {

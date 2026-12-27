@@ -369,7 +369,7 @@ impl From<TargetInstanceReadModel> for ExtensionInstance {
     }
 }
 
-pub(super) fn revision_key(app: &AppContext) -> S3Result<Zeroizing<Vec<u8>>> {
+pub(in crate::admin::handlers) fn revision_key(app: &AppContext) -> S3Result<Zeroizing<Vec<u8>>> {
     let root = app.action_credentials().get().ok_or_else(unavailable)?;
     let key = Zeroizing::new(root.secret_key.into_bytes());
     if key.is_empty() {
@@ -378,7 +378,7 @@ pub(super) fn revision_key(app: &AppContext) -> S3Result<Zeroizing<Vec<u8>>> {
     Ok(key)
 }
 
-pub(super) fn public_value(value: &str) -> bool {
+pub(in crate::admin::handlers) fn public_value(value: &str) -> bool {
     !url::Url::parse(value)
         .is_ok_and(|u| !u.username().is_empty() || u.password().is_some() || u.query().is_some() || u.fragment().is_some())
 }
