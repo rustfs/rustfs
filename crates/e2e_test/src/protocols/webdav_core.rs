@@ -110,7 +110,7 @@ async fn admin_attach_policy_to_user(base_url: &str, policy_name: &str, username
 
 async fn check_move_overwrite(client: &Client, s3_url: &str) -> Result<()> {
     let s3 = crate::protocols::sftp_helpers::build_test_s3_client(s3_url);
-    let bucket = "dav-test";
+    let bucket = "webdav-move-overwrite";
     s3.create_bucket().bucket(bucket).send().await?;
     let objects = [("a/x", "x"), ("a/y", "y"), ("other/sub/data", "data")];
     for (key, body) in objects {
@@ -136,7 +136,12 @@ async fn check_move_overwrite(client: &Client, s3_url: &str) -> Result<()> {
     let response = move_request("a/", "a/x").header("Overwrite", "F").send().await?;
     anyhow::ensure!(response.status() == 412, "Overwrite: F returned {}", response.status());
 
-    for (from, to) in [("a/", "a/x"), ("other/", "other/sub/")] {
+    for (from, to) in [
+        ("a/", "a/x"),
+        ("other/", "other/sub/"),
+        ("a/x", "a/"),
+        ("other/sub/", "other/"),
+    ] {
         let response = move_request(from, to).send().await?;
         anyhow::ensure!(response.status() == 403, "MOVE {from} to {to} returned {}", response.status());
 
