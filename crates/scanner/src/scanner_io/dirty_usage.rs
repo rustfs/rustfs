@@ -409,6 +409,7 @@ fn replay_decoded_dirty_usage_record(
                 Some(existing_id) => {
                     existing_id.first_generation = existing_id.first_generation.min(entry.generation);
                     existing_id.last_generation = existing_id.last_generation.max(effective_generation);
+                    existing_id.durable_replayed = existing_id.fully_identified;
                 }
                 None => {
                     producer_identities.insert(
@@ -916,6 +917,86 @@ mod scoped_dirty_usage_tests {
         assert!(!changed_evidence.durable_producer_identity);
         assert!(!changed_evidence.durable_dirty_producer_journal);
         assert!(!changed_evidence.restart_gap_absent);
+        clear_dirty_usage_buckets_for_tests();
+    }
+
+    #[test]
+    #[serial]
+    fn deferred_durable_replay_merges_live_mutations_and_fences_prior_cycle_ack() {
+        clear_dirty_usage_buckets_for_tests();
+        for producer in SegmentInvalidationProducerIdentity::REQUIRED_PRODUCTION {
+            record_dirty_usage_object_from_producer("shared", "live/object", producer);
+        }
+        record_dirty_usage_object_from_producer(
+            "scanned-live",
+            "only-live/object",
+            SegmentInvalidationProducerIdentity::PutObject,
+        );
+        let in_flight_cycle_generation = dirty_usage_generation();
+
+        let bytes = encode_durable_dirty_usage_producer_replay_record(vec![
+            ScannerDurableDirtyUsageReplayEntry {
+                bucket: "shared".to_string(),
+                generation: 1,
+                scope: ScannerDurableDirtyUsageReplayScope::TopLevelEntries {
+                    entries: BTreeSet::from(["replayed".to_string()]),
+                },
+                producers: BTreeSet::from([SegmentInvalidationProducerIdentity::PutObject]),
+            },
+            ScannerDurableDirtyUsageReplayEntry {
+                bucket: "persisted-only".to_string(),
+                generation: 1,
+                scope: ScannerDurableDirtyUsageReplayScope::TopLevelEntries {
+                    entries: BTreeSet::from(["cold".to_string()]),
+                },
+                producers: BTreeSet::from([SegmentInvalidationProducerIdentity::PutObject]),
+            },
+        ])
+        .expect("deferred replay record should encode");
+
+        replay_durable_dirty_usage_producer_record(&bytes).expect("deferred replay should merge cleanly");
+        assert_eq!(
+            dirty_usage_bucket_scopes_for_tests().get("shared"),
+            Some(&DirtyUsageBucketScope::TopLevelEntries(HashSet::from([
+                "live".to_string(),
+                "replayed".to_string(),
+            ])))
+        );
+
+        acknowledge_dirty_usage_generation(scanner_activity_epoch(), in_flight_cycle_generation)
+            .expect("in-flight cycle ack should succeed without dropping deferred replay buckets");
+        let remaining = dirty_usage_buckets_for_tests();
+        assert!(!remaining.contains_key("scanned-live"));
+        assert!(remaining.contains_key("shared"));
+        assert!(remaining.contains_key("persisted-only"));
+
+        let bucket = |name: &str| BucketInfo {
+            name: name.to_string(),
+            created: None,
+            deleted: None,
+            versioning: false,
+            object_locking: false,
+        };
+        let snapshot = snapshot_dirty_usage_buckets(&[bucket("shared"), bucket("persisted-only")], dirty_usage_generation());
+        let evidence = dirty_usage_producer_evidence(&snapshot);
+        assert!(evidence.producer_identity_coverage_complete);
+        assert!(evidence.durable_dirty_producer_journal);
+
+        // Fail-closed: an Unknown live mutation before replay must never regain durable authority.
+        clear_dirty_usage_buckets_for_tests();
+        record_dirty_usage_bucket("tainted");
+        let tainted_bytes = encode_durable_dirty_usage_producer_replay_record(vec![ScannerDurableDirtyUsageReplayEntry {
+            bucket: "tainted".to_string(),
+            generation: 1,
+            scope: ScannerDurableDirtyUsageReplayScope::WholeBucket,
+            producers: SegmentInvalidationProducerIdentity::REQUIRED_PRODUCTION.into_iter().collect(),
+        }])
+        .expect("tainted replay record should encode");
+        replay_durable_dirty_usage_producer_record(&tainted_bytes).expect("tainted replay should merge conservatively");
+        let tainted_snapshot = snapshot_dirty_usage_buckets(&[bucket("tainted")], dirty_usage_generation());
+        let tainted_evidence = dirty_usage_producer_evidence(&tainted_snapshot);
+        assert!(!tainted_evidence.producer_identity_coverage_complete);
+        assert!(!tainted_evidence.durable_dirty_producer_journal);
         clear_dirty_usage_buckets_for_tests();
     }
 
