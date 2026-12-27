@@ -153,7 +153,10 @@ use super::{
     tls_certificate::GetTlsCertificateV5Handler,
     upload_v5::{CreateUpload, DeleteUpload, GetUpload, WriteUpload},
     usage_v5::GetDataUsageV5Handler,
-    users_v5::{GetUserMfaV5Handler, GetUserV5Handler, ListUsersV5Handler, UserCredentialV5Handler, UserMutationV5Handler},
+    users_v5::{
+        GetUserMfaV5Handler, GetUserV5Handler, ListUsersV5Handler, ResetUserMfaV5Handler, UserCredentialV5Handler,
+        UserMutationV5Handler,
+    },
     vector_keys_v5::CheckVectorKeysV5Handler,
     vector_query_v5::QueryVectorsByKeyV5Handler,
 };
@@ -651,6 +654,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&UserMutationV5Handler::Disable),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/users/{user}/mfa", AdminOperation(&GetUserMfaV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/users/{user}:resetMfa",
+        AdminOperation(&ResetUserMfaV5Handler),
+    )?;
     router.insert(
         Method::GET,
         "/rustfs/admin/v5/serviceAccounts",
@@ -1648,6 +1656,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetUser",
         "CreateUser",
         "ResetUserSecret",
+        "ResetUserMfa",
         "EnableUser",
         "DisableUser",
         "DeleteUser",
@@ -2004,6 +2013,7 @@ fn local_methods(disabled: &[String]) -> Vec<&'static str> {
         })
         .filter(|name| *name != "UpdateStorageUnits" || !disabled.iter().any(|method| method == "GetStorageUnits"))
         .filter(|name| *name != "UpdateModuleSwitches" || !disabled.iter().any(|method| method == "GetModuleSwitches"))
+        .filter(|name| *name != "ResetUserMfa" || !disabled.iter().any(|method| method == "GetUserMfa"))
         .filter(|name| *name != "ForceUnlock" || !disabled.iter().any(|method| method == "ListLocks"))
         .filter(|name| {
             let required = match *name {
@@ -2323,6 +2333,7 @@ fn is_local_iam_write(method: &str) -> bool {
         method,
         "CreateUser"
             | "ResetUserSecret"
+            | "ResetUserMfa"
             | "EnableUser"
             | "DisableUser"
             | "DeleteUser"
@@ -2478,7 +2489,14 @@ mod tests {
 
     #[test]
     fn user_writes_require_local_locks_and_inactive_site_replication() {
-        for method in ["CreateUser", "ResetUserSecret", "EnableUser", "DisableUser", "DeleteUser"] {
+        for method in [
+            "CreateUser",
+            "ResetUserSecret",
+            "ResetUserMfa",
+            "EnableUser",
+            "DisableUser",
+            "DeleteUser",
+        ] {
             assert!(local_methods(&[]).contains(&method));
             assert!(!local_methods(&[method.to_owned()]).contains(&method));
             assert!(!cluster_methods(&[]).contains(&method));
@@ -2486,6 +2504,8 @@ mod tests {
             assert!(requires_inactive_site_replication(method));
         }
         assert!(!requires_inactive_site_replication("GetUser"));
+        assert!(!local_methods(&["GetUserMfa".into()]).contains(&"ResetUserMfa"));
+        assert!(local_methods(&["ResetUserMfa".into()]).contains(&"GetUserMfa"));
     }
 
     #[test]

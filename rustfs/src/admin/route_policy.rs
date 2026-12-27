@@ -312,6 +312,12 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     admin(HttpMethod::Delete, "/rustfs/admin/v5/users/{user}", DELETE_USER, RouteRiskLevel::High),
     admin(
         HttpMethod::Post,
+        "/rustfs/admin/v5/users/{user}:resetMfa",
+        ENABLE_USER,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
         "/rustfs/admin/v5/users/{user}:enable",
         ENABLE_USER,
         RouteRiskLevel::High,

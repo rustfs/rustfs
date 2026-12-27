@@ -1,7 +1,7 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-use super::admin_v5::v5_json;
+use super::admin_v5::{signed_json, v5_json};
 use super::admin_v5_users::{policy, request};
 use super::*;
 use crate::admin::storage_api::config::{read_admin_config, save_admin_config};
@@ -16,6 +16,17 @@ const PATH: &str = "/rustfs/admin/v5/users/info-allowed";
 const MFA: &str = "/rustfs/admin/v5/users/info-allowed/mfa";
 const RECORD: &str = "config/mfa/info-allowed/totp.json";
 const DETAIL: &str = "view=DETAIL";
+
+fn assert_mfa_projection(view: &serde_json::Value, enabled: bool) -> &str {
+    let etag = view["etag"].as_str().unwrap();
+    assert_eq!(etag.len(), 66);
+    let mut expected = json!({"name":"users/info-allowed/mfa","enabled":enabled,"etag":etag});
+    if enabled {
+        expected["activatedAt"] = json!("2026-01-02T01:00:00Z");
+    }
+    assert_eq!(view, &expected);
+    etag
+}
 
 #[test]
 #[serial_test::serial]
@@ -63,7 +74,8 @@ fn admin_v5_user_detail_checks_each_section_and_counts_only_owned_service_accoun
             .unwrap();
         let partial = v5_json(get(READER).await, StatusCode::OK);
         assert_eq!(partial["mfaStatus"]["state"], "AVAILABLE");
-        assert_eq!(partial["mfa"], json!({"name":"users/info-allowed/mfa","enabled":false}));
+        let mfa_revision = assert_mfa_projection(&partial["mfa"], false);
+        assert_ne!(mfa_revision, revision);
         for (status, field) in [
             ("keyStatus", "serviceAccountCount"),
             ("groupStatus", "groupNames"),
@@ -85,7 +97,7 @@ fn admin_v5_user_detail_checks_each_section_and_counts_only_owned_service_accoun
             full,
             json!({
                 "name":"users/info-allowed","accessKey":USER,"status":"ENABLED","etag":revision,
-                "mfaStatus":{"state":"AVAILABLE"},"mfa":{"name":"users/info-allowed/mfa","enabled":false},
+                "mfaStatus":{"state":"AVAILABLE"},"mfa":{"name":"users/info-allowed/mfa","enabled":false,"etag":mfa_revision},
                 "keyStatus":{"state":"AVAILABLE"},"serviceAccountCount":"1",
                 "groupStatus":{"state":"AVAILABLE"},"groupNames":["groups/private-team"],
                 "policyStatus":{"state":"AVAILABLE"},"policies":["policies/info-allowed"]
@@ -150,8 +162,8 @@ fn admin_v5_user_mfa_requires_get_user_and_reads_only_the_request_store() {
         }
         let bad = signed(MFA, "", "localhost:9001", READER, "wrong-secret", Signed::Header);
         v5_json(answer(edge.clone(), bad).await, StatusCode::UNAUTHORIZED);
-        let absent = json!({"name":"users/info-allowed/mfa","enabled":false});
-        assert_eq!(v5_json(get(READER, MFA, "").await, StatusCode::OK), absent);
+        let absent = v5_json(get(READER, MFA, "").await, StatusCode::OK);
+        let absent_etag = assert_mfa_projection(&absent, false);
 
         let now = OffsetDateTime::parse("2026-01-02T09:00:00+08:00", &Rfc3339).unwrap();
         let mut record = MfaRecord::new(USER, now);
@@ -162,11 +174,45 @@ fn admin_v5_user_mfa_requires_get_user_and_reads_only_the_request_store() {
         save_admin_config(env.ecstore.clone(), RECORD, data.clone()).await.unwrap();
         let (_peer_dir, _peer_store, peer_slot) = isolated_admin_peer().await;
         let peer = assemble_s3_stack(&config, None, assembly(peer_slot)).unwrap();
-        assert_eq!(v5_json(answer(peer, request(ROOT, MFA, "")).await, StatusCode::OK), absent);
-        let active = json!({"name":"users/info-allowed/mfa","enabled":true,"activatedAt":"2026-01-02T01:00:00Z"});
-        assert_eq!(v5_json(get(READER, MFA, "").await, StatusCode::OK), active);
+        let peer_absent = v5_json(answer(peer, request(ROOT, MFA, "")).await, StatusCode::OK);
+        assert_ne!(assert_mfa_projection(&peer_absent, false), absent_etag);
+        let active = v5_json(get(READER, MFA, "").await, StatusCode::OK);
+        assert_ne!(assert_mfa_projection(&active, true), absent_etag);
         assert_eq!(v5_json(get(READER, PATH, DETAIL).await, StatusCode::OK)["mfa"], active);
         assert!(read_admin_config(env.ecstore.clone(), RECORD).await.unwrap() == data);
+
+        let post = |actor, version: &str| {
+            let body = json!({"etag":version,"reason":"replacement device"});
+            answer(
+                edge.clone(),
+                signed_json("/rustfs/admin/v5/users/info-allowed:resetMfa", actor, &serde_json::to_vec(&body).unwrap()),
+            )
+        };
+        let observed = active["etag"].as_str().unwrap();
+        v5_json(post(READER, observed).await, StatusCode::FORBIDDEN);
+        iam.set_policy(
+            READER,
+            policy(json!([
+                {"Effect":"Allow","Action":"admin:EnableUser"},
+                {"Effect":"Deny","Action":"admin:EnableUser"}
+            ])),
+        )
+        .await
+        .unwrap();
+        v5_json(post(READER, observed).await, StatusCode::FORBIDDEN);
+        iam.set_policy(READER, policy(json!([{"Effect":"Allow","Action":"admin:EnableUser"}])))
+            .await
+            .unwrap();
+        v5_json(get(READER, MFA, "").await, StatusCode::FORBIDDEN);
+        let stale = v5_json(post(READER, absent_etag).await, StatusCode::CONFLICT);
+        assert_eq!(stale["error"]["details"][0]["reason"], "ETAG_MISMATCH");
+        assert!(read_admin_config(env.ecstore.clone(), RECORD).await.unwrap() == data);
+        assert_eq!(v5_json(post(READER, observed).await, StatusCode::OK), json!({}));
+        v5_json(post(READER, observed).await, StatusCode::CONFLICT);
+        iam.set_policy(READER, policy(json!([{"Effect":"Allow","Action":"admin:GetUser"}])))
+            .await
+            .unwrap();
+        assert_eq!(v5_json(get(READER, MFA, "").await, StatusCode::OK), absent);
 
         for damaged in [b"private-invalid-record".to_vec(), Vec::new()] {
             save_admin_config(env.ecstore.clone(), RECORD, damaged).await.unwrap();

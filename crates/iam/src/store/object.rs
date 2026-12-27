@@ -2522,6 +2522,90 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn reset_user_mfa_binds_both_generations_and_never_erases_a_later_enrollment() {
+        use crate::{
+            manager::IamCache,
+            mfa::{
+                MfaRecord, TotpSecret,
+                store::{EnrollmentRevision, admin_enrollment_with_revision, record_path},
+            },
+            sys::{IamSys, UserChange},
+        };
+        let (_temp, store) = plugin_delegation_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let id = "reset-mfa";
+        let api = store.api();
+        let user = iam
+            .prepare_user_creation(id, "test-fixture".into())
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        let absent = |owner, record| owner == user && record == EnrollmentRevision::Absent;
+        iam.reset_user_mfa_if_revision(id, absent).await.unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        let mut pending = MfaRecord::new(id, now);
+        pending.begin_enrollment(&TotpSecret::generate(), now);
+        let bytes = serde_json::to_vec(&pending).unwrap();
+        let path = record_path(id);
+        crate::save_iam_config(api.clone(), &path, bytes.clone()).await.unwrap();
+        let (summary, first) = admin_enrollment_with_revision(api.clone(), id).await.unwrap();
+        assert!(!summary.enabled);
+        assert!(matches!(first, Some(EnrollmentRevision::Stored(_))));
+        assert!(matches!(
+            iam.reset_user_mfa_if_revision(id, absent).await,
+            Err(Error::UserRevisionMismatch)
+        ));
+        // A legacy writer can replace a pending record without changing the
+        // visible state or a single serialized byte.
+        crate::save_iam_config(api.clone(), &path, bytes).await.unwrap();
+        let (again, second) = admin_enrollment_with_revision(api.clone(), id).await.unwrap();
+        assert_eq!(summary, again);
+        assert_ne!(first, second);
+        let same_record = |owner, record| owner == user && Some(record) == second;
+        assert!(matches!(
+            iam.reset_user_mfa_if_revision(id, |owner, record| owner == user && Some(record) == first)
+                .await,
+            Err(Error::UserRevisionMismatch)
+        ));
+        assert_eq!(admin_enrollment_with_revision(api.clone(), id).await.unwrap().1, second);
+        let (one, two) = tokio::join!(
+            iam.reset_user_mfa_if_revision(id, same_record),
+            iam.reset_user_mfa_if_revision(id, same_record)
+        );
+        assert!(matches!(
+            (one, two),
+            (Ok(()), Err(Error::UserRevisionMismatch)) | (Err(Error::UserRevisionMismatch), Ok(()))
+        ));
+        assert!(matches!(
+            admin_enrollment_with_revision(api.clone(), id).await.unwrap().1,
+            Some(EnrollmentRevision::Absent)
+        ));
+        iam.prepare_user_change(id, UserChange::Delete, |revision| revision == user)
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        let replacement = iam
+            .prepare_user_creation(id, "test-fixture".into())
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        assert_ne!(replacement, user);
+        let cold = IamSys::new(IamCache::new(store).await.unwrap());
+        assert!(matches!(
+            cold.reset_user_mfa_if_revision(id, absent).await,
+            Err(Error::UserRevisionMismatch)
+        ));
+        assert_eq!(cold.user_status_with_revision(id).await.unwrap().1, Some(replacement));
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn user_status_revision_preserves_children_assignments_and_sts_generation() {
         use crate::{
             manager::IamCache,

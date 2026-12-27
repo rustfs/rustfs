@@ -726,6 +726,20 @@
         }
       }
     },
+    "/users/{user}:resetMfa": {
+      "post": {
+        "operationId": "ResetUserMfa",
+        "description": "Clear another local user's MFA, including a pending enrollment or lockout, with admin:EnableUser. Requires GetUserMfa support, a single server with namespace locks and inactive site replication. The root user, caller, session parent and reserved identities are excluded. A stale user or MFA generation returns 409 ETAG_MISMATCH. Audited by actor, target and outcome. Never retry automatically.",
+        "parameters": [
+          {"name": "user", "in": "path", "required": true, "description": "Encode the original ID once as a single UTF-8 path segment (at most 255 bytes after decoding).", "schema": {"type": "string", "minLength": 1}}
+        ],
+        "requestBody": {"required": true, "description": "Signed JSON up to 16 KiB.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ResetUserMfaRequest"}}}},
+        "responses": {
+          "200": {"description": "The observed enrollment has been cleared or was already absent.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Empty"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/users/{user}:enable": {
       "post": {
         "operationId": "EnableUser",
@@ -10492,6 +10506,15 @@
           "etag": {"type": "string", "pattern": "^\"[0-9a-fA-F]{64}\"$"}
         }
       },
+      "ResetUserMfaRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["etag", "reason"],
+        "properties": {
+          "etag": {"type": "string", "pattern": "^\"[0-9a-fA-F]{64}\"$", "description": "Use UserMfa.etag, not the user profile etag."},
+          "reason": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "\\S", "description": "Non-blank reason up to 512 UTF-8 bytes, without control characters. Never include credentials."}
+        }
+      },
       "PasswordChange": {
         "type": "object",
         "additionalProperties": false,
@@ -11301,10 +11324,11 @@
       },
       "UserMfa": {
         "type": "object",
-        "description": "The MFA enrollment state only. No factors, recovery data or write revision.",
+        "description": "MFA state without factors or recovery data. The optional etag binds both the local user and enrollment generations, including pending enrollment. An unversioned legacy record is read-only.",
         "required": ["name", "enabled"],
         "properties": {
           "name": {"type": "string", "pattern": "^users/[^/]+/mfa$"},
+          "etag": {"type": "string", "pattern": "^\"[0-9a-f]{64}\"$"},
           "enabled": {"type": "boolean"},
           "activatedAt": {"type": "string", "format": "date-time"}
         }

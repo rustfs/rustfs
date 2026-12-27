@@ -68,7 +68,7 @@ type IamObjectOptions = <IamStore as crate::storage_api::object_store::ObjectOpe
 const MAX_WRITE_ATTEMPTS: usize = 5;
 
 /// Path of the record for `access_key`.
-fn record_path(access_key: &str) -> String {
+pub(crate) fn record_path(access_key: &str) -> String {
     format!("{IAM_CONFIG_ROOT_PREFIX}/mfa/{access_key}/totp.json")
 }
 
@@ -113,6 +113,14 @@ fn decode_record(plain: &[u8], invalid: impl FnOnce(serde_json::Error) -> Error)
 // Bound the entire stored object, including the encryption envelope.
 const MAX_ADMIN_MFA_RECORD_BYTES: usize = 64 * 1024;
 
+/// Physical record version for conditional administrative reset. An absent
+/// record and a pending enrollment both report disabled, but are distinct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnrollmentRevision {
+    Absent,
+    Stored([u8; 16]),
+}
+
 /// A read-only administrative projection, without any factor or recovery data.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct AdminEnrollment {
@@ -142,13 +150,26 @@ pub(crate) async fn blocks_user_deletion(api: Arc<IamStore>, access_key: &str) -
 /// Fails for invalid identity segments, unreadable records and identity mismatches.
 /// Only a missing object is equivalent to an identity that never enrolled.
 pub async fn admin_enrollment(api: Arc<IamStore>, access_key: &str) -> Result<AdminEnrollment> {
-    let Some(record) = read_enrollment(api, access_key).await? else {
-        return Ok(AdminEnrollment::default());
-    };
-    Ok(AdminEnrollment {
-        enabled: record.is_enabled(),
-        activated_at: record.activated_at,
-    })
+    Ok(admin_enrollment_with_revision(api, access_key).await?.0)
+}
+
+/// Project a record and its physical revision from the same read. A legacy
+/// object without a usable generation is readable but not editable.
+///
+/// # Errors
+/// Returns the same errors as [`admin_enrollment`].
+pub async fn admin_enrollment_with_revision(
+    api: Arc<IamStore>,
+    access_key: &str,
+) -> Result<(AdminEnrollment, Option<EnrollmentRevision>)> {
+    let (record, revision) = read_enrollment_with_opts(api, access_key, &IamObjectOptions::default()).await?;
+    let enrollment = record
+        .map(|record| AdminEnrollment {
+            enabled: record.is_enabled(),
+            activated_at: record.activated_at,
+        })
+        .unwrap_or_default();
+    Ok((enrollment, revision))
 }
 
 /// Read a self-service summary for the authenticated account. Use
@@ -170,6 +191,16 @@ pub async fn account_enrollment(api: Arc<IamStore>, access_key: &str) -> Result<
 }
 
 async fn read_enrollment(api: Arc<IamStore>, access_key: &str) -> Result<Option<MfaRecord>> {
+    Ok(read_enrollment_with_opts(api, access_key, &IamObjectOptions::default())
+        .await?
+        .0)
+}
+
+pub(crate) async fn read_enrollment_with_opts(
+    api: Arc<IamStore>,
+    access_key: &str,
+    opts: &IamObjectOptions,
+) -> Result<(Option<MfaRecord>, Option<EnrollmentRevision>)> {
     if matches!(access_key, "" | "." | "..")
         || access_key.trim() != access_key
         || access_key.contains(['/', '\\'])
@@ -177,11 +208,9 @@ async fn read_enrollment(api: Arc<IamStore>, access_key: &str) -> Result<Option<
     {
         return Err(Error::InvalidArgument);
     }
-    let opts = IamObjectOptions {
-        suppress_read_repair: true,
-        ..Default::default()
-    };
-    let data = match read_config_limited_preserve_empty_with_metadata_opts(
+    let mut opts = opts.clone();
+    opts.suppress_read_repair = true;
+    let (data, info) = match read_config_limited_preserve_empty_with_metadata_opts(
         api,
         &record_path(access_key),
         &opts,
@@ -189,9 +218,9 @@ async fn read_enrollment(api: Arc<IamStore>, access_key: &str) -> Result<Option<
     )
     .await
     {
-        Ok((data, _)) if !data.is_empty() => data,
+        Ok((data, info)) if !data.is_empty() => (data, info),
         Ok(_) => return Err(Error::other("empty MFA record")),
-        Err(IamStorageError::ConfigNotFound) => return Ok(None),
+        Err(IamStorageError::ConfigNotFound) => return Ok((None, Some(EnrollmentRevision::Absent))),
         Err(err) => return Err(err.into()),
     };
     let plain = decrypt_mfa_summary_blob(&data)?;
@@ -208,7 +237,11 @@ async fn read_enrollment(api: Arc<IamStore>, access_key: &str) -> Result<Option<
     {
         return Err(Error::other("inconsistent MFA record"));
     }
-    Ok(Some(record))
+    let revision = info
+        .data_dir
+        .filter(|id| !id.is_nil())
+        .map(|id| EnrollmentRevision::Stored(id.into_bytes()));
+    Ok((Some(record), revision))
 }
 
 /// Load the record for `access_key`, or a fresh one if none exists.

@@ -132,6 +132,39 @@ impl UserEdit {
         }
     }
 
+    pub(crate) async fn reset_mfa(
+        &self,
+        name: &str,
+        matches: impl FnOnce([u8; 16], crate::mfa::store::EnrollmentRevision) -> bool + Send,
+    ) -> Result<()> {
+        use crate::mfa::store::{EnrollmentRevision, read_enrollment_with_opts, record_path};
+        // Keep the identity locked while acquiring the exact MFA object used
+        // by enrollment, verification and the original administrative delete.
+        let (_, user_revision) = self.current(name).await?;
+        let path = record_path(name);
+        let lock = self.api.new_ns_lock(ObjectStore::BUCKET_NAME, &path).await?;
+        let guard = WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
+            .await
+            .map_err(Error::other)?;
+        let mut opts = self.options()?;
+        opts.add_write_commit_guard(&guard);
+        let (_, revision) = read_enrollment_with_opts(self.api.clone(), name, &opts).await?;
+        let revision = revision.ok_or_else(|| Error::other("missing MFA record generation"))?;
+        if self.guard.is_lock_lost() || guard.is_lock_lost() {
+            return Err(Error::other("MFA reset lock lost"));
+        }
+        if !matches(user_revision, revision) {
+            return Err(Error::UserRevisionMismatch);
+        }
+        if revision == EnrollmentRevision::Absent {
+            return Ok(());
+        }
+        opts.delete_prefix = true;
+        opts.delete_prefix_object = true;
+        self.api.delete_object(ObjectStore::BUCKET_NAME, &path, opts).await?;
+        Ok(())
+    }
+
     pub(crate) async fn delete(&self) -> Result<()> {
         let mut opts = self.options()?;
         opts.delete_prefix = true;

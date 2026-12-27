@@ -215,6 +215,22 @@ impl IamSys<ObjectStore> {
         Ok((status, revision))
     }
 
+    /// Reset exactly the observed user's MFA record. The caller must pin a
+    /// standalone server with site replication inactive.
+    ///
+    /// # Errors
+    /// Refuses unknown, protected, stale or unversioned targets.
+    pub async fn reset_user_mfa_if_revision(
+        &self,
+        name: &str,
+        matches: impl FnOnce([u8; 16], crate::mfa::store::EnrollmentRevision) -> bool + Send,
+    ) -> Result<()> {
+        validate_target(name)?;
+        let _parent = self.store.cache.parent_mutation_lock(name).lock_owned().await;
+        let edit = self.store.api.lock_user(name).await?;
+        edit.reset_mfa(name, matches).await
+    }
+
     /// Prepare under the legacy parent lock, then take the child-account and
     /// policy gates for deletion before locking the exact user object. Called
     /// with a standalone deployment's topology and site lifecycle pinned.

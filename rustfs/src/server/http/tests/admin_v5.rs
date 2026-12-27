@@ -1274,6 +1274,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         let iam_methods = [
             "CreateUser",
             "ResetUserSecret",
+            "ResetUserMfa",
             "EnableUser",
             "DisableUser",
             "DeleteUser",

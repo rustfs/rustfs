@@ -6,9 +6,11 @@
 
 mod credentials;
 mod mutations;
+mod reset_mfa;
 use super::admin_v5::can_write_local_settings;
 pub(super) use credentials::UserCredentialV5Handler;
 pub(super) use mutations::UserMutationV5Handler;
+pub(super) use reset_mfa::ResetUserMfaV5Handler;
 
 use super::iam_directory_v5::{self, DirectoryRequest, UserView};
 use super::pagination_v5::valid_id;
@@ -19,7 +21,7 @@ use futures::{StreamExt as _, stream};
 use http::StatusCode;
 use matchit::Params;
 use rustfs_iam::error::Error as IamError;
-use rustfs_iam::mfa::store::admin_enrollment;
+use rustfs_iam::mfa::store::admin_enrollment_with_revision;
 use rustfs_iam::store::object::ObjectStore;
 use rustfs_iam::sys::IamSys;
 use rustfs_madmin::{AccountStatus, UserInfo};
@@ -117,6 +119,8 @@ impl Operation for ListUsersV5Handler {
 #[serde(rename_all = "camelCase")]
 struct UserMfa {
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
     enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     activated_at: Option<String>,
@@ -171,9 +175,27 @@ async fn user_info(directory: &DirectoryRequest<'_>, id: &str) -> S3Result<UserI
 }
 
 async fn user_mfa(directory: &DirectoryRequest<'_>, id: &str) -> S3Result<UserMfa> {
-    let enrollment = admin_enrollment(directory.context()?.object_store(), id)
+    let context = directory.context()?;
+    let store = context.object_store();
+    // Capture the identity first. Replacing the account while its enrollment
+    // is being read must invalidate this token, even with identical factors.
+    let user_revision = if can_write_local_settings(&store) && !directory.disabled("ResetUserMfa") {
+        context
+            .iam()
+            .handle()
+            .user_status_with_revision(id)
+            .await
+            .ok()
+            .and_then(|(_, revision)| revision)
+    } else {
+        None
+    };
+    let (enrollment, revision) = admin_enrollment_with_revision(store.clone(), id)
         .await
         .map_err(|_| s3_error!(ServiceUnavailable))?;
+    let etag = user_revision
+        .zip(revision)
+        .map(|(user, mfa)| reset_mfa::etag(store.id, id, user, mfa));
     let activated_at = enrollment
         .activated_at
         .map(|time| {
@@ -184,6 +206,7 @@ async fn user_mfa(directory: &DirectoryRequest<'_>, id: &str) -> S3Result<UserMf
         .transpose()?;
     Ok(UserMfa {
         name: format!("users/{id}/mfa"),
+        etag,
         enabled: enrollment.enabled,
         activated_at,
     })

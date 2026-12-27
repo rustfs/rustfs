@@ -209,6 +209,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/users"),
         admin_route(Method::POST, "/v5/users"),
         admin_route_sample(Method::POST, "/v5/users/{user}:resetSecret", "/v5/users/example:resetSecret"),
+        admin_route_sample(Method::POST, "/v5/users/{user}:resetMfa", "/v5/users/example:resetMfa"),
         admin_route_sample(Method::GET, "/v5/users/{user}", "/v5/users/example"),
         admin_route_sample(Method::DELETE, "/v5/users/{user}", "/v5/users/example"),
         admin_route_sample(Method::POST, "/v5/users/{user}:enable", "/v5/users/example:enable"),
