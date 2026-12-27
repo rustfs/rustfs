@@ -9,6 +9,8 @@ use futures_util::{StreamExt, stream};
 use rustfs_heal::heal::mrf_queue::management::MrfLifecycleSummary;
 use uuid::Uuid;
 
+pub(in crate::admin::handlers) mod responsibilities_v5;
+
 const ROOT: &str = "/v4/heal/mrf/cluster";
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const SUMMARY_NODE_BUDGET: usize = 32;
@@ -467,6 +469,9 @@ fn valid_reply(operation: &MrfOperation, reply: &MrfReply) -> bool {
         (_, MrfReply::Error { .. }) => true,
         (MrfOperation::Summary {}, MrfReply::Summary { summary }) => summary.contract_version == 1,
         (MrfOperation::List { cursor, limit }, MrfReply::List { snapshot, .. }) => valid_page(snapshot, *cursor, *limit),
+        (MrfOperation::ListRevisions { cursor, limit, parked }, MrfReply::Revisions { page }) => {
+            responsibilities_v5::valid_page(page, *cursor, *limit, *parked)
+        }
         (MrfOperation::ListActive { cursor, limit }, MrfReply::List { snapshot, .. }) => {
             valid_page(snapshot, *cursor, *limit) && snapshot.responsibilities.iter().all(|row| row.status == "active")
         }
@@ -1368,6 +1373,33 @@ mod tests {
                     .await
                     .expect_err("ServerInfo does not authorize Heal");
                 assert_eq!(error.code(), &S3ErrorCode::AccessDenied, "route: {suffix}");
+            }
+            use responsibilities_v5::*;
+            let handlers: [(Method, &dyn Operation); 9] = [
+                (Method::GET, &ListHealResponsibilitiesV5Handler),
+                (Method::GET, &ListNodeHealResponsibilitiesV5Handler),
+                (Method::GET, &GetNodeHealResponsibilityV5Handler),
+                (Method::POST, &RefreshHealResponsibilityV5Handler),
+                (Method::POST, &RefreshNodeHealResponsibilityV5Handler),
+                (Method::POST, &RecheckHealResponsibilityV5Handler),
+                (Method::POST, &RecheckNodeHealResponsibilityV5Handler),
+                (Method::POST, &AcceptHealUnverifiedRiskV5Handler),
+                (Method::POST, &AcceptNodeHealUnverifiedRiskV5Handler),
+            ];
+            for (method, handler) in handlers {
+                let path = "/rustfs/admin/v5/healResponsibilities";
+                let denied = TestRequest::new(method.clone(), path)
+                    .credentials("mrf-observer", "mrf-test-user-secret", None)
+                    .body("reject before inspecting the request")
+                    .build();
+                let error = handler
+                    .call(denied, Params::new())
+                    .await
+                    .expect_err("ServerInfo alone is insufficient for MRF");
+                assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+                let missing = TestRequest::new(method, path).build();
+                let error = handler.call(missing, Params::new()).await.expect_err("missing credentials");
+                assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
             }
             let authorized = TestRequest::new(Method::GET, ROOT)
                 .credentials("mrf-operator", "mrf-test-user-secret", None)

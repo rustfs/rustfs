@@ -256,6 +256,13 @@ enum MrfLifecycleCommand {
         response: tokio::sync::oneshot::Sender<Result<MrfLegacyResponsibilitySnapshot, MrfLifecycleControlError>>,
         _permit: tokio::sync::OwnedSemaphorePermit,
     },
+    ListRevisions {
+        after: Option<Uuid>,
+        limit: usize,
+        parked: bool,
+        response: tokio::sync::oneshot::Sender<Result<management::MrfRevisionPage, MrfLifecycleControlError>>,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    },
     Diagnostics {
         id: Uuid,
         response: tokio::sync::oneshot::Sender<Result<management::DiagnosticsSnapshot, MrfLifecycleControlError>>,
@@ -2142,6 +2149,18 @@ impl MrfRuntime {
             } => {
                 if !response.is_closed() {
                     let _ = response.send(self.list_unverified_legacy(after, limit));
+                }
+                return;
+            }
+            MrfLifecycleCommand::ListRevisions {
+                after,
+                limit,
+                parked,
+                response,
+                _permit,
+            } => {
+                if !response.is_closed() {
+                    let _ = response.send(management::revision_page(self, after, limit, parked));
                 }
                 return;
             }
@@ -4100,6 +4119,9 @@ async fn finalize_mrf_consumer(
             MrfLifecycleCommand::BlockDeleteGenerationConflict { .. }
             | MrfLifecycleCommand::BlockDeleteLegacyAmbiguous { .. } => {}
             MrfLifecycleCommand::Get { response, .. } => {
+                let _ = response.send(Err(MrfLifecycleControlError::Unavailable));
+            }
+            MrfLifecycleCommand::ListRevisions { response, .. } => {
                 let _ = response.send(Err(MrfLifecycleControlError::Unavailable));
             }
             MrfLifecycleCommand::List { response, .. } | MrfLifecycleCommand::ListActive { response, .. } => {
