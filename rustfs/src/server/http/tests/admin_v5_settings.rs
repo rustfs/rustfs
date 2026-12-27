@@ -1148,12 +1148,15 @@ fn admin_v5_replication_sections_are_independent_and_target_cursor_stays_bucket_
         const PATH: &str = "/rustfs/admin/v5/buckets/settings-test/replication";
         const TARGETS: &str = "/rustfs/admin/v5/buckets/settings-test/replicationTargets";
         const OTHER: &str = "/rustfs/admin/v5/buckets/settings-other/replicationTargets";
+        const CROSS: &str = "/rustfs/admin/v5/buckets/-/replicationTargets";
+        const CROSS_READER: &str = "info-allowed";
         const LIST_ONLY: &str = "info-unrelated";
         const ALL: &str = "storage-allowed";
         let (env, slot, _legacy) = admin_fixture().await;
         metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
         env.make_bucket(BUCKET, false).await;
         env.make_bucket("settings-other", false).await;
+        env.make_bucket("settings-hidden", false).await;
         let iam = slot.installed_app_context().unwrap().iam().handle();
         let read_rule = json!({
             "Effect":"Allow", "Action":"s3:GetReplicationConfiguration", "Resource":"arn:aws:s3:::settings-test"
@@ -1165,6 +1168,13 @@ fn admin_v5_replication_sections_are_independent_and_target_cursor_stays_bucket_
             (READER, json!([read_rule])),
             (LIST_ONLY, json!([read_targets])),
             (ALL, json!([read_rule, read_targets])),
+            (
+                CROSS_READER,
+                json!([
+                    {"Effect":"Allow","Action":"admin:GetBucketTarget","Resource":"*"},
+                    {"Effect":"Deny","Action":"admin:GetBucketTarget","Resource":"arn:aws:s3:::settings-hidden"}
+                ]),
+            ),
         ] {
             iam.set_policy(key, super::admin_v5_users::policy(statements)).await.unwrap();
             iam.policy_db_set(key, UserType::Reg, false, key).await.unwrap();
@@ -1193,6 +1203,21 @@ fn admin_v5_replication_sections_are_independent_and_target_cursor_stays_bucket_
             .update_bucket_metadata_config(BUCKET, BUCKET_TARGETS_FILE, serde_json::to_vec(&targets).unwrap())
             .await
             .unwrap();
+        for bucket in ["settings-other", "settings-hidden"] {
+            let shared = BucketTargets {
+                targets: [0, 50]
+                    .into_iter()
+                    .map(|index| BucketTarget {
+                        source_bucket: bucket.to_owned(),
+                        ..targets.targets[index].clone()
+                    })
+                    .collect(),
+            };
+            env.ecstore
+                .update_bucket_metadata_config(bucket, BUCKET_TARGETS_FILE, serde_json::to_vec(&shared).unwrap())
+                .await
+                .unwrap();
+        }
         let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
         config.console_enable = true;
         let edge = assemble_s3_stack(&config, None, assembly(slot.clone())).unwrap();
@@ -1227,6 +1252,67 @@ fn admin_v5_replication_sections_are_independent_and_target_cursor_stays_bucket_
         assert!(continuation.get("nextPageToken").is_none());
         v5_json(get(ALL, TARGETS, &query).await, StatusCode::BAD_REQUEST);
         v5_json(get(ROOT, OTHER, &query).await, StatusCode::BAD_REQUEST);
+        let wrong_scope = v5_json(get(ROOT, CROSS, &query).await, StatusCode::BAD_REQUEST);
+        assert_eq!(wrong_scope["error"]["details"][0]["reason"], "INVALID_PAGE_TOKEN");
+        v5_json(get(LIST_ONLY, CROSS, "").await, StatusCode::FORBIDDEN);
+
+        // The denied bucket sorts first. It must not consume a page or shadow an identical ARN.
+        fn names(page: &serde_json::Value) -> Vec<&str> {
+            page["replicationTargets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["name"].as_str().unwrap())
+                .collect()
+        }
+        let other_zero = "buckets/settings-other/replicationTargets/arn:rustfs:replication::00:destination";
+        let other_last = "buckets/settings-other/replicationTargets/arn:rustfs:replication::50:destination";
+        let test_zero = "buckets/settings-test/replicationTargets/arn:rustfs:replication::00:destination";
+        let first = v5_json(get(CROSS_READER, CROSS, "pageSize=2").await, StatusCode::OK);
+        assert_eq!(names(&first), [other_zero, other_last]);
+        let next = format!("pageToken={}&pageSize=1", first["nextPageToken"].as_str().unwrap());
+        let second = v5_json(get(CROSS_READER, CROSS, &next).await, StatusCode::OK);
+        assert_eq!(names(&second), [test_zero]);
+        let within = format!("pageToken={}&pageSize=50", second["nextPageToken"].as_str().unwrap());
+        let tail = v5_json(get(CROSS_READER, CROSS, &within).await, StatusCode::OK);
+        assert_eq!(names(&tail).len(), 50);
+        assert_eq!(tail["replicationTargets"][0]["arn"], targets.targets[1].arn);
+        assert_eq!(tail["replicationTargets"][49]["arn"], targets.targets[50].arn);
+        assert!(tail.get("nextPageToken").is_none());
+        for path in [OTHER, TARGETS] {
+            let wrong_scope = v5_json(get(CROSS_READER, path, &next).await, StatusCode::BAD_REQUEST);
+            assert_eq!(wrong_scope["error"]["details"][0]["reason"], "INVALID_PAGE_TOKEN");
+        }
+
+        let exact = "filter=name%20%3D%20%22buckets%2Fsettings-other%2FreplicationTargets%2Farn%3Arustfs%3Areplication%3A%3A00%3Adestination%22";
+        let filtered = v5_json(get(CROSS_READER, CROSS, exact).await, StatusCode::OK);
+        assert_eq!(names(&filtered), [other_zero]);
+        let denied = v5_json(
+            get(CROSS_READER, CROSS, &exact.replace("settings-other", "settings-hidden")).await,
+            StatusCode::OK,
+        );
+        assert!(names(&denied).is_empty());
+        let contains = "filter=name%20%3A%20%22replication%3A%3A00%3Adestination%22";
+        let filtered = v5_json(get(CROSS_READER, CROSS, contains).await, StatusCode::OK);
+        assert_eq!(names(&filtered), [other_zero, test_zero]);
+        assert!(filtered.get("nextPageToken").is_none());
+
+        let revoked = super::admin_v5_users::policy(json!([
+            {"Effect":"Allow","Action":"admin:GetBucketTarget","Resource":"*"},
+            {"Effect":"Deny","Action":"admin:GetBucketTarget","Resource":["arn:aws:s3:::settings-hidden","arn:aws:s3:::settings-test"]}
+        ]));
+        iam.set_policy(CROSS_READER, revoked).await.unwrap();
+        let stale = v5_json(get(CROSS_READER, CROSS, &next).await, StatusCode::BAD_REQUEST);
+        assert_eq!(stale["error"]["details"][0]["reason"], "INVALID_PAGE_TOKEN");
+        let remaining = v5_json(get(CROSS_READER, CROSS, "").await, StatusCode::OK);
+        assert_eq!(names(&remaining), [other_zero, other_last]);
+        assert!(remaining.get("nextPageToken").is_none());
+
+        iam.set_policy(CROSS_READER, super::admin_v5_users::policy(json!([read_targets])))
+            .await
+            .unwrap();
+        v5_json(get(CROSS_READER, CROSS, &next).await, StatusCode::FORBIDDEN);
+        v5_json(get(CROSS_READER, TARGETS, "pageSize=1").await, StatusCode::OK);
 
         config.admin_v5_disabled_methods = vec!["ListReplicationTargets".into()];
         let reduced = assemble_s3_stack(&config, None, assembly(slot.clone())).unwrap();
