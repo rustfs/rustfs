@@ -242,6 +242,20 @@ async fn set_default(
     result
 }
 
+fn assignment_failure(error: &KmsError) -> Value {
+    // The key already exists. This is an embedded RpcStatus, not the HTTP
+    // status of the successful creation request.
+    let code = match error {
+        KmsError::InvalidOperation { .. } => tonic::Code::Aborted,
+        _ => tonic::Code::FailedPrecondition,
+    };
+    json!({"state":"FAILED","error":{
+        "code":code as i32,
+        "message":"The key was created. Verify the default before assigning it again.",
+        "details":[]
+    }})
+}
+
 async fn execute(
     guard: &mut KmsAdminWriteGuard<'_>,
     change: Change,
@@ -258,9 +272,7 @@ async fn execute(
             if let Some(write) = write {
                 result["defaultAssignment"] = match set_default(guard, write, &response.key_id, audit).await {
                     Ok(revision) => json!({"state":"APPLIED","configEtag":etag(revision)}),
-                    Err(_) => {
-                        json!({"state":"FAILED","error":{"code":412,"message":"The key was created. Verify the default before assigning it again.","details":[]}})
-                    }
+                    Err(error) => assignment_failure(&error),
                 };
             }
             Ok(result)
@@ -426,6 +438,23 @@ mod tests {
         let plain = Change::Create(CreateKeyRequest::default(), None);
         assert!(plain.preflight(Some(&KmsBackend::Aws), rev).is_ok());
         assert!(plain.expected().is_none());
+    }
+
+    #[test]
+    fn partial_success_uses_a_redacted_rpc_status_for_the_default_assignment() {
+        for (error, code) in [
+            (KmsError::backend_error("provider detail"), 9),
+            (KmsError::invalid_operation("concurrent update"), 10),
+        ] {
+            assert_eq!(
+                assignment_failure(&error),
+                json!({"state":"FAILED","error":{
+                    "code":code,
+                    "message":"The key was created. Verify the default before assigning it again.",
+                    "details":[]
+                }})
+            );
+        }
     }
 
     #[test]
