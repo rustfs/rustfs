@@ -129,9 +129,8 @@ fn config(row: &BucketMetadata) -> S3Result<Option<OnDemandMigrationConfig>> {
         .transpose()
 }
 
-async fn authorize(req: &AdminRequest) -> S3Result<[u8; 32]> {
-    let cred = authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::SetBucketOnDemandMigrationAction)])
-        .await?;
+async fn authorize(req: &AdminRequest, bucket: &str) -> S3Result<[u8; 32]> {
+    let cred = authorize_migration(req, AdminAction::SetBucketOnDemandMigrationAction, bucket).await?;
     Ok(credential_digest(&cred))
 }
 
@@ -173,7 +172,7 @@ impl Attempt {
             owner,
             retain,
         } = self;
-        if guard.is_lock_lost() || authorize(&req).await? != owner {
+        if guard.is_lock_lost() || authorize(&req, &bucket).await? != owner {
             return Err(unavailable());
         }
         let snapshot = BucketSettingsSnapshot::read(store.clone(), &bucket)
@@ -230,7 +229,7 @@ impl Attempt {
                     .and_then(|state| state.filter_incarnation(row.bucket_incarnation_id))
                     .filter(|state| state.config() == &config && state.client().is_ok())
                     .ok_or_else(unavailable)?;
-                if authorize(&req).await? != owner {
+                if authorize(&req, &bucket).await? != owner {
                     return Err(s3_error!(AccessDenied));
                 }
                 let run_id = Uuid::new_v4();
@@ -257,7 +256,7 @@ impl Attempt {
         // Never hold a lease across a remote source probe. Recheck authority,
         // identity, target constraints and the exact revision before committing.
         let _lease = runner.admit_change(&bucket).await.map_err(job_error)?;
-        if authorize(&req).await? != owner {
+        if authorize(&req, &bucket).await? != owner {
             return Err(s3_error!(AccessDenied));
         }
         let current = BucketSettingsSnapshot::read(store.clone(), &bucket)
@@ -325,8 +324,8 @@ impl Attempt {
 }
 
 async fn submit(mut req: AdminRequest, params: Params<'_, '_>, method: Mutation) -> S3Result<AdminResponse> {
-    let owner = authorize(&req).await?;
     let bucket = bucket_from_params(&params)?;
+    let owner = authorize(&req, &bucket).await?;
     check_valid_bucket_name_strict(&bucket).map_err(|_| s3_error!(InvalidBucketName))?;
     if BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket) {
         return Err(s3_error!(NoSuchBucket));

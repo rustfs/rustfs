@@ -398,15 +398,14 @@ fn bucket_from_params(params: &Params<'_, '_>) -> S3Result<String> {
     Ok(bucket)
 }
 
+fn authorize_migration<'a>(req: &'a AdminRequest, action: AdminAction, bucket: &'a str) -> BoxFuture<'a, S3Result<Credentials>> {
+    authorize_admin_envelope_with_scope(req.envelope(), vec![Action::AdminAction(action)], AdminResourceScope::bucket(bucket))
+}
+
 /// Authorize with `action` scoped to `bucket` and confirm the bucket exists (404 otherwise).
 fn authorize_for_bucket<'a>(req: &'a AdminRequest, action: AdminAction, bucket: &'a str) -> BoxFuture<'a, S3Result<Credentials>> {
     Box::pin(async move {
-        let cred = authorize_admin_envelope_with_scope(
-            req.envelope(),
-            vec![Action::AdminAction(action)],
-            AdminResourceScope::bucket(bucket),
-        )
-        .await?;
+        let cred = authorize_migration(req, action, bucket).await?;
 
         let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(admin_s3_error(S3ErrorCode::InternalError, "object store is not initialized"));
@@ -998,9 +997,7 @@ impl Operation for CancelBucketBackfillV5Handler {
         use rustfs_s3_types::s3_error;
 
         let bucket = bucket_from_params(&params)?;
-        let credential =
-            authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::SetBucketOnDemandMigrationAction)])
-                .await?;
+        let credential = authorize_migration(&req, AdminAction::SetBucketOnDemandMigrationAction, &bucket).await?;
         let CancelBucketBackfillRequest { run_id, request_id } = super::admin_v5::read_json_body(&mut req).await?;
         if run_id.is_nil() {
             return Err(s3_error!(InvalidArgument, "runId must identify a backfill run"));
@@ -1142,8 +1139,7 @@ impl Operation for BucketMigrationRead {
             MigrationStatusView::Basic
         };
         let bucket = bucket_from_params(&params)?;
-        authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::GetBucketOnDemandMigrationAction)])
-            .await?;
+        authorize_migration(&req, AdminAction::GetBucketOnDemandMigrationAction, &bucket).await?;
         let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let snapshot = BucketSettingsSnapshot::read(store, &bucket)
             .await
@@ -2195,6 +2191,41 @@ mod store_tests {
                     (SCOPED_READER_ACCESS_KEY, SCOPED_READER_SECRET_KEY),
                     (DENY_READER_ACCESS_KEY, DENY_READER_SECRET_KEY),
                 ] {
+                    let response = BucketMigrationRead::Config
+                        .call(
+                            admin_request(
+                                Method::GET,
+                                format!("/rustfs/admin/v5/buckets/{BUCKET}/migration"),
+                                Vec::new(),
+                                caller,
+                                secret,
+                            ),
+                            bucket_params(&router),
+                        )
+                        .await
+                        .expect("v5 must honor a grant on the selected bucket");
+                    assert_eq!(response.into_parts().0, StatusCode::OK);
+                    let cases: [(&dyn Operation, Method, &str); 7] = [
+                        (&BucketMigrationRead::Config, Method::GET, "migration"),
+                        (&BucketMigrationRead::Status, Method::GET, "migrationStatus"),
+                        (&BucketMigrationRead::Backfill, Method::GET, "backfill"),
+                        (&UpdateBucketMigrationV5Handler, Method::PATCH, "migration?updateMask=enabled"),
+                        (&ResetBucketMigrationV5Handler, Method::POST, "migration:reset"),
+                        (&StartBucketBackfillV5Handler, Method::POST, "backfill:start"),
+                        (&CancelBucketBackfillV5Handler, Method::POST, "backfill:cancel"),
+                    ];
+                    for (handler, method, suffix) in cases {
+                        let path = format!("/rustfs/admin/v5/buckets/victim-bucket/{suffix}");
+                        let err = handler
+                            .call(
+                                admin_request(method, path, Vec::new(), caller, secret),
+                                router.at("/victim-bucket").expect("victim route matches").params,
+                            )
+                            .await
+                            .expect_err("v5 must check the selected bucket before reading metadata or the body");
+                        assert_eq!(err.code(), &S3ErrorCode::AccessDenied, "{suffix}");
+                    }
+
                     let victim_params = router.at("/victim-bucket").expect("victim route matches").params;
                     let err = DeleteBucketOnDemandMigrationHandler {}
                         .call(

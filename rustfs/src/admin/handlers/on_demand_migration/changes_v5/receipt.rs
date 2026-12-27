@@ -293,7 +293,7 @@ pub(in crate::admin::handlers) async fn visible(
     {
         return Ok(None);
     }
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::GetBucketOnDemandMigrationAction)]).await?;
+    authorize_migration(req, AdminAction::GetBucketOnDemandMigrationAction, &receipt.bucket).await?;
     let snapshot = BucketSettingsSnapshot::read(store.clone(), &receipt.bucket)
         .await
         .map_err(|_| unavailable())?;
