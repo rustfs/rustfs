@@ -368,8 +368,7 @@ pub(super) async fn authorize(
     ) {
         // The edge pins the operation and target. The serving instance checks
         // the caller's permissions for the selected scope.
-        permission(request)?;
-        return Ok(());
+        return check_native_target(request, &head.method, head.uri.path());
     }
     let accepted = context
         .headers()
@@ -432,6 +431,33 @@ pub(super) async fn authorize(
         reject_site_replicator_on_public_admin(&credentials)?;
     }
     Ok(())
+}
+
+const CROSS_BUCKET_TARGETS: &str = "/rustfs/admin/v5/buckets/-/replicationTargets";
+
+fn check_native_target(request: &AuthzRequest<'_>, method: &http::Method, path: &str) -> S3Result<()> {
+    // Only the literal collection selector is service-scoped. The handler
+    // requires both the global grant and a grant on each source bucket.
+    if path == CROSS_BUCKET_TARGETS {
+        if method == http::Method::GET
+            && request.operation == ops::get_v5_buckets_by_bucket_replication_targets::NAME
+            && request.action == "admin:GetBucketTarget"
+            && request.route_action == request.action
+            && request.resource == ResourceShape::Service
+            && request.target_origin == rustfs_gateway::TargetOrigin::Path
+            && request.subject.is_none()
+            && request.bucket.is_none()
+            && request.route_bucket.is_none()
+            && request.key.is_none()
+            && request.route_key.is_none()
+            && request.version_id.is_none()
+            && request.copy_source_identity.is_none()
+        {
+            return Ok(());
+        }
+        return Err(s3_error!(AccessDenied, "unexpected cross-bucket target listing requirement"));
+    }
+    permission(request).map(|_| ())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1648,6 +1674,33 @@ mod tests {
             request.action = "s3:PutObject";
             assert!(permission(&request).is_err());
         }
+    }
+
+    #[test]
+    fn cross_bucket_target_listing_requires_the_exact_get_and_service_scope() {
+        use http::Method;
+        use ops::get_v5_buckets_by_bucket_replication_targets as targets;
+
+        let bucket = BucketName::new("photos").unwrap();
+        let mut request = route(targets::NAME, targets::AUTH, None);
+        request.resource = ResourceShape::Service;
+        assert!(check_native_target(&request, &Method::GET, CROSS_BUCKET_TARGETS).is_ok());
+        for other in [
+            "/rustfs/admin/v5/buckets/photos/replicationTargets",
+            "/rustfs/admin/v5/buckets/%2D/replicationTargets",
+            "/rustfs/admin/v5/buckets/-/replication",
+        ] {
+            assert!(check_native_target(&request, &Method::GET, other).is_err());
+        }
+        assert!(check_native_target(&request, &Method::POST, CROSS_BUCKET_TARGETS).is_err());
+        request.route_bucket = Some(&bucket);
+        assert!(check_native_target(&request, &Method::GET, CROSS_BUCKET_TARGETS).is_err());
+        request.route_bucket = None;
+        request.action = "admin:SetBucketTarget";
+        assert!(check_native_target(&request, &Method::GET, CROSS_BUCKET_TARGETS).is_err());
+        request.action = "admin:GetBucketTarget";
+        request.operation = ops::get_v5_buckets_by_bucket_replication::NAME;
+        assert!(check_native_target(&request, &Method::GET, CROSS_BUCKET_TARGETS).is_err());
     }
 
     #[test]

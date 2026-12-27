@@ -3318,7 +3318,7 @@
       "/buckets/{bucket}/replicationTargets": {
         "get": {
           "operationId": "ListReplicationTargets",
-          "description": "Read a page of configured replication targets with admin:GetBucketTarget on the source bucket. Target credentials and live state are omitted. This version supports bucket-scoped listing.",
+          "description": "Read a page of configured replication targets with admin:GetBucketTarget on the source bucket. Use '-' for a cross-bucket listing on a local deployment. It requires a global grant and checks each source bucket before paging. A sparse page can be empty and still have a nextPageToken. Target credentials and live state are omitted.",
           "parameters": [
             {
               "name": "bucket",

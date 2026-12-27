@@ -43,6 +43,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use time::OffsetDateTime;
 
+mod cross_bucket;
 mod operation;
 mod save;
 mod save_request;
@@ -830,7 +831,7 @@ impl Operation for ListReplicationTargetsV5Handler {
         let store = authenticate_settings_request(&mut req).await?;
         if bucket == "-" {
             authorize_admin(&req, AdminResourceScope::bucket(""), AdminAction::GetBucketTargetAction).await?;
-            return Err(s3_error!(NotImplemented, "cross-bucket replication target listing is unavailable"));
+            return cross_bucket::list(&req, &store, parse_query(req.uri().query())?).await;
         }
         valid_bucket(bucket)?;
         authorize_admin(&req, AdminResourceScope::bucket(bucket), AdminAction::GetBucketTargetAction).await?;

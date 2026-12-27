@@ -154,32 +154,38 @@ pub(super) fn valid_id(id: &str) -> bool {
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
-enum Filter {
+pub(super) enum Filter {
     Equal(String),
     Contains(String),
 }
 
 impl Filter {
     fn parse(expression: &str, collection: &str) -> S3Result<Self> {
+        let filter = Self::parse_name(expression)?;
+        let Self::Equal(name) = filter else {
+            return Ok(filter);
+        };
+        let id = name
+            .strip_prefix(collection)
+            .and_then(|name| name.strip_prefix('/'))
+            .filter(|id| valid_id(id))
+            .ok_or_else(|| s3_error!(InvalidArgument, "invalid directory filter"))?;
+        Ok(Self::Equal(id.to_owned()))
+    }
+
+    pub(super) fn parse_name(expression: &str) -> S3Result<Self> {
         let invalid = || s3_error!(InvalidArgument, "invalid directory filter");
         let predicate = expression.trim().strip_prefix("name").ok_or_else(invalid)?.trim_start();
         let (operator, value) = predicate.split_at_checked(1).ok_or_else(invalid)?;
         let literal: String = serde_json::from_str(value.trim()).map_err(|_| invalid())?;
         match operator {
-            "=" => {
-                let id = literal
-                    .strip_prefix(collection)
-                    .and_then(|name| name.strip_prefix('/'))
-                    .filter(|id| valid_id(id))
-                    .ok_or_else(invalid)?;
-                Ok(Self::Equal(id.to_owned()))
-            }
+            "=" => Ok(Self::Equal(literal)),
             ":" => Ok(Self::Contains(literal.to_ascii_lowercase())),
             _ => Err(invalid()),
         }
     }
 
-    fn matches(&self, id: &str) -> bool {
+    pub(super) fn matches(&self, id: &str) -> bool {
         match self {
             Self::Equal(value) => id == value,
             Self::Contains(value) => id.to_ascii_lowercase().contains(value),
