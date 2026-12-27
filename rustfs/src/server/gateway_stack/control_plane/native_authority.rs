@@ -44,13 +44,16 @@ pub(super) async fn authorize(
     if matches!(
         request.operation,
         ops::get_v3_storage_units::NAME
+            | ops::delete_v5_audit_targets_by_target::NAME
             | ops::delete_v5_buckets_by_bucket::NAME
             | ops::delete_v5_buckets_by_bucket_replication_targets_by_target::NAME
             | ops::delete_v5_groups_by_group::NAME
+            | ops::delete_v5_notification_targets_by_target::NAME
             | ops::delete_v5_plugin_instances_by_instance::NAME
             | ops::delete_v5_policies_by_policy::NAME
             | ops::delete_v5_tiers_by_tier::NAME
             | ops::delete_v5_uploads_by_upload::NAME
+            | ops::delete_v5_users_by_user::NAME
             | ops::get_media_v5_artifacts_by_artifact::NAME
             | ops::get_v5_access_keys::NAME
             | ops::get_v5_access_keys_by_key::NAME
@@ -164,6 +167,7 @@ pub(super) async fn authorize(
             | ops::get_v5_users::NAME
             | ops::get_v5_users_by_user::NAME
             | ops::get_v5_users_by_user_mfa::NAME
+            | ops::patch_v5_audit_targets_by_target::NAME
             | ops::patch_v5_buckets_by_bucket_durability::NAME
             | ops::patch_v5_buckets_by_bucket_etag_config::NAME
             | ops::patch_v5_buckets_by_bucket_hourly_lifecycle::NAME
@@ -173,6 +177,7 @@ pub(super) async fn authorize(
             | ops::patch_v5_buckets_by_bucket_settings::NAME
             | ops::patch_v5_kms_config::NAME
             | ops::patch_v5_module_switches::NAME
+            | ops::patch_v5_notification_targets_by_target::NAME
             | ops::patch_v5_plugin_instances_by_instance::NAME
             | ops::patch_v5_policies_by_policy::NAME
             | ops::patch_v5_replication_sites_by_site::NAME
@@ -182,6 +187,7 @@ pub(super) async fn authorize(
             | ops::post_v5_access_keys_search::NAME
             | ops::post_v5_account_begin_mfa_challenge::NAME
             | ops::post_v5_account_check_permissions::NAME
+            | ops::post_v5_audit_targets::NAME
             | ops::post_v5_bucket_metadata_exports::NAME
             | ops::post_v5_bucket_metadata_imports::NAME
             | ops::post_v5_bucket_setups_by_setup_resume::NAME
@@ -242,6 +248,7 @@ pub(super) async fn authorize(
             | ops::post_v5_nodes_by_node_restart::NAME
             | ops::post_v5_nodes_by_node_stop::NAME
             | ops::post_v5_nodes_by_node_unfreeze::NAME
+            | ops::post_v5_notification_targets::NAME
             | ops::post_v5_object_data_cache_flush::NAME
             | ops::post_v5_object_transfers::NAME
             | ops::post_v5_object_zip_downloads::NAME
@@ -284,6 +291,8 @@ pub(super) async fn authorize(
             | ops::post_v5_transition_state_reconcile::NAME
             | ops::post_v5_transition_transactions_by_transaction_reconcile::NAME
             | ops::post_v5_uploads::NAME
+            | ops::post_v5_users_by_user_disable::NAME
+            | ops::post_v5_users_by_user_enable::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::NAME
             | ops::put_media_v5_uploads_by_upload::NAME
@@ -443,9 +452,16 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
     // Aggregate operations authorize the individual sections and their visible buckets in
     // the handler. A successful check for one action never grants another section.
     let v5_service = match request.operation {
+        ops::delete_v5_audit_targets_by_target::NAME => {
+            Some((ops::delete_v5_audit_targets_by_target::AUTH, Some(AdminAction::SetBucketTargetAction)))
+        }
         ops::delete_v5_groups_by_group::NAME => {
             Some((ops::delete_v5_groups_by_group::AUTH, Some(AdminAction::RemoveUserFromGroupAdminAction)))
         }
+        ops::delete_v5_notification_targets_by_target::NAME => Some((
+            ops::delete_v5_notification_targets_by_target::AUTH,
+            Some(AdminAction::SetBucketTargetAction),
+        )),
         ops::delete_v5_plugin_instances_by_instance::NAME => Some((
             ops::delete_v5_plugin_instances_by_instance::AUTH,
             Some(AdminAction::SetBucketTargetAction),
@@ -455,6 +471,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         }
         ops::delete_v5_tiers_by_tier::NAME => Some((ops::delete_v5_tiers_by_tier::AUTH, Some(AdminAction::SetTierAction))),
         ops::delete_v5_uploads_by_upload::NAME => Some((ops::delete_v5_uploads_by_upload::AUTH, None)),
+        ops::delete_v5_users_by_user::NAME => {
+            Some((ops::delete_v5_users_by_user::AUTH, Some(AdminAction::DeleteUserAdminAction)))
+        }
         ops::get_media_v5_artifacts_by_artifact::NAME => Some((ops::get_media_v5_artifacts_by_artifact::AUTH, None)),
         ops::get_v5_access_keys::NAME => Some((ops::get_v5_access_keys::AUTH, Some(AdminAction::ListServiceAccountsAdminAction))),
         ops::get_v5_access_keys_by_key::NAME => {
@@ -628,10 +647,17 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_users::NAME => Some((ops::get_v5_users::AUTH, Some(AdminAction::ListUsersAdminAction))),
         ops::get_v5_users_by_user::NAME => Some((ops::get_v5_users_by_user::AUTH, Some(AdminAction::GetUserAdminAction))),
         ops::get_v5_users_by_user_mfa::NAME => Some((ops::get_v5_users_by_user_mfa::AUTH, Some(AdminAction::GetUserAdminAction))),
+        ops::patch_v5_audit_targets_by_target::NAME => {
+            Some((ops::patch_v5_audit_targets_by_target::AUTH, Some(AdminAction::SetBucketTargetAction)))
+        }
         ops::patch_v5_kms_config::NAME => Some((ops::patch_v5_kms_config::AUTH, None)),
         ops::patch_v5_module_switches::NAME => {
             Some((ops::patch_v5_module_switches::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
         }
+        ops::patch_v5_notification_targets_by_target::NAME => Some((
+            ops::patch_v5_notification_targets_by_target::AUTH,
+            Some(AdminAction::SetBucketTargetAction),
+        )),
         ops::patch_v5_plugin_instances_by_instance::NAME => {
             Some((ops::patch_v5_plugin_instances_by_instance::AUTH, Some(AdminAction::SetBucketTargetAction)))
         }
@@ -651,6 +677,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_access_keys_search::NAME => {
             Some((ops::post_v5_access_keys_search::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
         }
+        ops::post_v5_audit_targets::NAME => Some((ops::post_v5_audit_targets::AUTH, Some(AdminAction::SetBucketTargetAction))),
         ops::post_v5_bucket_metadata_exports::NAME => Some((ops::post_v5_bucket_metadata_exports::AUTH, None)),
         ops::post_v5_bucket_metadata_imports::NAME => Some((ops::post_v5_bucket_metadata_imports::AUTH, None)),
         ops::post_v5_bucket_setups_by_setup_resume::NAME => Some((ops::post_v5_bucket_setups_by_setup_resume::AUTH, None)),
@@ -738,6 +765,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         }
         ops::post_v5_nodes_by_node_unfreeze::NAME => {
             Some((ops::post_v5_nodes_by_node_unfreeze::AUTH, Some(AdminAction::ServiceFreezeAdminAction)))
+        }
+        ops::post_v5_notification_targets::NAME => {
+            Some((ops::post_v5_notification_targets::AUTH, Some(AdminAction::SetBucketTargetAction)))
         }
         ops::post_v5_object_data_cache_flush::NAME => {
             Some((ops::post_v5_object_data_cache_flush::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
@@ -849,6 +879,12 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some(AdminAction::SetTierAction),
         )),
         ops::post_v5_uploads::NAME => Some((ops::post_v5_uploads::AUTH, None)),
+        ops::post_v5_users_by_user_disable::NAME => {
+            Some((ops::post_v5_users_by_user_disable::AUTH, Some(AdminAction::DisableUserAdminAction)))
+        }
+        ops::post_v5_users_by_user_enable::NAME => {
+            Some((ops::post_v5_users_by_user_enable::AUTH, Some(AdminAction::EnableUserAdminAction)))
+        }
         ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME => Some((
             ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::AUTH,
             None,
@@ -1738,6 +1774,51 @@ mod tests {
         assert_eq!(status::AUTH.actions(), &["admin:SiteReplicationInfo"]);
         for (name, auth, expected) in [
             (background::NAME, background::AUTH, Some(AdminAction::HealAdminAction)),
+            (
+                ops::post_v5_audit_targets::NAME,
+                ops::post_v5_audit_targets::AUTH,
+                Some(AdminAction::SetBucketTargetAction),
+            ),
+            (
+                ops::patch_v5_audit_targets_by_target::NAME,
+                ops::patch_v5_audit_targets_by_target::AUTH,
+                Some(AdminAction::SetBucketTargetAction),
+            ),
+            (
+                ops::delete_v5_audit_targets_by_target::NAME,
+                ops::delete_v5_audit_targets_by_target::AUTH,
+                Some(AdminAction::SetBucketTargetAction),
+            ),
+            (
+                ops::post_v5_notification_targets::NAME,
+                ops::post_v5_notification_targets::AUTH,
+                Some(AdminAction::SetBucketTargetAction),
+            ),
+            (
+                ops::patch_v5_notification_targets_by_target::NAME,
+                ops::patch_v5_notification_targets_by_target::AUTH,
+                Some(AdminAction::SetBucketTargetAction),
+            ),
+            (
+                ops::delete_v5_notification_targets_by_target::NAME,
+                ops::delete_v5_notification_targets_by_target::AUTH,
+                Some(AdminAction::SetBucketTargetAction),
+            ),
+            (
+                ops::post_v5_users_by_user_enable::NAME,
+                ops::post_v5_users_by_user_enable::AUTH,
+                Some(AdminAction::EnableUserAdminAction),
+            ),
+            (
+                ops::post_v5_users_by_user_disable::NAME,
+                ops::post_v5_users_by_user_disable::AUTH,
+                Some(AdminAction::DisableUserAdminAction),
+            ),
+            (
+                ops::delete_v5_users_by_user::NAME,
+                ops::delete_v5_users_by_user::AUTH,
+                Some(AdminAction::DeleteUserAdminAction),
+            ),
             (
                 ops::post_v5_policy_bindings_attach::NAME,
                 ops::post_v5_policy_bindings_attach::AUTH,
