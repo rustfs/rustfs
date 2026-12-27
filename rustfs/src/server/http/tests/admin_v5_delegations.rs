@@ -37,7 +37,7 @@ fn admin_v5_plugin_delegation_receipts_follow_the_authenticated_owner() {
                 .insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
             answer(edge.clone(), request)
         };
-        let expires = time::OffsetDateTime::now_utc() + time::Duration::minutes(10);
+        let expires = time::OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() + time::Duration::minutes(10);
         let body = json!({"restrictions":{
             "deployment":"runner-test", "bucket":"input-test", "inputPrefix":"input/",
             "outputPrefix":"output/", "expireTime":expires.format(&time::format_description::well_known::Rfc3339).unwrap()
