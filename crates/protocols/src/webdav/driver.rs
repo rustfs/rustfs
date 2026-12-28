@@ -26,7 +26,7 @@ use rustfs_credentials::Credentials;
 use rustfs_gateway_stream::ByteStream;
 use rustfs_gateway_stream::{PayloadRead, PayloadStream};
 use rustfs_gateway_types::dto::*;
-use rustfs_gateway_types::{BucketName, ETag, ObjectKey, Timestamp};
+use rustfs_gateway_types::{BucketName, ETag, ObjectKey, OpaqueString, Timestamp};
 use rustfs_s3_types::S3ErrorCode;
 use rustfs_utils::MaskedAccessKey;
 use rustfs_utils::path;
@@ -146,19 +146,25 @@ impl DavDirEntry for WebDavDirEntry {
 
 struct DirectoryListing {
     input: ListObjectsV2Input,
-    seen_tokens: HashSet<rustfs_gateway_types::OpaqueString>,
+    seen_tokens: HashSet<OpaqueString>,
     pending_empty_files: BTreeMap<String, WebDavDirEntry>,
 }
 
 fn direct_child_name<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
     key.strip_prefix(prefix)
-        .filter(|name| !name.is_empty() && !name.contains('/'))
+        .filter(|name| !matches!(*name, "" | "." | "..") && !name.contains('/'))
 }
 
 impl DirectoryListing {
-    fn finish_page(&mut self, page: ListObjectsV2Output, mut entries: Vec<WebDavDirEntry>) -> FsResult<Vec<WebDavDirEntry>> {
-        self.input.continuation_token = if page.is_truncated {
-            let token = page.next_continuation_token.ok_or(FsError::GeneralFailure)?;
+    fn finish_page(
+        &mut self,
+        is_truncated: bool,
+        next_token: Option<OpaqueString>,
+        last_key: Option<&str>,
+        mut entries: Vec<WebDavDirEntry>,
+    ) -> FsResult<Vec<WebDavDirEntry>> {
+        self.input.continuation_token = if is_truncated {
+            let token = next_token.ok_or(FsError::GeneralFailure)?;
             if token.as_str().is_empty() || !self.seen_tokens.insert(token.clone()) {
                 return Err(FsError::GeneralFailure);
             }
@@ -168,13 +174,8 @@ impl DirectoryListing {
         };
 
         // "foo-bar" can fall between "foo" and "foo/" across S3 pages.
-        let last_key = page
-            .contents
-            .last()
-            .map(|obj| obj.key.as_str())
-            .max(page.common_prefixes.last().map(|dir| dir.prefix.as_str()));
         while let Some(file) = self.pending_empty_files.first_entry() {
-            if page.is_truncated && Some(file.key().as_str()) > last_key {
+            if is_truncated && Some(file.key().as_str()) > last_key {
                 break;
             }
             entries.push(file.remove());
@@ -1535,10 +1536,12 @@ where
         match self.storage.list_objects_v2(&self.session_context, input.clone()).await {
             Ok(page) => {
                 let mut entries = Vec::new();
+                let mut last_key = None;
                 for obj in &page.contents {
                     let key = obj.key.as_str();
                     let Some(name) = direct_child_name(key, prefix) else { continue };
 
+                    last_key = Some(key);
                     let modified = timestamp_to_system_time(obj.last_modified);
                     let entry = WebDavDirEntry {
                         name: name.to_owned(),
@@ -1551,7 +1554,7 @@ where
                             content_type: None,
                         },
                     };
-                    if obj.size == 0 {
+                    if entry.metadata.size == 0 {
                         listing.pending_empty_files.insert(format!("{key}/"), entry);
                     } else {
                         entries.push(entry);
@@ -1563,6 +1566,7 @@ where
                     let Some(dir_name) = dir.prefix.strip_suffix('/').and_then(|key| direct_child_name(key, prefix)) else {
                         continue;
                     };
+                    last_key = last_key.max(Some(dir.prefix.as_str()));
                     listing.pending_empty_files.remove(&dir.prefix);
                     entries.push(WebDavDirEntry {
                         name: dir_name.to_owned(),
@@ -1577,7 +1581,7 @@ where
                     });
                 }
 
-                listing.finish_page(page, entries)
+                listing.finish_page(page.is_truncated, page.next_continuation_token, last_key, entries)
             }
             Err(e) => {
                 error!(
@@ -2952,16 +2956,17 @@ mod tests {
             ..Default::default()
         };
         backend.queue_list_objects_v2_ok(ListObjectsV2Output {
+            common_prefixes: vec![CommonPrefix { prefix: "other/".into() }],
             contents: vec![object("logs/", 0), object("logs/a", 1), object("logs/sub", 0)],
             is_truncated: true,
             next_continuation_token: Some("opaque+/=".into()),
             ..Default::default()
         });
         backend.queue_list_objects_v2_ok(ListObjectsV2Output {
-            common_prefixes: ["logs/", "logs/sub/", "logs/sub/nested/", "other/"]
+            common_prefixes: ["logs/", "logs/../", "logs/sub/", "logs/sub/nested/"]
                 .map(|prefix| CommonPrefix { prefix: prefix.into() })
                 .into(),
-            contents: vec![object("logs/z", 0)],
+            contents: vec![object("logs/.", 1), object("logs/z", 0)],
             ..Default::default()
         });
 
