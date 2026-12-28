@@ -1202,6 +1202,12 @@ where
             body,
             content_length,
             content_type,
+            content_encoding,
+            content_language,
+            content_disposition,
+            cache_control,
+            expires,
+            metadata,
             ..
         } = get_output;
         let body = body.ok_or_else(|| {
@@ -1223,17 +1229,20 @@ where
         // length sentinel. The storage adapter turns it back into an absent
         // Content-Length instead of advertising a zero-byte body.
         let content_length = copy_content_length(content_length, body.remaining_length().get());
-        let mut put_builder = PutObjectInput::builder()
-            .bucket(BucketName::new(dst_bucket.to_string()).map_err(|_| FsError::GeneralFailure)?)
-            .key(ObjectKey::new(dst_key.to_string()).map_err(|_| FsError::GeneralFailure)?)
-            .content_length(content_length)
-            .body(body);
-
-        if let Some(content_type) = content_type {
-            put_builder = put_builder.content_type(content_type);
-        }
-
-        let put_input = put_builder.build();
+        let put_input = PutObjectInput {
+            bucket: BucketName::new(dst_bucket.to_string()).map_err(|_| FsError::GeneralFailure)?,
+            key: ObjectKey::new(dst_key.to_string()).map_err(|_| FsError::GeneralFailure)?,
+            content_length,
+            body: Some(body),
+            content_type,
+            content_encoding,
+            content_language,
+            content_disposition,
+            cache_control,
+            expires,
+            metadata,
+            ..Default::default()
+        };
 
         self.storage.put_object(put_input, credentials).await.map_err(|e| {
             error!(
@@ -3586,6 +3595,7 @@ mod tests {
         delete_keys: Vec<String>,
         deleted_buckets: Vec<String>,
         fail_delete_keys: HashSet<String>,
+        fail_put: bool,
         fail_list: bool,
     }
 
@@ -3661,6 +3671,9 @@ mod tests {
 
             let mut state = self.state.lock().expect("recording storage lock poisoned");
             state.put_keys.push(key.clone());
+            if state.fail_put {
+                return Err(std::io::Error::other("injected put failure"));
+            }
             state.objects.insert((bucket, key), bytes);
 
             Ok(PutObjectOutput::default())
@@ -3683,11 +3696,19 @@ mod tests {
 
         async fn head_object(
             &self,
-            _bucket: &str,
-            _key: &str,
+            bucket: &str,
+            key: &str,
             _credentials: &Credentials,
         ) -> Result<HeadObjectOutput, Self::Error> {
-            unreachable!("head_object is not used in rename regression tests")
+            let state = self.state.lock().expect("recording storage lock poisoned");
+            let data = state
+                .objects
+                .get(&(bucket.to_string(), key.to_string()))
+                .ok_or_else(|| std::io::Error::other("missing object"))?;
+            Ok(HeadObjectOutput {
+                content_length: Some(data.len().try_into().expect("test object length fits i64")),
+                ..Default::default()
+            })
         }
 
         async fn head_bucket(&self, _bucket: &str, _credentials: &Credentials) -> Result<HeadBucketOutput, Self::Error> {
@@ -4125,6 +4146,31 @@ mod tests {
         let state = storage.state.lock().expect("recording storage lock poisoned");
         assert!(state.put_keys.is_empty());
         assert!(state.delete_keys.is_empty());
+        assert_eq!(state.objects.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn file_rename_preserves_source_when_destination_put_fails() {
+        let (driver, storage) = recording_driver(&[("bucket", "source.txt", b"content")], &[]);
+        storage.state.lock().expect("recording storage lock poisoned").fail_put = true;
+        let from = DavPath::new("/bucket/source.txt").expect("source path should parse");
+        let to = DavPath::new("/bucket/destination.txt").expect("destination path should parse");
+
+        let err = with_test_auth_override(|_, _, _| true, driver.rename(&from, &to))
+            .await
+            .expect_err("destination PUT failure must fail the rename");
+
+        assert_eq!(err, FsError::GeneralFailure);
+        let state = storage.state.lock().expect("recording storage lock poisoned");
+        assert_eq!(state.put_keys, ["destination.txt"]);
+        assert!(state.delete_keys.is_empty());
+        assert_eq!(
+            state
+                .objects
+                .get(&("bucket".to_string(), "source.txt".to_string()))
+                .map(Vec::as_slice),
+            Some(b"content".as_slice())
+        );
         assert_eq!(state.objects.len(), 1);
     }
 
