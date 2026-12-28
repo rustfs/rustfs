@@ -3257,6 +3257,28 @@ impl SetDisks {
                     ));
                 }
 
+                if err == DiskError::FileCorrupt
+                    && self.set_drive_count == 1
+                    && version_id.is_empty()
+                    && matches!(active_errs.as_slice(), [Some(DiskError::FileCorrupt)])
+                    && let Some(cleanup) = self.discard_corrupt_single_drive_index(bucket, object, &disks).await?
+                {
+                    let mut result = self.metadata_less_data_dir_heal_result(bucket, object, &cleanup, false).await;
+                    result.detail = format!(
+                        "discarded nonempty corrupt single-drive xl.meta; metadata-less data directories matched={}, removed={}",
+                        cleanup.matched, cleanup.removed
+                    );
+                    if let Some(cleanup_error) = cleanup.first_error {
+                        return Ok((result, Some(cleanup_error)));
+                    }
+                    *absence = Some(HealedObjectAbsence {
+                        pool_index: self.pool_index,
+                        set_index: self.set_index,
+                        removed: true,
+                    });
+                    return Ok((result, None));
+                }
+
                 if self
                     .dangling_delete_safety(bucket, object, &parts_metadata, &errs, &disks)
                     .await?
@@ -4014,6 +4036,82 @@ impl SetDisks {
         }
 
         Ok(has_part)
+    }
+
+    /// Explicit admin heal `remove=true` on a single drive: discard a nonempty
+    /// corrupt `xl.meta` only after proving the object directory contains no
+    /// nested keys or transaction witnesses. The caller must hold the namespace
+    /// write lock and accept losing this object's recoverable history/data.
+    async fn discard_corrupt_single_drive_index(
+        &self,
+        bucket: &str,
+        object: &str,
+        disks: &[Option<DiskStore>],
+    ) -> disk::error::Result<Option<MetadataLessDataDirCleanup>> {
+        let [Some(disk)] = disks else {
+            return Ok(None);
+        };
+        let entries = match disk.list_dir("", bucket, object, -1).await {
+            Ok(entries) => entries,
+            Err(
+                DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound,
+            ) => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let mut has_metadata = false;
+        let mut data_dirs = 0usize;
+        for entry in &entries {
+            if let Some(name) = entry.strip_suffix(SLASH_SEPARATOR) {
+                if Uuid::parse_str(name).is_err() {
+                    return Ok(None);
+                }
+                let data_dir_path = format!("{object}{SLASH_SEPARATOR}{name}");
+                if !Self::metadata_less_data_dir_is_reclaimable(disk, bucket, &data_dir_path).await? {
+                    return Ok(None);
+                }
+                data_dirs += 1;
+            } else if entry == crate::disk::STORAGE_FORMAT_FILE {
+                has_metadata = true;
+            } else {
+                return Ok(None);
+            }
+        }
+        if !has_metadata {
+            return Ok(None);
+        }
+
+        let metadata_path = format!("{object}{SLASH_SEPARATOR}{}", crate::disk::STORAGE_FORMAT_FILE);
+        match disk.delete_paths(bucket, std::slice::from_ref(&metadata_path)).await {
+            Ok(()) => {}
+            Err(DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) => {}
+            Err(err) => return Err(err),
+        }
+        let cleanup = match self.cleanup_metadata_less_data_dirs(bucket, object, disks, false).await? {
+            Some(cleanup) => cleanup,
+            None => {
+                // Inline objects have no data directories. Move the now-empty object
+                // directory aside without touching any nested child key.
+                match disk.list_dir("", bucket, object, -1).await {
+                    Ok(remaining) if remaining.is_empty() => match disk.delete_paths(bucket, &[object.to_owned()]).await {
+                        Ok(()) | Err(DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) => {}
+                        Err(err) => return Err(err),
+                    },
+                    Ok(_) => {}
+                    Err(DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) => {}
+                    Err(err) => return Err(err),
+                }
+                MetadataLessDataDirCleanup {
+                    matched: data_dirs,
+                    removed: 0,
+                    first_error: None,
+                    delete_errs: vec![None; disks.len()],
+                    touched_disks: vec![true; disks.len()],
+                }
+            }
+        };
+        Ok(Some(cleanup))
     }
 
     async fn metadata_less_data_dir_heal_result(
