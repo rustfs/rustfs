@@ -351,6 +351,12 @@ impl FastObjectLockManager {
         infos
     }
 
+    /// Revoke only the observed owner and mode if its complete sorted grant
+    /// set still matches the observation. Never fall back to a resource unlock.
+    pub fn force_unlock_holder(&self, holder: &ObjectLockInfo, generation: &[u64]) -> bool {
+        self.get_shard(&holder.key).force_release_holder(holder, generation)
+    }
+
     /// Force-release every holder of the lock on `key`.
     ///
     /// Returns the number of owners released (0 if the resource was not locked).
@@ -679,6 +685,74 @@ mod tests {
         assert_eq!(*remaining_count, 1);
         assert_eq!(remaining_generations.as_ref(), Some(&vec![second_read_guard.guard_id()]));
 
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn conditional_unlock_only_revokes_the_complete_selected_reader_generation() {
+        let manager = FastObjectLockManager::new();
+        let key = ObjectKey::with_version("bucket", "object", "v1");
+        let mut first = manager.acquire_read_lock(key.clone(), "reader").await.expect("first");
+        let peer = manager.acquire_read_lock(key.clone(), "other").await.expect("peer");
+        let latest = manager.acquire_read_lock(key.as_latest(), "reader").await.expect("latest");
+        let previous = first.guard_id();
+        let (info, _, _) = manager
+            .list_locks_with_holder_generations()
+            .into_iter()
+            .find(|(info, _, _)| info.key == key && info.owner.as_ref() == "reader")
+            .expect("reader listed");
+        let second = manager.acquire_read_lock(key.clone(), "reader").await.expect("another grant");
+        assert!(!manager.force_unlock_holder(&info, &[]));
+        assert!(!manager.force_unlock_holder(&info, &[previous]));
+        assert!(!manager.force_unlock_holder(&info, &[previous, previous]));
+        assert!(!manager.force_unlock_holder(&info, &[previous, peer.guard_id()]));
+        assert!(first.release());
+        let successor = manager.acquire_read_lock(key.clone(), "reader").await.expect("successor");
+        assert!(!manager.force_unlock_holder(&info, &[previous, second.guard_id()]));
+        let signal = successor.lock_lost_signal().expect("local loss signal");
+        assert!(!signal.is_lost());
+        assert!(manager.force_unlock_holder(&info, &[second.guard_id(), successor.guard_id()]));
+        assert!(signal.is_lost());
+        assert!(second.is_released());
+        assert!(successor.is_released());
+        assert!(!latest.is_released());
+        assert!(!peer.is_released());
+        assert_eq!(manager.list_locks().len(), 2);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn conditional_unlock_rejects_reacquisition_and_never_releases_a_later_writer() {
+        let manager = FastObjectLockManager::new();
+        let key = ObjectKey::new("bucket", "object");
+        let first = manager.acquire_write_lock(key.clone(), "writer").await.expect("original");
+        let info = manager.get_lock_info(&key).expect("writer");
+        let id = first.guard_id();
+        assert!(manager.force_unlock_holder(&info, &[id]));
+        let mut successor = manager.acquire_write_lock(key.clone(), "writer").await.expect("successor");
+        assert!(!manager.force_unlock_holder(&info, &[id]));
+        drop(first);
+        assert!(!successor.is_released());
+        assert!(successor.release());
+        assert!(!manager.force_unlock_holder(&info, &[id]));
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn conditional_unlock_refuses_a_partially_registered_holder() {
+        let manager = FastObjectLockManager::new();
+        let key = ObjectKey::new("bucket", "object");
+        let tracked = manager.acquire_read_lock(key.clone(), "reader").await.expect("tracked");
+        let shard = manager.get_shard(&key);
+        let raw = ObjectLockRequest::new_read(key.clone(), "reader");
+        shard.acquire_lock(&raw).await.expect("raw");
+        let (info, count, generation) = manager.list_locks_with_holder_generations().pop().expect("reader");
+        assert_eq!(count, 2);
+        assert!(generation.is_none());
+        assert!(!manager.force_unlock_holder(&info, &[tracked.guard_id()]));
+        assert!(!tracked.is_released());
+        assert!(shard.release_lock(&key, &info.owner, info.mode));
+        assert!(manager.force_unlock_holder(&info, &[tracked.guard_id()]));
         manager.shutdown().await;
     }
 

@@ -93,6 +93,138 @@ async fn decommission_durable_cleanup_receipt_survives_state_reload() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
+async fn decommission_missing_registration_blocks_admission_and_resume_until_repaired() {
+    use crate::admin::runtime_sources::{AppContext, publish_test_app_context};
+    use crate::site_replication::HOST;
+    use rustfs_site_replication::admin_endpoint::{ENDPOINTS_PATH, save_verified_site_admin_endpoint};
+    use rustfs_site_replication::{BoxedAny, SITE_REPLICATION_STATE_PATH, SiteReplicationHost};
+    use std::sync::Arc;
+
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .prefix("site_decommission_missing_registration")
+        .disk_count(1)
+        .init_bucket_metadata(false)
+        .build()
+        .await;
+    let iam = rustfs_iam::build_iam_sys(Arc::clone(&env.ecstore)).await.expect("IAM");
+    publish_test_app_context(Arc::new(AppContext::with_default_interfaces(
+        env.ecstore.clone(),
+        iam,
+        Arc::new(rustfs_kms::KmsServiceManager::new()),
+    )));
+    let local = current_local_runtime_peer(&SiteReplicationState::default());
+    let remote_id = Uuid::new_v4();
+    let remote = PeerInfo {
+        deployment_id: remote_id.to_string(),
+        name: "retired".to_owned(),
+        endpoint: "https://retired.example.com".to_owned(),
+        ..Default::default()
+    };
+    let seed = SiteReplicationState {
+        name: local.name.clone(),
+        peers: BTreeMap::from([
+            (local.deployment_id.clone(), local.clone()),
+            (remote.deployment_id.clone(), remote.clone()),
+        ]),
+        ..Default::default()
+    };
+    save_site_replication_state(&seed).await.expect("legacy topology");
+    let register = |revision| {
+        save_verified_site_admin_endpoint(&HOST, &remote, "https://admin-retired.example.com", "", remote_id, remote_id, revision)
+    };
+    let lose_registry = || async {
+        HOST.with_config_write_lock(
+            ENDPOINTS_PATH.to_owned(),
+            Box::new(|tx| {
+                Box::pin(async move {
+                    tx.delete_no_lock(ENDPOINTS_PATH)
+                        .await
+                        .expect("lose the table, keep its revision floor");
+                    Ok(Box::new(()) as BoxedAny)
+                })
+            }),
+        )
+        .await
+        .expect("registry lock")
+        .expect("registry deletion");
+    };
+    let state_bytes = || async {
+        HOST.read_config(SITE_REPLICATION_STATE_PATH)
+            .await
+            .expect("read topology")
+            .expect("state")
+    };
+    assert_eq!(register(0).await.expect("register only the remote peer"), 1);
+    lose_registry().await;
+    let before = state_bytes().await;
+    let state = load_site_replication_state().await.expect("read-only topology");
+    let plan = plan_site_removal(
+        &state,
+        &local,
+        &SRRemoveV2Req {
+            mode: "dry-run".to_owned(),
+            sites: vec![remote.name.clone()],
+            ..Default::default()
+        },
+    )
+    .expect("dry-run remains available");
+    let admit = || {
+        let id = local.deployment_id.clone();
+        let plan = plan.clone();
+        update_site_replication_topology(move |state| admit_site_removal(state, plan, &id, true))
+    };
+    let error = admit().await.expect_err("two-site retirement must not bypass the registry");
+    assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed);
+    let error = update_site_replication_topology(|state| {
+        state.name = "changed".to_owned();
+        Ok(())
+    })
+    .await
+    .expect_err("local-only edits need the same registration guard");
+    assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed);
+    assert_eq!(state_bytes().await, before);
+
+    // A retry may still hold a shared state lock while a peer response is
+    // delayed. Correcting its management address cannot require that response.
+    let repair_peer = remote.clone();
+    let repair = rustfs_site_replication::with_site_replication_state_read_lock(&HOST, move |_| async move {
+        save_verified_site_admin_endpoint(&HOST, &repair_peer, "https://new-admin.example.com", "", remote_id, remote_id, 1).await
+    });
+    let revision = tokio::time::timeout(std::time::Duration::from_secs(10), repair)
+        .await
+        .expect("registration waits on an in-flight reader")
+        .expect("recover missing registration");
+    assert_eq!(revision, 2);
+    admit().await.expect("legacy local and registered remote");
+    let pending = load_site_replication_state()
+        .await
+        .expect("journal")
+        .pending_remove_v2
+        .expect("admitted");
+    let admitted = state_bytes().await;
+    lose_registry().await;
+    let error = removal::resume_site_removal_v2(&pending)
+        .await
+        .expect_err("pause before cleanup");
+    assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed);
+    assert_eq!(state_bytes().await, admitted, "the pending operation must be resumable");
+    assert_eq!(register(2).await.expect("recover again"), 3);
+    removal::resume_site_removal_v2(&pending)
+        .await
+        .expect("resume the same operation");
+    let completed = load_site_replication_state().await.expect("receipt");
+    assert!(completed.pending_remove_v2.is_none());
+    assert!(completed.remove_v2_receipts.contains_key(&plan.id));
+    let receipt = state_bytes().await;
+    lose_registry().await;
+    removal::resume_site_removal_v2(&pending)
+        .await
+        .expect("completed replay is read-only");
+    assert_eq!(state_bytes().await, receipt);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
 async fn decommission_durable_cleanup_failure_retains_journal_until_retry_succeeds() {
     use crate::admin::runtime_sources::{AppContext, publish_test_app_context};
     use std::sync::Arc;

@@ -195,6 +195,16 @@ impl ObjectEncryptionService {
         self.kms_manager.list_keys_with_context(request, context).await
     }
 
+    /// List only the keys the requesting principal can see.
+    pub async fn list_keys_with_access(
+        &self,
+        request: ListKeysRequest,
+        context: &OperationContext,
+        access: &dyn crate::backends::KeyListAccess,
+    ) -> Result<ListKeysResponse> {
+        self.kms_manager.list_keys_with_access(request, context, Some(access)).await
+    }
+
     /// Replace a master key's description (delegates to KMS manager)
     ///
     /// # Arguments
@@ -263,6 +273,11 @@ impl ObjectEncryptionService {
     ///
     pub async fn generate_data_key(&self, request: GenerateDataKeyRequest) -> Result<GenerateDataKeyResponse> {
         self.kms_manager.generate_data_key(request).await
+    }
+
+    /// Whether this running instance can enforce the irreversible deletion gates.
+    pub fn supports_conditional_destruction(&self) -> bool {
+        self.kms_manager.supports_conditional_destruction()
     }
 
     /// Get the default key ID

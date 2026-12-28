@@ -17,6 +17,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::FileType;
 use std::io::ErrorKind;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -617,6 +618,7 @@ fn force_compact_limit_for_sweep(interrupted: bool) -> usize {
 }
 
 fn clear_sweep_position(info: &mut DataUsageCacheInfo) {
+    info.scan_sweep_id = None;
     info.scan_mutation_origin = None;
     info.scan_resume_after = None;
     info.scan_checkpoint = None;
@@ -961,6 +963,7 @@ pub struct FolderScanner {
     coverage_gap: bool,
     raw_enumeration_progress: Vec<RawEnumerationProgress>,
     directory_checkpoints: HashMap<String, HashMap<String, directory_cursor::Saved>>,
+    directory_turn_mutated: Arc<AtomicBool>,
     pending_size_reconciliation_keys: HashSet<String>,
     pending_size_reconciliation_scopes: HashSet<String>,
     pending_size_reconciliation_truncated: bool,
@@ -1302,43 +1305,31 @@ impl FolderScanner {
                 .is_some_and(|parent| self.should_reuse_clean_root_child(folder, into, name, hash, &parent.children))
     }
 
-    fn is_mixed_coverage(&self) -> bool {
-        self.old_cache
-            .info
-            .scan_progress
-            .is_some_and(|progress| progress.started_plan != progress.requested_plan)
-            || self
-                .new_cache
-                .info
-                .scan_progress
-                .is_some_and(|progress| progress.started_plan != progress.requested_plan)
-    }
-
-    fn has_maintenance_work_for_prefix(&self, folder_name: &str) -> bool {
-        let (_, prefix) = path2_bucket_object_with_base_path(&self.root, folder_name);
-        self.old_cache
-            .info
-            .hourly_lifecycle
-            .as_ref()
-            .is_some_and(|config| config.has_active_rules(&prefix))
-            || self
-                .old_cache
-                .info
-                .lifecycle
-                .as_ref()
-                .is_some_and(|config| config.has_active_rules(&prefix))
-            || self
-                .old_cache
-                .info
-                .replication
-                .as_ref()
-                .is_some_and(|config| config.has_active_rules(&prefix, true))
+    fn mark_directory_mutation(&mut self) -> bool {
+        let Some(progress) = self.old_cache.info.scan_progress else {
+            return false;
+        };
+        self.directory_turn_mutated.store(true, Ordering::Relaxed);
+        // Bind the downgrade before a checkpoint or parent acknowledges the
+        // affected child. Older readers also reject a mixed sweep for certification.
+        let downgraded = progress.downgrade_after_mutation(self.old_cache.info.scan_mutation_origin);
+        if self.new_cache.info.scan_progress != Some(downgraded) {
+            self.new_cache.info.scan_progress = Some(downgraded);
+            self.new_cache.info.scan_mutation_origin = Some(progress.started_plan);
+            self.new_cache.info.scan_source_trees = std::mem::take(&mut self.new_cache.info.scan_source_trees)
+                .into_iter()
+                .filter_map(|(source, tree)| {
+                    Arc::unwrap_or_clone(tree)
+                        .downgrade_after_mutation(&self.old_cache.info)
+                        .map(|tree| (source, Arc::new(tree)))
+                })
+                .collect();
+        }
+        true
     }
 
     fn can_restore_linked_child(&self, folder: &CachedFolder, into: &DataUsageEntry, name: &str) -> bool {
-        let reuse_covered = !(self.is_mixed_coverage() && self.has_maintenance_work_for_prefix(name))
-            && self.can_reuse_covered_namespace(name, false);
-        reuse_covered
+        self.can_reuse_covered_namespace(name, false)
             || (self.prefix_scan_scope.is_some()
                 && self.old_cache.find(name).is_some()
                 && self.can_reuse_scoped_child(folder, into, name, &hash_path(name)))
@@ -2607,6 +2598,7 @@ impl FolderScanner {
         .flatten();
         if let Some(scope) = &mut directory_scope {
             scope.bind_source(self.old_cache.info.scan_directory_source.as_deref());
+            scope.track_mutations(&self.directory_turn_mutated);
         }
         let saved = directory_scope.as_ref().map(|owner| {
             self.directory_checkpoints
@@ -2671,6 +2663,11 @@ impl FolderScanner {
             // child prefix. Finish this walk only as an observation.
             self.coverage_gap = true;
             self.resume_frontier = None;
+        }
+        if dir_reader.as_ref().is_some_and(|reader| reader.resumed_after_mutation) && !self.mark_directory_mutation() {
+            return Err(ScannerError::Io(directory_cursor::directory_changed_io_error(
+                "scanner cannot observe a changed directory without a scan plan",
+            )));
         }
         let mut pending_entry_progress = 0_u64;
         let mut last_entry_progress = self.sleeper.runtime().now_instant();
@@ -3403,12 +3400,11 @@ impl FolderScanner {
             // A saved prefix tree must actually contain the contributions
             // the parked queue has consumed. A failed cache save can leave
             // this process's classified names ahead of its durable values.
-            if (into.compacted && self.is_mixed_coverage() && self.has_maintenance_work_for_prefix(&folder.name))
-                || (!into.compacted
-                    && !work
-                        .linked
-                        .iter()
-                        .all(|name| self.can_restore_linked_child(folder, into, name)))
+            if !into.compacted
+                && !work
+                    .linked
+                    .iter()
+                    .all(|name| self.can_restore_linked_child(folder, into, name))
             {
                 work.rewind();
             }
@@ -3467,23 +3463,8 @@ impl FolderScanner {
                         folder = %folder.name,
                         "Scanner directory changed after enumeration"
                     );
-                    // Bind the downgrade to the existing plan before a parent acknowledges
-                    // this child. Older readers also reject a mixed sweep for certification.
-                    let Some(progress) = self.old_cache.info.scan_progress else {
+                    if !self.mark_directory_mutation() {
                         return Err(ScannerError::Io(err));
-                    };
-                    let downgraded = progress.downgrade_after_mutation(self.old_cache.info.scan_mutation_origin);
-                    if self.new_cache.info.scan_progress != Some(downgraded) {
-                        self.new_cache.info.scan_progress = Some(downgraded);
-                        self.new_cache.info.scan_mutation_origin = Some(progress.started_plan);
-                        self.new_cache.info.scan_source_trees = std::mem::take(&mut self.new_cache.info.scan_source_trees)
-                            .into_iter()
-                            .filter_map(|(source, tree)| {
-                                Arc::unwrap_or_clone(tree)
-                                    .downgrade_after_mutation(&self.old_cache.info)
-                                    .map(|tree| (source, Arc::new(tree)))
-                            })
-                            .collect();
                     }
                     listing.abandoned_children.clear();
                     return Ok(false);
@@ -3679,6 +3660,9 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
     // its persistent UUID, fencing replacements and clone-like device/inode IDs.
     if cache.info.scan_progress.is_some() && cache.info.scan_identity.is_some() {
         use crate::storage_api::owner::EcstoreDiskAPI;
+        if cache.info.scan_sweep_id.is_none_or(|id| id.is_nil()) {
+            cache.info.scan_sweep_id = Some(uuid::Uuid::new_v4());
+        }
         let endpoint = local_disk.endpoint().to_string();
         let source = match wait_for_scanner_io(&ctx, directory_cursor::physical_source(&local_disk, &cache.info)).await {
             Ok(source) => source?,
@@ -3832,6 +3816,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
         coverage_gap: false,
         raw_enumeration_progress: Vec::new(),
         directory_checkpoints,
+        directory_turn_mutated: Arc::default(),
         pending_size_reconciliation_keys: HashSet::new(),
         pending_size_reconciliation_scopes: HashSet::new(),
         pending_size_reconciliation_truncated: false,
@@ -3883,7 +3868,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
         .await
     {
         Ok(()) => {
-            directory_cursor::forget_bucket(&scanner.local_disk, &scanner.old_cache.info);
+            directory_cursor::forget_bucket(&scanner.old_cache.info);
             // Get the new cache and finalize it
             let coverage_gap = scanner.coverage_gap;
             scanner.reconcile_failed_objects_after_full_scan();
@@ -3958,7 +3943,7 @@ pub(crate) async fn scan_data_folder_scoped_with_set_width(
             }
         }
         Err(ScannerError::Io(err)) if directory_cursor::is_directory_changed_io_error(&err) => {
-            directory_cursor::forget_bucket(&scanner.local_disk, &scanner.old_cache.info);
+            directory_cursor::forget_bucket(&scanner.old_cache.info);
             let mut partial_cache = scanner.old_cache;
             if partial_cache.cache.is_empty() {
                 partial_cache
@@ -4290,6 +4275,7 @@ mod size_reconciliation_reconcile_tests {
             coverage_gap: false,
             raw_enumeration_progress: Vec::new(),
             directory_checkpoints: HashMap::new(),
+            directory_turn_mutated: Arc::default(),
             pending_size_reconciliation_keys: HashSet::new(),
             pending_size_reconciliation_scopes: HashSet::new(),
             pending_size_reconciliation_truncated: false,

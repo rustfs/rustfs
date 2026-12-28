@@ -50,11 +50,32 @@ pub enum Error {
     #[error("policy does not exist")]
     NoSuchPolicy,
 
+    #[error("policy already exists")]
+    PolicyAlreadyExists,
+
+    #[error("policy revision mismatch")]
+    PolicyRevisionMismatch,
+
     #[error("policy in use")]
     PolicyInUse,
 
+    #[error("user revision mismatch")]
+    UserRevisionMismatch,
+
+    #[error("user in use")]
+    UserInUse,
+
     #[error("group not empty")]
     GroupNotEmpty,
+
+    #[error("group already exists")]
+    GroupAlreadyExists,
+
+    #[error("group revision mismatch")]
+    GroupRevisionMismatch,
+
+    #[error("group revision unavailable")]
+    GroupRevisionUnavailable,
 
     #[error("invalid arguments specified")]
     InvalidArgument,
@@ -128,7 +149,14 @@ impl Clone for Error {
             Error::NoSuchGroup(s) => Error::NoSuchGroup(s.clone()),
             Error::NoSuchPolicy => Error::NoSuchPolicy,
             Error::PolicyInUse => Error::PolicyInUse,
+            Error::PolicyAlreadyExists => Error::PolicyAlreadyExists,
+            Error::PolicyRevisionMismatch => Error::PolicyRevisionMismatch,
+            Error::UserInUse => Error::UserInUse,
+            Error::UserRevisionMismatch => Error::UserRevisionMismatch,
             Error::GroupNotEmpty => Error::GroupNotEmpty,
+            Error::GroupAlreadyExists => Error::GroupAlreadyExists,
+            Error::GroupRevisionMismatch => Error::GroupRevisionMismatch,
+            Error::GroupRevisionUnavailable => Error::GroupRevisionUnavailable,
             Error::InvalidArgument => Error::InvalidArgument,
             Error::IamSysNotInitialized => Error::IamSysNotInitialized,
             Error::InvalidAccessKeyLength => Error::InvalidAccessKeyLength,

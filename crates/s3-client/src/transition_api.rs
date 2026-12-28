@@ -2098,7 +2098,7 @@ mod tests {
             vec![SocketAddr::new("169.254.169.254".parse().expect("metadata ip"), 0)],
         ])));
         let resolver = policy
-            .resolver_for_allow_private(&endpoint_url)
+            .resolver_for(&endpoint_url)
             .expect("resolver should construct")
             .with_resolve_override(move |host| {
                 if host != "rebind-tier.test" {

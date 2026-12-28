@@ -468,8 +468,8 @@ mod object;
 #[cfg(any(test, feature = "test-util"))]
 pub use object::DeleteAfterObjectLockSnapshotBarrier;
 pub(crate) use object::{
-    DecommissionFixedReadAnchor, ObjectLockDiagGuard, RemoteTuplePublicationCommitGuard, RemoteTuplePublicationFence,
-    SourceCleanupMutationFence, materialized_copy_user_defined, tiered_data_movement_source_matches,
+    DecommissionFixedReadAnchor, ObjectLockDiagGuard, PutPredecessors, RemoteTuplePublicationCommitGuard,
+    RemoteTuplePublicationFence, SourceCleanupMutationFence, materialized_copy_user_defined, tiered_data_movement_source_matches,
 };
 pub use object::{
     PrepareSelectObjectSnapshotError, PreparedGetObjectReader, SelectObjectSnapshot, SelectObjectSnapshotReadError,
@@ -928,6 +928,13 @@ impl ECStore {
     /// Pin the endpoint topology published by this store's instance.
     pub fn instance_endpoint_snapshot(&self) -> Option<Arc<EndpointServerPools>> {
         self.ctx.endpoint_snapshot()
+    }
+
+    /// Exclude a pool cutover from a topology-dependent operation. A request
+    /// captured before a completed cutover must not pin a retired store.
+    pub fn try_pin_topology(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        let guard = self.ctx.bucket_topology_gate().try_read_owned().ok()?;
+        (!self.is_retired()).then_some(guard)
     }
 
     /// Get this store instance's configured region.
@@ -3464,6 +3471,27 @@ mod tests {
         assert_eq!(endpoints_b.as_ref()[0].set_count, 2);
         assert!(!endpoints_a.as_ref()[0].legacy);
         assert!(endpoints_b.as_ref()[0].legacy);
+    }
+
+    #[tokio::test]
+    async fn topology_pin_excludes_cutover_for_the_serving_instance() {
+        let ctx = Arc::new(InstanceContext::new());
+        let gate = ctx.bucket_topology_gate();
+        let store = build_store_with_ctx(ctx.clone());
+        let rebound = build_store_with_ctx(ctx.clone());
+        let independent = build_store_with_ctx(Arc::new(InstanceContext::new()));
+        ctx.set_live_store(&store);
+        let pin = store.try_pin_topology().expect("stable topology");
+        assert!(gate.try_write().is_err());
+        drop(pin);
+        let cutover = gate.try_write().expect("no readers");
+        assert!(store.try_pin_topology().is_none());
+        assert!(rebound.try_pin_topology().is_none());
+        assert!(independent.try_pin_topology().is_some());
+        ctx.set_live_store(&rebound);
+        drop(cutover);
+        assert!(store.try_pin_topology().is_none());
+        assert!(rebound.try_pin_topology().is_some());
     }
 
     #[tokio::test]

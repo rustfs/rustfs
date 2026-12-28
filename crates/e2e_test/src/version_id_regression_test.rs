@@ -100,29 +100,45 @@ mod tests {
         assert_eq!(tags.tag_set(), expected, "version selector: {version:?}");
     }
 
-    async fn assert_null_tagging_across_versioning_changes(client: &Client, bucket: &str, key: &str) {
-        assert_version_tags(client, bucket, key, None, None).await;
-        assert_version_tags(client, bucket, key, Some("null"), None).await;
-        client
+    async fn put_version_tags(
+        client: &Client,
+        bucket: &str,
+        key: &str,
+        version: Option<&str>,
+        value: &str,
+        expected: Option<&str>,
+    ) {
+        let tag = Tag::builder().key("generation").value(value).build().expect("valid tag");
+        let output = client
             .put_object_tagging()
             .bucket(bucket)
             .key(key)
-            .version_id("null")
-            .tagging(
-                Tagging::builder()
-                    .tag_set(
-                        Tag::builder()
-                            .key("generation")
-                            .value("original-null")
-                            .build()
-                            .expect("valid tag"),
-                    )
-                    .build()
-                    .expect("valid tagging"),
-            )
+            .set_version_id(version.map(str::to_owned))
+            .tagging(Tagging::builder().tag_set(tag).build().expect("valid tagging"))
             .send()
             .await
-            .expect("tag the original null version");
+            .expect("PutObjectTagging");
+        assert_eq!(output.version_id(), expected, "PutObjectTagging selector: {version:?}");
+    }
+
+    async fn delete_version_tags(client: &Client, bucket: &str, key: &str, version: Option<&str>, expected: Option<&str>) {
+        let output = client
+            .delete_object_tagging()
+            .bucket(bucket)
+            .key(key)
+            .set_version_id(version.map(str::to_owned))
+            .send()
+            .await
+            .expect("DeleteObjectTagging");
+        assert_eq!(output.version_id(), expected, "DeleteObjectTagging selector: {version:?}");
+    }
+
+    async fn assert_null_tagging_across_versioning_changes(client: &Client, bucket: &str, key: &str) {
+        assert_version_tags(client, bucket, key, None, None).await;
+        assert_version_tags(client, bucket, key, Some("null"), None).await;
+        put_version_tags(client, bucket, key, None, "unversioned", None).await;
+        delete_version_tags(client, bucket, key, None, None).await;
+        put_version_tags(client, bucket, key, Some("null"), "original-null", None).await;
 
         enable_versioning(client, bucket)
             .await
@@ -142,55 +158,33 @@ mod tests {
         assert_version_tags(client, bucket, key, Some(version), Some("versioned")).await;
         assert_version_tags(client, bucket, key, Some("null"), Some("original-null")).await;
 
-        client
-            .put_object_tagging()
-            .bucket(bucket)
-            .key(key)
-            .version_id("null")
-            .tagging(
-                Tagging::builder()
-                    .tag_set(
-                        Tag::builder()
-                            .key("generation")
-                            .value("updated-null")
-                            .build()
-                            .expect("valid tag"),
-                    )
-                    .build()
-                    .expect("valid tagging"),
-            )
-            .send()
-            .await
-            .expect("update tags on the noncurrent null version");
+        put_version_tags(client, bucket, key, Some("null"), "updated-null", Some("null")).await;
         assert_version_tags(client, bucket, key, Some("null"), Some("updated-null")).await;
         assert_version_tags(client, bucket, key, None, Some("versioned")).await;
-        client
-            .delete_object_tagging()
-            .bucket(bucket)
-            .key(key)
-            .version_id("null")
-            .send()
-            .await
-            .expect("delete only the noncurrent null version tags");
+        delete_version_tags(client, bucket, key, Some("null"), Some("null")).await;
         assert_version_tags(client, bucket, key, Some("null"), None).await;
         assert_version_tags(client, bucket, key, Some(version), Some("versioned")).await;
 
         suspend_versioning(client, bucket).await.expect("suspend versioning");
+        delete_version_tags(client, bucket, key, None, Some(version)).await;
+        put_version_tags(client, bucket, key, None, "versioned", Some(version)).await;
         client
             .put_object()
             .bucket(bucket)
             .key(key)
-            .tagging("generation=suspended-null")
+            .tagging("generation=replacement")
             .body(ByteStream::from_static(b"replacement null version"))
             .send()
             .await
             .expect("replace the null version while suspended");
+        delete_version_tags(client, bucket, key, None, Some("null")).await;
+        put_version_tags(client, bucket, key, None, "suspended-null", Some("null")).await;
         assert_version_tags(client, bucket, key, None, Some("suspended-null")).await;
         assert_version_tags(client, bucket, key, Some("null"), Some("suspended-null")).await;
         assert_version_tags(client, bucket, key, Some(version), Some("versioned")).await;
 
         enable_versioning(client, bucket).await.expect("re-enable versioning");
-        client
+        let latest = client
             .put_object()
             .bucket(bucket)
             .key(key)
@@ -233,6 +227,17 @@ mod tests {
             );
         }
         assert_version_tags(client, bucket, key, None, Some("latest")).await;
+
+        let latest = latest.version_id().expect("latest UUID version");
+        assert_ne!(latest, version);
+        put_version_tags(client, bucket, key, None, "approved", Some(latest)).await;
+        assert_version_tags(client, bucket, key, None, Some("approved")).await;
+        assert_version_tags(client, bucket, key, Some(version), Some("versioned")).await;
+        delete_version_tags(client, bucket, key, None, Some(latest)).await;
+        assert_version_tags(client, bucket, key, None, None).await;
+        assert_version_tags(client, bucket, key, Some(version), Some("versioned")).await;
+        put_version_tags(client, bucket, key, Some(version), "historical", Some(version)).await;
+        delete_version_tags(client, bucket, key, Some(version), Some(version)).await;
     }
 
     /// Test 1: PutObject should return version_id when versioning is enabled

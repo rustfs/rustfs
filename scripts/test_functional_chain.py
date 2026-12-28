@@ -111,6 +111,35 @@ class RaceNativeToolsWorkflowTests(unittest.TestCase):
         return '\n'.join(line[10:] for line in shell.splitlines()
                          if not line.strip() or line.startswith('          '))
 
+    def test_selected_case_routes_only_security_upgrade_and_oidc_to_management(self):
+        name = 'Run selected canonical validation case'
+        workflow = (candidate.ROOT / '.github/workflows/rustfs-functional-chain.yml').read_text()
+        step = workflow.split('      - name: ' + name + '\n', 1)[1].split('        run: |', 1)[0]
+        self.assertIn("SUITE_ADMIN_ENDPOINT: ${{ secrets.RUSTFS_ADMIN_ENDPOINT || vars.RUSTFS_ADMIN_ENDPOINT || 'http://rustfs-node1:9001' }}", step)
+        body = self.chain_shell_step(name)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scripts = root / 'auto-testing/scripts'
+            scripts.mkdir(parents=True)
+            helper = scripts / 'run_validation_case.sh'
+            helper.write_text('#!/bin/bash\nset -eu\ntest -z "${SUITE_ADMIN_ENDPOINT+x}"\n'
+                              'printf "%s\\n" "$1" "$RUSTFS_API_ENDPOINT" "${RUSTFS_ADMIN_ENDPOINT:-}"\n')
+            helper.chmod(0o755)
+            git = root / 'git'
+            git.write_text('#!/bin/bash\necho "$AUTO_TESTING_SHA"\n')
+            git.chmod(0o755)
+            data, admin = 'https://data.example:9444', 'https://admin.example:9443'
+            env = dict(PATH=f'{root}:{os.environ["PATH"]}', VALIDATION_ROOT=temp, AUTO_TESTING_SHA='a' * 40,
+                       RUSTFS_API_ENDPOINT=data, SUITE_ADMIN_ENDPOINT=admin)
+            for case in ('oidc.login-and-session', 'iam.policy-enforcement', 'source-procedure.security.iam-102',
+                         'source-procedure.upgrade.upg-101', 'pool.status', 's3.basic-object-round-trip'):
+                with self.subTest(case=case):
+                    result = subprocess.run(['bash', '-c', body], cwd=root, env=dict(env, VALIDATION_CASE=case),
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    expected = '' if case.startswith(('pool.', 's3.')) else admin
+                    self.assertEqual(result.stdout.splitlines(), [case, data, expected])
+
     def test_race_actual_workflow_selection_preserves_legacy_and_propagates_failures(self):
         shell = self.chain_shell_step('Select exact-source race native evidence')
         g01 = 'heal.race-unversioned-overwrite'

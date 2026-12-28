@@ -1,14 +1,17 @@
 // Copyright 2024 RustFS Team
 // Licensed under the Apache License, Version 2.0.
 
-use super::{GATEWAY, USER_SECRET_KEY, create_bucket_in_the_store, create_user_allowed_on_one_bucket, s3_client, with_stack};
+use super::{
+    ENV_S3_STACK, GATEWAY, USER_SECRET_KEY, common, create_bucket_in_the_store, create_user_allowed_on_one_bucket, s3_client,
+    server_builder,
+};
 use aws_sdk_s3::types::{
     BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter,
 };
 use http::header::{CONTENT_TYPE, ETAG, HOST, IF_MATCH};
 use http::{Method, StatusCode};
 use rustfs::app::context::get_global_app_context;
-use rustfs::embedded::RustFSServer;
+use rustfs::embedded::{RustFSServer, find_available_port};
 use rustfs_ecstore::api::bucket::metadata_sys::HourlyLifecycleConfiguration;
 use rustfs_ecstore::api::error::is_err_object_not_found;
 use rustfs_ecstore::api::object::{ObjectOptions, PutObjReader};
@@ -83,15 +86,26 @@ async fn send_request(
 
 #[test]
 fn hourly_lifecycle_gateway_configures_and_reclaims_existing_objects() {
-    with_stack(GATEWAY, hourly_lifecycle_gateway_round_trip);
+    temp_env::with_var(ENV_S3_STACK, GATEWAY, || {
+        common::run_embedded_test(|| async {
+            let management_port = find_available_port().expect("a free management port");
+            let server = server_builder()
+                .management_address(format!("127.0.0.1:{management_port}"))
+                .build()
+                .await
+                .expect("start embedded server with separate management listener");
+            hourly_lifecycle_gateway_round_trip(&server).await;
+            server.shutdown().await;
+        });
+    });
 }
 
-async fn hourly_lifecycle_gateway_round_trip(server: RustFSServer) {
+async fn hourly_lifecycle_gateway_round_trip(server: &RustFSServer) {
     create_bucket_in_the_store(BUCKET).await;
     create_bucket_in_the_store("other-hourly-cache").await;
     create_user_allowed_on_one_bucket(READER, "s3:GetLifecycleConfiguration", BUCKET).await;
     create_user_allowed_on_one_bucket(WRITER, "s3:PutLifecycleConfiguration", BUCKET).await;
-    let endpoint = server.endpoint();
+    let endpoint = server.management_endpoint().expect("management listener");
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(10))
@@ -150,7 +164,7 @@ async fn hourly_lifecycle_gateway_round_trip(server: RustFSServer) {
         StatusCode::PRECONDITION_FAILED,
     );
 
-    let s3 = s3_client(&endpoint, server.access_key(), server.secret_key());
+    let s3 = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
     let written = s3
         .put_object()
         .bucket(BUCKET)

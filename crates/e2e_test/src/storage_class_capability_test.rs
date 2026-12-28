@@ -97,7 +97,7 @@ mod tests {
         env: &RustFSTestEnvironment,
         path: &str,
     ) -> Result<reqwest::Response, Box<dyn Error + Send + Sync>> {
-        let url = format!("{}{path}", env.url);
+        let url = format!("{}{path}", env.management_url()?);
         let uri = url.parse::<http::Uri>()?;
         let authority = uri.authority().ok_or("admin URL missing authority")?.to_string();
         let request = http::Request::builder()
@@ -382,7 +382,10 @@ mod tests {
         env.start_rustfs_server(Vec::new()).await?;
         let path = "/rustfs/admin/v4/runtime/capabilities";
 
-        let unsigned = local_http_client().get(format!("{}{path}", env.url)).send().await?;
+        let unsigned = local_http_client()
+            .get(format!("{}{path}", env.management_url()?))
+            .send()
+            .await?;
         assert_eq!(unsigned.status(), StatusCode::FORBIDDEN);
         let unsigned_body = unsigned.text().await?;
         assert!(

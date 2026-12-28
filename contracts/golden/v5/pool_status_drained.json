@@ -1,0 +1,21 @@
+{
+  "decommission": {
+    "etag": "\"e85503ecd7cf1b8b287b02fe7636982aba468bde5b9075b8d6632af115181d57\"",
+    "name": "decommissions/f4ac16e822cb48a5d950c6bd61031b704797373ce554df81f4538966a95a1525",
+    "pools": [
+      "pools/7518896b7618d9f039e9e2592f1196d5289f8dc53815b4a2ee7b7b083e7c3b78"
+    ],
+    "progress": {
+      "completed": "549755813888",
+      "state": "COMPLETE",
+      "updateTime": "2026-01-15T12:00:00Z"
+    }
+  },
+  "erasureSets": 1,
+  "etag": "\"aa2cf3244706da7d556fc297b351a10d57815f3afddf5254cb81df119a46e440\"",
+  "name": "pools/7518896b7618d9f039e9e2592f1196d5289f8dc53815b4a2ee7b7b083e7c3b78",
+  "rrsParity": 1,
+  "standardParity": 2,
+  "state": "DECOMMISSIONED",
+  "stripeWidth": 4
+}

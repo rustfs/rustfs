@@ -200,6 +200,9 @@ jobs:
             | tee -a "$GITHUB_ENV" "parity/$TARGET_NAME/target-env.txt"
 
       - name: Run implemented s3-tests
+        env:
+          # Older reference binaries provision the alternate user on the data listener.
+          RUSTFS_ADMIN_LEGACY_ON_S3: ${{ matrix.target.binary == 'reference' && 'true' || 'false' }}
         run: |
           set -euo pipefail
           report="parity/$TARGET_NAME"

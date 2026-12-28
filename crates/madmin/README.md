@@ -30,6 +30,8 @@
 
 ## 📚 Documentation
 
+Create `AdminClient` with the management origin, such as `http://127.0.0.1:9001`. Configure your S3 client with the data origin separately. If a trusted reverse proxy adds a path prefix, pass the full Admin API prefix to `with_api_prefix`, such as `/proxy/rustfs/admin`. For temporary credentials, pass the session token to `with_session_token`.
+
 For comprehensive documentation, examples, and usage guides, please visit the main [RustFS repository](https://github.com/rustfs/rustfs).
 
 ## 📄 License

@@ -297,6 +297,7 @@ class NativeEntryTests(unittest.TestCase):
         version = f"rustfs {value['version']}\nbuild target : {verify.TRIPLES[target]}\ngit commit   : {value['source_sha']}\nrust version : {value['toolchain']}\n"
         source = f'''#!/usr/bin/env python3
 import json, sys, threading
+import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
 store = {{}}
 if '--version' in sys.argv:
@@ -304,6 +305,8 @@ if '--version' in sys.argv:
 else:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path.startswith('/rustfs/console/') and os.environ.get('RUSTFS_CONSOLE_ENABLE') != 'true':
+                self.send_response(404); self.end_headers(); return
             if self.path == '/rustfs/console/version':
                 payload = json.dumps({{'version': {value['version']!r}, 'version_info': 'RELEASE.fixture', 'date': '2026-01-01T00:00:00Z'}}).encode()
                 self.send_response(200)

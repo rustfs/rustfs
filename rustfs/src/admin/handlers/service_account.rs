@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod writes_v5;
+pub(super) use writes_v5::ServiceAccountWriteV5Handler;
+
 use super::iam_error::iam_error_to_s3_error;
 use crate::admin::access_key_identity;
 use crate::admin::handlers::site_replication::{encode_service_account_replication_policy, site_replication_iam_change_hook};
@@ -241,7 +244,7 @@ fn add_service_account_parent_within_scope(
 /// qualify. Service accounts and credentials narrowed by a session policy or
 /// policy boundary must pass the full `Allow`/`Deny` IAM evaluation instead of
 /// acting as their parent identity.
-fn may_use_owner_self_service_fallback(cred: &StoredCredentials) -> bool {
+pub(super) fn may_use_owner_self_service_fallback(cred: &StoredCredentials) -> bool {
     !cred.is_service_account() && !claims_have_policy_boundary(cred.claims_or_empty())
 }
 
@@ -256,7 +259,7 @@ fn may_use_owner_self_service_fallback(cred: &StoredCredentials) -> bool {
 ///    non-empty parent matching the caller's resolved identity (`request_user_name`).
 ///    A `None` target — meaning `get_service_account` failed with a not-found or
 ///    decode error — denies fail-closed (backlog#806).
-fn non_admin_may_access_owned_service_account(
+pub(super) fn non_admin_may_access_owned_service_account(
     caller: &StoredCredentials,
     target_parent_user: Option<&str>,
     no_explicit_deny: bool,
@@ -679,7 +682,7 @@ struct AccessKeyQuery {
     pub access_key: String,
 }
 
-fn request_user_name(cred: &StoredCredentials) -> &str {
+pub(super) fn request_user_name(cred: &StoredCredentials) -> &str {
     if cred.parent_user.is_empty() {
         &cred.access_key
     } else {
@@ -687,7 +690,7 @@ fn request_user_name(cred: &StoredCredentials) -> &str {
     }
 }
 
-fn can_fallback_view_access_key_info(requester: &StoredCredentials, target: &StoredCredentials) -> bool {
+pub(super) fn can_fallback_view_access_key_info(requester: &StoredCredentials, target: &StoredCredentials) -> bool {
     if !may_use_owner_self_service_fallback(requester) {
         return false;
     }
@@ -837,6 +840,12 @@ impl Operation for UpdateServiceAccount {
             .update_service_account(&access_key, opts)
             .await
             .map_err(|e| map_service_account_lookup_error(e, "update service account failed"))?;
+        let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+        let revocation = crate::app::express_usecase::revoke_express_principal_cluster_wide(
+            revocation_context.as_deref(),
+            [access_key.as_str()],
+        )
+        .await;
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "service-account".to_string(),
@@ -849,6 +858,7 @@ impl Operation for UpdateServiceAccount {
         {
             warn!(access_key = %access_key, error = ?err, "site replication update service account hook failed");
         }
+        revocation?;
 
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
@@ -1611,8 +1621,15 @@ impl Operation for DeleteServiceAccount {
             Some(deleted_at)
         };
 
-        if let Some(deleted_at) = deleted_at
-            && let Err(err) = site_replication_iam_change_hook(SRIAMItem {
+        if let Some(deleted_at) = deleted_at {
+            let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+            let revocation = crate::app::express_usecase::revoke_express_principal_cluster_wide(
+                revocation_context.as_deref(),
+                [query.access_key.as_str()],
+            )
+            .await;
+
+            if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
                 r#type: "service-account".to_string(),
                 svc_acc_change: Some(SRSvcAccChange {
                     delete: Some(SRSvcAccDelete {
@@ -1627,17 +1644,19 @@ impl Operation for DeleteServiceAccount {
                 ..Default::default()
             })
             .await
-        {
-            warn!(
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SERVICE_ACCOUNT,
-                event = EVENT_ADMIN_SERVICE_ACCOUNT_STATE,
-                access_key = %query.access_key,
-                action = "delete",
-                result = "site_replication_hook_failed",
-                error = ?err,
-                "admin service account state"
-            );
+            {
+                warn!(
+                    component = LOG_COMPONENT_ADMIN,
+                    subsystem = LOG_SUBSYSTEM_SERVICE_ACCOUNT,
+                    event = EVENT_ADMIN_SERVICE_ACCOUNT_STATE,
+                    access_key = %query.access_key,
+                    action = "delete",
+                    result = "site_replication_hook_failed",
+                    error = ?err,
+                    "admin service account state"
+                );
+            }
+            revocation?;
         }
 
         let mut header = HeaderMap::new();

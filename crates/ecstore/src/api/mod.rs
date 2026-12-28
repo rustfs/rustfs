@@ -126,9 +126,10 @@ pub mod bucket {
         pub mod transition_transaction {
             pub use crate::bucket::lifecycle::transition_transaction::{
                 TransitionOperatorDeleteResult, TransitionOperatorError, TransitionOperatorProbe, TransitionOperatorStatus,
-                TransitionRecoveryRetryResult, TransitionRecoveryRetryStatus, delete_transition_candidate_for_operator,
-                finalize_missing_transition_transaction_for_operator, inspect_transition_recovery_retry_for_operator,
-                inspect_transition_transaction_for_operator, retry_transition_recovery_for_operator,
+                TransitionReconcileStep, TransitionRecoveryRetryResult, TransitionRecoveryRetryStatus,
+                delete_transition_candidate_for_operator, finalize_missing_transition_transaction_for_operator,
+                inspect_transition_recovery_retry_for_operator, inspect_transition_transaction_for_operator,
+                reconcile_transition_transaction_if_current, retry_transition_recovery_for_operator,
             };
             #[cfg(feature = "test-util")]
             pub use crate::bucket::lifecycle::transition_transaction::{
@@ -232,14 +233,19 @@ pub mod bucket {
     }
 
     pub mod metadata_sys {
-        pub use rustfs_lifecycle::{HourlyLifecycleConfiguration, HourlyLifecycleUpdate};
+        pub use crate::bucket::metadata_sys::{BucketSettingsSnapshot, ReplicationRuleCommit, ReplicationRuleRequest};
+        pub use rustfs_lifecycle::{
+            HourlyLifecycleConfiguration, HourlyLifecycleFilter, HourlyLifecycleRule, HourlyLifecycleStatus, HourlyLifecycleTag,
+            HourlyLifecycleUpdate,
+        };
 
         pub use crate::bucket::metadata_sys::{
-            BucketConfigPublishHook, BucketMetadataMutationGuard, BucketMetadataSys, MAX_HOURLY_LIFECYCLE_CONFIG_BYTES,
-            ObjectLockConfigState, ScannerBucketIncarnationReadGuard, acquire_bucket_metadata_transaction_lock,
-            acquire_bucket_metadata_transaction_lock_for_incarnation, acquire_scanner_bucket_incarnation_fence,
-            acquire_scanner_bucket_incarnation_read_fence, capture_bucket_metadata_incarnation, delete, delete_if_incarnation,
-            delete_if_incarnation_at, delete_under_transaction_lock, find_object_lock_config_state, get, get_accelerate_config,
+            BucketConfigPublishHook, BucketEngineSnapshot, BucketListingSnapshot, BucketMetadataMutationGuard, BucketMetadataSys,
+            MAX_HOURLY_LIFECYCLE_CONFIG_BYTES, ObjectLockConfigState, ScannerBucketIncarnationReadGuard,
+            acquire_bucket_metadata_transaction_lock, acquire_bucket_metadata_transaction_lock_for_incarnation,
+            acquire_scanner_bucket_incarnation_fence, acquire_scanner_bucket_incarnation_read_fence,
+            capture_bucket_metadata_incarnation, delete, delete_if_incarnation, delete_if_incarnation_at,
+            delete_under_transaction_lock, find_object_lock_config_state, get, get_accelerate_config,
             get_authoritative_tagging_config, get_bucket_policy, get_bucket_policy_raw, get_bucket_targets_config,
             get_config_from_disk, get_cors_config, get_durability_config, get_etag_config, get_expiration_lifecycle_configs,
             get_global_bucket_metadata_sys, get_hourly_lifecycle_config, get_lifecycle_config, get_logging_config,
@@ -247,11 +253,11 @@ pub mod bucket {
             get_on_demand_migration_config_in, get_public_access_block_config, get_quota_config, get_replication_config,
             get_request_payment_config, get_s3_tagging_config, get_sse_config, get_tagging_config, get_versioning_config,
             get_website_config, init_bucket_metadata_sys, list_bucket_targets, read_hourly_lifecycle_config,
-            register_bucket_config_subscriber, reload_bucket_metadata, remove_bucket_metadata, remove_bucket_metadata_if_absent,
-            replace_hourly_lifecycle_config, set_bucket_metadata, update, update_bucket_targets_under_transaction_lock,
-            update_config_with, update_if_incarnation, update_if_incarnation_at, update_quota_if_incarnation,
-            update_quota_if_incarnation_at, update_s3_tagging_config, update_under_transaction_lock,
-            update_under_transaction_lock_at,
+            read_scoped_engine_snapshot, read_scoped_listing_snapshot, register_bucket_config_subscriber, reload_bucket_metadata,
+            remove_bucket_metadata, remove_bucket_metadata_if_absent, replace_hourly_lifecycle_config, set_bucket_metadata,
+            update, update_bucket_targets_under_transaction_lock, update_config_with, update_if_incarnation,
+            update_if_incarnation_at, update_quota_if_incarnation, update_quota_if_incarnation_at, update_s3_tagging_config,
+            update_under_transaction_lock, update_under_transaction_lock_at, update_versioned_bucket_replication,
         };
         #[cfg(feature = "test-util")]
         pub use crate::bucket::metadata_sys::{ConfigWriteLockProbe, test_support};
@@ -296,7 +302,7 @@ pub mod bucket {
         };
 
         pub mod checker {
-            pub use crate::bucket::quota::checker::{QuotaChecker, record_reservation_protocol_migration};
+            pub use crate::bucket::quota::checker::{BucketQuotaSnapshot, QuotaChecker, record_reservation_protocol_migration};
         }
     }
 
@@ -323,8 +329,10 @@ pub mod bucket {
         };
         pub use crate::bucket::replication::{
             AUDITED_REPLICA_REPAIR_PATH, AuditedReplicaRepairKind, LegacyChecksumReceipt, LegacyReplicaRepairEvidence,
-            LegacyReplicaVersionSnapshot, REPLICA_REPAIR_EVIDENCE_SHA256, REPLICA_TAG_REPAIR_PATH, ReplicaMetadataReport,
-            ReplicaTagRepairRequest, inspect_legacy_replica_metadata,
+            LegacyReplicaVersionSnapshot, REPLICA_REPAIR_DEPLOYMENT_HEADER, REPLICA_REPAIR_EVIDENCE_SHA256,
+            REPLICA_REPAIR_GUARDED_DIGEST_HEADER, REPLICA_TAG_REPAIR_PATH, ReplicaMetadataReport, ReplicaTagRepairRequest,
+            SiteReplicaRepairEndpoint, SiteReplicaRepairEndpointResolver, inspect_legacy_replica_metadata,
+            inspect_legacy_replica_metadata_with_site_admin, repair_previewed_replica_tags,
         };
         pub use crate::bucket::replication::{
             BucketReplicationResyncStatus, BucketReplicationStat, BucketReplicationStats, BucketStats,
@@ -360,7 +368,8 @@ pub mod bucket {
 
     pub mod target {
         pub use crate::bucket::target::{
-            ARN, BucketTarget, BucketTargetType, BucketTargets, Credentials, LatencyStat, duration_from_secs_or_nanos,
+            ARN, BucketTarget, BucketTargetType, BucketTargets, Credentials, LatencyStat, ReplicaRepairEndpoint,
+            duration_from_secs_or_nanos,
         };
     }
 
@@ -436,16 +445,72 @@ pub mod config {
             crate::config::com::read_config_preserve_empty_with_metadata_opts(api, file, opts).await
         }
 
+        /// Commit the exact configuration revision observed under this object's write guard.
+        ///
+        /// # Errors
+        /// Rejects lost locks, conflicting writes, or a missing committed generation.
+        pub async fn save_config_if_current_no_lock(
+            api: std::sync::Arc<crate::store::ECStore>,
+            file: &str,
+            data: Vec<u8>,
+            expected_etag: Option<String>,
+            guard: &crate::object_api::WriteCommitGuard,
+        ) -> crate::error::Result<uuid::Uuid> {
+            use crate::error::Error;
+            use crate::object_api::{ObjectOptions, WriteCompletion};
+            use crate::storage_api_contracts::object::HTTPPreconditions;
+            let condition = match expected_etag {
+                Some(etag) if !etag.trim().is_empty() => HTTPPreconditions {
+                    if_match: Some(etag),
+                    ..Default::default()
+                },
+                Some(_) => return Err(Error::CorruptedFormat),
+                None => HTTPPreconditions {
+                    if_none_match: Some("*".to_owned()),
+                    ..Default::default()
+                },
+            };
+            let mut options = ObjectOptions {
+                max_parity: true,
+                write_completion: WriteCompletion::TailDrained,
+                http_preconditions: Some(condition),
+                ..Default::default()
+            };
+            options.add_write_commit_guard(guard);
+            if guard.is_lock_lost() {
+                return Err(Error::other("configuration write lock was lost"));
+            }
+            let written = crate::config::com::save_config_with_opts_and_metadata(api, file, data, &options).await?;
+            if guard.is_lock_lost() {
+                return Err(Error::other("configuration write lock was lost"));
+            }
+            written.data_dir.filter(|id| !id.is_nil()).ok_or(Error::CorruptedFormat)
+        }
+
+        /// Read a configuration record with a caller-supplied size limit, preserving empty records.
+        ///
+        /// # Errors
+        /// Returns the underlying storage error if the record is missing, too large or unreadable.
+        pub async fn read_config_limited_preserve_empty_with_metadata_opts(
+            api: std::sync::Arc<crate::store::ECStore>,
+            file: &str,
+            opts: &crate::object_api::ObjectOptions,
+            max_bytes: usize,
+        ) -> crate::error::Result<(Vec<u8>, crate::object_api::ObjectInfo)> {
+            crate::config::com::read_config_limited_preserve_empty_with_metadata_opts(api, file, opts, max_bytes).await
+        }
+
         pub use crate::config::com::{
-            COMMA_SEPARATED_LISTS, CONFIG_PREFIX, ENV_CONFIG_RECOVER_ON_CORRUPTION, STORAGE_CLASS_SUB_SYS,
+            COMMA_SEPARATED_LISTS, CONFIG_PREFIX, ENV_CONFIG_RECOVER_ON_CORRUPTION, PersistedServerConfig, STORAGE_CLASS_SUB_SYS,
             ServerConfigCorruptError, ServerConfigSaveResult, ServerConfigSnapshot, delete_config, delete_config_no_lock,
             is_server_config_corrupt_error, lookup_configs, read_config, read_config_no_lock, read_config_with_metadata,
             read_config_without_migrate, read_config_without_migrate_no_lock, read_existing_server_config_no_lock,
-            read_optional_server_config, read_server_config_snapshot, read_server_config_with_generation, save_config,
-            save_config_no_lock, save_config_with_opts, save_config_with_opts_quiet, save_server_config,
-            save_server_config_no_lock, save_server_config_snapshot, save_server_config_snapshot_with_generation,
-            server_config_path, try_migrate_server_config, with_config_object_read_lock, with_config_object_write_lock,
-            with_server_config_read_lock, with_server_config_write_lock,
+            read_optional_server_config, read_optional_server_config_with_generation, read_server_config_snapshot,
+            read_server_config_with_generation, save_config, save_config_no_lock, save_config_with_opts,
+            save_config_with_opts_quiet, save_server_config, save_server_config_no_lock, save_server_config_snapshot,
+            save_server_config_snapshot_with_generation, server_config_path, try_migrate_server_config,
+            with_config_object_read_lock, with_config_object_write_lock, with_server_config_read_lock,
+            with_server_config_write_lock,
         };
     }
 
@@ -649,8 +714,9 @@ pub mod notification {
 
 pub mod integrity {
     pub use crate::services::integrity::{
-        IntegrityError, InventoryItem, InventoryPage, ItemRequest, ItemResult, ItemState, Job, JobMode, JobRequest, JobState,
-        Protection, Readiness, control_job, create_job, get_job, inventory, readiness, resume_job,
+        AuditPlan, IntegrityError, InventoryItem, InventoryPage, ItemRequest, ItemResult, ItemState, Job, JobControl, JobMode,
+        JobRequest, JobState, Protection, Readiness, control_if_current, control_job, create_job, get_job, inventory, plan_audit,
+        readiness, resume_job,
     };
 }
 
@@ -824,6 +890,7 @@ pub mod store_list {
 
 pub mod storage {
     pub use crate::core::pools::{HealLifecycleExpiryContext, POOL_META_NAME};
+    pub use crate::disk::local::express::permit::DirectoryPublication;
     pub use crate::store::HealWalkVersion;
     pub use crate::store::delete_recovery_inventory::{
         DeleteResidueInventoryPage, DeleteResidueSource, DeleteResidueSourceStatus,

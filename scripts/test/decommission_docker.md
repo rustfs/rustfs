@@ -9,7 +9,7 @@ This setup simulates a two-pool RustFS cluster locally with Docker so decommissi
 - Two pools
 - Four disks per pool
 - S3 API on `http://127.0.0.1:9100`
-- Console on `http://127.0.0.1:9101`
+- Management API and Console on `http://127.0.0.1:9101`
 - Tier backend S3 API on `http://127.0.0.1:9200`
 
 Pool cmdlines used by admin decommission:
@@ -30,7 +30,7 @@ Pool cmdlines used by admin decommission:
    `./scripts/test/decommission_docker.sh up`
 2. Prepare test data:
    `./scripts/test/decommission_validation.sh prepare rustfs-decom`
-3. Start decommission on pool 1:
+3. Set `export DECOM_ADMIN_ENDPOINT=http://127.0.0.1:9101` and start decommission on pool 1:
    `./scripts/test/decommission_validation.sh start rustfs-decom '/data/pool1/disk{1...4}'`
 4. Wait for completion:
    `./scripts/test/decommission_validation.sh wait rustfs-decom '/data/pool1/disk{1...4}' 900`

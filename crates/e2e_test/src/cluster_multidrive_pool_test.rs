@@ -144,7 +144,7 @@ async fn assert_historical_head_responses(cluster: &RustFSTestClusterEnvironment
 }
 
 async fn assert_historical_heal_result(cluster: &RustFSTestClusterEnvironment, key: &str, expected_detail: &str) -> TestResult {
-    let path = format!("{}/rustfs/admin/v3/heal/{HISTORICAL_BUCKET}/{key}", cluster.nodes[0].url);
+    let path = format!("{}/rustfs/admin/v3/heal/{HISTORICAL_BUCKET}/{key}", cluster.nodes[0].admin_url());
     let options =
         r#"{"recursive":false,"dryRun":false,"remove":true,"recreate":false,"scanMode":1,"updateParity":false,"nolock":false}"#;
     let response =

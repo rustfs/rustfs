@@ -328,6 +328,7 @@ fn site_replication_item(credentials: &rustfs_credentials::Credentials, updated_
             session_token: credentials.session_token.clone(),
             parent_user: credentials.parent_user.clone(),
             parent_policy_mapping: OIDC_STS_REQUIRES_VIRTUAL_PARENT_RECEIVER_POLICY.to_string(),
+            parent_updated_at: None,
             api_version: Some(SITE_REPL_API_VERSION.to_string()),
         }),
         updated_at: Some(updated_at),

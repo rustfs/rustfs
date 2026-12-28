@@ -25,6 +25,14 @@ fn vector_action_plan_covers_all_actions_and_additional_combinations() {
         assert_eq!(<&str>::from(primary_action(operation)), format!("s3vectors:{}", operation.name()));
         assert_eq!(required_actions(&request_for(operation)), vec![primary_action(operation)]);
     }
+    let Request::QueryVectors(mut by_key) = request_for(Operation::QueryVectors) else {
+        unreachable!()
+    };
+    by_key.query_vector = None;
+    assert_eq!(
+        required_actions(&Request::QueryVectors(by_key)),
+        vec![S3VectorsAction::QueryVectorsAction, S3VectorsAction::GetVectorsAction]
+    );
     for filter in [None, Some(Value::Null), Some(json!({"project":"search"}))] {
         for metadata in [None, Some(false), Some(true)] {
             for distance in [None, Some(false), Some(true)] {

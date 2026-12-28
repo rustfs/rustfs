@@ -117,6 +117,503 @@ fn registered_admin_router() -> S3Router<AdminOperation> {
 
 fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
     vec![
+        admin_route(Method::GET, "/v5/apiCapabilities"),
+        admin_route(Method::POST, "/v5/uploads"),
+        admin_route_sample(Method::GET, "/v5/uploads/{upload}", "/v5/uploads/example"),
+        admin_route_sample(Method::DELETE, "/v5/uploads/{upload}", "/v5/uploads/example"),
+        admin_route_sample(Method::PUT, "/media/v5/uploads/{upload}", "/media/v5/uploads/example"),
+        admin_route(Method::POST, "/v5/iamExports"),
+        admin_route_sample(Method::GET, "/v5/artifacts/{artifact}", "/v5/artifacts/example"),
+        admin_route_sample(Method::GET, "/media/v5/artifacts/{artifact}", "/media/v5/artifacts/example"),
+        admin_route_sample(Method::GET, "/v5/buckets/{bucket}/quota", "/v5/buckets/photos/quota"),
+        admin_route_sample(Method::PATCH, "/v5/buckets/{bucket}/quota", "/v5/buckets/photos/quota"),
+        admin_route_sample(Method::POST, "/v5/buckets/{bucket}/quota:clear", "/v5/buckets/photos/quota:clear"),
+        admin_route(Method::GET, "/v5/account"),
+        admin_route(Method::GET, "/v5/account/usage"),
+        admin_route(Method::GET, "/v5/account/adminStatus"),
+        admin_route(Method::GET, "/v5/account/mfa"),
+        admin_route(Method::POST, "/v5/account:changePassword"),
+        admin_route(Method::POST, "/v5/account/mfa:enroll"),
+        admin_route(Method::POST, "/v5/account/mfa:activate"),
+        admin_route(Method::POST, "/v5/account/mfa:disable"),
+        admin_route(Method::POST, "/v5/account/mfa:regenerateRecoveryCodes"),
+        admin_route(Method::POST, "/v5/account:beginMfaChallenge"),
+        admin_route(Method::POST, "/v5/account:checkPermissions"),
+        admin_route_sample(Method::GET, "/v5/configSections/{section}", "/v5/configSections/notify_webhook:primary"),
+        admin_route_sample(
+            Method::PATCH,
+            "/v5/configSections/{section}",
+            "/v5/configSections/identity_openid:primary",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/configSections/{section}:reset",
+            "/v5/configSections/identity_openid:primary:reset",
+        ),
+        admin_route_sample(Method::GET, "/v5/configSchemas/{schema}", "/v5/configSchemas/scanner"),
+        admin_route(Method::GET, "/v5/configRevisions"),
+        admin_route(Method::GET, "/v5/configuration"),
+        admin_route(Method::PATCH, "/v5/configuration"),
+        admin_route_sample(
+            Method::POST,
+            "/v5/configRevisions/{revision}:restore",
+            "/v5/configRevisions/22af8946-73b1-4d42-89b4-e3656d2a64aa:restore",
+        ),
+        admin_route(Method::POST, "/v5/configRevisions:purge"),
+        admin_route(Method::GET, "/v5/storageUnits"),
+        admin_route(Method::PATCH, "/v5/storageUnits"),
+        admin_route_sample(Method::GET, "/v5/buckets/{bucket}/kvOverview", "/v5/buckets/photos/kvOverview"),
+        admin_route_sample(
+            Method::POST,
+            "/v5/buckets/{bucket}/kvEntries:verifyRead",
+            "/v5/buckets/photos/kvEntries:verifyRead",
+        ),
+        admin_route_sample(Method::GET, "/v5/buckets/{bucket}/quotaStats", "/v5/buckets/photos/quotaStats"),
+        admin_route(Method::GET, "/v5/runtimeCapabilities"),
+        admin_route(Method::GET, "/v5/releaseInfo"),
+        admin_route(Method::GET, "/v5/moduleSwitches"),
+        admin_route(Method::PATCH, "/v5/moduleSwitches"),
+        admin_route(Method::GET, "/v5/extensions"),
+        admin_route(Method::GET, "/v5/extensionInstances"),
+        admin_route(Method::GET, "/v5/plugins"),
+        admin_route(Method::GET, "/v5/pluginInstances"),
+        admin_route_sample(
+            Method::GET,
+            "/v5/pluginInstances/{instance}",
+            "/v5/pluginInstances/builtin:webhook:notify:primary",
+        ),
+        admin_route(Method::POST, "/v5/pluginInstances"),
+        admin_route_sample(
+            Method::PATCH,
+            "/v5/pluginInstances/{instance}",
+            "/v5/pluginInstances/builtin:webhook:notify:primary",
+        ),
+        admin_route_sample(
+            Method::DELETE,
+            "/v5/pluginInstances/{instance}",
+            "/v5/pluginInstances/builtin:webhook:notify:primary",
+        ),
+        admin_route(Method::GET, "/v5/auditTargets"),
+        admin_route(Method::GET, "/v5/notificationTargets"),
+        admin_route(Method::POST, "/v5/auditTargets"),
+        admin_route_sample(Method::PATCH, "/v5/auditTargets/{target}", "/v5/auditTargets/webhook:primary"),
+        admin_route_sample(Method::DELETE, "/v5/auditTargets/{target}", "/v5/auditTargets/webhook:primary"),
+        admin_route(Method::POST, "/v5/notificationTargets"),
+        admin_route_sample(
+            Method::PATCH,
+            "/v5/notificationTargets/{target}",
+            "/v5/notificationTargets/webhook:primary",
+        ),
+        admin_route_sample(
+            Method::DELETE,
+            "/v5/notificationTargets/{target}",
+            "/v5/notificationTargets/webhook:primary",
+        ),
+        admin_route_sample(
+            Method::GET,
+            "/v5/notificationTargets/{target}/subscriptions",
+            "/v5/notificationTargets/webhook:primary/subscriptions",
+        ),
+        admin_route(Method::GET, "/v5/users"),
+        admin_route(Method::POST, "/v5/users"),
+        admin_route_sample(Method::POST, "/v5/users/{user}:setAccess", "/v5/users/example:setAccess"),
+        admin_route_sample(Method::POST, "/v5/users/{user}:resetSecret", "/v5/users/example:resetSecret"),
+        admin_route_sample(Method::POST, "/v5/users/{user}:resetMfa", "/v5/users/example:resetMfa"),
+        admin_route_sample(Method::GET, "/v5/users/{user}", "/v5/users/example"),
+        admin_route_sample(Method::DELETE, "/v5/users/{user}", "/v5/users/example"),
+        admin_route_sample(Method::POST, "/v5/users/{user}:enable", "/v5/users/example:enable"),
+        admin_route_sample(Method::POST, "/v5/users/{user}:disable", "/v5/users/example:disable"),
+        admin_route_sample(Method::GET, "/v5/users/{user}/mfa", "/v5/users/example/mfa"),
+        admin_route(Method::GET, "/v5/serviceAccounts"),
+        admin_route_sample(Method::GET, "/v5/serviceAccounts/{service_account}", "/v5/serviceAccounts/example"),
+        admin_route(Method::POST, "/v5/serviceAccounts"),
+        admin_route(Method::POST, "/v5/serviceAccounts:issue"),
+        admin_route_sample(Method::PATCH, "/v5/serviceAccounts/{service_account}", "/v5/serviceAccounts/example"),
+        admin_route_sample(
+            Method::POST,
+            "/v5/serviceAccounts/{service_account}:rotateSecret",
+            "/v5/serviceAccounts/example:rotateSecret",
+        ),
+        admin_route_sample(Method::DELETE, "/v5/serviceAccounts/{service_account}", "/v5/serviceAccounts/example"),
+        admin_route(Method::GET, "/v5/accessKeys"),
+        admin_route_sample(Method::GET, "/v5/accessKeys/{key}", "/v5/accessKeys/example"),
+        admin_route(Method::POST, "/v5/accessKeys:search"),
+        admin_route_sample(Method::GET, "/v5/temporaryAccounts/{temporary_account}", "/v5/temporaryAccounts/example"),
+        admin_route(Method::GET, "/v5/identityProviders"),
+        admin_route_sample(Method::GET, "/v5/identityProviders/{provider}", "/v5/identityProviders/oidc:default"),
+        admin_route(Method::POST, "/v5/identityProviders"),
+        admin_route_sample(Method::PATCH, "/v5/identityProviders/{provider}", "/v5/identityProviders/oidc:default"),
+        admin_route_sample(Method::DELETE, "/v5/identityProviders/{provider}", "/v5/identityProviders/oidc:default"),
+        admin_route(Method::POST, "/v5/identityProviders:validate"),
+        admin_route_sample(
+            Method::POST,
+            "/v5/identityProviders/{provider}:revokeTokens",
+            "/v5/identityProviders/oidc:default:revokeTokens",
+        ),
+        admin_route(Method::POST, "/v5/policyBindings:batchReplace"),
+        admin_route(Method::POST, "/v5/users:batchDelete"),
+        admin_route(Method::POST, "/v5/serviceAccounts:batchDelete"),
+        admin_route(Method::GET, "/v5/groups"),
+        admin_route(Method::POST, "/v5/groups"),
+        admin_route(Method::POST, "/v5/groups:batchModifyMembers"),
+        admin_route(Method::POST, "/v5/buckets:provision"),
+        admin_route(Method::DELETE, "/v5/buckets/{bucket}"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/objects:modifyTags"),
+        admin_route(Method::POST, "/v5/objectZipDownloads"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/objectDeletions"),
+        admin_route(Method::POST, "/v5/objectTransfers"),
+        admin_route(Method::PATCH, "/v5/buckets/{bucket}/migration"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/migration:reset"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/backfill:start"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/durability"),
+        admin_route(Method::PATCH, "/v5/buckets/{bucket}/durability"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/durability:reset"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/etagConfig"),
+        admin_route(Method::PATCH, "/v5/buckets/{bucket}/etagConfig"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/etagConfig:reset"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/hourlyLifecycle"),
+        admin_route(Method::PATCH, "/v5/buckets/{bucket}/hourlyLifecycle"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/usage"),
+        admin_route(Method::GET, "/v5/integrityReadiness"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/integrityInventory"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/integrityJobs/{job}"),
+        admin_route(Method::GET, "/v5/siteReplication/metadata"),
+        admin_route(Method::GET, "/v5/siteReplication/repairStatus"),
+        admin_route(Method::GET, "/v5/siteReplication/removalCapabilities"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/quota:check"),
+        admin_route(Method::POST, "/v5/buckets:migrateQuotaProtocol"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/integrityJobs"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/integrityJobs/{job}:pause"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/integrityJobs/{job}:resume"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/integrityJobs/{job}:cancel"),
+        admin_route(Method::GET, "/v5/tierStats"),
+        admin_route(Method::POST, "/v5/tiers/{tier}:verify"),
+        admin_route(Method::GET, "/v5/tiers/{tier}/latestMutation"),
+        admin_route(Method::GET, "/v5/tiers/{tier}/mutations/{mutation}"),
+        admin_route(Method::GET, "/v5/batchJobs"),
+        admin_route(Method::GET, "/v5/batchJobs/{job}"),
+        admin_route(Method::GET, "/v5/batchJobs/{job}/status"),
+        admin_route(Method::POST, "/v5/batchJobs"),
+        admin_route(Method::POST, "/v5/batchJobs/{job}:cancel"),
+        admin_route(Method::GET, "/v5/transitionJobs/{job}"),
+        admin_route(Method::GET, "/v5/transitionTransactions/{transaction}"),
+        admin_route(Method::GET, "/v5/transitionState"),
+        admin_route(Method::GET, "/v5/recoveryRecords"),
+        admin_route(Method::GET, "/v5/recoveryRecords/{record}"),
+        admin_route(Method::GET, "/v5/replicationMetrics"),
+        admin_route(Method::GET, "/v5/replicationFailures"),
+        admin_route(Method::GET, "/v5/legacyReplicaMetadata"),
+        admin_route(Method::POST, "/v5/siteReplication:testNetwork"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}:recover"),
+        admin_route(Method::POST, "/v5/bucketMetadataExports"),
+        admin_route(Method::POST, "/v5/iamImports"),
+        admin_route(Method::POST, "/v5/bucketMetadataImports"),
+        admin_route(Method::POST, "/v5/replicationDiffs"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}:repairReplicaMetadata"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}:repairReplicaTags"),
+        admin_route(Method::POST, "/v5/legacyReplicaMetadata:repair"),
+        admin_route(Method::POST, "/v5/siteResyncs"),
+        admin_route(Method::POST, "/v5/siteResyncs/{resync}:cancel"),
+        admin_route(Method::PATCH, "/v5/siteReplication"),
+        admin_route(Method::POST, "/v5/siteReplication:editState"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/replicationTargets"),
+        admin_route(Method::PATCH, "/v5/buckets/{bucket}/replicationTargets/{target}"),
+        admin_route(Method::POST, "/v5/siteReplication:rotateServiceAccount"),
+        admin_route(Method::PATCH, "/v5/replicationSites/{site}"),
+        admin_route(Method::POST, "/v5/tiers"),
+        admin_route(Method::PATCH, "/v5/tiers/{tier}"),
+        admin_route(Method::DELETE, "/v5/tiers/{tier}"),
+        admin_route(Method::POST, "/v5/tiers:clear"),
+        admin_route(Method::POST, "/v5/tiers/{tier}:retryCleanup"),
+        admin_route(Method::POST, "/v5/tiers/{tier}/mutations/{mutation}:cancel"),
+        admin_route(Method::POST, "/v5/recoveryRecords/{record}:export"),
+        admin_route(Method::POST, "/v5/transitionJobs"),
+        admin_route(Method::POST, "/v5/transitionJobs/{job}:cancel"),
+        admin_route(Method::POST, "/v5/transitionTransactions/{transaction}:reconcile"),
+        admin_route(Method::POST, "/v5/transitionState:reconcile"),
+        admin_route(Method::POST, "/v5/recoveryRecords/{record}:abandonRemoteCleanup"),
+        admin_route(Method::POST, "/v5/recoveryRecords/{record}:retryTransition"),
+        admin_route(Method::POST, "/v5/siteReplication:addSites"),
+        admin_route(Method::POST, "/v5/siteReplication:removeSites"),
+        admin_route(Method::POST, "/v5/siteReplication:repair"),
+        admin_route_sample(
+            Method::POST,
+            "/v5/bucketSetups/{setup}:resume",
+            "/v5/bucketSetups/b953f371-9337-485b-88e7-55ea90ba3143:resume",
+        ),
+        admin_route_sample(Method::GET, "/v5/groups/{group}", "/v5/groups/example"),
+        admin_route_sample(Method::DELETE, "/v5/groups/{group}", "/v5/groups/example"),
+        admin_route_sample(Method::POST, "/v5/groups/{group}:addMembers", "/v5/groups/example:addMembers"),
+        admin_route_sample(Method::POST, "/v5/groups/{group}:removeMembers", "/v5/groups/example:removeMembers"),
+        admin_route_sample(Method::POST, "/v5/groups/{group}:enable", "/v5/groups/example:enable"),
+        admin_route_sample(Method::POST, "/v5/groups/{group}:disable", "/v5/groups/example:disable"),
+        admin_route(Method::GET, "/v5/policies"),
+        admin_route(Method::POST, "/v5/policies"),
+        admin_route_sample(Method::GET, "/v5/policies/{policy}", "/v5/policies/example"),
+        admin_route_sample(Method::PATCH, "/v5/policies/{policy}", "/v5/policies/example"),
+        admin_route_sample(Method::DELETE, "/v5/policies/{policy}", "/v5/policies/example"),
+        admin_route(Method::POST, "/v5/policyBindings:attach"),
+        admin_route(Method::POST, "/v5/policyBindings:detach"),
+        admin_route(Method::POST, "/v5/policyBindings:replace"),
+        admin_route(Method::POST, "/v5/policyBindings:search"),
+        admin_route(Method::GET, "/v5/cluster"),
+        admin_route(Method::GET, "/v5/pools"),
+        admin_route_sample(
+            Method::GET,
+            "/v5/pools/{pool}",
+            "/v5/pools/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ),
+        admin_route(Method::GET, "/v5/poolMaintenance"),
+        admin_route(Method::GET, "/v5/decommissions"),
+        admin_route(Method::POST, "/v5/pools:checkConfig"),
+        admin_route(Method::POST, "/v5/pools:enterMaintenance"),
+        admin_route(Method::POST, "/v5/pools:exitMaintenance"),
+        admin_route(Method::POST, "/v5/pools:preflightReload"),
+        admin_route(Method::POST, "/v5/pools:reload"),
+        admin_route_sample(
+            Method::POST,
+            "/v5/nodes/{node}:restart",
+            "/v5/nodes/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:restart",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/nodes/{node}:stop",
+            "/v5/nodes/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:stop",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/nodes/{node}:freeze",
+            "/v5/nodes/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:freeze",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/nodes/{node}:unfreeze",
+            "/v5/nodes/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:unfreeze",
+        ),
+        admin_route(Method::POST, "/v5/objectDataCache:flush"),
+        admin_route(Method::POST, "/v5/scanner:resetCycle"),
+        admin_route(Method::POST, "/v5/scanner:resetUsage"),
+        admin_route(Method::POST, "/v5/decommissions"),
+        admin_route_sample(
+            Method::POST,
+            "/v5/decommissions/{decommission}:cancel",
+            "/v5/decommissions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:cancel",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/decommissions/{decommission}:clear",
+            "/v5/decommissions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:clear",
+        ),
+        admin_route(Method::POST, "/v5/cluster:startRebalance"),
+        admin_route(Method::POST, "/v5/speedTests"),
+        admin_route(Method::POST, "/v5/diagnosticReports"),
+        admin_route(Method::POST, "/v5/healJobs"),
+        admin_route_sample(Method::GET, "/v5/healJobs/{job}", "/v5/healJobs/b953f371-9337-485b-88e7-55ea90ba3143"),
+        admin_route_sample(
+            Method::POST,
+            "/v5/healJobs/{job}:cancel",
+            "/v5/healJobs/b953f371-9337-485b-88e7-55ea90ba3143:cancel",
+        ),
+        admin_route(Method::GET, "/v5/healResponsibilities"),
+        admin_route_sample(
+            Method::GET,
+            "/v5/nodes/{node}/healResponsibilities",
+            "/v5/nodes/sample/healResponsibilities",
+        ),
+        admin_route_sample(
+            Method::GET,
+            "/v5/nodes/{node}/healResponsibilities/{responsibility}",
+            "/v5/nodes/sample/healResponsibilities/sample",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/healResponsibilities/{responsibility}:refresh",
+            "/v5/healResponsibilities/sample:refresh",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/healResponsibilities/{responsibility}:recheck",
+            "/v5/healResponsibilities/sample:recheck",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/healResponsibilities/{responsibility}:acceptUnverifiedRisk",
+            "/v5/healResponsibilities/sample:acceptUnverifiedRisk",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/nodes/{node}/healResponsibilities/{responsibility}:refresh",
+            "/v5/nodes/sample/healResponsibilities/sample:refresh",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/nodes/{node}/healResponsibilities/{responsibility}:recheck",
+            "/v5/nodes/sample/healResponsibilities/sample:recheck",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/nodes/{node}/healResponsibilities/{responsibility}:acceptUnverifiedRisk",
+            "/v5/nodes/sample/healResponsibilities/sample:acceptUnverifiedRisk",
+        ),
+        admin_route(Method::GET, "/v5/locks"),
+        admin_route_sample(Method::POST, "/v5/locks/{lock}:forceUnlock", "/v5/locks/sample:forceUnlock"),
+        admin_route(Method::GET, "/v5/deleteResidues"),
+        admin_route_sample(Method::GET, "/v5/deleteResidues/{residue}", "/v5/deleteResidues/sample"),
+        admin_route_sample(Method::POST, "/v5/deleteResidues/{residue}:discard", "/v5/deleteResidues/sample:discard"),
+        admin_route(Method::GET, "/v5/logEntries"),
+        admin_route(Method::GET, "/v5/traceEntries"),
+        admin_route(Method::GET, "/v5/metricSamples"),
+        admin_route(Method::GET, "/v5/rebalance"),
+        admin_route(Method::GET, "/v5/kms"),
+        admin_route(Method::POST, "/v5/kms:start"),
+        admin_route(Method::POST, "/v5/kms:stop"),
+        admin_route(Method::POST, "/v5/kms:reload"),
+        admin_route(Method::POST, "/v5/kms:clearCache"),
+        admin_route(Method::GET, "/v5/kms/status"),
+        admin_route(Method::GET, "/v5/kms/config"),
+        admin_route(Method::PATCH, "/v5/kms/config"),
+        admin_route(Method::POST, "/v5/kmsKeys"),
+        admin_route(Method::GET, "/v5/kmsKeys"),
+        admin_route(Method::GET, "/v5/kmsKeys/{key}"),
+        admin_route(Method::PATCH, "/v5/kmsKeys/{key}"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:addTags"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:removeTags"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:enable"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:disable"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:scheduleDeletion"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:cancelDeletion"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:rotate"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:destroy"),
+        admin_route(Method::POST, "/v5/kmsKeys/{key}:generateDataKey"),
+        admin_route(Method::POST, "/v5/kmsBackups"),
+        admin_route(Method::POST, "/v5/kmsRestores:validate"),
+        admin_route(Method::POST, "/v5/kmsRestores"),
+        admin_route(Method::POST, "/v5/kmsRestores/{restore}:abort"),
+        admin_route(Method::GET, "/v5/kms/backupStatus"),
+        admin_route(Method::GET, "/v5/tlsCertificate"),
+        admin_route(Method::POST, "/v5/tlsCertificate:publish"),
+        admin_route(Method::POST, "/v5/pluginDelegations"),
+        admin_route_sample(
+            Method::GET,
+            "/v5/pluginDelegations/{delegation}",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/pluginDelegations/{delegation}:revoke",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef:revoke",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/pluginDelegations/{delegation}:issueAttempt",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef:issueAttempt",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/pluginDelegations/{delegation}/runs",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef/runs",
+        ),
+        admin_route_sample(
+            Method::GET,
+            "/v5/pluginDelegations/{delegation}/runs/{run}",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef/runs/4ec1cc6a-53ca-4a51-9370-801c08517df8",
+        ),
+        admin_route_sample(
+            Method::GET,
+            "/v5/pluginDelegations/{delegation}/runs",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef/runs",
+        ),
+        admin_route_sample(
+            Method::GET,
+            "/v5/pluginDelegations/{delegation}/runs/{run}/events",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef/runs/4ec1cc6a-53ca-4a51-9370-801c08517df8/events",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/pluginDelegations/{delegation}/runs/{run}:cancel",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef/runs/4ec1cc6a-53ca-4a51-9370-801c08517df8:cancel",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/pluginDelegations/{delegation}/runs/{run}:replay",
+            "/v5/pluginDelegations/0123456789abcdef0123456789abcdef/runs/4ec1cc6a-53ca-4a51-9370-801c08517df8:replay",
+        ),
+        admin_route(Method::GET, "/v5/gatewayKeyInventory"),
+        admin_route(Method::POST, "/v5/inspectionArchives"),
+        admin_route(Method::GET, "/v5/kms/rekeyStatus"),
+        admin_route(Method::POST, "/v5/kms:rekey"),
+        admin_route(Method::GET, "/v5/storage"),
+        admin_route(Method::GET, "/v5/clusterSnapshot"),
+        admin_route(Method::GET, "/v5/dataUsage"),
+        admin_route(Method::GET, "/v5/healthReport"),
+        admin_route(Method::GET, "/v5/backgroundHeal"),
+        admin_route(Method::GET, "/v5/healSummary"),
+        admin_route(Method::GET, "/v5/replacementRecovery"),
+        admin_route(Method::GET, "/v5/objectDataCache"),
+        admin_route(Method::GET, "/v5/profilingStatus"),
+        admin_route(Method::POST, "/v5/profiles"),
+        admin_route_sample(
+            Method::POST,
+            "/v5/profiles/{profile}:stop",
+            "/v5/profiles/b953f371-9337-485b-88e7-55ea90ba3143:stop",
+        ),
+        admin_route(Method::GET, "/v5/tlsDiagnostics"),
+        admin_route(Method::GET, "/v5/scanner"),
+        admin_route(Method::GET, "/v5/expiryStatus"),
+        admin_route_sample(
+            Method::GET,
+            "/v5/usageRecoveryIntents/{intent}",
+            "/v5/usageRecoveryIntents/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        admin_route(Method::GET, "/v5/siteReplication"),
+        admin_route(Method::GET, "/v5/siteReplication/status"),
+        admin_route_sample(Method::GET, "/v5/siteResyncs/{resync}", "/v5/siteResyncs/resync-example"),
+        admin_route(Method::GET, "/v5/bucketSummaries"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/objectEntries"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/settings"),
+        admin_route(Method::PATCH, "/v5/buckets/{bucket}/settings"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/settings:clear"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/migration"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/migrationStatus"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/backfill"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/backfill:cancel"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/replication"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/replicationTargets"),
+        admin_route(Method::DELETE, "/v5/buckets/{bucket}/replicationTargets/{target}"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/replication:removeRule"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/replication:saveRule"),
+        admin_route(Method::GET, "/v5/operations"),
+        admin_route_sample(
+            Method::POST,
+            "/v5/operations/{operation}:cancel",
+            "/v5/operations/rebalance-example:cancel",
+        ),
+        admin_route_sample(Method::GET, "/v5/operations/{operation}", "/v5/operations/save-replication-rule-example"),
+        admin_route_sample(
+            Method::GET,
+            "/v5/operations/{operation}/results",
+            "/v5/operations/save-replication-rule-example/results",
+        ),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/notifications"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/notifications:saveRule"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/notifications:removeRule"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/lifecycle"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/lifecycle:saveRule"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/lifecycle:removeRule"),
+        admin_route(Method::GET, "/v5/tiers"),
+        admin_route_sample(Method::GET, "/v5/tiers/{tier}/deletionCheck", "/v5/tiers/HOT/deletionCheck"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/objectVersions:search"),
+        admin_route(Method::POST, "/v5/buckets/{bucket}/objects:inspect"),
+        admin_route_sample(
+            Method::POST,
+            "/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:checkKeys",
+            "/v5/vectorBuckets/library/indexes/books/vectors:checkKeys",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:queryByKey",
+            "/v5/vectorBuckets/library/indexes/books/vectors:queryByKey",
+        ),
         admin_route_sample(Method::GET, "/v4/buckets/{bucket}/lifecycle/hourly", "/v4/buckets/cache/lifecycle/hourly"),
         admin_route_sample(Method::PUT, "/v4/buckets/{bucket}/lifecycle/hourly", "/v4/buckets/cache/lifecycle/hourly"),
         admin_route(Method::POST, "/v3/plugin-delegations"),
@@ -469,6 +966,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v3/describe-job"),
         admin_route(Method::DELETE, "/v3/cancel-job"),
         admin_route(Method::PUT, "/v3/site-replication/add"),
+        admin_route(Method::GET, "/v3/site-replication/admin-endpoint"),
+        admin_route(Method::PUT, "/v3/site-replication/admin-endpoint"),
         admin_route(Method::PUT, "/v3/site-replication/remove"),
         admin_route(Method::PUT, "/v3/site-replication/remove-v2"),
         admin_route(Method::GET, "/v3/site-replication/remove-v2/capabilities"),
@@ -1004,6 +1503,485 @@ fn test_reverse_probe_targets_a_registered_devnull_route() {
 }
 
 #[test]
+fn v5_openapi_preserves_header_signing_and_wire_media() {
+    use serde_json::{Value, json};
+
+    let spec: Value = serde_json::from_str(include_str!("openapi.v5.json")).unwrap();
+    let auth = &spec["components"]["securitySchemes"]["SigV4"];
+    assert_eq!(auth["type"], "apiKey");
+    assert_eq!(auth["in"], "header");
+    assert_eq!(auth["name"], "Authorization");
+    assert_eq!(spec["security"], json!([{"SigV4": []}]));
+
+    let check_media = |operation: &str, message: &Value, expected: &str| {
+        let content = message["content"].as_object().expect("wire content");
+        assert_eq!(content.len(), 1, "{operation}");
+        assert!(
+            content.get(expected).is_some_and(|media| media["schema"].is_object()),
+            "{operation}: {expected}"
+        );
+    };
+    check_media("error", &spec["components"]["responses"]["Error"], "application/json");
+    for entry in spec["paths"].as_object().unwrap().values() {
+        for (verb, operation) in entry.as_object().unwrap() {
+            let name = operation["operationId"].as_str().unwrap();
+            assert_eq!(operation.get("security").unwrap_or(&spec["security"]), &spec["security"], "{name}");
+            match (verb.as_str(), name) {
+                ("get" | "delete", _) | (_, "BeginMfaChallenge" | "VerifyTier") => {
+                    assert!(operation.get("requestBody").is_none(), "{name}");
+                }
+                _ => {
+                    let media = if name == "WriteUpload" {
+                        "application/octet-stream"
+                    } else {
+                        "application/json"
+                    };
+                    let body = &operation["requestBody"];
+                    check_media(name, body, media);
+                    let optional = matches!(
+                        name,
+                        "CancelOperation" | "StartKms" | "ClearKmsCache" | "CreateKmsBackup" | "CancelPluginRun"
+                    );
+                    assert_eq!(body["required"].as_bool().unwrap_or(false), !optional, "{name}");
+                }
+            }
+            let responses = operation["responses"].as_object().unwrap();
+            let status = match name {
+                "SaveBucketReplicationRule" | "StartBucketBackfill" => "202",
+                _ => "200",
+            };
+            assert!(responses.contains_key(status), "{name} must declare HTTP {status}");
+            for (code, response) in responses {
+                if code.starts_with('2') {
+                    if name == "DownloadArtifact" {
+                        let content = response["content"].as_object().expect("artifact media");
+                        assert_eq!(content.len(), 3);
+                        for media in [
+                            "application/zip",
+                            "application/json",
+                            "application/vnd.rustfs.inspect-archive.v1",
+                        ] {
+                            assert!(content[media]["schema"].is_object(), "{name}: {media}");
+                        }
+                    } else {
+                        check_media(name, response, "application/json");
+                    }
+                }
+            }
+            assert_eq!(responses["default"]["$ref"], "#/components/responses/Error", "{name}");
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn disabling_a_target_list_removes_its_conditional_writes_only() {
+    for (method, collection, other) in [
+        ("ListAuditTargets", "auditTargets", "notificationTargets"),
+        ("ListNotificationTargets", "notificationTargets", "auditTargets"),
+    ] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[method.into()]).unwrap();
+        let path = format!("/rustfs/admin/v5/{collection}");
+        assert!(!router.contains_compatible_route(Method::GET, &path));
+        assert!(router.contains_compatible_route(Method::POST, &path));
+        for verb in [Method::PATCH, Method::DELETE] {
+            assert!(!router.contains_compatible_route(verb.clone(), &format!("{path}/webhook:primary")));
+            assert!(router.contains_compatible_route(verb, &format!("/rustfs/admin/v5/{other}/webhook:primary")));
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn disabling_plugin_detail_keeps_create_but_removes_conditional_writes() {
+    let mut router = registered_admin_router();
+    router.disable_v5_methods(&["GetPluginInstance".into()]).unwrap();
+    let path = "/rustfs/admin/v5/pluginInstances/builtin:webhook:notify:primary";
+    for method in [Method::GET, Method::PATCH, Method::DELETE] {
+        assert!(!router.contains_compatible_route(method, path));
+    }
+    assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/pluginInstances"));
+    assert!(
+        router.contains_compatible_route(Method::DELETE, "/rustfs/admin/v4/plugins/instances/builtin:webhook:notify:primary")
+    );
+}
+
+#[test]
+#[serial]
+fn v5_openapi_matches_registered_methods_and_paths() {
+    let spec: serde_json::Value = serde_json::from_str(include_str!("openapi.v5.json")).unwrap();
+    let base = spec["servers"][0]["url"].as_str().unwrap();
+    assert_eq!(base, "/rustfs/admin/v5");
+    let mut declared = BTreeSet::new();
+    for (path, operations) in spec["paths"].as_object().unwrap() {
+        let path = path
+            .replace("{vectorBucket}", "{vector_bucket}")
+            .replace("{serviceAccount}", "{service_account}")
+            .replace("{temporaryAccount}", "{temporary_account}");
+        for (verb, operation) in operations.as_object().unwrap() {
+            let operation_base = super::router::v5_operation_base(operation).unwrap();
+            declared.insert(format!("{}|{operation_base}{path}", verb.to_ascii_uppercase()));
+        }
+    }
+    let mut router = registered_admin_router();
+    let registered = router
+        .registered_routes()
+        .iter()
+        .filter(|key| {
+            key.split_once('|')
+                .is_some_and(|(_, path)| super::route_table::is_admin_v5_path(path))
+        })
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    assert_eq!(registered, declared);
+    for key in [
+        "GET|/minio/admin/v5/account",
+        "PUT|/minio/admin/media/v5/uploads/fixture",
+        "GET|/minio/admin/media/v5/artifacts/fixture",
+        "PUT|/rustfs/admin/media/v5/artifacts/fixture",
+        "PUT|/rustfs/admin/v5/uploads/fixture",
+        "GET|/rustfs/admin/media/v5/uploads/fixture",
+        "GET|/rustfs/admin/v5/buckets/photos/quota:clear",
+        "POST|/rustfs/admin/v5/buckets/photos/quota",
+        "PATCH|/minio/admin/v5/buckets/photos/quota",
+    ] {
+        let (method, path) = key.split_once('|').unwrap();
+        assert!(!router.contains_compatible_route(method.parse().unwrap(), path), "{key}");
+    }
+    router
+        .disable_v5_methods(&[
+            "GetServiceAccount".into(),
+            "GetTemporaryAccount".into(),
+            "DeleteReplicationTarget".into(),
+            "ListOperations".into(),
+            "ListOperationResults".into(),
+            "WriteUpload".into(),
+            "DownloadArtifact".into(),
+        ])
+        .unwrap();
+    assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/operations"));
+    assert!(!router.contains_compatible_route(Method::PUT, "/rustfs/admin/media/v5/uploads/fixture"));
+    assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/uploads/fixture"));
+    assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/media/v5/artifacts/fixture"));
+    assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/artifacts/fixture"));
+    assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/operations/save-replication-rule-example"));
+    assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/operations/save-replication-rule-example/results"));
+    assert!(!router.contains_compatible_route(Method::DELETE, "/rustfs/admin/v5/buckets/photos/replicationTargets/target"));
+    assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/buckets/photos/replicationTargets"));
+    assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/serviceAccounts/example"));
+    assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/serviceAccounts"));
+    assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/temporaryAccounts/example"));
+    assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v3/temporary-account-info"));
+    for (disabled, reads_available) in [("GetOperation", false), ("SaveBucketReplicationRule", true)] {
+        let mut operation_router = registered_admin_router();
+        operation_router.disable_v5_methods(&[disabled.into()]).unwrap();
+        assert_eq!(
+            operation_router.contains_compatible_route(
+                Method::GET,
+                "/rustfs/admin/v5/operations/save-replication-rule-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+            ),
+            reads_available
+        );
+        assert!(
+            !operation_router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/buckets/photos/replication:saveRule")
+        );
+        assert!(
+            operation_router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/buckets/photos/replication:removeRule")
+        );
+    }
+    for (disabled, retained) in [("GetBucketQuota", Method::PATCH), ("UpdateBucketQuota", Method::GET)] {
+        let mut quota_router = registered_admin_router();
+        quota_router.disable_v5_methods(&[disabled.into()]).unwrap();
+        let path = "/rustfs/admin/v5/buckets/photos/quota";
+        assert!(quota_router.contains_compatible_route(retained.clone(), path));
+        let removed = if retained == Method::GET { Method::PATCH } else { Method::GET };
+        assert!(!quota_router.contains_compatible_route(removed, path));
+        assert!(quota_router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/buckets/photos/quota:clear"));
+    }
+    let settings_routes = [
+        ("GetBucketSettings", Method::GET, "/rustfs/admin/v5/buckets/photos/settings"),
+        ("UpdateBucketSettings", Method::PATCH, "/rustfs/admin/v5/buckets/photos/settings"),
+        ("ClearBucketSetting", Method::POST, "/rustfs/admin/v5/buckets/photos/settings:clear"),
+    ];
+    for (disabled, _, _) in &settings_routes {
+        let mut settings_router = registered_admin_router();
+        settings_router.disable_v5_methods(&[(*disabled).into()]).unwrap();
+        for (name, method, path) in &settings_routes {
+            assert_eq!(settings_router.contains_compatible_route(method.clone(), path), disabled != name);
+        }
+    }
+    router.disable_v5_methods(&["GetAccessKey".into()]).unwrap();
+    assert!(!router.contains_compatible_route(Method::GET, "/rustfs/admin/v5/accessKeys/example"));
+    assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v3/info-access-key"));
+}
+
+#[test]
+#[serial]
+fn kms_service_control_stops_do_not_affect_independent_or_legacy_routes() {
+    for disabled in ["StartKms", "StopKms", "ReloadKms", "ClearKmsCache", "GetKms", "GetOperation"] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).expect("disable one method");
+        for (method, suffix, legacy) in [
+            ("StartKms", "start", "start"),
+            ("StopKms", "stop", "stop"),
+            ("ReloadKms", "reload", "reload"),
+            ("ClearKmsCache", "clearCache", "clear-cache"),
+        ] {
+            let missing = disabled == method
+                || (disabled == "GetKms" && matches!(method, "StopKms" | "ReloadKms"))
+                || (disabled == "GetOperation" && method == "ReloadKms");
+            assert_eq!(
+                router.contains_compatible_route(Method::POST, &format!("/rustfs/admin/v5/kms:{suffix}")),
+                !missing
+            );
+            assert!(router.contains_compatible_route(Method::POST, &format!("/rustfs/admin/v3/kms/{legacy}")));
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn disabling_kms_media_dependencies_keeps_original_backup_and_restore_routes() {
+    for disabled in [
+        "GetArtifact",
+        "DownloadArtifact",
+        "GetOperation",
+        "CreateUpload",
+        "WriteUpload",
+        "GetUpload",
+        "ValidateKmsRestore",
+        "AbortKmsRestore",
+    ] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).expect("disable one method");
+        let enabled = |path: &str| router.contains_compatible_route(Method::POST, path);
+        assert_eq!(
+            enabled("/rustfs/admin/v5/kmsBackups"),
+            !matches!(disabled, "GetArtifact" | "DownloadArtifact" | "GetOperation")
+        );
+        assert_eq!(
+            enabled("/rustfs/admin/v5/kmsRestores"),
+            matches!(disabled, "GetArtifact" | "DownloadArtifact")
+        );
+        assert_eq!(
+            enabled("/rustfs/admin/v5/kmsRestores:validate"),
+            !matches!(disabled, "CreateUpload" | "WriteUpload" | "GetUpload" | "ValidateKmsRestore")
+        );
+        for path in ["backup", "restore", "restore/abort", "restore/dry-run"] {
+            assert!(enabled(&format!("/rustfs/admin/v3/kms/{path}")));
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn disabling_rekey_control_routes_keeps_legacy_sweeps_available() {
+    for disabled in [
+        "GetKmsRekeyStatus",
+        "GetOperation",
+        "CancelOperation",
+        "RekeyKms",
+        "RotateKmsKey",
+    ] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).expect("disable one method");
+        assert_eq!(
+            router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/kms:rekey"),
+            disabled == "RotateKmsKey"
+        );
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/rekey"));
+        assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v3/kms/keys/rekey/status"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/rekey/cancel"));
+    }
+}
+
+#[test]
+#[serial]
+fn conditional_kms_key_writes_require_a_live_revision_route() {
+    let key = "/rustfs/admin/v5/kmsKeys/a%2Fb";
+    let edits = [
+        ("UpdateKmsKey", Method::PATCH, ""),
+        ("AddKmsKeyTags", Method::POST, ":addTags"),
+        ("RemoveKmsKeyTags", Method::POST, ":removeTags"),
+        ("EnableKmsKey", Method::POST, ":enable"),
+        ("DisableKmsKey", Method::POST, ":disable"),
+        ("ScheduleKmsKeyDeletion", Method::POST, ":scheduleDeletion"),
+        ("CancelKmsKeyDeletion", Method::POST, ":cancelDeletion"),
+        ("RotateKmsKey", Method::POST, ":rotate"),
+        ("DestroyKmsKey", Method::POST, ":destroy"),
+    ];
+    for disabled in [
+        "GetKmsKey",
+        "ListKmsKeys",
+        "UpdateKmsKey",
+        "AddKmsKeyTags",
+        "RemoveKmsKeyTags",
+        "EnableKmsKey",
+        "DisableKmsKey",
+        "ScheduleKmsKeyDeletion",
+        "CancelKmsKeyDeletion",
+        "RotateKmsKey",
+        "DestroyKmsKey",
+        "GenerateDataKey",
+        "GetOperation",
+    ] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).expect("disable one KMS method");
+        assert_eq!(router.contains_compatible_route(Method::GET, key), disabled != "GetKmsKey");
+        for (name, method, suffix) in &edits {
+            assert_eq!(
+                router.contains_compatible_route(method.clone(), &format!("{key}{suffix}")),
+                disabled != "GetKmsKey" && disabled != *name && !(disabled == "GetOperation" && *name == "RotateKmsKey")
+            );
+        }
+        assert_eq!(
+            router.contains_compatible_route(Method::POST, &format!("{key}:generateDataKey")),
+            disabled != "GenerateDataKey"
+        );
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/generate-data-key"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/tag"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/untag"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/enable"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/disable"));
+        assert!(router.contains_compatible_route(Method::DELETE, "/rustfs/admin/v3/kms/keys/delete"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/cancel-deletion"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/kms/keys/rotate"));
+    }
+}
+
+#[test]
+#[serial]
+fn inspection_archive_disabled_dependency_never_hides_v4() {
+    for disabled in [
+        "GetArtifact",
+        "DownloadArtifact",
+        "GetOperation",
+        "CreateUpload",
+        "GetUpload",
+        "WriteUpload",
+        "DeleteUpload",
+        "CreateInspectionArchive",
+    ] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).unwrap();
+        assert!(!router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/inspectionArchives"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v4/inspect/archive"));
+    }
+}
+
+#[test]
+#[serial]
+fn certificate_publication_requires_all_media_dependencies_without_removing_v3() {
+    for disabled in [
+        "GetTlsCertificate",
+        "GetOperation",
+        "CreateUpload",
+        "GetUpload",
+        "WriteUpload",
+        "DeleteUpload",
+        "PublishTlsCertificate",
+    ] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).unwrap();
+        assert!(!router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/tlsCertificate:publish"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v3/tls/certificate"));
+        assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v3/tls/certificate-state"));
+    }
+}
+
+#[test]
+#[serial]
+fn configuration_routes_keep_legacy_access_and_drop_dependents() {
+    let config = "/rustfs/admin/v5/configuration";
+    let restore = "/rustfs/admin/v5/configRevisions/22af8946-73b1-4d42-89b4-e3656d2a64aa:restore";
+    let purge = "/rustfs/admin/v5/configRevisions:purge";
+    for disabled in [
+        "GetConfiguration",
+        "GetOperation",
+        "GetConfigSchema",
+        "ListConfigRevisions",
+        "UpdateConfiguration",
+        "PurgeConfigRevisions",
+        "RestoreConfigRevision",
+    ] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).unwrap();
+        let visible = disabled != "GetConfiguration";
+        assert_eq!(router.contains_compatible_route(Method::GET, config), visible);
+        assert_eq!(
+            router.contains_compatible_route(Method::PATCH, config),
+            visible && !matches!(disabled, "UpdateConfiguration" | "GetConfigSchema")
+        );
+        assert_eq!(
+            router.contains_compatible_route(Method::POST, restore),
+            visible
+                && !matches!(
+                    disabled,
+                    "RestoreConfigRevision" | "GetOperation" | "GetConfigSchema" | "ListConfigRevisions"
+                )
+        );
+        assert_eq!(
+            router.contains_compatible_route(Method::POST, purge),
+            visible && !matches!(disabled, "PurgeConfigRevisions" | "ListConfigRevisions")
+        );
+        assert!(router.contains_compatible_route(Method::GET, "/rustfs/admin/v3/config"));
+        assert!(router.contains_compatible_route(Method::PUT, "/rustfs/admin/v3/config"));
+        assert!(router.contains_compatible_route(Method::PUT, "/rustfs/admin/v3/restore-config-history-kv"));
+        assert!(router.contains_compatible_route(Method::DELETE, "/rustfs/admin/v3/clear-config-history-kv"));
+    }
+}
+
+#[test]
+#[serial]
+fn section_writes_follow_disabled_schema_and_revision_reads() {
+    let section = "/rustfs/admin/v5/configSections/scanner";
+    let reset = "/rustfs/admin/v5/configSections/scanner:reset";
+    for disabled in [
+        "GetConfigSection",
+        "GetConfigSchema",
+        "UpdateConfigSection",
+        "ResetConfigSection",
+        "ListConfigRevisions",
+    ] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).unwrap();
+        let readable = !matches!(disabled, "GetConfigSection" | "GetConfigSchema");
+        assert_eq!(router.contains_compatible_route(Method::GET, section), disabled != "GetConfigSection");
+        assert_eq!(
+            router.contains_compatible_route(Method::PATCH, section),
+            readable && disabled != "UpdateConfigSection"
+        );
+        assert_eq!(
+            router.contains_compatible_route(Method::POST, reset),
+            readable && disabled != "ResetConfigSection"
+        );
+        assert!(router.contains_compatible_route(Method::PUT, "/rustfs/admin/v3/set-config-kv"));
+        assert!(router.contains_compatible_route(Method::DELETE, "/rustfs/admin/v3/del-config-kv"));
+    }
+}
+
+#[test]
+#[serial]
+fn settings_writes_follow_their_disabled_revision_read() {
+    let units = "/rustfs/admin/v5/storageUnits";
+    let switches = "/rustfs/admin/v5/moduleSwitches";
+    for (read, update, path, other) in [
+        ("GetStorageUnits", "UpdateStorageUnits", units, switches),
+        ("GetModuleSwitches", "UpdateModuleSwitches", switches, units),
+    ] {
+        for disabled in [read, update] {
+            let mut router = registered_admin_router();
+            router.disable_v5_methods(&[disabled.into()]).unwrap();
+            assert_eq!(router.contains_compatible_route(Method::GET, path), disabled == update);
+            assert!(!router.contains_compatible_route(Method::PATCH, path));
+            assert!(router.contains_compatible_route(Method::GET, other));
+            assert!(router.contains_compatible_route(Method::PATCH, other));
+        }
+    }
+}
+
+#[test]
 #[serial]
 fn test_admin_route_matrix_matches_registered_routes() {
     let router = registered_admin_router();
@@ -1025,7 +2003,7 @@ fn test_admin_route_matrix_matches_registered_routes() {
     }
 }
 
-/// Compare actual registrations with the gateway's public declarations. Multiple query forms
+/// Compare registrations with the Gateway declarations for this host inventory. Multiple query forms
 /// share one registered path; a MinIO admin alias canonicalizes to the same path, while a table
 /// catalog alias is registered separately.
 #[test]
@@ -1040,7 +2018,7 @@ fn admin_route_census() {
         let path = super::route_table::canonicalize_admin_path(path);
         declared.insert(format!("{method}|{path}"));
     };
-    for row in native::ROUTES {
+    for row in native::host_routes() {
         register(row.method, row.path);
         if let Some(alias) = row.alias {
             register(row.method, alias);
@@ -1098,9 +2076,10 @@ fn test_admin_route_matrix_preserves_minio_admin_aliases() {
             .strip_prefix(ADMIN_PREFIX)
             .expect("matrix route is already filtered by admin prefix");
         let alias = compat_admin_alias_path(suffix);
-        assert!(
+        assert_eq!(
             router.contains_compatible_route(route.method.clone(), &alias),
-            "expected MinIO admin alias path to match: {} {}",
+            !super::route_table::is_admin_v5_path(&route.pattern),
+            "unexpected MinIO admin alias behavior: {} {}",
             route.method.as_str(),
             alias
         );

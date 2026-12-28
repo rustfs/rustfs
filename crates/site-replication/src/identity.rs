@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use rustfs_madmin::{PeerInfo, SyncStatus};
+use rustfs_s3_types::{S3Result, s3_error};
 use std::collections::BTreeMap;
 use url::Url;
 use uuid::Uuid;
@@ -136,6 +137,54 @@ fn merge_identity_peer(existing: PeerInfo, incoming: PeerInfo) -> PeerInfo {
     merged
 }
 
+/// Index persisted peers by deployment ID, deriving missing IDs from data
+/// endpoints. A TLS upgrade can replace an alias but never a real identity.
+///
+/// # Errors
+/// A missing data endpoint or conflicting deployment bindings must be resolved
+/// before rewriting state. Existing IDs can own rules, retries and edit fences.
+pub fn normalize_persisted_peers(peers: BTreeMap<String, PeerInfo>) -> S3Result<BTreeMap<String, PeerInfo>> {
+    let mut endpoints_by_id = BTreeMap::new();
+    let mut peers_by_endpoint = BTreeMap::<String, (PeerInfo, Option<String>)>::new();
+    for mut peer in peers.into_values() {
+        let endpoint = site_identity_key(&peer.endpoint);
+        if endpoint.is_empty() {
+            return Err(s3_error!(InternalError, "missing persisted site data endpoint"));
+        }
+        let fallback = deployment_id_for_endpoint(&peer.endpoint);
+        if peer.deployment_id.is_empty() {
+            peer.deployment_id.clone_from(&fallback);
+        }
+        // Remember whether the original record supplied a real ID before a
+        // TLS alias changes the endpoint used to recognize placeholders.
+        let mut real_id = (peer.deployment_id != fallback).then(|| peer.deployment_id.clone());
+        if let Some(previous) = endpoints_by_id.insert(peer.deployment_id.clone(), endpoint.clone())
+            && previous != endpoint
+        {
+            return Err(s3_error!(InternalError, "persisted site deployment ID has conflicting data endpoints"));
+        }
+        if let Some((existing, previous)) = peers_by_endpoint.remove(&endpoint) {
+            if let (Some(left), Some(right)) = (&previous, &real_id)
+                && left != right
+            {
+                return Err(s3_error!(InternalError, "persisted site data endpoint has conflicting deployment IDs"));
+            }
+            real_id = previous.or(real_id);
+            peer = merge_identity_peer(existing, peer);
+        }
+        peers_by_endpoint.insert(endpoint, (peer, real_id));
+    }
+    Ok(peers_by_endpoint
+        .into_values()
+        .map(|(mut peer, real_id)| {
+            if let Some(id) = real_id {
+                peer.deployment_id = id;
+            }
+            (peer.deployment_id.clone(), crate::normalize_peer_info(peer))
+        })
+        .collect())
+}
+
 pub fn normalize_peer_map_by_identity_with<F>(peers: BTreeMap<String, PeerInfo>, mut normalize: F) -> BTreeMap<String, PeerInfo>
 where
     F: FnMut(PeerInfo) -> PeerInfo,
@@ -178,7 +227,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        ConfigObjectWriteTx, SITE_REPLICATION_STATE_PATH, SiteReplicationRetryEvent, SiteReplicationState,
+        parse_site_replication_state, persist_site_replication_state_no_lock,
+    };
+    use async_trait::async_trait;
     use rustfs_madmin::{BucketBandwidth, SyncStatus};
+    use rustfs_s3_types::S3ErrorCode;
+    use tokio::sync::Mutex;
 
     // A bucket target stored before endpoints were normalized may carry its
     // scheme; prefixing another one produced `https://https://...`.
@@ -338,6 +394,261 @@ mod tests {
         assert!(normalized.contains_key("shared"));
         assert!(normalized.contains_key(&expected_second_id));
         assert_eq!(normalized[&expected_second_id].deployment_id, expected_second_id);
+    }
+
+    #[derive(Default)]
+    struct StateTx(Mutex<Option<Vec<u8>>>, Option<Vec<u8>>);
+
+    #[async_trait]
+    impl crate::ConfigObjectReadTx for StateTx {
+        async fn read_no_lock(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+            ConfigObjectWriteTx::read_no_lock(self, path).await
+        }
+    }
+
+    #[async_trait]
+    impl ConfigObjectWriteTx for StateTx {
+        async fn read_no_lock(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+            if path == crate::admin_endpoint::ENDPOINTS_PATH {
+                return Ok(self.1.clone());
+            }
+            assert_eq!(path, SITE_REPLICATION_STATE_PATH);
+            Ok(self.0.lock().await.clone())
+        }
+
+        async fn save_no_lock(&self, path: &str, data: Vec<u8>) -> Result<(), String> {
+            assert_eq!(path, SITE_REPLICATION_STATE_PATH);
+            *self.0.lock().await = Some(data);
+            Ok(())
+        }
+
+        async fn delete_no_lock(&self, path: &str) -> Result<(), String> {
+            assert_eq!(path, SITE_REPLICATION_STATE_PATH);
+            *self.0.lock().await = None;
+            Ok(())
+        }
+    }
+
+    fn conflicting_states() -> [SiteReplicationState; 4] {
+        let first = "http://one.example:9000";
+        let second = "https://two.example:9000";
+        [
+            (peer("shared", first), peer("shared", second)),
+            (peer("one", first), peer("two", "HTTPS://ONE.example:9000/")),
+            (peer("", first), peer(&deployment_id_for_endpoint(first), second)),
+            (peer("one", first), peer("", "")),
+        ]
+        .map(|(a, b)| SiteReplicationState {
+            peers: BTreeMap::from([("a".into(), a), ("b".into(), b)]),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn persisted_identity_conflicts_stop_loading_instead_of_merging_or_renaming_peers() {
+        for state in conflicting_states() {
+            let bytes = serde_json::to_vec(&state).expect("serialize conflicting peers");
+            let error = parse_site_replication_state(&bytes).expect_err("ambiguous peer identity must block the load");
+            assert_eq!(error.code(), &S3ErrorCode::InternalError);
+        }
+    }
+
+    #[tokio::test]
+    async fn persisted_identity_conflicts_neither_overwrite_nor_clear_the_previous_state() {
+        let original = serde_json::to_vec(&SiteReplicationState::default()).expect("serialize original");
+        let tx = StateTx(Mutex::new(Some(original.clone())), None);
+        for state in conflicting_states() {
+            let error = persist_site_replication_state_no_lock(&tx, state)
+                .await
+                .expect_err("ambiguous peer identity must block the commit");
+            assert_eq!(error.code(), &S3ErrorCode::InternalError);
+            assert_eq!(tx.0.lock().await.as_ref(), Some(&original));
+        }
+    }
+
+    const OWNER: &str = "f6866ffd-1b86-4f2c-ad40-353ea4fb08ec";
+
+    fn registered_state(peers: BTreeMap<String, PeerInfo>) -> (StateTx, SiteReplicationState) {
+        let state = SiteReplicationState {
+            peers,
+            retry_queue: vec![SiteReplicationRetryEvent {
+                peer_endpoint: "http://data.example:9000".into(),
+                retry_count: 3,
+                edit_generation: Some(51),
+                ..Default::default()
+            }],
+            applied_edit_generations: BTreeMap::from([(OWNER.into(), 50)]),
+            edit_generation: 51,
+            ..Default::default()
+        };
+        let registry = serde_json::to_vec(&serde_json::json!({
+            (OWNER): {
+                "deployment_id": OWNER, "revision": 1,
+                "data_origin": "http://data.example:9000",
+                "admin_origin": "https://admin.example:9001"
+            }
+        }))
+        .expect("management registration");
+        let bytes = serde_json::to_vec(&state).expect("state");
+        (StateTx(Mutex::new(Some(bytes)), Some(registry)), state)
+    }
+
+    #[tokio::test]
+    async fn registered_identity_rejects_missing_or_wrong_ids_on_load_and_before_mutation() {
+        for id in ["", "a19d8262-7a0d-48df-858d-5606221fb8a3"] {
+            let (tx, state) = registered_state(BTreeMap::from([
+                ("legacy".into(), peer(id, "HTTPS://DATA.example:9000/")),
+                ("local".into(), peer("local", "http://local.example:9000")),
+            ]));
+            if id.is_empty() {
+                let mut legacy = serde_json::to_value(&state).expect("legacy state");
+                legacy["peers"]["legacy"]
+                    .as_object_mut()
+                    .expect("peer")
+                    .remove("deploymentID");
+                *tx.0.lock().await = Some(serde_json::to_vec(&legacy).expect("missing deployment ID"));
+            }
+            let bytes = tx.0.lock().await.clone();
+            assert!(crate::state::load_site_replication_state_no_lock(&tx).await.is_err());
+            assert!(crate::state::load_site_replication_state_no_lock_write(&tx).await.is_err());
+            assert_eq!(*tx.0.lock().await, bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn registered_identity_distinguishes_an_unreadable_registry_from_no_registration() {
+        let (mut tx, state) = registered_state(BTreeMap::from([("legacy".into(), peer("", "http://data.example:9000"))]));
+        let bytes = tx.0.lock().await.clone();
+        tx.1 = Some(b"{".to_vec());
+        assert!(crate::state::load_site_replication_state_no_lock(&tx).await.is_err());
+        assert!(persist_site_replication_state_no_lock(&tx, state).await.is_err());
+        assert_eq!(*tx.0.lock().await, bytes);
+        tx.1 = None;
+        let legacy = crate::state::load_site_replication_state_no_lock(&tx)
+            .await
+            .expect("legacy peer");
+        assert!(
+            legacy
+                .peers
+                .contains_key(&deployment_id_for_endpoint("http://data.example:9000"))
+        );
+    }
+
+    #[tokio::test]
+    async fn registered_identity_rejects_reassignment_before_overwrite_or_delete() {
+        let (tx, mut state) = registered_state(BTreeMap::from([
+            ("legacy".into(), peer(OWNER, "http://data.example:9000")),
+            ("local".into(), peer("local", "http://local.example:9000")),
+        ]));
+        let bytes = tx.0.lock().await.clone();
+        state.peers.get_mut("legacy").expect("registered peer").deployment_id.clear();
+        assert!(persist_site_replication_state_no_lock(&tx, state.clone()).await.is_err());
+        state.peers.remove("local");
+        assert!(persist_site_replication_state_no_lock(&tx, state).await.is_err());
+        assert_eq!(*tx.0.lock().await, bytes);
+    }
+
+    #[tokio::test]
+    async fn registered_identity_allows_tls_aliases_real_id_moves_and_unregistered_legacy_peers() {
+        let tls = "https://DATA.example:9000/";
+        let legacy = "http://legacy.example:9000";
+        let (tx, _) = registered_state(BTreeMap::from([
+            ("plain".into(), peer(OWNER, "http://data.example:9000")),
+            ("tls".into(), peer(&deployment_id_for_endpoint(tls), tls)),
+            ("legacy".into(), peer("", legacy)),
+        ]));
+        let mut state = crate::state::load_site_replication_state_no_lock(&tx)
+            .await
+            .expect("compatible peers");
+        assert_eq!(state.peers[OWNER].endpoint, tls);
+        assert_eq!(state.peers[&deployment_id_for_endpoint(legacy)].endpoint, legacy);
+        state.peers.get_mut(OWNER).expect("owner").endpoint = "https://moved.example:9000".into();
+        persist_site_replication_state_no_lock(&tx, state)
+            .await
+            .expect("same owner may move");
+        let after = crate::state::load_site_replication_state_no_lock(&tx)
+            .await
+            .expect("moved peer");
+        assert_eq!(after.peers[OWNER].endpoint, "https://moved.example:9000");
+        assert_eq!(after.applied_edit_generations[OWNER], 50);
+        assert_eq!(after.retry_queue[0].retry_count, 3);
+    }
+
+    #[test]
+    fn persisted_identity_accepts_a_tls_upgrade_without_downgrading_a_real_id() {
+        let https = "HTTPS://SITE.example:9000/";
+        for placeholder in [String::new(), deployment_id_for_endpoint(https), "real".into()] {
+            for (plain_key, tls_key) in [("a", "b"), ("b", "a")] {
+                let mut tls = peer("remote", https);
+                tls.deployment_id = placeholder.clone();
+                tls.ca_cert_pem = "site CA".into();
+                let state = SiteReplicationState {
+                    peers: BTreeMap::from([
+                        (plain_key.into(), peer("real", "http://site.example:9000")),
+                        (tls_key.into(), tls),
+                    ]),
+                    applied_edit_generations: BTreeMap::from([("real".into(), 42)]),
+                    ..Default::default()
+                };
+                let bytes = serde_json::to_vec(&state).expect("serialize legacy TLS aliases");
+                let loaded = parse_site_replication_state(&bytes).expect("legitimate TLS aliases");
+                assert_eq!(loaded.peers.len(), 1);
+                let winner = loaded.peers.get("real").expect("retain the real deployment ID");
+                assert_eq!(winner.deployment_id, "real");
+                assert_eq!(winner.endpoint, https);
+                assert_eq!(winner.ca_cert_pem, "site CA");
+                assert_eq!(loaded.applied_edit_generations["real"], 42);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn persisted_identity_upgrade_is_stable_and_preserves_data_endpoints_and_delivery_state() {
+        let remote = "HTTP://DATA.example:9000/";
+        let id = deployment_id_for_endpoint("http://data.example:9000");
+        let original = SiteReplicationState {
+            peers: BTreeMap::from([
+                ("legacy-index".into(), peer("", remote)),
+                ("real".into(), peer("real", "https://local.example:9000")),
+            ]),
+            retry_queue: vec![SiteReplicationRetryEvent {
+                peer_endpoint: remote.into(),
+                retry_count: 3,
+                edit_generation: Some(51),
+                ..Default::default()
+            }],
+            applied_edit_generations: BTreeMap::from([("real".into(), 42), (id.clone(), 50)]),
+            edit_generation: 51,
+            ..Default::default()
+        };
+        let mut legacy = serde_json::to_value(&original).expect("serialize legacy state");
+        legacy["peers"]["legacy-index"]
+            .as_object_mut()
+            .expect("peer")
+            .remove("deploymentID");
+        let mut bytes = serde_json::to_vec(&legacy).expect("serialize legacy peer without an ID");
+        let tx = StateTx::default();
+        for round in 0..2 {
+            let state = parse_site_replication_state(&bytes).expect("load legacy or upgraded state");
+            assert_eq!(state.peers[&id].deployment_id, id);
+            assert_eq!(state.peers[&id].endpoint, remote);
+            assert_eq!(state.peers["real"].deployment_id, "real");
+            assert_eq!(state.edit_generation, original.edit_generation);
+            assert_eq!(state.applied_edit_generations, original.applied_edit_generations);
+            assert_eq!(serde_json::to_value(&state.retry_queue).expect("retry queue"), legacy["retry_queue"]);
+            persist_site_replication_state_no_lock(&tx, state)
+                .await
+                .expect("persist upgraded peers");
+            let saved = tx
+                .read_no_lock(SITE_REPLICATION_STATE_PATH)
+                .await
+                .expect("read")
+                .expect("state saved");
+            if round == 1 {
+                assert_eq!(saved, bytes, "a second upgrade must not rewrite any persisted identity");
+            }
+            bytes = saved;
+        }
     }
 
     #[test]

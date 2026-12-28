@@ -62,6 +62,8 @@ mod post_policy_lifetime;
 #[cfg(feature = "core")]
 mod rio_v2;
 #[cfg(feature = "core")]
+mod s3_express;
+#[cfg(feature = "core")]
 mod s3_headers_governance;
 #[cfg(feature = "s3-select")]
 mod s3_select;
@@ -129,6 +131,10 @@ pub use rio_v2::fuzz_rio_v2_compress_and_dare;
 pub use rustfs_ecstore::fuzz_exports::fuzz_delete_log_record;
 #[cfg(feature = "core")]
 pub use rustfs_scanner::fuzz_exports::fuzz_usage_cache_pages;
+#[cfg(feature = "core")]
+pub use s3_express::{
+    fuzz_express_append_meta, fuzz_express_binding, fuzz_express_listing, fuzz_express_rename_journal, fuzz_express_session,
+};
 #[cfg(feature = "core")]
 pub use s3_headers_governance::fuzz_s3_headers_tagging_and_governance;
 #[cfg(feature = "s3-select")]

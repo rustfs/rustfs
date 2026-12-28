@@ -1,0 +1,53 @@
+{
+  "buckets": [
+    {
+      "bucket": "failed-bucket",
+      "failedBytes": "4096",
+      "failedObjects": "2",
+      "reason": "REPLICATION_FAILED",
+      "replicatedBytes": "0",
+      "replicatedObjects": "0",
+      "state": "FAILED",
+      "updateTime": "2026-01-15T11:12:30Z"
+    },
+    {
+      "bucket": "pending-bucket",
+      "failedBytes": "0",
+      "failedObjects": "0",
+      "replicatedBytes": "0",
+      "replicatedObjects": "0",
+      "state": "PENDING",
+      "updateTime": "2026-01-15T11:00:00Z"
+    },
+    {
+      "bucket": "running-bucket",
+      "failedBytes": "0",
+      "failedObjects": "0",
+      "replicatedBytes": "524288000",
+      "replicatedObjects": "120",
+      "state": "RUNNING",
+      "updateTime": "2026-01-15T11:12:30Z"
+    }
+  ],
+  "canceledBuckets": "0",
+  "etag": "\"f0e6df3f4d8f36b463d6e70db3aad54a727d5b42f7d8058e6f1119247dc0c45c\"",
+  "failedBuckets": "1",
+  "failedBytes": "4096",
+  "failedObjects": "2",
+  "name": "siteResyncs/resync-2026-01-15-01",
+  "pendingBuckets": "1",
+  "progress": {
+    "completed": "0",
+    "lastError": {
+      "field": "buckets",
+      "reason": "REPLICATION_FAILED"
+    },
+    "state": "RUNNING",
+    "total": "3",
+    "updateTime": "2026-01-15T11:12:30Z"
+  },
+  "replicatedBytes": "524288000",
+  "replicatedObjects": "120",
+  "runningBuckets": "1",
+  "site": "replicationSites/site-b"
+}

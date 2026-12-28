@@ -51,6 +51,7 @@ core = [
     "dep:rustfs-rio",
     "dep:rustfs-rio-v2",
     "dep:rustfs-s3-types",
+    "dep:rustfs-s3express",
     "dep:rustfs-s3tables-protocol",
     "dep:rustfs-s3vectors-protocol",
     "dep:rustfs-scanner",
@@ -101,7 +102,7 @@ rustfs-heal-contracts = { path = "../crates/heal-contracts" }
 rustfs-iam = { path = "../crates/iam", optional = true }
 rustfs-io-metrics = { path = "../crates/io-metrics" }
 rustfs-filemeta = { path = "../crates/filemeta", optional = true }
-rustfs-gateway-sig = { git = "https://github.com/rustfs/gateway.git", rev = "40e382867fdcb88a5c56f2081c7f7f11a8553f28", version = "0.19.0", default-features = false, optional = true }
+rustfs-gateway-sig = { git = "https://github.com/rustfs/gateway.git", rev = "e9f58efa8ee60ecb0340a56418ac41e3f97b0cf5", version = "0.19.0", default-features = false, optional = true }
 rustfs-keystone = { path = "../crates/keystone", optional = true }
 rustfs-kms = { path = "../crates/kms", default-features = false, features = ["fuzzing"], optional = true }
 rustfs-kvcache = { path = "../crates/kvcache", optional = true }
@@ -121,6 +122,7 @@ rustfs-rio-v2 = { path = "../crates/rio-v2", optional = true }
 rustfs-scanner = { path = "../crates/scanner", features = ["fuzzing"], optional = true }
 rustfs-s3-ops = { path = "../crates/s3-ops" }
 rustfs-s3-types = { path = "../crates/s3-types", features = ["http-response"], optional = true }
+rustfs-s3express = { path = "../crates/s3express", optional = true }
 rustfs-s3select-api = { path = "../crates/s3select-api", default-features = false, optional = true }
 rustfs-s3select-query = { path = "../crates/s3select-query", default-features = false, optional = true }
 rustfs-s3tables-protocol = { path = "../crates/s3tables-protocol", optional = true }
@@ -263,6 +265,10 @@ opt-level = 3
 debug = "line-tables-only"
 
 [profile.release.package.rustfs-s3-types]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.release.package.rustfs-s3express]
 opt-level = 3
 debug = "line-tables-only"
 
@@ -569,6 +575,46 @@ bench = false
 name = "bucket_resync_status"
 path = "fuzz_targets/bucket_resync_status.rs"
 required-features = ["rustfs-replication"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "express_binding"
+path = "fuzz_targets/express_binding.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "express_session"
+path = "fuzz_targets/express_session.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "express_append_meta"
+path = "fuzz_targets/express_append_meta.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "express_rename_journal"
+path = "fuzz_targets/express_rename_journal.rs"
+required-features = ["core"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "express_listing"
+path = "fuzz_targets/express_listing.rs"
+required-features = ["core"]
 test = false
 doc = false
 bench = false

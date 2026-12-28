@@ -1257,7 +1257,7 @@ fn test_resolve_rebalance_meta_save_result_passthrough() {
 
 #[test]
 fn test_resolve_rebalance_meta_save_result_wraps_error_context() {
-    let err = resolve_rebalance_meta_save_result(Err(Error::SlowDown), "init_rebalance_meta")
+    let err = resolve_rebalance_meta_save_result::<()>(Err(Error::SlowDown), "init_rebalance_meta")
         .expect_err("meta save failure should include stage context");
     let message = err.to_string();
     assert!(message.contains("rebalance meta save failed during init_rebalance_meta"));

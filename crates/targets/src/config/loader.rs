@@ -83,7 +83,7 @@ fn redact_target_field_value(field_name: &str, value: &str) -> String {
         }
         return crate::target::mysql::redact_mysql_dsn(value);
     }
-    if is_sensitive_target_field(field_name) {
+    if field_name.eq_ignore_ascii_case(rustfs_config::COMMENT_KEY) || is_sensitive_target_field(field_name) {
         return crate::target::REDACTED_SECRET.to_string();
     }
     if field_name.eq_ignore_ascii_case(rustfs_config::WEBHOOK_ENDPOINT)
@@ -744,6 +744,7 @@ mod tests {
         config.insert("password".to_string(), "super-secret".to_string());
         config.insert("client_key".to_string(), "private-key".to_string());
         config.insert("auth_token".to_string(), "bearer-token".to_string());
+        config.insert(rustfs_config::COMMENT_KEY.to_string(), "private delivery note".to_string());
         config.insert("empty_secret".to_string(), String::new());
 
         let redacted = redacted_target_config(&config);
@@ -755,6 +756,7 @@ mod tests {
                 ("password".to_string(), "***redacted***".to_string()),
                 ("client_key".to_string(), "***redacted***".to_string()),
                 ("auth_token".to_string(), "***redacted***".to_string()),
+                (rustfs_config::COMMENT_KEY.to_string(), "***redacted***".to_string()),
                 ("empty_secret".to_string(), String::new()),
             ]
         );
