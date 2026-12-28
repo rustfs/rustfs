@@ -47,6 +47,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
+use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
 struct TargetRequest<I> {
@@ -780,17 +781,33 @@ impl FakeS3Target {
 
     /// Bind a new target with explicit limits (see [`FakeS3TargetOptions`]).
     pub async fn start_with_options(options: FakeS3TargetOptions) -> Result<Self, BoxError> {
-        Self::start_with_connection_gate(StoreLimits::from_options(&options), MAX_CONNECTION_DURATION, None).await
+        Self::start_with_connection_gate(StoreLimits::from_options(&options), MAX_CONNECTION_DURATION, None, None).await
+    }
+
+    /// Bind a TLS-only target and return its isolated public certificate for client trust.
+    pub(crate) async fn start_https() -> Result<(Self, String), BoxError> {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])?;
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key.into())?;
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let target =
+            Self::start_with_connection_gate(StoreLimits::default(), MAX_CONNECTION_DURATION, None, Some(acceptor)).await?;
+        Ok((target, cert.cert.pem()))
     }
 
     async fn start_with_connection_gate(
         limits: StoreLimits,
         connection_duration: Duration,
         connection_gate: Option<watch::Receiver<bool>>,
+        tls_acceptor: Option<TlsAcceptor>,
     ) -> Result<Self, BoxError> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
-        let endpoint = format!("http://{address}");
+        let scheme = if tls_acceptor.is_some() { "https" } else { "http" };
+        let endpoint = format!("{scheme}://{address}");
         let control = Arc::new(Mutex::new(ControlState::default()));
         let body_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_BODY_REQUESTS));
         let backend = FakeBackend {
@@ -830,6 +847,7 @@ impl FakeS3Target {
                         let control = Arc::clone(&task_control);
                         let active_connections = active_connections_tx.clone();
                         let mut connection_gate = connection_gate.clone();
+                        let tls_acceptor = tls_acceptor.clone();
                         connections.spawn(async move {
                             let _permit = ConnectionPermit {
                                 permit: Some(permit),
@@ -847,7 +865,15 @@ impl FakeS3Target {
                                 .keep_alive(false)
                                 .timer(TokioTimer::new())
                                 .header_read_timeout(MAX_FAULT_DURATION);
-                            let served = connection.serve_connection(TokioIo::new(stream), handler);
+                            let served = async move {
+                                if let Some(acceptor) = tls_acceptor {
+                                    if let Ok(stream) = acceptor.accept(stream).await {
+                                        let _ = connection.serve_connection(TokioIo::new(stream), handler).await;
+                                    }
+                                } else {
+                                    let _ = connection.serve_connection(TokioIo::new(stream), handler).await;
+                                }
+                            };
                             let _ = timeout(connection_duration, served).await;
                         });
                     }
@@ -4337,7 +4363,7 @@ mod tests {
         let connection_duration = Duration::from_millis(200);
         let (connection_gate, gate_rx) = watch::channel(false);
         let bounded_target =
-            FakeS3Target::start_with_connection_gate(StoreLimits::default(), connection_duration, Some(gate_rx)).await?;
+            FakeS3Target::start_with_connection_gate(StoreLimits::default(), connection_duration, Some(gate_rx), None).await?;
         bounded_target.create_bucket("target-bucket");
         let bounded_client = client_with_credentials(&bounded_target, FAKE_ACCESS_KEY, FAKE_SECRET_KEY);
         let mut stalled_connections = Vec::with_capacity(MAX_CONNECTIONS);

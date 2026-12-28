@@ -2,10 +2,15 @@
 // Licensed under the Apache License, Version 2.0.
 
 use super::*;
+use crate::admin::handlers::recovery_identity;
 use crate::storage::rpc::node_service::mrf::{self, MrfOperation, MrfReply};
 use futures::future::BoxFuture;
 use futures_util::{StreamExt, stream};
+use rustfs_heal::heal::mrf_queue::management::MrfLifecycleSummary;
+use rustfs_s3_types::s3_error;
 use uuid::Uuid;
+
+pub(in crate::admin::handlers) mod responsibilities_v5;
 
 const ROOT: &str = "/v4/heal/mrf/cluster";
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,9 +51,16 @@ struct Route {
 }
 
 impl Route {
+    fn prepare_v4(req: &AdminRequest) -> S3Result<Self> {
+        let route = Self::prepare(req)?;
+        recovery_identity::check(req.headers(), req.uri().query(), route.context.object_store().id)?;
+        Ok(route)
+    }
+
     fn prepare(req: &AdminRequest) -> S3Result<Self> {
         let context = app_context_from_envelope(req.envelope())
             .ok_or_else(|| admin_error(S3ErrorCode::ServiceUnavailable, "MRF topology unavailable"))?;
+        recovery_identity::require_active(req, &context)?;
         let endpoints = context
             .endpoints()
             .handle()
@@ -150,23 +162,29 @@ struct Observation {
     next_cursor: Option<String>,
 }
 
+fn add_pending(current: u64, summary: &MrfLifecycleSummary) -> Option<u64> {
+    // Durable responsibilities and best-effort intents occupy separate queues.
+    current
+        .checked_add(u64::try_from(summary.active_responsibility_count).ok()?)?
+        .checked_add(u64::try_from(summary.best_effort_queue_depth).ok()?)
+}
+
 fn summarize_cluster_mrf(nodes: &[NodeObservation]) -> Option<(usize, u64, u64, u64)> {
     let mut saw_summary = false;
-    let mut pending = 0usize;
+    let mut pending = 0u64;
     let mut recreate_failed_loops = 0u64;
     let mut scanner_heal_executed = 0u64;
     let mut read_repair_executed = 0u64;
     for node in nodes {
         if let Some(MrfReply::Summary { summary }) = &node.reply {
             saw_summary = true;
-            pending = pending
-                .saturating_add(summary.active_responsibility_count)
-                .saturating_add(summary.best_effort_queue_depth);
+            pending = add_pending(pending, summary).unwrap_or(u64::MAX);
             recreate_failed_loops = recreate_failed_loops.saturating_add(summary.recreate_failed_loops);
             scanner_heal_executed = scanner_heal_executed.saturating_add(summary.scanner_heal_executed);
             read_repair_executed = read_repair_executed.saturating_add(summary.read_repair_executed);
         }
     }
+    let pending = usize::try_from(pending).unwrap_or(usize::MAX);
     saw_summary.then_some((pending, recreate_failed_loops, scanner_heal_executed, read_repair_executed))
 }
 
@@ -189,19 +207,59 @@ fn response(route: &Route, started: u64, nodes: Vec<NodeObservation>, next_curso
     };
     let body = serde_json::to_vec(&observation)
         .map_err(|_| admin_error(S3ErrorCode::InternalError, "MRF observation encoding failed"))?;
-    Ok(json_response(StatusCode::OK, body))
+    Ok(recovery_identity::attach(
+        json_response(StatusCode::OK, body),
+        route.context.object_store().id,
+    ))
 }
 
 fn unparked_cluster_mrf_pending(nodes: &[NodeObservation]) -> usize {
-    let mut unparked = 0usize;
+    // The consumer already excludes held responsibilities from the active count.
+    // The drain decision must use the same pending count as the response.
+    summarize_cluster_mrf(nodes).map_or(0, |(pending, ..)| pending)
+}
+
+async fn observe_summaries(route: &Route, index: usize, limit: usize, deadline: tokio::time::Instant) -> Vec<NodeObservation> {
+    stream::iter(route.nodes.iter().skip(index).take(limit).cloned().map(|node| async move {
+        let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if budget.is_zero() {
+            return NodeObservation {
+                node_id: node.id,
+                host: node.host,
+                state: "budget_exceeded".into(),
+                reply: None,
+            };
+        }
+        route.observe(&node, MrfOperation::Summary {}, budget).await
+    }))
+    .buffered(4)
+    .collect()
+    .await
+}
+
+fn measured_pending(nodes: &[NodeObservation]) -> S3Result<(u64, Vec<String>)> {
+    let mut pending = None;
+    let mut unreachable = Vec::new();
     for node in nodes {
-        if let Some(MrfReply::Summary { summary }) = &node.reply {
-            unparked = unparked
-                .saturating_add(summary.active_responsibility_count.saturating_sub(summary.held_count))
-                .saturating_add(summary.best_effort_queue_depth);
+        if let Some(MrfReply::Summary { summary }) = &node.reply
+            && node.state == "ok"
+            && summary.checkpoint_readable
+        {
+            let count = add_pending(pending.unwrap_or(0), summary).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+            pending = Some(count);
+        } else {
+            unreachable.push(node.node_id.clone());
         }
     }
-    unparked
+    Ok((pending.ok_or_else(|| s3_error!(ServiceUnavailable))?, unreachable))
+}
+
+pub(in crate::admin::handlers) async fn collect_heal_summary(req: &AdminRequest) -> S3Result<(u64, Vec<String>)> {
+    let route = Route::prepare(req)?;
+    // The unpaged summary has one shared deadline for the entire topology.
+    let nodes = observe_summaries(&route, 0, route.nodes.len(), tokio::time::Instant::now() + QUERY_TIMEOUT).await;
+    recovery_identity::require_active(req, &route.context)?;
+    measured_pending(&nodes)
 }
 
 struct SummaryHandler;
@@ -210,35 +268,12 @@ impl Operation for SummaryHandler {
     async fn call(&self, req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
         validate_heal_admin_request(&req).await?;
         let started = mrf::now_ms();
-        let route = Route::prepare(&req)?;
+        let route = Route::prepare_v4(&req)?;
         let (index, _, limit) = parse_query(req.uri(), &route, CursorKind::Summary)?;
         let deadline = tokio::time::Instant::now() + QUERY_TIMEOUT;
         let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
         let mut nodes = loop {
-            let observed: Vec<_> = stream::iter(route.nodes.iter().skip(index).take(limit).cloned().map(|node| {
-                let route = &route;
-                async move {
-                    if tokio::time::Instant::now() >= deadline {
-                        return NodeObservation {
-                            node_id: node.id,
-                            host: node.host,
-                            state: "budget_exceeded".into(),
-                            reply: None,
-                        };
-                    }
-                    route
-                        .observe(
-                            &node,
-                            MrfOperation::Summary {},
-                            deadline.saturating_duration_since(tokio::time::Instant::now()),
-                        )
-                        .await
-                }
-            }))
-            .buffered(4)
-            .collect()
-            .await;
-
+            let observed = observe_summaries(&route, index, limit, deadline).await;
             let all_ok = !observed.is_empty() && observed.iter().all(|node| node.state == "ok");
             if index != 0
                 || !all_ok
@@ -375,7 +410,7 @@ impl Operation for ListHandler {
     async fn call(&self, req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
         validate_heal_admin_request(&req).await?;
         let started = mrf::now_ms();
-        let route = Route::prepare(&req)?;
+        let route = Route::prepare_v4(&req)?;
         let kind = list_kind(req.uri());
         let (mut index, mut after, limit) = parse_query(req.uri(), &route, kind)?;
         let deadline = tokio::time::Instant::now() + QUERY_TIMEOUT;
@@ -429,6 +464,9 @@ fn valid_reply(operation: &MrfOperation, reply: &MrfReply) -> bool {
         (_, MrfReply::Error { .. }) => true,
         (MrfOperation::Summary {}, MrfReply::Summary { summary }) => summary.contract_version == 1,
         (MrfOperation::List { cursor, limit }, MrfReply::List { snapshot, .. }) => valid_page(snapshot, *cursor, *limit),
+        (MrfOperation::ListRevisions { cursor, limit, parked }, MrfReply::Revisions { page }) => {
+            responsibilities_v5::valid_page(page, *cursor, *limit, *parked)
+        }
         (MrfOperation::ListActive { cursor, limit }, MrfReply::List { snapshot, .. }) => {
             valid_page(snapshot, *cursor, *limit) && snapshot.responsibilities.iter().all(|row| row.status == "active")
         }
@@ -557,7 +595,7 @@ impl Operation for GetHandler {
         validate_heal_admin_request(&req).await?;
         let id = parse_id(&params, "id")?;
         let operation = detail_operation(req.uri(), id)?;
-        let route = Route::prepare(&req)?;
+        let route = Route::prepare_v4(&req)?;
         let target = route.target(params.get("node_id").unwrap_or_default())?;
         let started = mrf::now_ms();
         let node = route.observe(target, operation, QUERY_TIMEOUT).await;
@@ -595,7 +633,7 @@ impl Operation for ActionHandler {
     async fn call(&self, mut req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
         let actor = authenticate_heal_admin_request(&req).await?;
         let guarded = guarded_action_query(req.uri())?;
-        let route = Route::prepare(&req)?;
+        let route = Route::prepare_v4(&req)?;
         let bytes = req
             .take_body()
             .store_all_limited(rustfs_protos::MRF_LIFECYCLE_MAX_COMMAND_BYTES)
@@ -629,6 +667,7 @@ impl Operation for ActionHandler {
             }
         };
         let target = route.target(&node_id)?;
+        recovery_identity::require_active(&req, &route.context)?;
         let started = mrf::now_ms();
         let node = route.observe(target, operation, Duration::from_secs(30)).await;
         response(&route, started, vec![node], None)
@@ -640,7 +679,7 @@ mod tests {
     use super::*;
     use crate::admin::operation::test_support::TestRequest;
     use crate::admin::runtime_sources::{AppContext, IamInterface, KmsInterface, publish_test_app_context};
-    use rustfs_heal::heal::mrf_queue::management::{MrfLifecycleSummary, MrfResponsibilityObservation};
+    use rustfs_heal::heal::mrf_queue::management::MrfResponsibilityObservation;
     use rustfs_heal::heal::mrf_queue::{MrfLegacyResponsibility, MrfLegacyResponsibilitySnapshot};
     use rustfs_iam::store::{
         Store as _, UserType,
@@ -809,6 +848,14 @@ mod tests {
                     })
                     .collect(),
             };
+            let expired = observe_summaries(&route, 0, route.nodes.len(), tokio::time::Instant::now()).await;
+            assert_eq!(expired.len(), 65);
+            assert!(
+                expired
+                    .iter()
+                    .all(|node| node.state == "budget_exceeded" && node.reply.is_none())
+            );
+            assert_eq!(expired[64].node_id, route.nodes[64].id);
             let uri: Uri = ROOT.parse().expect("summary URI");
             assert_eq!(parse_query(&uri, &route, CursorKind::Summary).unwrap(), (0, None, 32));
             for (index, count, next_index) in [(0, 32, Some(32)), (32, 32, Some(64)), (64, 1, None)] {
@@ -1276,7 +1323,22 @@ mod tests {
                 status: "on".into(),
                 ..Default::default()
             }));
-            publish_test_app_context(context);
+            publish_test_app_context(context.clone());
+
+            // A second embedded app can have its own IAM and server slot even
+            // while recovery workers still belong to the first one.
+            let slot = crate::storage::authorization::tests::fixture::server_context(context.object_store());
+            let embedded = slot.installed_app_context().unwrap();
+            let request = TestRequest::new(Method::GET, ROOT).extension(slot).build();
+            assert_eq!(
+                recovery_identity::require_active(&request, &embedded).unwrap_err().code(),
+                &S3ErrorCode::ServiceUnavailable
+            );
+            assert_eq!(
+                recovery_identity::require_active(&request, &context).unwrap_err().code(),
+                &S3ErrorCode::ServiceUnavailable
+            );
+            recovery_identity::require_active(&TestRequest::new(Method::GET, ROOT).build(), &context).unwrap();
 
             let handlers: [(Method, &str, &dyn Operation); 8] = [
                 (Method::GET, "", &SummaryHandler),
@@ -1306,6 +1368,33 @@ mod tests {
                     .await
                     .expect_err("ServerInfo does not authorize Heal");
                 assert_eq!(error.code(), &S3ErrorCode::AccessDenied, "route: {suffix}");
+            }
+            use responsibilities_v5::*;
+            let handlers: [(Method, &dyn Operation); 9] = [
+                (Method::GET, &ListHealResponsibilitiesV5Handler),
+                (Method::GET, &ListNodeHealResponsibilitiesV5Handler),
+                (Method::GET, &GetNodeHealResponsibilityV5Handler),
+                (Method::POST, &RefreshHealResponsibilityV5Handler),
+                (Method::POST, &RefreshNodeHealResponsibilityV5Handler),
+                (Method::POST, &RecheckHealResponsibilityV5Handler),
+                (Method::POST, &RecheckNodeHealResponsibilityV5Handler),
+                (Method::POST, &AcceptHealUnverifiedRiskV5Handler),
+                (Method::POST, &AcceptNodeHealUnverifiedRiskV5Handler),
+            ];
+            for (method, handler) in handlers {
+                let path = "/rustfs/admin/v5/healResponsibilities";
+                let denied = TestRequest::new(method.clone(), path)
+                    .credentials("mrf-observer", "mrf-test-user-secret", None)
+                    .body("reject before inspecting the request")
+                    .build();
+                let error = handler
+                    .call(denied, Params::new())
+                    .await
+                    .expect_err("ServerInfo alone is insufficient for MRF");
+                assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+                let missing = TestRequest::new(method, path).build();
+                let error = handler.call(missing, Params::new()).await.expect_err("missing credentials");
+                assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
             }
             let authorized = TestRequest::new(Method::GET, ROOT)
                 .credentials("mrf-operator", "mrf-test-user-secret", None)
@@ -1358,6 +1447,30 @@ mod tests {
     }
 
     #[test]
+    fn summary_drain_keeps_active_work_pending_alongside_parked_responsibilities() {
+        let node = |id: &str, active, held, queued| NodeObservation {
+            node_id: id.into(),
+            host: format!("{id}:9000"),
+            state: "ok".into(),
+            reply: Some(MrfReply::Summary {
+                summary: MrfLifecycleSummary {
+                    active_responsibility_count: active,
+                    held_count: held,
+                    best_effort_queue_depth: queued,
+                    legacy_generation_unknown_count: 0,
+                    ..summary()
+                },
+            }),
+        };
+
+        // One key is parked while another key on the same node is still being replayed.
+        assert_eq!(unparked_cluster_mrf_pending(&[node("n1", 1, 1, 0)]), 1);
+        assert_eq!(unparked_cluster_mrf_pending(&[node("n1", 0, 1, 0)]), 0);
+        let mixed = [node("n1", 1, 2, 0), node("n2", 0, 1, 3)];
+        assert_eq!(unparked_cluster_mrf_pending(&mixed), 4);
+    }
+
+    #[test]
     fn summary_observation_aggregates_pending_and_execution_counters() {
         let mut s1 = summary();
         s1.active_responsibility_count = 2;
@@ -1388,5 +1501,65 @@ mod tests {
             },
         ];
         assert_eq!(summarize_cluster_mrf(&nodes), Some((4, 1, 12, 7)));
+        assert_eq!(measured_pending(&nodes).expect("readable nodes"), (4, vec![]));
+    }
+
+    #[test]
+    fn heal_summary_distinguishes_missing_and_unreadable_reports_from_measured_zero() {
+        let mut nodes = Vec::new();
+        for state in [
+            "timed_out",
+            "unsupported",
+            "invalid_peer_response",
+            "budget_exceeded",
+            "unavailable",
+            "error",
+        ] {
+            let mut node = node_observation(nodes.len(), state);
+            node.node_id = mrf::node_id(&node.host);
+            if state == "error" {
+                node.reply = Some(MrfReply::Summary {
+                    summary: MrfLifecycleSummary {
+                        checkpoint_readable: false,
+                        active_responsibility_count: 11,
+                        ..summary()
+                    },
+                });
+            }
+            nodes.push(node);
+        }
+        for missing in [&[][..], nodes.as_slice()] {
+            let err = measured_pending(missing).expect_err("no valid reports");
+            assert_eq!(err.code(), &S3ErrorCode::ServiceUnavailable);
+        }
+        let ids: Vec<_> = nodes.iter().map(|node| mrf::node_id(&node.host)).collect();
+        let mut ready = node_observation(nodes.len(), "ok");
+        ready.reply = Some(MrfReply::Summary { summary: summary() });
+        nodes.push(ready);
+        assert_eq!(measured_pending(&nodes).expect("partial, known zero"), (0, ids));
+        assert_eq!(summarize_cluster_mrf(&nodes), Some((11, 0, 0, 0)), "v4 retains the cached count");
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn heal_summary_rejects_overflow_within_one_report_and_across_reports() {
+        let report = |index, active, depth| NodeObservation {
+            reply: Some(MrfReply::Summary {
+                summary: MrfLifecycleSummary {
+                    active_responsibility_count: active,
+                    best_effort_queue_depth: depth,
+                    ..summary()
+                },
+            }),
+            ..node_observation(index, "ok")
+        };
+        assert_eq!(measured_pending(&[report(0, usize::MAX, 0)]).expect("maximum").0, u64::MAX);
+        for nodes in [
+            vec![report(0, usize::MAX, 1)],
+            vec![report(0, usize::MAX, 0), report(1, 0, 1)],
+        ] {
+            assert_eq!(measured_pending(&nodes).expect_err("overflow").code(), &S3ErrorCode::ServiceUnavailable);
+            assert_eq!(summarize_cluster_mrf(&nodes), Some((usize::MAX, 0, 0, 0)));
+        }
     }
 }

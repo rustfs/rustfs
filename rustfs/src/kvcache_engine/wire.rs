@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub(crate) const PEER_GET: &str = "peer-get";
 pub(crate) const PEER_HEAD: &str = "peer-head";
+pub(crate) const PEER_VERIFY_READ: &str = "peer-verify-read";
 pub(crate) const PEER_PUT: &str = "peer-put";
 pub(crate) const PEER_DELETE: &str = "peer-delete";
 pub(crate) const PEER_LIST: &str = "peer-list";

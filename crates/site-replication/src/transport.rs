@@ -51,7 +51,27 @@ pub struct PeerConnection {
     pub endpoint: Url,
     pub skip_tls_verify: bool,
     pub ca_cert_pem: String,
+    // A legacy peer has revision zero. Initial identity probes have no scope.
+    scope: Option<(String, u64)>,
 }
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct PeerClientKey {
+    deployment_id: String,
+    revision: u64,
+    origin: Url,
+    tls_generation: u64,
+    ca_digest: [u8; 32],
+    skip_tls_verify: bool,
+    allow_loopback: bool,
+}
+
+static PEER_CLIENTS: LazyLock<moka::sync::Cache<PeerClientKey, reqwest::Client>> = LazyLock::new(|| {
+    moka::sync::Cache::builder()
+        .max_capacity(128)
+        .time_to_idle(Duration::from_secs(60))
+        .build()
+});
 
 #[derive(Deserialize, Default)]
 pub struct PeerTlsFieldPresence {
@@ -142,6 +162,13 @@ impl PeerConnection {
         self.endpoint.as_str().trim_end_matches('/')
     }
 
+    pub(crate) fn for_deployment(mut self, deployment_id: String, revision: u64) -> Self {
+        if !deployment_id.is_empty() {
+            self.scope = Some((deployment_id, revision));
+        }
+        self
+    }
+
     pub fn uses_default_tls(&self) -> bool {
         !self.skip_tls_verify && self.ca_cert_pem.is_empty()
     }
@@ -151,7 +178,7 @@ impl TryFrom<&PeerInfo> for PeerConnection {
     type Error = S3Error;
 
     fn try_from(peer: &PeerInfo) -> Result<Self, Self::Error> {
-        Self::new(&peer.endpoint, peer.skip_tls_verify, &peer.ca_cert_pem)
+        Ok(Self::new(&peer.endpoint, peer.skip_tls_verify, &peer.ca_cert_pem)?.for_deployment(peer.deployment_id.clone(), 0))
     }
 }
 
@@ -321,12 +348,38 @@ pub fn site_replication_client_for<'a>(
 ) -> BoxFuture<'a, S3Result<reqwest::Client>> {
     Box::pin(async move {
         // Revalidate at the client boundary so callers cannot bypass endpoint/TLS policy.
-        let connection = PeerConnection::new(connection.endpoint(), connection.skip_tls_verify, &connection.ca_cert_pem)?;
-        if connection.uses_default_tls() {
-            return site_replication_peer_client(host).await;
+        let allow_loopback = loopback_replication_targets_allowed();
+        let validated = validate_peer_connection_inner(
+            connection.endpoint(),
+            connection.skip_tls_verify,
+            &connection.ca_cert_pem,
+            allow_loopback,
+        )?;
+        let key = connection.scope.as_ref().map(|(id, revision)| PeerClientKey {
+            deployment_id: id.clone(),
+            revision: *revision,
+            origin: validated.endpoint.clone(),
+            tls_generation: host.current_outbound_tls_generation().0,
+            ca_digest: Sha256::digest(validated.ca_cert_pem.as_bytes()).into(),
+            skip_tls_verify: validated.skip_tls_verify,
+            allow_loopback,
+        });
+        if let Some(client) = key.as_ref().and_then(|key| PEER_CLIENTS.get(key)) {
+            return Ok(client);
         }
         let outbound_tls = host.current_outbound_tls_state().await;
-        build_custom_site_replication_peer_client(&outbound_tls, &connection)
+        let client = build_custom_site_replication_peer_client_with_resolver(
+            &outbound_tls,
+            &validated,
+            PeerDnsResolver::new(allow_loopback),
+        )?;
+        // Registration probes must open a fresh connection. A TLS reload during
+        // the await above binds this client to the snapshot actually used.
+        if let Some(mut key) = key {
+            key.tls_generation = outbound_tls.generation.0;
+            PEER_CLIENTS.insert(key, client.clone());
+        }
+        Ok(client)
     })
 }
 
@@ -339,6 +392,24 @@ pub fn runtime_peer_connection(peer: &PeerInfo) -> S3Result<PeerConnection> {
     })
 }
 
+/// Resolves the verified management endpoint for a stored peer. Peers without
+/// a registration still use the legacy shared listener.
+///
+/// # Errors
+///
+/// Returns an error if a registration cannot be read or no longer matches the
+/// peer's identity and data origin.
+pub async fn runtime_peer_admin_connection(host: &dyn SiteReplicationHost, peer: &PeerInfo) -> S3Result<PeerConnection> {
+    if let Ok(deployment_id) = Uuid::parse_str(&peer.deployment_id)
+        && !deployment_id.is_nil()
+        && let Some(binding) = admin_endpoint::load_site_admin_endpoint(host, deployment_id).await?
+    {
+        return binding.admin_connection(peer);
+    }
+
+    runtime_peer_connection(peer)
+}
+
 #[derive(Clone)]
 pub struct PeerTransport {
     pub connection: PeerConnection,
@@ -346,9 +417,43 @@ pub struct PeerTransport {
 }
 
 impl PeerTransport {
+    /// A registered origin can outlive its deployment. Confirm the live peer
+    /// once per replay batch, before sending any queued changes. The individual
+    /// writes still recheck the local registration and topology.
+    pub(crate) async fn for_replay(
+        host: &'static dyn SiteReplicationHost,
+        peer: &PeerInfo,
+        access_key: &str,
+        secret_key: &str,
+    ) -> S3Result<Self> {
+        let unconfirmed =
+            || S3Error::with_message(S3ErrorCode::PreconditionFailed, "site replication peer identity not confirmed");
+        let expected = Uuid::parse_str(&peer.deployment_id)
+            .ok()
+            .filter(|id| !id.is_nil())
+            .ok_or_else(unconfirmed)?;
+        let transport = Self::for_runtime_peer(host, peer).await?;
+        let (status, body) = PeerAdminRequest::get(
+            host,
+            &transport.connection,
+            "/rustfs/admin/v3/site-replication/metainfo?peer-state=true",
+            access_key,
+        )
+        .with_client(&transport.client)
+        .send_raw::<()>(secret_key, None)
+        .await?;
+        if status != StatusCode::OK
+            || !serde_json::from_slice::<SRInfo>(&body)
+                .is_ok_and(|info| Uuid::parse_str(&info.deployment_id).ok() == Some(expected))
+        {
+            return Err(unconfirmed());
+        }
+        Ok(transport)
+    }
+
     pub fn for_runtime_peer<'a>(host: &'static dyn SiteReplicationHost, peer: &'a PeerInfo) -> BoxFuture<'a, S3Result<Self>> {
         Box::pin(async move {
-            let connection = runtime_peer_connection(peer)?;
+            let connection = runtime_peer_admin_connection(host, peer).await?;
             let client = site_replication_client_for(host, &connection).await.map_err(|err| {
                 S3Error::with_message(
                     S3ErrorCode::InternalError,
@@ -518,6 +623,7 @@ pub fn validate_peer_connection_inner(
         endpoint: parsed,
         skip_tls_verify,
         ca_cert_pem: ca_cert_pem.to_string(),
+        scope: None,
     })
 }
 
@@ -1080,6 +1186,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runtime_peer_admin_connection_preserves_legacy_ids_and_refuses_failed_registration_reads() {
+        let mut peer = PeerInfo {
+            endpoint: "https://site.example.com:9000".to_string(),
+            deployment_id: "legacy-deployment".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            runtime_peer_admin_connection(&TEST_HOST, &peer)
+                .await
+                .expect("legacy peer origin")
+                .endpoint(),
+            peer.endpoint
+        );
+
+        peer.deployment_id = Uuid::new_v4().to_string();
+        let error = runtime_peer_admin_connection(&TEST_HOST, &peer)
+            .await
+            .expect_err("an unreadable registration must not send credentials to the data origin");
+        assert_eq!(error.code(), &S3ErrorCode::InternalError);
+    }
+
+    #[tokio::test]
     async fn peer_capability_request_signs_the_admin_session_token() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -1091,6 +1219,7 @@ mod tests {
             endpoint: Url::parse(&endpoint).expect("valid local test URL"),
             skip_tls_verify: false,
             ca_cert_pem: String::new(),
+            scope: None,
         };
         let client = reqwest::Client::builder().no_proxy().build().expect("build loopback client");
         let request = PeerAdminRequest::get(&TEST_HOST, &connection, "/capabilities?local=true", "test-access-key")

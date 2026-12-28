@@ -402,7 +402,7 @@ async fn three_by_two_unversioned_overwrite_split_admin_heal_and_linearizability
         r#"{"recursive":false,"dryRun":false,"remove":false,"recreate":false,"scanMode":1,"updateParity":false,"nolock":false}"#;
     let heal_url_single = format!(
         "{}/rustfs/admin/v3/heal/{bucket}/{key_admin_single}?forceStart=true",
-        env.cluster.nodes[0].url
+        env.cluster.nodes[0].admin_url()
     );
     start_root_heal_when_control_ready(&heal_url_single, nonrec_heal_body, &env.cluster.access_key, &env.cluster.secret_key)
         .await?;
@@ -434,7 +434,10 @@ async fn three_by_two_unversioned_overwrite_split_admin_heal_and_linearizability
     // Verify (a2): recursive admin heal (no prior GET) converges all 6 drives to V2 and consumes backups/receipts.
     let heal_body =
         r#"{"recursive":true,"dryRun":false,"remove":false,"recreate":false,"scanMode":1,"updateParity":false,"nolock":false}"#;
-    let heal_url_a = format!("{}/rustfs/admin/v3/heal/{bucket}/{key_a}?forceStart=true", env.cluster.nodes[0].url);
+    let heal_url_a = format!(
+        "{}/rustfs/admin/v3/heal/{bucket}/{key_a}?forceStart=true",
+        env.cluster.nodes[0].admin_url()
+    );
     start_root_heal_when_control_ready(&heal_url_a, heal_body, &env.cluster.access_key, &env.cluster.secret_key).await?;
 
     wait_until(

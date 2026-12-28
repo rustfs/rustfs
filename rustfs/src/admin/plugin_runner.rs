@@ -3,6 +3,8 @@
 
 //! Authenticated RustFS-to-Runner ingress transport.
 
+pub(crate) mod projection;
+
 use crate::admin::runtime_sources;
 use crate::admin::storage_api::s3::{self, S3Error, S3ErrorCode, S3Result};
 use reqwest::{Client, StatusCode, Url};
@@ -184,7 +186,12 @@ pub(crate) fn configured_deployment() -> S3Result<String> {
 }
 
 pub(crate) async fn submit(request: &SubmitRequest<'_>) -> S3Result<Receipt> {
-    let url = configured_url()?;
+    submit_at(request, ENDPOINT_PATH).await
+}
+
+async fn submit_at(request: &SubmitRequest<'_>, path: &'static str) -> S3Result<Receipt> {
+    let mut url = configured_url()?;
+    url.set_path(path);
     let client = configured_client().await?;
     let response = client
         .post(url)
@@ -353,6 +360,10 @@ pub(crate) async fn page(request: &PageRequest<'_>) -> S3Result<PageResponse> {
 }
 
 pub(crate) async fn replay(request: &ReplayRequest<'_>) -> S3Result<ReplayReceipt> {
+    replay_at(request, REPLAY_ENDPOINT_PATH).await
+}
+
+async fn replay_at(request: &ReplayRequest<'_>, path: &'static str) -> S3Result<ReplayReceipt> {
     if request.version != 1
         || request.origin_run_id.is_nil()
         || !valid_idempotency_key(request.idempotency_key)
@@ -366,7 +377,7 @@ pub(crate) async fn replay(request: &ReplayRequest<'_>) -> S3Result<ReplayReceip
         return Err(s3::error(S3ErrorCode::InvalidRequest, "plugin run replay request too large"));
     }
     let mut url = configured_url()?;
-    url.set_path(REPLAY_ENDPOINT_PATH);
+    url.set_path(path);
     let client = configured_client().await?;
     let response = client
         .post(url)

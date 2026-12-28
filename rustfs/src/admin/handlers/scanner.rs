@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(super) mod reset_v5;
+
 use crate::admin::auth::{
     AdminResourceScope, authenticate_envelope_credentials_with_context,
     authorize_authenticated_admin_envelope_with_context_and_scope,

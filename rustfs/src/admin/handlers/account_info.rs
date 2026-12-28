@@ -163,15 +163,28 @@ async fn bucket_write_potential(
     .unwrap_or(false)
 }
 
-struct PreparedBucketPolicyCheck<'a> {
-    iam: &'a IamSys<ObjectStore>,
-    prepared: &'a PreparedResourcePolicyAuth,
-    cred: &'a Credentials,
-    conditions: &'a HashMap<String, Vec<String>>,
-    owner: bool,
+pub(super) struct PreparedBucketPolicyCheck<'a> {
+    pub(super) iam: &'a IamSys<ObjectStore>,
+    pub(super) prepared: &'a PreparedResourcePolicyAuth,
+    pub(super) cred: &'a Credentials,
+    pub(super) conditions: &'a HashMap<String, Vec<String>>,
+    pub(super) owner: bool,
 }
 
 impl PreparedBucketPolicyCheck<'_> {
+    pub(super) async fn access(&self, store: &crate::admin::storage_api::runtime::ECStore, name: &str) -> Option<(bool, bool)> {
+        let resource_policy = match store.get_bucket_policy(name).await {
+            Ok((policy, _)) => Some(policy),
+            Err(StorageError::ConfigNotFound) => None,
+            Err(_) => return None,
+        };
+        let policy = resource_policy.as_ref();
+        let can_list = self.action_allowed(name, policy, S3Action::ListBucketAction).await;
+        let can_locate = self.action_allowed(name, policy, S3Action::GetBucketLocationAction).await;
+        let can_write = self.write_potential(name, policy).await;
+        Some(resolve_bucket_access(can_list, can_locate, can_write))
+    }
+
     async fn action_allowed(&self, bucket: &str, resource_policy: Option<&BucketPolicy>, action: S3Action) -> bool {
         let default_claims = HashMap::new();
         let claims = self.cred.claims.as_ref().unwrap_or(&default_claims);
@@ -284,7 +297,7 @@ fn is_keystone_claims(claims: &HashMap<String, serde_json::Value>) -> bool {
 /// A derived credential acts as the root account in AccountInfo only when its
 /// parent matches the action's admin access key through both `parent_user` and
 /// the signed `parent` claim. OIDC and Keystone identities never promote.
-fn effective_account_info_owner(owner: bool, cred: &Credentials, admin_access_key: &str) -> bool {
+pub(super) fn effective_account_info_owner(owner: bool, cred: &Credentials, admin_access_key: &str) -> bool {
     if owner {
         return true;
     }
@@ -380,6 +393,34 @@ fn bucket_quota_limit(bucket: &str) -> BoxFuture<'_, Option<u64>> {
     })
 }
 
+/// Resolve the self-service display policy. This is a presentation snapshot,
+/// never a substitute for a permission check on the actual request.
+pub(super) async fn account_display_policy(
+    iam: &rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>,
+    cred: &rustfs_credentials::Credentials,
+    owner: bool,
+    is_root: bool,
+) -> Option<rustfs_policy::policy::Policy> {
+    if is_root {
+        return DEFAULT_POLICIES
+            .iter()
+            .find_map(|(name, policy)| (*name == "consoleAdmin").then(|| policy.clone()));
+    }
+    let conditions = HashMap::new();
+    let args = Args {
+        account: &cred.access_key,
+        groups: &cred.groups,
+        action: Action::None,
+        bucket: "",
+        conditions: &conditions,
+        is_owner: owner,
+        object: "",
+        claims: cred.claims_or_empty(),
+        deny_only: false,
+    };
+    iam.prepare_auth(&args).await.combined_policy_for_view().cloned()
+}
+
 #[async_trait::async_trait]
 impl Operation for AccountInfoHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
@@ -450,11 +491,6 @@ impl Operation for AccountInfoHandler {
                     let Some(prepared_auth) = prepared_auth else {
                         return Some((false, false));
                     };
-                    let resource_policy = match store_clone.get_bucket_policy(&name).await {
-                        Ok((policy, _)) => Some(policy),
-                        Err(StorageError::ConfigNotFound) => None,
-                        Err(_) => return None,
-                    };
                     let check = PreparedBucketPolicyCheck {
                         iam: &iam_clone,
                         prepared: prepared_auth.as_ref(),
@@ -462,15 +498,7 @@ impl Operation for AccountInfoHandler {
                         conditions: &conditions,
                         owner: effective_owner,
                     };
-                    let can_list_bucket = check
-                        .action_allowed(&name, resource_policy.as_ref(), S3Action::ListBucketAction)
-                        .await;
-                    let can_get_bucket_location = check
-                        .action_allowed(&name, resource_policy.as_ref(), S3Action::GetBucketLocationAction)
-                        .await;
-                    let can_put_object = check.write_potential(&name, resource_policy.as_ref()).await;
-
-                    Some(resolve_bucket_access(can_list_bucket, can_get_bucket_location, can_put_object))
+                    check.access(&store_clone, &name).await
                 }
             }
         });
@@ -481,36 +509,9 @@ impl Operation for AccountInfoHandler {
             cred.access_key.clone()
         };
 
-        let mut effective_policy: rustfs_policy::policy::Policy = Default::default();
-
-        if account_name == admin_cred.access_key {
-            for (name, p) in DEFAULT_POLICIES.iter() {
-                if *name == "consoleAdmin" {
-                    effective_policy = p.clone();
-                    break;
-                }
-            }
-        } else {
-            // Reuse the canonical IAM preparation path so accountinfo policy view
-            // stays in sync with real authorization semantics (STS/group fallback included).
-            let empty_conditions = HashMap::new();
-            let auth_args = Args {
-                account: &cred.access_key,
-                groups: &cred.groups,
-                action: Action::None,
-                bucket: "",
-                conditions: &empty_conditions,
-                is_owner: owner,
-                object: "",
-                claims,
-                deny_only: false,
-            };
-            let prepared = iam_store.prepare_auth(&auth_args).await;
-            if let Some(policy) = prepared.combined_policy_for_view() {
-                effective_policy = policy.clone();
-            }
-        };
-
+        let effective_policy = account_display_policy(&iam_store, &cred, owner, account_name == admin_cred.access_key)
+            .await
+            .unwrap_or_default();
         let policy_str = serde_json::to_string(&effective_policy)
             .map_err(|_e| S3Error::with_message(S3ErrorCode::InternalError, "parse policy failed"))?;
 

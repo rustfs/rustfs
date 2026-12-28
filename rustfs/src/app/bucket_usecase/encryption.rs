@@ -17,6 +17,8 @@
 use super::*;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 
+const EVENT_SITE_REPLICATION_BUCKET_ENCRYPTION_HOOK_FAILED: &str = "site_replication_bucket_encryption_hook_failed";
+
 /// Refuse a default-encryption configuration the write path could not honour
 /// as written. `bucket_default_write_sse` falls back to AES256 for an unknown algorithm,
 /// which would make GetBucketEncryption advertise a scheme the write path cannot use.
@@ -53,6 +55,78 @@ fn validate_bucket_encryption_configuration(config: &PersistedBucketEncryptionCo
         }
     }
     Ok(())
+}
+
+async fn prepare_bucket_encryption(config: &mut PersistedBucketEncryptionConfiguration) -> S3Result<()> {
+    validate_bucket_encryption_configuration(config)?;
+
+    // Keep the resolved default key visible to S3 clients that use its presence to distinguish SSE-KMS.
+    if let Some(rule) = config.rules.first_mut()
+        && let Some(by_default) = rule.apply_server_side_encryption_by_default.as_mut()
+        && by_default.sse_algorithm == "aws:kms"
+        && by_default.kms_master_key_id.as_deref().is_none_or(str::is_empty)
+    {
+        let service = current_encryption_service()
+            .await
+            .ok_or_else(|| s3_error!(InternalError, "KMS service not initialized"))?;
+        let key = service
+            .get_default_key_id()
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| s3_error!(InternalError, "KMS default key not configured"))?;
+        by_default.kms_master_key_id = Some(key.clone());
+    }
+    Ok(())
+}
+
+pub(crate) async fn replace_bucket_encryption(
+    envelope: &RequestEnvelope,
+    bucket: &str,
+    snapshot: &metadata_sys::BucketSettingsSnapshot,
+    mut config: Option<PersistedBucketEncryptionConfiguration>,
+) -> S3Result<time::OffsetDateTime> {
+    let document = if let Some(config) = config.as_mut() {
+        if snapshot.metadata().is_some_and(|row| row.engine_config().is_some()) {
+            return Err(s3_error!(
+                InvalidRequest,
+                "buckets bound to an engine do not support server-side encryption"
+            ));
+        }
+        prepare_bucket_encryption(config).await?;
+        Some(String::from_utf8(serialize_config(config)?).map_err(to_internal_error)?)
+    } else {
+        None
+    };
+    let updated = snapshot
+        .replace_encryption(document.as_deref().unwrap_or_default().as_bytes().to_vec())
+        .await
+        .map_err(|error| match error {
+            StorageError::PreconditionFailed | StorageError::BucketNotFound(_) => {
+                let mut error = S3Error::new(S3ErrorCode::Custom("EtagMismatch".into()));
+                error.set_status_code(StatusCode::CONFLICT);
+                error
+            }
+            _ => s3_error!(ServiceUnavailable, "bucket encryption update could not be confirmed"),
+        })?;
+
+    let operation = if document.is_some() {
+        "put bucket encryption"
+    } else {
+        "delete bucket encryption"
+    };
+    notify_bucket_metadata_reload(bucket.to_owned(), operation, envelope.request_context().cloned(), false).await;
+    let mut item = sr_bucket_meta_item(bucket.to_owned(), "sse-config");
+    item.sse_config = document;
+    item.updated_at = Some(updated);
+    if site_replication_bucket_meta_hook(item).await.is_err() {
+        warn!(
+            event = EVENT_SITE_REPLICATION_BUCKET_ENCRYPTION_HOOK_FAILED,
+            component = LOG_COMPONENT_APP,
+            subsystem = LOG_SUBSYSTEM_BUCKET,
+            bucket = %bucket,
+            "Site replication bucket encryption hook failed"
+        );
+    }
+    Ok(updated)
 }
 
 impl DefaultBucketUsecase {
@@ -152,26 +226,7 @@ impl DefaultBucketUsecase {
                     let request_context = envelope.request_context().cloned();
 
                     let mut server_side_encryption_configuration = prepared?;
-                    validate_bucket_encryption_configuration(&server_side_encryption_configuration)?;
-
-                    // When SSE-KMS is set without a specific key ID, populate the default
-                    // KMS key so that GetBucketEncryption responses include it. Clients like
-                    // mc rely on the presence of KMSMasterKeyID to distinguish SSE-KMS from
-                    // SSE-S3 in their display logic.
-                    if let Some(rule) = server_side_encryption_configuration.rules.first_mut()
-                        && let Some(ref mut by_default) = rule.apply_server_side_encryption_by_default
-                        && by_default.sse_algorithm.as_str() == "aws:kms"
-                        && by_default.kms_master_key_id.as_deref().is_none_or(str::is_empty)
-                    {
-                        let service = current_encryption_service()
-                            .await
-                            .ok_or_else(|| s3_error!(InternalError, "KMS service not initialized"))?;
-                        let default_key = service
-                            .get_default_key_id()
-                            .filter(|key| !key.is_empty())
-                            .ok_or_else(|| s3_error!(InternalError, "KMS default key not configured"))?;
-                        by_default.kms_master_key_id = Some(default_key.clone());
-                    }
+                    prepare_bucket_encryption(&mut server_side_encryption_configuration).await?;
 
                     let Some(store) = self.object_store() else {
                         return Err(s3_error!(InternalError, "Not init"));

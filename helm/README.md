@@ -187,8 +187,9 @@ behavior.
 | clusterDomain | string | `"cluster.local"` | Kubernetes cluster DNS domain used to build in-cluster FQDNs for `RUSTFS_VOLUMES` (distributed mode) and mTLS server certificate SANs. Override for clusters not using the default `cluster.local`. Provide the DNS root only, without a `svc.` prefix or leading/trailing dots. |
 | localEndpointHost.autoInject | bool or null | `null` | Automatically inject `RUSTFS_LOCAL_ENDPOINT_HOST` for chart-generated distributed topologies unless `secret.existingSecret` is set. Use `true` for a credentials-only existing Secret or `false` to preserve legacy DNS locality explicitly. |
 | commonLabels | object | `{}` | Labels to add to all deployed objects. |
-| config.rustfs.address | string | `":9000"` |  |
-| config.rustfs.console_address | string | `":9001"` |  |
+| config.rustfs.address | string | unset | Optional pod bind address using `service.endpoint.port`. |
+| config.rustfs.console_address | string | unset | Optional management bind address using `service.console.port`. |
+| config.rustfs.admin_legacy_on_s3 | bool | `false` | Temporarily serve registered legacy Admin routes on S3. |
 | config.rustfs.console_enable | string | `"true"` |  |
 | config.rustfs.domains | string | `""` | Enable virtual host mode. |
 | config.rustfs.log_level | string | `"info"` |  |
@@ -264,9 +265,12 @@ behavior.
 | imageRegistryCredentials.username | string | `""` | The username to pull rustfs image from private registry. |
 | ingress.className | string | `"nginx"` | Specify the ingress class, traefik or nginx. |
 | ingress.enabled | bool | `true` |  |
-| ingress.hosts[0].host | string | `"example.rustfs.com"` |  |
+| ingress.hosts[0].host | string | `"console.rustfs.com"` | Management host, published only with `service.console.publishViaProxy=true`. |
 | ingress.hosts[0].paths[0].path | string | `"/"` |  |
-| ingress.hosts[0].paths[0].pathType | string | `"ImplementationSpecific"` |  |
+| ingress.hosts[0].paths[0].pathType | string | `"Prefix"` |  |
+| ingress.hosts[0].paths[0].servicePort | string | `"console"` | Management Service port. |
+| ingress.hosts[1].host | string | `"endpoint.rustfs.com"` | S3 host. |
+| ingress.hosts[1].paths[0].servicePort | string | `"endpoint"` | S3 Service port. |
 | ingress.nginxAnnotations."nginx.ingress.kubernetes.io/affinity" | string | `"cookie"` |  |
 | ingress.nginxAnnotations."nginx.ingress.kubernetes.io/session-cookie-expires" | string | `"3600"` |  |
 | ingress.nginxAnnotations."nginx.ingress.kubernetes.io/session-cookie-hash" | string | `"sha1"` |  |
@@ -335,7 +339,10 @@ uer. `ClusterIssuer` or `Issuer`. |
 | secret.rustfs.access_key | string | `""` | Access key for the chart-created Secret. |
 | secret.rustfs.secret_key | string | `""` | Secret key for the chart-created Secret. |
 | service.type | string | `"ClusterIP"` |  |
-| service.console.nodePort | int | `32001` |  |
+| service.console.annotations | object | `{}` | Management Service annotations. |
+| service.console.legacySharedService | bool | `false` | Temporarily retain the console port on the data Service. |
+| service.console.nodePort | int | `32001` | Console NodePort in shared Service compatibility mode. |
+| service.console.publishViaProxy | bool | `false` | Publish configured management routes through a trusted proxy. |
 | service.console.port | int | `9001` |  |
 | service.endpoint.nodePort | int | `32000` |  |
 | service.endpoint.port | int | `9000` |  |
@@ -363,7 +370,7 @@ uer. `ClusterIssuer` or `Issuer`. |
 | gatewayApi.listeners.tls.enabled | bool | `false` | Enable a TLS passthrough listener and generate a TLSRoute. |
 | gatewayApi.listeners.tls.name | string | `tls` | Gateway API TLS passthrough listener name. |
 | gatewayApi.listeners.tls.port | int | `443` | Gateway API TLS passthrough listener port. |
-| gatewayApi.listeners.tls.backendPort | int | `null` | Backend service port that terminates TLS; defaults to the console port. |
+| gatewayApi.listeners.tls.backendPort | int | `null` | Declared Service port for TLS passthrough. The default targets the console only when proxy publication is enabled. Set the S3 port and `gatewayApi.endpointHostname` for data traffic. |
 | gatewayApi.hostname | string | `example.rustfs.com` | Console hostname for Gateway API. |
 | gatewayApi.endpointHostname | string | `""` | Optional separate S3 endpoint hostname; empty disables the S3 HTTPRoute. |
 | gatewayApi.secretName | string | Secret tls to via RustFS using HTTPS. |
@@ -479,6 +486,10 @@ helm install rustfs rustfs/rustfs -n rustfs \
   --set secret.existingSecret=survey-creds --set ingress.className=traefik
 ```
 
+With `mtls.enabled=true`, enable Traefik's Kubernetes Ingress and CRD providers and install the `ServersTransport` CRD with `rootCAs` support. Traefik uses the cert-manager client Secret's `tls.crt`, `tls.key` and `ca.crt` to connect to RustFS. An existing issuer must populate these keys and sign the server and client certificates under the same trusted CA. Each transport verifies its own Service DNS name, including the configured `clusterDomain`. The management transport is created only with `service.console.publishViaProxy=true`. The chart sets the HTTPS scheme and transport annotations on these Services.
+
+Configure the public hosts separately under `ingress.hosts` and `ingress.tls`. For ingress-shim, set `ingress.tls.certManager.enabled=true` and supply the appropriate issuer annotation under `ingress.annotations`. Keep the Ingress certificate separate from the internal Service certificate.
+
 # Installation check and rustfs login
 
 Check the pod status
@@ -497,10 +508,10 @@ Check the ingress status
 ```
 kubectl -n rustfs get ing
 NAME     CLASS   HOSTS            ADDRESS         PORTS     AGE
-rustfs   nginx   example.rustfs.com   10.43.237.152   80, 443   29m
+rustfs   nginx   endpoint.rustfs.com   10.43.237.152   80, 443   29m
 ```
 
-Open the console at your configured host (for example, `https://example.rustfs.com` with Ingress TLS enabled). Sign in with the values of `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` from your credentials Secret.
+The default Ingress exposes only the S3 endpoint. To open the console through a trusted Ingress, set `service.console.publishViaProxy=true` and use the configured management host (for example, `https://console.rustfs.com` with Ingress TLS enabled). Sign in with the values of `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` from your credentials Secret.
 
 # TLS configuration
 
@@ -528,9 +539,27 @@ helm install rustfs rustfs/rustfs -n rustfs \
   --set tls.enabled=true --set tls.existingSecret=demo-tls
 ```
 
+`helm test` uses HTTPS on the data Service when native TLS or mTLS is enabled. The server certificate must cover `<fullname>-svc.<namespace>.svc.<clusterDomain>`. Set `tls.trustSecret` to provide a private CA for native TLS.
+
+With chart-managed mTLS, readiness presents the client certificate and validates the server against the CA on the local data listener. The generated server certificate includes the loopback IP SAN. When upgrading an mTLS release, check that the issuer can renew the serving certificate with that SAN before relying on the new readiness probe.
+
+Before adding the management Service to an existing mTLS deployment, render `templates/cert-manager-mtls/04-server-cert.yaml` with the target release name, namespace and values. Apply that Certificate first. Check that the renewed certificate served by each Pod covers both Service FQDNs and the Pod names under the headless Service before routing traffic to the new Service. A headless wildcard covers individual Pod names only. Keep both Service names on the certificate during migration and rollback.
+
+## Management Service
+
+The chart creates a ClusterIP service named `<fullname>-management` for the Console and Admin API. The management listener remains available when `config.rustfs.console_enable` is false. The existing `<fullname>-svc` name and its S3 ports stay in place. Use `kubectl port-forward svc/<fullname>-management 9001:9001` for workstation access, or configure a trusted proxy and set `service.console.publishViaProxy=true`. ClusterIP does not restrict direct pod traffic. Use a NetworkPolicy appropriate to the cluster.
+
+Before upgrading, check your Ingress or Gateway rules. If a trusted client still uses the old Service's console port, start the upgrade with `service.console.legacySharedService=true` on the private Service. This keeps the old port and its NodePort while you move clients to the management Service. Disable the setting after clients have moved. If an older binary serves legacy Admin on the S3 listener, keep the S3 proxy restrictions in place throughout rollout and rollback. Use a binary that supports separated listeners before relying on management access with the Console disabled.
+
+Set each Ingress path's `servicePort` to `endpoint`, `console`, or a name from `service.extraPorts`. Legacy paths without a port stay private. Set their port explicitly before enabling `service.console.publishViaProxy`. Management paths also require a host. For an oauth2-proxy sidecar, point its upstream at the loopback management listener, select its extra Service port by name, and leave direct management publication disabled.
+
+For distributed deployments, wait for each StatefulSet's available replica count to match its desired count before starting an upgrade or rollback. For a four-replica StatefulSet named `rustfs` in namespace `rustfs`, run `kubectl -n rustfs wait statefulset/rustfs --for=jsonpath='{.status.availableReplicas}'=4 --timeout=5m`. `helm --wait` can finish while newly Ready pods are still within `minReadySeconds`. Kubernetes can replace multiple unavailable pods in parallel during an update.
+
+The chart uses `service.endpoint.port` and `service.console.port` for pod listeners. With reused values, remove stale `config.rustfs.address` or `config.rustfs.console_address` overrides or make their port numbers match. Listener overrides in `extraEnv` must be literal addresses with the matching port. During installation, upgrade, or a server dry run, Helm also checks listener overrides in `secret.existingSecret` unless they are overridden by `extraEnv`. Keep listener settings in the chart values so client-side renders can check them. An external proxy or the data Service's NodePort can expose a different client port.
+
 # Gateway API support (alpha)
 
-Due to [ingress nginx retirement](https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/) in March 2026, so RustFS adds support for [gateway api](https://gateway-api.sigs.k8s.io/). Currently, RustFS supports traefik, contour, and istio as gateway classes. If you want to enable gateway api, specify `gatewayApi.enabled` to `true` while specify `ingress.enabled` to `false`. After installation, you can find the `Gateway` and `HttpRoute` resources,
+RustFS supports Traefik, Contour and Istio as [Gateway API](https://gateway-api.sigs.k8s.io/) classes. Set `gatewayApi.enabled=true` and `ingress.enabled=false`. For an S3-only Gateway, set `gatewayApi.endpointHostname` and leave management publication disabled. The following example uses a trusted Gateway with `service.console.publishViaProxy=true`.
 
 ```
 $ kubectl -n rustfs get gateway
@@ -547,6 +576,11 @@ Access the console at `https://example.rustfs.com`; HTTP redirects to HTTPS by d
 To expose the S3 endpoint alongside the console, set a different `gatewayApi.endpointHostname`:
 
 ```yaml
+service:
+  console:
+    publishViaProxy: true
+ingress:
+  enabled: false
 gatewayApi:
   enabled: true
   hostname: console.example.com
@@ -556,9 +590,9 @@ gatewayApi:
     namespace: gateway-system
 ```
 
-The console route uses `service.console.port` (9001 by default), and the optional S3 route uses `service.endpoint.port` (9000 by default). Both attach to the configured HTTPS listener and preserve request paths. Configure DNS and the Gateway's TLS certificate for both hostnames. When using a Gateway in another namespace, its listener must allow routes from the RustFS namespace. Leaving `endpointHostname` empty preserves the console-only behavior.
+The console route uses `service.console.port` (9001 by default), and the optional S3 route uses `service.endpoint.port` (9000 by default). Both attach to the configured HTTPS listener and preserve request paths. Configure DNS and the Gateway's TLS certificate for both hostnames. When using a Gateway in another namespace, its listener must allow routes from the RustFS namespace. A management HTTPRoute requires `service.console.publishViaProxy=true`. Set `endpointHostname` to enable an S3 HTTPRoute independently.
 
-For end-to-end encryption, set `gatewayApi.listeners.tls.enabled` to `true`. The chart then adds a `TLS` listener with `tls.mode: Passthrough` to the `Gateway` and generates a `TLSRoute` that forwards the encrypted stream to the RustFS service, where TLS is terminated on the backend side. Note that backend TLS termination must be configured on RustFS itself (for example `RUSTFS_TLS_PATH` pointing to server certificates), and the installed Gateway API CRDs must include `TLSRoute`.
+For TLS passthrough, enable `gatewayApi.listeners.tls.enabled` and configure the backend to terminate TLS. The installed Gateway API CRDs must include `TLSRoute`. By default, the route uses `gatewayApi.hostname` and the management Service only when `service.console.publishViaProxy=true`. To route S3 instead, set `gatewayApi.listeners.tls.backendPort` to the value of `service.endpoint.port` and set `gatewayApi.endpointHostname` to the S3 server name. An explicitly selected extra Service port uses `gatewayApi.hostname` and the main Service.
 
 # Uninstall
 

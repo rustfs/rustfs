@@ -33,8 +33,11 @@ use http::Method;
 use serde::{Deserialize, Serialize, de};
 use std::time::Duration;
 
+pub mod v5;
+
 /// Default admin API path prefix on a RustFS endpoint.
 pub const DEFAULT_ADMIN_API_PREFIX: &str = "/rustfs/admin";
+const MINIO_ADMIN_API_PREFIX: &str = "/minio/admin";
 /// Default SigV4 region when the server has no explicit region configured.
 pub const DEFAULT_REGION: &str = "us-east-1";
 
@@ -356,17 +359,52 @@ pub struct AdminClient {
 }
 
 impl AdminClient {
-    /// Build a client for `endpoint` (e.g. `http://127.0.0.1:9000`) using root
-    /// or admin credentials. Requests are SigV4-signed with the same scheme
-    /// the server's admin router authenticates.
+    /// Build a client for the management origin (e.g. `http://127.0.0.1:9001`)
+    /// using root or admin credentials. Configure a reverse proxy's full
+    /// path prefix with [`Self::with_api_prefix`]. Requests are SigV4-signed
+    /// for that origin and redirects are rejected.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rustfs_madmin::{AdminClient, AdminClientError};
+    ///
+    /// async fn server_info(
+    ///     management_origin: &str,
+    ///     access_key: &str,
+    ///     secret_key: &str,
+    /// ) -> Result<serde_json::Value, AdminClientError> {
+    ///     let client = AdminClient::new(management_origin, access_key, secret_key)?
+    ///         .with_api_prefix("/proxy/rustfs/admin");
+    ///     client.get_json("/v3/info").await
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the endpoint is not an HTTP(S) origin or the HTTP
+    /// client cannot be initialized.
     pub fn new(endpoint: &str, access_key: &str, secret_key: &str) -> Result<Self, AdminClientError> {
         let url = reqwest::Url::parse(endpoint).map_err(|err| AdminClientError::InvalidEndpoint(err.to_string()))?;
-        if url.host_str().is_none() {
-            return Err(AdminClientError::InvalidEndpoint("endpoint has no host".to_string()));
+        let has_origin_shape = endpoint.split_once("://").is_some_and(|(_, authority)| {
+            let authority = authority.strip_suffix('/').unwrap_or(authority);
+            !authority.is_empty() && !authority.contains(['/', '\\', '@'])
+        });
+        if !has_origin_shape
+            || !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(AdminClientError::InvalidEndpoint(
+                "expected an HTTP(S) management origin; configure the API path separately".to_string(),
+            ));
         }
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(AdminClientError::Transport)?;
         Ok(Self {
@@ -393,7 +431,11 @@ impl AdminClient {
         self
     }
 
-    /// Override the admin API path prefix (defaults to `/rustfs/admin`).
+    /// Override the full admin API path prefix (defaults to `/rustfs/admin`).
+    /// With `/proxy/rustfs/admin` or `/proxy/minio/admin`, the proxy or
+    /// server must remove the outer path before authentication. The SDK
+    /// sends the full path and signs the path after that removal. Other
+    /// prefixes are signed as sent.
     pub fn with_api_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.api_prefix = prefix.into();
         self
@@ -465,7 +507,8 @@ impl AdminClient {
                 Ok(HealStopOutcome::Stopped(Box::new(status)))
             }
             None => {
-                let success: HealStartSuccess = self.post_json(&heal_path(bucket, prefix), &query, Vec::new()).await?;
+                // Without a token the server decodes HealOpts even for forceStop.
+                let success: HealStartSuccess = self.post_json(&heal_path(bucket, prefix), &query, b"{}".to_vec()).await?;
                 Ok(HealStopOutcome::PathStopped(success))
             }
         }
@@ -546,7 +589,13 @@ impl AdminClient {
     }
 
     /// Signed GET returning a decoded JSON body; escape hatch for endpoints
-    /// this client does not wrap yet.
+    /// this client does not wrap yet. Pass a path under the configured API
+    /// prefix, such as `/v3/scanner/status`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid path, a transport failure, an HTTP
+    /// error or redirect, or an invalid JSON response.
     pub async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, AdminClientError> {
         let url = self.url_for(path, &[])?;
         let request = self.sign_and_build(Method::GET, url, Vec::new(), None).await?;
@@ -567,10 +616,33 @@ impl AdminClient {
     }
 
     pub(crate) fn url_for(&self, path: &str, query: &[(&str, String)]) -> Result<reqwest::Url, AdminClientError> {
+        let invalid_path = || AdminClientError::InvalidEndpoint("expected a path under the configured API prefix".to_string());
+        let prefix = self.api_prefix.trim_end_matches('/');
+        let route = path.split_once('?').map_or(path, |(route, _)| route);
+        if !prefix.starts_with('/')
+            || prefix.contains("//")
+            || prefix.contains(['?', '#'])
+            || !route.starts_with('/')
+            || route.starts_with("//")
+            || path.contains('#')
+            || [prefix, DEFAULT_ADMIN_API_PREFIX, MINIO_ADMIN_API_PREFIX]
+                .iter()
+                .any(|&prefix| {
+                    route
+                        .strip_prefix(prefix)
+                        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+                })
+        {
+            return Err(invalid_path());
+        }
         let mut url = self
             .endpoint
-            .join(&format!("{}{}", self.api_prefix.trim_end_matches('/'), path))
+            .join(&format!("{prefix}{path}"))
             .map_err(|err| AdminClientError::InvalidEndpoint(err.to_string()))?;
+        // Refuse paths that URL parsing would normalize before signing.
+        if url.path() != format!("{prefix}{route}") {
+            return Err(invalid_path());
+        }
         if !query.is_empty() {
             let mut pairs = url.query_pairs_mut();
             for (key, value) in query {
@@ -578,6 +650,35 @@ impl AdminClient {
             }
         }
         Ok(url)
+    }
+
+    fn signing_uri(&self, url: &reqwest::Url) -> Result<String, AdminClientError> {
+        let api_prefix = self.api_prefix.trim_end_matches('/');
+        let signing_prefix = [DEFAULT_ADMIN_API_PREFIX, MINIO_ADMIN_API_PREFIX]
+            .into_iter()
+            .find(|prefix| api_prefix.ends_with(prefix))
+            .unwrap_or(api_prefix);
+        let route = url
+            .path()
+            .strip_prefix(api_prefix)
+            .ok_or_else(|| AdminClientError::InvalidEndpoint("request is outside the configured API prefix".to_string()))?;
+        let mut uri = url.origin().ascii_serialization();
+        uri.push_str(signing_prefix);
+        if let Some((bucket, prefix)) = route.strip_prefix("/v3/heal/").and_then(|path| path.split_once('/')) {
+            // SigV4 treats slashes in the object prefix as separators. Keep them
+            // encoded on the wire and avoid URL normalization of embedded dot segments.
+            uri.push_str("/v3/heal/");
+            uri.push_str(bucket);
+            uri.push('/');
+            uri.push_str(&prefix.replace("%2F", "/"));
+        } else {
+            uri.push_str(route);
+        }
+        if let Some(query) = url.query() {
+            uri.push('?');
+            uri.push_str(query);
+        }
+        Ok(uri)
     }
 
     /// Build a SigV4-signed request via the same signer the server trusts,
@@ -591,15 +692,27 @@ impl AdminClient {
         body: Vec<u8>,
         content_type: Option<&str>,
     ) -> Result<reqwest::Request, AdminClientError> {
-        let authority = match (url.host_str(), url.port_or_known_default()) {
+        self.signed_request(method, url, body, content_type, rustfs_signer::constants::UNSIGNED_PAYLOAD)
+    }
+
+    fn signed_request(
+        &self,
+        method: Method,
+        url: reqwest::Url,
+        body: Vec<u8>,
+        content_type: Option<&str>,
+        payload_hash: &str,
+    ) -> Result<reqwest::Request, AdminClientError> {
+        let authority = match (url.host_str(), url.port()) {
             (Some(host), Some(port)) => format!("{host}:{port}"),
+            (Some(host), None) => host.to_string(),
             _ => return Err(AdminClientError::InvalidEndpoint("endpoint has no authority".to_string())),
         };
         let mut builder = http::Request::builder()
             .method(method.clone())
-            .uri(url.as_str())
+            .uri(self.signing_uri(&url)?)
             .header(http::header::HOST, &authority)
-            .header("x-amz-content-sha256", rustfs_signer::constants::UNSIGNED_PAYLOAD);
+            .header("x-amz-content-sha256", payload_hash);
         if let Some(content_type) = content_type {
             builder = builder.header(http::header::CONTENT_TYPE, content_type);
         }
@@ -608,14 +721,15 @@ impl AdminClient {
         let unsigned = builder
             .body(())
             .map_err(|err| AdminClientError::InvalidEndpoint(format!("build request failed: {err}")))?;
-        let signed = rustfs_signer::sign_v4(
+        let signed = rustfs_signer::try_sign_v4(
             unsigned,
-            body.len() as i64,
+            i64::try_from(body.len()).map_err(|_| AdminClientError::InvalidEndpoint("admin request too large".into()))?,
             &self.access_key,
             &self.secret_key,
             &self.session_token,
             &self.region,
-        );
+        )
+        .map_err(|_| AdminClientError::InvalidEndpoint("unable to sign admin request".into()))?;
 
         let mut request = self
             .http
@@ -625,11 +739,6 @@ impl AdminClient {
             .map_err(AdminClientError::Transport)?;
         let headers = request.headers_mut();
         for (name, value) in signed.headers().iter() {
-            // HOST is owned by the HTTP client; the signed value above was
-            // built from the same URL authority, so they always agree.
-            if name == http::header::HOST {
-                continue;
-            }
             headers.insert(name, value.clone());
         }
         Ok(request)
@@ -654,7 +763,7 @@ impl AdminClient {
     pub(crate) async fn execute_no_content(&self, request: reqwest::Request) -> Result<(), AdminClientError> {
         let response = self.http.execute(request).await?;
         let status = response.status();
-        if !status.is_success() {
+        if status != http::StatusCode::NO_CONTENT {
             let bytes = response.bytes().await?;
             return Err(AdminClientError::HttpStatus {
                 status: status.as_u16(),
@@ -715,6 +824,33 @@ mod tests {
         assert_eq!(heal_path(Some(""), Some("")), "/v3/heal/");
         assert_eq!(heal_path(Some("bucket"), None), "/v3/heal/bucket");
         assert_eq!(heal_path(Some("bucket"), Some("pre/fix")), "/v3/heal/bucket/pre%2Ffix");
+    }
+
+    #[test]
+    fn heal_signs_prefix_slashes_without_changing_the_wire_path_or_query() {
+        let client = AdminClient::new("http://localhost:9001", "ak", "sk")
+            .expect("valid origin")
+            .with_api_prefix("/proxy/rustfs/admin/");
+        let path = heal_path(Some("bucket"), Some("pre/../a+b %2F/"));
+        let url = client
+            .url_for(&path, &[("clientToken", "a/b".to_owned())])
+            .expect("valid heal path");
+        assert_eq!(
+            client.signing_uri(&url).expect("signing URI"),
+            "http://localhost:9001/rustfs/admin/v3/heal/bucket/pre/../a%2Bb%20%252F/?clientToken=a%2Fb"
+        );
+        assert_eq!(
+            url.as_str(),
+            "http://localhost:9001/proxy/rustfs/admin/v3/heal/bucket/pre%2F..%2Fa%2Bb%20%252F%2F?clientToken=a%2Fb"
+        );
+
+        let url = client
+            .url_for("/v3/scanner/usage-state/recovery-intents/a%2Fb", &[])
+            .expect("valid scanner path");
+        assert_eq!(
+            client.signing_uri(&url).expect("signing URI"),
+            "http://localhost:9001/rustfs/admin/v3/scanner/usage-state/recovery-intents/a%2Fb"
+        );
     }
 
     #[test]
@@ -922,8 +1058,105 @@ mod tests {
 
     #[test]
     fn invalid_endpoint_is_rejected_without_io() {
-        let err = AdminClient::new("not a url", "ak", "sk").unwrap_err();
-        assert!(matches!(err, AdminClientError::InvalidEndpoint(_)));
+        for endpoint in [
+            "not a url",
+            "ftp://localhost",
+            "http://localhost/proxy",
+            "http://localhost/proxy/..",
+            "http://localhost/?query",
+            "http://localhost/#fragment",
+            "http://user@localhost",
+        ] {
+            assert!(
+                matches!(AdminClient::new(endpoint, "ak", "sk"), Err(AdminClientError::InvalidEndpoint(_))),
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_admin_paths_are_rejected_before_request() {
+        let client = AdminClient::new("http://localhost:9001", "ak", "sk").expect("valid origin");
+        for prefix in [
+            "https://other.example/admin",
+            "//other.example",
+            "/a/../admin",
+            "/admin?x",
+            "/admin#x",
+        ] {
+            let client = client.clone().with_api_prefix(prefix);
+            assert!(
+                matches!(client.url_for("/v3/info", &[]), Err(AdminClientError::InvalidEndpoint(_))),
+                "{prefix}"
+            );
+        }
+        let client = client.with_api_prefix("/proxy/rustfs/admin/");
+        for path in [
+            "https://other.example/admin",
+            "//other.example/admin",
+            "/../../info",
+            "/%2e%2e/info",
+            "/rustfs/admin/v3/info",
+            "/proxy/rustfs/admin/v3/info",
+        ] {
+            assert!(matches!(client.url_for(path, &[]), Err(AdminClientError::InvalidEndpoint(_))), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_request_uses_canonical_host() {
+        for (origin, host) in [
+            ("https://example.com:443", "example.com"),
+            ("http://[::1]:9001", "[::1]:9001"),
+            ("http://[::1]:80", "[::1]"),
+        ] {
+            let client = AdminClient::new(origin, "ak", "sk").expect("valid origin");
+            let url = client.url_for("/v3/info", &[]).expect("valid route");
+            let request = client
+                .sign_and_build(http::Method::GET, url, Vec::new(), None)
+                .await
+                .expect("signed request");
+            assert_eq!(request.headers()[http::header::HOST], host);
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_signed_requests_to_the_configured_admin_prefix() {
+        let server = TestServer::spawn("{}", 200).await;
+        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk")
+            .expect("valid management origin")
+            .with_api_prefix("/proxy%20prefix/rustfs/admin/")
+            .with_region("us-west-2")
+            .with_session_token("test-token");
+
+        let _: serde_json::Value = client.get_json("/v3/info?limit=1").await.expect("management response");
+        let request = server.recorded();
+        assert_eq!(request.path, "/proxy%20prefix/rustfs/admin/v3/info");
+        assert_eq!(request.query, "limit=1");
+        assert_eq!(request.header("host"), Some(server.addr.to_string()));
+        assert_eq!(request.header("x-amz-security-token").as_deref(), Some("test-token"));
+        let authorization = request.header("authorization").expect("signed authorization");
+        assert!(authorization.contains("/us-west-2/s3/aws4_request"));
+        assert!(authorization.contains("x-amz-security-token"));
+    }
+
+    #[tokio::test]
+    async fn does_not_follow_redirects_and_rejects_html_for_no_content() {
+        let target = TestServer::spawn("{}", 200).await;
+        let redirect = TestServer::spawn_with_headers("", 307, &format!("location: http://{}/\r\n", target.addr)).await;
+        let client = AdminClient::new(&format!("http://{}", redirect.addr), "ak", "sk").expect("valid management origin");
+        assert!(matches!(
+            client.get_json::<serde_json::Value>("/v3/info").await,
+            Err(AdminClientError::HttpStatus { status: 307, .. })
+        ));
+        assert_eq!(target.request_count(), 0);
+
+        let static_site = TestServer::spawn("<html>Console</html>", 200).await;
+        let client = AdminClient::new(&format!("http://{}", static_site.addr), "ak", "sk").expect("valid management origin");
+        assert!(matches!(
+            client.delete_on_demand_migration("bucket").await,
+            Err(AdminClientError::HttpStatus { status: 200, .. })
+        ));
     }
 
     #[tokio::test]
@@ -1104,6 +1337,8 @@ mod tests {
         assert!(matches!(outcome, super::HealStopOutcome::PathStopped(_)));
         let request = server.recorded();
         assert!(request.query.contains("forceStop=true"));
+        assert_eq!(request.body, "{}");
+        assert_eq!(request.header("content-type").as_deref(), Some("application/json"));
         assert!(!request.query.contains("clientToken"));
     }
 
@@ -1122,6 +1357,7 @@ mod tests {
         };
         assert_eq!(status.summary, "stopped");
         let request = server.recorded();
+        assert!(request.body.is_empty());
         assert!(request.query.contains("forceStop=true"));
         assert!(request.query.contains("clientToken=token-1"));
     }

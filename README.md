@@ -143,10 +143,10 @@ mkdir -p data logs
 chown -R 10001:10001 data logs
 
 # Using latest version
-docker run -d -p 9000:9000 -p 9001:9001 -v $(pwd)/data:/data -v $(pwd)/logs:/logs rustfs/rustfs:latest
+docker run -d -p 9000:9000 -p 127.0.0.1:9001:9001 -v $(pwd)/data:/data -v $(pwd)/logs:/logs rustfs/rustfs:latest
 
 # Using specific version
-docker run -d -p 9000:9000 -p 9001:9001 -v $(pwd)/data:/data -v $(pwd)/logs:/logs rustfs/rustfs:1.0.5
+docker run -d -p 9000:9000 -p 127.0.0.1:9001:9001 -v $(pwd)/data:/data -v $(pwd)/logs:/logs rustfs/rustfs:1.0.5
 ```
 
 Official release images published with the current release pipeline are signed by digest with Cosign keyless signing and carry SLSA provenance and CycloneDX SBOM attestations. Verify the exact image digest from the release notes before deploying:
@@ -167,7 +167,7 @@ If you use [podman](https://github.com/containers/podman) instead of docker, you
 mkdir -p data logs
 
 # Run the container (podman will automatically set the folders ownership)
-podman run -d -p 9000:9000 -p 9001:9001 -v $(pwd)/data:/data:Z,U -v $(pwd)/logs:/logs:Z,U rustfs/rustfs:latest
+podman run -d -p 9000:9000 -p 127.0.0.1:9001:9001 -v $(pwd)/data:/data:Z,U -v $(pwd)/logs:/logs:Z,U rustfs/rustfs:latest
 ```
 
 If you enable TLS with a bind-mounted certificate directory, prepare that mount the same way:
@@ -182,6 +182,14 @@ You can also use Docker Compose. Using the `docker-compose-simple.yml` file in t
 ```bash
 docker compose -f docker-compose-simple.yml up -d
 ```
+
+The Compose examples publish S3 on the host and bind management to host loopback. With `docker-compose-simple.yml`, `RUSTFS_CONSOLE_PORT` sets the host management port while the container still listens on 9001. Set `RUSTFS_MANAGEMENT_HOST_IP` to an explicit private host address when a remote management client needs access. A proxy on a restricted container network can reach `rustfs:9001` without a host management port mapping.
+
+The decommission example publishes the RustFS S3 API at `http://localhost:9100` and management at `http://127.0.0.1:9101`. The observability example publishes them at `http://localhost:9000` and `http://127.0.0.1:9001`. Both use container ports 9000 and 9001. The [site replication example](.docker/test/site-replication/README.md#ports) maps those container ports separately for each site.
+
+Release and source development images advertise only the S3 port for automatic publication (`-P`). Publish management explicitly with `-p 127.0.0.1:9001:9001` when the host needs access. `RUSTFS_CONSOLE_ENABLE=false` disables the web UI while preserving the management listener. With host networking, set `RUSTFS_CONSOLE_ADDRESS` to a loopback or private host address because the container binds directly on the host network. Limit access to port 9001 on shared container or Pod networks.
+
+Recreate the containers with `compose up -d` after changing a published address or port. To roll back, restore the previous image digest and Compose configuration, then recreate the containers with the existing data mounts.
 
 Before running Compose with host bind mounts:
 
@@ -290,9 +298,9 @@ nix build
 nix run
 ```
 
-The flake also exports a NixOS module and the RustFS `rc` client. Add the
-module to your system and provide credentials through runtime files (for
-example, sops-nix or agenix) so secrets are never stored in the Nix store:
+The flake also exports a NixOS module and the RustFS `rc` client. The flake's module replaces the built-in NixOS RustFS module when both are available.
+
+Provide credentials through runtime files, for example with sops-nix or agenix, to keep secrets out of the Nix store.
 
 ```nix
 imports = [ inputs.rustfs.nixosModules.rustfs ];

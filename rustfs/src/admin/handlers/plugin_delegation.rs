@@ -70,10 +70,17 @@ pub(super) fn storage_error(error: DelegationError) -> S3Error {
     }
 }
 
-pub(super) fn owner<'a>(
+type PluginIam = std::sync::Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>;
+
+pub(super) async fn owner(req: &AdminRequest, action: AdminAction) -> S3Result<(PluginIam, String)> {
+    let (iam, credentials) = authorized_owner(req, action).await?;
+    Ok((iam, credentials.access_key))
+}
+
+pub(super) fn authorized_owner<'a>(
     req: &'a AdminRequest,
     action: AdminAction,
-) -> BoxFuture<'a, S3Result<(std::sync::Arc<rustfs_iam::sys::IamSys<rustfs_iam::store::object::ObjectStore>>, String)>> {
+) -> BoxFuture<'a, S3Result<(PluginIam, rustfs_credentials::Credentials)>> {
     async move {
         let signed = req
             .credentials()
@@ -101,7 +108,7 @@ pub(super) fn owner<'a>(
             AdminResourceScope::bucket_object("", ""),
         )
         .await?;
-        Ok((iam, credentials.access_key))
+        Ok((iam, credentials))
     }
     .boxed()
 }

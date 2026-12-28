@@ -22,8 +22,9 @@
 //! local object and what the source was asked for.
 
 use super::common::{
-    ALLOW_LOOPBACK_SOURCE_ENV, AdminResponse, BackfillOp, BackfillRequest, BoxError, ODM_MODULE_SWITCH_ENV, ODM_SERVER_ENV,
-    OdmEnvOptions, OdmSourceSpec, OdmTestEnv, SeedObject, start_configured_env, start_configured_env_with, start_source_rustfs,
+    ALLOW_LOOPBACK_SOURCE_ENV, AdminResponse, BackfillOp, BackfillRequest, BoxError, ODM_ADMIN_ROUTE, ODM_MODULE_SWITCH_ENV,
+    ODM_SERVER_ENV, OdmEnvOptions, OdmSourceSpec, OdmTestEnv, SeedObject, start_configured_env, start_configured_env_with,
+    start_source_rustfs,
 };
 use crate::common::{RustFSTestEnvironment, replication_fast_env, signed_request};
 use crate::fake_s3_target::{BucketMode, FAKE_ACCESS_KEY, FAKE_SECRET_KEY, FakeS3Target, Operation};
@@ -65,7 +66,7 @@ async fn admin(
     path: &str,
     body: Option<Value>,
 ) -> Result<AdminResponse, BoxError> {
-    let url = format!("{}{path}", env.url);
+    let url = format!("{}{path}", env.management_url()?);
     let body = body.map(|value| serde_json::to_vec(&value)).transpose()?;
     let content_type = body.is_some().then_some("application/json");
     let response = signed_request(method, &url, &env.access_key, &env.secret_key, body, content_type).await?;
@@ -1101,6 +1102,18 @@ async fn test_odm_global_disable_preserves_data_config_and_backfill_across_resta
 async fn test_odm_admin_config_is_redacted_and_status_counts_match_the_source() -> TestResult {
     let bucket = "odm-interaction-admin";
     let env = start_configured_env(bucket, SOURCE_BUCKET, |_| {}).await?;
+    let data_url = format!("{}{ODM_ADMIN_ROUTE}/{bucket}", env.rustfs.url);
+    let rejected = signed_request(
+        http::Method::DELETE,
+        &data_url,
+        &env.rustfs.access_key,
+        &env.rustfs.secret_key,
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(rejected.status(), http::StatusCode::NOT_FOUND);
+
     let hit_key = "admin/present.bin";
     let miss_key = "admin/absent.bin";
     let body = payload(16 * 1024);

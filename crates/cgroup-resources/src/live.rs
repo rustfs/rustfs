@@ -326,7 +326,7 @@ fn allowed_cpu_ids(list: &str) -> io::Result<Vec<u32>> {
     Ok(cpus)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", test, feature = "fuzzing"))]
 fn parse_cpu_cores(contents: &str, expected: &[u32]) -> io::Result<Vec<CpuCoreSample>> {
     let mut cores = Vec::with_capacity(expected.len());
     for line in contents.lines() {
@@ -883,6 +883,57 @@ fn file_identity(directory: &fs::File) -> io::Result<(u64, u64)> {
         return Err(invalid());
     }
     Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzz_exports {
+    use std::io;
+    use std::path::PathBuf;
+
+    use super::CpuCoreSample;
+
+    pub fn cpu_count(list: &str) -> io::Result<u64> {
+        super::cpu_count(list)
+    }
+
+    pub fn allowed_cpu_ids(list: &str) -> io::Result<Vec<u32>> {
+        super::allowed_cpu_ids(list)
+    }
+
+    pub fn parse_cpu_cores(contents: &str, expected: &[u32]) -> io::Result<Vec<CpuCoreSample>> {
+        super::parse_cpu_cores(contents, expected)
+    }
+
+    pub fn allowed_cpus(status: &str) -> io::Result<&str> {
+        super::allowed_cpus(status)
+    }
+
+    pub fn cpu_limit_millis(value: &str) -> io::Result<(Option<u64>, u64, Option<u64>)> {
+        let limit = super::cpu_limit(value)?;
+        let millis = limit.millis()?;
+        Ok((limit.quota, limit.period, millis))
+    }
+
+    pub fn memory_limit(value: &str) -> io::Result<Option<u64>> {
+        super::memory_limit(value)
+    }
+
+    pub fn counter(contents: &str, key: &str) -> Option<u64> {
+        super::counter(contents, key)
+    }
+
+    pub fn host_memory(contents: &str, key: &str) -> io::Result<u64> {
+        super::host_memory(contents, key)
+    }
+
+    pub fn mount_path(value: &str) -> io::Result<PathBuf> {
+        super::mount_path(value)
+    }
+
+    pub fn absolute_path(value: &str) -> io::Result<PathBuf> {
+        super::absolute_path(value)
+    }
 }
 
 #[cfg(test)]

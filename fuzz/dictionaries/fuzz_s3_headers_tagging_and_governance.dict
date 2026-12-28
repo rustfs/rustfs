@@ -1,0 +1,11 @@
+# libFuzzer dictionary for fuzz_s3_headers_tagging_and_governance
+"<Tagging>"
+"<TagSet>"
+"<CORSConfiguration>"
+"<LifecycleConfiguration>"
+"<ObjectLockConfiguration>"
+"COMPLIANCE"
+"GOVERNANCE"
+"s3:ObjectCreated:Put"
+"x-rustfs-internal-"
+"x-minio-internal-"

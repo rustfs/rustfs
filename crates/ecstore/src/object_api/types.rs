@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 /// Internal metadata suffix preserving an object's initial logical body revision
 /// across pool data movement (`rebalance` / `decommission`).
 pub const LOGICAL_BODY_REVISION_SUFFIX: &str = "logical-body-revision-v1";
+pub(crate) const TAG_REVISION_SUFFIX: &str = "tag-revision-v1";
 
 #[derive(Clone)]
 pub struct NamespaceLockFence {
@@ -1432,6 +1433,9 @@ pub struct ObjectOptions {
         Option<crate::bucket::lifecycle::tier_delete_journal::TierDeleteDispatchAuthorization>,
     /// RustFS-only compare-and-set condition checked under the object write lock.
     pub expected_current_version_id: Option<String>,
+    /// An internal single-delete precondition. Checked against the selected
+    /// version under the object write lock, never populated from HTTP headers.
+    pub expected_delete_revision: Option<[u8; 32]>,
     /// Persisted bucket incarnation observed before authorization.
     pub expected_bucket_incarnation_id: Option<Uuid>,
     /// Bucket incarnation that was admitted for an externally visible event.
@@ -1565,6 +1569,12 @@ pub struct ObjectOptions {
     /// Restricts the metadata-only repair operation to a confirmed replica.
     /// Must come from the authorized replica tag repair handler.
     pub replica_tag_repair: Option<ReplicaTagRepairCondition>,
+    /// Optional compare-and-swap guard for a local, authorized tag edit.
+    pub expected_tag_revision: Option<[u8; 32]>,
+    /// True when `CopyObject` carried `x-amz-tagging-directive: REPLACE`, so an
+    /// in-place copy rotates `TAG_REVISION_SUFFIX` even when the resulting tag
+    /// string equals the previous tag string (identical tags or repeated clear).
+    pub replace_object_tags: bool,
     /// In-process only. A matching target payload and bucket incarnation are required before mutation.
     pub audited_replica_repair: Option<Arc<crate::bucket::replication::LegacyReplicaRepairEvidence>>,
     pub replication_retention_timestamp: Option<OffsetDateTime>,
@@ -2232,6 +2242,8 @@ pub struct ObjectInfo {
     pub restore_ongoing: bool,
     pub restore_expires: Option<OffsetDateTime>,
     pub user_tags: Arc<String>,
+    /// A legacy DELETE stores an empty tag field. An untouched object has none.
+    pub explicit_tag_clear: bool,
     pub parts: Arc<Vec<ObjectPartInfo>>,
     pub is_latest: bool,
     pub content_type: Option<String>,
@@ -2287,6 +2299,7 @@ impl Default for ObjectInfo {
             restore_ongoing: false,
             restore_expires: None,
             user_tags: empty_user_tags(),
+            explicit_tag_clear: false,
             parts: empty_parts(),
             is_latest: false,
             content_type: None,
@@ -2334,6 +2347,7 @@ impl Clone for ObjectInfo {
             restore_ongoing: self.restore_ongoing,
             restore_expires: self.restore_expires,
             user_tags: self.user_tags.clone(),
+            explicit_tag_clear: self.explicit_tag_clear,
             parts: self.parts.clone(),
             is_latest: self.is_latest,
             content_type: self.content_type.clone(),
@@ -2738,6 +2752,58 @@ impl ObjectInfo {
             .or_else(|| self.data_dir.filter(|id| !id.is_nil()))
     }
 
+    /// Reconstruct the stored tag field when retaining the same object identity.
+    pub(crate) fn persisted_user_tags(&self) -> Option<&str> {
+        (self.explicit_tag_clear || !self.user_tags.is_empty()).then_some(self.user_tags.as_str())
+    }
+
+    /// Revision of the exact tag set within one bucket incarnation and object version.
+    /// An initial S3 tag assignment uses the legacy layout. Conflicting aliases
+    /// or a malformed marker must never be mistaken for an unmarked object.
+    pub fn tag_revision(&self, incarnation: Uuid) -> Option<[u8; 32]> {
+        if incarnation.is_nil() || self.delete_marker {
+            return None;
+        }
+        let body = self
+            .logical_body_revision()
+            .or_else(|| self.version_id.filter(|id| !id.is_nil()))?;
+        let generation = match rustfs_utils::http::try_get_consistent_str(&self.user_defined, TAG_REVISION_SUFFIX).ok()? {
+            Some(value) => Uuid::parse_str(value).ok().filter(|id| !id.is_nil())?,
+            None => Uuid::nil(),
+        };
+        let mut hash = Sha256::new();
+        hash.update(b"rustfs-object-tags-v1");
+        hash.update(incarnation.as_bytes());
+        hash.update(body.as_bytes());
+        hash.update(self.version_id.unwrap_or_default().as_bytes());
+        hash.update(generation.as_bytes());
+        if generation.is_nil() {
+            // Older writers can clear tags by DELETE (empty field) or by
+            // self-copy (absent field and a new modification time).
+            hash.update([u8::from(self.explicit_tag_clear)]);
+            hash.update(self.mod_time.map_or(0, |time| time.unix_timestamp_nanos()).to_be_bytes());
+        }
+        hash.update(self.user_tags.as_bytes());
+        Some(hash.finalize().into())
+    }
+
+    /// Identity of a version selected for a conditional delete. A marker has
+    /// no body or tags; its write time distinguishes successive null markers.
+    pub fn deletion_revision(&self, incarnation: Uuid) -> Option<[u8; 32]> {
+        if !self.delete_marker {
+            return self.tag_revision(incarnation);
+        }
+        if incarnation.is_nil() {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"rustfs-object-delete-marker-v1");
+        hash.update(incarnation.as_bytes());
+        hash.update(self.version_id.unwrap_or_default().as_bytes());
+        hash.update(self.mod_time?.unix_timestamp_nanos().to_be_bytes());
+        Some(hash.finalize().into())
+    }
+
     pub fn from_file_info(fi: &FileInfo, bucket: &str, object: &str, versioned: bool) -> ObjectInfo {
         let mut version_id = fi.version_id;
 
@@ -2806,10 +2872,9 @@ impl ObjectInfo {
         };
 
         // tags
-        let user_tags: Arc<String> = metadata
-            .remove(AMZ_OBJECT_TAGGING)
-            .map(Arc::new)
-            .unwrap_or_else(empty_user_tags);
+        let tags = metadata.remove(AMZ_OBJECT_TAGGING);
+        let explicit_tag_clear = tags.as_ref().is_some_and(String::is_empty);
+        let user_tags = tags.map(Arc::new).unwrap_or_else(empty_user_tags);
 
         // Parse expires from metadata (HTTP date format RFC 7231 or ISO 8601)
         let expires = metadata.remove("expires").and_then(|s| {
@@ -2906,6 +2971,7 @@ impl ObjectInfo {
             parts,
             is_latest: fi.is_latest,
             user_tags,
+            explicit_tag_clear,
             content_type,
             content_encoding,
             expires,
@@ -3582,6 +3648,63 @@ mod tests {
             assert!(independent.source_reads.try_acquire().is_ok());
             assert!(independent.journal_publications.try_acquire().is_ok());
         }
+    }
+
+    #[test]
+    fn legacy_tag_removals_do_not_restore_the_untagged_deletion_revision() {
+        let incarnation = Uuid::new_v4();
+        let mut fi = FileInfo {
+            data_dir: Some(Uuid::new_v4()),
+            mod_time: Some(OffsetDateTime::UNIX_EPOCH),
+            ..Default::default()
+        };
+        let revision = |fi: &FileInfo| {
+            let info = ObjectInfo::from_file_info(fi, "bucket", "object", false);
+            assert!(info.user_tags.is_empty());
+            info.deletion_revision(incarnation).unwrap()
+        };
+        let original = revision(&fi);
+        fi.metadata.insert(AMZ_OBJECT_TAGGING.to_owned(), String::new());
+        assert_ne!(revision(&fi), original);
+        fi.metadata.remove(AMZ_OBJECT_TAGGING);
+        fi.mod_time = Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1));
+        assert_ne!(revision(&fi), original);
+    }
+
+    #[test]
+    fn tag_revision_requires_consistent_generation_and_binds_the_exact_object_version() {
+        let bucket = Uuid::new_v4();
+        let mut info = ObjectInfo {
+            data_dir: Some(Uuid::new_v4()),
+            ..Default::default()
+        };
+        let original = info.tag_revision(bucket).unwrap();
+        info.version_id = Some(Uuid::nil());
+        assert_eq!(info.tag_revision(bucket), Some(original));
+        info.version_id = Some(Uuid::new_v4());
+        assert_ne!(info.tag_revision(bucket), Some(original));
+        info.version_id = None;
+        info.user_tags = Arc::new("a=b".into());
+        assert_ne!(info.tag_revision(bucket), Some(original));
+        info.user_tags = Arc::default();
+        info.data_dir = Some(Uuid::new_v4());
+        assert_ne!(info.tag_revision(bucket), Some(original));
+        assert!(info.tag_revision(Uuid::nil()).is_none());
+        info.delete_marker = true;
+        assert!(info.tag_revision(bucket).is_none());
+        info.delete_marker = false;
+        let suffix = TAG_REVISION_SUFFIX;
+        for malformed in [String::new(), Uuid::nil().to_string(), "invalid".to_owned()] {
+            rustfs_utils::http::insert_str(Arc::make_mut(&mut info.user_defined), suffix, malformed);
+            assert!(info.tag_revision(bucket).is_none());
+        }
+        rustfs_utils::http::insert_str(Arc::make_mut(&mut info.user_defined), suffix, Uuid::new_v4().to_string());
+        assert!(info.tag_revision(bucket).is_some());
+        Arc::make_mut(&mut info.user_defined).insert(
+            format!("{}{}", rustfs_utils::http::MINIO_INTERNAL_PREFIX, suffix),
+            Uuid::new_v4().to_string(),
+        );
+        assert!(info.tag_revision(bucket).is_none());
     }
 
     #[test]

@@ -89,6 +89,7 @@ filter = """
     | test(=server::gateway_handlers::object_write::tests::native_upload_part_rejects_missing_and_stale_generation)
 )) | (package(rustfs-iam) & (
     test(=store::object::tests::service_account_conditional_delete_preserves_replacement_account_and_policy)
+    | test(=store::object::tests::service_account_edit_preserves_cold_generations_and_rejects_legacy_or_recreated_targets)
     | test(=store::object::tests::service_account_owner_delete_mismatch_emits_no_notification_and_admin_cleans_corrupt_record)
 )) | (package(rustfs-heal) & binary(=heal_b5_versioned_regression_test))
 | (package(rustfs-heal) & binary(=heal_b920_subquorum_union_test)
@@ -476,6 +477,7 @@ filter = """
     | test(=server::gateway_handlers::object_write::tests::native_upload_part_rejects_missing_and_stale_generation)
 )) | (package(rustfs-iam) & (
     test(=store::object::tests::service_account_conditional_delete_preserves_replacement_account_and_policy)
+    | test(=store::object::tests::service_account_edit_preserves_cold_generations_and_rejects_legacy_or_recreated_targets)
     | test(=store::object::tests::service_account_owner_delete_mismatch_emits_no_notification_and_admin_cleans_corrupt_record)
 )) | (package(rustfs-heal) & binary(=heal_b5_versioned_regression_test))
 | (package(rustfs-heal) & binary(=heal_b920_subquorum_union_test)

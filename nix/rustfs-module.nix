@@ -21,6 +21,9 @@ let
   volumeArguments = lib.concatStringsSep " " cfg.volumes;
 in
 {
+  # Both modules declare services.rustfs and must not be loaded together.
+  disabledModules = [ "services/web-servers/rustfs.nix" ];
+
   options.services.rustfs = {
     enable = lib.mkEnableOption "the RustFS object storage server";
 
@@ -58,13 +61,13 @@ in
     consoleEnable = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Whether to enable the management console.";
+      description = "Whether to serve the Console static site.";
     };
 
     consoleAddress = lib.mkOption {
       type = lib.types.str;
       default = "127.0.0.1:9001";
-      description = "Address on which the management console listens.";
+      description = "Listen address for the Console and the management API in split mode.";
     };
 
     accessKeyFile = lib.mkOption {

@@ -46,7 +46,7 @@ fn payload(len: usize) -> Bytes {
 /// `PUT /rustfs/admin/v3/on-demand-migration/{bucket}` against any server,
 /// not just the one under test.
 async fn configure_odm(env: &RustFSTestEnvironment, bucket: &str, spec: &OdmSourceSpec) -> Result<AdminResponse, BoxError> {
-    let url = format!("{}{ODM_ADMIN_ROUTE}/{bucket}", env.url);
+    let url = format!("{}{ODM_ADMIN_ROUTE}/{bucket}", env.management_url()?);
     let body = serde_json::to_vec(&spec.to_json())?;
     let response = signed_request(
         http::Method::PUT,

@@ -17,8 +17,8 @@ use super::driver::WebDavDriver;
 use crate::common::client::s3::StorageBackend;
 use crate::common::session::{Protocol, ProtocolPrincipal, SessionContext, is_temporary_credential};
 use bytes::Bytes;
-use dav_server::DavHandler;
 use dav_server::fakels::FakeLs;
+use dav_server::{DavHandler, DavMethod, DavMethodSet};
 use http::header::{
     ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
     ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD, AUTHORIZATION, CONNECTION,
@@ -78,7 +78,7 @@ enum WebDavCors {
 }
 
 impl WebDavCors {
-    const METHODS: &str = "OPTIONS, GET, HEAD, PUT, DELETE, PATCH, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK";
+    const METHODS: &str = "OPTIONS, GET, HEAD, PUT, DELETE, PATCH, PROPFIND, PROPPATCH, MKCOL, MOVE, LOCK, UNLOCK";
 
     fn new(origins: &str) -> Self {
         match origins.trim() {
@@ -685,6 +685,11 @@ where
             Err(_) => return Ok(unauthorized_response()),
         };
 
+        // dav-server can delete the destination before the driver reports COPY as unsupported.
+        if req.method() == "COPY" {
+            return Ok(error_response(StatusCode::NOT_IMPLEMENTED, "WebDAV COPY is not supported"));
+        }
+
         if let Some(response) = Self::reject_unsupported_partial_write(req.method(), req.headers()) {
             return Ok(response);
         }
@@ -694,8 +699,12 @@ where
             .with_request_context(policy_request_headers(req.headers()), secure_transport)
             .with_max_body_size(max_body_size);
 
-        // Build DAV handler with boxed filesystem
+        let mut methods = DavMethodSet::all();
+        methods.remove(DavMethod::Copy);
         let dav_handler = DavHandler::builder()
+            .methods(methods)
+            // Explicitly allowing PROPFIND otherwise enables directory listings on GET.
+            .autoindex(false)
             .filesystem(Box::new(driver))
             .locksystem(FakeLs::new())
             .build_handler();
@@ -1328,7 +1337,6 @@ mod tests {
             "PROPFIND",
             "PROPPATCH",
             "MKCOL",
-            "COPY",
             "MOVE",
             "LOCK",
             "UNLOCK",
@@ -1353,7 +1361,7 @@ mod tests {
 
     #[tokio::test]
     async fn webdav_cors_actual_requests_and_plain_options_require_authentication() {
-        for method in ["GET", "PUT", "DELETE", "PROPFIND", "MOVE", "OPTIONS"] {
+        for method in ["GET", "PUT", "DELETE", "PROPFIND", "COPY", "MOVE", "OPTIONS"] {
             let response = cors_http_request(BROWSER_ORIGIN, method, &format!("Origin: {BROWSER_ORIGIN}\r\n")).await;
             assert!(response.starts_with("HTTP/1.1 401"), "{method}: {response}");
             assert!(response.contains(&format!("access-control-allow-origin: {BROWSER_ORIGIN}\r\n")));
@@ -1412,6 +1420,7 @@ mod tests {
     #[tokio::test]
     async fn webdav_cors_rejects_malformed_preflights() {
         for headers in [
+            format!("Origin: {BROWSER_ORIGIN}\r\nAccess-Control-Request-Method: COPY\r\n"),
             format!("Origin: {BROWSER_ORIGIN}\r\nAccess-Control-Request-Method: TRACE\r\n"),
             format!("Origin: {BROWSER_ORIGIN}\r\nAccess-Control-Request-Method: propfind\r\n"),
             format!(

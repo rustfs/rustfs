@@ -427,7 +427,11 @@ impl DefaultAdminUsecase {
         info
     }
 
-    fn apply_storage_capacity(info: &mut DataUsageInfo, storage: &StorageInfo, endpoints: Option<&EndpointServerPools>) {
+    pub(crate) fn apply_storage_capacity(
+        info: &mut DataUsageInfo,
+        storage: &StorageInfo,
+        endpoints: Option<&EndpointServerPools>,
+    ) {
         let backend = &storage.backend;
         let widths = &backend.standard_sc_data;
         let sets = &backend.total_sets;
