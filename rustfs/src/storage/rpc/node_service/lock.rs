@@ -287,7 +287,11 @@ fn acquire_lock_for_request_at<'a>(
             };
         }
         observe_inbound_lock_incarnation(&args.owner, args.owner_incarnation, signed_at).await;
-        match lock_client.acquire_lock(args).await {
+        let start = std::time::Instant::now();
+        let result = lock_client.acquire_lock(args).await;
+        let done = std::time::Instant::now();
+        let _ = rustfs_io_metrics::put_path::GRANT.try_with(|t| t.set(Some((start, done))));
+        match result {
             Ok(result) => {
                 // Serialize lock_info if available
                 let lock_info_json = result.lock_info.as_ref().and_then(|info| serde_json::to_string(info).ok());

@@ -1888,8 +1888,15 @@ impl DistributedLock {
         }
 
         let required_quorum = self.required_quorum(request.lock_type);
+        let probe = rustfs_io_metrics::put_path::capture().filter(|p| p.lock_active());
+        if probe.is_some() {
+            rustfs_io_metrics::put_path::detail(rustfs_io_metrics::put_path::Detail::VoteStart);
+        }
         match self.acquire_lock_quorum_with_retry(request, contended_hint).await? {
             LockAcquireQuorumResult::Granted(grants, acquire_stats) => {
+                if probe.is_some() {
+                    rustfs_io_metrics::put_path::detail(rustfs_io_metrics::put_path::Detail::Granted);
+                }
                 // Refresh and release use the exact IDs returned by the voters.
                 let heartbeat = LockHeartbeatConfig {
                     ttl: request.ttl,
@@ -1902,7 +1909,7 @@ impl DistributedLock {
                     all_clients: Arc::clone(&self.clients),
                     batch_slot: None,
                 };
-                Ok(Some(DistributedLockGuard::new_with_stats(
+                let acquired = DistributedLockGuard::new_with_stats(
                     self.runtime.new_lock_id(&request.resource),
                     grants,
                     request.lock_type,
@@ -1910,7 +1917,11 @@ impl DistributedLock {
                     track_write_votes,
                     acquire_stats,
                     self.runtime.clone(),
-                )))
+                );
+                if probe.is_some() {
+                    rustfs_io_metrics::put_path::detail(rustfs_io_metrics::put_path::Detail::LeaseReady);
+                }
+                Ok(Some(acquired))
             }
             LockAcquireQuorumResult::Failed(failure) => {
                 let local_holder = self
@@ -2741,14 +2752,34 @@ impl DistributedLock {
         quorum_deadline: LockInstant,
         dispatched_vote_rpcs: &mut u32,
     ) {
-        let Some(client) = self.clients.get(idx).cloned() else {
-            return;
-        };
+        let _ = self.start_vote(pending, request, idx, quorum_deadline, dispatched_vote_rpcs, false);
+    }
+
+    fn start_vote(
+        &self,
+        pending: &mut JoinSet<LockAcquireTaskResult>,
+        request: &LockRequest,
+        idx: usize,
+        quorum_deadline: LockInstant,
+        dispatched_vote_rpcs: &mut u32,
+        prime: bool,
+    ) -> Option<LockAcquireTaskResult> {
+        use futures::FutureExt;
+        let client = self.clients.get(idx).cloned()?;
+        let probe = rustfs_io_metrics::put_path::capture().filter(|p| p.lock_active());
+        let local = probe.is_some() && client.is_local().now_or_never() == Some(true);
+        if let Some(p) = &probe {
+            p.record_vote(idx, 0, local);
+        }
+        let task_probe = probe.clone();
         *dispatched_vote_rpcs = dispatched_vote_rpcs.saturating_add(1);
         let mut request = request.clone();
         let runtime = self.runtime.clone();
         let scheduled = runtime.now_instant();
-        pending.spawn(async move {
+        let vote = async move {
+            if let Some(p) = &task_probe {
+                p.record_vote(idx, 1, local);
+            }
             let entered = runtime.now_instant();
             let remaining = quorum_deadline.saturating_duration_since(entered);
             if remaining.is_zero() {
@@ -2756,6 +2787,9 @@ impl DistributedLock {
             }
             request.acquire_timeout = request.acquire_timeout.min(remaining);
             let response = client.acquire_lock(&request).await;
+            if let Some(p) = &task_probe {
+                p.record_vote(idx, 2, local);
+            }
             if runtime.elapsed(scheduled) >= Duration::from_millis(100) {
                 tracing::trace!(
                     target: "rustfs_lock::namespace_owner",
@@ -2773,7 +2807,30 @@ impl DistributedLock {
                 );
             }
             Some((idx, response))
-        });
+        };
+        let vote = rustfs_io_metrics::put_path::vote_scope(vote);
+        if prime && local {
+            // Poll the local anchor at most once. If it suspends, the exact
+            // same future remains owned by the round and its late cleanup.
+            let mut vote = Box::pin(vote);
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vote.as_mut().now_or_never())) {
+                Ok(Some(result)) => {
+                    if let Some(p) = probe {
+                        p.immediate();
+                    }
+                    return Some(result);
+                }
+                Ok(None) => {
+                    pending.spawn(vote);
+                }
+                Err(payload) => {
+                    pending.spawn(async move { std::panic::resume_unwind(payload) });
+                }
+            }
+        } else {
+            pending.spawn(vote);
+        }
+        None
     }
 
     fn round_retry_backoff_bounds() -> (Duration, Duration) {
@@ -4003,15 +4060,26 @@ impl DistributedLock {
                 .saturating_add(LOCK_ACQUIRE_SPARE_HEDGES)
                 .min(self.clients.len())
         };
-        self.spawn_lock_requests_until(
-            &mut round.pending,
-            request,
-            &mut next_client_index,
-            initial_target,
-            start_offset,
-            quorum_deadline,
-            &mut dispatched_vote_rpcs,
-        );
+        let trace = rustfs_io_metrics::put_path::capture().filter(|p| p.lock_active());
+        let prime = self.order_object_writes
+            && awaiting_anchor
+            && self.clients.len() == 2
+            && required_quorum == 2
+            && request.lock_type == LockType::Exclusive
+            && trace.is_some()
+            && rustfs_utils::get_env_bool("RUSTFS_LAB_PRIME_LOCAL", false);
+        let mut immediate = None;
+        if !prime {
+            self.spawn_lock_requests_until(
+                &mut round.pending,
+                request,
+                &mut next_client_index,
+                initial_target,
+                start_offset,
+                quorum_deadline,
+                &mut dispatched_vote_rpcs,
+            );
+        }
         let mut last_failure = None;
         let mut last_failure_kind = None;
         let mut last_hard_failure_kind = None;
@@ -4031,56 +4099,67 @@ impl DistributedLock {
         let deadline_timer = self.runtime.sleep_until(quorum_deadline);
         tokio::pin!(hedge_timer, deadline_timer);
 
-        while !round.pending.is_empty() {
+        if prime {
+            next_client_index = 1;
+            immediate = self.start_vote(&mut round.pending, request, 0, quorum_deadline, &mut dispatched_vote_rpcs, true);
+        }
+        while immediate.is_some() || !round.pending.is_empty() {
             let next_retry = retries.iter().filter_map(|retry| retry.deadline).min();
-            let next_result = tokio::select! {
-                biased;
-                _ = &mut deadline_timer => None,
-                result = round.pending.join_next() => result,
-                _ = async {
-                    if let Some(deadline) = next_retry {
-                        self.runtime.sleep_until(deadline).await;
-                    }
-                }, if next_retry.is_some() => {
-                    let now = self.runtime.now_instant();
-                    if now < quorum_deadline {
-                        for (idx, retry) in retries.iter_mut().enumerate() {
-                            if retry.deadline.is_some_and(|deadline| deadline <= now) {
-                                retry.deadline = None;
-                                self.spawn_lock_request(&mut round.pending, request, idx, quorum_deadline, &mut dispatched_vote_rpcs);
+            let next_result = if let Some(v) = immediate.take() {
+                Some(Ok(v))
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut deadline_timer => None,
+                    result = round.pending.join_next() => result,
+                    _ = async {
+                        if let Some(deadline) = next_retry {
+                            self.runtime.sleep_until(deadline).await;
+                        }
+                    }, if next_retry.is_some() => {
+                        let now = self.runtime.now_instant();
+                        if now < quorum_deadline {
+                            for (idx, retry) in retries.iter_mut().enumerate() {
+                                if retry.deadline.is_some_and(|deadline| deadline <= now) {
+                                    retry.deadline = None;
+                                    self.spawn_lock_request(&mut round.pending, request, idx, quorum_deadline, &mut dispatched_vote_rpcs);
+                                }
                             }
                         }
+                        continue;
                     }
-                    continue;
-                }
-                _ = &mut hedge_timer, if next_client_index < self.clients.len() => {
-                    let now = self.runtime.now_instant();
-                    if now < quorum_deadline {
-                        // A silent anchor should not force one timer interval per voter.
-                        let target_pending = if awaiting_anchor {
-                            required_quorum.saturating_add(LOCK_ACQUIRE_SPARE_HEDGES)
-                        } else {
-                            round.pending.len().saturating_add(1)
-                        };
-                        awaiting_anchor = false;
-                        self.spawn_lock_requests_until(
-                            &mut round.pending,
-                            request,
-                            &mut next_client_index,
-                            target_pending,
-                            start_offset,
-                            quorum_deadline,
-                            &mut dispatched_vote_rpcs,
-                        );
+                    _ = &mut hedge_timer, if next_client_index < self.clients.len() => {
+                        let now = self.runtime.now_instant();
+                        if now < quorum_deadline {
+                            // A silent anchor should not force one timer interval per voter.
+                            let target_pending = if awaiting_anchor {
+                                required_quorum.saturating_add(LOCK_ACQUIRE_SPARE_HEDGES)
+                            } else {
+                                round.pending.len().saturating_add(1)
+                            };
+                            awaiting_anchor = false;
+                            self.spawn_lock_requests_until(
+                                &mut round.pending,
+                                request,
+                                &mut next_client_index,
+                                target_pending,
+                                start_offset,
+                                quorum_deadline,
+                                &mut dispatched_vote_rpcs,
+                            );
+                        }
+                        hedge_timer.as_mut().reset(now.checked_add(hedge_interval).unwrap_or(quorum_deadline));
+                        continue;
                     }
-                    hedge_timer.as_mut().reset(now.checked_add(hedge_interval).unwrap_or(quorum_deadline));
-                    continue;
                 }
             };
             let Some(join_result) = next_result else {
                 break;
             };
 
+            if let (Some(p), Ok(Some((idx, _)))) = (&trace, &join_result) {
+                p.record_vote(*idx, 3, false);
+            }
             match join_result {
                 // A scheduled vote can observe the deadline before the timer wakes this round.
                 Ok(None) => break,
@@ -4235,6 +4314,11 @@ impl DistributedLock {
             }
             awaiting_anchor = false;
             let needed = required_quorum.saturating_sub(round.grants.len());
+            if prime && next_client_index == 1 && needed == 1 && round.pending.is_empty() {
+                next_client_index = 2;
+                immediate = self.start_vote(&mut round.pending, request, 1, quorum_deadline, &mut dispatched_vote_rpcs, true);
+                continue;
+            }
             self.spawn_lock_requests_until(
                 &mut round.pending,
                 request,
@@ -5582,6 +5666,8 @@ mod tests {
     #[derive(Debug)]
     struct ResponseClient {
         response: LockResponse,
+        local: bool,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
         delay: Duration,
     }
 
@@ -5589,6 +5675,8 @@ mod tests {
         fn new(response: LockResponse) -> Self {
             Self {
                 response,
+                local: false,
+                calls: Arc::default(),
                 delay: Duration::ZERO,
             }
         }
@@ -5606,6 +5694,7 @@ mod tests {
     #[async_trait::async_trait]
     impl LockClient for ResponseClient {
         async fn acquire_lock(&self, _request: &LockRequest) -> crate::Result<LockResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
@@ -5641,8 +5730,88 @@ mod tests {
         }
 
         async fn is_local(&self) -> bool {
-            false
+            self.local
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn p13_local_vote_is_polled_once_then_retained_if_pending() {
+        use crate::sys::LockClock as _;
+        use rustfs_io_metrics::{
+            self as metrics,
+            put_path::{self, Detail},
+        };
+        let stages = metrics::put_stage_metrics_enabled();
+        let summary = metrics::get_stage_local_summary_enabled();
+        metrics::set_put_stage_metrics_enabled(true);
+        metrics::set_get_stage_local_summary_enabled(true);
+        let mut guard = metrics::s3_http_metrics::S3HttpRequestGuard::new("PUT");
+        let test = guard.in_scope(|| {
+            put_path::carry(async {
+                put_path::detail(Detail::LockStart);
+                for (local, delay) in [(true, 0), (true, 5), (false, 0)] {
+                    let mut client = ResponseClient::new(LockResponse::failure("no grant", Duration::ZERO))
+                        .with_delay(Duration::from_millis(delay));
+                    client.local = local;
+                    let calls = client.calls.clone();
+                    let lock = DistributedLock::new("test".to_owned(), vec![client.into_client()], 1);
+                    let request = LockRequest::new(ObjectKey::new("bucket", "object"), LockType::Exclusive, "owner")
+                        .with_acquire_timeout(Duration::from_secs(1));
+                    let mut pending = tokio::task::JoinSet::new();
+                    let mut dispatched = 0;
+                    let immediate = lock.start_vote(
+                        &mut pending,
+                        &request,
+                        0,
+                        lock.runtime
+                            .now_instant()
+                            .checked_add(Duration::from_secs(1))
+                            .expect("deadline"),
+                        &mut dispatched,
+                        true,
+                    );
+                    assert_eq!(immediate.is_some(), local && delay == 0);
+                    assert_eq!(calls.load(Ordering::SeqCst), usize::from(local));
+                    let result = if let Some(value) = immediate {
+                        value
+                    } else {
+                        pending.join_next().await.expect("scheduled").expect("vote task")
+                    };
+                    let (idx, vote) = result.expect("response");
+                    assert_eq!(idx, 0);
+                    assert!(vote.expect("response returned").is_failure());
+                    assert_eq!(dispatched, 1);
+                    assert_eq!(calls.load(Ordering::SeqCst), 1);
+                    assert!(pending.is_empty());
+                }
+                let key = ObjectKey::new("bucket", "ordered");
+                let voters = stamped_voters(2);
+                let mut lock = DistributedLock::new("lab".to_owned(), voters.clone(), 2);
+                lock.order_object_writes();
+                let ttl = Duration::from_secs(30);
+                let held = lock
+                    .lock_guard(key.clone(), "holder", Duration::from_secs(1), ttl)
+                    .await
+                    .expect("granted")
+                    .expect("guard");
+                assert_eq!(held.acquire_stats().vote_rpcs_dispatched, 2);
+                assert_eq!(held.acquire_stats().attempts, 1);
+                assert!(!held.is_lock_lost());
+                let other = lock.lock_guard(key.clone(), "blocked", Duration::from_millis(10), ttl).await;
+                assert!(!matches!(other, Ok(Some(_))), "no overlap");
+                drop(held);
+                super::wait_for_pending_lock_releases(Duration::from_secs(1)).await;
+                let reacquired = lock
+                    .lock_guard(key, "next", Duration::from_secs(1), ttl)
+                    .await
+                    .expect("released")
+                    .expect("new owner");
+                assert!(!reacquired.is_lock_lost());
+            })
+        });
+        test.await;
+        metrics::set_put_stage_metrics_enabled(stages);
+        metrics::set_get_stage_local_summary_enabled(summary);
     }
 
     #[derive(Debug)]

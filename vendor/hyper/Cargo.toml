@@ -96,6 +96,7 @@ http2 = [
     "dep:futures-channel",
     "dep:futures-core",
     "dep:h2",
+    "dep:futures-util",
 ]
 nightly = []
 server = [

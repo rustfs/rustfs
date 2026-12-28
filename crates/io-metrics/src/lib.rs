@@ -705,6 +705,7 @@ pub mod list_objects_metrics;
 pub mod lock_metrics;
 pub mod performance;
 pub mod process_lock_metrics;
+pub mod put_path;
 pub mod s3_api_metrics;
 pub mod s3_http_metrics;
 pub mod sampler;

@@ -22,7 +22,7 @@ use crate::rt::Timer;
 
 /// The sender side of an established connection.
 pub struct SendRequest<B> {
-    dispatch: dispatch::UnboundedSender<Request<B>, Response<IncomingBody>>,
+    dispatch: dispatch::UnboundedSender<Request<B>, crate::proto::h2::client::ClientReply>,
 }
 
 impl<B> Clone for SendRequest<B> {
@@ -78,10 +78,7 @@ pub struct Builder<Ex> {
 /// # Errors
 ///
 /// Returns an error if the HTTP/2 connection handshake fails.
-pub async fn handshake<E, T, B>(
-    exec: E,
-    io: T,
-) -> crate::Result<(SendRequest<B>, Connection<T, B, E>)>
+pub async fn handshake<E, T, B>(exec: E, io: T) -> crate::Result<(SendRequest<B>, Connection<T, B, E>)>
 where
     T: Read + Write + Unpin,
     B: Body + 'static,
@@ -158,16 +155,13 @@ where
     ///
     /// Returns an error if the connection is not ready or if an error occurs while
     /// processing the request.
-    pub fn send_request(
-        &mut self,
-        req: Request<B>,
-    ) -> impl Future<Output = crate::Result<Response<IncomingBody>>> {
+    pub fn send_request(&mut self, req: Request<B>) -> impl Future<Output = crate::Result<Response<IncomingBody>>> {
         let sent = self.dispatch.send(req);
 
         async move {
             match sent {
                 Ok(rx) => match rx.await {
-                    Ok(Ok(resp)) => Ok(resp),
+                    Ok(Ok(resp)) => resp.resolve().await,
                     Ok(Err(err)) => Err(err),
                     // this is definite bug if it happens, but it shouldn't happen!
                     Err(_canceled) => unreachable!("dispatch dropped without returning error"),
@@ -198,7 +192,7 @@ where
         async move {
             match sent {
                 Ok(rx) => match rx.await {
-                    Ok(Ok(res)) => Ok(res),
+                    Ok(Ok(res)) => res.resolve().await.map_err(|error| TrySendError { error, message: None }),
                     Ok(Err(err)) => Err(err),
                     // this is definite bug if it happens, but it shouldn't happen!
                     Err(_) => unreachable!("dispatch dropped without returning error"),
@@ -568,10 +562,7 @@ where
     /// # Errors
     ///
     /// Returns an error if the HTTP/2 connection handshake fails.
-    pub fn handshake<T, B>(
-        &self,
-        io: T,
-    ) -> impl Future<Output = crate::Result<(SendRequest<B>, Connection<T, B, Ex>)>>
+    pub fn handshake<T, B>(&self, io: T) -> impl Future<Output = crate::Result<(SendRequest<B>, Connection<T, B, Ex>)>>
     where
         T: Read + Write + Unpin,
         B: Body + 'static,
@@ -585,12 +576,9 @@ where
             trace!("client handshake HTTP/2");
 
             let (tx, rx) = dispatch::channel();
-            let h2 = proto::h2::client::handshake(io, rx, &opts.h2_builder, opts.exec, opts.timer)
-                .await?;
+            let h2 = proto::h2::client::handshake(io, rx, &opts.h2_builder, opts.exec, opts.timer).await?;
             Ok((
-                SendRequest {
-                    dispatch: tx.unbound(),
-                },
+                SendRequest { dispatch: tx.unbound() },
                 Connection {
                     inner: (PhantomData, h2),
                 },
@@ -620,13 +608,10 @@ mod tests {
 
         #[allow(unused)]
         async fn run(io: impl crate::rt::Read + crate::rt::Write + Unpin + 'static) {
-            let (_sender, conn) = crate::client::conn::http2::handshake::<
-                _,
-                _,
-                http_body_util::Empty<bytes::Bytes>,
-            >(LocalTokioExecutor, io)
-            .await
-            .unwrap();
+            let (_sender, conn) =
+                crate::client::conn::http2::handshake::<_, _, http_body_util::Empty<bytes::Bytes>>(LocalTokioExecutor, io)
+                    .await
+                    .unwrap();
 
             tokio::task::spawn_local(async move {
                 conn.await.unwrap();
@@ -654,15 +639,12 @@ mod tests {
 
         #[allow(unused)]
         async fn run(io: impl crate::rt::Read + crate::rt::Write + Unpin + 'static) {
-            let (_sender, conn) =
-                crate::client::conn::http2::handshake::<_, _, http_body_util::Empty<bytes::Bytes>>(
-                    LocalTokioExecutor {
-                        _x: Default::default(),
-                    },
-                    io,
-                )
-                .await
-                .unwrap();
+            let (_sender, conn) = crate::client::conn::http2::handshake::<_, _, http_body_util::Empty<bytes::Bytes>>(
+                LocalTokioExecutor { _x: Default::default() },
+                io,
+            )
+            .await
+            .unwrap();
 
             tokio::task::spawn_local(async move {
                 conn.await.unwrap();
@@ -690,15 +672,12 @@ mod tests {
 
         #[allow(unused)]
         async fn run(io: impl crate::rt::Read + crate::rt::Write + Unpin + 'static) {
-            let (_sender, conn) =
-                crate::client::conn::http2::handshake::<_, _, http_body_util::Empty<bytes::Bytes>>(
-                    LocalTokioExecutor {
-                        _x: Default::default(),
-                    },
-                    io,
-                )
-                .await
-                .unwrap();
+            let (_sender, conn) = crate::client::conn::http2::handshake::<_, _, http_body_util::Empty<bytes::Bytes>>(
+                LocalTokioExecutor { _x: Default::default() },
+                io,
+            )
+            .await
+            .unwrap();
 
             tokio::task::spawn_local(async move {
                 conn.await.unwrap();
@@ -724,13 +703,10 @@ mod tests {
 
         #[allow(unused)]
         async fn run(io: impl crate::rt::Read + crate::rt::Write + Send + Unpin + 'static) {
-            let (_sender, conn) = crate::client::conn::http2::handshake::<
-                _,
-                _,
-                http_body_util::Empty<bytes::Bytes>,
-            >(TokioExecutor, io)
-            .await
-            .unwrap();
+            let (_sender, conn) =
+                crate::client::conn::http2::handshake::<_, _, http_body_util::Empty<bytes::Bytes>>(TokioExecutor, io)
+                    .await
+                    .unwrap();
 
             tokio::task::spawn(async move {
                 conn.await.unwrap();
@@ -759,15 +735,12 @@ mod tests {
 
         #[allow(unused)]
         async fn run(io: impl crate::rt::Read + crate::rt::Write + Send + Unpin + 'static) {
-            let (_sender, conn) =
-                crate::client::conn::http2::handshake::<_, _, http_body_util::Empty<bytes::Bytes>>(
-                    TokioExecutor {
-                        _x: Default::default(),
-                    },
-                    io,
-                )
-                .await
-                .unwrap();
+            let (_sender, conn) = crate::client::conn::http2::handshake::<_, _, http_body_util::Empty<bytes::Bytes>>(
+                TokioExecutor { _x: Default::default() },
+                io,
+            )
+            .await
+            .unwrap();
 
             tokio::task::spawn_local(async move {
                 // can't use spawn here because when executor is !Send

@@ -6205,6 +6205,7 @@ impl SetDisks {
                 rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_OPERATION_FIRST_POLL_DELAY,
                 operation_first_poll_delay_started,
             );
+                rustfs_io_metrics::put_path::mark(rustfs_io_metrics::put_path::Step::Set);
             let operation_body_to_commit_submit_started = rustfs_io_metrics::put_stage_timer();
             let erasure = self.erasure_cache.get_for_file_info_with_codec(&fi, false)?;
 
@@ -7600,6 +7601,7 @@ impl SetDisks {
             let commit = move |commit_submit_to_closure_enter_started: Option<Instant>,
                                cancellation: Option<CancellationToken>| async move {
                 let write_context = write_context;
+                rustfs_io_metrics::put_path::mark(rustfs_io_metrics::put_path::Step::Commit);
                 let commit_closure_total_started = rustfs_io_metrics::put_stage_timer();
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_COMMIT_SUBMIT_TO_CLOSURE_ENTER,
@@ -7876,6 +7878,7 @@ impl SetDisks {
                 );
                 let record_rename_stage = rustfs_io_metrics::put_stage_metrics_enabled();
                 let rename_started = (record_rename_stage || commit_lock_telemetry.is_some()).then(Instant::now);
+                rustfs_io_metrics::put_path::mark(rustfs_io_metrics::put_path::Step::Rename);
                 let mut rename_result = SetDisks::rename_data_owned_with_fence(
                     &commit_disks,
                     (RUSTFS_META_TMP_BUCKET, commit_tmp_dir),
@@ -7898,6 +7901,7 @@ impl SetDisks {
                     ),
                 )
                 .await;
+                rustfs_io_metrics::put_path::mark(rustfs_io_metrics::put_path::Step::RenameEnd);
                 if let Some(started) = rename_started
                     && (record_rename_stage || rename_result.is_ok())
                 {
@@ -8493,6 +8497,7 @@ impl SetDisks {
                     );
                     (object_info, old_current_size)
                 });
+                rustfs_io_metrics::put_path::mark(rustfs_io_metrics::put_path::Step::CommitEnd);
                 Ok(CommittedPutOutcome { completion })
             };
 
@@ -8503,6 +8508,7 @@ impl SetDisks {
                 rustfs_io_metrics::PUT_STAGE_PUT_OBJECT_OPERATION_BODY_TO_COMMIT_SUBMIT,
                 operation_body_to_commit_submit_started,
             );
+                rustfs_io_metrics::put_path::mark(rustfs_io_metrics::put_path::Step::Submit);
             if detach_commit_owner {
                 if let Some(scope_outcome_guard) = scope_outcome_guard.as_mut() {
                     // The spawned commit closure owns the scope clone and is
@@ -8517,7 +8523,7 @@ impl SetDisks {
                 let diagnostic_context = crate::cluster::rpc::runtime_sources::ReadVersionDiagnosticContext::capture_entry(
                     rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::PutCommitOwner,
                 );
-                let result = tokio::spawn(crate::disk::with_detached_disk_io_context(async move {
+                let result = tokio::spawn(rustfs_io_metrics::put_path::carry(crate::disk::with_detached_disk_io_context(async move {
                     let commit = commit(commit_submit_to_closure_enter_started, Some(child_token)).boxed();
                     #[cfg(feature = "diagnostic-read-version-caller")]
                     return crate::cluster::rpc::runtime_sources::with_read_version_diagnostic_context(
@@ -8528,7 +8534,7 @@ impl SetDisks {
                     .await;
                     #[cfg(not(feature = "diagnostic-read-version-caller"))]
                     commit.await
-                }))
+                })))
                 .await
                 .map_err(|err| Error::other(format!("put_object commit task failed: {err}")))?;
                 rustfs_io_metrics::record_put_object_stage_duration_from(

@@ -71,10 +71,7 @@ fn strip_connection_headers(headers: &mut HeaderMap, kind: MessageKind) {
     }
 
     if let http::header::Entry::Occupied(entry) = headers.entry(CONNECTION) {
-        warn!(
-            "Connection header illegal in HTTP/2: {}",
-            CONNECTION.as_str()
-        );
+        warn!("Connection header illegal in HTTP/2: {}", CONNECTION.as_str());
         // A `Connection` header may have a comma-separated list of names of other headers that
         // are meant for only this specific connection.
         //
@@ -101,7 +98,8 @@ pin_project! {
     where
         S: Body,
     {
-        body_tx: SendStream<SendBuf<S::Data>>,
+        probe:Option<std::sync::Arc<crate::ext::lock_lab::LockIo>>,
+        body_tx: Option<SendStream<SendBuf<S::Data>>>,
         data_done: bool,
         // A data chunk that has been polled from the body but is still waiting
         // for stream-level capacity before it can be shipped. Stored here so
@@ -124,7 +122,8 @@ where
 {
     fn new(stream: S, tx: SendStream<SendBuf<S::Data>>) -> PipeToSendStream<S> {
         PipeToSendStream {
-            body_tx: tx,
+            probe: None,
+            body_tx: Some(tx),
             data_done: false,
             buffered_data: None,
             stream,
@@ -133,7 +132,7 @@ where
 
     #[cfg(feature = "client")]
     fn send_reset(self: Pin<&mut Self>, reason: h2::Reason) {
-        self.project().body_tx.send_reset(reason);
+        self.project().body_tx.as_mut().expect("active pipe").send_reset(reason);
     }
 }
 
@@ -146,15 +145,21 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut me = self.project();
+        let body_tx = me.body_tx.as_mut().expect("active pipe");
+        if let Some(p) = me.probe.as_ref() {
+            p.pipe_polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if p.capacity_blocked.get().is_some() && p.h2.open_notify.get().is_some() {
+                p.open_poll.get_or_init(std::time::Instant::now);
+            }
+            if p.capacity_blocked.get().is_some() && p.h2.assigned.get().is_some() {
+                p.repolled.get_or_init(std::time::Instant::now);
+            }
+        }
         loop {
             // Register for RST_STREAM notification while we wait for the next
             // body chunk or for send capacity, so the task wakes up if the
             // peer resets the stream.
-            if let Poll::Ready(reason) = me
-                .body_tx
-                .poll_reset(cx)
-                .map_err(crate::Error::new_body_write)?
-            {
+            if let Poll::Ready(reason) = body_tx.poll_reset(cx).map_err(crate::Error::new_body_write)? {
                 debug!("stream received RST_STREAM: {:?}", reason);
                 return Poll::Ready(Err(crate::Error::new_body_write(::h2::Error::from(reason))));
             }
@@ -163,8 +168,14 @@ where
             // send capacity, drive that to completion before touching the
             // body again.
             if me.buffered_data.is_some() {
-                while me.body_tx.capacity() == 0 {
-                    match ready!(me.body_tx.poll_capacity(cx)) {
+                while body_tx.capacity() == 0 {
+                    let result = body_tx.poll_capacity(cx);
+                    if result.is_pending() {
+                        if let Some(p) = me.probe.as_ref() {
+                            let _ = p.capacity_blocked.set(true);
+                        }
+                    }
+                    match ready!(result) {
                         Some(Ok(0)) => {}
                         Some(Ok(_)) => break,
                         Some(Err(e)) => return Poll::Ready(Err(crate::Error::new_body_write(e))),
@@ -172,18 +183,22 @@ where
                             // None means the stream is no longer in a
                             // streaming state, we either finished it
                             // somehow, or the remote reset us.
-                            return Poll::Ready(Err(crate::Error::new_body_write(
-                                "send stream capacity unexpectedly closed",
-                            )));
+                            return Poll::Ready(Err(crate::Error::new_body_write("send stream capacity unexpectedly closed")));
                         }
                     }
                 }
 
                 let peeked = me.buffered_data.take().expect("checked is_some above");
-                let buf = SendBuf::Buf(peeked.data);
-                me.body_tx
-                    .send_data(buf, peeked.is_eos)
-                    .map_err(crate::Error::new_body_write)?;
+                let buf = if let Some(p) = me.probe.as_ref() {
+                    if p.submitted.set(std::time::Instant::now()).is_ok() {
+                        SendBuf::Traced(peeked.data, p.clone())
+                    } else {
+                        SendBuf::Buf(peeked.data)
+                    }
+                } else {
+                    SendBuf::Buf(peeked.data)
+                };
+                body_tx.send_data(buf, peeked.is_eos).map_err(crate::Error::new_body_write)?;
 
                 if peeked.is_eos {
                     return Poll::Ready(Ok(()));
@@ -197,12 +212,20 @@ where
             // which can deadlock a second stream when talking to peers that
             // only emit WINDOW_UPDATE once their receive window is fully
             // exhausted. See #4003.
+            if let Some(p) = me.probe.as_ref() {
+                p.body_start.get_or_init(std::time::Instant::now);
+            }
             match ready!(me.stream.as_mut().poll_frame(cx)) {
                 Some(Ok(frame)) => {
                     if frame.is_data() {
                         let chunk = frame.into_data().unwrap_or_else(|_| unreachable!());
                         let is_eos = me.stream.is_end_stream();
                         let len = chunk.remaining();
+                        if len > 0 {
+                            if let Some(p) = me.probe.as_ref() {
+                                let _ = p.pulled.set(std::time::Instant::now());
+                            }
+                        }
                         trace!("send body chunk: {} bytes, eos={}", len, is_eos);
 
                         if len == 0 {
@@ -211,9 +234,7 @@ where
                             // (e.g. an explicit end-of-stream marker) are
                             // delivered.
                             let buf = SendBuf::Buf(chunk);
-                            me.body_tx
-                                .send_data(buf, is_eos)
-                                .map_err(crate::Error::new_body_write)?;
+                            body_tx.send_data(buf, is_eos).map_err(crate::Error::new_body_write)?;
 
                             if is_eos {
                                 return Poll::Ready(Ok(()));
@@ -235,15 +256,15 @@ where
                         // chunk in `self` so it survives the upcoming
                         // `poll_capacity` wait even if it returns
                         // `Poll::Pending`.
-                        me.body_tx.reserve_capacity(1);
-                        *me.buffered_data = Some(Peeked {
-                            data: chunk,
-                            is_eos,
-                        });
+                        if let Some(p) = me.probe.as_ref() {
+                            p.requested.get_or_init(std::time::Instant::now);
+                        }
+                        body_tx.reserve_capacity(1);
+                        *me.buffered_data = Some(Peeked { data: chunk, is_eos });
                     } else if frame.is_trailers() {
                         // no more DATA, so give any capacity back
-                        me.body_tx.reserve_capacity(0);
-                        me.body_tx
+                        body_tx.reserve_capacity(0);
+                        body_tx
                             .send_trailers(frame.into_trailers().unwrap_or_else(|_| unreachable!()))
                             .map_err(crate::Error::new_body_write)?;
                         return Poll::Ready(Ok(()));
@@ -252,12 +273,12 @@ where
                         // loop again
                     }
                 }
-                Some(Err(e)) => return Poll::Ready(Err(me.body_tx.on_user_err(e))),
+                Some(Err(e)) => return Poll::Ready(Err(body_tx.on_user_err(e))),
                 None => {
                     // no more frames means we're done here
                     // but at this point, we haven't sent an EOS DATA, or
                     // any trailers, so send an empty EOS DATA.
-                    return Poll::Ready(me.body_tx.send_eos_frame());
+                    return Poll::Ready(body_tx.send_eos_frame());
                 }
             }
         }
@@ -284,13 +305,13 @@ impl<B: Buf> SendStreamExt for SendStream<SendBuf<B>> {
 
     fn send_eos_frame(&mut self) -> crate::Result<()> {
         trace!("send body eos");
-        self.send_data(SendBuf::None, true)
-            .map_err(crate::Error::new_body_write)
+        self.send_data(SendBuf::None, true).map_err(crate::Error::new_body_write)
     }
 }
 
 #[repr(usize)]
 enum SendBuf<B> {
+    Traced(B, std::sync::Arc<crate::ext::lock_lab::LockIo>),
     Buf(B),
     Cursor(Cursor<Box<[u8]>>),
     None,
@@ -300,7 +321,7 @@ impl<B: Buf> Buf for SendBuf<B> {
     #[inline]
     fn remaining(&self) -> usize {
         match self {
-            Self::Buf(b) => b.remaining(),
+            Self::Traced(b, _) | Self::Buf(b) => b.remaining(),
             Self::Cursor(c) => Buf::remaining(c),
             Self::None => 0,
         }
@@ -309,6 +330,10 @@ impl<B: Buf> Buf for SendBuf<B> {
     #[inline]
     fn chunk(&self) -> &[u8] {
         match self {
+            Self::Traced(b, p) => {
+                p.encoding();
+                b.chunk()
+            }
             Self::Buf(b) => b.chunk(),
             Self::Cursor(c) => c.chunk(),
             Self::None => &[],
@@ -318,7 +343,7 @@ impl<B: Buf> Buf for SendBuf<B> {
     #[inline]
     fn advance(&mut self, cnt: usize) {
         match self {
-            Self::Buf(b) => b.advance(cnt),
+            Self::Traced(b, _) | Self::Buf(b) => b.advance(cnt),
             Self::Cursor(c) => c.advance(cnt),
             Self::None => {}
         }
@@ -326,6 +351,10 @@ impl<B: Buf> Buf for SendBuf<B> {
 
     fn chunks_vectored<'data>(&'data self, dst: &mut [IoSlice<'data>]) -> usize {
         match self {
+            Self::Traced(b, p) => {
+                p.encoding();
+                b.chunks_vectored(dst)
+            }
             Self::Buf(b) => b.chunks_vectored(dst),
             Self::Cursor(c) => c.chunks_vectored(dst),
             Self::None => 0,

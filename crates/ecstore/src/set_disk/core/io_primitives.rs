@@ -5860,6 +5860,7 @@ impl SetDisks {
         let (commit_tx, commit_rx) = oneshot::channel();
 
         let coordinator_failure_receipt = rollback_receipt.clone();
+        let timing = rustfs_io_metrics::put_path::capture();
         let early_ack_spawn_to_quorum_wait_started = rustfs_io_metrics::put_stage_timer();
         let tail_drain = tokio::spawn(crate::disk::with_detached_disk_io_context({
             let paths = paths.clone();
@@ -5980,6 +5981,14 @@ impl SetDisks {
                         _ => fanout_panic += 1,
                     }
 
+                    if let Some(path) = &timing {
+                        if success_count == write_quorum {
+                            path.mark(rustfs_io_metrics::put_path::Step::Votes);
+                        }
+                        if results_seen == disk_count {
+                            path.last();
+                        }
+                    }
                     if sent_commit || success_count < write_quorum {
                         continue;
                     }
@@ -6015,6 +6024,9 @@ impl SetDisks {
                         if let Some(commit_tx) = commit_tx.take() {
                             #[cfg(test)]
                             rename_fanout_barrier::wait_for_armed_rename_before_early_ack(&paths.dst_object).await;
+                            if let Some(path) = &timing {
+                                path.produced(true);
+                            }
                             let _ = commit_tx.send(snapshot_commit);
                         }
                         old_current_sources = Vec::new();
@@ -6195,6 +6207,7 @@ impl SetDisks {
             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_QUORUM_WAIT,
             quorum_wait_started,
         );
+        rustfs_io_metrics::put_path::mark(rustfs_io_metrics::put_path::Step::ConsumerReady);
         let attach_tail_owner_started = rustfs_io_metrics::put_stage_timer();
         commit.map(|mut commit| {
             commit.tail_drain = Some(tail_drain);
@@ -6352,6 +6365,7 @@ impl SetDisks {
         // Keep one coordinator task so a cancelled caller cannot drop partially
         // completed disk mutations. Producers may complete out of order, while
         // their stable slot indexes preserve quorum and convergence accounting.
+        let timing = rustfs_io_metrics::put_path::capture();
         let fanout_future = async move {
             // Keep the storage-owned movement permit attached to the actual
             // fan-out owner, even if the caller future is cancelled.
@@ -6399,6 +6413,9 @@ impl SetDisks {
                 if matches!(&outcome.completion, Ok(Ok(_))) {
                     successful += 1;
                     if successful == write_quorum {
+                        if let Some(path) = &timing {
+                            path.mark(rustfs_io_metrics::put_path::Step::Votes);
+                        }
                         if let Some(tx) = dispatch_deadline_tx.as_ref() {
                             tx.send_replace(Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_DISPATCH_GRACE));
                         }
@@ -6408,6 +6425,11 @@ impl SetDisks {
                     }
                 }
                 results.push(outcome);
+                if results.len() == disk_count
+                    && let Some(path) = &timing
+                {
+                    path.last();
+                }
                 armed_deadline
             };
             // Publication-scoped and protected multipart renames retain the
@@ -6505,6 +6527,9 @@ impl SetDisks {
             }
             #[cfg(test)]
             rollback_fault_injection::after_fanout(&fanout_paths.dst_object);
+            if let Some(path) = &timing {
+                path.produced(false);
+            }
             (results, fanout_file_infos, post_quorum_detached)
         };
         let fanout_future = crate::disk::with_detached_disk_io_context(fanout_future);
@@ -6529,6 +6554,8 @@ impl SetDisks {
         let quorum_wait_started = rustfs_io_metrics::put_stage_timer();
         let sync_full_fanout_started = rustfs_io_metrics::put_stage_timer();
         let fanout_result = fanout.await;
+        rustfs_io_metrics::put_path::mark(rustfs_io_metrics::put_path::Step::ConsumerReady);
+
         rustfs_io_metrics::record_put_object_stage_duration_from(
             rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_SYNC_FULL_FANOUT_WAIT,
             sync_full_fanout_started,

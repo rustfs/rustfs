@@ -2353,8 +2353,52 @@ impl Node for NodeService {
     }
 
     async fn lock(&self, request: Request<GenerallyLockRequest>) -> Result<Response<GenerallyLockResponse>, Status> {
+        use rustfs_io_metrics::put_path::{GRANT, LockArrival, wall_ns};
+        let entered = std::time::Instant::now();
+        let arrival = request.extensions().get::<LockArrival>().cloned();
+        let read = request
+            .extensions()
+            .get::<std::sync::Arc<hyper::ext::lock_lab::LockRead>>()
+            .cloned();
         verify_node_mutation_body(&request, "lock")?;
-        self.handle_lock(request).await
+        GRANT
+            .scope(std::cell::Cell::new(None), async {
+                let mut resp = self.handle_lock(request).await?;
+                if let (Some(LockArrival(at, wall, poll)), Some((start, done))) = (arrival, GRANT.with(std::cell::Cell::get)) {
+                    let end = std::time::Instant::now();
+                    let sent = wall_ns();
+                    let reply_id=read.as_ref().map_or(0,|r|{let _=r.reply.queued.set(end);r.reply.id});
+                    let [first, parked, wake] = poll.sample(at);
+                    let stages = read.and_then(|r| {
+                        let first = *r.first.get()?;
+                        let data = *r.data.get()?;
+                        if ![r.accept, at, first, data, entered].is_sorted() {
+                            return None;
+                        }
+                        Some([
+                            (at - r.accept).as_nanos(),
+                            (first - at).as_nanos(),
+                            (data - first).as_nanos(),
+                            (entered - data).as_nanos(),
+                            u128::from(r.lookahead),
+                        ])
+                    });
+                    let [accept, before, read_wait, decode, lookahead] = stages.unwrap_or([0, 0, 0, 0, 2]);
+                    if let Ok(value) = format!(
+                        "{wall},{sent},{},{},{},{},{first},{parked},{wake},{accept},{before},{read_wait},{decode},{lookahead},{reply_id}",
+                        (entered - at).as_nanos(),
+                        (start - entered).as_nanos(),
+                        (done - start).as_nanos(),
+                        (end - done).as_nanos()
+                    )
+                    .parse()
+                    {
+                        resp.metadata_mut().insert("x-rustfs-lab-lock-ns", value);
+                    }
+                }
+                Ok(resp)
+            })
+            .await
     }
 
     async fn un_lock(&self, request: Request<GenerallyLockRequest>) -> Result<Response<GenerallyLockResponse>, Status> {

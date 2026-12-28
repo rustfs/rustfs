@@ -357,6 +357,7 @@ pub fn record_s3_http_embedded_503(code: &'static str, subcause: &'static str) {
 /// service error, or when its future is dropped before producing a response.
 /// Body-stream failures after headers use the existing streaming metrics.
 pub struct S3HttpRequestGuard {
+    put_path: Option<std::sync::Arc<crate::put_path::Path>>,
     method: usize,
     operation: usize,
     completion: Option<(S3HttpCompletionObserver, Instant)>,
@@ -378,6 +379,7 @@ impl S3HttpRequestGuard {
 
     pub fn new(method: &str) -> Self {
         Self {
+            put_path: crate::put_path::Path::start(method),
             method: METHODS.iter().position(|known| *known == method).unwrap_or(METHODS.len() - 1),
             operation: UNKNOWN_OPERATION,
             completion: COMPLETION_OBSERVER
@@ -415,13 +417,24 @@ impl S3HttpRequestGuard {
             entry_started: self.entry_started,
             subcause_503: self.subcause_503,
         };
+        let path = self.put_path.clone();
         CURRENT_OPERATION.sync_scope(Cell::new(state), || {
             let _copy_back = CopyBack(self);
-            f()
+            if path.is_some() {
+                crate::put_path::with_entry(path, f)
+            } else {
+                f()
+            }
         })
     }
 
     pub fn response(&mut self, status: u16) {
+        if !self.finished
+            && (200..300).contains(&status)
+            && let Some(path) = self.put_path.take()
+        {
+            path.finish();
+        }
         let outcome = match status {
             100..=599 => usize::from(status / 100 - 1),
             _ => 5,

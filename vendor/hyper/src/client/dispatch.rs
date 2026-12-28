@@ -3,7 +3,7 @@ use std::task::{Context, Poll};
 use std::{future::Future, pin::Pin};
 
 #[cfg(feature = "http2")]
-use http::{Request, Response};
+use http::Request;
 #[cfg(feature = "http2")]
 use http_body::Body;
 #[cfg(feature = "http2")]
@@ -11,7 +11,7 @@ use pin_project_lite::pin_project;
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(feature = "http2")]
-use crate::{body::Incoming, proto::h2::client::ResponseFutMap};
+use crate::proto::h2::client::{ClientReply, ResponseFutMap};
 
 pub(crate) type RetryPromise<T, U> = oneshot::Receiver<Result<U, TrySendError<T>>>;
 pub(crate) type Promise<T> = oneshot::Receiver<Result<T, crate::Error>>;
@@ -70,9 +70,7 @@ pub(crate) struct UnboundedSender<T, U> {
 impl<T, U> Sender<T, U> {
     #[cfg(feature = "http1")]
     pub(crate) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<()>> {
-        self.giver
-            .poll_want(cx)
-            .map_err(|_| crate::Error::new_closed())
+        self.giver.poll_want(cx).map_err(|_| crate::Error::new_closed())
     }
 
     #[cfg(feature = "http1")]
@@ -280,10 +278,7 @@ impl<T, U> Callback<T, U> {
     pub(crate) fn send(mut self, val: Result<U, TrySendError<T>>) {
         match &mut self {
             Callback::Retry(tx) => {
-                let _ = tx
-                    .take()
-                    .expect("callback sender not dropped before send")
-                    .send(val);
+                let _ = tx.take().expect("callback sender not dropped before send").send(val);
             }
             Callback::NoRetry(tx) => {
                 let _ = tx
@@ -335,7 +330,7 @@ pin_project! {
         #[pin]
         pub(crate) when: ResponseFutMap<B, E>,
         #[pin]
-        pub(crate) call_back: Option<Callback<Request<B>, Response<Incoming>>>,
+        pub(crate) call_back: Option<Callback<Request<B>, ClientReply>>,
     }
 }
 
@@ -354,7 +349,7 @@ where
 
         match Pin::new(&mut this.when).poll(cx) {
             Poll::Ready(Ok(res)) => {
-                call_back.send(Ok(res));
+                call_back.send(Ok(ClientReply::Ready(res)));
                 Poll::Ready(())
             }
             Poll::Pending => {
@@ -434,9 +429,7 @@ mod tests {
         drop(rx);
 
         let fulfilled = promise.await;
-        let err = fulfilled
-            .expect("fulfilled")
-            .expect_err("promise should error");
+        let err = fulfilled.expect("fulfilled").expect_err("promise should error");
         match (err.error.is_canceled(), err.message) {
             (true, Some(_)) => (),
             e => panic!("expected Error::Cancel(_), found {:?}", e),
@@ -483,9 +476,7 @@ mod tests {
     fn giver_queue_throughput(b: &mut test::Bencher) {
         use crate::{body::Incoming, Request, Response};
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let (mut tx, mut rx) = channel::<Request<Incoming>, Response<Incoming>>();
 
         b.iter(move || {
@@ -505,9 +496,7 @@ mod tests {
     #[cfg(feature = "nightly")]
     #[bench]
     fn giver_queue_not_ready(b: &mut test::Bencher) {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let (_tx, mut rx) = channel::<i32, ()>();
         b.iter(move || {
             rt.block_on(async {

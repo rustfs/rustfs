@@ -4592,6 +4592,19 @@ pub async fn get_internode_channel_for_class(addr: &str, class: ChannelClass) ->
     .map_err(channel_acquisition_timeout)?
 }
 
+pub async fn lab_lock_channel(addr: &str) -> Result<InternodeChannel, Box<dyn Error>> {
+    let key = format!("{addr}\0p131-lock");
+    let deadline = tokio::time::Instant::now() + internode_connect_timeout();
+    tokio::time::timeout_at(deadline, async {
+        if let Some(channel) = cached_channel_for_tls_generation(addr, &key).await {
+            return Ok(channel);
+        }
+        build_channel_until(addr, &key, deadline, Some(internode_rpc_timeout())).await
+    })
+    .await
+    .map_err(channel_acquisition_timeout)?
+}
+
 /// Prewarms every cached channel used by a peer and channel class.
 ///
 /// Control prewarm performs one dial. When isolation is enabled, bulk prewarm
@@ -5208,6 +5221,7 @@ pub async fn evict_failed_connection_with_reason(
         level => level,
     };
     evict_cached_channel_for_reason(addr, cache_log_level, Some(reason)).await;
+    evict_cached_channel_for_reason(&format!("{addr}\0p131-lock"), cache_log_level, Some(reason)).await;
     evict_cached_channel_for_reason(&staged_verify_cache_key(addr), cache_log_level, Some(reason)).await;
 
     // An RPC-triggered eviction is a peer-failure signal; feed it into the online/offline state so

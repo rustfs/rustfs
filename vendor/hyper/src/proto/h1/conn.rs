@@ -190,10 +190,7 @@ where
     }
 
     pub(crate) fn can_read_body(&self) -> bool {
-        matches!(
-            self.state.reading,
-            Reading::Body(..) | Reading::Continue(..)
-        )
+        matches!(self.state.reading, Reading::Body(..) | Reading::Continue(..))
     }
 
     #[cfg(feature = "server")]
@@ -232,8 +229,7 @@ where
                     }
                     None => {
                         trace!("setting h1 header read timeout timer");
-                        self.state.h1_header_read_timeout_fut =
-                            Some(self.state.timer.sleep_until(deadline));
+                        self.state.h1_header_read_timeout_fut = Some(self.state.timer.sleep_until(deadline));
                     }
                 }
             }
@@ -260,9 +256,7 @@ where
             Poll::Pending => {
                 #[cfg(feature = "server")]
                 if self.state.h1_header_read_timeout_running {
-                    if let Some(h1_header_read_timeout_fut) =
-                        &mut self.state.h1_header_read_timeout_fut
-                    {
+                    if let Some(h1_header_read_timeout_fut) = &mut self.state.h1_header_read_timeout_fut {
                         if Pin::new(h1_header_read_timeout_fut).poll(cx).is_ready() {
                             self.state.h1_header_read_timeout_running = false;
 
@@ -299,11 +293,7 @@ where
         self.state.keep_alive &= msg.keep_alive;
         self.state.version = msg.head.version;
 
-        let mut wants = if msg.wants_upgrade {
-            Wants::UPGRADE
-        } else {
-            Wants::EMPTY
-        };
+        let mut wants = if msg.wants_upgrade { Wants::UPGRADE } else { Wants::EMPTY };
 
         if msg.decode == DecodedLength::ZERO {
             if msg.expect_continue {
@@ -315,19 +305,11 @@ where
             }
         } else if msg.expect_continue && msg.head.version.gt(&Version::HTTP_10) {
             let h1_max_header_size = self.state.h1_max_header_size;
-            self.state.reading = Reading::Continue(Decoder::new(
-                msg.decode,
-                self.state.h1_max_headers,
-                h1_max_header_size,
-            ));
+            self.state.reading = Reading::Continue(Decoder::new(msg.decode, self.state.h1_max_headers, h1_max_header_size));
             wants = wants.add(Wants::EXPECT);
         } else {
             let h1_max_header_size = self.state.h1_max_header_size;
-            self.state.reading = Reading::Body(Decoder::new(
-                msg.decode,
-                self.state.h1_max_headers,
-                h1_max_header_size,
-            ));
+            self.state.reading = Reading::Body(Decoder::new(msg.decode, self.state.h1_max_headers, h1_max_header_size));
         }
 
         self.state.allow_trailer_fields = headers::te_is_trailers(&msg.head.headers);
@@ -345,11 +327,7 @@ where
         let was_mid_parse = e.is_parse() || !self.io.read_buf().is_empty();
         if was_mid_parse || must_error {
             // We check if the buf contains the h2 Preface
-            debug!(
-                "parse error ({}) with {} bytes",
-                e,
-                self.io.read_buf().len()
-            );
+            debug!("parse error ({}) with {} bytes", e, self.io.read_buf().len());
             match self.on_parse_error(e) {
                 Ok(()) => Poll::Pending, // XXX: wat?
                 Err(e) => Poll::Ready(Some(Err(e))),
@@ -361,10 +339,7 @@ where
         }
     }
 
-    pub(crate) fn poll_read_body(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+    pub(crate) fn poll_read_body(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         debug_assert!(self.can_read_body());
 
         let (reading, ret) = match &mut self.state.reading {
@@ -375,14 +350,7 @@ where
                             let slice = frame.data_ref().unwrap_or_else(|| unreachable!());
                             let (reading, maybe_frame) = if decoder.is_eof() {
                                 debug!("incoming body completed");
-                                (
-                                    Reading::KeepAlive,
-                                    if !slice.is_empty() {
-                                        Some(Ok(frame))
-                                    } else {
-                                        None
-                                    },
-                                )
+                                (Reading::KeepAlive, if !slice.is_empty() { Some(Ok(frame)) } else { None })
                             } else if slice.is_empty() {
                                 error!("incoming body unexpectedly ended");
                                 // This should be unreachable, since all 3 decoders
@@ -450,10 +418,7 @@ where
     }
 
     fn is_mid_message(&self) -> bool {
-        !matches!(
-            (&self.state.reading, &self.state.writing),
-            (&Reading::Init, &Writing::Init)
-        )
+        !matches!((&self.state.reading, &self.state.writing), (&Reading::Init, &Writing::Init))
     }
 
     // This will check to make sure the io object read is empty.
@@ -486,10 +451,7 @@ where
             return ret;
         }
 
-        debug!(
-            "received unexpected {} bytes on an idle connection",
-            num_read
-        );
+        debug!("received unexpected {} bytes on an idle connection", num_read);
         Poll::Ready(Err(crate::Error::new_unexpected_message()))
     }
 
@@ -530,9 +492,7 @@ where
         // would finish.
 
         match self.state.reading {
-            Reading::Continue(..) | Reading::Body(..) | Reading::KeepAlive | Reading::Closed => {
-                return
-            }
+            Reading::Continue(..) | Reading::Body(..) | Reading::KeepAlive | Reading::Closed => return,
             Reading::Init => (),
         }
 
@@ -614,11 +574,7 @@ where
         }
     }
 
-    fn encode_head(
-        &mut self,
-        mut head: MessageHead<T::Outgoing>,
-        body: Option<BodyLength>,
-    ) -> Option<Encoder> {
+    fn encode_head(&mut self, mut head: MessageHead<T::Outgoing>, body: Option<BodyLength>) -> Option<Encoder> {
         debug_assert!(self.can_write_head());
 
         if !T::should_read_first() {
@@ -634,9 +590,7 @@ where
             }
         }
 
-        if self.state.upgrade.is_some()
-            && T::should_cancel_upgrade(&head, self.state.method.as_ref())
-        {
+        if self.state.upgrade.is_some() && T::should_cancel_upgrade(&head, self.state.method.as_ref()) {
             self.state.upgrade = None;
         }
 
@@ -663,8 +617,7 @@ where
 
                 #[cfg(feature = "client")]
                 {
-                    self.state.on_informational =
-                        head.extensions.remove::<crate::ext::OnInformational>();
+                    self.state.on_informational = head.extensions.remove::<crate::ext::OnInformational>();
                 }
 
                 Some(encoder)
@@ -773,9 +726,7 @@ where
 
         match &mut self.state.writing {
             Writing::Body(encoder) => {
-                if let Some(enc_buf) =
-                    encoder.encode_trailers(trailers, self.state.title_case_headers)
-                {
+                if let Some(enc_buf) = encoder.encode_trailers(trailers, self.state.title_case_headers) {
                     self.io.buffer(enc_buf);
 
                     self.state.writing = if encoder.is_last() || encoder.is_close_delimited() {
@@ -1115,11 +1066,7 @@ impl State {
                 if let KA::Busy = self.keep_alive.status() {
                     self.idle::<T>();
                 } else {
-                    trace!(
-                        "try_keep_alive({}): could keep-alive, but status = {:?}",
-                        T::LOG,
-                        self.keep_alive
-                    );
+                    trace!("try_keep_alive({}): could keep-alive, but status = {:?}", T::LOG, self.keep_alive);
                     self.close();
                 }
             }
@@ -1204,15 +1151,12 @@ mod tests {
         b.bytes = len as u64;
 
         // an empty IO, we'll be skipping and using the read buffer anyways
-        let io = Compat(tokio_test::io::Builder::new().build());
+        let io = Compat::new(tokio_test::io::Builder::new().build());
         let mut conn = Conn::<_, bytes::Bytes, crate::proto::h1::ServerTransaction>::new(io);
         *conn.io.read_buf_mut() = ::bytes::BytesMut::from(&s[..]);
         conn.state.cached_headers = Some(HeaderMap::with_capacity(2));
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
         b.iter(|| {
             rt.block_on(futures_util::future::poll_fn(|cx| {
@@ -1251,12 +1195,9 @@ mod tests {
         // `append` each) on a fresh client Conn and returns whether the
         // connection remains reusable.
         fn remains_reusable_after_get(connection_values: &[&'static str]) -> bool {
-            let io = Compat(tokio_test::io::Builder::new().build());
+            let io = Compat::new(tokio_test::io::Builder::new().build());
             let mut conn = Conn::<_, bytes::Bytes, crate::proto::h1::ClientTransaction>::new(io);
-            assert!(
-                conn.state.wants_keep_alive(),
-                "a fresh client connection should want keep-alive"
-            );
+            assert!(conn.state.wants_keep_alive(), "a fresh client connection should want keep-alive");
 
             let mut headers = HeaderMap::new();
             for value in connection_values {
@@ -1273,10 +1214,7 @@ mod tests {
         }
 
         // Control: a request without `Connection: close` leaves the connection reusable.
-        assert!(
-            remains_reusable_after_get(&[]),
-            "a keep-alive request must leave the connection reusable"
-        );
+        assert!(remains_reusable_after_get(&[]), "a keep-alive request must leave the connection reusable");
         // Fix: a `Connection: close` request must disable keep-alive so the
         // connection is evicted regardless of the response.
         assert!(
@@ -1326,14 +1264,10 @@ mod tests {
     #[cfg(feature = "server")]
     #[test]
     fn conn_reads_request_head() {
-        let io = tokio_test::io::Builder::new()
-            .read(b"GET / HTTP/1.1\r\n\r\n")
-            .build();
+        let io = tokio_test::io::Builder::new().read(b"GET / HTTP/1.1\r\n\r\n").build();
         let mut conn = Conn::<_, Bytes, ServerTransaction>::new(Compat::new(io));
 
-        let (head, body, _) = ready(poll_head(&mut conn))
-            .expect("message")
-            .expect("valid request");
+        let (head, body, _) = ready(poll_head(&mut conn)).expect("message").expect("valid request");
         assert_eq!(head.subject, RequestLine(Method::GET, "/".parse().unwrap()));
         assert_eq!(body, DecodedLength::ZERO);
     }
@@ -1363,9 +1297,7 @@ mod tests {
     #[cfg(feature = "server")]
     #[test]
     fn conn_rejects_eof_during_partial_head() {
-        let io = tokio_test::io::Builder::new()
-            .read(b"GET / HTTP/1.1")
-            .build();
+        let io = tokio_test::io::Builder::new().read(b"GET / HTTP/1.1").build();
         let mut conn = Conn::<_, Bytes, ServerTransaction>::new(Compat::new(io));
         conn.state.idle::<ServerTransaction>();
         let err = ready(poll_head(&mut conn))
@@ -1405,9 +1337,7 @@ mod tests {
         let mut conn = Conn::<_, Bytes, ClientTransaction>::new(Compat::new(io));
         conn.state.busy();
         conn.state.writing = Writing::KeepAlive;
-        let (_, body, _) = ready(poll_head(&mut conn))
-            .expect("response")
-            .expect("valid response");
+        let (_, body, _) = ready(poll_head(&mut conn)).expect("response").expect("valid response");
         assert_eq!(body, DecodedLength::ZERO);
     }
 
@@ -1419,9 +1349,7 @@ mod tests {
             .wait(std::time::Duration::from_secs(1))
             .build();
         let mut conn = Conn::<_, Bytes, ServerTransaction>::new(Compat::new(io));
-        let (_, body, _) = ready(poll_head(&mut conn))
-            .expect("request")
-            .expect("valid request");
+        let (_, body, _) = ready(poll_head(&mut conn)).expect("request").expect("valid request");
         assert_eq!(body, DecodedLength::new(5));
 
         tokio_test::task::spawn(()).enter(|cx, _| {
@@ -1432,10 +1360,7 @@ mod tests {
                 .into_data()
                 .expect("data frame");
             assert_eq!(data, "12345");
-            assert!(
-                !conn.can_read_body(),
-                "the complete body must return to head-reading state"
-            );
+            assert!(!conn.can_read_body(), "the complete body must return to head-reading state");
         });
     }
 
@@ -1506,9 +1431,7 @@ mod tests {
     #[cfg(feature = "server")]
     #[test]
     fn conn_writes_chunked_body() {
-        let io = tokio_test::io::Builder::new()
-            .write(b"7\r\nheaders\r\n0\r\n\r\n")
-            .build();
+        let io = tokio_test::io::Builder::new().write(b"7\r\nheaders\r\n0\r\n\r\n").build();
         let mut conn = Conn::<_, Bytes, ServerTransaction>::new(Compat::new(io));
         conn.state.writing = Writing::Body(Encoder::chunked());
         conn.write_body(Bytes::from_static(b"headers"));

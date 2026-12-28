@@ -90,6 +90,7 @@ members = [
 ]
 exclude = [
     "vendor/hyper",
+    "vendor/h2",
     "vendor/lance-namespace-reqwest-client",
     "vendor/nkeys",
     "vendor/openidconnect",
@@ -545,6 +546,7 @@ strip = "none"
 
 # Pin upstream fixes until compatible crates.io releases are available.
 [patch.crates-io]
+h2 = { path = "vendor/h2" }
 metrics = { path = "crates/metrics-compat" }
 # See vendor/hyper/RUSTFS-PATCH.md for the HTTP/2 Expect and HTTP/1 ETag patches.
 hyper = { path = "vendor/hyper" }

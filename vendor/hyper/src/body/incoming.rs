@@ -5,19 +5,13 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 #[cfg(all(feature = "http2", feature = "server"))]
 use futures_channel::oneshot;
-#[cfg(all(
-    any(feature = "http1", feature = "http2"),
-    any(feature = "client", feature = "server")
-))]
+#[cfg(all(any(feature = "http1", feature = "http2"), any(feature = "client", feature = "server")))]
 use futures_core::ready;
 use http_body::{Body, Frame, SizeHint};
 
 #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
 use super::chan;
-#[cfg(all(
-    any(feature = "http1", feature = "http2"),
-    any(feature = "client", feature = "server")
-))]
+#[cfg(all(any(feature = "http1", feature = "http2"), any(feature = "client", feature = "server")))]
 use super::DecodedLength;
 #[cfg(all(feature = "http2", any(feature = "client", feature = "server")))]
 use crate::proto::h2::ping;
@@ -54,6 +48,7 @@ enum Kind {
         content_length: DecodedLength,
         data_done: bool,
         ping: ping::Recorder,
+        lock_read: Option<std::sync::Arc<crate::ext::lock_lab::LockRead>>,
         recv: h2::RecvStream,
     },
     #[cfg(all(feature = "http2", feature = "server"))]
@@ -118,11 +113,7 @@ impl Incoming {
     }
 
     #[cfg(all(feature = "http2", any(feature = "client", feature = "server")))]
-    pub(crate) fn h2(
-        recv: h2::RecvStream,
-        mut content_length: DecodedLength,
-        ping: ping::Recorder,
-    ) -> Self {
+    pub(crate) fn h2(recv: h2::RecvStream, mut content_length: DecodedLength, ping: ping::Recorder) -> Self {
         // If the stream is already EOS, then the "unknown length" is clearly
         // actually ZERO.
         if !content_length.is_exact() && recv.is_end_stream() {
@@ -130,6 +121,7 @@ impl Incoming {
         }
 
         Incoming::new(Kind::H2 {
+            lock_read: None,
             data_done: false,
             ping,
             content_length,
@@ -138,11 +130,14 @@ impl Incoming {
     }
 
     #[cfg(all(feature = "http2", feature = "server"))]
+    pub(crate) fn track_lock(&mut self, probe: std::sync::Arc<crate::ext::lock_lab::LockRead>) {
+        if let Kind::H2 { lock_read, .. } = &mut self.kind {
+            *lock_read = Some(probe);
+        }
+    }
+    #[cfg(all(feature = "http2", feature = "server"))]
     pub(crate) fn with_expect_continue(self, tx: oneshot::Sender<()>) -> Self {
-        Incoming::new(Kind::ExpectContinue(Box::new(ExpectContinue {
-            body: self,
-            tx,
-        })))
+        Incoming::new(Kind::ExpectContinue(Box::new(ExpectContinue { body: self, tx })))
     }
 
     #[cfg(feature = "ffi")]
@@ -164,18 +159,12 @@ impl Body for Incoming {
 
     fn poll_frame(
         #[cfg_attr(
-            not(all(
-                any(feature = "http1", feature = "http2"),
-                any(feature = "client", feature = "server")
-            )),
+            not(all(any(feature = "http1", feature = "http2"), any(feature = "client", feature = "server"))),
             allow(unused_mut)
         )]
         mut self: Pin<&mut Self>,
         #[cfg_attr(
-            not(all(
-                any(feature = "http1", feature = "http2"),
-                any(feature = "client", feature = "server")
-            )),
+            not(all(any(feature = "http1", feature = "http2"), any(feature = "client", feature = "server"))),
             allow(unused_variables)
         )]
         cx: &mut Context<'_>,
@@ -183,10 +172,7 @@ impl Body for Incoming {
         match &mut self.kind {
             Kind::Empty => Poll::Ready(None),
             #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
-            Kind::Chan {
-                content_length: len,
-                rx,
-            } => {
+            Kind::Chan { content_length: len, rx } => {
                 if let Some(chunk) = ready!(rx.poll_next(cx)?) {
                     len.sub_if(chunk.len() as u64);
                     return Poll::Ready(Some(Ok(Frame::data(chunk))));
@@ -197,12 +183,21 @@ impl Body for Incoming {
             Kind::H2 {
                 data_done,
                 ping,
+                lock_read,
                 recv: h2,
                 content_length: len,
             } => {
                 if !*data_done {
+                    if let Some(r) = lock_read.as_ref() {
+                        r.first.get_or_init(std::time::Instant::now);
+                    }
                     match ready!(h2.poll_data(cx)) {
                         Some(Ok(bytes)) => {
+                            if !bytes.is_empty() {
+                                if let Some(r) = lock_read.as_ref() {
+                                    r.data.get_or_init(std::time::Instant::now);
+                                }
+                            }
                             let _ = h2.flow_control().release_capacity(bytes.len());
                             len.sub_if(bytes.len() as u64);
                             ping.record_data(bytes.len());
@@ -253,16 +248,14 @@ impl Body for Incoming {
         match &self.kind {
             Kind::Empty => true,
             #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
-            Kind::Chan {
-                content_length,
-                rx: _,
-            } => *content_length == DecodedLength::ZERO,
+            Kind::Chan { content_length, rx: _ } => *content_length == DecodedLength::ZERO,
             #[cfg(all(feature = "http2", any(feature = "client", feature = "server")))]
             Kind::H2 {
                 recv: h2,
                 content_length: _,
                 data_done: _,
                 ping: _,
+                ..
             } => h2.is_end_stream(),
             #[cfg(all(feature = "http2", feature = "server"))]
             Kind::ExpectContinue(expect) => expect.body.is_end_stream(),
@@ -272,10 +265,7 @@ impl Body for Incoming {
     }
 
     fn size_hint(&self) -> SizeHint {
-        #[cfg(all(
-            any(feature = "http1", feature = "http2"),
-            any(feature = "client", feature = "server")
-        ))]
+        #[cfg(all(any(feature = "http1", feature = "http2"), any(feature = "client", feature = "server")))]
         fn opt_len(decoded_length: DecodedLength) -> SizeHint {
             if let Some(content_length) = decoded_length.into_opt() {
                 SizeHint::with_exact(content_length)
@@ -287,16 +277,14 @@ impl Body for Incoming {
         match &self.kind {
             Kind::Empty => SizeHint::with_exact(0),
             #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
-            Kind::Chan {
-                content_length,
-                rx: _,
-            } => opt_len(*content_length),
+            Kind::Chan { content_length, rx: _ } => opt_len(*content_length),
             #[cfg(all(feature = "http2", any(feature = "client", feature = "server")))]
             Kind::H2 {
                 content_length,
                 data_done: _,
                 ping: _,
                 recv: _,
+                ..
             } => opt_len(*content_length),
             #[cfg(all(feature = "http2", feature = "server"))]
             Kind::ExpectContinue(expect) => expect.body.size_hint(),
@@ -309,10 +297,7 @@ impl Body for Incoming {
 impl fmt::Debug for Incoming {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         #[cfg(any(
-            all(
-                any(feature = "http1", feature = "http2"),
-                any(feature = "client", feature = "server")
-            ),
+            all(any(feature = "http1", feature = "http2"), any(feature = "client", feature = "server")),
             feature = "ffi"
         ))]
         #[derive(Debug)]
@@ -324,10 +309,7 @@ impl fmt::Debug for Incoming {
         match self.kind {
             Kind::Empty => builder.field(&Empty),
             #[cfg(any(
-                all(
-                    any(feature = "http1", feature = "http2"),
-                    any(feature = "client", feature = "server")
-                ),
+                all(any(feature = "http1", feature = "http2"), any(feature = "client", feature = "server")),
                 feature = "ffi"
             ))]
             _ => builder.field(&Streaming),
@@ -363,48 +345,30 @@ mod tests {
 
         let body_size = mem::size_of::<Incoming>();
         let body_expected_size = mem::size_of::<u64>() * 5;
-        assert!(
-            body_size <= body_expected_size,
-            "Body size = {} <= {}",
-            body_size,
-            body_expected_size,
-        );
+        assert!(body_size <= body_expected_size, "Body size = {} <= {}", body_size, body_expected_size,);
 
-        assert_eq!(
-            mem::size_of::<Sender>(),
-            mem::size_of::<usize>() * 2,
-            "Sender"
-        );
+        assert_eq!(mem::size_of::<Sender>(), mem::size_of::<usize>() * 2, "Sender");
 
-        assert_eq!(
-            mem::size_of::<Sender>(),
-            mem::size_of::<Option<Sender>>(),
-            "Option<Sender>"
-        );
+        assert_eq!(mem::size_of::<Sender>(), mem::size_of::<Option<Sender>>(), "Option<Sender>");
     }
 
     #[cfg(all(feature = "nightly", not(miri)))]
     #[bench]
     fn bench_channel_create_and_drop(b: &mut test::Bencher) {
         b.iter(|| {
-            let _ = test::black_box(Incoming::new_channel(
-                DecodedLength::CHUNKED,
-                /* wanter = */ false,
-            ));
+            let _ = test::black_box(Incoming::new_channel(DecodedLength::CHUNKED, /* wanter = */ false));
         });
     }
 
     #[cfg(all(feature = "nightly", not(miri)))]
     #[bench]
     fn bench_channel_data_handoff(b: &mut test::Bencher) {
-        let (mut tx, mut body) =
-            Incoming::new_channel(DecodedLength::CHUNKED, /* wanter = */ false);
+        let (mut tx, mut body) = Incoming::new_channel(DecodedLength::CHUNKED, /* wanter = */ false);
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
 
         b.iter(|| {
             assert!(tx.poll_ready(&mut cx).is_ready());
-            tx.try_send_data(Bytes::from_static(b"hello world"))
-                .unwrap();
+            tx.try_send_data(Bytes::from_static(b"hello world")).unwrap();
             let frame = match Pin::new(&mut body).poll_frame(&mut cx) {
                 Poll::Ready(Some(Ok(frame))) => frame,
                 unexpected => panic!("unexpected body poll: {unexpected:?}"),
@@ -419,8 +383,7 @@ mod tests {
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
 
         b.iter(|| {
-            let (mut tx, mut body) =
-                Incoming::new_channel(DecodedLength::CHUNKED, /* wanter = */ true);
+            let (mut tx, mut body) = Incoming::new_channel(DecodedLength::CHUNKED, /* wanter = */ true);
             assert!(tx.poll_ready(&mut cx).is_pending());
             assert!(Pin::new(&mut body).poll_frame(&mut cx).is_pending());
             assert!(tx.poll_ready(&mut cx).is_ready());
@@ -470,13 +433,7 @@ mod tests {
         // buffer is full, but can still send abort
         tx.abort();
 
-        let chunk1 = rx
-            .frame()
-            .await
-            .expect("item 1")
-            .expect("chunk 1")
-            .into_data()
-            .unwrap();
+        let chunk1 = rx.frame().await.expect("item 1").expect("chunk 1").into_data().unwrap();
         assert_eq!(chunk1, "chunk 1");
 
         let err = rx.frame().await.unwrap().unwrap_err();
@@ -517,24 +474,17 @@ mod tests {
     #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
     #[test]
     fn channel_wanter() {
-        let (mut tx, mut rx) =
-            Incoming::new_channel(DecodedLength::CHUNKED, /*wanter = */ true);
+        let (mut tx, mut rx) = Incoming::new_channel(DecodedLength::CHUNKED, /*wanter = */ true);
 
         let mut tx_ready = tokio_test::task::spawn(tx.ready());
         let mut rx_data = tokio_test::task::spawn(rx.frame());
 
-        assert!(
-            tx_ready.poll().is_pending(),
-            "tx isn't ready before rx has been polled"
-        );
+        assert!(tx_ready.poll().is_pending(), "tx isn't ready before rx has been polled");
 
         assert!(rx_data.poll().is_pending(), "poll rx.data");
         assert!(tx_ready.is_woken(), "rx poll wakes tx");
 
-        assert!(
-            tx_ready.poll().is_ready(),
-            "tx is ready after rx has been polled"
-        );
+        assert!(tx_ready.poll().is_ready(), "tx is ready after rx has been polled");
     }
 
     #[cfg(all(feature = "http1", any(feature = "client", feature = "server")))]
@@ -544,10 +494,7 @@ mod tests {
 
         let mut tx_ready = tokio_test::task::spawn(tx.ready());
 
-        assert!(
-            tx_ready.poll().is_pending(),
-            "tx isn't ready before rx has been polled"
-        );
+        assert!(tx_ready.poll().is_pending(), "tx isn't ready before rx has been polled");
 
         drop(rx);
         assert!(tx_ready.is_woken(), "dropping rx wakes tx");

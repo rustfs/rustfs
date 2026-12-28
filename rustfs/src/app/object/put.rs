@@ -1369,7 +1369,18 @@ impl DefaultObjectUsecase {
         envelope: RequestEnvelope,
         input: PutObjectWriteInput,
     ) -> rustfs_s3_types::S3Result<PutObjectWriteOutput> {
-        self.execute_put_object_inner(envelope, input).boxed().await
+        rustfs_io_metrics::put_path::mark(rustfs_io_metrics::put_path::Step::App);
+        let path = rustfs_io_metrics::put_path::capture();
+        let permit = match path.as_deref() {
+            Some(path) => rustfs_io_metrics::put_path::admission::enter(path).await,
+            None => None,
+        };
+        let result = self.execute_put_object_inner(envelope, input).boxed().await;
+        rustfs_io_metrics::put_path::mark(rustfs_io_metrics::put_path::Step::AppEnd);
+        if let (Some(path), Some(permit), Ok(_)) = (path, permit, &result) {
+            rustfs_io_metrics::put_path::admission::complete(&path, permit);
+        }
+        result
     }
 
     pub(super) async fn replication_put_may_bypass_governance(envelope: &mut RequestEnvelope) -> S3Result<bool> {
@@ -1635,6 +1646,8 @@ impl DefaultObjectUsecase {
             allow(unused_mut, reason = "mutated only by the cuObject RDMA branch")
         )]
         let mut committed = self.put_object_core(write, body, input.frame_trailers, start_time).await?;
+        rustfs_io_metrics::put_path::mark(rustfs_io_metrics::put_path::Step::AppResume);
+
         #[cfg(all(any(feature = "cuobject", feature = "nixl"), target_os = "linux"))]
         if let Some(moved) = rdma_put {
             committed
@@ -2613,6 +2626,7 @@ impl DefaultObjectUsecase {
                     store_put_watchdog.cancel();
                     return Err(ApiError::from(err).into());
                 }
+                rustfs_io_metrics::put_path::mark(rustfs_io_metrics::put_path::Step::Store);
                 let (obj_info, backfilled_old_current_size) = match store
                     .put_object_with_old_current_size(&bucket, &key, &mut reader, &opts)
                     .await
@@ -2698,6 +2712,7 @@ impl DefaultObjectUsecase {
                         return Err(err.into());
                     }
                 };
+                rustfs_io_metrics::put_path::mark(rustfs_io_metrics::put_path::Step::StoreEnd);
                 rustfs_io_metrics::record_put_object_stage_duration_from("app_store_put", store_put_stage_start);
                 drop(_put_admission);
                 drop(object_traffic_progress);
@@ -2707,6 +2722,7 @@ impl DefaultObjectUsecase {
                 let post_store_stage_start = put_stage_metrics_enabled.then(Instant::now);
                 let transition_enqueue_stage_start = put_stage_metrics_enabled.then(Instant::now);
                 maybe_enqueue_transition_immediate(&obj_info, LcEventSrc::S3PutObject, opts.expected_bucket_incarnation_id).await;
+                rustfs_io_metrics::put_path::detail(rustfs_io_metrics::put_path::Detail::Transition);
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     "app_post_store_transition_enqueue",
                     transition_enqueue_stage_start,
@@ -2717,6 +2733,7 @@ impl DefaultObjectUsecase {
                 if let Some(collector) = fill_on_put_collector.as_ref() {
                     fill_object_data_cache_after_put(&cache_adapter, &bucket, &key, &obj_info, collector).await;
                 }
+                rustfs_io_metrics::put_path::detail(rustfs_io_metrics::put_path::Detail::Cache);
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     "app_post_store_data_cache_invalidate",
                     cache_invalidate_stage_start,
@@ -2724,6 +2741,7 @@ impl DefaultObjectUsecase {
 
                 let quota_size_stage_start = put_stage_metrics_enabled.then(Instant::now);
                 let committed_size = quota_accounting_object_size(&obj_info, quota_enabled)?;
+                rustfs_io_metrics::put_path::detail(rustfs_io_metrics::put_path::Detail::Quota);
                 rustfs_io_metrics::record_put_object_stage_duration_from("app_post_store_quota_size", quota_size_stage_start);
                 let usage_memory_stage_start = put_stage_metrics_enabled.then(Instant::now);
                 record_committed_usage(
@@ -2735,6 +2753,7 @@ impl DefaultObjectUsecase {
                     put_versioned,
                 )
                 .await;
+                rustfs_io_metrics::put_path::detail(rustfs_io_metrics::put_path::Detail::Usage);
                 rustfs_io_metrics::record_put_object_stage_duration_from("app_post_store_usage_memory", usage_memory_stage_start);
 
                 if dsc.replicate_any() {
@@ -2746,12 +2765,14 @@ impl DefaultObjectUsecase {
                     );
                 }
 
+                rustfs_io_metrics::put_path::detail(rustfs_io_metrics::put_path::Detail::Repl);
                 let dirty_usage_stage_start = put_stage_metrics_enabled.then(Instant::now);
                 rustfs_scanner::record_dirty_usage_object_from_producer(
                     &bucket,
                     &key,
                     rustfs_scanner::SegmentInvalidationProducerIdentity::PutObject,
                 );
+                rustfs_io_metrics::put_path::detail(rustfs_io_metrics::put_path::Detail::Dirty);
                 rustfs_io_metrics::record_put_object_stage_duration_from(
                     "app_post_store_dirty_usage_record",
                     dirty_usage_stage_start,
@@ -2761,6 +2782,7 @@ impl DefaultObjectUsecase {
                 let capacity_update_stage_start = put_stage_metrics_enabled.then(Instant::now);
                 let manager = get_capacity_manager();
                 manager.record_write_operation().await;
+                rustfs_io_metrics::put_path::detail(rustfs_io_metrics::put_path::Detail::Capacity);
                 rustfs_io_metrics::record_put_object_stage_duration_from("app_capacity_update", capacity_update_stage_start);
 
                 Ok::<_, S3Error>(PutObjectCommitResult { obj_info, put_versioned })
@@ -2780,7 +2802,7 @@ impl DefaultObjectUsecase {
         let commit_stage_guard = large_put_stage_guard.take();
         let commit_owner_submit_started = record_s3_metrics.then(rustfs_io_metrics::put_stage_timer).flatten();
         let mutation_owner = DetachedMutationOwnerGuard::acquire();
-        let put_commit = spawn_traced_join(async move {
+        let put_commit = spawn_traced_join(rustfs_io_metrics::put_path::carry(async move {
             rustfs_io_metrics::record_put_object_stage_duration_from(
                 rustfs_io_metrics::PUT_STAGE_APP_PUT_COMMIT_OWNER_SUBMIT_TO_START,
                 commit_owner_submit_started,
@@ -2823,6 +2845,7 @@ impl DefaultObjectUsecase {
                     completion = completion.version_id(version_id.to_string());
                 }
             }
+            rustfs_io_metrics::put_path::detail(rustfs_io_metrics::put_path::Detail::OwnerReady);
             Ok(PutObjectCommitted {
                 obj_info,
                 put_versioned,
@@ -2844,7 +2867,7 @@ impl DefaultObjectUsecase {
                 size,
                 use_zero_copy_eager_put_path,
             })
-        });
+        }));
         let result = if let Some(cancellation) = eager_put_commit_cancellation {
             EagerPutCommitOwner::new(put_commit, cancellation, EAGER_PUT_COMMIT_CANCELLATION_GRACE)
                 .join()
@@ -2852,6 +2875,7 @@ impl DefaultObjectUsecase {
         } else {
             put_commit.await
         };
+        rustfs_io_metrics::put_path::detail(rustfs_io_metrics::put_path::Detail::Resumed);
         result.map_err(|_| rustfs_s3_types::s3_error!(InternalError, "put object commit owner task failed"))?
         }.await;
         if let Err(ref err) = post_admission_result

@@ -32,7 +32,54 @@ use crate::upgrade::Upgraded;
 use crate::{Request, Response};
 use h2::client::ResponseFuture;
 
-type ClientRx<B> = crate::client::dispatch::Receiver<Request<B>, Response<IncomingBody>>;
+type ClientRx<B> = crate::client::dispatch::Receiver<Request<B>, ClientReply>;
+type Probe = std::sync::Arc<crate::ext::lock_lab::LockIo>;
+
+struct CancelPipe(Option<oneshot::Sender<()>>);
+impl Drop for CancelPipe {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+pub(crate) enum ClientReply {
+    Ready(Response<IncomingBody>),
+    Direct(Box<Direct>),
+}
+pub(crate) struct Direct {
+    response: ResponseFuture,
+    ping: Recorder,
+    cancel: CancelPipe,
+    probe: Probe,
+}
+impl ClientReply {
+    pub(crate) async fn resolve(self) -> crate::Result<Response<IncomingBody>> {
+        match self {
+            Self::Ready(response) => Ok(response),
+            Self::Direct(mut direct) => {
+                let result = (&mut direct.response).await;
+                direct.cancel.0.take();
+                let _ = direct.probe.response.set(std::time::Instant::now());
+                let ping = direct.ping;
+                let response = match result {
+                    Ok(response) => response,
+                    Err(err) => {
+                        ping.ensure_not_timed_out()?;
+                        return Err(crate::Error::new_h2(err));
+                    }
+                };
+                ping.record_non_data();
+                let length = headers::content_length_parse_all(response.headers());
+                Ok(response.map(|stream| {
+                    let ping = ping.for_stream(&stream);
+                    IncomingBody::h2(stream, length.into(), ping)
+                }))
+            }
+        }
+    }
+}
 
 ///// An mpsc channel is used to help notify the `Connection` task when *all*
 ///// other handles to it have been dropped, so that it can shutdown.
@@ -161,8 +208,11 @@ where
     E: Http2ClientConnExec<B, T> + Clone + Unpin,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    let writer = crate::ext::lock_lab::Writer::new();
+    let mut io = Compat::new(io);
+    io.1 = Some(writer.clone());
     let (h2_tx, mut conn) = new_builder(config)
-        .handshake::<_, SendBuf<B::Data>>(Compat::new(io))
+        .handshake::<_, SendBuf<B::Data>>(io)
         .await
         .map_err(crate::Error::new_h2)?;
 
@@ -185,15 +235,21 @@ where
         (Either::right(conn), ping::disabled())
     };
     let conn: ConnMapErr<T, B> = ConnMapErr {
+        writer: writer.clone(),
+        signal: None,
         conn,
         is_terminated: false,
     };
 
+    let submit = (std::env::var("RUSTFS_LAB_LOCK_SCHED").as_deref() == Ok("same"))
+        .then(|| std::sync::Arc::new(tokio::sync::Semaphore::new(64)));
     exec.execute_h2_future(H2ClientFuture::Task {
         task: ConnTask::new(conn, conn_drop_rx, cancel_tx),
     });
 
     Ok(ClientTask {
+        submit,
+        writer,
         ping,
         conn_drop_ref,
         conn_eof,
@@ -261,6 +317,8 @@ pin_project! {
         T: Write,
         T: Unpin,
     {
+        writer:std::sync::Arc<crate::ext::lock_lab::Writer>,
+        signal:Option<std::sync::Arc<crate::ext::lock_lab::Signal>>,
         #[pin]
         conn: Either<Conn<T, B>, Connection<Compat<T>, SendBuf<<B as Body>::Data>>>,
         #[pin]
@@ -281,7 +339,13 @@ where
         if *this.is_terminated {
             return Poll::Pending;
         }
-        let polled = this.conn.poll(cx);
+        let (polled, _) = crate::ext::lock_lab::observed(
+            this.signal,
+            this.conn,
+            cx,
+            true,
+            this.writer.merge.load(std::sync::atomic::Ordering::Relaxed),
+        );
         if polled.is_ready() {
             *this.is_terminated = true;
         }
@@ -323,11 +387,7 @@ where
     B: Body,
     T: Read + Write + Unpin,
 {
-    fn new(
-        conn: ConnMapErr<T, B>,
-        drop_rx: Receiver<Infallible>,
-        cancel_tx: oneshot::Sender<Infallible>,
-    ) -> Self {
+    fn new(conn: ConnMapErr<T, B>, drop_rx: Receiver<Infallible>, cancel_tx: oneshot::Sender<Infallible>) -> Self {
         Self {
             drop_rx,
             cancel_tx: Some(cancel_tx),
@@ -363,6 +423,66 @@ where
     }
 }
 
+// The normal body task owns the only strong reference. The driver can claim
+// just one buffered frame; it cannot poll the body or await capacity.
+type Ticket<D> = std::sync::Weak<std::sync::Mutex<Option<Offer<D>>>>;
+struct Frame<D> {
+    tx: SendStream<SendBuf<D>>,
+    data: Option<super::Peeked<D>>,
+    cancel: Option<oneshot::Receiver<()>>,
+    done: bool,
+}
+struct Offer<D> {
+    frame: Frame<D>,
+    probe: Probe,
+    back: oneshot::Sender<Frame<D>>,
+}
+struct Claim<D> {
+    slot: std::sync::Arc<std::sync::Mutex<Option<Offer<D>>>>,
+    returned: oneshot::Receiver<Frame<D>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+fn advance<D: bytes::Buf>(ticket: Ticket<D>) {
+    let Some(slot) = ticket.upgrade() else { return };
+    let mut offer = {
+        let Ok(mut guard) = slot.try_lock() else { return };
+        let Some(offered) = guard.as_ref() else { return };
+        if offered.probe.h2.assigned.get().is_none() {
+            return;
+        }
+        guard.take().expect("one pending frame")
+    };
+    let p = &offer.probe;
+    let _ = p.tried.set(std::time::Instant::now());
+    p.remember_attempt();
+    let frame = &mut offer.frame;
+    let canceled = match frame.cancel.as_mut().map(|rx| rx.try_recv()) {
+        Some(Ok(Some(()))) => true,
+        Some(Err(_)) => {
+            frame.cancel = None;
+            false
+        }
+        _ => false,
+    };
+    if canceled {
+        frame.tx.send_reset(h2::Reason::CANCEL);
+        frame.done = true;
+    } else if let Some(data) = frame.data.as_ref() {
+        let eos = data.is_eos;
+        let result = frame.tx.try_ready_frame(eos, || {
+            let _ = p.submitted.set(std::time::Instant::now());
+            SendBuf::Traced(frame.data.take().expect("buffered frame").data, p.clone())
+        });
+        if let Some(result) = result {
+            frame.done = eos || result.is_err();
+            if result.is_ok() {
+                let _ = p.advanced.set(());
+            }
+        }
+    }
+    let _ = offer.back.send(offer.frame);
+}
+
 pin_project! {
     #[project = H2ClientFutureProject]
     pub enum H2ClientFuture<B, T, E>
@@ -385,6 +505,7 @@ pin_project! {
         Task {
             #[pin]
             task: ConnTask<T, B>,
+
         },
     }
 }
@@ -419,20 +540,23 @@ where
     fut: ResponseFuture,
     body_tx: SendStream<SendBuf<B::Data>>,
     body: B,
-    cb: Callback<Request<B>, Response<IncomingBody>>,
+    probe: Option<Probe>,
+    cb: Callback<Request<B>, ClientReply>,
 }
 
 impl<B: Body> Unpin for FutCtx<B> {}
 
 pub(crate) struct ClientTask<B, E, T>
 where
-    B: Body,
+    B: Body + 'static,
     E: Unpin,
 {
     ping: ping::Recorder,
     conn_drop_ref: ConnDropRef,
     conn_eof: ConnEof,
     executor: E,
+    submit: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    writer: std::sync::Arc<crate::ext::lock_lab::Writer>,
     h2_tx: SendRequest<SendBuf<B::Data>>,
     req_rx: ClientRx<B>,
     fut_ctx: Option<FutCtx<B>>,
@@ -465,6 +589,7 @@ pin_project! {
     {
         #[pin]
         pipe: PipeToSendStream<S>,
+        claim:Option<Claim<S::Data>>,
         #[pin]
         conn_drop_ref: Option<Sender<Infallible>>,
         #[pin]
@@ -483,6 +608,25 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> std::task::Poll<Self::Output> {
         let mut this = self.project();
 
+        if let Some(claim) = this.claim.as_mut() {
+            let owned = { claim.slot.lock().unwrap_or_else(|e| e.into_inner()).take() };
+            let mut frame = if let Some(offer) = owned {
+                offer.frame
+            } else {
+                match ready!(Pin::new(&mut claim.returned).poll(cx)) {
+                    Ok(frame) => frame,
+                    Err(_) => return Poll::Ready(()),
+                }
+            };
+            *this.claim = None;
+            if frame.done {
+                return Poll::Ready(());
+            }
+            let state = this.pipe.as_mut().project();
+            *state.body_tx = Some(frame.tx);
+            *state.buffered_data = frame.data.take();
+            *this.cancel_rx = frame.cancel.take();
+        }
         // Check if the client cancelled the request (e.g. dropped the
         // response future due to a timeout). If so, reset the h2 stream
         // so that a RST_STREAM is sent and flow-control capacity is freed.
@@ -536,6 +680,7 @@ where
         let send_stream = if !f.is_connect {
             if !f.eos {
                 let mut pipe = PipeToSendStream::new(f.body, f.body_tx);
+                pipe.probe = f.probe.clone();
 
                 // eagerly see if the body pipe is ready and
                 // can thus skip allocating in the executor
@@ -548,15 +693,47 @@ where
                         // still sending...
                         let ping = ping.clone();
 
+                        if let Some(p) = &f.probe {
+                            let _ = p.pipe_pending.set(());
+                        }
+                        let mut cancel_rx = Some(cancel_rx);
+                        let mut claim = None;
+                        if let (Some(p), Some(queue)) = (&f.probe, self.submit.as_ref()) {
+                            if pipe.buffered_data.is_some() && p.capacity_blocked.get().is_some() && p.submitted.get().is_none() {
+                                if let Ok(slot_permit) = queue.clone().try_acquire_owned() {
+                                    let (back, returned) = oneshot::channel();
+                                    let frame = Frame {
+                                        tx: pipe.body_tx.take().expect("active pipe"),
+                                        data: pipe.buffered_data.take(),
+                                        cancel: cancel_rx.take(),
+                                        done: false,
+                                    };
+                                    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(Offer {
+                                        frame,
+                                        probe: p.clone(),
+                                        back,
+                                    })));
+                                    let _ = p.offered.set(());
+                                    let ticket = std::sync::Arc::downgrade(&slot);
+                                    p.h2.arm(move || advance(ticket));
+                                    claim = Some(Claim {
+                                        slot,
+                                        returned,
+                                        _permit: slot_permit,
+                                    });
+                                } else {
+                                    let _ = p.rejected.set(());
+                                }
+                            }
+                        }
                         let pipe = PipeMap {
                             pipe,
+                            claim,
                             conn_drop_ref: Some(conn_drop_ref),
                             ping: Some(ping),
-                            cancel_rx: Some(cancel_rx),
+                            cancel_rx,
                         };
-                        // Clear send task
-                        self.executor
-                            .execute_h2_future(H2ClientFuture::Pipe { pipe });
+                        self.executor.execute_h2_future(H2ClientFuture::Pipe { pipe });
                     }
                 }
             }
@@ -566,19 +743,34 @@ where
             Some(f.body_tx)
         };
 
-        self.executor.execute_h2_future(H2ClientFuture::Send {
-            send_when: SendWhen {
-                when: ResponseFutMap {
-                    fut: f.fut,
-                    is_head: f.is_head,
-                    ping: Some(ping),
-                    send_stream: Some(send_stream),
-                    exec: self.executor.clone(),
-                    cancel_tx: Some(cancel_tx),
-                },
-                call_back: Some(f.cb),
+        if let Some(ref p) = f.probe {
+            static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let direct = *DIRECT.get_or_init(|| std::env::var("RUSTFS_LAB_LOCK_DIRECT").as_deref() == Ok("true"));
+            let _ = p.direct.set(direct);
+            if direct {
+                f.cb.send(Ok(ClientReply::Direct(Box::new(Direct {
+                    response: f.fut,
+                    ping,
+                    cancel: CancelPipe(Some(cancel_tx)),
+                    probe: p.clone(),
+                }))));
+                return;
+            }
+        }
+        let send_when = SendWhen {
+            when: ResponseFutMap {
+                signal: None,
+                probe: f.probe,
+                fut: f.fut,
+                is_head: f.is_head,
+                ping: Some(ping),
+                send_stream: Some(send_stream),
+                exec: self.executor.clone(),
+                cancel_tx: Some(cancel_tx),
             },
-        });
+            call_back: Some(f.cb),
+        };
+        self.executor.execute_h2_future(H2ClientFuture::Send { send_when });
     }
 }
 
@@ -590,6 +782,8 @@ pin_project! {
     {
         #[pin]
         fut: ResponseFuture,
+        signal:Option<std::sync::Arc<crate::ext::lock_lab::Signal>>,
+        probe: Option<Probe>,
         is_head: bool,
         ping: Option<Recorder>,
         #[pin]
@@ -617,8 +811,26 @@ where
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.as_mut().project();
-
-        let result = ready!(this.fut.poll(cx));
+        let response_enter = std::time::Instant::now();
+        let result = if let Some(p) = this.probe.as_ref() {
+            p.reply_polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (r, wake) = crate::ext::lock_lab::observed(this.signal, this.fut, cx, false, false);
+            let ready = ready!(r);
+            let _ = p.recv.set(wake);
+            ready
+        } else {
+            ready!(this.fut.poll(cx))
+        };
+        if let Some(p) = this.probe {
+            if let Some(m) = h2::ext::worker() {
+                let _ = p.consumer.set(m);
+            }
+            if let Some(t) = this.signal.as_ref().and_then(|s| s.delivery()) {
+                let _ = p.handoff.set(t);
+            }
+            let _ = p.response_enter.set(response_enter);
+            let _ = p.response.set(std::time::Instant::now());
+        }
 
         let ping = this.ping.take().expect("Future polled twice");
         let send_stream = this.send_stream.take().expect("Future polled twice");
@@ -639,10 +851,7 @@ where
                         warn!("h2 connect response with non-zero body not supported");
 
                         send_stream.send_reset(h2::Reason::INTERNAL_ERROR);
-                        return Poll::Ready(Err((
-                            crate::Error::new_h2(h2::Reason::INTERNAL_ERROR.into()),
-                            None::<Request<B>>,
-                        )));
+                        return Poll::Ready(Err((crate::Error::new_h2(h2::Reason::INTERNAL_ERROR.into()), None::<Request<B>>)));
                     }
                     let (parts, recv_stream) = res.into_parts();
                     let mut res = Response::from_parts(parts, IncomingBody::empty());
@@ -765,10 +974,7 @@ where
                     let is_head = req.method() == Method::HEAD;
                     let eos = body.is_end_stream();
 
-                    if is_connect
-                        && headers::content_length_parse_all(req.headers())
-                            .map_or(false, |len| len != 0)
-                    {
+                    if is_connect && headers::content_length_parse_all(req.headers()).map_or(false, |len| len != 0) {
                         debug!("h2 connect request with non-zero body not supported");
                         cb.send(Err(TrySendError {
                             error: crate::Error::new_user_invalid_connect(),
@@ -781,6 +987,20 @@ where
                         req.extensions_mut().insert(protocol.into_inner());
                     }
 
+                    let probe = if !is_connect
+                        && !is_head
+                        && !eos
+                        && req.method() == Method::POST
+                        && req.uri().path().ends_with("/node_service.NodeService/Lock")
+                    {
+                        req.extensions_mut().remove::<Probe>()
+                    } else {
+                        None
+                    };
+                    if let Some(p) = &probe {
+                        req.extensions_mut().insert(p.h2.clone());
+                        let _ = p.queued.set(std::time::Instant::now());
+                    }
                     let (fut, body_tx) = match self.h2_tx.send_request(req, !is_connect && eos) {
                         Ok(ok) => ok,
                         Err(err) => {
@@ -793,7 +1013,11 @@ where
                         }
                     };
 
+                    if let Some(p) = &probe {
+                        self.writer.track(body_tx.stream_id().as_u32(), p);
+                    }
                     let f = FutCtx {
+                        probe,
                         is_connect,
                         is_head,
                         eos,

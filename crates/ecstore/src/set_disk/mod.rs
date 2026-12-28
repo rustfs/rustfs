@@ -6078,6 +6078,7 @@ impl SetDisks {
         // Preserve the caller's original request deadline across both the local
         // per-object initiator wait queue and the subsequent distributed quorum attempt.
         let deadline = tokio::time::Instant::now() + acquire_timeout;
+        rustfs_io_metrics::put_path::detail(rustfs_io_metrics::put_path::Detail::LocalStart);
         let (local_guard, local_contended, local_wait) = self
             .commit_lock_wait_queue
             .acquire(ns_lock.resource().clone(), op, acquire_timeout, deadline)
@@ -6089,6 +6090,7 @@ impl SetDisks {
             return Err(rustfs_lock::error::LockError::timeout(ns_lock.resource().to_string(), acquire_timeout));
         }
 
+        rustfs_io_metrics::put_path::detail(rustfs_io_metrics::put_path::Detail::LocalEnd);
         match ns_lock.get_write_lock_with_contended_hint(remaining, local_contended).await {
             Ok(guard) => Ok((guard, Some(local_guard), local_contended, local_wait)),
             Err(err) => {
@@ -6203,6 +6205,9 @@ impl SetDisks {
         let diag_enabled = is_object_lock_diag_enabled();
         let ns_lock = self.object_write_namespace_lock(op, bucket, object).await?;
         let acquire_start = Instant::now();
+        if op == "put_object_commit" {
+            rustfs_io_metrics::put_path::detail(rustfs_io_metrics::put_path::Detail::LockStart);
+        }
         let mut acquire_timeout = get_put_object_commit_lock_acquire_timeout(op);
         let dist_erasure = self.ctx.is_dist_erasure().await;
         if op == "put_object_commit"
@@ -6241,8 +6246,13 @@ impl SetDisks {
             };
             result.map(|guard| (guard, None, false, Duration::ZERO))
         };
-        self.finish_write_lock_diag(op, bucket, object, &ns_lock, diag_enabled, acquire_start, attempt, result)
-            .map(|guard| guard.with_local_writer_gate(local_writer_gate))
+        let result = self
+            .finish_write_lock_diag(op, bucket, object, &ns_lock, diag_enabled, acquire_start, attempt, result)
+            .map(|guard| guard.with_local_writer_gate(local_writer_gate));
+        if op == "put_object_commit" {
+            rustfs_io_metrics::put_path::detail(rustfs_io_metrics::put_path::Detail::LockReturn);
+        }
+        result
     }
 
     #[cfg(any(test, feature = "test-util"))]

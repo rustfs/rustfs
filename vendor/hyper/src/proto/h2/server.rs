@@ -89,6 +89,7 @@ pin_project! {
         exec: E,
         timer: Time,
         service: S,
+        writer:std::sync::Arc<crate::ext::lock_lab::Writer>,
         state: State<T, B>,
         date_header: bool,
         close_pending: bool
@@ -113,6 +114,7 @@ where
     B: Body,
 {
     ping: Option<(ping::Recorder, ping::Ponger)>,
+    writer: std::sync::Arc<crate::ext::lock_lab::Writer>,
     conn: Connection<Compat<T>, SendBuf<B::Data>>,
     closing: Option<crate::Error>,
     date_header: bool,
@@ -126,13 +128,7 @@ where
     B: Body + 'static,
     E: Http2ServerConnExec<S::Future, B>,
 {
-    pub(crate) fn new(
-        io: T,
-        service: S,
-        config: &Config,
-        exec: E,
-        timer: Time,
-    ) -> Server<T, S, B, E> {
+    pub(crate) fn new(io: T, service: S, config: &Config, exec: E, timer: Time) -> Server<T, S, B, E> {
         let mut builder = h2::server::Builder::default();
         builder
             .initial_window_size(config.initial_stream_window_size)
@@ -153,7 +149,10 @@ where
         if config.enable_connect_protocol {
             builder.enable_connect_protocol();
         }
-        let handshake = builder.handshake(Compat::new(io));
+        let writer = crate::ext::lock_lab::Writer::server();
+        let mut io = Compat::new(io);
+        io.1 = Some(writer.clone());
+        let handshake = builder.handshake(io);
 
         let bdp = if config.adaptive_window {
             Some(config.initial_stream_window_size)
@@ -171,6 +170,7 @@ where
         };
 
         Server {
+            writer,
             exec,
             timer,
             state: State::Handshaking {
@@ -186,10 +186,7 @@ where
     pub(crate) fn graceful_shutdown(&mut self) {
         trace!("graceful_shutdown");
         match &mut self.state {
-            State::Handshaking {
-                ping_config: _,
-                hs: _,
-            } => {
+            State::Handshaking { ping_config: _, hs: _ } => {
                 self.close_pending = true;
             }
             State::Serving(srv) => {
@@ -224,6 +221,7 @@ where
                         None
                     };
                     State::Serving(Serving {
+                        writer: me.writer.clone(),
                         ping,
                         conn,
                         closing: None,
@@ -249,40 +247,48 @@ where
     T: Read + Write + Unpin,
     B: Body + 'static,
 {
-    fn poll_server<S, E>(
-        &mut self,
-        cx: &mut Context<'_>,
-        service: &mut S,
-        exec: &mut E,
-    ) -> Poll<crate::Result<()>>
+    fn poll_server<S, E>(&mut self, cx: &mut Context<'_>, service: &mut S, exec: &mut E) -> Poll<crate::Result<()>>
     where
         S: HttpService<IncomingBody, ResBody = B>,
         S::Error: Into<Box<dyn StdError + Send + Sync>>,
         E: Http2ServerConnExec<S::Future, B>,
     {
         if self.closing.is_none() {
+            let mut deferred = None;
             loop {
                 self.poll_ping(cx);
 
-                match ready!(self.conn.poll_accept(cx)) {
+                // One immediate read opportunity, never wait for another stream.
+                let next = self.conn.poll_accept(cx);
+                if let Some(fut) = deferred.take() {
+                    exec.execute_h2stream(fut);
+                }
+                match ready!(next) {
                     Some(Ok((req, mut respond))) => {
                         trace!("incoming request");
                         let content_length = headers::content_length_parse_all(req.headers());
-                        let ping = self
-                            .ping
-                            .as_ref()
-                            .map_or_else(ping::disabled, |ping| ping.0.clone());
+                        let ping = self.ping.as_ref().map_or_else(ping::disabled, |ping| ping.0.clone());
 
                         // Record the headers received
                         ping.record_non_data();
 
+                        let read = (req.method() == Method::POST && req.uri().path().ends_with("/node_service.NodeService/Lock"))
+                            .then(|| std::sync::Arc::new(crate::ext::lock_lab::LockRead::new()));
+                        let lookahead = read.as_ref().is_some_and(|r| r.lookahead);
                         let is_connect = req.method() == Method::CONNECT;
                         let (mut parts, stream) = req.into_parts();
+                        let reply_probe = read.as_ref().map(|r| {
+                            self.writer.track(stream.stream_id().as_u32(), &r.reply);
+                            r.reply.clone()
+                        });
                         let mut expect_continue = None;
                         let (mut req, connect_parts) = if !is_connect {
-                            let wants_continue = headers::expect_last_continue(&parts.headers)
-                                && !stream.is_end_stream();
+                            let wants_continue = headers::expect_last_continue(&parts.headers) && !stream.is_end_stream();
                             let mut body = IncomingBody::h2(stream, content_length.into(), ping);
+                            if let Some(r) = read {
+                                parts.extensions.insert(r.clone());
+                                body.track_lock(r);
+                            }
                             if wants_continue {
                                 let (tx, rx) = oneshot::channel();
                                 body = body.with_expect_continue(tx);
@@ -312,7 +318,7 @@ where
                             req.extensions_mut().insert(Protocol::from_inner(protocol));
                         }
 
-                        let fut = H2Stream::new(
+                        let mut fut = H2Stream::new(
                             service.call(req),
                             connect_parts,
                             expect_continue,
@@ -321,7 +327,12 @@ where
                             exec.clone(),
                         );
 
-                        exec.execute_h2stream(fut);
+                        fut.reply_probe = reply_probe;
+                        if lookahead {
+                            deferred = Some(fut);
+                        } else {
+                            exec.execute_h2stream(fut);
+                        }
                     }
                     Some(Err(e)) => {
                         return Poll::Ready(Err(crate::Error::new_h2(e)));
@@ -339,10 +350,7 @@ where
             }
         }
 
-        debug_assert!(
-            self.closing.is_some(),
-            "poll_server broke loop without closing"
-        );
+        debug_assert!(self.closing.is_some(), "poll_server broke loop without closing");
 
         ready!(self.conn.poll_closed(cx).map_err(crate::Error::new_h2))?;
 
@@ -372,6 +380,7 @@ pin_project! {
     where
         B: Body,
     {
+        reply_probe:Option<std::sync::Arc<crate::ext::lock_lab::LockIo>>,
         reply: SendResponse<SendBuf<B::Data>>,
         #[pin]
         state: H2StreamState<F, B>,
@@ -418,6 +427,7 @@ where
         exec: E,
     ) -> H2Stream<F, B, E> {
         H2Stream {
+            reply_probe: None,
             reply: respond,
             state: H2StreamState::Service {
                 fut,
@@ -466,9 +476,7 @@ where
                         Poll::Pending => {
                             // Response is not yet ready, so we want to check if the client has sent a
                             // RST_STREAM frame which would cancel the current request.
-                            if let Poll::Ready(reason) =
-                                me.reply.poll_reset(cx).map_err(crate::Error::new_h2)?
-                            {
+                            if let Poll::Ready(reason) = me.reply.poll_reset(cx).map_err(crate::Error::new_h2)? {
                                 debug!("stream received RST_STREAM: {:?}", reason);
                                 return Poll::Ready(Err(crate::Error::new_h2(reason.into())));
                             }
@@ -501,12 +509,12 @@ where
                         }
                     };
 
+                    if let Some(p) = me.reply_probe.as_ref() {
+                        let _ = p.response.set(std::time::Instant::now());
+                    }
                     let (head, body) = res.into_parts();
                     let mut res = ::http::Response::from_parts(head, ());
-                    super::strip_connection_headers(
-                        res.headers_mut(),
-                        super::MessageKind::Response,
-                    );
+                    super::strip_connection_headers(res.headers_mut(), super::MessageKind::Response);
 
                     // set Date header if it isn't already set if instructed
                     if *me.date_header {
@@ -517,29 +525,18 @@ where
 
                     if let Some(connect_parts) = connect_parts.take() {
                         if res.status().is_success() {
-                            if headers::content_length_parse_all(res.headers())
-                                .map_or(false, |len| len != 0)
-                            {
+                            if headers::content_length_parse_all(res.headers()).map_or(false, |len| len != 0) {
                                 warn!("h2 successful response to CONNECT request with body not supported");
                                 me.reply.send_reset(h2::Reason::INTERNAL_ERROR);
                                 return Poll::Ready(Err(crate::Error::new_user_header()));
                             }
-                            if res
-                                .headers_mut()
-                                .remove(::http::header::CONTENT_LENGTH)
-                                .is_some()
-                            {
+                            if res.headers_mut().remove(::http::header::CONTENT_LENGTH).is_some() {
                                 warn!("successful response to CONNECT request disallows content-length header");
                             }
                             let send_stream = reply!(me, res, false);
-                            let (h2_up, up_task) = super::upgrade::pair(
-                                send_stream,
-                                connect_parts.recv_stream,
-                                connect_parts.ping,
-                            );
-                            connect_parts
-                                .pending
-                                .fulfill(Upgraded::new(h2_up, Bytes::new()));
+                            let (h2_up, up_task) =
+                                super::upgrade::pair(send_stream, connect_parts.recv_stream, connect_parts.ping);
+                            connect_parts.pending.fulfill(Upgraded::new(h2_up, Bytes::new()));
                             self.exec.execute_upgrade(up_task);
                             return Poll::Ready(Ok(()));
                         }
@@ -553,7 +550,11 @@ where
 
                         let body_tx = reply!(me, res, false);
                         H2StreamState::Body {
-                            pipe: PipeToSendStream::new(body, body_tx),
+                            pipe: {
+                                let mut pipe = PipeToSendStream::new(body, body_tx);
+                                pipe.probe = me.reply_probe.take();
+                                pipe
+                            },
                         }
                     } else {
                         reply!(me, res, true);

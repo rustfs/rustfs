@@ -91,6 +91,14 @@ fn init_get_stage_local_summary_runtime(ctx: CancellationToken) {
             tokio::select! {
                 _ = ctx.cancelled() => break,
                 _ = interval.tick() => {
+                    let replies=hyper::ext::lock_lab::drain_replies();
+                    if !replies.is_empty() && let Ok(mut out)=tokio::fs::OpenOptions::new().create(true).append(true).open(format!("{summary_file}.replies")).await {
+                        let _=out.write_all(replies.as_bytes()).await;
+                    }
+                    let path_rows=rustfs_io_metrics::put_path::drain();
+                    if !path_rows.is_empty() && let Ok(mut out)=tokio::fs::OpenOptions::new().create(true).append(true).open(format!("{summary_file}.put")).await {
+                        let _=out.write_all(path_rows.as_bytes()).await;
+                    }
                     let rows = rustfs_io_metrics::take_get_stage_local_summary_with_max();
                     let rename = rustfs_io_metrics::snapshot_ecstore_rename_diagnostics();
                     if rows.is_empty() && rename.is_empty() {

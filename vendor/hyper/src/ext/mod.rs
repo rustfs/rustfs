@@ -37,10 +37,7 @@
 
 #[cfg(all(any(feature = "client", feature = "server"), feature = "http1"))]
 use bytes::Bytes;
-#[cfg(any(
-    all(any(feature = "client", feature = "server"), feature = "http1"),
-    feature = "ffi"
-))]
+#[cfg(any(all(any(feature = "client", feature = "server"), feature = "http1"), feature = "ffi"))]
 use http::header::HeaderName;
 #[cfg(all(any(feature = "client", feature = "server"), feature = "http1"))]
 use http::header::{HeaderMap, IntoHeaderName, ValueIter};
@@ -165,10 +162,7 @@ impl HeaderCaseMap {
     /// Returns a view of all spellings associated with that header name,
     /// in the order they were found.
     #[cfg(feature = "client")]
-    pub(crate) fn get_all<'hdr>(
-        &'hdr self,
-        name: &HeaderName,
-    ) -> impl Iterator<Item = impl AsRef<[u8]> + 'hdr> + 'hdr {
+    pub(crate) fn get_all<'hdr>(&'hdr self, name: &HeaderName) -> impl Iterator<Item = impl AsRef<[u8]> + 'hdr> + 'hdr {
         self.get_all_internal(name)
     }
 
@@ -261,3 +255,6 @@ impl OriginalHeaderOrder {
         self.entry_order.iter()
     }
 }
+
+#[doc(hidden)]
+pub mod lock_lab;

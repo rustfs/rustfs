@@ -5,11 +5,11 @@ use std::task::{Context, Poll};
 ///
 /// This is currently used by `h2`, and by hyper internal unit tests.
 #[derive(Debug)]
-pub(crate) struct Compat<T>(pub(crate) T);
+pub(crate) struct Compat<T>(pub(crate) T, pub(crate) Option<std::sync::Arc<crate::ext::lock_lab::Writer>>);
 
 impl<T> Compat<T> {
     pub(crate) fn new(io: T) -> Self {
-        Compat(io)
+        Compat(io, None)
     }
 
     fn p(self: Pin<&mut Self>) -> Pin<&mut T> {
@@ -68,22 +68,26 @@ impl<T> tokio::io::AsyncWrite for Compat<T>
 where
     T: crate::rt::Write,
 {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<Result<usize, std::io::Error>> {
-        crate::rt::Write::poll_write(self.p(), cx, buf)
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<Result<usize, std::io::Error>> {
+        let mut this = self;
+        let start = std::time::Instant::now();
+        let r = crate::rt::Write::poll_write(this.as_mut().p(), cx, buf);
+        if r.is_pending() {
+            if let Some(w) = &this.1 {
+                w.pending(start, buf.len());
+            }
+        }
+        if let (Some(w), Poll::Ready(Ok(n))) = (&this.1, &r) {
+            w.accepted(&buf[..*n], start, std::time::Instant::now());
+        }
+        r
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), std::io::Error>> {
         crate::rt::Write::poll_flush(self.p(), cx)
     }
 
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), std::io::Error>> {
         crate::rt::Write::poll_shutdown(self.p(), cx)
     }
 
@@ -96,7 +100,27 @@ where
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<Result<usize, std::io::Error>> {
-        crate::rt::Write::poll_write_vectored(self.p(), cx, bufs)
+        let mut this = self;
+        let start = std::time::Instant::now();
+        let r = crate::rt::Write::poll_write_vectored(this.as_mut().p(), cx, bufs);
+        if r.is_pending() {
+            if let Some(w) = &this.1 {
+                w.pending(start, bufs.iter().map(|v| v.len()).sum());
+            }
+        }
+        if let (Some(w), Poll::Ready(Ok(n))) = (&this.1, &r) {
+            let at = std::time::Instant::now();
+            let mut left = *n;
+            for part in bufs {
+                if left == 0 {
+                    break;
+                }
+                let n = left.min(part.len());
+                w.accepted(&part[..n], start, at);
+                left -= n;
+            }
+        }
+        r
     }
 }
 
@@ -130,11 +154,7 @@ impl<T> crate::rt::Write for Compat<T>
 where
     T: tokio::io::AsyncWrite,
 {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<Result<usize, std::io::Error>> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<Result<usize, std::io::Error>> {
         tokio::io::AsyncWrite::poll_write(self.p(), cx, buf)
     }
 
@@ -142,10 +162,7 @@ where
         tokio::io::AsyncWrite::poll_flush(self.p(), cx)
     }
 
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), std::io::Error>> {
         tokio::io::AsyncWrite::poll_shutdown(self.p(), cx)
     }
 

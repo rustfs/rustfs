@@ -81,9 +81,18 @@ where
     /// as a REST request
     fn call(&mut self, req: Request<Incoming>) -> Self::Future {
         if is_grpc_request(&req) {
+            let mut req = req;
+            let lock_poll = req.uri().path().ends_with("/Lock").then(|| {
+                use rustfs_io_metrics::put_path::{LockArrival, LockPoll, wall_ns};
+                let probe = std::sync::Arc::new(LockPoll::default());
+                req.extensions_mut()
+                    .insert(LockArrival(Instant::now(), wall_ns(), probe.clone()));
+                probe
+            });
             let observe_rename_data = rustfs_io_metrics::put_stage_metrics_enabled() && rename_data_grpc_stage(req.uri().path());
             HybridFuture::Grpc {
                 grpc_future: self.grpc.call(req),
+                lock_poll,
                 observe_rename_data,
                 service_future_started: observe_rename_data.then(Instant::now),
             }
@@ -201,6 +210,7 @@ pin_project! {
         Grpc {
             #[pin]
             grpc_future: GrpcFuture,
+            lock_poll: Option<std::sync::Arc<rustfs_io_metrics::put_path::LockPoll>>,
             observe_rename_data: bool,
             service_future_started: Option<Instant>,
         },
@@ -227,7 +237,12 @@ where
                 grpc_future,
                 observe_rename_data,
                 service_future_started,
-            } => match grpc_future.poll(cx) {
+                lock_poll,
+            } => match if let Some(p) = lock_poll {
+                p.poll(grpc_future, cx)
+            } else {
+                grpc_future.poll(cx)
+            } {
                 Poll::Ready(Ok(res)) => {
                     if *observe_rename_data {
                         rustfs_io_metrics::record_put_object_stage_duration_from(

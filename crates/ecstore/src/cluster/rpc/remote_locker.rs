@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::cluster::rpc::client::{
-    AuthenticatedChannel, BatchLockRpcDeadline, TonicInterceptor, gen_tonic_signature_interceptor, node_service_time_out_client,
+    AuthenticatedChannel, BatchLockRpcDeadline, TonicInterceptor, gen_tonic_signature_interceptor, lab_lock_client,
 };
 use crate::cluster::rpc::set_tonic_rolling_mutation_body_digest;
 use async_trait::async_trait;
@@ -619,7 +619,7 @@ impl RemoteClient {
         // Unlock and late-release cleanup RPCs intentionally bypass `internode_offline_bypass_reason`
         // so that as soon as a partitioned or paused peer becomes reachable again, pending lock
         // releases clear immediately instead of waiting for `remote_disk`'s periodic health monitor.
-        node_service_time_out_client(&self.addr, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
+        lab_lock_client(&self.addr, TonicInterceptor::Signature(gen_tonic_signature_interceptor()))
             .await
             .map_err(|err| LockError::internal(format!("can not get client, err: {err}")))
     }
@@ -1995,6 +1995,8 @@ impl RemoteClient {
     }
 
     async fn acquire_lock_once(&self, request: &LockRequest) -> Result<AcquireLockAttempt> {
+        let began = std::time::Instant::now();
+        rustfs_io_metrics::put_path::rpc_started();
         let Some(admission) = self.admit_lock_request_guard("lock") else {
             return Ok(AcquireLockAttempt::BreakerOpen);
         };
@@ -2016,6 +2018,7 @@ impl RemoteClient {
                 return Ok(AcquireLockAttempt::RpcErr(err));
             }
         };
+        let ready = std::time::Instant::now();
         let resource_summary = request.resource.to_string();
         let args = serde_json::to_string(&bounded_request)
             .map_err(|err| LockError::internal(format!("Failed to serialize request: {err}")))?;
@@ -2024,17 +2027,83 @@ impl RemoteClient {
         attach_lock_mutation_body_digest(&mut req)?;
         let (late, late_failure, rpc_failed) = self.late_release_hooks(request.lock_id.clone());
 
+        let io = std::sync::Arc::new(hyper::ext::lock_lab::LockIo::default());
+        req.extensions_mut().insert(io.clone());
+        let submit = std::time::Instant::now();
         match self
             .execute_rpc(
                 "lock",
                 &resource_summary,
                 rpc_timeout,
-                async move { client.lock(req).await },
+                async move {
+                    let send = std::time::Instant::now();
+                    let t0 = rustfs_io_metrics::put_path::wall_ns();
+                    let poll = rustfs_io_metrics::put_path::LockPoll::default();
+                    let mut call = std::pin::pin!(client.lock(req));
+                    let mut resp = std::future::poll_fn(|cx| poll.poll(call.as_mut(), cx)).await?;
+                    let t3 = rustfs_io_metrics::put_path::wall_ns();
+                    let received = std::time::Instant::now();
+                    resp.extensions_mut().insert((send, received, t0, t3, poll.sample(send)));
+                    Ok(resp)
+                },
                 RpcCleanup::new(late, late_failure, Some(admission)).with_rpc_failed_without_response(rpc_failed),
             )
             .await
         {
-            Ok(resp) => Ok(AcquireLockAttempt::Success(resp.into_inner())),
+            Ok(resp) => {
+                let resumed = std::time::Instant::now();
+                if let Some(&(send, received, t0, t3, poll)) =
+                    resp.extensions()
+                        .get::<(std::time::Instant, std::time::Instant, u64, u64, [u64; 3])>()
+                    && let Some(raw) = resp.metadata().get("x-rustfs-lab-lock-ns").and_then(|v| v.to_str().ok())
+                {
+                    let mut fields = raw.split(',').map(|s| s.parse::<u64>().ok());
+                    if let [
+                        Some(t1),
+                        Some(t2),
+                        Some(queue),
+                        Some(validate),
+                        Some(grant),
+                        Some(build),
+                        Some(first),
+                        Some(parked),
+                        Some(wake),
+                        Some(accept),
+                        Some(before),
+                        Some(read),
+                        Some(decode),
+                        Some(lookahead),
+                        Some(reply_id),
+                    ] = std::array::from_fn(|_| fields.next().flatten())
+                    {
+                        let bias = 10_000_000_000u64;
+                        rustfs_io_metrics::put_path::record_rpc(
+                            [began, ready, submit, send, received, resumed],
+                            [queue, validate, grant, build, first, parked, wake],
+                            [
+                                t1.saturating_add(bias).saturating_sub(t0),
+                                t3.saturating_add(bias).saturating_sub(t2),
+                            ],
+                            poll,
+                        );
+                        if let (Some(&queued), Some(&pulled), Some(&written), Some(&response), Some(&direct)) =
+                            (io.queued.get(), io.pulled.get(), io.written.get(), io.response.get(), io.direct.get())
+                        {
+                            rustfs_io_metrics::put_path::transport(
+                                [queued, pulled, written, response],
+                                [accept, before, read, decode, lookahead],
+                                direct,
+                            );
+                            rustfs_io_metrics::put_path::driver(io.driver(), reply_id);
+                            rustfs_io_metrics::put_path::scheduling(io.scheduling());
+                            rustfs_io_metrics::put_path::coordination(io.coordination());
+                            rustfs_io_metrics::put_path::competition(io.competition());
+                            rustfs_io_metrics::put_path::delivery(io.delivery());
+                        }
+                    }
+                }
+                Ok(AcquireLockAttempt::Success(resp.into_inner()))
+            }
             Err(err) => Ok(AcquireLockAttempt::RpcErr(err)),
         }
     }

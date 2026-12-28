@@ -81,6 +81,20 @@ pub async fn node_service_time_out_client(
     node_service_time_out_client_for_class(addr, interceptor, ChannelClass::Control).await
 }
 
+pub(super) async fn lab_lock_client(
+    addr: &str,
+    interceptor: TonicInterceptor,
+) -> Result<NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>, Box<dyn Error>> {
+    static ISO: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| rustfs_utils::get_env_bool("RUSTFS_LAB_LOCK_ISOLATED", false));
+    if !*ISO {
+        return node_service_time_out_client(addr, interceptor).await;
+    }
+    refresh_revoked_peer_replay_capability(addr).await;
+    let interceptor = interceptor.with_rpc_audience(addr)?;
+    Ok(node_client_on_channel(rustfs_protos::lab_lock_channel(addr).await?, interceptor))
+}
+
 pub(crate) async fn scanner_control_time_out_client(
     addr: &str,
     interceptor: TonicInterceptor,
@@ -207,12 +221,24 @@ pub(super) async fn rename_stream_client(
 )> {
     refresh_revoked_peer_replay_capability(addr).await;
     let interceptor = TonicInterceptor::Signature(gen_tonic_signature_interceptor()).with_rpc_audience(addr)?;
-    let channel = get_internode_channel_for_class(addr, rustfs_protos::rename_stream_channel_class())
+    let class = if rustfs_utils::get_env_bool("RUSTFS_LAB_RENAME_CONTROL", false) {
+        ChannelClass::Control
+    } else {
+        rustfs_protos::rename_stream_channel_class()
+    };
+    let channel = get_internode_channel_for_class(addr, class)
         .await
         .map_err(|err| DiskErrorType::RemoteClientUnavailable(err.to_string()))?;
     let state = channel.connection_state().ok_or(DiskErrorType::UnsupportedDisk)?;
     let (channel, interceptor) = authenticated_channel(channel, interceptor);
     let limit = rustfs_protos::RENAME_STREAM_LIMIT.min(rustfs_protos::internode_rpc_max_message_size());
+    if rustfs_io_metrics::put_stage_metrics_enabled() {
+        let label = match class {
+            ChannelClass::Control => "set_disk_rename_stream_control_selected",
+            ChannelClass::Bulk => "set_disk_rename_stream_bulk_selected",
+        };
+        rustfs_io_metrics::record_put_object_stage_duration(label, 0.0);
+    }
     let client =
         rustfs_protos::proto_gen::node_service::rename_stream_service_client::RenameStreamServiceClient::with_interceptor(
             channel,
@@ -575,7 +601,13 @@ where
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         match self.project() {
-            ConnectionGenerationFutureProj::Inner { future } => future.poll(context).map_err(Into::into),
+            ConnectionGenerationFutureProj::Inner { future } => {
+                let result = future.poll(context).map_err(Into::into);
+                if result.is_ready() {
+                    rustfs_io_metrics::put_path::rpc_headers();
+                }
+                result
+            }
             ConnectionGenerationFutureProj::Rejected { future } => future.poll(context),
         }
     }
@@ -608,6 +640,9 @@ where
     }
 
     fn call(&mut self, mut request: HttpRequest<tonic::body::Body>) -> Self::Future {
+        if request.uri().path().ends_with("/Lock") {
+            rustfs_io_metrics::put_path::rpc_dispatch();
+        }
         let Some(guard) = request.extensions().get::<ConnectionGenerationGuard>().cloned() else {
             return ConnectionGenerationFuture::Inner {
                 future: self.inner.call(request),
