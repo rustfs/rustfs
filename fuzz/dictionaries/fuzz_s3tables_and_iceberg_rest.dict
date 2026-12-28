@@ -1,0 +1,13 @@
+# libFuzzer dictionary for fuzz_s3tables_and_iceberg_rest
+"namespace"
+"properties"
+"requirements"
+"updates"
+"idempotency-key"
+"assert-table-uuid"
+"set-properties"
+"s3.secret-access-key"
+"pageToken="
+"%1F"
+"arn:aws:s3tables:us-east-1::bucket/"
+"x-iceberg-access-delegation"

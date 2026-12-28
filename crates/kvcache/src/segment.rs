@@ -19,7 +19,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::aligned::{AlignedBuf, BLOCK_SIZE, round_up};
+use crate::aligned::{AlignedBuf, BLOCK_SIZE, checked_round_up};
 use crate::capacity::AllocationReservation;
 use crate::error::{KvError, KvResult};
 use crate::format::{
@@ -147,11 +147,30 @@ impl SegmentFile {
     /// `value_crc`. Returns a block-aligned buffer whose first `value_len`
     /// bytes are the value.
     pub fn read_value(&self, offset: u64, value_len: u64, value_crc: u32) -> KvResult<AlignedBuf> {
-        let mut buf = AlignedBuf::zeroed(usize::try_from(value_len).map_err(|_| KvError::Corrupt("value length".into()))?);
-        if value_len > 0 {
-            read_exact_at(&self.file, &mut buf, offset + BLOCK)?;
+        if !offset.is_multiple_of(BLOCK) {
+            return Err(KvError::Corrupt("entry offset alignment".into()));
         }
-        if crc32c(&buf[..value_len as usize]) != value_crc {
+        let value_offset = offset
+            .checked_add(BLOCK)
+            .ok_or_else(|| KvError::Corrupt("entry offset overflow".into()))?;
+        let len = usize::try_from(value_len).map_err(|_| KvError::Corrupt("value length".into()))?;
+        let aligned_value_bytes = if len == 0 {
+            0
+        } else {
+            checked_round_up(len).ok_or_else(|| KvError::Corrupt("value length overflow".into()))? as u64
+        };
+        let end_offset = value_offset
+            .checked_add(aligned_value_bytes)
+            .ok_or_else(|| KvError::Corrupt("entry end offset overflow".into()))?;
+        let file_len = self.file.metadata()?.len();
+        if end_offset > file_len {
+            return Err(KvError::Corrupt("entry exceeds segment length".into()));
+        }
+        let mut buf = AlignedBuf::try_zeroed(len).ok_or_else(|| KvError::Corrupt("value buffer allocation".into()))?;
+        if len > 0 {
+            read_exact_at(&self.file, &mut buf, value_offset)?;
+        }
+        if crc32c(&buf[..len]) != value_crc {
             return Err(KvError::ChecksumMismatch);
         }
         Ok(buf)
@@ -255,14 +274,30 @@ impl SegmentWriter {
     /// Whether an entry with this key and value length still fits, leaving
     /// room for the footer and the trailer.
     pub fn fits(&self, key: &str, value_len: u64) -> bool {
-        let footer = round_up(self.footer_len + FOOTER_RECORD_FIXED + key.len()) as u64;
-        self.offset + entry_footprint(value_len) + footer + BLOCK <= self.options.segment_bytes
+        let Some(footer_bytes) = self
+            .footer_len
+            .checked_add(FOOTER_RECORD_FIXED)
+            .and_then(|n| n.checked_add(key.len()))
+            .and_then(checked_round_up)
+        else {
+            return false;
+        };
+        self.offset
+            .checked_add(entry_footprint(value_len))
+            .and_then(|n| n.checked_add(footer_bytes as u64))
+            .and_then(|n| n.checked_add(BLOCK))
+            .is_some_and(|total| total <= self.options.segment_bytes)
     }
 
     /// Whether an entry of this size can ever fit in an empty segment.
     pub fn fits_empty(key: &str, value_len: u64, segment_bytes: u64) -> bool {
-        let footer = round_up(footer_len(std::iter::once(key))) as u64;
-        entry_footprint(value_len) + footer + BLOCK <= segment_bytes
+        let Some(footer_bytes) = checked_round_up(footer_len(std::iter::once(key))) else {
+            return false;
+        };
+        entry_footprint(value_len)
+            .checked_add(footer_bytes as u64)
+            .and_then(|n| n.checked_add(BLOCK))
+            .is_some_and(|total| total <= segment_bytes)
     }
 
     /// Appends an entry; returns its offset, or `None` when the segment is
@@ -366,15 +401,28 @@ pub fn scan_segment(path: &Path, id: SegmentId, direct_io: bool) -> KvResult<Sca
     if !len.is_multiple_of(BLOCK) || len < 4 * BLOCK {
         return Err(KvError::Corrupt(format!("segment length {len}")));
     }
+    let limit = len - BLOCK;
     let mut block = AlignedBuf::zeroed(BLOCK_SIZE);
-    read_exact_at(&file, &mut block, len - BLOCK)?;
+    read_exact_at(&file, &mut block, limit)?;
     if let Some(trailer) = decode_trailer(&block)
-        && trailer.footer_offset + trailer.footer_len <= len - BLOCK
+        && trailer.footer_offset.is_multiple_of(BLOCK)
+        && let Ok(footer_len_usize) = usize::try_from(trailer.footer_len)
+        && let Some(footer_aligned_len) = checked_round_up(footer_len_usize.max(1))
+        && trailer
+            .footer_offset
+            .checked_add(footer_aligned_len as u64)
+            .is_some_and(|end| end <= limit)
+        && let Some(mut footer) = AlignedBuf::try_zeroed(footer_aligned_len)
     {
-        let mut footer = AlignedBuf::zeroed(footer_blocks(trailer.footer_len as usize));
         read_exact_at(&file, &mut footer, trailer.footer_offset)?;
-        let entries = decode_footer(&footer[..trailer.footer_len as usize])?;
-        if entries.len() == trailer.entry_count as usize {
+        let entries = decode_footer(&footer[..footer_len_usize])?;
+        let entries_in_bounds = entries.iter().all(|(entry_offset, meta)| {
+            entry_offset.is_multiple_of(BLOCK)
+                && entry_offset
+                    .checked_add(entry_footprint(meta.value_len))
+                    .is_some_and(|end| end <= trailer.footer_offset)
+        });
+        if entries.len() == trailer.entry_count as usize && entries_in_bounds {
             return Ok(ScannedSegment {
                 id,
                 sealed: true,
@@ -387,26 +435,36 @@ pub fn scan_segment(path: &Path, id: SegmentId, direct_io: bool) -> KvResult<Sca
 
     // Open (or damaged) segment: walk the entry headers.
     let mut entries = Vec::new();
-    let mut offset = 0;
-    let limit = len - BLOCK;
-    while offset + BLOCK <= limit {
+    let mut offset = 0u64;
+    while offset.checked_add(BLOCK).is_some_and(|end| end <= limit) {
         read_exact_at(&file, &mut block, offset)?;
         let Ok(meta) = decode_entry_header(&block) else {
             break;
         };
         let footprint = entry_footprint(meta.value_len);
-        if offset + footprint > limit {
+        let Some(next_offset) = offset.checked_add(footprint) else {
+            break;
+        };
+        if next_offset > limit {
             break;
         }
-        let mut value = AlignedBuf::zeroed(meta.value_len as usize);
-        if meta.value_len > 0 {
-            read_exact_at(&file, &mut value, offset + BLOCK)?;
+        let Ok(value_len_usize) = usize::try_from(meta.value_len) else {
+            break;
+        };
+        let Some(mut value) = AlignedBuf::try_zeroed(value_len_usize) else {
+            break;
+        };
+        if value_len_usize > 0 {
+            let Some(value_offset) = offset.checked_add(BLOCK) else {
+                break;
+            };
+            read_exact_at(&file, &mut value, value_offset)?;
         }
-        if crc32c(&value[..meta.value_len as usize]) != meta.value_crc {
+        if crc32c(&value[..value_len_usize]) != meta.value_crc {
             break;
         }
         entries.push((offset, meta));
-        offset += footprint;
+        offset = next_offset;
     }
     Ok(ScannedSegment {
         id,
@@ -573,6 +631,63 @@ mod tests {
         let short = dir.path().join("short.seg");
         std::fs::write(&short, b"junk").expect("write");
         assert!(matches!(scan_segment(&short, 7, false), Err(KvError::Corrupt(_))));
+    }
+
+    #[test]
+    fn corrupt_extreme_lengths_and_offsets_fail_closed_without_overflow_or_oom() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seg_len = 64 * 1024;
+        let writer = SegmentWriter::create(dir.path(), 9, options(seg_len)).expect("create");
+        assert!(!SegmentWriter::fits_empty("k", u64::MAX, seg_len));
+        assert!(!writer.fits("k", u64::MAX));
+
+        // 1. Forged valid-CRC entry header at non-zero offset with value_len = u64::MAX
+        //    (`offset + entry_footprint(u64::MAX)` would overflow unchecked u64 addition),
+        //    plus forged valid-CRC trailer with `footer_offset + footer_len` overflowing u64.
+        let mut valid_first = EntryMeta {
+            key: "ok".into(),
+            value_len: 0,
+            value_crc: crc32c(&[]),
+            write_time_ms: 1,
+            tombstone: true,
+        };
+        let file = OpenOptions::new().read(true).write(true).open(writer.path()).expect("open");
+        let mut header_block = AlignedBuf::zeroed(BLOCK_SIZE);
+        encode_entry_header(&valid_first, &mut header_block);
+        write_all_at(&file, &header_block, 0).expect("write first entry");
+
+        valid_first.key = "overflow".into();
+        valid_first.value_len = u64::MAX;
+        valid_first.tombstone = false;
+        let mut bad_header = AlignedBuf::zeroed(BLOCK_SIZE);
+        encode_entry_header(&valid_first, &mut bad_header);
+        write_all_at(&file, &bad_header, BLOCK).expect("write forged second entry");
+
+        let bad_trailer = Trailer {
+            footer_offset: u64::MAX - 1024,
+            footer_len: 4096,
+            entry_count: 1,
+            sealed_time_ms: 1,
+        };
+        let mut trailer_block = AlignedBuf::zeroed(BLOCK_SIZE);
+        encode_trailer(&bad_trailer, &mut trailer_block);
+        write_all_at(&file, &trailer_block, seg_len - BLOCK).expect("write forged trailer");
+
+        let scanned = scan_segment(writer.path(), 9, false).expect("scan forged segment");
+        assert!(!scanned.sealed);
+        assert_eq!(scanned.entries.len(), 1);
+        assert_eq!(scanned.end_offset, BLOCK);
+
+        let reader = SegmentFile::open(writer.path(), 9, false).expect("open reader");
+        assert!(matches!(reader.read_value(u64::MAX, 16, 0), Err(KvError::Corrupt(_))));
+        assert!(matches!(reader.read_value(!(BLOCK - 1), 16, 0), Err(KvError::Corrupt(_))));
+        assert!(matches!(reader.read_value(1, 16, 0), Err(KvError::Corrupt(_))));
+        assert!(matches!(reader.read_value(0, u64::MAX, 0), Err(KvError::Corrupt(_))));
+        assert!(matches!(
+            reader.read_value(0, (usize::MAX - BLOCK_SIZE + 1) as u64, 0),
+            Err(KvError::Corrupt(_))
+        ));
+        assert!(matches!(reader.read_value(0, seg_len, 0), Err(KvError::Corrupt(_))));
     }
 
     #[cfg(target_os = "linux")]

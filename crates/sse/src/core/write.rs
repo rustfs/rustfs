@@ -200,18 +200,19 @@ pub async fn sse_encryption_with_bucket_key(
     )
     .await?;
 
-    let (server_side_encryption, kms_key_id, bucket_key_enabled) = match scheme {
+    let (server_side_encryption, kms_key_id, bucket_key_enabled, bucket_key_required) = match scheme {
         None => return Ok(None),
         Some(WriteScheme::SseC { algorithm, key, key_md5 }) => {
             return apply_ssec_encryption_material(request.bucket, request.key, algorithm, key, key_md5, request.content_size)
                 .await
                 .map(Some);
         }
-        Some(WriteScheme::SseS3) => (String::from(AMZ_ENCRYPTION_AES), None, false),
+        Some(WriteScheme::SseS3) => (String::from(AMZ_ENCRYPTION_AES), None, false, false),
         Some(WriteScheme::SseKms {
             key_id,
             bucket_key_enabled,
-        }) => (String::from(AMZ_ENCRYPTION_KMS), key_id, bucket_key_enabled),
+            bucket_key_required,
+        }) => (String::from(AMZ_ENCRYPTION_KMS), key_id, bucket_key_enabled, bucket_key_required),
     };
 
     apply_managed_encryption_material(
@@ -222,6 +223,7 @@ pub async fn sse_encryption_with_bucket_key(
             server_side_encryption,
             kms_key_id,
             bucket_key_enabled,
+            bucket_key_required,
             ssekms_context: request.ssekms_context,
             content_size: request.content_size,
             principal: request.principal,
@@ -290,18 +292,19 @@ pub async fn sse_prepare_encryption_with_bucket_key(
     )
     .await?;
 
-    let (server_side_encryption, kms_key_id, bucket_key_enabled) = match scheme {
+    let (server_side_encryption, kms_key_id, bucket_key_enabled, bucket_key_required) = match scheme {
         None => return Ok(None),
         Some(WriteScheme::SseC { algorithm, key, key_md5 }) => {
             return apply_ssec_prepare_encryption_material(request.bucket, request.key, algorithm, Some(key), key_md5)
                 .await
                 .map(Some);
         }
-        Some(WriteScheme::SseS3) => (String::from(AMZ_ENCRYPTION_AES), None, false),
+        Some(WriteScheme::SseS3) => (String::from(AMZ_ENCRYPTION_AES), None, false, false),
         Some(WriteScheme::SseKms {
             key_id,
             bucket_key_enabled,
-        }) => (String::from(AMZ_ENCRYPTION_KMS), key_id, bucket_key_enabled),
+            bucket_key_required,
+        }) => (String::from(AMZ_ENCRYPTION_KMS), key_id, bucket_key_enabled, bucket_key_required),
     };
 
     // A session records no plaintext size: the parts decide it.
@@ -313,6 +316,7 @@ pub async fn sse_prepare_encryption_with_bucket_key(
             server_side_encryption,
             kms_key_id,
             bucket_key_enabled,
+            bucket_key_required,
             ssekms_context: request.ssekms_context,
             content_size: 0,
             principal: request.principal,
@@ -389,6 +393,8 @@ pub(crate) struct ManagedEncryptionRequest<'a> {
     pub(crate) server_side_encryption: String,
     pub(crate) kms_key_id: Option<String>,
     pub(crate) bucket_key_enabled: bool,
+    /// The caller explicitly requested a Bucket Key, so unsupported writes must fail closed.
+    pub(crate) bucket_key_required: bool,
     pub(crate) ssekms_context: Option<HashMap<String, String>>,
     pub(crate) content_size: i64,
     pub(crate) principal: Option<&'a SseKmsPrincipal>,
@@ -434,6 +440,7 @@ pub(crate) async fn apply_managed_encryption_material_inner(
         server_side_encryption,
         kms_key_id,
         bucket_key_enabled: bucket_key_requested,
+        bucket_key_required,
         ssekms_context,
         content_size,
         principal,
@@ -447,6 +454,14 @@ pub(crate) async fn apply_managed_encryption_material_inner(
     }
 
     let encryption_type = managed_sse_type(&server_side_encryption);
+    if bucket_key_required && encryption_type != SSEType::SseKms {
+        return Err(SseError {
+            code: S3ErrorCode::InvalidArgument,
+            message: "The SSE-KMS bucket key header can only be used when x-amz-server-side-encryption is set to aws:kms."
+                .to_string(),
+            source: None,
+        });
+    }
     // Resolve the default and generate the DEK with the same service snapshot.
     let service = host.encryption_service().await;
     let kms_key_id = kms_key_id.or_else(|| service.as_ref()?.get_default_key_id().cloned());
@@ -467,6 +482,35 @@ pub(crate) async fn apply_managed_encryption_material_inner(
         }
     }
 
+    if bucket_key_required && !host.bucket_key_writes_enabled() {
+        return Err(SseError {
+            code: S3ErrorCode::InvalidRequest,
+            message: "SSE-KMS Bucket Keys are not enabled on this server".to_string(),
+            source: None,
+        });
+    }
+    if bucket_key_required {
+        match service.as_ref() {
+            Some(service) if service.supports_bucket_keys() => {}
+            Some(_) => {
+                return Err(SseError {
+                    code: S3ErrorCode::InvalidRequest,
+                    message: "SSE-KMS Bucket Keys require the Vault Transit KMS backend".to_string(),
+                    source: None,
+                });
+            }
+            None if host.kms_configured_but_unavailable().await => {
+                return Err(sse_kms_unavailable_error(true));
+            }
+            None => {
+                return Err(SseError {
+                    code: S3ErrorCode::InvalidRequest,
+                    message: "SSE-KMS Bucket Keys require the Vault Transit KMS backend".to_string(),
+                    source: None,
+                });
+            }
+        }
+    }
     let bucket_key_service = service.as_ref().filter(|service| {
         bucket_key_requested
             && encryption_type == SSEType::SseKms

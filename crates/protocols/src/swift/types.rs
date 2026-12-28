@@ -46,6 +46,29 @@ pub struct Object {
     pub last_modified: String,
 }
 
+/// One entry in a Swift container listing: a stored object or a delimiter-folded subdirectory.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum ContainerListingEntry {
+    /// A stored object.
+    Object(Object),
+    /// A pseudo-directory formed by object names sharing a prefix up to the request delimiter.
+    Subdir {
+        /// Common prefix shown to the client, including the delimiter.
+        subdir: String,
+    },
+}
+
+impl ContainerListingEntry {
+    /// The listing name used for `marker` and `end_marker` ordering.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Object(object) => &object.name,
+            Self::Subdir { subdir } => subdir,
+        }
+    }
+}
+
 /// Swift metadata extracted from headers
 #[derive(Debug, Clone, Default)]
 pub struct SwiftMetadata {

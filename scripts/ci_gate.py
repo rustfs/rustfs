@@ -110,7 +110,6 @@ def release_metadata_only(root: Path, base: str, head: str, path: str) -> bool:
     stable = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
     marker = "<version>"
     patterns = {
-        "flake.nix": [rf'(?m)^([ \t]*pname = "rustfs";\n[ \t]*version = ")({stable})(";)$'],
         "helm/rustfs/Chart.yaml": [rf'(?m)^({key}: ")({stable})(")$' for key in ("version", "appVersion")],
         "rustfs.spec": [rf'(?m)^(Version:[ \t]+)({stable})()$'],
     }

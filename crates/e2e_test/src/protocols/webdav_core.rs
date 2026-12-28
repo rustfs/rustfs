@@ -35,7 +35,7 @@ use crate::common::rustfs_binary_path_with_features;
 use crate::common::{
     AdminTransport, admin_add_canned_policy_via, admin_attach_user_policy_via, admin_create_user_via, signed_s3_request,
 };
-use crate::common::{FAST_DATA_USAGE_SCANNER_ENV, admin_request};
+use crate::common::{FAST_DATA_USAGE_SCANNER_ENV, admin_request, build_test_s3_config};
 use crate::protocols::test_env::{DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY, ProtocolTestEnvironment};
 use anyhow::Result;
 use http::Method;
@@ -108,6 +108,130 @@ async fn admin_attach_policy_to_user(base_url: &str, policy_name: &str, username
     .map_err(|e| anyhow::anyhow!(e))
 }
 
+async fn check_unsupported_copy(client: &Client, base_url: &str, s3_url: &str) -> Result<()> {
+    let s3 = aws_sdk_s3::Client::from_conf(build_test_s3_config(s3_url, DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY, None, "webdav"));
+    let bucket = "dav-test";
+    s3.create_bucket().bucket(bucket).send().await?;
+    let objects = [("dst", "old"), ("folder/x", "x"), ("src", "new"), ("z/y", "y")];
+    for (key, value) in objects {
+        s3.put_object()
+            .bucket(bucket)
+            .key(key)
+            .metadata("label", key)
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(value.as_bytes()))
+            .send()
+            .await?;
+    }
+
+    let url = format!("{base_url}/{bucket}");
+    let options = client
+        .request(Method::OPTIONS, format!("{url}/src"))
+        .header("Authorization", basic_auth_header())
+        .send()
+        .await?
+        .error_for_status()?;
+    let allow = options.headers()["allow"]
+        .to_str()?
+        .split(',')
+        .map(str::trim)
+        .collect::<Vec<_>>();
+    assert!(allow.contains(&"MOVE"));
+    assert!(!allow.contains(&"COPY"));
+
+    for (source, destination, overwrite) in [
+        ("src", "dst", None),
+        ("src", "dst", Some("T")),
+        ("src", "dst", Some("F")),
+        ("folder/", "z/", Some("T")),
+        ("folder/", "fresh/", Some("T")),
+    ] {
+        let mut request = client
+            .request(Method::from_bytes(b"COPY")?, format!("{url}/{source}"))
+            .header("Authorization", basic_auth_header())
+            .header("Destination", format!("/{bucket}/{destination}"));
+        if let Some(value) = overwrite {
+            request = request.header("Overwrite", value);
+        }
+        let response = request.send().await?;
+        assert_eq!(
+            response.status(),
+            http::StatusCode::NOT_IMPLEMENTED,
+            "COPY {source} to {destination}, overwrite={overwrite:?}"
+        );
+    }
+
+    let listed = s3.list_objects_v2().bucket(bucket).send().await?;
+    assert_eq!(
+        listed.contents().len(),
+        objects.len(),
+        "COPY must not create directory markers or extra objects"
+    );
+    for (key, value) in objects {
+        let object = s3.get_object().bucket(bucket).key(key).send().await?;
+        assert_eq!(object.metadata().and_then(|m| m.get("label")).map(String::as_str), Some(key));
+        assert_eq!(object.body.collect().await?.into_bytes(), value, "{key}");
+    }
+    Ok(())
+}
+
+async fn check_move_overwrite(client: &Client, s3_url: &str) -> Result<()> {
+    let s3 = crate::protocols::sftp_helpers::build_test_s3_client(s3_url);
+    let bucket = "webdav-move-overwrite";
+    s3.create_bucket().bucket(bucket).send().await?;
+    let objects = [("a/x", "x"), ("a/y", "y"), ("other/sub/data", "data")];
+    for (key, body) in objects {
+        s3.put_object()
+            .bucket(bucket)
+            .key(key)
+            .metadata("origin", key)
+            .content_type("text/plain")
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(body.as_bytes()))
+            .send()
+            .await?;
+    }
+
+    let move_request = |from: &str, to: &str| {
+        client
+            .request(
+                Method::from_bytes(b"MOVE").expect("valid MOVE method"),
+                format!("http://{WEBDAV_ADDRESS}/{bucket}/{from}"),
+            )
+            .header("Authorization", basic_auth_header())
+            .header("Destination", format!("/{bucket}/{to}"))
+    };
+    let response = move_request("a/", "a/x").header("Overwrite", "F").send().await?;
+    anyhow::ensure!(response.status() == 412, "Overwrite: F returned {}", response.status());
+
+    for (from, to) in [
+        ("a/", "a/x"),
+        ("other/", "other/sub/"),
+        ("a/x", "a/"),
+        ("other/sub/", "other/"),
+    ] {
+        let response = move_request(from, to).send().await?;
+        anyhow::ensure!(response.status() == 403, "MOVE {from} to {to} returned {}", response.status());
+
+        let listing = s3.list_objects_v2().bucket(bucket).send().await?;
+        let keys: Vec<_> = listing.contents().iter().filter_map(|object| object.key()).collect();
+        anyhow::ensure!(keys == objects.map(|(key, _)| key), "MOVE to {to} left keys {keys:?}");
+        for (key, body) in objects {
+            let object = s3.get_object().bucket(bucket).key(key).send().await?;
+            anyhow::ensure!(object.content_type() == Some("text/plain"), "content type changed for {key}");
+            anyhow::ensure!(
+                object.metadata().and_then(|m| m.get("origin")).map(String::as_str) == Some(key),
+                "metadata changed for {key}"
+            );
+            anyhow::ensure!(object.body.collect().await?.into_bytes() == body, "bytes changed for {key}");
+        }
+    }
+
+    let response = move_request("a/y", "a/x").send().await?;
+    anyhow::ensure!(response.status().is_success(), "sibling overwrite returned {}", response.status());
+    let replaced = s3.get_object().bucket(bucket).key("a/x").send().await?;
+    anyhow::ensure!(replaced.body.collect().await?.into_bytes() == "y", "overwrite did not replace a/x");
+    Ok(())
+}
+
 /// Test WebDAV: MKCOL (create bucket), PUT, GET, DELETE, PROPFIND operations
 pub async fn test_webdav_core_operations() -> Result<()> {
     let env = ProtocolTestEnvironment::new().map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -136,6 +260,8 @@ pub async fn test_webdav_core_operations() -> Result<()> {
         let client = create_client();
         let auth_header = basic_auth_header();
         let base_url = format!("http://{}", WEBDAV_ADDRESS);
+
+        check_unsupported_copy(&client, &base_url, &admin_base_url).await?;
 
         // Test PROPFIND at root (list buckets)
         info!("Testing WebDAV: PROPFIND at root (list buckets)");
@@ -597,6 +723,8 @@ pub async fn test_webdav_core_operations() -> Result<()> {
         );
         info!("PASS: File in renamed nested directory has correct content");
 
+        check_move_overwrite(&client, &admin_base_url).await?;
+
         // Test directory MOVE authz failure does not create partial destination writes
         info!("Testing WebDAV: directory MOVE denied by missing DeleteObject must not create partial writes");
         let restricted_bucket = "webdav-authz-bucket";
@@ -759,6 +887,7 @@ pub async fn test_webdav_core_operations() -> Result<()> {
         );
         info!("PASS: WebDAV authentication failure (GHSA-3p3x) test successful");
 
+        propfind_lists_all_s3_pages(&client, &base_url, &admin_base_url).await?;
         info!("WebDAV core tests passed");
         Ok(())
     }
@@ -774,6 +903,92 @@ pub async fn test_webdav_core_operations() -> Result<()> {
 #[tokio::test]
 async fn test_webdav_core_operations_direct() -> Result<()> {
     test_webdav_core_operations().await
+}
+
+async fn propfind_lists_all_s3_pages(client: &Client, base_url: &str, s3_url: &str) -> Result<()> {
+    use crate::common::build_test_s3_config;
+    use aws_sdk_s3::primitives::ByteStream;
+    use futures::{StreamExt, TryStreamExt, stream};
+    use quick_xml::{Reader, events::Event};
+
+    let config = build_test_s3_config(s3_url, DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY, None, "webdav");
+    let s3 = aws_sdk_s3::Client::from_conf(config);
+    let bucket = "webdav-pages";
+    s3.create_bucket().bucket(bucket).send().await?;
+    let put = |key: String| {
+        s3.put_object()
+            .bucket(bucket)
+            .key(key)
+            .body(ByteStream::from_static(b"x"))
+            .send()
+    };
+    stream::iter((0..999).map(|i| put(format!("logs/rec{i:04}"))))
+        .buffer_unordered(16)
+        .try_for_each(|_| async { Ok(()) })
+        .await?;
+    put("logs/sub/one".into()).await?;
+    let list = || s3.list_objects_v2().bucket(bucket).prefix("logs/").delimiter("/");
+    assert_eq!(list().send().await?.key_count(), Some(1000));
+    put("logs/zz-new/leaf".into()).await?;
+    put("logs/zzz".into()).await?;
+
+    let first = list().send().await?;
+    let second = list()
+        .set_continuation_token(first.next_continuation_token().map(str::to_owned))
+        .send()
+        .await?;
+    assert_eq!((first.key_count(), second.key_count()), (Some(1000), Some(2)));
+    let path = format!("/{bucket}/logs/");
+    let mut expected = vec![(path.clone(), true)];
+    for page in [first, second] {
+        for object in page.contents() {
+            expected.push((format!("/{bucket}/{}", object.key().expect("S3 key")), false));
+        }
+        for dir in page.common_prefixes() {
+            expected.push((format!("/{bucket}/{}", dir.prefix().expect("S3 prefix")), true));
+        }
+    }
+    assert_eq!(expected.iter().filter(|(_, dir)| !dir).count(), 1000);
+    expected.sort();
+    expected.dedup();
+    assert_eq!(expected.len(), 1003);
+
+    for depth in ["0", "1"] {
+        let response = client
+            .request(Method::from_bytes(b"PROPFIND")?, format!("{base_url}{path}"))
+            .header("Authorization", basic_auth_header())
+            .header("Depth", depth)
+            .send()
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::MULTI_STATUS);
+        let body = response.text().await?;
+        let mut reader = Reader::from_str(&body);
+        let mut actual = Vec::new();
+        let mut href = None;
+        let mut collection = false;
+        loop {
+            match reader.read_event()? {
+                Event::Start(tag) if tag.local_name().as_ref() == "href" => {
+                    href = Some(reader.read_text(tag.name())?.to_string())
+                }
+                Event::Start(tag) | Event::Empty(tag) if tag.local_name().as_ref() == "collection" => collection = true,
+                Event::End(tag) if tag.local_name().as_ref() == "response" => {
+                    actual.push((href.take().expect("DAV response href"), collection));
+                    collection = false;
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        actual.sort();
+        if depth == "0" {
+            assert_eq!(actual, [(path.clone(), true)]);
+        } else {
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!(actual, expected);
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

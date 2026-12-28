@@ -695,6 +695,63 @@ fn failed_risk_acceptance_does_not_replay_a_receipt_after_slot_reuse() {
 
 #[test]
 #[serial]
+fn guarded_publication_unknown_does_not_restart_replay() {
+    with_writer_fixture(|| async {
+        use crate::heal::mrf_queue::{
+            MrfDurableAdmissionError, MrfManagementAction, MrfManagementActionRequest, spawn_mrf_replay_retry_probe,
+        };
+        let mut runtime = runtime();
+        let (id, anchor) = admit_anchored(&mut runtime, "guarded-publication");
+        assert!(runtime.flush().await);
+        let checkpoint = runtime.runtime_checkpoint;
+        let sequence = runtime.next_checkpoint_sequence;
+        let manager = HealManager::new_without_root_recovery_for_test(
+            Arc::new(ProbeStorage {
+                lookup: Mutex::new(Lookup::Identity(Some(anchor.bucket_incarnation_id))),
+                calls: AtomicUsize::new(0),
+            }),
+            None,
+        );
+        let request = MrfManagementActionRequest {
+            responsibility_id: id,
+            request_id: Uuid::new_v4(),
+            expected_revision: runtime
+                .partial_writes
+                .management_revision(id, runtime.checkpoint_owner)
+                .expect("active revision"),
+            actor: "operator".to_owned(),
+            action: MrfManagementAction::Recheck {
+                expected_bucket_incarnation_id: anchor.bucket_incarnation_id,
+            },
+        };
+        let (sender, mut workers) = tokio::sync::mpsc::unbounded_channel();
+        let result = TEST_PUBLICATION_FAULT
+            .scope(PublicationFault::Defer(sender), runtime.guarded_action(&manager, request))
+            .await;
+        assert!(matches!(result, Err(MrfLifecycleControlError::Persistence)));
+        assert!(!runtime.replay_readable);
+        assert!(!workers.is_empty());
+        let mut probes = tokio::task::JoinSet::new();
+        spawn_mrf_replay_retry_probe(&mut probes, &runtime, None);
+        assert!(probes.is_empty(), "a late manifest may still commit");
+        while let Ok(worker) = workers.try_recv() {
+            worker.commit().await;
+        }
+        spawn_mrf_replay_retry_probe(&mut probes, &runtime, None);
+        assert!(probes.is_empty(), "only restart can adopt the late manifest");
+        assert!(matches!(
+            runtime.admit_partial_write(intent("after-halt"), Some(anchor.bucket_incarnation_id)),
+            Err(MrfDurableAdmissionError::Persistence)
+        ));
+        assert!(!runtime.flush().await);
+        assert_eq!(runtime.runtime_checkpoint, checkpoint);
+        assert_eq!(runtime.next_checkpoint_sequence, sequence);
+        assert_eq!(runtime.partial_writes.depth(), 1);
+    });
+}
+
+#[test]
+#[serial]
 fn deferred_history_cas_cannot_install_an_abandoned_receipt() {
     with_writer_fixture(|| async {
         use crate::heal::mrf_queue::{

@@ -13,6 +13,7 @@ use lance::{
     deps::arrow_array::{Array, StringArray, UInt64Array, builder::StringBuilder},
 };
 use lance_index::scalar::inverted::{MemBM25Scorer, Scorer};
+use lance_table::format::Fragment;
 use lance_tokenizer::{IcuTokenizer, Language, LowerCaser, RemoveLongFilter, Stemmer, StopWordFilter, TextAnalyzer, TokenStream};
 use serde_json::Value;
 
@@ -24,10 +25,10 @@ use super::{
 };
 use crate::filter::ValidatedFilter;
 
-type Frequencies = BTreeMap<String, u32>;
+pub(super) type Frequencies = BTreeMap<String, u32>;
 type DocumentTerms = BTreeMap<String, Frequencies>;
 
-fn analyzer(code: Option<&str>) -> Result<TextAnalyzer, DatasetError> {
+pub(super) fn analyzer(code: Option<&str>) -> Result<TextAnalyzer, DatasetError> {
     let mut builder = TextAnalyzer::builder(IcuTokenizer::default().into_streaming())
         .filter(RemoveLongFilter::limit(256))
         .filter(LowerCaser)
@@ -61,10 +62,22 @@ fn analyzer(code: Option<&str>) -> Result<TextAnalyzer, DatasetError> {
     Ok(builder.filter(Stemmer::new(language)).build())
 }
 
-fn count_terms(analyzer: &mut TextAnalyzer, text: &str, counts: &mut Frequencies) {
+pub(super) fn count_terms(analyzer: &mut TextAnalyzer, text: &str, counts: &mut Frequencies) {
     let mut stream = analyzer.token_stream(text);
     while stream.advance() {
         *counts.entry(stream.token().text.clone()).or_default() += 1;
+    }
+}
+
+pub(super) fn extract_field_terms(analyzer: &mut TextAnalyzer, value: Option<&Value>, counts: &mut Frequencies) {
+    match value {
+        Some(Value::String(text)) => count_terms(analyzer, text, counts),
+        Some(Value::Array(items)) => {
+            for text in items.iter().filter_map(Value::as_str) {
+                count_terms(analyzer, text, counts);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -79,15 +92,7 @@ pub(super) fn index_batch(records: &[VectorRecord], config: &SearchConfiguration
         let mut document = DocumentTerms::new();
         for (key, analyzer) in &mut analyzers {
             let mut counts = Frequencies::new();
-            match record.metadata.as_ref().and_then(|m| m.get(*key)) {
-                Some(Value::String(text)) => count_terms(analyzer, text, &mut counts),
-                Some(Value::Array(items)) => {
-                    for text in items.iter().filter_map(Value::as_str) {
-                        count_terms(analyzer, text, &mut counts);
-                    }
-                }
-                _ => continue,
-            }
+            extract_field_terms(analyzer, record.metadata.as_ref().and_then(|m| m.get(*key)), &mut counts);
             if !counts.is_empty() {
                 document.insert((*key).clone(), counts);
             }
@@ -109,6 +114,21 @@ pub struct TextMatch {
     total: f64,
 }
 
+impl TextMatch {
+    pub(super) fn from_parts(key: String, row_id: u64, scores: BTreeMap<String, f32>, total: f64) -> Self {
+        Self {
+            key,
+            row_id,
+            scores,
+            total,
+        }
+    }
+
+    pub fn total_score(&self) -> f64 {
+        self.total
+    }
+}
+
 // Keep the least relevant candidate at the heap root, breaking ties by key.
 impl Ord for TextMatch {
     fn cmp(&self, other: &Self) -> Ordering {
@@ -127,7 +147,7 @@ impl PartialEq for TextMatch {
 }
 impl Eq for TextMatch {}
 
-fn field_length(counts: &Frequencies) -> Result<u32, DatasetError> {
+pub(super) fn field_length(counts: &Frequencies) -> Result<u32, DatasetError> {
     counts
         .values()
         .try_fold(0_u32, |n, count| n.checked_add(*count))
@@ -155,6 +175,23 @@ pub(super) async fn search_with_rows_read(
     top_k: NonZeroUsize,
     filter: Option<ValidatedFilter>,
 ) -> Result<(Vec<TextMatch>, u64), DatasetError> {
+    let mut stats = query_statistics(config, fields, top_k)?;
+    if stats.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let rows = scan_statistics(dataset, None, &mut stats).await?;
+    let mut best = BinaryHeap::with_capacity(top_k.get());
+    let scored = scan_matches(dataset, None, &stats, filter, top_k, &mut best).await?;
+    Ok((best.into_sorted_vec(), rows.saturating_add(scored)))
+}
+
+pub(super) type QueryStatistics<'a> = BTreeMap<&'a str, MemBM25Scorer>;
+
+pub(super) fn query_statistics<'a>(
+    config: &SearchConfiguration,
+    fields: &[(&'a str, &str)],
+    top_k: NonZeroUsize,
+) -> Result<QueryStatistics<'a>, DatasetError> {
     if top_k.get() > 10_000 {
         return Err(DatasetError::InvalidQueryLimit);
     }
@@ -173,14 +210,19 @@ pub(super) async fn search_with_rows_read(
             stats.insert(key, MemBM25Scorer::new(0, 0, terms.into_keys().map(|term| (term, 0)).collect()));
         }
     }
-    if stats.is_empty() {
-        return Ok((Vec::new(), 0));
-    }
+    Ok(stats)
+}
 
-    let mut rows_read: u64 = 0;
-
+pub(super) async fn scan_statistics(
+    dataset: &Dataset,
+    fragments: Option<&[Fragment]>,
+    stats: &mut QueryStatistics<'_>,
+) -> Result<u64, DatasetError> {
     // BM25 document frequencies describe the whole committed field. Filtering applies only to candidate selection.
     let mut scan = dataset.scan();
+    if let Some(fragments) = fragments {
+        scan.with_fragments(fragments.to_vec());
+    }
     scan.project(&[TEXT_TERMS_COLUMN])?
         .batch_size(128)
         .batch_size_bytes(2 * 1024 * 1024)
@@ -193,7 +235,7 @@ pub(super) async fn search_with_rows_read(
         let terms = column_array::<StringArray>(&batch, TEXT_TERMS_COLUMN)?;
         for json in terms.iter().flatten() {
             let document: DocumentTerms = serde_json::from_str(json)?;
-            for (key, field) in &mut stats {
+            for (key, field) in stats.iter_mut() {
                 if let Some(counts) = document.get(*key) {
                     field.total_tokens += u64::from(field_length(counts)?);
                     field.num_docs += 1;
@@ -206,9 +248,21 @@ pub(super) async fn search_with_rows_read(
         tokio::task::yield_now().await;
     }
     drop(stream);
-    rows_read = rows_read.saturating_add(plan_dataset_rows_read(stats_plan.as_ref()).max(stats_yielded));
+    Ok(plan_dataset_rows_read(stats_plan.as_ref()).max(stats_yielded))
+}
 
+pub(super) async fn scan_matches(
+    dataset: &Dataset,
+    fragments: Option<&[Fragment]>,
+    stats: &QueryStatistics<'_>,
+    filter: Option<ValidatedFilter>,
+    top_k: NonZeroUsize,
+    best: &mut BinaryHeap<TextMatch>,
+) -> Result<u64, DatasetError> {
     let mut scan = dataset.scan();
+    if let Some(fragments) = fragments {
+        scan.with_fragments(fragments.to_vec());
+    }
     scan.project(&[KEY_COLUMN, TEXT_TERMS_COLUMN])?
         .with_row_id()
         .batch_size(128)
@@ -219,7 +273,6 @@ pub(super) async fn search_with_rows_read(
         scan.filter_expr(filter_expr(filter));
     }
     let (score_plan, mut stream) = execute_scanner_with_plan(&scan, Some(128)).await?;
-    let mut best = BinaryHeap::with_capacity(top_k.get());
     let mut score_yielded: u64 = 0;
     while let Some(batch) = stream.try_next().await? {
         score_yielded = score_yielded.saturating_add(batch.num_rows() as u64);
@@ -233,7 +286,7 @@ pub(super) async fn search_with_rows_read(
             let document: DocumentTerms = serde_json::from_str(terms.value(row))?;
             let mut scores = BTreeMap::new();
             let mut total = 0.0;
-            for (key, field) in &stats {
+            for (key, field) in stats {
                 if let Some(counts) = document.get(*key) {
                     let length = field_length(counts)?;
                     // BTreeMap iteration makes the accumulation order independent of hash seeds.
@@ -257,19 +310,22 @@ pub(super) async fn search_with_rows_read(
                 scores,
                 total,
             };
-            if best.len() < top_k.get() {
-                best.push(candidate);
-            } else if let Some(mut last) = best.peek_mut()
-                && candidate < *last
-            {
-                *last = candidate;
-            }
+            rank(best, candidate, top_k);
         }
         tokio::task::yield_now().await;
     }
     drop(stream);
-    rows_read = rows_read.saturating_add(plan_dataset_rows_read(score_plan.as_ref()).max(score_yielded));
-    Ok((best.into_sorted_vec(), rows_read))
+    Ok(plan_dataset_rows_read(score_plan.as_ref()).max(score_yielded))
+}
+
+pub(super) fn rank(best: &mut BinaryHeap<TextMatch>, candidate: TextMatch, top_k: NonZeroUsize) {
+    if best.len() < top_k.get() {
+        best.push(candidate);
+    } else if let Some(mut last) = best.peek_mut()
+        && candidate < *last
+    {
+        *last = candidate;
+    }
 }
 
 #[cfg(test)]

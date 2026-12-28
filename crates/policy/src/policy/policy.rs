@@ -429,7 +429,11 @@ pub async fn bucket_policy_needs_existing_object_tag_for_args(policy: &BucketPol
 /// Managed SSE headers whose values `UploadPart`, `UploadPartCopy` and
 /// `CompleteMultipartUpload` evaluate from the stored multipart upload rather
 /// than the request headers.
-const MULTIPART_SSE_CONDITION_KEYS: [&str; 2] = ["x-amz-server-side-encryption", "x-amz-server-side-encryption-aws-kms-key-id"];
+const MULTIPART_SSE_CONDITION_KEYS: [&str; 3] = [
+    "x-amz-server-side-encryption",
+    "x-amz-server-side-encryption-aws-kms-key-id",
+    "x-amz-server-side-encryption-bucket-key-enabled",
+];
 
 /// True if `conditions` references a managed SSE condition key whose value a later
 /// multipart request reads from the stored upload.
@@ -693,6 +697,15 @@ pub mod default {
                             actions: ActionSet(vec![Action::S3Action(S3Action::AllActions)]),
                             not_actions: ActionSet(Default::default()),
                             resources: ResourceSet(vec![Resource::S3("*".into())]),
+                            conditions: Functions::default(),
+                            ..Default::default()
+                        },
+                        Statement {
+                            sid: "".into(),
+                            effect: Effect::Allow,
+                            actions: ActionSet(vec![Action::S3ExpressAction(crate::policy::action::S3ExpressAction::AllActions)]),
+                            not_actions: ActionSet(Default::default()),
+                            resources: ResourceSet(vec![Resource::All]),
                             conditions: Functions::default(),
                             ..Default::default()
                         },
