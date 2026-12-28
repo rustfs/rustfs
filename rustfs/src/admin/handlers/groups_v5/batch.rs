@@ -193,12 +193,13 @@ pub(in crate::admin::handlers) async fn owner(req: &AdminRequest) -> S3Result<[u
         return Ok(caller);
     }
     let app = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
-    let identity = rustfs_iam::sys::with_scoped_root_credentials(
+    let (identity, valid) = rustfs_iam::sys::with_scoped_root_credentials(
         app.action_credentials().get(),
-        app.iam().handle().get_user(&cred.access_key),
+        app.iam().handle().check_key(&cred.access_key),
     )
     .await
-    .ok_or_else(|| s3_error!(AccessDenied))?;
+    .map_err(|_| s3_error!(ServiceUnavailable))?;
+    let identity = identity.filter(|_| valid).ok_or_else(|| s3_error!(AccessDenied))?;
     let mut digest = Sha256::new();
     digest.update(caller);
     if let Some(generation) = identity.sts_generation {

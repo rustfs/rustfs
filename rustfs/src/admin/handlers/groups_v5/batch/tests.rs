@@ -109,13 +109,17 @@ fn root_owned_service_account_owner_digest_changes_on_recreation() {
     use crate::app::gating_test_env::{isolated_multi_pool_ecstore, run_large_stack_test};
     use http::Method;
     use rustfs_credentials::Credentials;
-    use rustfs_iam::store::{Store as _, object::IAM_CONFIG_PREFIX};
-    use rustfs_iam::sys::{NewServiceAccountOpts, with_scoped_root_credentials};
+    use rustfs_iam::store::{
+        Store as _,
+        object::{IAM_CONFIG_PREFIX, IAM_CONFIG_SERVICE_ACCOUNTS_PREFIX, ObjectStore},
+    };
+    use rustfs_iam::sys::{NewServiceAccountOpts, UpdateServiceAccountOpts, with_scoped_root_credentials};
     use rustfs_s3_types::S3ErrorCode;
 
     run_large_stack_test("groups-v5-batch-owner-root-sa", || async {
         let (_dir, _paths, store) = isolated_multi_pool_ecstore().await;
-        rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+        let storage = ObjectStore::new(Arc::clone(&store));
+        storage
             .save_iam_config(json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
             .await
             .expect("seed IAM format");
@@ -184,7 +188,26 @@ fn root_owned_service_account_owner_digest_changes_on_recreation() {
             "root SA owner digest must bind to its IAM generation/timestamp"
         );
 
+        iam.update_service_account(
+            sa_key,
+            UpdateServiceAccountOpts {
+                session_policy: None,
+                secret_key: None,
+                name: None,
+                description: None,
+                expiration: None,
+                status: Some("off".to_owned()),
+                parent_user: None,
+                allow_site_replicator_account: false,
+            },
+        )
+        .await
+        .expect("disable root SA");
+        assert!(matches!(iam.check_key(sa_key).await, Ok((Some(_), false))));
+        let disabled = owner(&req1).await.err();
+
         iam.delete_service_account(sa_key, false).await.expect("delete root SA");
+        assert!(matches!(iam.check_key(sa_key).await, Ok((None, false))));
         assert_eq!(
             owner(&req1).await.expect_err("deleted root SA must be rejected").code(),
             &S3ErrorCode::AccessDenied
@@ -208,6 +231,23 @@ fn root_owned_service_account_owner_digest_changes_on_recreation() {
         assert_ne!(
             first_owner, second_owner,
             "recreating a root-owned SA with the same access key must change batch::owner"
+        );
+
+        // Force a cache miss with a persisted identity that cannot be decoded.
+        iam.delete_service_account(sa_key, false)
+            .await
+            .expect("evict recreated root SA");
+        let path = format!("{}{sa_key}/identity.json", *IAM_CONFIG_SERVICE_ACCOUNTS_PREFIX);
+        storage
+            .save_iam_config(json!({"version": "invalid"}), path)
+            .await
+            .expect("seed unreadable service account record");
+        assert!(matches!(iam.check_key(sa_key).await, Err(rustfs_iam::error::Error::Io(_))));
+        let unreadable = owner(&req2).await.err();
+        assert_eq!(
+            (disabled.as_ref().map(|err| err.code()), unreadable.as_ref().map(|err| err.code())),
+            (Some(&S3ErrorCode::AccessDenied), Some(&S3ErrorCode::ServiceUnavailable)),
+            "a disabled identity must be denied and a storage failure must remain retryable"
         );
     });
 }
