@@ -6,7 +6,7 @@ use std::{
 };
 type Row = [u64; 187];
 fn valid_target(r: &Row) -> bool {
-    matches!(r[183], 0 | 40 | 44 | 48 | 52 | 56)
+    matches!(r[183], 0 | 40 | 44 | 48 | 52 | 56 | 60 | 64)
         && u64::from(r[183] != 0) == r[177]
         && r[184] <= r[177]
         && r[185] <= 1
@@ -127,13 +127,18 @@ fn distribution(label: &str, rows: &[Row]) {
     let mut schedule = [0u64; 8];
     let mut joined = [0u64; 6];
     let mut run = [0u64; 14];
-    let mut control = [0u64; 14];
+    let mut control = [0u64; 16];
     let mut waits = Vec::with_capacity(rows.len());
     let mut matched = 0u64;
     for row in rows {
         let state = status(row);
         if row[183] > 0 {
-            control[((row[183] - 40) / 4) as usize] += 1;
+            let bucket = match row[183] {
+                60 => 15,
+                64 => 14,
+                n => ((n - 40) / 4) as usize,
+            };
+            control[bucket] += 1;
             control[5] += row[184];
             control[6] += row[185];
             control[7] += row[186];
@@ -447,6 +452,12 @@ mod tests {
         assert!(valid_target(&r));
         r[177] = 1;
         r[183] = 42;
+        assert!(!valid_target(&r));
+        r[183] = 64;
+        assert!(valid_target(&r));
+        r[183] = 60;
+        assert!(valid_target(&r));
+        r[183] = 68;
         assert!(!valid_target(&r));
         r[183] = 48;
         r[184] = 1;
