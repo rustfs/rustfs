@@ -277,7 +277,9 @@ impl ObjectMetaUsecase {
             .map(str::to_owned)
             .or_else(|| info.version_id.map(|version| version.to_string()))
             .unwrap_or_default();
-        let result = Ok(PutObjectTaggingOutput { version_id });
+        let result = Ok(PutObjectTaggingOutput {
+            version_id: s3_response_version_id(info.version_id),
+        });
         let _ = helper
             .object(info)
             .version_id(event_version_id)
@@ -399,9 +401,10 @@ impl ObjectMetaUsecase {
                 .await;
         }
         counter!("rustfs_delete_object_tagging_success").increment(1);
+        let result = Ok(DeleteObjectTaggingOutput {
+            version_id: s3_response_version_id(object_info.version_id),
+        });
         helper = helper.object(object_info).version_id(event_version_id);
-
-        let result = Ok(DeleteObjectTaggingOutput { version_id });
         let _ = helper.complete_owned(&result, StatusCode::OK, &HeaderMap::new());
         rustfs_scanner::record_dirty_usage_object_from_producer(
             bucket,
