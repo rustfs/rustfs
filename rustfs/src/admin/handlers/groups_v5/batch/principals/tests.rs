@@ -19,6 +19,31 @@ fn normalize(kind: Kind, rows: Value) -> S3Result<[u8; 32]> {
     Ok(body.normalize(kind)?.1)
 }
 
+#[tokio::test]
+async fn principal_batches_confirm_changes_only_after_express_publication() {
+    async fn unexpected() -> S3Result<()> {
+        panic!("an unchanged or rejected commit must not publish")
+    }
+    assert_eq!(
+        confirm_change::<()>(Err(IamError::IAMActionNotAllowed), false, unexpected()).await,
+        Outcome::Unconfirmed
+    );
+    assert_eq!(confirm_change(Ok(()), false, unexpected()).await, Outcome::Succeeded);
+    let mut published = false;
+    let unresolved = confirm_change::<()>(Err(IamError::NoSuchUser("readback".into())), true, async {
+        published = true;
+        Ok(())
+    })
+    .await;
+    assert!(published);
+    assert_eq!(unresolved, Outcome::Unconfirmed);
+    assert_eq!(
+        confirm_change(Ok(()), true, async { Err(s3_error!(ServiceUnavailable)) }).await,
+        Outcome::Unconfirmed
+    );
+    assert_eq!(confirm_change(Ok(()), true, async { Ok(()) }).await, Outcome::Succeeded);
+}
+
 #[test]
 fn principal_batches_validate_every_item_before_admitting_any() {
     for kind in [Kind::DeleteUsers, Kind::DeleteServiceAccounts] {

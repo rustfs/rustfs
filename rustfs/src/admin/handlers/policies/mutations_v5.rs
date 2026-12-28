@@ -12,7 +12,9 @@ use crate::admin::handlers::admin_v5::{
 };
 use crate::admin::handlers::bucket_settings_v5::{authenticate_settings_request, present_request_id};
 use crate::admin::handlers::groups_v5::{batch, standalone_write};
-use crate::admin::handlers::iam_directory_v5::{MAX_IAM_PATH_SEGMENT_BYTES, authorize, name, policy_target_id};
+use crate::admin::handlers::iam_directory_v5::{
+    DirectoryRequest, MAX_IAM_PATH_SEGMENT_BYTES, authorize, confirm_iam_change, name, policy_target_id,
+};
 use crate::admin::handlers::iam_error::iam_error_to_s3_error;
 use crate::admin::handlers::mutation_receipt_v5::{Admission, Request};
 use crate::admin::handlers::pagination_v5::{parse_query, valid_id};
@@ -20,6 +22,7 @@ use crate::admin::handlers::policies_v5::policy_etag;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::utils::owned_json_response;
+use crate::app::express_usecase::revoke_express_iam_policy_cluster_wide;
 use http::{Method, StatusCode};
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
@@ -200,7 +203,10 @@ async fn mutate(
     if !Arc::ptr_eq(&store, &current) || !can_write_local_settings(&store) {
         return Err(s3_error!(ServiceUnavailable));
     }
-    let iam = authorize(&req, action).await?;
+    let directory = DirectoryRequest::resolve(&req).await?;
+    directory.require(action, None).await?;
+    let app = directory.shared_context()?;
+    let iam = app.iam().handle();
     let owner = if request_id.is_some() {
         Some(batch::owner(&req).await?)
     } else {
@@ -228,7 +234,14 @@ async fn mutate(
             Admission::Replay(value) => return reply(&id, deleting, &value),
             Admission::Fresh(permit) => permit,
         };
-        let receipt = match edit.commit().await.map_err(write_error)? {
+        let mut changed = false;
+        let committed = confirm_iam_change(
+            edit.commit_tracked(&mut changed).await.map_err(write_error),
+            changed,
+            revoke_express_iam_policy_cluster_wide(Some(&app)),
+        )
+        .await?;
+        let receipt = match committed {
             Some(revision) => json!({"etag":policy_etag(store.id, &id, revision)}),
             None => json!({}),
         };

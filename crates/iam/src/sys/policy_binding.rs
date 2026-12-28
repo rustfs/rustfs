@@ -156,6 +156,15 @@ impl PreparedBindingChange<'_> {
     /// # Errors
     /// Storage, lost lock or unconfirmed publication errors are propagated.
     pub async fn commit(self) -> Result<PolicyBindingRecord> {
+        self.commit_tracked(&mut false).await
+    }
+
+    /// Report the write independently of the result of any later readback.
+    ///
+    /// # Errors
+    /// Returns the same errors as `commit`. A failed readback does not undo a write.
+    pub async fn commit_tracked(self, changed: &mut bool) -> Result<PolicyBindingRecord> {
+        *changed = false;
         if self.current.policies == self.next {
             return Ok(self.current);
         }
@@ -165,6 +174,7 @@ impl PreparedBindingChange<'_> {
         let group = transaction.is_some();
         let mapping = MappedPolicy::new(&self.next.join(","));
         store.api.save_binding(name, group, &mapping, &self.edit, transaction).await?;
+        *changed = true;
         let now = OffsetDateTime::now_utc();
         match (group, self.next.is_empty()) {
             (true, true) => store.cache.delete_group_policy(name, now),

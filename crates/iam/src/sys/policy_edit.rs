@@ -124,9 +124,19 @@ impl PreparedPolicyChange<'_> {
     /// # Errors
     /// Returns storage failures, including an unconfirmed new generation.
     pub async fn commit(self) -> Result<Option<[u8; 16]>> {
+        self.commit_tracked(&mut false).await
+    }
+
+    /// Report the write independently of the result of any later readback.
+    ///
+    /// # Errors
+    /// Returns the same errors as `commit`. A failed readback does not undo a write.
+    pub async fn commit_tracked(self, changed: &mut bool) -> Result<Option<[u8; 16]>> {
+        *changed = false;
         let cache = &self.iam.store.cache;
         if let Some(doc) = self.document {
             self.edit.save(&doc, self.create).await?;
+            *changed = true;
             cache.add_or_update_policy_doc(self.name, &doc, OffsetDateTime::now_utc());
             let record = self.edit.current().await?;
             let revision = record
@@ -135,6 +145,7 @@ impl PreparedPolicyChange<'_> {
             Ok(Some(revision))
         } else {
             self.edit.delete().await?;
+            *changed = true;
             cache.delete_policy_doc(self.name, OffsetDateTime::now_utc());
             Ok(None)
         }

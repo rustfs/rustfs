@@ -12,9 +12,10 @@ use super::pagination_v5::{parse_query, valid_id};
 use super::policies::bindings_v5::PolicyBinding;
 use super::site_replication::SiteReplicationLifecycleGuard;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::runtime_sources::{app_context_from_envelope, object_store_from_envelope};
+use crate::admin::runtime_sources::{AppContext, app_context_from_envelope, object_store_from_envelope};
 use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::utils::owned_json_response;
+use crate::storage::helper::spawn_detached_mutation_owner;
 use futures::{StreamExt as _, stream};
 use http::StatusCode;
 use matchit::Params;
@@ -138,6 +139,20 @@ fn checked_members(req: &AdminRequest, members: Vec<String>) -> S3Result<Vec<Str
     group_members(members, &root.access_key)
 }
 
+// IAM takes ownership of the change. Removed users won't be in the committed
+// group, and unaffected users must keep their sessions on a membership edit.
+fn changed_members(change: &GroupChange) -> Option<Vec<String>> {
+    match change {
+        GroupChange::AddMembers(members) | GroupChange::RemoveMembers(members) => Some(members.clone()),
+        GroupChange::ModifyMembers { add, remove } => Some(add.iter().chain(remove).cloned().collect()),
+        GroupChange::SetEnabled(_) => None,
+    }
+}
+
+async fn revoke_group_members(context: &AppContext, members: &[String]) -> S3Result<()> {
+    crate::app::express_usecase::revoke_express_principal_cluster_wide(Some(context), members.iter().map(String::as_str)).await
+}
+
 pub(super) async fn standalone_write(
     store: Arc<ECStore>,
 ) -> S3Result<(SiteReplicationLifecycleGuard, tokio::sync::OwnedRwLockReadGuard<()>)> {
@@ -177,14 +192,22 @@ fn write_error(error: IamError) -> S3Error {
 impl Operation for CreateGroupV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let iam = authorize(&req, AdminAction::AddUserToGroupAdminAction).await?;
-        let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let context = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let id = create_group_id(req.uri().query())?;
         let request: CreateGroupRequest = read_json_body_with_validated_query(&mut req, MAX_ADMIN_REQUEST_BODY_SIZE).await?;
         let members = checked_members(&req, request.members)?;
-        let _guards = standalone_write(store).await?;
-        let created = iam.create_group(&id, members).await.map_err(write_error)?;
-        // Creating a group does not grant GetGroup or access to its policy bindings.
-        owned_json_response(StatusCode::OK, &Group::from_status(&id, &created.status)?)
+        let guards = standalone_write(context.object_store()).await?;
+        // A disconnect after the IAM commit must not cancel session revocation.
+        let group = spawn_detached_mutation_owner(async move {
+            let _guards = guards;
+            let created = iam.create_group(&id, members).await.map_err(write_error)?;
+            revoke_group_members(&context, &created.members).await?;
+            // Creating a group does not grant GetGroup or access to its policy bindings.
+            Group::from_status(&id, &created.status)
+        })
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))??;
+        owned_json_response(StatusCode::OK, &group)
     }
 }
 
@@ -198,7 +221,7 @@ impl Operation for GroupMutationV5Handler {
             Self::Disable => (AdminAction::DisableGroupAdminAction, ":disable"),
         };
         let iam = authorize(&req, action).await?;
-        let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let context = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let id = group_action_id(req.uri().path(), suffix)?;
         let (etag, change) = match self {
             Self::AddMembers | Self::RemoveMembers => {
@@ -222,13 +245,22 @@ impl Operation for GroupMutationV5Handler {
         if !valid_etag(&etag) {
             return Err(s3_error!(InvalidArgument));
         }
+        let store = context.object_store();
         let deployment = store.id;
-        let _guards = standalone_write(store).await?;
-        let updated = iam
-            .update_group_if_revision(&id, |revision| group_etag(deployment, &id, revision) == etag, change)
-            .await
-            .map_err(write_error)?;
-        owned_json_response(StatusCode::OK, &Group::from_status(&id, &updated.status)?)
+        let guards = standalone_write(store).await?;
+        let group = spawn_detached_mutation_owner(async move {
+            let _guards = guards;
+            let affected = changed_members(&change);
+            let updated = iam
+                .update_group_if_revision(&id, |revision| group_etag(deployment, &id, revision) == etag, change)
+                .await
+                .map_err(write_error)?;
+            revoke_group_members(&context, affected.as_deref().unwrap_or(&updated.members)).await?;
+            Group::from_status(&id, &updated.status)
+        })
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))??;
+        owned_json_response(StatusCode::OK, &group)
     }
 }
 
@@ -424,6 +456,142 @@ impl Operation for GetGroupV5Handler {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn group_revocation_includes_removed_users_without_affecting_unrelated_members() {
+        let added = vec!["added".to_owned()];
+        let removed = vec!["removed".to_owned()];
+        let committed = ["existing".to_owned(), "added".to_owned()];
+        for (change, expected) in [
+            (GroupChange::AddMembers(added.clone()), vec!["added"]),
+            (GroupChange::RemoveMembers(removed.clone()), vec!["removed"]),
+            (
+                GroupChange::ModifyMembers {
+                    add: added,
+                    remove: removed,
+                },
+                vec!["added", "removed"],
+            ),
+            (GroupChange::SetEnabled(true), vec!["existing", "added"]),
+            (GroupChange::SetEnabled(false), vec!["existing", "added"]),
+        ] {
+            assert_eq!(changed_members(&change).as_deref().unwrap_or(&committed), expected.as_slice());
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn group_writes_surface_failed_express_revocation_and_replay_the_unconfirmed_batch() {
+        use crate::admin::operation::test_support::TestRequest;
+        use crate::admin::runtime_sources::ServerContextSlot;
+        use crate::app::gating_test_env::{isolated_multi_pool_ecstore, run_large_stack_test};
+        use crate::storage::storage_api::ecstore_config::com;
+        use http::Method;
+        use rustfs_iam::store::{Store as _, object::IAM_CONFIG_PREFIX};
+        use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+        use serde_json::{Value, json};
+
+        run_large_stack_test("group-express-revocation", || async {
+            let (_directory, _paths, store) = isolated_multi_pool_ecstore().await;
+            ObjectStore::new(store.clone())
+                .save_iam_config(json!({"version":1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+                .await
+                .expect("initialize group IAM store");
+            let iam = rustfs_iam::build_iam_sys(store.clone()).await.expect("ready IAM");
+            let slot = ServerContextSlot::new();
+            let app = Arc::new(AppContext::with_default_interfaces(
+                store.clone(),
+                iam.clone(),
+                Arc::new(rustfs_kms::KmsServiceManager::new()),
+            ));
+            let secret = Uuid::new_v4().to_string();
+            assert!(app.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: "group-admin".into(),
+                secret_key: secret.clone(),
+                status: "on".into(),
+                ..Default::default()
+            }));
+            assert!(slot.install(app));
+            iam.create_user(
+                "member",
+                &AddOrUpdateUserReq {
+                    secret_key: Uuid::new_v4().to_string(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .expect("create member");
+            com::save_config(store.clone(), ECStore::EXPRESS_REVOCATION_META_KEY, b"invalid".to_vec())
+                .await
+                .expect("make revocation unavailable");
+            let request = |path: &str, body: Value| {
+                TestRequest::new(Method::POST, path)
+                    .extension(slot.clone())
+                    .credentials("group-admin", &secret, None)
+                    .header("content-type", "application/json")
+                    .body(body.to_string())
+                    .build()
+            };
+            let revision = async || {
+                let (desc, revision) = iam
+                    .get_group_description_with_revision("team")
+                    .await
+                    .expect("committed group");
+                (desc, group_etag(store.id, "team", revision.expect("group revision")))
+            };
+            let create = request("/rustfs/admin/v5/groups?groupId=team", json!({"members":["users/member"]}));
+            let error = CreateGroupV5Handler
+                .call(create, Params::new())
+                .await
+                .expect_err("revocation failed after creation");
+            assert_eq!(error.code(), &S3ErrorCode::ServiceUnavailable);
+            let (group, etag) = revision().await;
+            assert_eq!(group.members, ["member"]);
+            let disable = request("/rustfs/admin/v5/groups/team:disable", json!({"etag":etag}));
+            let error = GroupMutationV5Handler::Disable
+                .call(disable, Params::new())
+                .await
+                .expect_err("revocation failed after disable");
+            assert_eq!(error.code(), &S3ErrorCode::ServiceUnavailable);
+            let (group, etag) = revision().await;
+            assert_eq!(group.status, STATUS_DISABLED);
+            // The first publication failure must not hide the next item's revision conflict.
+            iam.create_group("other", Vec::new()).await.expect("second group");
+            let body = json!({"requestId": Uuid::new_v4(), "requests":[
+                {"name":"groups/team", "etag":etag, "remove":["users/member"]},
+                {"name":"groups/other", "etag":etag, "remove":["users/member"]}
+            ]});
+            let submit = async || {
+                let request = request("/rustfs/admin/v5/groups:batchModifyMembers", body.clone());
+                let response = batch::BatchModifyGroupMembersV5Handler
+                    .call(request, Params::new())
+                    .await
+                    .expect("submit or replay");
+                let (_, _, mut body) = response.into_parts();
+                serde_json::from_slice::<Value>(&body.store_all_limited(4096).await.expect("operation body")).expect("operation")
+            };
+            let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                loop {
+                    let operation = submit().await;
+                    if operation["done"] == true {
+                        break operation;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("complete group operation");
+            assert_eq!(result["metadata"]["succeededCount"], 0);
+            assert_eq!(result["metadata"]["failedRequests"]["0"]["code"], 2);
+            assert_eq!(result["metadata"]["failedRequests"]["1"]["code"], 10);
+            assert!(result.get("response").is_none());
+            let (group, committed) = revision().await;
+            assert!(group.members.is_empty());
+            assert_eq!(submit().await, result);
+            assert_eq!(revision().await.1, committed);
+        });
+    }
 
     #[test]
     fn create_group_requires_one_id_and_explicit_user_references() {

@@ -10,14 +10,20 @@ use super::{
 use crate::admin::handlers::{
     admin_v5::{can_write_local_settings, read_limited_json_body, valid_etag},
     bucket_settings_v5::{authenticate_settings_request, named_fields},
+    iam_directory_v5::confirm_iam_change,
+    iam_error::iam_error_to_s3_error,
     pagination_v5::valid_id,
-    policies::bindings_v5::{PolicyBinding, edit::Mutation},
+    policies::bindings_v5::{
+        PolicyBinding,
+        edit::{Mutation, revoke_express_binding},
+    },
     service_accounts_v5::service_etag,
     upload_v5::canonical_id,
     users_v5::user_etag,
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::storage_api::runtime::ECStore;
+use crate::app::express_usecase::revoke_express_principal_cluster_wide;
 use http::Method;
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
@@ -237,6 +243,15 @@ fn failed(error: IamError) -> Outcome {
     }
 }
 
+// After the IAM commit starts, a lost publication cannot be reported as a
+// failure before execution. Unchanged bindings need no publication.
+async fn confirm_change<T>(committed: Result<T, IamError>, changed: bool, revoke: impl Future<Output = S3Result<()>>) -> Outcome {
+    match confirm_iam_change(committed.map_err(iam_error_to_s3_error), changed, revoke).await {
+        Ok(_) => Outcome::Succeeded,
+        Err(_) => Outcome::Unconfirmed,
+    }
+}
+
 async fn recheck(req: &mut AdminRequest, store: &Arc<ECStore>, receipt: &Receipt) -> S3Result<()> {
     let current = authenticate_settings_request(req).await?;
     if !Arc::ptr_eq(&current, store) || owner(req).await? != receipt.key.caller {
@@ -249,7 +264,7 @@ pub(super) async fn apply(req: &mut AdminRequest, store: &Arc<ECStore>, receipt:
     let grant = receipt.actions.grant.ok_or_else(|| s3_error!(AccessDenied))?;
     let directory = DirectoryRequest::resolve(req).await?;
     grant.require(&directory).await?;
-    let ctx = directory.context()?;
+    let ctx = directory.shared_context()?;
     let root = ctx.action_credentials().get().ok_or_else(|| s3_error!(ServiceUnavailable))?;
     let iam = ctx.iam().handle();
     if !can_write_local_settings(store) {
@@ -276,7 +291,9 @@ pub(super) async fn apply(req: &mut AdminRequest, store: &Arc<ECStore>, receipt:
                 Ok(edit) => edit,
                 Err(error) => return Ok(failed(error)),
             };
-            Ok(edit.commit().await.map_or(Outcome::Unconfirmed, |_| Outcome::Succeeded))
+            let mut changed = false;
+            let result = edit.commit_tracked(&mut changed).await;
+            Ok(confirm_change(result, changed, revoke_express_binding(&ctx, id, kind == "groups")).await)
         }
         (Item::Delete(target), Grant::DeleteUsers) => {
             let id = target.name.strip_prefix("users/").ok_or_else(|| s3_error!(InvalidArgument))?;
@@ -291,7 +308,9 @@ pub(super) async fn apply(req: &mut AdminRequest, store: &Arc<ECStore>, receipt:
                 Err(error) => return Ok(failed(error)),
             };
             recheck(req, store, receipt).await?;
-            Ok(edit.commit().await.map_or(Outcome::Unconfirmed, |_| Outcome::Succeeded))
+            let mut changed = false;
+            let result = edit.commit_tracked(&mut changed).await;
+            Ok(confirm_change(result, changed, revoke_express_principal_cluster_wide(Some(&ctx), [id])).await)
         }
         (Item::Delete(target), Grant::DeleteServiceAccounts | Grant::DeleteOwnedAccounts) => {
             let id = target
@@ -322,7 +341,9 @@ pub(super) async fn apply(req: &mut AdminRequest, store: &Arc<ECStore>, receipt:
                     Ok(edit) => edit,
                     Err(error) => return Ok(failed(error)),
                 };
-                Ok(edit.commit().await.map_or(Outcome::Unconfirmed, |_| Outcome::Succeeded))
+                let mut changed = false;
+                let result = edit.commit_tracked(&mut changed).await;
+                Ok(confirm_change(result, changed, revoke_express_principal_cluster_wide(Some(&ctx), [id])).await)
             })
             .await
         }

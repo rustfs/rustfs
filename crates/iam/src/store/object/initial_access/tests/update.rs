@@ -50,7 +50,12 @@ async fn set_user_access_preserves_disabled_identity_and_serializes_legacy_remov
     let legacy = iam.remove_users_from_group("second", vec![user.into()]);
     tokio::pin!(legacy);
     assert!(timeout(Duration::from_millis(50), &mut legacy).await.is_err());
-    let result = timeout(Duration::from_secs(8), change.commit()).await.unwrap().unwrap();
+    let mut changed = false;
+    let result = timeout(Duration::from_secs(8), change.commit_tracked(&mut changed))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(changed);
     assert_eq!(result.status, AccountStatus::Disabled);
     assert_eq!(result.groups, ["second"]);
     assert_eq!(result.direct.policies, ["readwrite"]);
@@ -136,6 +141,36 @@ async fn set_user_access_rejects_missing_references_and_never_clears_omitted_pol
             .await,
         Err(Error::UserRevisionMismatch)
     ));
+}
+
+#[tokio::test]
+#[serial]
+async fn set_user_access_does_not_report_a_write_while_another_user_needs_recovery() {
+    let (_temp, store) = plugin_delegation_store().await;
+    let owner = "access-recovering";
+    let target = "access-waiting";
+    let (iam, cache) = create(&store, owner).await;
+    iam.prepare_user_creation(target, "fixture-secret".into())
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    let current = iam.user_access_record(owner).await.unwrap();
+    let edit = iam
+        .prepare_user_access(target, &[], &[], Some(&["readonly".into()]), |_| true)
+        .await
+        .unwrap();
+    let pending = plan(&store, owner, &current).await;
+    pending.record_intent().await.unwrap();
+    *cache.cache.initial_access.write().await = Some(pending);
+    let mut changed = true;
+    let rejected = timeout(Duration::from_secs(8), edit.commit_tracked(&mut changed))
+        .await
+        .unwrap();
+    assert!(rejected.is_err());
+    assert!(!changed);
+    assert!(iam.user_access_record(target).await.unwrap().direct.policies.is_empty());
 }
 
 #[tokio::test]

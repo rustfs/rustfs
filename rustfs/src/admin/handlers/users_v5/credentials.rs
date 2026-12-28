@@ -19,6 +19,7 @@ use crate::admin::handlers::pagination_v5::{parse_query, valid_id};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::service::caller_identity::CallerIdentity;
 use crate::admin::utils::owned_json_response;
+use crate::app::express_usecase::revoke_express_principal_cluster_wide;
 use http::{Method, StatusCode};
 use matchit::Params;
 use rustfs_iam::sys::SITE_REPLICATOR_SERVICE_ACCOUNT;
@@ -239,7 +240,7 @@ impl Operation for UserCredentialV5Handler {
         }
         let directory = DirectoryRequest::resolve(&req).await?;
         directory.require(action, None).await.inspect_err(denied)?;
-        let context = directory.context()?;
+        let context = directory.shared_context()?;
         let root = context
             .action_credentials()
             .get()
@@ -260,6 +261,8 @@ impl Operation for UserCredentialV5Handler {
                 };
                 emit_audit(&audit, record.with_session_access_key(Some(&actor)));
                 let revoked = result.map_err(write_error)?;
+                // A missing STS count still means the password was changed.
+                revoke_express_principal_cluster_wide(Some(&context), [id.as_str()]).await?;
                 owned_json_response(StatusCode::OK, &password_change(revoked))
             })
             .await

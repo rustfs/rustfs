@@ -22,13 +22,15 @@ use crate::admin::handlers::{
     },
     bucket_settings_v5::{authenticate_settings_request, present_request_id},
     groups_v5::{batch, standalone_write},
-    iam_directory_v5::{DirectoryRequest, service_action_id},
+    iam_directory_v5::{DirectoryRequest, confirm_iam_change, service_action_id},
     mutation_receipt_v5::{Admission, Request},
     pagination_v5::parse_query,
     service_accounts_v5::{Summary, service_etag},
 };
+use crate::admin::runtime_sources::AppContext;
 use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::utils::owned_json_response;
+use crate::app::express_usecase::revoke_express_principal_cluster_wide;
 use input::{Body, Change, Input, Parsed, Rotate, Update};
 use rustfs_iam::{
     error::Error as IamError,
@@ -277,7 +279,7 @@ impl Authority {
         receipt.response(None)
     }
 
-    async fn execute(&self, store: Arc<ECStore>, input: Input, request: Request) -> S3Result<AdminResponse> {
+    async fn execute(&self, app: &AppContext, store: Arc<ECStore>, input: Input, request: Request) -> S3Result<AdminResponse> {
         let create_parent = match &input.change {
             Change::Create { parent, .. } => Some(parent.as_str()),
             _ => None,
@@ -318,7 +320,14 @@ impl Authority {
             Admission::Replay(value) => return self.replay(&input, value).await,
             Admission::Fresh(value) => value,
         };
-        let receipt = match edit.commit().await.map_err(write_error)? {
+        let mut changed = false;
+        let committed = confirm_iam_change(
+            edit.commit_tracked(&mut changed).await.map_err(write_error),
+            changed && create_parent.is_none(),
+            revoke_express_principal_cluster_wide(Some(app), [input.id.as_str()]),
+        )
+        .await?;
+        let receipt = match committed {
             Some((mut summary, generation)) => {
                 let etag = service_etag(store.id, &summary.access_key, generation);
                 let expiration = summary.expiration;
@@ -390,7 +399,7 @@ impl Operation for ServiceAccountWriteV5Handler {
             return Err(unavailable());
         }
         let directory = DirectoryRequest::resolve(&req).await?;
-        let context = directory.context()?;
+        let context = directory.shared_context()?;
         if directory.disabled(method) || (!matches!(parsed.body, Body::Create(..)) && directory.disabled("GetServiceAccount")) {
             return Err(unavailable());
         }
@@ -425,7 +434,7 @@ impl Operation for ServiceAccountWriteV5Handler {
         };
         tokio::spawn(async move {
             let _guards = guards;
-            with_scoped_root_credentials(Some(root), authority.execute(store, input, request)).await
+            with_scoped_root_credentials(Some(root), authority.execute(&context, store, input, request)).await
         })
         .await
         .map_err(|_| unavailable())?

@@ -15,7 +15,7 @@
 //! End-to-end verification of AWS S3 Express One Zone (Directory Buckets) & S3 Control APIs
 //! covering E2E-01 through E2E-11 against a real spawned RustFS server.
 
-use crate::common::{RustFSTestEnvironment, init_logging};
+use crate::common::{RustFSTestEnvironment, admin_ok, init_logging};
 use hmac::{Hmac, KeyInit, Mac};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use reqwest::Client;
@@ -1792,6 +1792,30 @@ async fn verify_paged_append_reads(client: &ExpressHttpClient, host: &str, key: 
     etag.to_owned()
 }
 
+async fn verify_admin_revocation_replay(env: &RustFSTestEnvironment) -> TestResult {
+    let create = serde_json::json!({"secretKey": uuid::Uuid::new_v4().simple().to_string()});
+    let created = admin_ok(env, Method::POST, "/rustfs/admin/v5/users?userId=express-test", Some(create.to_string())).await?;
+    let user: serde_json::Value = serde_json::from_str(&created)?;
+    let body = serde_json::json!({"etag": user["etag"], "requestId": uuid::Uuid::new_v4().to_string()}).to_string();
+
+    // Disable must publish the Express watermark before returning. Replaying
+    // its receipt must not publish another revocation.
+    let path = std::path::Path::new(&env.temp_dir).join(".rustfs.sys/s3express/revocation.json/xl.meta");
+    let before = path.try_exists()?.then(|| std::fs::read(&path)).transpose()?;
+    let disable = "/rustfs/admin/v5/users/express-test:disable";
+    let response = admin_ok(env, Method::POST, disable, Some(body.clone())).await?;
+    let published = std::fs::read(&path)?;
+    assert!(!published.is_empty() && before.as_ref() != Some(&published));
+    let replay = admin_ok(env, Method::POST, disable, Some(body)).await?;
+    assert_eq!(response, replay);
+    let disabled: serde_json::Value = serde_json::from_str(&response)?;
+    assert_ne!(user["etag"], disabled["etag"]);
+    let no_op = serde_json::json!({"etag": disabled["etag"], "requestId": uuid::Uuid::new_v4().to_string()});
+    assert_eq!(admin_ok(env, Method::POST, disable, Some(no_op.to_string())).await?, response);
+    assert!(std::fs::read(&path)? == published);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_s3_express_paged_append_rename_restart_e2e() -> TestResult {
     init_logging();
@@ -1854,6 +1878,7 @@ async fn test_s3_express_paged_append_rename_restart_e2e() -> TestResult {
     let bucket = format!("e2e-paged--{AZ_ID}--x-s3");
     let host = format!("{bucket}.s3express-{AZ_ID}.{REGION}.amazonaws.com");
     create_directory(&client, &regional, &bucket).await;
+    verify_admin_revocation_replay(&env).await?;
     let source = "/paged/source.bin";
     let target = "/archive/renamed.bin";
     let mut expected = Vec::new();

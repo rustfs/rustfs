@@ -38,6 +38,25 @@ fn preview() -> Receipt {
     }
 }
 
+#[tokio::test]
+async fn iam_import_confirms_express_revocation_before_advancing_to_the_next_row() {
+    for outcome in [Outcome::Applied, Outcome::Unconfirmed] {
+        let mut published = false;
+        let confirmed = confirm_change((outcome, true), async {
+            published = true;
+            Ok(())
+        })
+        .await;
+        assert!(published);
+        assert!(confirmed == outcome);
+        assert!(confirm_change((outcome, true), async { Err(unavailable()) }).await == Outcome::Unconfirmed);
+    }
+    for outcome in [Outcome::Failed, Outcome::Unconfirmed] {
+        let rejected = confirm_change((outcome, false), async { panic!("rejected rows have no IAM change") }).await;
+        assert!(rejected == outcome);
+    }
+}
+
 #[test]
 fn iam_import_claim_needs_the_exact_successful_preview() {
     let mut prior = preview();

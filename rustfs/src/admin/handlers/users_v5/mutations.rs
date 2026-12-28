@@ -5,11 +5,12 @@ use super::{DirectoryRequest, User, user_etag};
 use crate::admin::handlers::admin_v5::{can_write_local_settings, etag_mismatch, read_limited_json_body, valid_etag};
 use crate::admin::handlers::bucket_settings_v5::{authenticate_settings_request, present_request_id};
 use crate::admin::handlers::groups_v5::{batch, standalone_write};
-use crate::admin::handlers::iam_directory_v5::user_action_id;
+use crate::admin::handlers::iam_directory_v5::{confirm_iam_change, user_action_id};
 use crate::admin::handlers::mutation_receipt_v5::{Admission, Request};
 use crate::admin::handlers::pagination_v5::parse_query;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::utils::owned_json_response;
+use crate::app::express_usecase::revoke_express_principal_cluster_wide;
 use http::{Method, StatusCode};
 use matchit::Params;
 use rustfs_iam::error::Error as IamError;
@@ -136,7 +137,7 @@ impl Operation for UserMutationV5Handler {
         }
         let directory = DirectoryRequest::resolve(&req).await?;
         directory.require(action, None).await?;
-        let context = directory.context()?;
+        let context = directory.shared_context()?;
         let root = context
             .action_credentials()
             .get()
@@ -170,8 +171,15 @@ impl Operation for UserMutationV5Handler {
                 Admission::Replay(value) => return operation.reply(&id, &value),
                 Admission::Fresh(permit) => permit,
             };
-            let receipt = match edit.commit().await.map_err(write_error)? {
-                Some(revision) => json!({"etag":user_etag(store.id, &id, revision)}),
+            let mut changed = false;
+            let next = confirm_iam_change(
+                edit.commit_tracked(&mut changed).await.map_err(write_error),
+                changed,
+                revoke_express_principal_cluster_wide(Some(&context), [id.as_str()]),
+            )
+            .await?;
+            let receipt = match next {
+                Some(rev) => json!({"etag":user_etag(store.id, &id, rev)}),
                 None => json!({}),
             };
             permit.finish(&receipt).await?;

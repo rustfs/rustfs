@@ -9,13 +9,14 @@ use crate::admin::handlers::{
     admin_v5::{can_write_local_settings, read_limited_json_body, valid_etag},
     bucket_settings_v5::{authenticate_settings_request, present_request_id, present_value},
     groups_v5::{batch, standalone_write},
-    iam_directory_v5::{MAX_IAM_PATH_SEGMENT_BYTES, user_action_id},
+    iam_directory_v5::{MAX_IAM_PATH_SEGMENT_BYTES, confirm_iam_change, user_action_id},
     mutation_receipt_v5::{Admission, Request},
     pagination_v5::valid_id,
     policies::bindings_v5::PolicyBinding,
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::utils::owned_json_response;
+use crate::app::express_usecase::revoke_express_principal_cluster_wide;
 use http::{Method, StatusCode};
 use matchit::Params;
 use rustfs_iam::sys::{SITE_REPLICATOR_SERVICE_ACCOUNT, UserAccessRecord};
@@ -182,7 +183,7 @@ impl Operation for SetUserAccessV5Handler {
         if directory.disabled("GetUser") {
             return Err(s3_error!(ServiceUnavailable));
         }
-        let ctx = directory.context()?;
+        let ctx = directory.shared_context()?;
         let root = ctx.action_credentials().get().ok_or_else(|| s3_error!(ServiceUnavailable))?;
         if id == root.access_key || id == SITE_REPLICATOR_SERVICE_ACCOUNT {
             return Err(s3_error!(InvalidArgument));
@@ -215,11 +216,17 @@ impl Operation for SetUserAccessV5Handler {
                 Admission::Replay(value) => return response(&id, value),
                 Admission::Fresh(permit) => permit,
             };
-            let next = plan.commit().await.map_err(write_error)?;
+            let mut changed = false;
+            let next = confirm_iam_change(
+                plan.commit_tracked(&mut changed).await.map_err(write_error),
+                changed,
+                revoke_express_principal_cluster_wide(Some(&ctx), [id.as_str()]),
+            )
+            .await?;
             let receipt = json!({
                 "status":if next.status==AccountStatus::Enabled {"ENABLED"}else{"DISABLED"},
                 "etag":user_etag(store.id,&id,next.direct.principal_revision),
-                "accessEtag":access_etag(store.id,&id,&next),
+                "accessEtag":access_etag(store.id, &id, &next),
             });
             permit.finish(&receipt).await?;
             response(&id, receipt)

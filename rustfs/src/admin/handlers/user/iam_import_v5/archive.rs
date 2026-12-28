@@ -315,7 +315,10 @@ pub(super) async fn inspect(req: &AdminRequest, changes: &mut [Change]) -> S3Res
 }
 
 impl Change {
-    pub(super) async fn apply(self, iam: &Iam, caller: &Credentials) -> Outcome {
+    pub(super) async fn apply(self, iam: &Iam, caller: &Credentials) -> (Outcome, bool) {
+        // Service imports can identify pre-write failures even when the
+        // archive keeps the conservative Unconfirmed receipt for that row.
+        let mut restored = None;
         let name = self.name.as_str();
         let result = match self.asset {
             Asset::Policy(policy) if policy.is_empty() => iam.delete_policy(name, true).await,
@@ -327,24 +330,25 @@ impl Change {
                     && should_restore_group_as_disabled(&group.status)
                     && iam.set_group_status(name, false).await.is_err()
                 {
-                    return Outcome::Unconfirmed;
+                    return (Outcome::Unconfirmed, true);
                 }
                 added.map(|_| ())
             }
-            Asset::Prepared(service) => service.commit(iam, caller).await,
+            Asset::Prepared(service) => service.commit_tracked(iam, caller, restored.insert(false)).await,
             Asset::Binding(mapping) => {
                 let (kind, group) = match self.category {
                     Category::UserPolicyBindings => (UserType::Reg, false),
                     Category::GroupPolicyBindings => (GROUP_POLICY_MAPPING_USER_TYPE, true),
                     Category::StsPolicyBindings => (UserType::Sts, false),
-                    _ => return Outcome::Failed,
+                    _ => return (Outcome::Failed, false),
                 };
                 iam.policy_db_set(name, kind, group, &mapping.policies).await.map(|_| ())
             }
-            Asset::Service(_) => return Outcome::Failed,
+            Asset::Service(_) => return (Outcome::Failed, false),
         };
         match result {
-            Ok(()) => Outcome::Applied,
+            Ok(()) => (Outcome::Applied, true),
+            Err(_) if restored == Some(true) => (Outcome::Unconfirmed, true),
             Err(
                 IamError::InvalidArgument
                 | IamError::AccessKeyAlreadyExists
@@ -353,10 +357,10 @@ impl Change {
                 | IamError::NoSuchGroup(_)
                 | IamError::NoSuchPolicy
                 | IamError::NoSuchUser(_),
-            ) => Outcome::Failed,
+            ) => (Outcome::Failed, false),
             // A user update can fail after committing credentials, for example
             // during session revocation. Never describe such I/O as reversible.
-            Err(_) => Outcome::Unconfirmed,
+            Err(_) => (Outcome::Unconfirmed, restored.is_none()),
         }
     }
 }

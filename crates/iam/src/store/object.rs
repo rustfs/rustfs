@@ -2379,7 +2379,9 @@ mod tests {
             .prepare_policy_change(id, Create(policy_fixture()), |_| panic!("no prior revision"))
             .await
             .unwrap();
-        let first = create.commit().await.unwrap().unwrap();
+        let mut changed = false;
+        let first = create.commit_tracked(&mut changed).await.unwrap().unwrap();
+        assert!(changed);
         assert_eq!(iam.policy_with_revision(id).await.unwrap().1, Some(first));
         assert!(iam.info_policy(id).await.is_ok());
         assert!(matches!(
@@ -2745,7 +2747,9 @@ mod tests {
             .await
             .unwrap();
         let edit = iam.prepare_user_change(id, Status(Disabled), |v| v == first).await.unwrap();
-        let disabled = edit.commit().await.unwrap().unwrap();
+        let mut changed = false;
+        let disabled = edit.commit_tracked(&mut changed).await.unwrap().unwrap();
+        assert!(changed);
         assert_ne!(disabled, first);
         let info = iam.get_user_info(id).await.unwrap();
         assert_eq!(info.status, Disabled);
@@ -2763,7 +2767,8 @@ mod tests {
             .prepare_user_change(id, Status(Disabled), |v| v == disabled)
             .await
             .unwrap();
-        assert_eq!(no_op.commit().await.unwrap(), Some(disabled));
+        assert_eq!(no_op.commit_tracked(&mut changed).await.unwrap(), Some(disabled));
+        assert!(!changed);
         let edit = iam.prepare_user_change(id, Status(Enabled), |v| v == disabled).await.unwrap();
         let enabled = edit.commit().await.unwrap().unwrap();
         assert_ne!(enabled, disabled);
@@ -2855,7 +2860,9 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let attached = edit.commit().await.unwrap();
+            let mut changed = false;
+            let attached = edit.commit_tracked(&mut changed).await.unwrap();
+            assert!(changed);
             assert_eq!(attached.policies, ["readonly"]);
             let replay = iam
                 .lock_binding_target(id, group)
@@ -2864,9 +2871,10 @@ mod tests {
                 .prepare(Attach, &["readonly".into()], |_| true)
                 .await
                 .unwrap()
-                .commit()
+                .commit_tracked(&mut changed)
                 .await
                 .unwrap();
+            assert!(!changed);
             assert_eq!(replay.mapping_revision, attached.mapping_revision);
             iam.policy_db_set_at(id, UserType::Reg, group, "readonly", fixed)
                 .await
@@ -4431,12 +4439,20 @@ mod tests {
         let mut invalid = options();
         invalid.secret_key.clear();
         assert!(ImportedServiceAccount::prepare(parent, None, invalid).is_err());
-        assert!(restore(&root.access_key).commit(&iam, &root).await.is_err());
+        let mut changed = true;
+        assert!(
+            restore(&root.access_key)
+                .commit_tracked(&iam, &root, &mut changed)
+                .await
+                .is_err()
+        );
+        assert!(!changed);
         let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
         let preserved = cold.service_account_version(key, &root).await.unwrap().unwrap();
         assert_eq!(preserved.generation, original.generation);
         assert_eq!(preserved.summary.parent_user, parent);
-        restore(parent).commit(&iam, &root).await.unwrap();
+        restore(parent).commit_tracked(&iam, &root, &mut changed).await.unwrap();
+        assert!(changed);
         let updated = cold.service_account_version(key, &root).await.unwrap().unwrap();
         assert_ne!(updated.generation, original.generation);
         assert!(!updated.summary.enabled);
@@ -4527,7 +4543,9 @@ mod tests {
             .unwrap()
             .change(None, |seen| seen == changed)
             .unwrap();
-        assert!(deletion.commit().await.unwrap().is_none());
+        let mut deleted = false;
+        assert!(deletion.commit_tracked(&mut deleted).await.unwrap().is_none());
+        assert!(deleted);
         assert!(store.service_account_revision(key).await.unwrap().is_none());
         assert!(iam.get_user(key).await.is_none());
         store.save_user_identity(key, UserType::Svc, same, None).await.unwrap();

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::super::UserCredentialV5Handler::{Create, Reset};
+use super::super::{SetUserAccessV5Handler, access::matching_revision};
 use super::{UserMutationV5Handler::*, *};
 use crate::admin::operation::test_support::TestRequest;
 use proptest::prelude::*;
@@ -176,6 +177,8 @@ fn user_mutations_use_distinct_actions_and_never_replay_a_write_on_a_successor()
         assert_eq!(disabled["status"], "DISABLED");
         assert_eq!(disabled.as_object().unwrap().len(), 4);
         let current = disabled["etag"].as_str().unwrap();
+        let same = Disable.call(status(current, "disable", Uuid::new_v4()), Params::new()).await;
+        assert_eq!(value(same).await, disabled);
         let enable = || Enable.call(status(current, "enable", Uuid::new_v4()), Params::new());
         assert_eq!(enable().await.unwrap_err().status_code(), Some(StatusCode::FORBIDDEN));
         iam.policy_db_set(actor, UserType::Reg, false, "enable").await.unwrap();
@@ -293,5 +296,26 @@ fn user_mutations_use_distinct_actions_and_never_replay_a_write_on_a_successor()
             .unwrap();
         assert_eq!(assign().await.unwrap_err().status_code(), Some(StatusCode::FORBIDDEN));
         assert_eq!(iam.policy_binding_record(provisioned, false).await.unwrap().policies, ["enable"]);
+
+        let access = iam.user_access_record(provisioned).await.unwrap();
+        let mut user = User::basic(provisioned.into(), AccountStatus::Enabled);
+        user.etag = Some(granted["etag"].as_str().unwrap().to_owned());
+        let original =
+            matching_revision(store.id, &user, &["groups/restricted".into()], &["policies/enable".into()], &access).unwrap();
+        let replace = |etag: &str, key: Uuid| {
+            let url = format!("/rustfs/admin/v5/users/{provisioned}:setAccess");
+            let body = json!({"etag":etag,"policies":["policies/disable"],"requestId":key});
+            SetUserAccessV5Handler.call(signed(&url, body), Params::new())
+        };
+        let key = Uuid::new_v4();
+        assert_eq!(replace(&original, key).await.unwrap_err().status_code(), Some(StatusCode::FORBIDDEN));
+        iam.policy_db_set(actor, UserType::Reg, false, "assign-policy").await.unwrap();
+        let replaced = value(replace(&original, key).await).await;
+        assert_eq!(replaced["etag"], granted["etag"]);
+        let changed = replaced["accessEtag"].as_str().unwrap();
+        assert_ne!(changed, original);
+        assert_eq!(value(replace(&original, key).await).await, replaced);
+        assert_eq!(value(replace(changed, Uuid::new_v4()).await).await, replaced);
+        assert_eq!(iam.policy_binding_record(provisioned, false).await.unwrap().policies, ["disable"]);
     });
 }

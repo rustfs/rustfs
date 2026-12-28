@@ -4,7 +4,7 @@
 //! One conditional commit per IAM target. Only the worker holding the original, authenticated
 //! request can start a change. A receipt never contains the request or caller credentials.
 
-use super::{checked_members, group_etag, standalone_write};
+use super::{changed_members, checked_members, group_etag, revoke_group_members, standalone_write};
 use crate::admin::handlers::admin_v5::{read_limited_json_body, valid_etag};
 use crate::admin::handlers::bucket_settings_v5::authenticate_settings_request;
 use crate::admin::handlers::iam_directory_v5::{DirectoryRequest, MAX_IAM_PATH_SEGMENT_BYTES};
@@ -304,17 +304,23 @@ async fn apply(req: &mut AdminRequest, store: &Arc<ECStore>, receipt: &Receipt, 
     }
     .require(&directory)
     .await?;
-    let iam = directory.context()?.iam().handle();
+    let context = directory.context()?;
+    let iam = context.iam().handle();
     let change = GroupChange::ModifyMembers {
         add: delta.add,
         remove: delta.remove,
     };
+    let affected = changed_members(&change);
     let group = &delta.name;
     let result = iam
         .update_group_if_revision(group, |revision| group_etag(store.id, group, revision) == delta.etag, change)
         .await;
     Ok(match result {
-        Ok(_) => Outcome::Succeeded,
+        Ok(updated) => match revoke_group_members(context, affected.as_deref().unwrap_or(&updated.members)).await {
+            Ok(()) => Outcome::Succeeded,
+            // The group is durable. A failure here must not invite a second write.
+            Err(_) => Outcome::Unconfirmed,
+        },
         Err(IamError::GroupRevisionMismatch) => Outcome::Conflict,
         Err(IamError::NoSuchGroup(_) | IamError::NoSuchUser(_)) => Outcome::NotFound,
         Err(IamError::IAMActionNotAllowed | IamError::InvalidArgument) => Outcome::Invalid,

@@ -26,6 +26,22 @@ pub(super) async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Resu
     Ok(directory.context()?.iam().handle())
 }
 
+/// Publish after releasing the IAM edit guards, even if the committed
+/// value could not be read back. Keep the original error in that case.
+pub(super) async fn confirm_iam_change<T>(
+    committed: S3Result<T>,
+    changed: bool,
+    revoke: impl Future<Output = S3Result<()>>,
+) -> S3Result<T> {
+    if !changed {
+        return committed;
+    }
+    let publication = revoke.await;
+    let value = committed?;
+    publication?;
+    Ok(value)
+}
+
 /// Resolve the signer once. Every section still requires its own IAM action.
 pub(super) struct DirectoryRequest<'a> {
     req: &'a AdminRequest,
@@ -55,6 +71,11 @@ impl<'a> DirectoryRequest<'a> {
             return Err(s3_error!(ServiceUnavailable));
         }
         Ok(&self.app)
+    }
+
+    pub(super) fn shared_context(&self) -> S3Result<Arc<AppContext>> {
+        self.context()?;
+        Ok(Arc::clone(&self.app))
     }
 
     pub(super) fn disabled(&self, method: &str) -> bool {
@@ -277,6 +298,30 @@ pub(super) fn page<T: Serialize>(
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[tokio::test]
+    async fn iam_readback_failure_still_revokes_and_preserves_the_original_failure() {
+        for error in [
+            s3_error!(AccessDenied),
+            s3_error!(NoSuchResource),
+            s3_error!(ServiceUnavailable),
+        ] {
+            let status = error.status_code();
+            let mut published = false;
+            let failed = confirm_iam_change::<()>(Err(error), true, async {
+                published = true;
+                Err(s3_error!(InternalError))
+            })
+            .await;
+            assert!(published);
+            assert_eq!(failed.unwrap_err().status_code(), status);
+        }
+        let rejected = confirm_iam_change::<()>(Err(s3_error!(ServiceUnavailable)), false, async {
+            panic!("a rejected edit cannot revoke")
+        })
+        .await;
+        assert_eq!(rejected.unwrap_err().status_code(), Some(http::StatusCode::SERVICE_UNAVAILABLE));
+    }
 
     #[test]
     fn directory_detail_binds_the_path_and_view() {

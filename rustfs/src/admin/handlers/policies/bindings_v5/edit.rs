@@ -7,12 +7,14 @@ use super::{PolicyBinding, valid_segment};
 use crate::admin::handlers::admin_v5::{can_write_local_settings, etag_mismatch, read_limited_json_body, valid_etag};
 use crate::admin::handlers::bucket_settings_v5::{authenticate_settings_request, present_request_id};
 use crate::admin::handlers::groups_v5::{batch, standalone_write};
-use crate::admin::handlers::iam_directory_v5::{DirectoryRequest, authorize};
+use crate::admin::handlers::iam_directory_v5::{DirectoryRequest, authorize, confirm_iam_change};
 use crate::admin::handlers::iam_error::iam_error_to_s3_error;
 use crate::admin::handlers::mutation_receipt_v5::{Admission, Request};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
+use crate::admin::runtime_sources::AppContext;
 use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::utils::owned_json_response;
+use crate::app::express_usecase::{revoke_express_iam_policy_cluster_wide, revoke_express_principal_cluster_wide};
 use http::{Method, StatusCode};
 use matchit::Params;
 use rustfs_iam::error::Error as IamError;
@@ -89,6 +91,17 @@ fn write_error(error: IamError) -> S3Error {
     }
 }
 
+pub(in crate::admin::handlers) async fn revoke_express_binding(app: &AppContext, id: &str, group: bool) -> S3Result<()> {
+    if !group {
+        return revoke_express_principal_cluster_wide(Some(app), [id]).await;
+    }
+    let Ok(description) = app.iam().handle().get_group_description(id).await else {
+        // The affected principals cannot be isolated if membership is unavailable.
+        return revoke_express_iam_policy_cluster_wide(Some(app)).await;
+    };
+    revoke_express_principal_cluster_wide(Some(app), description.members.iter().map(String::as_str)).await
+}
+
 fn replay(principal: &str, value: Value) -> S3Result<AdminResponse> {
     let row: PolicyBinding = serde_json::from_value(value).map_err(|_| s3_error!(ServiceUnavailable))?;
     if row.principal != principal
@@ -117,18 +130,14 @@ async fn apply(
         return Err(s3_error!(ServiceUnavailable));
     }
     let guards = standalone_write(store.clone()).await?;
-    let directory = DirectoryRequest::resolve(&req).await?;
+    let app = DirectoryRequest::resolve(&req).await?.shared_context()?;
     if !group {
-        let root = directory
-            .context()?
-            .action_credentials()
-            .get()
-            .ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let root = app.action_credentials().get().ok_or_else(|| s3_error!(ServiceUnavailable))?;
         if crate::auth::constant_time_eq(&root.access_key, &id) {
             return Err(s3_error!(InvalidArgument));
         }
     }
-    let iam = directory.context()?.iam().handle();
+    let iam = app.iam().handle();
     let target = iam.lock_binding_target(&id, group).await.map_err(write_error)?;
     let current = authenticate_settings_request(&mut req).await?;
     if !Arc::ptr_eq(&store, &current) || !can_write_local_settings(&store) {
@@ -164,7 +173,13 @@ async fn apply(
         Admission::Replay(value) => return replay(&principal, value),
         Admission::Fresh(permit) => permit,
     };
-    let record = edit.commit().await.map_err(write_error)?;
+    let mut changed = false;
+    let record = confirm_iam_change(
+        edit.commit_tracked(&mut changed).await.map_err(write_error),
+        changed,
+        revoke_express_binding(&app, &id, group),
+    )
+    .await?;
     let row = PolicyBinding::from_record(store.id, principal, &record)?;
     permit
         .finish(&serde_json::to_value(&row).map_err(|_| s3_error!(ServiceUnavailable))?)

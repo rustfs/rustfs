@@ -126,7 +126,16 @@ impl PreparedUserAccess<'_> {
     /// # Errors
     /// Returns persistence and recovery failures. An unresolved activation
     /// retains its object guards for the next IAM reload.
-    pub async fn commit(mut self) -> Result<UserAccessRecord> {
+    pub async fn commit(self) -> Result<UserAccessRecord> {
+        self.commit_tracked(&mut false).await
+    }
+
+    /// Report the write independently of the result of any later readback.
+    ///
+    /// # Errors
+    /// Returns the same errors as `commit`. A failed readback does not undo a write.
+    pub async fn commit_tracked(mut self, changed: &mut bool) -> Result<UserAccessRecord> {
+        *changed = false;
         let Some(plan) = self.plan else { return Ok(self.next) };
         let cache = &self.iam.store.cache;
         let _reload = cache.pause_reload().await;
@@ -137,7 +146,11 @@ impl PreparedUserAccess<'_> {
         plan.record_intent().await?;
         let activation = recovery.insert(plan);
         let write = activation.write_update().await;
-        let revision = activation.resolve().await?;
+        // An unresolved activation can already have changed access. A
+        // confirmed rollback, unlike a failed readback, needs no notification.
+        let resolved = activation.resolve().await;
+        *changed = !matches!(resolved, Ok(None));
+        let revision = resolved?;
         if revision.is_some() {
             if let Some(mapping_revision) = activation.updated_mapping_revision() {
                 self.next.direct.mapping_revision = Some(mapping_revision);

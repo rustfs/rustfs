@@ -70,6 +70,15 @@ impl ImportedServiceAccount {
     /// # Errors
     /// A different owner, a concurrent replacement or a stale caller rejects the write.
     pub async fn commit(self, iam: &IamSys<ObjectStore>, caller: &Credentials) -> Result<()> {
+        self.commit_tracked(iam, caller, &mut false).await
+    }
+
+    /// Report the write independently of the result of any later readback.
+    ///
+    /// # Errors
+    /// Returns the same errors as `commit`. A failed readback does not undo a write.
+    pub async fn commit_tracked(self, iam: &IamSys<ObjectStore>, caller: &Credentials, changed: &mut bool) -> Result<()> {
+        *changed = false;
         let mut next = self.0;
         let name = next.credentials.access_key.clone();
         let parent = next.credentials.parent_user.clone();
@@ -85,7 +94,7 @@ impl ImportedServiceAccount {
             locked,
             next: Some(next),
         }
-        .commit()
+        .commit_tracked(changed)
         .await?;
         Ok(())
     }
@@ -327,6 +336,15 @@ impl PreparedServiceAccount<'_> {
     /// # Errors
     /// A lost guard, failed commit or unconfirmed readback returns an error.
     pub async fn commit(self) -> Result<Option<(ServiceAccountSummary, [u8; 16])>> {
+        self.commit_tracked(&mut false).await
+    }
+
+    /// Report the write independently of the result of any later readback.
+    ///
+    /// # Errors
+    /// Returns the same errors as `commit`. A failed readback does not undo a write.
+    pub async fn commit_tracked(self, changed: &mut bool) -> Result<Option<(ServiceAccountSummary, [u8; 16])>> {
+        *changed = false;
         let LockedServiceAccount {
             iam,
             name,
@@ -337,6 +355,7 @@ impl PreparedServiceAccount<'_> {
         if let Some(next) = self.next {
             edit.save(&next, current.as_ref().map(|record| record.revision.clone()))
                 .await?;
+            *changed = true;
             iam.store.update_user_with_claims(name, next, true)?;
             let record = edit
                 .current()
@@ -350,6 +369,7 @@ impl PreparedServiceAccount<'_> {
         } else {
             let record = current.as_ref().ok_or(Error::IAMActionNotAllowed)?;
             edit.delete(&record.revision).await?;
+            *changed = true;
             iam.store
                 .forget_service_account(name, &record.identity.credentials.parent_user, OffsetDateTime::now_utc());
             Ok(None)

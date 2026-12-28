@@ -110,6 +110,15 @@ struct Plan {
     changes: Vec<archive::Change>,
 }
 
+// An import may stop after any row. Publish its effect before recording
+// success, including when the local write may only have partially committed.
+async fn confirm_change((outcome, changed): (Outcome, bool), revocation: impl Future<Output = S3Result<()>>) -> Outcome {
+    if changed && revocation.await.is_err() {
+        return Outcome::Unconfirmed;
+    }
+    outcome
+}
+
 impl Plan {
     async fn inspect(
         req: &mut AdminRequest,
@@ -185,10 +194,12 @@ impl Plan {
                     .req_info()
                     .and_then(|info| info.cred.as_ref())
                     .ok_or_else(|| s3_error!(AccessDenied))?;
-                let root = app_context_from_envelope(req.envelope())
-                    .and_then(|app| app.action_credentials().get())
-                    .ok_or_else(unavailable)?;
+                let app = app_context_from_envelope(req.envelope()).ok_or_else(unavailable)?;
+                let root = app.action_credentials().get().ok_or_else(unavailable)?;
                 let outcome = rustfs_iam::sys::with_scoped_root_credentials(Some(root), change.apply(&iam, caller)).await;
+                let outcome =
+                    confirm_change(outcome, crate::app::express_usecase::revoke_express_iam_policy_cluster_wide(Some(&app)))
+                        .await;
                 self.receipt.entries[index].1 = outcome;
                 if outcome != Outcome::Applied {
                     // Subsequent items can depend on a policy, user or group that

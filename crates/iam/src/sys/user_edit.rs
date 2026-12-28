@@ -357,13 +357,23 @@ impl PreparedUserChange<'_> {
     ///
     /// # Errors
     /// Returns the underlying persistence or readback failure.
-    pub async fn commit(mut self) -> Result<Option<[u8; 16]>> {
+    pub async fn commit(self) -> Result<Option<[u8; 16]>> {
+        self.commit_tracked(&mut false).await
+    }
+
+    /// Report the write independently of the result of any later readback.
+    ///
+    /// # Errors
+    /// Returns the same errors as `commit`. A failed readback does not undo a write.
+    pub async fn commit_tracked(mut self, changed: &mut bool) -> Result<Option<[u8; 16]>> {
+        *changed = false;
         let cache = &self.iam.store.cache;
         let status = match self.change {
             UserChange::Status(AccountStatus::Enabled) => ACCOUNT_ON,
             UserChange::Status(AccountStatus::Disabled) => ACCOUNT_OFF,
             UserChange::Delete => {
                 self.edit.delete().await?;
+                *changed = true;
                 cache.with_write_lock(|snapshot| {
                     let now = OffsetDateTime::now_utc();
                     snapshot.delete_user_policy(self.name, now);
@@ -378,6 +388,7 @@ impl PreparedUserChange<'_> {
         self.current.credentials.status = status.to_owned();
         self.current.update_at = Some(OffsetDateTime::now_utc());
         self.edit.save(&self.current, false).await?;
+        *changed = true;
         cache.add_or_update_user(self.name, &self.current, OffsetDateTime::now_utc());
         let (published, revision) = self.edit.current(self.name).await?;
         if revision == self.revision || published.credentials.status != status {
