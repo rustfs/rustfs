@@ -18,9 +18,8 @@ use super::os;
 #[cfg(test)]
 use super::run_owned_file_before_open;
 use super::{
-    DELETE_DATA_DIR_MARKER_PREFIX, DELETE_MARKER_ROLLBACK_FILE, DELETE_QUORUM_COMMITTED_FILE, DiskError, READ_DIR_BATCH_SIZE,
-    RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX, RESERVED_DELETE_DATA_DIR_MARKER_PREFIX, Result, SLASH_SEPARATOR, STORAGE_FORMAT_FILE,
-    STORAGE_FORMAT_FILE_BACKUP, delete_recovery_part_file, dir_listing_cache, is_benign_object_rmdir_error,
+    DELETE_DATA_DIR_MARKER_PREFIX, DELETE_MARKER_ROLLBACK_FILE, DiskError, READ_DIR_BATCH_SIZE, Result, SLASH_SEPARATOR,
+    STORAGE_FORMAT_FILE, STORAGE_FORMAT_FILE_BACKUP, delete_recovery_part_file, dir_listing_cache, is_benign_object_rmdir_error,
     is_delete_transaction_marker, to_file_error,
 };
 use crate::disk::OVERWRITE_ABORT_RECEIPT;
@@ -828,7 +827,7 @@ pub(super) fn remove_old_data_dir_std(
     data_path: &Path,
     publication_root: &os::PublicationRoot,
     transaction: Uuid,
-    is_user_data_dir: bool,
+    live: Option<bool>,
     keep_rollback_witnesses: bool,
     sync: bool,
     budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
@@ -841,15 +840,7 @@ pub(super) fn remove_old_data_dir_std(
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),
     };
-    let committed = format!("{DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
-    let recovery_committed = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
-    let reserved = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
-    let corrupt = || io::Error::new(ErrorKind::InvalidData, "delete data directory contains unrecognized entries");
-    let mut parts = Vec::new();
-    let mut markers = Vec::new();
-    let mut has_committed_marker = false;
-    let mut has_legacy_reservation = false;
-    let mut has_user_entries = false;
+    let mut cleanup = super::delete_recovery::RetiredDataCleanup::new(transaction);
     let mut entries = Dir::new(dir_fd.try_clone()?).map_err(io::Error::from)?;
     loop {
         if let Some(budget) = budget {
@@ -864,7 +855,7 @@ pub(super) fn remove_old_data_dir_std(
         let Some(entry) = next else { break };
         let entry = entry.map_err(io::Error::from)?;
         let raw_name = entry.file_name();
-        let name = raw_name.to_str().map_err(|_| corrupt())?;
+        let name = raw_name.to_str().map_err(|_| ErrorKind::InvalidData)?;
         let kind = match entry.file_type() {
             FileType::Unknown => match statat(&dir_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) => FileType::from_raw_mode(stat.st_mode),
@@ -873,44 +864,17 @@ pub(super) fn remove_old_data_dir_std(
             },
             kind => kind,
         };
-        let legacy_reservation = name != reserved && is_delete_transaction_marker(name, RESERVED_DELETE_DATA_DIR_MARKER_PREFIX);
-        if is_user_data_dir
-            && !legacy_reservation
-            && ((kind == FileType::Directory && name != committed && name != recovery_committed && name != reserved)
-                || (kind == FileType::RegularFile && name == STORAGE_FORMAT_FILE))
-        {
-            has_user_entries = true;
-            continue;
-        }
-        if kind != FileType::RegularFile {
-            return Err(corrupt());
-        }
-        let owned_name = CString::from(raw_name);
-        if delete_recovery_part_file(name) || legacy_reservation {
-            has_legacy_reservation |= legacy_reservation;
-            parts.push(owned_name);
-        } else if name == committed || name == recovery_committed || name == reserved {
-            has_committed_marker |= name == committed || name == recovery_committed;
-            markers.push(owned_name);
-        } else if keep_rollback_witnesses
-            && [
-                STORAGE_FORMAT_FILE_BACKUP,
-                DELETE_MARKER_ROLLBACK_FILE,
-                DELETE_QUORUM_COMMITTED_FILE,
-            ]
-            .contains(&name)
-        {
-            // Explicit legacy deletion keeps rollback witnesses until
-            // every snapshot-protected payload has disappeared.
-        } else {
-            return Err(corrupt());
-        }
+        cleanup.inspect(
+            name,
+            kind == FileType::RegularFile,
+            kind == FileType::Directory,
+            live.is_some(),
+            keep_rollback_witnesses,
+            || CString::from(raw_name),
+        )?;
     }
     drop(entries);
-    if (has_legacy_reservation && has_user_entries) || (!parts.is_empty() && !has_committed_marker) {
-        return Err(corrupt());
-    }
-    for files in [parts, markers] {
+    for files in cleanup.finish(data_path, (live == Some(false)).then_some(publication_root))? {
         for entry in files {
             #[cfg(any(test, feature = "test-util"))]
             os::prepared_publication_test_hooks::run(

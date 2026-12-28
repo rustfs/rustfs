@@ -937,7 +937,7 @@ fn recovery_entries_at<'a>(
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn regular_bytes_at(dir: &std::fs::File, name: &str, max_len: Option<u64>) -> Result<Option<Vec<u8>>> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
     use std::io::Read as _;
@@ -1437,6 +1437,141 @@ async fn verify_recovery_integrity_sources(
 struct ExplicitDeletePlan {
     data_dirs: Vec<PathBuf>,
     proof_files: Vec<PathBuf>,
+}
+
+/// Both directory walkers must validate the complete inventory before unlinking
+/// any file. Payload removal is durable before the last ownership marker goes.
+pub(super) struct RetiredDataCleanup<T> {
+    transaction: Uuid,
+    committed: String,
+    recovery: String,
+    reserved: String,
+    parts: Vec<T>,
+    markers: Vec<T>,
+    has_commit: bool,
+    has_recovery: bool,
+    has_legacy: bool,
+    has_children: bool,
+    has_backup: bool,
+}
+
+impl<T> RetiredDataCleanup<T> {
+    pub(super) fn new(transaction: Uuid) -> Self {
+        Self {
+            transaction,
+            committed: format!("{DELETE_DATA_DIR_MARKER_PREFIX}{transaction}"),
+            recovery: format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}"),
+            reserved: format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}"),
+            parts: Vec::new(),
+            markers: Vec::new(),
+            has_commit: false,
+            has_recovery: false,
+            has_legacy: false,
+            has_children: false,
+            has_backup: false,
+        }
+    }
+
+    pub(super) fn inspect(
+        &mut self,
+        name: &str,
+        file: bool,
+        directory: bool,
+        user: bool,
+        keep_witnesses: bool,
+        path: impl FnOnce() -> T,
+    ) -> std::io::Result<()> {
+        let legacy = name != self.reserved && is_delete_transaction_marker(name, RESERVED_DELETE_DATA_DIR_MARKER_PREFIX);
+        let marker = name == self.committed || name == self.recovery || name == self.reserved;
+        if user && !legacy && ((directory && !marker) || (file && name == STORAGE_FORMAT_FILE)) {
+            self.has_children = true;
+        } else if !file {
+            return Err(ErrorKind::InvalidData.into());
+        } else if delete_recovery_part_file(name) || legacy {
+            self.has_legacy |= legacy;
+            self.parts.push(path());
+        } else if marker {
+            self.has_commit |= name != self.reserved;
+            self.has_recovery |= name == self.recovery;
+            self.markers.push(path());
+        } else if keep_witnesses
+            && matches!(
+                name,
+                STORAGE_FORMAT_FILE_BACKUP | DELETE_MARKER_ROLLBACK_FILE | DELETE_QUORUM_COMMITTED_FILE
+            )
+        {
+            // Explicit legacy deletion retains proof until snapshot readers release the payload.
+        } else if user && name == STORAGE_FORMAT_FILE_BACKUP {
+            self.has_backup = true;
+        } else {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self, data: &Path, absent: Option<&os::PublicationRoot>) -> std::io::Result<[Vec<T>; 2]> {
+        if (self.has_legacy && self.has_children) || (!self.parts.is_empty() && !self.has_commit) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        if self.has_backup {
+            // The backup can belong to a different generation. Retire only
+            // this receipt's private marker. Set-wide recovery must re-inspect
+            // the backup and its parts together before discarding either.
+            let root = absent.ok_or(ErrorKind::InvalidData)?;
+            if !self.has_recovery
+                || self.markers.len() != 1
+                || self.has_legacy
+                || self.has_children
+                || !committed_absence_owns_data_dir(root, data, self.transaction)?
+            {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            self.parts.clear();
+        }
+        Ok([self.parts, self.markers])
+    }
+}
+
+fn committed_absence_owns_data_dir(root: &os::PublicationRoot, data: &Path, transaction: Uuid) -> std::io::Result<bool> {
+    let parent = data.parent().ok_or(ErrorKind::InvalidInput)?;
+    let Some(dir) = data.file_name().and_then(|name| name.to_str()).and_then(canonical_uuid) else {
+        return Ok(false);
+    };
+    let rollback = parent.join(transaction.to_string());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let bytes = {
+        #[cfg(target_os = "linux")]
+        let opened = root.open_directory(&rollback);
+        #[cfg(target_os = "macos")]
+        let opened = macos_rollback::open_dir_below(root.path(), &rollback);
+        let fd = match opened {
+            Ok(fd) => fd,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        regular_bytes_at(&fd, DELETE_QUORUM_COMMITTED_FILE, Some(MAX_METADATA))
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let bytes = regular_bytes(&rollback.join(DELETE_QUORUM_COMMITTED_FILE));
+    let bytes = bytes?.ok_or(ErrorKind::InvalidData)?;
+    let receipt = parse_commit_receipt(&bytes)?;
+    let journal = receipt.journal;
+    #[cfg(target_os = "linux")]
+    let mount = root.io_path();
+    #[cfg(not(target_os = "linux"))]
+    let mount = root.path();
+    Ok(!receipt.finished
+        && journal.protocol_version == DELETE_RECOVERY_PROTOCOL_VERSION
+        && journal.transaction == transaction
+        && !transaction.is_nil()
+        && !dir.is_nil()
+        && journal.original_digest.is_some()
+        && journal.target_digest.is_none()
+        && journal.data_dirs == [dir]
+        && journal.deleted_versions == [Uuid::nil()]
+        && matches!(journal.original_versions.as_slice(), [original]
+            if original.data_dir == Some(dir) && !original.deleted && original.version_id.unwrap_or_default().is_nil())
+        && build_local_disk_object_path(mount, &journal.volume, &journal.object).1 == parent)
 }
 
 fn explicit_delete_referenced_data_dirs(
@@ -3025,6 +3160,11 @@ struct DeleteObjectDirScanOutcome {
     scanned_file_path: bool,
 }
 
+// A broken symlink or an unreadable witness cannot prove the directory is plain.
+fn backup_absent(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(STORAGE_FORMAT_FILE_BACKUP)).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+}
+
 /// Scans the object directory during Stage 1 delete preparation.
 ///
 /// Precondition: when `file_path_dir` is `Some` on Linux, its directory stream offset (`f_pos`)
@@ -3097,28 +3237,32 @@ fn scan_delete_object_dir_entries(
                 .transpose()?
                 .flatten();
             let has_backup = child_fd.as_ref().is_some_and(|fd| {
-                rustix::fs::statat(fd, STORAGE_FORMAT_FILE_BACKUP, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).is_ok()
+                !matches!(
+                    rustix::fs::statat(fd, STORAGE_FORMAT_FILE_BACKUP, rustix::fs::AtFlags::SYMLINK_NOFOLLOW),
+                    Err(rustix::io::Errno::NOENT)
+                )
             });
             (prepared, receipt, has_backup)
         } else {
             (
                 regular_bytes(&dir_path.join(PREPARED))?,
                 regular_bytes(&dir_path.join(DELETE_QUORUM_COMMITTED_FILE))?,
-                dir_path.join(STORAGE_FORMAT_FILE_BACKUP).exists(),
+                !backup_absent(&dir_path),
             )
         };
         #[cfg(not(target_os = "macos"))]
         let (prepared, receipt, has_backup) = (
             regular_bytes(&dir_path.join(PREPARED))?,
             regular_bytes(&dir_path.join(DELETE_QUORUM_COMMITTED_FILE))?,
-            dir_path.join(STORAGE_FORMAT_FILE_BACKUP).exists(),
+            !backup_absent(&dir_path),
         );
-        if sole_transaction && is_canonical_hyphenated && old_dir != Some(id) {
-            let is_surviving_data_dir = original_versions.iter().any(|v| v.data_dir == Some(id))
+        // Even a retired directory may hold a separately discoverable write backup.
+        if sole_transaction && is_canonical_hyphenated {
+            let is_plain_data_dir = (old_dir == Some(id) || original_versions.iter().any(|v| v.data_dir == Some(id)))
                 && prepared.is_none()
                 && receipt.is_none()
                 && !has_backup;
-            if !is_surviving_data_dir {
+            if !is_plain_data_dir {
                 sole_transaction = false;
             }
         }
@@ -6535,7 +6679,6 @@ impl LocalDisk {
                                 };
                                 if let Some(id) = canonical_uuid(&name).filter(|id| !id.is_nil())
                                     && id != transaction
-                                    && !journal.data_dirs.contains(&id)
                                 {
                                     let dir_path = entry.path();
                                     #[cfg(target_os = "macos")]
@@ -6563,13 +6706,13 @@ impl LocalDisk {
                                         journal.original_versions.iter().any(|v| v.data_dir == Some(id))
                                             && !dir_path.join(PREPARED).exists()
                                             && !dir_path.join(DELETE_QUORUM_COMMITTED_FILE).exists()
-                                            && !dir_path.join(STORAGE_FORMAT_FILE_BACKUP).exists()
+                                            && backup_absent(&dir_path)
                                     };
                                     #[cfg(not(target_os = "macos"))]
                                     let is_surviving_data_dir = journal.original_versions.iter().any(|v| v.data_dir == Some(id))
                                         && !dir_path.join(PREPARED).exists()
                                         && !dir_path.join(DELETE_QUORUM_COMMITTED_FILE).exists()
-                                        && !dir_path.join(STORAGE_FORMAT_FILE_BACKUP).exists();
+                                        && backup_absent(&dir_path);
                                     if !is_surviving_data_dir {
                                         sole_transaction = false;
                                         break;
@@ -10624,6 +10767,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_recovery_committed_backup_requires_set_verification() {
+        for cached in [true, false] {
+            let (_temp, disk, _, _) = fixture().await;
+            let root = disk.io_get_object_path("recovery", "object").expect("object path");
+            let transaction = Uuid::new_v4();
+            let data_dir = Uuid::new_v4();
+            let path = format!("object/{data_dir}");
+            let data = root.join(data_dir.to_string());
+            fs::create_dir(&data).await.expect("external payload directory");
+            fs::write(data.join("part.1"), b"x").await.expect("shard");
+            let mut info = test_file_info("object", Uuid::nil(), Some(data_dir), None);
+            fs::write(root.join(STORAGE_FORMAT_FILE), test_meta(info.clone()))
+                .await
+                .expect("live generation");
+            info.mod_time = info.mod_time.map(|time| time - time::Duration::seconds(1));
+            let backup = test_meta(info);
+            fs::write(data.join(STORAGE_FORMAT_FILE_BACKUP), &backup)
+                .await
+                .expect("older backup");
+            let lease = if cached {
+                None
+            } else {
+                Some(disk.acquire_snapshot_lease("recovery", &path).await.expect("active reader"))
+            };
+            let options = DeleteOptions {
+                old_data_dir: Some(transaction),
+                recoverable_delete: true,
+                ..Default::default()
+            };
+            disk.try_fused_recoverable_delete_version("recovery", "object", &request(), &options, transaction, None)
+                .await
+                .expect("prepare")
+                .expect("fused preparation");
+            if !cached {
+                take_prepared_delete_receipt(&root.join(transaction.to_string())).expect("evict prepared receipt");
+            }
+            let (journal, sole, satisfied) = disk
+                .try_publish_prepared_delete_local("recovery", "object", transaction, None)
+                .await
+                .expect("publish decision")
+                .expect("prepared transaction");
+            assert!(satisfied);
+            assert!(!sole, "fast finalization would retire the only proof covering the backup");
+            assert_ne!(journal.original_digest, Some(digest(&backup)));
+            let marker = data.join(format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}"));
+            let committed = disk
+                .inspect_delete_transaction("recovery", "object", transaction)
+                .await
+                .expect("decision");
+            let finish = disk
+                .settle_delete_transaction(
+                    "recovery",
+                    "object",
+                    transaction,
+                    committed.fingerprint,
+                    DeleteRecoveryAction::FinishCommit,
+                )
+                .await;
+            if let Some(lease) = lease {
+                assert_eq!(finish.expect_err("reader defers cleanup"), DiskError::DiskOngoingReq);
+                assert!(marker.is_file());
+                disk.release_snapshot_lease("recovery", &path, lease)
+                    .await
+                    .expect("replay deferred cleanup");
+                let observed = disk
+                    .inspect_delete_transaction("recovery", "object", transaction)
+                    .await
+                    .expect("refresh");
+                let finished = disk
+                    .settle_delete_transaction(
+                        "recovery",
+                        "object",
+                        transaction,
+                        observed.fingerprint,
+                        DeleteRecoveryAction::FinishCommit,
+                    )
+                    .await
+                    .expect("finish after release");
+                assert_eq!(finished.state, DeleteRecoveryState::CommitFinished);
+            } else {
+                assert_eq!(finish.expect("finish committed delete").state, DeleteRecoveryState::CommitFinished);
+            }
+            assert!(!marker.exists());
+            assert_eq!(
+                fs::read(data.join(STORAGE_FORMAT_FILE_BACKUP))
+                    .await
+                    .expect("preserved proof"),
+                backup
+            );
+            assert_eq!(fs::read(data.join("part.1")).await.expect("preserved shard"), b"x");
+            let candidate = disk
+                .inspect_delete_transaction("recovery", "object", data_dir)
+                .await
+                .expect("reinspect backup");
+            assert_eq!(candidate.state, DeleteRecoveryState::LegacyAmbiguous);
+            assert!(candidate.explicit_delete_safe, "the set may now verify this candidate");
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_committed_backup_rejects_unproven_marker() {
+        let (_temp, disk, _, _) = fixture().await;
+        let root = disk.io_get_object_path("recovery", "object").expect("object path");
+        fs::remove_file(root.join(STORAGE_FORMAT_FILE))
+            .await
+            .expect("no live generation");
+        let data_dir = Uuid::new_v4();
+        let data = root.join(data_dir.to_string());
+        fs::create_dir(&data).await.expect("payload directory");
+        fs::write(data.join("part.1"), b"x").await.expect("shard");
+        let backup = test_meta(test_file_info("object", Uuid::nil(), Some(data_dir), None));
+        fs::write(data.join(STORAGE_FORMAT_FILE_BACKUP), &backup)
+            .await
+            .expect("backup");
+        let transaction = Uuid::new_v4();
+        let options = DeleteOptions {
+            recursive: true,
+            old_data_dir: Some(transaction),
+            ..Default::default()
+        };
+        for prefix in [
+            DELETE_DATA_DIR_MARKER_PREFIX,
+            RESERVED_DELETE_DATA_DIR_MARKER_PREFIX,
+            RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX,
+        ] {
+            let marker = data.join(format!("{prefix}{transaction}"));
+            fs::write(&marker, []).await.expect("unproven marker");
+            let err = disk
+                .delete_unleased("recovery", &format!("object/{data_dir}"), &options)
+                .await
+                .expect_err("no committed receipt");
+            assert_eq!(err, DiskError::FileCorrupt);
+            assert_eq!(fs::read(data.join(STORAGE_FORMAT_FILE_BACKUP)).await.expect("proof"), backup);
+            assert_eq!(fs::read(data.join("part.1")).await.expect("shard"), b"x");
+            fs::remove_file(marker).await.expect("marker must survive failed preflight");
+        }
+    }
+
+    #[tokio::test]
     async fn delete_recovery_reclaims_legacy_reservation_after_commit_and_snapshot_release() {
         for batch in [false, true] {
             for snapshot in [false, true] {
@@ -14486,6 +14768,13 @@ mod tests {
         assert!(p1_raw.old_data_dir_exists);
         assert!(p1_raw.sole_transaction);
         assert!(p1_raw.predecessors.is_empty());
+
+        let backup = dir_path.join(old_dir.to_string()).join(STORAGE_FORMAT_FILE_BACKUP);
+        std::os::unix::fs::symlink("missing", &backup).expect("dangling backup symlink");
+        let (raw, std, _, _) = run_both(65536, None);
+        assert!(!raw.expect("raw symlink scan").sole_transaction);
+        assert!(!std.expect("std symlink scan").sole_transaction);
+        std::fs::remove_file(backup).expect("remove backup symlink");
 
         // Phase 2: non-UTF-8 entry name flips sole_transaction from true to false on both arms.
         let non_utf8_path = dir_path.join(OsStr::from_bytes(b"invalid-\xff-name"));

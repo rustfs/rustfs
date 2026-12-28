@@ -11131,6 +11131,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_recovery_committed_backup_on_last_drive() {
+        let bucket = "committed-backup";
+        let (dirs, store, disks) = fixture_with_drive_count(bucket, 8).await;
+        let incarnation = store.bucket_incarnation_id_from_disk(bucket).await.expect("incarnation");
+        let set = &store.pools[0].disk_set[0];
+        for (foreground, protected) in [(false, false), (true, false), (false, true)] {
+            put(&store, bucket, &vec![81; 1024 * 1024], false).await;
+            let root = dirs[7].path().join(bucket).join("object");
+            let raw = std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("live metadata");
+            let meta = rustfs_filemeta::FileMeta::load(&raw).expect("decode metadata");
+            let mut info = meta.versions[0].into_fileinfo(bucket, "object", true).expect("source");
+            let data = root.join(info.data_dir.expect("external shards").to_string());
+            info.mod_time = Some(info.mod_time.expect("source timestamp") - time::Duration::seconds(1));
+            if protected {
+                info.metadata.insert("x-amz-object-lock-legal-hold".into(), "ON".into());
+            }
+            let mut backup = rustfs_filemeta::FileMeta::new();
+            backup.add_version(info).expect("heal backup");
+            let bytes = backup.marshal_msg().expect("encode backup");
+            assert_ne!(bytes, raw);
+            std::fs::write(data.join("xl.meta.bkp"), bytes).expect("leave backup alongside shards");
+            if foreground {
+                store
+                    .delete_object(bucket, "object", ObjectOptions::default())
+                    .await
+                    .expect("foreground delete");
+            } else {
+                let tx = applied(&store, &disks, bucket, None, 8).await;
+                for disk in &disks {
+                    publish(disk, bucket, tx).await;
+                }
+                for disk in &disks[..7] {
+                    let state = disk.inspect_delete_transaction(bucket, "object", tx).await.expect("receipt");
+                    disk.settle_delete_transaction(bucket, "object", tx, state.fingerprint, DeleteRecoveryAction::FinishCommit)
+                        .await
+                        .expect("finish healthy drive");
+                }
+                assert!(data.join("part.1").is_file());
+            }
+            for _ in 0..2 {
+                let summary = set
+                    .recover_delete_object(bucket, "object", DeleteRecoveryContext::new(Some(incarnation), &|| true))
+                    .await
+                    .expect("recover committed delete");
+                if protected {
+                    assert_eq!(summary.legacy_ambiguous, 1, "{summary:?}");
+                    assert!(data.join("xl.meta.bkp").is_file());
+                    assert!(data.join("part.1").is_file());
+                    continue;
+                }
+                assert_eq!(summary.blocked + summary.pending, 0, "{summary:?}");
+                assert!(!data.exists(), "retired shards and backup must be reclaimed");
+                for disk in &disks {
+                    assert!(
+                        disk.discover_delete_transactions(bucket, Some("object"), None, 128)
+                            .await
+                            .expect("inventory")
+                            .transactions
+                            .is_empty()
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn committed_absence_delete_discards_stranded_write_backup_and_finalizes() {
         let bucket = "bug18b-stranded-backup";
         let object = "deleted-with-backup.bin";
