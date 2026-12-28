@@ -193,15 +193,9 @@ fn response(route: &Route, started: u64, nodes: Vec<NodeObservation>, next_curso
 }
 
 fn unparked_cluster_mrf_pending(nodes: &[NodeObservation]) -> usize {
-    let mut unparked = 0usize;
-    for node in nodes {
-        if let Some(MrfReply::Summary { summary }) = &node.reply {
-            unparked = unparked
-                .saturating_add(summary.active_responsibility_count.saturating_sub(summary.held_count))
-                .saturating_add(summary.best_effort_queue_depth);
-        }
-    }
-    unparked
+    // The consumer already excludes held responsibilities from the active count.
+    // The drain decision must use the same pending count as the response.
+    summarize_cluster_mrf(nodes).map_or(0, |(pending, ..)| pending)
 }
 
 struct SummaryHandler;
@@ -1355,6 +1349,30 @@ mod tests {
         let action = serde_json::from_value::<RoutedGuardedAction>(body.clone()).unwrap();
         assert!(mrf::validate_guarded_action(&action.request, &action.expected_revision).is_ok());
         assert!(serde_json::from_value::<RoutedAction>(body).is_err(), "old action rejects new envelope");
+    }
+
+    #[test]
+    fn summary_drain_keeps_active_work_pending_alongside_parked_responsibilities() {
+        let node = |id: &str, active, held, queued| NodeObservation {
+            node_id: id.into(),
+            host: format!("{id}:9000"),
+            state: "ok".into(),
+            reply: Some(MrfReply::Summary {
+                summary: MrfLifecycleSummary {
+                    active_responsibility_count: active,
+                    held_count: held,
+                    best_effort_queue_depth: queued,
+                    legacy_generation_unknown_count: 0,
+                    ..summary()
+                },
+            }),
+        };
+
+        // One key is parked while another key on the same node is still being replayed.
+        assert_eq!(unparked_cluster_mrf_pending(&[node("n1", 1, 1, 0)]), 1);
+        assert_eq!(unparked_cluster_mrf_pending(&[node("n1", 0, 1, 0)]), 0);
+        let mixed = [node("n1", 1, 2, 0), node("n2", 0, 1, 3)];
+        assert_eq!(unparked_cluster_mrf_pending(&mixed), 4);
     }
 
     #[test]

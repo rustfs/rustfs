@@ -19,6 +19,8 @@
 //! bounds are unchanged, and the impls reach shared primitives through the
 //! SetDisks core (io_primitives) via inherent calls.
 
+mod express_checkpoint;
+
 use crate::core::pools::DecommissionCapacityAdmission;
 use crate::disk::CurrentDeleteGeneration;
 use crate::disk::cleanup_runtime::{self, OLD_DATA_CLEANUP_RECEIPT_FILE};
@@ -661,6 +663,29 @@ fn rename_tail_cleanup_lane_queue() -> &'static RenameTailCleanupLaneQueue {
     QUEUE.get_or_init(RenameTailCleanupLaneQueue::new)
 }
 
+// Purge proofs describe a marker already observed on disk. The write codec
+// emits both aliases, but a readable incarnation-only marker may have just
+// one. Preserve that exact key and value without dropping any other state.
+pub(super) fn observed_marker_for_purge(info: &FileInfo) -> rustfs_filemeta::MetaDeleteMarker {
+    use rustfs_utils::http::metadata_compat::{SUFFIX_BUCKET_INCARNATION_ID, has_internal_suffix};
+
+    let mut marker = rustfs_filemeta::MetaDeleteMarker::from(info.clone());
+    if info.metadata.len() == 1
+        && let Some((key, value)) = info.metadata.iter().next()
+        && has_internal_suffix(key, SUFFIX_BUCKET_INCARNATION_ID)
+        && info.delete_marker_incarnation().is_some()
+        && marker.meta_sys.len() == 2
+        && marker
+            .meta_sys
+            .keys()
+            .all(|k| has_internal_suffix(k, SUFFIX_BUCKET_INCARNATION_ID))
+    {
+        marker.meta_sys.clear();
+        marker.meta_sys.insert(key.clone(), value.as_bytes().to_vec());
+    }
+    marker
+}
+
 fn delete_marker_purge_candidate(
     file_info: &FileInfo,
     expected_bucket_incarnation_id: Option<Uuid>,
@@ -674,7 +699,7 @@ fn delete_marker_purge_candidate(
     if marker_incarnation_id != bucket_incarnation_id {
         return None;
     }
-    let marker = rustfs_filemeta::MetaDeleteMarker::from(file_info.clone());
+    let marker = observed_marker_for_purge(file_info);
     if marker.version_id != Some(version_id) {
         return None;
     }
@@ -6904,7 +6929,29 @@ impl SetDisks {
             let commit_ready_precondition_and_timestamp_started = rustfs_io_metrics::put_stage_timer();
 
             let opts = commit_opts.as_ref();
-            let (put_predecessors, local_head) = if let Some(store) = multipool_store {
+            let (checkpoint_checked, checkpoint_predecessors) = if opts.http_preconditions.is_some()
+                && crate::disk::local::express_checkpoint::is_checkpoint(bucket, object)
+            {
+                self.prepare_directory_checkpoint_put(
+                    store,
+                    multipool_store,
+                    multipool_locks,
+                    object_lock_guard.as_ref().is_some_and(|guard| !guard.is_lock_lost()),
+                    !decommission_object_lock_guard.is_empty()
+                        && decommission_object_lock_guard.iter().all(|guard| !guard.is_lock_lost()),
+                    bucket,
+                    object,
+                    opts,
+                    &shuffle_disks,
+                    &mut parts_metadatas,
+                )
+                .await?
+            } else {
+                (false, None)
+            };
+            let (put_predecessors, local_head) = if checkpoint_predecessors.is_some() {
+                (checkpoint_predecessors, None)
+            } else if let Some(store) = multipool_store {
                 (Some(store.multipool_put_predecessors(bucket, object, opts).boxed().await?), None)
             } else if Self::orders_single_pool_versions(bucket, opts, &write_context) {
                 let targets = (opts.versioned && !opts.version_suspended).then_some(VersionedPutTargets {
@@ -6920,7 +6967,7 @@ impl SetDisks {
                 }
                 (None, Some(head))
             } else {
-                if opts.http_preconditions.is_some()
+                if !checkpoint_checked && opts.http_preconditions.is_some()
                     && let Some(err) = self.check_write_precondition(bucket, object, opts).await
                 {
                     return Err(err);
@@ -8183,6 +8230,9 @@ impl SetDisks {
                         .map(|source| ObjectInfo::from_owned_file_info(source, &commit_bucket, &commit_object, commit_versioned));
                 }
                 let mut fi = rename_commit.committed_file_info;
+                if crate::disk::local::express_checkpoint::is_checkpoint(&commit_bucket, &commit_object) {
+                    crate::disk::local::express_checkpoint::strip(&mut fi);
+                }
                 rustfs_utils::http::remove_str(&mut fi.metadata, crate::disk::version_placement::CLAIM);
                 let lock_held_post_rename_started = rustfs_io_metrics::put_stage_timer();
                 if let (Some(source), Some(free_version_id)) =
@@ -15607,8 +15657,9 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         let mut version_found = true;
         // delete_object_version below derives its own majority quorum from the
         // disk array, so the object-derived quorum here is unused.
+        let source_repair = crate::set_disk::read::DeleteSourceRepair::default();
         let (mut goi, mut authoritative_file_info, _write_quorum, mut gerr) =
-            self.get_object_info_fileinfo_and_quorum(bucket, object, &opts).await;
+            self.get_delete_source_info(bucket, object, &opts, Some(&source_repair)).await;
         // A failed read cannot authorize mutation. Only a complete, locked
         // inventory can supply a source for the normal delete transaction.
         let (historical_delete, split_proof) = if matches!(
@@ -15677,7 +15728,8 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 });
             }
             if recovery.rolled_back > 0 || recovery.committed > 0 {
-                (goi, authoritative_file_info, _, gerr) = self.get_object_info_fileinfo_and_quorum(bucket, object, &opts).await;
+                (goi, authoritative_file_info, _, gerr) =
+                    self.get_delete_source_info(bucket, object, &opts, Some(&source_repair)).await;
             }
             recovery.no_transactions_at_quorum
         } else {
@@ -15967,6 +16019,11 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         )
         .await
         .map_err(|e| to_object_err(e, vec![bucket, object]))?;
+        // For a permanent delete the source is superseded only after
+        // publish_delete_commit has transferred cleanup to delete recovery.
+        if !mark_delete && !delete_marker {
+            source_repair.committed();
+        }
         #[cfg(test)]
         pause_delete_object_commit_after_publish(bucket, object).await;
 
@@ -35484,6 +35541,79 @@ mod marker_purge_receipt_tests {
     use super::hermetic_set_disks_support::hermetic_set_disks_isolated;
     use super::*;
     use crate::disk::ReadOptions;
+
+    #[tokio::test]
+    #[serial_test::serial(capacity_dirty_scope)]
+    async fn marker_purge_replays_the_exact_observed_incarnation_aliases() {
+        use rustfs_filemeta::{FileMeta, FileMetaVersion, MetaDeleteMarker};
+        use rustfs_utils::http::metadata_compat::{MINIO_INTERNAL_PREFIX, RUSTFS_INTERNAL_PREFIX};
+
+        let (_dirs, disks, _set) = hermetic_set_disks_isolated(4).await;
+        let disk = &disks[0];
+        let bucket = "marker-purge-aliases";
+        disk.make_volume(bucket).await.expect("fixture bucket");
+        let incarnation = Uuid::new_v4();
+        for (object, prefix) in [
+            ("dual", ""),
+            ("minio", MINIO_INTERNAL_PREFIX),
+            ("rustfs", RUSTFS_INTERNAL_PREFIX),
+        ] {
+            let version = Uuid::new_v4();
+            let mut source = FileInfo {
+                name: object.into(),
+                deleted: true,
+                version_id: Some(version),
+                mod_time: Some(OffsetDateTime::now_utc()),
+                ..Default::default()
+            };
+            source.set_delete_marker_incarnation(incarnation);
+            let mut entry = FileMetaVersion::from(source);
+            let marker = entry.delete_marker.as_mut().expect("delete marker");
+            marker.meta_sys.retain(|key, _| key.starts_with(prefix));
+            assert_eq!(marker.meta_sys.len(), if prefix.is_empty() { 2 } else { 1 });
+            let identity = marker.stable_identity();
+            let mut meta = FileMeta::new();
+            meta.add_version_filemata(entry).expect("valid historical marker");
+            let path = format!("{object}/{}", crate::disk::STORAGE_FORMAT_FILE);
+            disk.write_all(bucket, &path, meta.marshal_msg().unwrap().into())
+                .await
+                .unwrap();
+            let read = disk
+                .read_version("", bucket, object, &version.to_string(), &ReadOptions::default())
+                .await
+                .expect("the single-alias form is readable");
+            assert!(read.is_canonical_delete_marker());
+            assert_eq!(read.delete_marker_incarnation(), Some(incarnation));
+            assert!(delete_marker_purge_candidate(&read, Some(Uuid::new_v4())).is_none());
+            let purge = delete_marker_purge_candidate(&read, Some(incarnation)).expect("matching generation");
+            let mut condition = MetaDeleteMarker::default();
+            condition.unmarshal_msg(&purge.marker).unwrap();
+            let request = FileInfo {
+                volume: bucket.into(),
+                name: object.into(),
+                version_id: Some(version),
+                ..Default::default()
+            };
+            disk.delete_version(
+                bucket,
+                object,
+                request,
+                false,
+                DeleteOptions {
+                    expected_delete_marker: Some(condition),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("a proof from the unchanged marker must pass the disk's exact comparison");
+            assert_eq!(purge.marker_identity, identity);
+            assert!(matches!(
+                disk.read_version("", bucket, object, &version.to_string(), &ReadOptions::default())
+                    .await,
+                Err(DiskError::FileNotFound | DiskError::FileVersionNotFound)
+            ));
+        }
+    }
 
     #[tokio::test]
     #[serial_test::serial(capacity_dirty_scope)]

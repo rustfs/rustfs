@@ -3363,6 +3363,199 @@ where
         Ok(resource_allowed)
     }
 
+    /// Authorize one concrete S3 Express action using identity policies, optional directory bucket
+    /// policy, and optional directory access point policy.
+    ///
+    /// Enforces the same security invariants as [`Self::is_allowed_with_resource_policy`]:
+    /// - Explicit `Deny` in either the directory bucket policy or the access point policy is
+    ///   evaluated for both the caller access key and `auth.resource_deny_parent` (so service
+    ///   accounts and STS sessions cannot bypass parent-level explicit denies).
+    /// - Session policies (`sessionPolicy`) and federated policy boundaries
+    ///   (`FEDERATED_POLICY_BOUNDARY_CLAIM`) must allow before either an identity grant or a
+    ///   directory bucket policy grant can authorize the request.
+    /// - OPA policy plugin decisions and restricted plugin credentials cannot be bypassed by a
+    ///   resource-policy grant.
+    /// - Control-plane actions (`action != CreateSessionAction`) require an identity grant; a
+    ///   directory bucket policy may only grant `CreateSessionAction` while enforcing explicit
+    ///   `Deny` across all bucket-scoped actions.
+    /// - When an access point policy is present, it must also delegate (`Allow`) to the caller or
+    ///   its eligible parent user.
+    pub async fn is_allowed_with_express_policies(
+        &self,
+        args: &Args<'_>,
+        bucket_policy: Option<(&str, &rustfs_policy::policy::BucketPolicy)>,
+        access_point_policy: Option<(&str, &rustfs_policy::policy::BucketPolicy)>,
+    ) -> Result<bool> {
+        use rustfs_policy::policy::action::{Action, S3ExpressAction};
+        use rustfs_policy::policy::{BucketPolicyArgs, Validator};
+
+        if args.account.is_empty()
+            || args.deny_only
+            || !matches!(args.action, Action::S3ExpressAction(action) if action != S3ExpressAction::AllActions)
+        {
+            return Err(IamError::InvalidArgument);
+        }
+        let shape_args = Args {
+            is_owner: false,
+            deny_only: true,
+            ..args.clone()
+        };
+        if !Policy::default().is_allowed(&shape_args).await {
+            return Err(IamError::InvalidArgument);
+        }
+        if let Some((_, policy)) = bucket_policy {
+            policy.is_valid()?;
+        }
+        if let Some((_, policy)) = access_point_policy {
+            policy.is_valid()?;
+        }
+
+        let plugin = Self::policy_plugin_state().await;
+        let marked = args.claims.contains_key(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM);
+        if marked && !matches!(plugin, PolicyPluginState::Disabled) {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        let auth = self
+            .prepare_resource_policy_auth(args, matches!(plugin, PolicyPluginState::Disabled))
+            .await?;
+        if !auth.direct_owner && matches!(plugin, PolicyPluginState::Initializing | PolicyPluginState::Failed) {
+            return Err(IamError::IamSysNotInitialized);
+        }
+        let effective_args = Args {
+            groups: &auth.groups,
+            is_owner: false,
+            ..args.clone()
+        };
+
+        for (target, policy) in bucket_policy.into_iter().chain(access_point_policy) {
+            let deny_args = BucketPolicyArgs {
+                account: effective_args.account,
+                groups: effective_args.groups,
+                action: effective_args.action,
+                bucket: target,
+                object: effective_args.object,
+                conditions: effective_args.conditions,
+                is_owner: true,
+            };
+            if !policy.is_allowed(&deny_args).await {
+                return Ok(false);
+            }
+            if let Some(parent) = auth.resource_deny_parent.as_deref()
+                && !policy
+                    .is_allowed(&BucketPolicyArgs {
+                        account: parent,
+                        ..deny_args
+                    })
+                    .await
+            {
+                return Ok(false);
+            }
+        }
+
+        for boundary in &auth.boundaries {
+            if !boundary.is_allowed(&effective_args).await {
+                return if marked {
+                    Err(IamError::IAMActionNotAllowed)
+                } else {
+                    Ok(false)
+                };
+            }
+        }
+
+        if let Some((ap_target, ap_policy)) = access_point_policy {
+            let ap_allow_args = BucketPolicyArgs {
+                account: effective_args.account,
+                groups: effective_args.groups,
+                action: effective_args.action,
+                bucket: ap_target,
+                object: effective_args.object,
+                conditions: effective_args.conditions,
+                is_owner: false,
+            };
+            let ap_allowed = if ap_policy.is_allowed(&ap_allow_args).await {
+                true
+            } else if let Some(parent) = auth.resource_allow_parent.as_deref() {
+                ap_policy
+                    .is_allowed(&BucketPolicyArgs {
+                        account: parent,
+                        ..ap_allow_args
+                    })
+                    .await
+            } else {
+                false
+            };
+            if !ap_allowed {
+                return Ok(false);
+            }
+        }
+
+        if !auth.direct_owner {
+            match plugin {
+                PolicyPluginState::Ready(client) => return Ok(client.is_allowed(&effective_args).await),
+                PolicyPluginState::Initializing | PolicyPluginState::Failed => return Err(IamError::IamSysNotInitialized),
+                PolicyPluginState::Disabled => {}
+            }
+        }
+
+        let identity_args = Args {
+            account: auth.parent_account.as_deref().unwrap_or(effective_args.account),
+            ..effective_args
+        };
+        if !auth
+            .identity_policy
+            .is_allowed(&Args {
+                deny_only: true,
+                ..identity_args.clone()
+            })
+            .await
+        {
+            return if marked {
+                Err(IamError::IAMActionNotAllowed)
+            } else {
+                Ok(false)
+            };
+        }
+
+        let identity_allowed = auth.owner || auth.identity_policy.is_allowed(&identity_args).await;
+        if marked && !identity_allowed {
+            return Err(IamError::IAMActionNotAllowed);
+        }
+        if identity_allowed {
+            return Ok(true);
+        }
+        if args.action != Action::S3ExpressAction(S3ExpressAction::CreateSessionAction) {
+            return Ok(false);
+        }
+
+        let bp_allowed = match bucket_policy {
+            Some((bp_target, bp_policy)) => {
+                let bp_allow_args = BucketPolicyArgs {
+                    account: effective_args.account,
+                    groups: effective_args.groups,
+                    action: effective_args.action,
+                    bucket: bp_target,
+                    object: effective_args.object,
+                    conditions: effective_args.conditions,
+                    is_owner: false,
+                };
+                if bp_policy.is_allowed(&bp_allow_args).await {
+                    true
+                } else if let Some(parent) = auth.resource_allow_parent.as_deref() {
+                    bp_policy
+                        .is_allowed(&BucketPolicyArgs {
+                            account: parent,
+                            ..bp_allow_args
+                        })
+                        .await
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        Ok(bp_allowed)
+    }
+
     async fn prepare_resource_policy_auth(&self, args: &Args<'_>, resolve_identity: bool) -> Result<ResourcePolicyAuth> {
         let current_identity = self.store.get_user(args.account).await;
         let marked = args.claims.contains_key(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM);
@@ -3839,6 +4032,12 @@ fn is_valid_verified_federated_policy(claims: &HashMap<String, Value>, parent_us
                 .map(str::trim)
                 .all(|policy| !policy.is_empty() && is_safe_claim_policy_name(policy))
         })
+}
+
+/// Returns `true` when `claims` belong to a verified federated/OIDC service account
+/// whose virtual `parent_user` does not exist in built-in IAM `users`.
+pub fn is_verified_federated_service_account(claims: &HashMap<String, Value>, parent_user: &str) -> bool {
+    is_valid_verified_federated_policy(claims, parent_user)
 }
 
 fn federated_policy_boundary(claims: &HashMap<String, Value>) -> Result<Option<Policy>> {
@@ -5331,6 +5530,225 @@ mod tests {
                 assert!(matches!(
                     iam.is_allowed_with_resource_policy(&deny_only, None).await,
                     Err(Error::InvalidArgument)
+                ));
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        #[serial]
+        async fn s3_express_policies_enforce_boundaries_parent_denies_and_ap_delegation() {
+            use rustfs_policy::policy::action::S3ExpressAction;
+
+            fixture(|iam| async move {
+                let bucket_arn = "arn:aws:s3express:us-east-1:123456789012:bucket/dir--use1-az4--x-s3";
+                let ap_arn = "arn:aws:s3express:us-east-1:123456789012:accesspoint/ap--use1-az4--xa-s3";
+                let conditions = HashMap::from([
+                    ("aws:RequestedRegion".to_owned(), vec!["us-east-1".to_owned()]),
+                    ("aws:ResourceAccount".to_owned(), vec!["123456789012".to_owned()]),
+                    ("s3express:SessionMode".to_owned(), vec!["ReadWrite".to_owned()]),
+                ]);
+                let make_express_policy = |effect: &str, principal: &str, action: &str, resource: &str| -> BucketPolicy {
+                    serde_json::from_value(json!({
+                        "Version": "2012-10-17",
+                        "Statement": [{
+                            "Effect": effect,
+                            "Principal": { "AWS": [principal] },
+                            "Action": [action],
+                            "Resource": [resource]
+                        }]
+                    }))
+                    .expect("valid express bucket/ap policy")
+                };
+                let make_iam_policy = |effect: &str, action: &str| -> Policy {
+                    serde_json::from_value(json!({
+                        "Version": "2012-10-17",
+                        "Statement": [{
+                            "Effect": effect,
+                            "Action": [action],
+                            "Resource": ["*"]
+                        }]
+                    }))
+                    .expect("valid express iam policy")
+                };
+                fn make_args<'a>(
+                    account: &'a str,
+                    action: S3ExpressAction,
+                    target: &'a str,
+                    claims: &'a HashMap<String, Value>,
+                    conditions: &'a HashMap<String, Vec<String>>,
+                ) -> Args<'a> {
+                    Args {
+                        account,
+                        groups: &None,
+                        action: Action::S3ExpressAction(action),
+                        bucket: target,
+                        conditions,
+                        is_owner: false,
+                        object: "",
+                        claims,
+                        deny_only: false,
+                    }
+                }
+
+                let bp_allow_all = make_express_policy("Allow", "*", "s3express:CreateSession", bucket_arn);
+
+                // 1. Scoped SA and STS session whose sessionPolicy excludes CreateSession MUST NOT
+                //    escape via a directory bucket policy Allow *.
+                attach(&iam, ACCOUNT, Some(make_iam_policy("Allow", "s3express:*")));
+                for is_sa in [true, false] {
+                    let narrow = make_iam_policy("Allow", "s3express:ListAllMyDirectoryBuckets");
+                    let cred_narrow = issue_credential(&iam, ACCOUNT, Some(narrow), is_sa, HashMap::new()).await;
+                    let req_narrow = make_args(
+                        &cred_narrow.access_key,
+                        S3ExpressAction::CreateSessionAction,
+                        bucket_arn,
+                        cred_narrow.claims.as_ref().expect("claims"),
+                        &conditions,
+                    );
+                    assert!(
+                        matches!(
+                            iam.is_allowed_with_express_policies(&req_narrow, Some((bucket_arn, &bp_allow_all)), None)
+                                .await,
+                            Ok(false)
+                        ),
+                        "is_sa={is_sa} narrow sessionPolicy must not escape via bucket policy"
+                    );
+
+                    // Positive control: boundary permitting CreateSession succeeds.
+                    let wide = make_iam_policy("Allow", "s3express:CreateSession");
+                    let cred_wide = issue_credential(&iam, ACCOUNT, Some(wide), is_sa, HashMap::new()).await;
+                    let req_wide = make_args(
+                        &cred_wide.access_key,
+                        S3ExpressAction::CreateSessionAction,
+                        bucket_arn,
+                        cred_wide.claims.as_ref().expect("claims"),
+                        &conditions,
+                    );
+                    assert!(
+                        matches!(
+                            iam.is_allowed_with_express_policies(&req_wide, Some((bucket_arn, &bp_allow_all)), None)
+                                .await,
+                            Ok(true)
+                        ),
+                        "is_sa={is_sa} matching sessionPolicy must succeed"
+                    );
+                }
+
+                // 2. Bounded federated SA carrying FEDERATED_POLICY_BOUNDARY_CLAIM excluding
+                //    CreateSession MUST NOT escape via a directory bucket policy Allow *.
+                let fed_doc = PolicyDoc::new(make_iam_policy("Allow", "s3express:*"));
+                iam.store
+                    .cache
+                    .add_or_update_policy_doc("fed-express-pol", &fed_doc, OffsetDateTime::now_utc());
+                let fed_parent = "oidc-virtual-parent";
+                for (boundary_action, expected) in [
+                    ("s3express:ListAllMyDirectoryBuckets", false),
+                    ("s3express:CreateSession", true),
+                ] {
+                    let boundary_b64 = base64_simd::URL_SAFE_NO_PAD.encode_to_string(
+                        serde_json::to_vec(&make_iam_policy("Allow", boundary_action)).expect("encode boundary"),
+                    );
+                    let fed_claims = HashMap::from([
+                        ("iss".to_owned(), json!("rustfs-oidc")),
+                        ("oidc_provider".to_owned(), json!("test-idp")),
+                        ("sub".to_owned(), json!("sub-1")),
+                        (OIDC_VIRTUAL_PARENT_CLAIM.to_owned(), json!(fed_parent)),
+                        (VERIFIED_FEDERATED_POLICY_CLAIM.to_owned(), json!(true)),
+                        ("policy".to_owned(), json!("fed-express-pol")),
+                        (FEDERATED_POLICY_BOUNDARY_CLAIM.to_owned(), json!(boundary_b64)),
+                    ]);
+                    let fed_cred = issue_credential(&iam, fed_parent, None, true, fed_claims).await;
+                    let req_fed = make_args(
+                        &fed_cred.access_key,
+                        S3ExpressAction::CreateSessionAction,
+                        bucket_arn,
+                        fed_cred.claims.as_ref().expect("fed claims"),
+                        &conditions,
+                    );
+                    assert!(
+                        matches!(
+                            iam.is_allowed_with_express_policies(&req_fed, Some((bucket_arn, &bp_allow_all)), None)
+                                .await,
+                            Ok(val) if val == expected
+                        ),
+                        "federated boundary {boundary_action} expected={expected}"
+                    );
+                }
+
+                // 3. Inherited SA and STS session MUST NOT bypass explicit parent Principal Deny
+                //    in either the directory bucket policy or the directory AP policy.
+                let bp_deny_parent = make_express_policy("Deny", ACCOUNT, "s3express:*", bucket_arn);
+                let ap_deny_parent = make_express_policy("Deny", ACCOUNT, "s3express:*", ap_arn);
+                let ap_allow_parent = make_express_policy("Allow", ACCOUNT, "s3express:CreateSession", ap_arn);
+                let ap_allow_other = make_express_policy("Allow", "some-other-user", "s3express:CreateSession", ap_arn);
+                for is_sa in [true, false] {
+                    let cred = issue_credential(&iam, ACCOUNT, None, is_sa, HashMap::new()).await;
+                    let req_bucket = make_args(
+                        &cred.access_key,
+                        S3ExpressAction::CreateSessionAction,
+                        bucket_arn,
+                        cred.claims.as_ref().expect("claims"),
+                        &conditions,
+                    );
+                    assert!(
+                        matches!(
+                            iam.is_allowed_with_express_policies(&req_bucket, Some((bucket_arn, &bp_deny_parent)), None)
+                                .await,
+                            Ok(false)
+                        ),
+                        "is_sa={is_sa} must honor bucket policy Deny naming parent_user"
+                    );
+
+                    let req_ap = make_args(
+                        &cred.access_key,
+                        S3ExpressAction::CreateSessionAction,
+                        ap_arn,
+                        cred.claims.as_ref().expect("claims"),
+                        &conditions,
+                    );
+                    assert!(
+                        matches!(
+                            iam.is_allowed_with_express_policies(&req_ap, None, Some((ap_arn, &ap_deny_parent)))
+                                .await,
+                            Ok(false)
+                        ),
+                        "is_sa={is_sa} must honor AP policy Deny naming parent_user"
+                    );
+                    assert!(
+                        matches!(
+                            iam.is_allowed_with_express_policies(&req_ap, None, Some((ap_arn, &ap_allow_other)))
+                                .await,
+                            Ok(false)
+                        ),
+                        "is_sa={is_sa} must require AP policy delegation when AP policy is present"
+                    );
+                    assert!(
+                        matches!(
+                            iam.is_allowed_with_express_policies(&req_ap, None, Some((ap_arn, &ap_allow_parent)))
+                                .await,
+                            Ok(true)
+                        ),
+                        "is_sa={is_sa} succeeds when AP policy delegates to parent"
+                    );
+                }
+
+                // 4. Control-plane action cannot be granted solely by a directory bucket policy.
+                attach(&iam, ACCOUNT, None);
+                let bp_allow_ctrl = make_express_policy("Allow", ACCOUNT, "s3express:GetBucketPolicy", bucket_arn);
+                let empty_claims = HashMap::new();
+                let req_ctrl = make_args(ACCOUNT, S3ExpressAction::GetBucketPolicyAction, bucket_arn, &empty_claims, &conditions);
+                assert!(matches!(
+                    iam.is_allowed_with_express_policies(&req_ctrl, Some((bucket_arn, &bp_allow_ctrl)), None)
+                        .await,
+                    Ok(false)
+                ));
+                let req_session =
+                    make_args(ACCOUNT, S3ExpressAction::CreateSessionAction, bucket_arn, &empty_claims, &conditions);
+                assert!(matches!(
+                    iam.is_allowed_with_express_policies(&req_session, Some((bucket_arn, &bp_allow_all)), None)
+                        .await,
+                    Ok(true)
                 ));
             })
             .await;
