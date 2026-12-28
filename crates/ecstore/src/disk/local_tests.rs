@@ -30705,7 +30705,8 @@ fn plain_dir_prefetch_lists_a_tiny_plain_directory_and_its_children() {
     let (progress_tx, progress_rx) = tokio::sync::watch::channel(());
     let listing = probe
         .list("files/f1", &plain, prefetch, || false, || progress_tx.send_replace(()))
-        .expect("listing");
+        .expect("listing probe")
+        .expect("complete listing");
     assert!(listing.is_complete());
     assert_eq!(listing.entries, vec!["content/".to_owned()]);
     assert_eq!(listing.children.len(), 1);
@@ -30744,7 +30745,8 @@ fn plain_dir_prefetch_empty_listing_notifies_walk_progress() {
             || false,
             || progress_tx.send_replace(()),
         )
-        .expect("listing");
+        .expect("listing probe")
+        .expect("complete listing");
     assert!(listing.is_complete());
     assert!(listing.entries.is_empty());
     assert!(listing.children.is_empty());
@@ -30780,7 +30782,10 @@ fn plain_dir_prefetch_skips_children_of_a_truncated_or_large_listing() {
         max_children: 2,
         ..PlainDirPrefetch::RECURSIVE
     };
-    let listing = probe.list("files/f2", &plain, prefetch, || false, || {}).expect("listing");
+    let listing = probe
+        .list("files/f2", &plain, prefetch, || false, || {})
+        .expect("listing probe")
+        .expect("complete listing");
     assert!(listing.is_complete());
     assert_eq!(listing.entries.len(), 3);
     assert!(listing.children.is_empty());
@@ -30790,7 +30795,10 @@ fn plain_dir_prefetch_skips_children_of_a_truncated_or_large_listing() {
         max_children: 4,
         ..PlainDirPrefetch::RECURSIVE
     };
-    let listing = probe.list("files/f2", &plain, prefetch, || false, || {}).expect("listing");
+    let listing = probe
+        .list("files/f2", &plain, prefetch, || false, || {})
+        .expect("listing probe")
+        .expect("complete listing");
     assert!(!listing.is_complete());
     assert!(listing.children.is_empty());
     assert_eq!(reads.get(), 0, "no child metadata may be read for these listings");
@@ -30811,7 +30819,120 @@ fn plain_dir_prefetch_reports_an_unlistable_directory_as_none() {
     assert!(
         probe
             .list("files/absent", &missing, PlainDirPrefetch::RECURSIVE, || false, || {})
+            .expect("listing probe")
             .is_none()
+    );
+}
+
+#[test]
+fn plain_dir_prefetch_skips_directory_marker_children() {
+    let dir = tempfile::tempdir().expect("root");
+    let plain = dir.path().join("bucket").join("files").join("f3");
+    std::fs::create_dir_all(plain.join("a")).expect("regular child directory");
+    std::fs::create_dir_all(plain.join("sub__XLDIR__")).expect("directory marker");
+    let reads = std::cell::RefCell::new(Vec::new());
+    let mut read = |path: &Path| {
+        reads.borrow_mut().push(path.to_path_buf());
+        Ok(listing_batch_fixture(Vec::new(), false))
+    };
+    let validate = |_: &Path, _: &Path| true;
+    let mut probe = PlainDirProbe {
+        io_root: dir.path(),
+        volume: "bucket",
+        read_entry: &mut read,
+        validate_child: &validate,
+    };
+    let listing = probe
+        .list("files/f3", &plain, PlainDirPrefetch::RECURSIVE, || false, || {})
+        .expect("listing probe")
+        .expect("complete listing");
+    let expected = plain.join("a");
+    assert_eq!(&*reads.borrow(), &[expected]);
+    assert!(listing.entries.contains(&"a/".to_owned()));
+    assert!(listing.entries.contains(&"sub__XLDIR__/".to_owned()));
+    assert_eq!(listing.children.len(), 1);
+    assert_eq!(listing.children[0].object_name, "files/f3/a");
+    assert!(
+        listing
+            .children
+            .iter()
+            .all(|child| !child.object_name.ends_with(GLOBAL_DIR_SUFFIX)),
+        "directory markers must be read once by the marker branch, never prefetched as child objects"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_dir_prefetch_refuses_a_directory_swapped_for_a_symlink() {
+    let dir = tempfile::tempdir().expect("root");
+    let plain = dir.path().join("bucket").join("files").join("plain");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&plain).expect("plain directory");
+    std::fs::create_dir_all(outside.join("secret")).expect("outside directory");
+    let hook_path = plain.clone();
+    let _hook = os::prepared_publication_test_hooks::install_at(
+        os::prepared_publication_test_hooks::Stage::ListingReadDir,
+        &plain,
+        move || {
+            std::fs::remove_dir(&hook_path).expect("remove validated directory");
+            std::os::unix::fs::symlink(&outside, &hook_path).expect("replace directory with symlink");
+        },
+    );
+
+    let err = read_plain_directory_listing(&plain, 64, || false, || {})
+        .expect_err("a directory replaced by a symlink must not be followed");
+    assert!(
+        matches!(
+            err.get_ref().and_then(|source| source.downcast_ref::<DiskError>()),
+            Some(DiskError::InvalidPath)
+        ),
+        "O_NOFOLLOW must reject the swapped final component as an invalid path: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn listing_metadata_batch_propagates_plain_directory_open_errors() {
+    let root = tempfile::tempdir().expect("temporary disk");
+    let bucket = "plain-dir-io-error";
+    let plain = root.path().join(bucket).join("files").join("plain");
+    std::fs::create_dir_all(&plain).expect("plain directory");
+    let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let path = disk.io_get_object_path(bucket, "files/plain").expect("listing path");
+    let hook_path = path.clone();
+    let _hook = os::prepared_publication_test_hooks::install_at(
+        os::prepared_publication_test_hooks::Stage::ListingReadDir,
+        &path,
+        move || {
+            std::fs::remove_dir_all(&hook_path).expect("remove plain directory");
+            std::os::unix::fs::symlink("plain", &hook_path).expect("replace directory with a symlink loop");
+        },
+    );
+    let mut batch = disk
+        .spawn_listing_metadata_batch(
+            bucket,
+            vec!["files/plain".to_owned()],
+            0,
+            Some(Duration::from_secs(5)),
+            Some(PlainDirPrefetch::RECURSIVE),
+            None,
+        )
+        .await
+        .expect("start metadata batch");
+    let item = tokio::time::timeout(Duration::from_secs(5), batch.rx.recv())
+        .await
+        .expect("worker deadline")
+        .expect("batch item");
+    let ListingMetadataItem::Failed(ReadAllError::Disk(DiskError::InvalidPath)) = item else {
+        panic!("plain-directory symlink swap must be propagated as an invalid path, not missing xl.meta");
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), batch.rx.recv())
+            .await
+            .expect("batch must close promptly")
+            .is_none(),
+        "a hard directory error must end the metadata batch"
     );
 }
 
@@ -31085,7 +31206,8 @@ fn plain_dir_prefetch_notifies_between_child_reads() {
             || false,
             || progress_tx.send_replace(()),
         )
-        .expect("listing");
+        .expect("listing probe")
+        .expect("complete listing");
     assert!(listing.is_complete());
     assert_eq!(reads.get(), 2);
     assert_eq!(listing.children.len(), 2);
@@ -31315,8 +31437,9 @@ fn plain_dir_prefetch_reports_progress_between_entries_and_at_the_limit() {
         std::fs::create_dir(dir.path().join(key)).expect("child directory");
     }
     let progress = std::cell::Cell::new(0);
-    let (entries, complete) =
-        read_plain_directory_listing(dir.path(), 2, || false, || progress.set(progress.get() + 1)).expect("truncated listing");
+    let (entries, complete) = read_plain_directory_listing(dir.path(), 2, || false, || progress.set(progress.get() + 1))
+        .expect("listing probe")
+        .expect("truncated listing");
     assert!(!complete);
     assert_eq!(entries.len(), 2);
     assert_eq!(progress.get(), 5, "one open and two completed entry and type reads");

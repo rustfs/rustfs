@@ -1003,36 +1003,165 @@ fn is_missing_listing_metadata(err: &ReadAllError) -> bool {
 }
 
 /// Lists at most `limit` entries of `dir`, encoding subdirectories with a
-/// trailing `/` like `read_dir_entries_with_walk_stall`. `None` when the
-/// directory cannot be listed; the caller then reports the original error.
+/// trailing `/` like `read_dir_entries_with_walk_stall`. `Ok(None)` means the
+/// directory vanished or is no longer a directory; other filesystem errors are
+/// returned so the probe cannot report a transient failure as missing metadata.
 fn read_plain_directory_listing(
     dir: &Path,
     limit: usize,
     cancelled: impl Fn() -> bool,
     progress: impl Fn(),
-) -> Option<(Vec<String>, bool)> {
+) -> std::io::Result<Option<(Vec<String>, bool)>> {
     #[cfg(all(test, not(windows)))]
     os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::ListingReadDir, dir);
-    let mut entries = std::fs::read_dir(dir).ok()?;
+
+    #[cfg(unix)]
+    {
+        read_plain_directory_listing_unix(dir, limit, cancelled, progress)
+    }
+    #[cfg(not(unix))]
+    {
+        read_plain_directory_listing_std(dir, limit, cancelled, progress)
+    }
+}
+
+fn is_ignorable_plain_directory_listing_error(err: &IoError) -> bool {
+    matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+}
+
+/// Opens the directory with `O_NOFOLLOW | O_DIRECTORY` and iterates that
+/// descriptor, so a final component replaced by a symlink after path validation
+/// is never followed.
+#[cfg(unix)]
+fn read_plain_directory_listing_unix(
+    dir: &Path,
+    limit: usize,
+    cancelled: impl Fn() -> bool,
+    progress: impl Fn(),
+) -> std::io::Result<Option<(Vec<String>, bool)>> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, statat};
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = match open(dir, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP) => return Err(DiskError::InvalidPath.into()),
+        Err(err) => {
+            let err = IoError::from(err);
+            // O_DIRECTORY | O_NOFOLLOW reports ENOTDIR when the final component
+            // is a symlink. Inspect only that case so ordinary non-directory
+            // paths stay ignorable while a symlink swap is rejected instead of
+            // falling through to a second path-resolving readdir.
+            if err.kind() == std::io::ErrorKind::NotADirectory {
+                match std::fs::symlink_metadata(dir) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => return Err(DiskError::InvalidPath.into()),
+                    Ok(_) => {}
+                    Err(inspect_err) if !is_ignorable_plain_directory_listing_error(&inspect_err) => return Err(inspect_err),
+                    Err(_) => return Ok(None),
+                }
+            }
+            return if is_ignorable_plain_directory_listing_error(&err) {
+                Ok(None)
+            } else {
+                Err(err)
+            };
+        }
+    };
+    let mut entries = Dir::new(fd)?;
     progress();
     let mut names = Vec::new();
     loop {
         if cancelled() {
-            return None;
+            return Ok(None);
         }
-        // Match the normal walker: a directory step and a file-type lookup
-        // can each block independently. Only completed I/O renews the budget.
+        // Match the normal walker: each directory step and actual type lookup
+        // renews the budget once it completes, never before it completes.
         let Some(entry) = entries.next() else {
             progress();
-            return Some((names, true));
+            return Ok(Some((names, true)));
         };
-        let entry = entry.ok()?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                let err = IoError::from(err);
+                return if is_ignorable_plain_directory_listing_error(&err) {
+                    Ok(None)
+                } else {
+                    Err(err)
+                };
+            }
+        };
+        let name = entry.file_name();
+        // rustix's iterator yields the dot entries that std::fs::ReadDir hides.
+        if name.to_bytes().is_empty() || matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
         progress();
-        let name = entry.file_name().to_string_lossy().to_string();
+        let file_type = match entry.file_type() {
+            FileType::Unknown => match statat(entries.fd().map_err(IoError::from)?, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+                Err(err) => {
+                    let err = IoError::from(err);
+                    return if is_ignorable_plain_directory_listing_error(&err) {
+                        Ok(None)
+                    } else {
+                        Err(err)
+                    };
+                }
+            },
+            file_type => file_type,
+        };
+        progress();
+        let name = name.to_string_lossy().into_owned();
+        if file_type == FileType::RegularFile {
+            names.push(name);
+        } else if file_type == FileType::Directory {
+            names.push(format!("{name}{SLASH_SEPARATOR}"));
+        } else {
+            continue;
+        }
+        if names.len() >= limit {
+            return Ok(Some((names, false)));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn read_plain_directory_listing_std(
+    dir: &Path,
+    limit: usize,
+    cancelled: impl Fn() -> bool,
+    progress: impl Fn(),
+) -> std::io::Result<Option<(Vec<String>, bool)>> {
+    let mut entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if is_ignorable_plain_directory_listing_error(&err) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    progress();
+    let mut names = Vec::new();
+    loop {
+        if cancelled() {
+            return Ok(None);
+        }
+        let Some(entry) = entries.next() else {
+            progress();
+            return Ok(Some((names, true)));
+        };
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if is_ignorable_plain_directory_listing_error(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        progress();
+        let name = entry.file_name().to_string_lossy().into_owned();
         if name.is_empty() || name == "." || name == ".." {
             continue;
         }
-        let file_type = entry.file_type().ok()?;
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(err) if is_ignorable_plain_directory_listing_error(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
         progress();
         if file_type.is_file() {
             names.push(name);
@@ -1042,7 +1171,7 @@ fn read_plain_directory_listing(
             continue;
         }
         if names.len() >= limit {
-            return Some((names, false));
+            return Ok(Some((names, false)));
         }
     }
 }
@@ -1072,8 +1201,9 @@ where
     /// After an object-metadata probe failed on `object_dir` with a missing-metadata
     /// error, lists the plain directory in the probe's own blocking call. When the
     /// listing is complete and at most `prefetch.max_children` entries, the
-    /// metadata of its directory children is read too. `None` when the directory
-    /// cannot be listed; the caller then reports the original probe error.
+    /// metadata of its directory children is read too. `Ok(None)` when the directory
+    /// vanished or is no longer a directory; the caller then reports the original
+    /// probe error. Other filesystem errors are returned to the caller.
     fn list(
         &mut self,
         object_name: &str,
@@ -1081,8 +1211,11 @@ where
         prefetch: PlainDirPrefetch,
         cancelled: impl Fn() -> bool,
         progress: impl Fn(),
-    ) -> Option<PrefetchedPlainDir> {
-        let (entries, complete) = read_plain_directory_listing(object_dir, prefetch.max_entries, &cancelled, &progress)?;
+    ) -> std::io::Result<Option<PrefetchedPlainDir>> {
+        let Some((entries, complete)) = read_plain_directory_listing(object_dir, prefetch.max_entries, &cancelled, &progress)?
+        else {
+            return Ok(None);
+        };
         let mut children = Vec::new();
         if complete && entries.len() <= prefetch.max_children {
             for entry in &entries {
@@ -1093,7 +1226,10 @@ where
                 let Some(child) = entry.strip_suffix(SLASH_SEPARATOR) else {
                     continue;
                 };
-                if child.is_empty() {
+                // Directory markers are object metadata of their own and are
+                // handled by scan_dir's directory-marker branch, not prefetched
+                // as regular child objects.
+                if child.is_empty() || child.ends_with(GLOBAL_DIR_SUFFIX) {
                     continue;
                 }
                 let child_object = path_join_buf(&[object_name, child]);
@@ -1111,11 +1247,11 @@ where
                 }
             }
         }
-        Some(PrefetchedPlainDir {
+        Ok(Some(PrefetchedPlainDir {
             entries,
             complete,
             children,
-        })
+        }))
     }
 }
 
@@ -15331,11 +15467,14 @@ impl LocalDisk {
                         {
                             return ListingMetadataItem::Failed(ReadAllError::Disk(path_err));
                         }
-                        if let Some(prefetch) = prefetch
-                            && let Some(listing) =
-                                probe.list(object_name, &object_dir, prefetch, || tx.is_closed(), report_progress)
-                        {
-                            return ListingMetadataItem::PlainDirectory(listing);
+                        if let Some(prefetch) = prefetch {
+                            match probe.list(object_name, &object_dir, prefetch, || tx.is_closed(), report_progress) {
+                                Ok(Some(listing)) => return ListingMetadataItem::PlainDirectory(listing),
+                                Ok(None) => {}
+                                Err(err) => {
+                                    return ListingMetadataItem::Failed(ReadAllError::Disk(to_file_error(err).into()));
+                                }
+                            }
                         }
                         ListingMetadataItem::Failed(err)
                     }
