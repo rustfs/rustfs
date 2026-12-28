@@ -60,6 +60,36 @@ where
         .expect("large-stack test thread should finish");
 }
 
+/// The STS store reads the process's first published root when it reloads a
+/// token. Serial execution alone cannot isolate tests that use different roots.
+pub(crate) fn run_isolated_root_test<F, Fut>(name: &'static str, test: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + 'static,
+{
+    const CHILD: &str = "RUSTFS_TEST_ISOLATED_ROOT_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok("1") {
+        return run_large_stack_test(name, test);
+    }
+
+    let thread = std::thread::current();
+    let case = thread.name().expect("libtest case name");
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", case, "--test-threads=1", "--color=never"])
+        .env(CHILD, "1")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .output()
+        .expect("run isolated root test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.lines().any(|line| line.starts_with("test result: ok. 1 passed;")),
+        "{case} exited with {}: {stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// Return a shared 4-disk `ECStore` with bucket metadata initialized.
 ///
 /// The first caller creates the store and initializes the metadata system;

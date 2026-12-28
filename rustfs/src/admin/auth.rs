@@ -2019,7 +2019,7 @@ mod tests {
     fn root_derived_credentials_respect_opa_across_scoped_admin_gates() {
         use crate::admin::operation::test_support::TestRequest;
         use crate::admin::runtime_sources::{AppContext, ServerContextSlot};
-        use crate::app::gating_test_env::{isolated_multi_pool_ecstore, run_large_stack_test};
+        use crate::app::gating_test_env::{isolated_multi_pool_ecstore, run_isolated_root_test};
         use rustfs_iam::store::{Store as _, object::IAM_CONFIG_PREFIX};
         use rustfs_iam::sys::{IamSys, NewServiceAccountOpts, with_scoped_root_credentials};
         use rustfs_policy::auth::get_new_credentials_with_metadata;
@@ -2027,7 +2027,7 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
-        run_large_stack_test("admin-auth-root-derived-opa", || async {
+        run_isolated_root_test("admin-auth-root-derived-opa", || async {
             let (_dir, _paths, store) = isolated_multi_pool_ecstore().await;
             rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
                 .save_iam_config(serde_json::json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
@@ -2193,7 +2193,10 @@ mod tests {
                 .await
                 .map(|_| ()),
             );
-            let opa_input = receiver.await.expect("OPA received root SA decision");
+            let opa_input = tokio::time::timeout(std::time::Duration::from_secs(10), receiver)
+                .await
+                .expect("timed out waiting for the OPA decision")
+                .expect("OPA received root SA decision");
             assert_eq!(opa_input["input"]["identity"]["account"], sa_cred.access_key);
             assert_eq!(opa_input["input"]["identity"]["is_owner"], false);
         });

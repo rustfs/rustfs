@@ -2788,13 +2788,13 @@ mod tests {
     fn download_identity_generation_tracks_root_service_account_and_root_sts_liveness() {
         use crate::admin::operation::test_support::TestRequest;
         use crate::admin::runtime_sources::{AppContext, ServerContextSlot};
-        use crate::app::gating_test_env::{isolated_multi_pool_ecstore, run_large_stack_test};
+        use crate::app::gating_test_env::{isolated_multi_pool_ecstore, run_isolated_root_test};
         use rustfs_iam::store::{Store as _, object::IAM_CONFIG_PREFIX};
         use rustfs_iam::sys::{NewServiceAccountOpts, UpdateServiceAccountOpts, with_scoped_root_credentials};
         use rustfs_policy::auth::get_new_credentials_with_metadata;
         use std::collections::HashMap;
 
-        run_large_stack_test("zip-download-root-derived-generation", || async {
+        run_isolated_root_test("zip-download-root-derived-generation", || async {
             let (_dir, _paths, store) = isolated_multi_pool_ecstore().await;
             rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
                 .save_iam_config(serde_json::json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
