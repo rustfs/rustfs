@@ -77,6 +77,7 @@ fn diagnostic_retries_bind_canonical_inputs_and_preserve_the_first_node() {
         size: 45,
         sha256: "a".repeat(64),
         created: OffsetDateTime::now_utc(),
+        retired: false,
     };
     let same = Source::DiagnosticReport {
         report: binding(json!({"sections":["STORAGE","MEMORY"],"duration":"2.5s"}), deployment, "b").unwrap(),
@@ -129,6 +130,7 @@ async fn diagnostic_cleanup_after_reopen_erases_only_expired_bytes_and_prevents_
         size: 42,
         sha256: "0".repeat(64),
         created: now - LIFETIME,
+        retired: false,
     };
     let bytes = vec![7, 9, 15, 21];
     caller.store(expired, &artifact, bytes.clone()).await.unwrap();
@@ -145,6 +147,7 @@ async fn diagnostic_cleanup_after_reopen_erases_only_expired_bytes_and_prevents_
         size: 42,
         sha256: "0".repeat(64),
         created: now - LIFETIME,
+        retired: false,
     };
     iam.store(expired, &unrelated, bytes.clone()).await.unwrap();
     let unrelated_path = iam.path(expired);
@@ -228,6 +231,7 @@ async fn profile_artifacts_are_owner_bound_replayable_and_retired_after_reopen()
         size: 4,
         sha256: "0".repeat(64),
         created: now,
+        retired: false,
     };
     let bytes = vec![1, 2, 3, 4];
     caller.store(id, &row, bytes.clone()).await.unwrap();
@@ -274,4 +278,167 @@ async fn profile_artifacts_are_owner_bound_replayable_and_retired_after_reopen()
     assert_eq!(com::read_config(store.clone(), &caller.path(id)).await.unwrap(), vec![0]);
     assert!(matches!(caller.read(id).await, Err(e) if e.status_code()==Some(StatusCode::NOT_FOUND)));
     assert!(caller.store(id, &row, bytes).await.is_err());
+}
+
+#[tokio::test]
+async fn artifact_cleanup_retires_expired_media_artifacts_and_preserves_idempotency() {
+    let (dirs, store) = isolated_store_over_temp_disks().await;
+    let owner = faster_hex::hex_string(&[11u8; 32]);
+    let deployment = store.id;
+    let now = OffsetDateTime::now_utc();
+    let payload = vec![0x5a; 4096];
+
+    let iam = Caller {
+        store: store.clone(),
+        owner: owner.clone(),
+        purpose: Purpose::Iam,
+    };
+    let expired_iam = Uuid::new_v4();
+    let active_iam = Uuid::new_v4();
+    let iam_expired_row = Artifact {
+        source: Source::Iam(vec!["users.json".to_owned()]),
+        size: 4096,
+        sha256: "a".repeat(64),
+        created: now - LIFETIME,
+        retired: false,
+    };
+    let iam_active_row = Artifact {
+        source: Source::Iam(vec!["policies.json".to_owned()]),
+        size: 4096,
+        sha256: "b".repeat(64),
+        created: now,
+        retired: false,
+    };
+    iam.store(expired_iam, &iam_expired_row, payload.clone()).await.unwrap();
+    iam.store(active_iam, &iam_active_row, payload.clone()).await.unwrap();
+
+    let bucket_meta = Caller {
+        store: store.clone(),
+        owner: owner.clone(),
+        purpose: Purpose::BucketMetadata,
+    };
+    let expired_bucket_meta = Uuid::new_v4();
+    let bucket_meta_row = Artifact {
+        source: Source::BucketMetadata {
+            buckets: vec![("photos".to_owned(), Uuid::new_v4())],
+        },
+        size: 4096,
+        sha256: "c".repeat(64),
+        created: now - LIFETIME,
+        retired: false,
+    };
+    bucket_meta
+        .store(expired_bucket_meta, &bucket_meta_row, payload.clone())
+        .await
+        .unwrap();
+
+    let kms = Caller {
+        store: store.clone(),
+        owner: owner.clone(),
+        purpose: Purpose::KmsBackup,
+    };
+    let expired_kms_local = Uuid::new_v4();
+    let expired_kms_foreign = Uuid::new_v4();
+    let make_kms_backup = |dep: Uuid| -> crate::admin::handlers::kms_backup::v5::Backup {
+        serde_json::from_value(json!({
+            "deployment": dep,
+            "deployment_identity": format!("deployments/{dep}"),
+            "backup_id": "backup-1",
+            "generated": false,
+            "snapshot_generation": 1,
+            "manifest_digest": "d".repeat(64),
+            "artifact_count": 1,
+        }))
+        .unwrap()
+    };
+    let kms_local_row = Artifact {
+        source: Source::KmsBackup {
+            backup: make_kms_backup(deployment),
+        },
+        size: 4096,
+        sha256: "d".repeat(64),
+        created: now - LIFETIME,
+        retired: false,
+    };
+    let kms_foreign_row = Artifact {
+        source: Source::KmsBackup {
+            backup: make_kms_backup(Uuid::new_v4()),
+        },
+        size: 4096,
+        sha256: "e".repeat(64),
+        created: now - LIFETIME,
+        retired: false,
+    };
+    kms.store(expired_kms_local, &kms_local_row, payload.clone()).await.unwrap();
+    kms.store(expired_kms_foreign, &kms_foreign_row, payload.clone())
+        .await
+        .unwrap();
+
+    drop((iam, bucket_meta, kms, store));
+    let store = open_store_over_temp_disks(&dirs).await;
+    assert_eq!(store.id, deployment);
+
+    let (a, b) = tokio::join!(
+        cleanup::sweep_artifacts(store.clone(), None, now),
+        cleanup::sweep_artifacts(store.clone(), None, now),
+    );
+    assert!(a.unwrap().is_none() && b.unwrap().is_none());
+
+    let iam = Caller {
+        store: store.clone(),
+        owner: owner.clone(),
+        purpose: Purpose::Iam,
+    };
+    let bucket_meta = Caller {
+        store: store.clone(),
+        owner: owner.clone(),
+        purpose: Purpose::BucketMetadata,
+    };
+    let kms = Caller {
+        store: store.clone(),
+        owner,
+        purpose: Purpose::KmsBackup,
+    };
+
+    assert_eq!(com::read_config(store.clone(), &iam.path(expired_iam)).await.unwrap(), vec![0]);
+    assert_eq!(
+        com::read_config(store.clone(), &bucket_meta.path(expired_bucket_meta))
+            .await
+            .unwrap(),
+        vec![0]
+    );
+    assert_eq!(com::read_config(store.clone(), &kms.path(expired_kms_local)).await.unwrap(), vec![0]);
+    // Unexpired and foreign-deployment artifacts retain their bytes.
+    assert_eq!(com::read_config(store.clone(), &iam.path(active_iam)).await.unwrap(), payload);
+    assert_eq!(com::read_config(store.clone(), &kms.path(expired_kms_foreign)).await.unwrap(), payload);
+
+    // Retired artifacts return NOT_FOUND on reads/same-request replays,
+    // CONFLICT (RequestIdReused) on conflicting replays, and block republication.
+    let retired = iam.read(expired_iam).await.unwrap().expect("tombstone metadata preserved");
+    assert!(retired.retired);
+    assert_eq!(retired.require_active().unwrap_err().status_code(), Some(StatusCode::NOT_FOUND));
+    assert_eq!(
+        reissue(&retired, expired_iam, &Source::Iam(vec!["users.json".into()]))
+            .unwrap_err()
+            .status_code(),
+        Some(StatusCode::NOT_FOUND)
+    );
+    assert_eq!(
+        reissue(&retired, expired_iam, &Source::Iam(vec!["policies.json".into()]))
+            .unwrap_err()
+            .code()
+            .as_str(),
+        "RequestIdReused"
+    );
+    assert_eq!(
+        iam.store(expired_iam, &iam_active_row, payload)
+            .await
+            .unwrap_err()
+            .code()
+            .as_str(),
+        "RequestIdReused"
+    );
+    let active = iam.read(active_iam).await.unwrap().expect("active artifact");
+    assert!(!active.retired);
+    assert!(active.require_active().is_ok());
 }

@@ -89,6 +89,8 @@ struct Artifact {
     sha256: String,
     #[serde(with = "time::serde::rfc3339")]
     created: OffsetDateTime,
+    #[serde(skip)]
+    retired: bool,
 }
 
 impl Artifact {
@@ -105,7 +107,7 @@ impl Artifact {
     }
 
     fn require_active(&self) -> S3Result<()> {
-        if self.expiration()? <= OffsetDateTime::now_utc() {
+        if self.retired || self.expiration()? <= OffsetDateTime::now_utc() {
             return Err(not_found());
         }
         Ok(())
@@ -221,13 +223,16 @@ impl Caller {
             .get_object_info(RUSTFS_META_BUCKET, &self.path(id), &StorageObjectOptions::default())
             .await
         {
-            Ok(info) if matches!(self.purpose, Purpose::DiagnosticReport | Purpose::Profile) && info.size == 1 => {
+            Ok(info) if matches!(self.purpose, Purpose::DiagnosticReport | Purpose::Profile) && info.size <= 1 => {
                 Err(not_found())
             }
             Ok(info) => get_str_ref(&info.user_defined, self.purpose.metadata_key())
                 .ok_or_else(unavailable)
                 .and_then(|data| Artifact::from_metadata(data, self.purpose))
-                .map(Some),
+                .map(|mut artifact| {
+                    artifact.retired = info.size <= 1;
+                    Some(artifact)
+                }),
             Err(error) if is_err_object_not_found(&error) => Ok(None),
             Err(_) => Err(unavailable()),
         }
@@ -386,6 +391,7 @@ async fn publish(caller: &Caller, req: &mut AdminRequest, id: Uuid, source: Sour
         size,
         sha256,
         created: OffsetDateTime::now_utc(),
+        retired: false,
     };
     match caller.store(id, &artifact, ciphertext).await {
         Ok(()) => artifact.operation(id),
@@ -477,6 +483,9 @@ impl Operation for DownloadArtifact {
         if first.source != artifact.source || first.sha256 != artifact.sha256 {
             return Err(unavailable());
         }
+        if ciphertext.len() <= 1 {
+            return Err(not_found());
+        }
         artifact.require_active()?;
         let app = caller.app(&req)?;
         let keys: Vec<_> = rustfs_iam::keyring::decrypt_keys()
@@ -540,6 +549,7 @@ mod tests {
             size: 42,
             sha256: "0".repeat(64),
             created: OffsetDateTime::now_utc(),
+            retired: false,
         };
         caller.store(id, &artifact, encrypted.clone()).await.unwrap();
         assert!(caller.store(id, &artifact, vec![97, 113]).await.is_err());
@@ -575,6 +585,7 @@ mod tests {
             size: 42,
             sha256: "0".repeat(64),
             created: OffsetDateTime::now_utc() - LIFETIME,
+            retired: false,
         };
         assert_eq!(artifact.operation(Uuid::new_v4()).unwrap_err().status_code(), Some(StatusCode::NOT_FOUND));
     }

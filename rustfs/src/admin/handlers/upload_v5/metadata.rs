@@ -104,6 +104,9 @@ impl ArchiveUploads {
         if info.etag.as_ref() != Some(&storage_etag) {
             return Err(conflict());
         }
+        if sealed.len() <= 1 || upload.expires <= OffsetDateTime::now_utc() {
+            return Err(not_found());
+        }
         let app = app_context_from_envelope(req.envelope())
             .filter(|app| Arc::ptr_eq(&app.object_store(), self.store()))
             .ok_or_else(unavailable)?;

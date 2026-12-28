@@ -86,6 +86,7 @@ fn inspection_archive_replay_preserves_order_requested_version_and_recipient() {
         size: 42,
         sha256: "bc".repeat(32),
         created: OffsetDateTime::now_utc(),
+        retired: false,
     };
     let id = Uuid::new_v4();
     let operation = record.operation_value(id).unwrap();

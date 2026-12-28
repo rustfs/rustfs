@@ -140,6 +140,10 @@ impl Input {
 }
 
 impl Binding {
+    pub(super) fn deployment(&self) -> Uuid {
+        self.deployment
+    }
+
     pub(super) fn valid(&self) -> bool {
         !self.deployment.is_nil()
             && !self.key_upload.is_nil()

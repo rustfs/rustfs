@@ -23,7 +23,7 @@ use rustfs_iam::{
 use rustfs_madmin::{AddOrUpdateUserReq, SITE_REPL_API_VERSION, user::SRSvcAccCreate};
 use rustfs_policy::{
     auth::{contains_reserved_chars, is_access_key_valid, is_secret_key_valid},
-    policy::{Policy, variables::MFA_VERIFIED_CLAIM},
+    policy::{Policy, default::DEFAULT_POLICIES, variables::MFA_VERIFIED_CLAIM},
 };
 use rustfs_s3_types::s3_error;
 use serde::de::{DeserializeOwned, Deserializer as _, Error as _, MapAccess, Visitor};
@@ -137,6 +137,10 @@ fn valid_name(name: &str) -> bool {
     name.len() <= 250 && valid_id(name) && !name.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX)
 }
 
+fn is_builtin_policy(name: &str) -> bool {
+    DEFAULT_POLICIES.iter().any(|(reserved, _)| *reserved == name)
+}
+
 fn regular_name(name: &str, root: &str) -> bool {
     valid_name(name)
         && name != root
@@ -219,7 +223,7 @@ impl Catalog {
         }
         match &change.asset {
             Asset::Policy(doc) => {
-                if name.contains(',') || (!doc.is_empty() && doc.validate().is_err()) {
+                if name.contains(',') || is_builtin_policy(name) || (!doc.is_empty() && doc.validate().is_err()) {
                     return false;
                 }
                 self.policies.insert(name.clone(), !doc.is_empty());
@@ -321,6 +325,7 @@ impl Change {
         let mut restored = None;
         let name = self.name.as_str();
         let result = match self.asset {
+            Asset::Policy(_) if is_builtin_policy(name) => return (Outcome::Failed, false),
             Asset::Policy(policy) if policy.is_empty() => iam.delete_policy(name, true).await,
             Asset::Policy(policy) => iam.set_policy(name, *policy).await.map(|_| ()),
             Asset::User(user) => iam.create_user(name, &user).await.map(|_| ()),
@@ -362,5 +367,75 @@ impl Change {
             // during session revocation. Never describe such I/O as reversible.
             Err(_) => (Outcome::Unconfirmed, restored.is_none()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn iam_import_v5_rejects_builtin_policy_mutations_and_deletions() {
+        use rustfs_iam::store::{Store as _, object::IAM_CONFIG_PREFIX, object::ObjectStore};
+        use std::sync::Arc;
+
+        let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+        ObjectStore::new(Arc::clone(&store))
+            .save_iam_config(serde_json::json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .unwrap();
+        let iam = rustfs_iam::build_iam_sys(store).await.unwrap();
+        let caller = Credentials {
+            access_key: "import-root".to_owned(),
+            secret_key: "import-root-secret".to_owned(),
+            ..Default::default()
+        };
+        let replacement = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*"],"Resource":["arn:aws:s3:::*"]}]}"#,
+        )
+        .unwrap();
+
+        let mut catalog = Catalog::default();
+        for (reserved, _) in DEFAULT_POLICIES.iter() {
+            let before = iam.get_policy_doc(reserved).await.expect("built-in policy present");
+
+            let mut overwrite = Change {
+                category: Category::Policies,
+                name: (*reserved).to_owned(),
+                asset: Asset::Policy(Box::new(replacement.clone())),
+            };
+            assert!(
+                !catalog.check(&mut overwrite, &iam, &caller.access_key, &caller, true).await,
+                "preview must reject overwriting built-in policy {reserved}"
+            );
+            assert!(overwrite.apply(&iam, &caller).await == (Outcome::Failed, false));
+
+            let mut delete = Change {
+                category: Category::Policies,
+                name: (*reserved).to_owned(),
+                asset: Asset::Policy(Box::default()),
+            };
+            assert!(
+                !catalog.check(&mut delete, &iam, &caller.access_key, &caller, true).await,
+                "preview must reject deleting built-in policy {reserved}"
+            );
+            assert!(delete.apply(&iam, &caller).await == (Outcome::Failed, false));
+
+            let after = iam.get_policy_doc(reserved).await.expect("built-in policy preserved");
+            assert_eq!(
+                serde_json::to_value(&after.policy).unwrap(),
+                serde_json::to_value(&before.policy).unwrap(),
+                "built-in policy {reserved} must remain unchanged"
+            );
+        }
+
+        // Custom policies remain importable and users can still bind to built-in policies.
+        let mut custom = Change {
+            category: Category::Policies,
+            name: "custom-imported-policy".to_owned(),
+            asset: Asset::Policy(Box::new(replacement)),
+        };
+        assert!(catalog.check(&mut custom, &iam, &caller.access_key, &caller, true).await);
+        assert!(custom.apply(&iam, &caller).await == (Outcome::Applied, true));
     }
 }
