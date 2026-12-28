@@ -1417,6 +1417,18 @@ where
         Ok((bucket, key))
     }
 
+    fn parse_rename_paths(&self, from: &DavPath, to: &DavPath) -> FsResult<(String, String, String, String)> {
+        let (src_bucket, src_key) = self.parse_path(from)?;
+        let (dst_bucket, dst_key) = self.parse_path(to)?;
+
+        let src_key = src_key.ok_or(FsError::Forbidden)?;
+        let dst_key = dst_key.ok_or(FsError::Forbidden)?;
+        if rename_paths_overlap(&src_bucket, &src_key, &dst_bucket, &dst_key) {
+            return Err(FsError::Forbidden);
+        }
+        Ok((src_bucket, src_key, dst_bucket, dst_key))
+    }
+
     /// Check if path is root
     fn is_root(&self, path: &DavPath) -> bool {
         let path_str = path.as_url_string();
@@ -1716,16 +1728,16 @@ fn aggregate_session_capacity(view: &SessionCapacityView) -> Option<(u64, Option
     view.cluster_usable.map(|(used, total)| (used, Some(total)))
 }
 
-/// True when `dst` is `src` itself or nested under it in the same bucket.
-/// RFC 4918 9.9.2 forbids this move, and a paginated rename would otherwise
-/// re-list and rewrite the destination keys it just created.
-fn rename_targets_own_descendant(src_bucket: &str, src_key: &str, dst_bucket: &str, dst_key: &str) -> bool {
+/// Moving into a descendant can re-list newly written keys. Overwriting an
+/// ancestor would delete the source along with the destination tree.
+fn rename_paths_overlap(src_bucket: &str, src_key: &str, dst_bucket: &str, dst_key: &str) -> bool {
     if src_bucket != dst_bucket {
         return false;
     }
     let src = src_key.trim_end_matches('/');
     let dst = dst_key.trim_end_matches('/');
-    dst == src || dst.starts_with(&format!("{src}/"))
+    let nested = |key: &str, parent: &str| key.strip_prefix(parent).is_some_and(|rest| rest.starts_with('/'));
+    src == dst || nested(dst, src) || nested(src, dst)
 }
 
 impl<S> DavFileSystem for WebDavDriver<S>
@@ -2208,20 +2220,18 @@ where
         .boxed()
     }
 
+    fn rename_replace<'a>(&'a self, from: &'a DavPath, to: &'a DavPath) -> FsFuture<'a, ()> {
+        async move {
+            // dav-server deletes the existing destination before falling back to rename.
+            self.parse_rename_paths(from, to)?;
+            Err(FsError::NotImplemented)
+        }
+        .boxed()
+    }
+
     fn rename<'a>(&'a self, from: &'a DavPath, to: &'a DavPath) -> FsFuture<'a, ()> {
         async move {
-            let (src_bucket, src_key) = self.parse_path(from)?;
-            let (dst_bucket, dst_key) = self.parse_path(to)?;
-
-            if src_bucket.is_empty() || dst_bucket.is_empty() {
-                return Err(FsError::Forbidden);
-            }
-
-            let src_key = src_key.ok_or(FsError::Forbidden)?;
-            let dst_key = dst_key.ok_or(FsError::Forbidden)?;
-            if rename_targets_own_descendant(&src_bucket, &src_key, &dst_bucket, &dst_key) {
-                return Err(FsError::Forbidden);
-            }
+            let (src_bucket, src_key, dst_bucket, dst_key) = self.parse_rename_paths(from, to)?;
             let credentials = self.credentials();
             let resolved_src = self.resolve_path(&src_bucket, &src_key).await?;
             let (src_prefix, include_src_marker) = match resolved_src {
@@ -2437,7 +2447,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{WebDavDriver, WebDavFile, aggregate_session_capacity, copy_content_length, rename_targets_own_descendant};
+    use super::{WebDavDriver, WebDavFile, aggregate_session_capacity, copy_content_length, rename_paths_overlap};
     use crate::common::client::s3::{BucketCapacity, MultipartRequest, SessionCapacityView, StorageBackend as S3StorageBackend};
     use crate::common::dummy_storage::{DummyBackend, DummyError};
     use crate::common::gateway::{S3Action, with_test_auth_override, with_test_iam_unavailable};
@@ -4086,14 +4096,15 @@ mod tests {
     }
 
     #[test]
-    fn rename_descendant_predicate_covers_same_key_nested_and_sibling_paths() {
-        assert!(rename_targets_own_descendant("bucket", "dir", "bucket", "dir"));
-        assert!(rename_targets_own_descendant("bucket", "dir", "bucket", "dir/sub"));
-        assert!(rename_targets_own_descendant("bucket", "dir/", "bucket", "dir/sub/"));
-        assert!(rename_targets_own_descendant("bucket", "dir/file.txt", "bucket", "dir/file.txt/nested"));
-        assert!(!rename_targets_own_descendant("bucket", "dir", "bucket", "dir2"));
-        assert!(!rename_targets_own_descendant("bucket", "dir", "bucket", "other/dir/sub"));
-        assert!(!rename_targets_own_descendant("bucket", "dir", "other-bucket", "dir/sub"));
+    fn rename_overlap_covers_same_key_nested_and_sibling_paths() {
+        assert!(rename_paths_overlap("bucket", "dir", "bucket", "dir"));
+        assert!(rename_paths_overlap("bucket", "dir", "bucket", "dir/sub"));
+        assert!(rename_paths_overlap("bucket", "dir/", "bucket", "dir/sub/"));
+        assert!(rename_paths_overlap("bucket", "dir/sub/", "bucket", "dir/"));
+        assert!(rename_paths_overlap("bucket", "dir/file.txt", "bucket", "dir/file.txt/nested"));
+        assert!(!rename_paths_overlap("bucket", "dir", "bucket", "dir2"));
+        assert!(!rename_paths_overlap("bucket", "dir", "bucket", "other/dir/sub"));
+        assert!(!rename_paths_overlap("bucket", "dir", "other-bucket", "dir/sub"));
     }
 
     #[tokio::test]
