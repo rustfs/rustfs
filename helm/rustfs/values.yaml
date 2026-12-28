@@ -582,7 +582,7 @@ networkPolicy:
   # Set false to allow only DNS, RustFS peers and extraEgress (OIDC, KMS, replication or OTLP targets).
   allowExternalEgress: true
   # DNS ports allowed when allowExternalEgress is false. Rules match the DNS pod port, which is 5353 on some clusters.
-  dnsPorts: [53, 5353]
+  dnsPorts: [53, 5353]  # Empty blocks DNS.
   # NetworkPolicyPeer list that limits DNS egress, e.g. the kube-dns pods. Empty allows DNS to any destination.
   dnsTo: []
   extraEgress: []

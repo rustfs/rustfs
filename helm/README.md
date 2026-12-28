@@ -303,7 +303,7 @@ uer. `ClusterIssuer` or `Issuer`. |
 | networkPolicy.ingressFrom | list | `[]` | NetworkPolicy peers allowed to reach the endpoint, console and `service.extraPorts` ports when `allowExternal` is `false`. |
 | networkPolicy.extraIngress | list | `[]` | Extra ingress rules, e.g. S3-only access from one namespace. |
 | networkPolicy.allowExternalEgress | bool | `true` | Allow all egress. Set `false` to allow only DNS, RustFS pods and `networkPolicy.extraEgress`. |
-| networkPolicy.dnsPorts | list | `[53, 5353]` | DNS ports (UDP and TCP) allowed when `allowExternalEgress` is `false`. Rules match the DNS pod port, which is `5353` on OpenShift and some CoreDNS setups. |
+| networkPolicy.dnsPorts | list | `[53, 5353]` | DNS ports (UDP and TCP) allowed when `allowExternalEgress` is `false`. Rules match the DNS pod port, which is `5353` on OpenShift and some CoreDNS setups. Empty blocks DNS. |
 | networkPolicy.dnsTo | list | `[]` | NetworkPolicy peers that limit DNS egress, e.g. the `kube-system` DNS pods. Empty allows DNS to any destination, which NodeLocal DNSCache needs. |
 | networkPolicy.extraEgress | list | `[]` | Extra egress rules, e.g. the OIDC provider, KMS, replication or OTLP targets. |
 | nodeSelector | object | `{}` |  |

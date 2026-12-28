@@ -1259,6 +1259,14 @@ if [[ "$netpol_dns_rule" != "UDP/53,TCP/53:kube-system" ]]; then
   exit 1
 fi
 
+netpol_no_dns=$(render_distributed_network_policy \
+  --set networkPolicy.allowExternalEgress=false \
+  --set 'networkPolicy.dnsPorts=null')
+if [[ "$(yq eval '[.spec.egress[] | select((.ports // []) | length == 0)] | length' - <<<"$netpol_no_dns")" != "0" || "$(yq eval '[.spec.egress[].ports[].port] | join(",")' - <<<"$netpol_no_dns")" != "9000" ]]; then
+  echo "Empty networkPolicy.dnsPorts must not render an allow-all egress rule" >&2
+  exit 1
+fi
+
 netpol_labels=$(render_distributed_network_policy --set 'commonLabels.app\.kubernetes\.io/managed-by=argocd')
 if [[ "$(grep -c 'app.kubernetes.io/managed-by:' <<<"$netpol_labels")" != "1" || "$(yq eval '.metadata.labels["app.kubernetes.io/managed-by"]' - <<<"$netpol_labels")" != "argocd" ]]; then
   echo "commonLabels must override the chart labels on the NetworkPolicy without duplicate keys" >&2
