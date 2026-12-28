@@ -3026,6 +3026,7 @@ impl HealStorageAPI for MockStorage {
         _prefix: &str,
         continuation_token: Option<&str>,
         _include_lifecycle_object_info: bool,
+        _emit_corrupt_entries: bool,
     ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
         self.disk_walk_calls.lock().unwrap().push(set_disk_id.to_string());
         if continuation_token.is_some() {

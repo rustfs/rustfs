@@ -14,7 +14,7 @@
 
 use crate::error::{HealErrorClass, classify_heal_error};
 use crate::heal::{
-    DiskError, ErasureSetHealer, HealDiskExt as _,
+    DiskError, ErasureSetHealer, HealDiskExt as _, StorageError,
     erasure_healer::target_outcomes_complete,
     outcome::{
         HealAbortReason, HealDeferredReason, HealExecutionOutcome, HealFailureClass, HealObjectDisposition, HealObjectIdentity,

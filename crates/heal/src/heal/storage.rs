@@ -875,6 +875,7 @@ pub trait HealStorageAPI: Send + Sync {
         prefix: &str,
         continuation_token: Option<&str>,
         include_lifecycle_object_info: bool,
+        _emit_corrupt_entries: bool,
     ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
         self.list_objects_for_heal_page(bucket, prefix, continuation_token, include_lifecycle_object_info)
             .await
@@ -898,7 +899,7 @@ pub trait HealStorageAPI: Send + Sync {
         continuation_token: Option<&str>,
         _replacement_targets: &[String],
     ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
-        self.list_versions_for_heal_page_disk_walk(set_disk_id, bucket, prefix, continuation_token, false)
+        self.list_versions_for_heal_page_disk_walk(set_disk_id, bucket, prefix, continuation_token, false, false)
             .await
     }
 
@@ -1147,6 +1148,7 @@ impl ECStoreHealStorage {
     /// One page of the per-set disk walk: the union of every drive when
     /// `replacement_targets` is `None`, otherwise only the replacement's source
     /// drives, complete for every version they can rebuild.
+    #[allow(clippy::too_many_arguments)]
     async fn disk_walk_heal_page(
         &self,
         set_disk_id: &str,
@@ -1154,6 +1156,7 @@ impl ECStoreHealStorage {
         prefix: &str,
         continuation_token: Option<&str>,
         include_lifecycle_object_info: bool,
+        emit_corrupt_entries: bool,
         replacement_targets: Option<&[String]>,
     ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
         // Per-page bounds for the disk-walk union enumerator. Objects are atomic
@@ -1197,6 +1200,7 @@ impl ECStoreHealStorage {
                 BATCH_OBJECTS,
                 VERSION_BUDGET,
                 include_lifecycle_object_info,
+                emit_corrupt_entries,
             ),
             Some(targets) => store.heal_walk_source_versions_page(
                 pool_idx,
@@ -2210,7 +2214,14 @@ impl HealStorageAPI for ECStoreHealStorage {
                         error = %e,
                         "Heal storage request failed"
                     );
-                    Err(Error::other(e))
+                    if matches!(e, StorageError::FileCorrupt) {
+                        // Preserve corruption as a typed error so explicit admin
+                        // heal can defer to the locked storage path instead of
+                        // aborting on the unlocked existence hint.
+                        Err(Error::Storage(e))
+                    } else {
+                        Err(Error::other(e))
+                    }
                 }
             }
         }
@@ -2649,9 +2660,18 @@ impl HealStorageAPI for ECStoreHealStorage {
         prefix: &str,
         continuation_token: Option<&str>,
         include_lifecycle_object_info: bool,
+        emit_corrupt_entries: bool,
     ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
-        self.disk_walk_heal_page(set_disk_id, bucket, prefix, continuation_token, include_lifecycle_object_info, None)
-            .await
+        self.disk_walk_heal_page(
+            set_disk_id,
+            bucket,
+            prefix,
+            continuation_token,
+            include_lifecycle_object_info,
+            emit_corrupt_entries,
+            None,
+        )
+        .await
     }
 
     async fn list_versions_for_replacement_heal_page(
@@ -2662,7 +2682,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         continuation_token: Option<&str>,
         replacement_targets: &[String],
     ) -> Result<(Vec<HealListItem>, Option<String>, bool)> {
-        self.disk_walk_heal_page(set_disk_id, bucket, prefix, continuation_token, false, Some(replacement_targets))
+        self.disk_walk_heal_page(set_disk_id, bucket, prefix, continuation_token, false, false, Some(replacement_targets))
             .await
     }
 

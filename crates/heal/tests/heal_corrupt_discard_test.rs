@@ -1,0 +1,232 @@
+// Copyright 2024 RustFS Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#![recursion_limit = "256"]
+
+use http::HeaderMap;
+use rustfs_heal::heal::{
+    storage::{ECStoreHealStorage, HealObjectOptions as ObjectOptions, HealPutObjReader as PutObjReader},
+    task::{HealOptions, HealPriority, HealRequest, HealTask, HealType},
+};
+use rustfs_heal_contracts::heal_channel::{HealRequestSource, HealScanMode};
+use serial_test::serial;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncReadExt as _;
+
+mod storage_api;
+use storage_api::integration::{NamespaceLocking as _, ObjectIO as _};
+
+fn run_with_large_stack<F: std::future::Future<Output = ()> + 'static>(name: &'static str, build: fn() -> F) {
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("heal test runtime should build");
+            runtime.block_on(build());
+        })
+        .expect("deep heal test thread should spawn")
+        .join()
+        .expect("deep heal test thread should finish");
+}
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    env: rustfs_test_utils::TestECStoreEnv,
+    storage: Arc<ECStoreHealStorage>,
+}
+
+async fn single_disk_fixture(bucket: &str) -> Fixture {
+    let temp = tempfile::tempdir().expect("create single-drive disk directory");
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .disk_count(1)
+        .base_dir(temp.path())
+        .build()
+        .await;
+    env.make_bucket(bucket, true).await;
+    let storage = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
+    Fixture {
+        _temp: temp,
+        env,
+        storage,
+    }
+}
+
+async fn put_versioned(env: &rustfs_test_utils::TestECStoreEnv, bucket: &str, key: &str, body: &[u8]) {
+    let mut reader = PutObjReader::from_vec(body.to_vec());
+    env.ecstore
+        .put_object(
+            bucket,
+            key,
+            &mut reader,
+            &ObjectOptions {
+                versioned: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("write versioned object");
+    let lock = env.ecstore.new_ns_lock(bucket, key).await.expect("fixture namespace lock");
+    let settled = lock
+        .get_write_lock(Duration::from_secs(30))
+        .await
+        .expect("PUT publication must finish");
+    drop(settled);
+}
+
+async fn corrupt_object_index(env: &rustfs_test_utils::TestECStoreEnv, bucket: &str, key: &str) -> (PathBuf, PathBuf) {
+    let object_dir = env.disk_paths[0].join(bucket).join(key);
+    let meta_path = object_dir.join("xl.meta");
+    let original = tokio::fs::read(&meta_path).await.expect("read original xl.meta");
+    assert!(!original.is_empty(), "fixture xl.meta must be nonempty");
+    let damaged = b"damaged but nonempty index";
+    tokio::fs::write(&meta_path, damaged)
+        .await
+        .expect("inject nonempty corrupt xl.meta");
+    assert_eq!(tokio::fs::read(&meta_path).await.expect("read damaged xl.meta"), damaged);
+    (object_dir, meta_path)
+}
+
+async fn read_object(env: &rustfs_test_utils::TestECStoreEnv, bucket: &str, key: &str) -> Vec<u8> {
+    let mut reader = env
+        .ecstore
+        .get_object_reader(bucket, key, None, HeaderMap::new(), &ObjectOptions::default())
+        .await
+        .expect("read recovered versioned object");
+    let mut body = Vec::new();
+    reader.read_to_end(&mut body).await.expect("read recovered object body");
+    body
+}
+
+fn admin_task(storage: &Arc<ECStoreHealStorage>, heal_type: HealType, remove_corrupted: bool, recursive: bool) -> HealTask {
+    let mut request = HealRequest::new(
+        heal_type,
+        HealOptions {
+            scan_mode: HealScanMode::Deep,
+            remove_corrupted,
+            recursive,
+            ..Default::default()
+        },
+        HealPriority::Normal,
+    );
+    request.source = HealRequestSource::Admin;
+    HealTask::from_request(request, storage.clone())
+}
+
+async fn assert_admin_object_remove_discards_corrupt_index() {
+    let bucket = "admin-discard-object";
+    let key = "target/object.bin";
+    let fixture = single_disk_fixture(bucket).await;
+    put_versioned(&fixture.env, bucket, key, &vec![b'a'; 50_000]).await;
+    let (object_dir, meta_path) = corrupt_object_index(&fixture.env, bucket, key).await;
+
+    let without_remove = admin_task(
+        &fixture.storage,
+        HealType::Object {
+            bucket: bucket.to_string(),
+            object: key.to_string(),
+            version_id: None,
+        },
+        false,
+        false,
+    );
+    assert!(
+        without_remove.execute().await.is_err(),
+        "ordinary admin heal without remove must still refuse corrupt metadata"
+    );
+    assert_eq!(
+        tokio::fs::read(&meta_path).await.expect("read preserved xl.meta"),
+        b"damaged but nonempty index"
+    );
+
+    let task = admin_task(
+        &fixture.storage,
+        HealType::Object {
+            bucket: bucket.to_string(),
+            object: key.to_string(),
+            version_id: None,
+        },
+        true,
+        false,
+    );
+    task.execute()
+        .await
+        .expect("explicit admin object heal remove should complete");
+    let outcome = task.get_outcome().await;
+    assert_eq!(outcome.counters.failed, 0, "{outcome:?}");
+    let results = task.get_result_items().await;
+    assert!(
+        results
+            .iter()
+            .any(|result| result.detail.contains("discarded nonempty corrupt single-drive xl.meta")),
+        "explicit admin discard detail missing: {results:?}"
+    );
+    assert!(!meta_path.exists(), "corrupt xl.meta must be removed");
+    assert!(!object_dir.exists(), "empty object directory should be pruned");
+
+    let replacement = vec![b'b'; 64];
+    put_versioned(&fixture.env, bucket, key, &replacement).await;
+    assert_eq!(read_object(&fixture.env, bucket, key).await, replacement);
+}
+
+async fn assert_admin_prefix_remove_discards_corrupt_index() {
+    let bucket = "admin-discard-prefix";
+    let key = "target/object.bin";
+    let fixture = single_disk_fixture(bucket).await;
+    put_versioned(&fixture.env, bucket, key, &vec![b'c'; 50_000]).await;
+    let (object_dir, meta_path) = corrupt_object_index(&fixture.env, bucket, key).await;
+
+    let task = admin_task(
+        &fixture.storage,
+        HealType::Prefix {
+            bucket: bucket.to_string(),
+            prefix: "target/".to_string(),
+        },
+        true,
+        true,
+    );
+    task.execute()
+        .await
+        .expect("explicit admin prefix heal remove should complete");
+    let outcome = task.get_outcome().await;
+    assert_eq!(outcome.counters.failed, 0, "{outcome:?}");
+    assert!(!meta_path.exists(), "recursive heal must remove corrupt xl.meta");
+    assert!(!object_dir.exists(), "recursive heal must prune the empty object directory");
+
+    let replacement = vec![b'd'; 64];
+    put_versioned(&fixture.env, bucket, key, &replacement).await;
+    assert_eq!(read_object(&fixture.env, bucket, key).await, replacement);
+}
+
+#[test]
+#[serial]
+fn admin_object_heal_remove_discards_corrupt_single_drive_index() {
+    run_with_large_stack(
+        "admin-object-heal-discard-corrupt-index",
+        assert_admin_object_remove_discards_corrupt_index,
+    );
+}
+
+#[test]
+#[serial]
+fn admin_prefix_heal_remove_discards_corrupt_single_drive_index() {
+    run_with_large_stack(
+        "admin-prefix-heal-discard-corrupt-index",
+        assert_admin_prefix_remove_discards_corrupt_index,
+    );
+}

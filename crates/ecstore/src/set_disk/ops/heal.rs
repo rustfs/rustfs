@@ -3259,7 +3259,7 @@ impl SetDisks {
 
                 if err == DiskError::FileCorrupt
                     && self.set_drive_count == 1
-                    && version_id.is_empty()
+                    && (version_id.is_empty() || Uuid::parse_str(version_id).is_ok_and(|requested| requested.is_nil()))
                     && matches!(active_errs.as_slice(), [Some(DiskError::FileCorrupt)])
                     && let Some(cleanup) = self.discard_corrupt_single_drive_index(bucket, object, &disks).await?
                 {
@@ -3270,6 +3270,9 @@ impl SetDisks {
                     );
                     if let Some(cleanup_error) = cleanup.first_error {
                         return Ok((result, Some(cleanup_error)));
+                    }
+                    for drive in &mut result.after.drives {
+                        drive.state = DriveState::Ok.to_string();
                     }
                     *absence = Some(HealedObjectAbsence {
                         pool_index: self.pool_index,

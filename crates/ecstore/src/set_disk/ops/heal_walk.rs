@@ -34,6 +34,7 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+use uuid::Uuid;
 
 /// Background walks skip the total timeout, so the per-read stall budget is what
 /// catches a drive that stops answering. Keep it generous: a heal walk is not
@@ -81,6 +82,10 @@ struct HealWalkCollector {
     batch_objects: usize,
     version_budget: usize,
     include_lifecycle_object_info: bool,
+    /// Explicit admin heal with `remove=true` needs corrupt entries surfaced as
+    /// nil-version items so the per-object heal can decide whether to discard
+    /// them, instead of aborting the whole walk page during decode.
+    emit_corrupt_entries: bool,
     objects: Mutex<Vec<HealWalkObject>>,
     decode_error: Mutex<Option<DiskError>>,
     version_total: AtomicUsize,
@@ -139,6 +144,27 @@ impl HealWalkCollector {
         })
     }
 
+    fn corrupt_version(name: &str) -> HealWalkVersion {
+        HealWalkVersion {
+            name: name.to_string(),
+            version_id: Some(Uuid::nil().to_string()),
+            mod_time_unix_nanos: None,
+            lifecycle_object_info: None,
+            is_delete_marker: false,
+        }
+    }
+
+    fn record_and_bound(&self, name: String, versions: Vec<HealWalkVersion>) {
+        let Some((objs_len, ver_total)) = self.record_object(name, versions) else {
+            return;
+        };
+        // Bound at an object boundary (this object is fully included).
+        if objs_len >= self.batch_objects || ver_total >= self.version_budget {
+            self.truncated.store(true, Ordering::SeqCst);
+            self.cancel.cancel();
+        }
+    }
+
     /// Expand one resolved entry into its versions and record it. Cancels the
     /// walk once EITHER page bound (distinct object names OR expanded versions)
     /// is met — always at a sorted object-key boundary so a heavily-versioned
@@ -158,7 +184,12 @@ impl HealWalkCollector {
         let fiv = match entry.file_info_versions_with_free_versions(&self.bucket) {
             Ok(fiv) => fiv,
             Err(err) => {
-                self.record_decode_error(err);
+                if !self.emit_corrupt_entries {
+                    self.record_decode_error(err);
+                    return;
+                }
+                debug!(entry = %entry.name, error = ?err, "heal disk-walk emitting corrupt entry for explicit remove");
+                self.record_and_bound(entry.name.clone(), vec![Self::corrupt_version(&entry.name)]);
                 return;
             }
         };
@@ -184,15 +215,7 @@ impl HealWalkCollector {
             return;
         }
 
-        let Some((objs_len, ver_total)) = self.record_object(entry.name, versions) else {
-            return;
-        };
-
-        // Bound at an object boundary (this object is fully included).
-        if objs_len >= self.batch_objects || ver_total >= self.version_budget {
-            self.truncated.store(true, Ordering::SeqCst);
-            self.cancel.cancel();
-        }
+        self.record_and_bound(entry.name, versions);
     }
 
     /// Collect versions from ALL partial entries across disks, deduplicate by
@@ -201,6 +224,7 @@ impl HealWalkCollector {
     /// returning node that was deleted on the quorum) is surfaced for healing.
     fn ingest_merged(&self, entries: &MetaCacheEntries) {
         let mut name = String::new();
+        let mut corrupt_name = None;
         let mut seen = HashSet::new();
         let mut versions = Vec::new();
 
@@ -214,6 +238,9 @@ impl HealWalkCollector {
             let fiv = match entry.file_info_versions_with_free_versions(&self.bucket) {
                 Ok(fiv) => fiv,
                 Err(err) => {
+                    if self.emit_corrupt_entries && corrupt_name.is_none() {
+                        corrupt_name = Some(entry.name.clone());
+                    }
                     debug!(entry = %entry.name, error = ?err, "heal disk-walk merged skipped entry with unreadable versions");
                     continue;
                 }
@@ -238,18 +265,19 @@ impl HealWalkCollector {
             }
         }
 
-        if versions.is_empty() || name.is_empty() {
+        if versions.is_empty() {
+            let Some(unreadable_name) = corrupt_name else {
+                return;
+            };
+            let version = Self::corrupt_version(&unreadable_name);
+            self.record_and_bound(unreadable_name, vec![version]);
+            return;
+        }
+        if name.is_empty() {
             return;
         }
 
-        let Some((objs_len, ver_total)) = self.record_object(name, versions) else {
-            return;
-        };
-
-        if objs_len >= self.batch_objects || ver_total >= self.version_budget {
-            self.truncated.store(true, Ordering::SeqCst);
-            self.cancel.cancel();
-        }
+        self.record_and_bound(name, versions);
     }
 }
 
@@ -304,6 +332,7 @@ impl SetDisks {
     ///
     /// `min_disks: 1` means the page is produced from WHATEVER disks respond, so a
     /// version on a single surviving disk is still surfaced.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn heal_walk_versions_page(
         &self,
         bucket: &str,
@@ -312,6 +341,7 @@ impl SetDisks {
         batch_objects: usize,
         version_budget: usize,
         include_lifecycle_object_info: bool,
+        emit_corrupt_entries: bool,
     ) -> disk::error::Result<(Vec<HealWalkVersion>, Option<String>, bool)> {
         let disks = self.get_disks_internal().await;
         self.heal_walk_disks_page(
@@ -323,6 +353,7 @@ impl SetDisks {
             batch_objects,
             version_budget,
             include_lifecycle_object_info,
+            emit_corrupt_entries,
         )
         .await
     }
@@ -386,6 +417,7 @@ impl SetDisks {
             batch_objects,
             version_budget,
             include_lifecycle_object_info,
+            false,
         )
         .await
     }
@@ -401,6 +433,7 @@ impl SetDisks {
         batch_objects: usize,
         version_budget: usize,
         include_lifecycle_object_info: bool,
+        emit_corrupt_entries: bool,
     ) -> disk::error::Result<(Vec<HealWalkVersion>, Option<String>, bool)> {
         assert!(batch_objects >= 2, "heal_walk_versions_page requires batch_objects >= 2");
 
@@ -411,6 +444,7 @@ impl SetDisks {
             batch_objects,
             version_budget: version_budget.max(1),
             include_lifecycle_object_info,
+            emit_corrupt_entries,
             objects: Mutex::new(Vec::new()),
             decode_error: Mutex::new(None),
             version_total: AtomicUsize::new(0),
@@ -516,6 +550,7 @@ mod tests {
             batch_objects: 2,
             version_budget: 2,
             include_lifecycle_object_info: false,
+            emit_corrupt_entries: false,
             objects: Mutex::new(Vec::new()),
             decode_error: Mutex::new(None),
             version_total: AtomicUsize::new(0),
@@ -602,7 +637,7 @@ mod tests {
             let mut pages = 0;
             loop {
                 let (versions, next, truncated) = set_disks
-                    .heal_walk_versions_page(bucket, prefix, forward.as_deref(), 2, 1, false)
+                    .heal_walk_versions_page(bucket, prefix, forward.as_deref(), 2, 1, false, false)
                     .await
                     .expect("prefix disk walk should succeed");
                 pages += 1;
@@ -815,6 +850,7 @@ mod tests {
             batch_objects: 1000,
             version_budget: 10_000,
             include_lifecycle_object_info: false,
+            emit_corrupt_entries: false,
             objects: Mutex::new(Vec::new()),
             version_total: AtomicUsize::new(0),
             decode_error: Mutex::new(None),
@@ -891,7 +927,7 @@ mod tests {
         .expect("corrupt test metadata should be written");
 
         let error = set_disks
-            .heal_walk_versions_page(bucket, "", None, 2, 2, false)
+            .heal_walk_versions_page(bucket, "", None, 2, 2, false, false)
             .await
             .expect_err("semantic metadata corruption must fail the heal disk walk");
 
@@ -969,7 +1005,7 @@ mod tests {
         take_offline(&set_disks, &[0, 1]).await;
 
         let union = set_disks
-            .heal_walk_versions_page(crate::disk::RUSTFS_META_BUCKET, "config/", None, 1000, 10_000, false)
+            .heal_walk_versions_page(crate::disk::RUSTFS_META_BUCKET, "config/", None, 1000, 10_000, false, false)
             .await
             .expect("the union walk accepts the blank replacement's answer");
         assert!(union.0.is_empty(), "the union walk sees no configuration");

@@ -12286,7 +12286,7 @@ async fn decommission_entry_skips_cleanup_only_marker_when_free_version_is_prese
         "successful free-version migration should permit source cleanup"
     );
     let (heal_versions, _, _) = store
-        .heal_walk_versions_page(1, 0, &bucket, "", None, 2, 16, true)
+        .heal_walk_versions_page(1, 0, &bucket, "", None, 2, 16, true, false)
         .await
         .expect("heal walk should decode the migrated free version");
     let free_version_string = free_version.to_string();

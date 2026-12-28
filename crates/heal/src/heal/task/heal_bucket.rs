@@ -658,6 +658,9 @@ impl HealTask {
         };
 
         for (set_disk_id, heal_opts) in listing_scopes {
+            let emit_corrupt_entries = heal_opts.remove
+                && !heal_opts.dry_run
+                && matches!(self.source, HealRequestSource::Admin | HealRequestSource::Internal);
             let bucket_incarnation_id = match traversal_incarnation_id {
                 Some(expected) => {
                     self.await_with_control(self.storage.validate_bucket_incarnation(bucket, Some(expected)))
@@ -708,6 +711,7 @@ impl HealTask {
                                     prefix,
                                     continuation_token.as_deref(),
                                     false,
+                                    emit_corrupt_entries,
                                 ))
                                 .await
                             } else {
