@@ -82,8 +82,9 @@ impl FolderScanner {
                 }
                 continue;
             }
-            let reuse_covered = !(self.is_mixed_coverage() && self.has_maintenance_work_for_prefix(&folder_item.name))
-                && self.can_reuse_covered_namespace(&folder_item.name, into.compacted);
+            // Reuse covered children even when rules changed mid-sweep. A mixed
+            // sweep never certifies, and the next one evaluates them again.
+            let reuse_covered = self.can_reuse_covered_namespace(&folder_item.name, into.compacted);
             // Single-drive objects also store external parts below a UUID directory.
             let mut child_mode = if is_erasure_candidate(&folder_item.name) {
                 FolderScanMode::ErasureCandidate {
@@ -871,7 +872,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mixed_coverage_disables_covered_namespace_reuse_for_maintenance_prefix() {
+    async fn mixed_coverage_reuses_covered_namespace_until_the_next_sweep() {
         let temp_dir = tempfile::tempdir().expect("create temp scanner dir");
         std::fs::create_dir_all(temp_dir.path().join("bucket/a")).expect("create covered matching dir");
         std::fs::create_dir_all(temp_dir.path().join("bucket/b")).expect("create covered non-matching dir");
@@ -1058,18 +1059,8 @@ mod tests {
             .next_queued_child(&ctx, &mut parent_frame, &mut listing)
             .await
             .expect("next_queued_child must succeed");
-        let child = next.expect("mixed_coverage must walk covered prefix matching active maintenance rules");
-        assert_eq!(child.folder.name, "bucket/a");
-
-        // Non-matching covered sibling `bucket/b` must still be reused without walking.
-        let after = scanner
-            .next_queued_child(&ctx, &mut parent_frame, &mut listing)
-            .await
-            .expect("next_queued_child must succeed for non-matching sibling");
-        assert!(
-            after.is_none(),
-            "non-matching covered sibling bucket/b must still reuse covered cache entry"
-        );
+        assert!(next.is_none(), "the mixed sweep must reuse both covered children");
+        assert!(parent_frame.entry.children.contains(&hash_path("bucket/a").0));
         assert!(parent_frame.entry.children.contains(&hash_path("bucket/b").0));
     }
 }
