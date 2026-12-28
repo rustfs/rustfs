@@ -3997,11 +3997,16 @@ mod tests {
     }
 
     async fn put(store: &Arc<ECStore>, bucket: &str, body: &[u8], versioned: bool) -> Option<Uuid> {
-        let mut reader = PutObjReader::from_vec(body.to_vec());
+        put_at(store, bucket, "object", body.to_vec(), versioned).await
+    }
+
+    // These fixtures inspect every member immediately, including the write tail.
+    async fn put_at(store: &Arc<ECStore>, bucket: &str, object: &str, body: Vec<u8>, versioned: bool) -> Option<Uuid> {
+        let mut reader = PutObjReader::from_vec(body);
         store
             .put_object(
                 bucket,
-                "object",
+                object,
                 &mut reader,
                 &ObjectOptions {
                     versioned,
@@ -6030,11 +6035,7 @@ mod tests {
         let bucket = "heal-superseded-backup-old-peers";
         let object = "superseded-backup-proof-reuse";
         let (_dirs, store, disks) = fixture(bucket).await;
-        let mut reader = PutObjReader::from_vec(vec![73; 1024 * 1024]);
-        store
-            .put_object(bucket, object, &mut reader, &ObjectOptions::default())
-            .await
-            .expect("write ordinary successor");
+        put_at(&store, bucket, object, vec![73; 1024 * 1024], false).await;
         let disks: Vec<_> = disks.into_iter().map(Some).collect();
         let transaction = Uuid::new_v4();
         let observed = inspect(&disks, bucket, object, transaction, None)
@@ -11801,10 +11802,7 @@ mod tests {
         let payload = vec![0x6a; 1024 * 1024];
         let keys = ["phys-0", "phys-1"];
         for key in keys {
-            store
-                .put_object(bucket, key, &mut PutObjReader::from_vec(payload.clone()), &ObjectOptions::default())
-                .await
-                .expect("seed non-inline object");
+            put_at(&store, bucket, key, payload.clone(), false).await;
         }
         let incarnation = store
             .bucket_incarnation_id_from_disk(bucket)

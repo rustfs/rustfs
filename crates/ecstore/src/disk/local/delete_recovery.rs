@@ -1443,11 +1443,8 @@ struct ExplicitDeletePlan {
 /// any file. Payload removal is durable before the last ownership marker goes.
 pub(super) struct RetiredDataCleanup<T> {
     transaction: Uuid,
-    committed: String,
-    recovery: String,
-    reserved: String,
-    parts: Vec<T>,
-    markers: Vec<T>,
+    parts: smallvec::SmallVec<T, 1>,
+    markers: smallvec::SmallVec<T, 1>,
     has_commit: bool,
     has_recovery: bool,
     has_legacy: bool,
@@ -1459,11 +1456,8 @@ impl<T> RetiredDataCleanup<T> {
     pub(super) fn new(transaction: Uuid) -> Self {
         Self {
             transaction,
-            committed: format!("{DELETE_DATA_DIR_MARKER_PREFIX}{transaction}"),
-            recovery: format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}"),
-            reserved: format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}"),
-            parts: Vec::new(),
-            markers: Vec::new(),
+            parts: smallvec::SmallVec::new(),
+            markers: smallvec::SmallVec::new(),
             has_commit: false,
             has_recovery: false,
             has_legacy: false,
@@ -1481,18 +1475,29 @@ impl<T> RetiredDataCleanup<T> {
         keep_witnesses: bool,
         path: impl FnOnce() -> T,
     ) -> std::io::Result<()> {
-        let legacy = name != self.reserved && is_delete_transaction_marker(name, RESERVED_DELETE_DATA_DIR_MARKER_PREFIX);
-        let marker = name == self.committed || name == self.recovery || name == self.reserved;
+        if file && delete_recovery_part_file(name) {
+            // Once a backup is seen the set owns the entire payload. Keep
+            // validating later entries, but stop allocating their paths.
+            if !self.has_backup {
+                self.parts.push(path());
+            }
+            return Ok(());
+        }
+        let owned = |prefix: &str| name.strip_prefix(prefix).and_then(canonical_uuid) == Some(self.transaction);
+        let reserved = owned(RESERVED_DELETE_DATA_DIR_MARKER_PREFIX);
+        let recovery = owned(RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX);
+        let marker = reserved || recovery || owned(DELETE_DATA_DIR_MARKER_PREFIX);
+        let legacy = !reserved && is_delete_transaction_marker(name, RESERVED_DELETE_DATA_DIR_MARKER_PREFIX);
         if user && !legacy && ((directory && !marker) || (file && name == STORAGE_FORMAT_FILE)) {
             self.has_children = true;
         } else if !file {
             return Err(ErrorKind::InvalidData.into());
-        } else if delete_recovery_part_file(name) || legacy {
-            self.has_legacy |= legacy;
+        } else if legacy {
+            self.has_legacy = true;
             self.parts.push(path());
         } else if marker {
-            self.has_commit |= name != self.reserved;
-            self.has_recovery |= name == self.recovery;
+            self.has_commit |= !reserved;
+            self.has_recovery |= recovery;
             self.markers.push(path());
         } else if keep_witnesses
             && matches!(
@@ -1509,7 +1514,11 @@ impl<T> RetiredDataCleanup<T> {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, data: &Path, absent: Option<&os::PublicationRoot>) -> std::io::Result<[Vec<T>; 2]> {
+    pub(super) fn finish(
+        mut self,
+        data: &Path,
+        absent: Option<&os::PublicationRoot>,
+    ) -> std::io::Result<[smallvec::SmallVec<T, 1>; 2]> {
         if (self.has_legacy && self.has_children) || (!self.parts.is_empty() && !self.has_commit) {
             return Err(ErrorKind::InvalidData.into());
         }
@@ -10863,6 +10872,27 @@ mod tests {
                 .expect("reinspect backup");
             assert_eq!(candidate.state, DeleteRecoveryState::LegacyAmbiguous);
             assert!(candidate.explicit_delete_safe, "the set may now verify this candidate");
+        }
+    }
+
+    #[test]
+    fn delete_recovery_backup_skips_payload_paths_but_still_checks_entries() {
+        let transaction = Uuid::new_v4();
+        let mut cleanup = RetiredDataCleanup::new(transaction);
+        cleanup
+            .inspect(STORAGE_FORMAT_FILE_BACKUP, true, false, true, false, || ())
+            .expect("backup");
+        for part in 1..=103 {
+            cleanup
+                .inspect(&format!("part.{part}"), true, false, true, false, || {
+                    panic!("retained shard needs no unlink path")
+                })
+                .expect("shard");
+        }
+        assert!(cleanup.inspect("unexpected", true, false, true, false, || ()).is_err());
+        for other in [Uuid::new_v4().to_string(), transaction.simple().to_string()] {
+            let marker = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{other}");
+            assert!(cleanup.inspect(&marker, true, false, true, false, || ()).is_err());
         }
     }
 
