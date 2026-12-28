@@ -7,6 +7,7 @@
 use super::*;
 use crate::admin::handlers::{cluster_snapshot, system};
 use crate::admin::runtime_sources::current_app_context;
+use rustfs_s3_types::s3_error;
 
 pub(in crate::admin::handlers) const CAPABILITIES: &str = "/rustfs/admin/v5/runtimeCapabilities";
 pub(in crate::admin::handlers) const SNAPSHOT: &str = "/rustfs/admin/v5/clusterSnapshot?view=DETAIL";

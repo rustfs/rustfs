@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::admin::handlers::{admin_v5::read_json_body, cluster_v5::detail::running};
+use rustfs_s3_types::s3_error;
 
 pub(in crate::admin::handlers) struct GetScannerProgressV5Handler;
 pub(in crate::admin::handlers) struct GetScannerConfigV5Handler;

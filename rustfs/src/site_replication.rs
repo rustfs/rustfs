@@ -33,10 +33,11 @@ use crate::storage_api::site_replication::save_config as save_admin_config;
 use crate::storage_api::site_replication::{
     BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE, BUCKET_VERSIONING_CONFIG, BucketMetadata, BucketOperations, BucketOptions,
     BucketTarget, BucketTargetSys, BucketTargetType, BucketTargets, Credentials, ECStore, EndpointServerPools, LatencyStat,
-    NamespaceLocking, OperatorRuleContract, RUSTFS_META_BUCKET, ReplicaRepairEndpoint, StorageError, VersioningApi as _,
-    WriteCommitGuard, delete_config_no_lock, get_lock_acquire_timeout, is_err_bucket_not_found, lock_bucket_targets_metadata,
-    metadata_sys, read_config as read_admin_config, read_config_no_lock, read_config_preserve_empty_with_metadata_opts,
-    save_config_no_lock, with_config_object_read_lock, with_config_object_write_lock,
+    NamespaceLocking, OperatorRuleContract, RUSTFS_META_BUCKET, ReplicaRepairEndpoint, StorageError, StorageObjectOptions,
+    VersioningApi as _, WriteCommitGuard, delete_config_no_lock, get_lock_acquire_timeout, is_err_bucket_not_found,
+    lock_bucket_targets_metadata, metadata_sys, read_config as read_admin_config, read_config_no_lock,
+    read_config_preserve_empty_with_metadata_opts, save_config_no_lock, with_config_object_read_lock,
+    with_config_object_write_lock,
 };
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -1186,7 +1187,7 @@ pub(crate) async fn lock_inactive_site_replication(store: Arc<ECStore>) -> S3Res
 }
 
 async fn site_replication_inactive_inner(store: Arc<ECStore>, no_lock: bool) -> S3Result<bool> {
-    let opts = crate::storage::storage_api::StorageObjectOptions {
+    let opts = StorageObjectOptions {
         no_lock,
         suppress_read_repair: no_lock,
         ..Default::default()

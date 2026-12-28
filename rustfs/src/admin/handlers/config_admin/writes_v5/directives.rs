@@ -12,6 +12,7 @@ use crate::admin::handlers::{
 };
 use crate::admin::storage_api::config::AdminServerConfigSnapshot;
 use request::valid_section_etag;
+use rustfs_s3_types::s3_error;
 use rustfs_utils::crypto::{HmacSha256, KeyInit, Mac};
 use serde_json::json;
 
