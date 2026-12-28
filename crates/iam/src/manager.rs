@@ -906,7 +906,12 @@ where
     }
 
     /// Callers must fence this local-only operation against topology and site changes.
-    pub(crate) async fn revoke_local_oidc_sessions(&self, provider: &str, parent: &str) -> Result<()> {
+    pub(crate) async fn revoke_local_oidc_sessions(
+        &self,
+        provider: &str,
+        parent: &str,
+        mut revoked: Option<&mut Vec<String>>,
+    ) -> Result<()> {
         if provider.is_empty() || parent.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -949,7 +954,10 @@ where
             {
                 continue;
             }
-            self.remove_identity_locked(key, UserType::Sts).await?;
+            let (_, deleted) = self.remove_identity_locked(key, UserType::Sts).await?;
+            if deleted && let Some(keys) = &mut revoked {
+                keys.push(key.clone());
+            }
         }
         Ok(())
     }
@@ -1986,15 +1994,18 @@ where
             self.cache.delete_user_policy(access_key, OffsetDateTime::now_utc());
         }
 
-        self.remove_identity_locked(access_key, utype).await
+        self.remove_identity_locked(access_key, utype)
+            .await
+            .map(|(deleted_at, _)| deleted_at)
     }
 
-    async fn remove_identity_locked(&self, access_key: &str, utype: UserType) -> Result<OffsetDateTime> {
-        if let Err(err) = self.api.delete_user_identity(access_key, utype).await
-            && !is_err_no_such_user(&err)
-        {
-            return Err(err);
-        }
+    async fn remove_identity_locked(&self, access_key: &str, utype: UserType) -> Result<(OffsetDateTime, bool)> {
+        // An already absent identity still needs cache cleanup, but this call did not delete it.
+        let deleted = match self.api.delete_user_identity(access_key, utype).await {
+            Ok(()) => true,
+            Err(err) if is_err_no_such_user(&err) => false,
+            Err(err) => return Err(err),
+        };
 
         let deleted_at = OffsetDateTime::now_utc();
         self.cache.with_write_lock(|cache| {
@@ -2013,7 +2024,7 @@ where
             }
         });
 
-        Ok(deleted_at)
+        Ok((deleted_at, deleted))
     }
 
     pub async fn update_user_secret_key(&self, access_key: &str, secret_key: &str) -> Result<(OffsetDateTime, AccountStatus)> {
@@ -3370,6 +3381,7 @@ mod tests {
     #[derive(Clone)]
     struct DelayedTempUserVisibilityStore {
         saved_user: Arc<Mutex<Option<UserIdentity>>>,
+        missing_on_delete: bool,
         load_attempts: Arc<AtomicUsize>,
         visible_after_attempt: usize,
         block_account_save: Arc<AtomicBool>,
@@ -3384,6 +3396,7 @@ mod tests {
         fn new(visible_after_attempt: usize) -> Self {
             Self {
                 saved_user: Arc::new(Mutex::new(None)),
+                missing_on_delete: false,
                 load_attempts: Arc::new(AtomicUsize::new(0)),
                 visible_after_attempt,
                 block_account_save: Arc::new(AtomicBool::new(false)),
@@ -3429,8 +3442,11 @@ mod tests {
             Ok(())
         }
 
-        async fn delete_user_identity(&self, _name: &str, _user_type: UserType) -> Result<()> {
+        async fn delete_user_identity(&self, name: &str, _user_type: UserType) -> Result<()> {
             *self.saved_user.lock().expect("saved_user mutex poisoned") = None;
+            if self.missing_on_delete {
+                return Err(Error::NoSuchUser(name.into()));
+            }
             Ok(())
         }
 
@@ -3794,20 +3810,48 @@ mod tests {
         *store.saved_user.lock().unwrap() = Some(user.clone());
         assert!(iam.has_oidc_provider_references("corp"));
         assert!(!iam.has_oidc_provider_references("corp-second"));
-        iam.revoke_local_oidc_sessions("corp-second", parent).await.unwrap();
-        iam.revoke_local_oidc_sessions("corp", "another-principal").await.unwrap();
+        let mut revoked = vec!["previous-call".to_owned()];
+        for (provider, subject) in [("corp-second", parent.as_str()), ("corp", "another-principal")] {
+            iam.revoke_local_oidc_sessions_tracked(provider, subject, &mut revoked)
+                .await
+                .expect("unmatched selector");
+            assert!(revoked.is_empty());
+        }
         assert_eq!(store.load_attempts.load(Ordering::SeqCst), 0);
         let mut successor = user.clone();
         successor.credentials.session_token = "successor-session".into();
         *store.saved_user.lock().unwrap() = Some(successor);
-        iam.revoke_local_oidc_sessions("corp", parent).await.unwrap();
+        iam.revoke_local_oidc_sessions_tracked("corp", parent, &mut revoked)
+            .await
+            .expect("skip replacement");
+        assert!(revoked.is_empty());
         assert!(store.saved_user.lock().unwrap().is_some());
         assert!(iam.has_oidc_provider_references("corp"));
-        *store.saved_user.lock().unwrap() = Some(user);
-        iam.revoke_local_oidc_sessions("corp", parent).await.unwrap();
+        *store.saved_user.lock().unwrap() = Some(user.clone());
+        iam.revoke_local_oidc_sessions_tracked("corp", parent, &mut revoked)
+            .await
+            .expect("revoke original session");
+        assert_eq!(revoked, [credential.access_key.as_str()]);
         assert!(store.saved_user.lock().unwrap().is_none());
         assert!(!iam.has_oidc_provider_references("corp"));
         assert!(iam.list_sts_accounts(parent).await.unwrap().is_empty());
+        iam.revoke_local_oidc_sessions("corp", parent)
+            .await
+            .expect("idempotent legacy call");
+
+        let mut missing = DelayedTempUserVisibilityStore::new(0);
+        missing.missing_on_delete = true;
+        *missing.saved_user.lock().expect("seed session") = Some(user.clone());
+        let cache = Arc::new(build_test_iam_cache(missing));
+        cache
+            .cache
+            .add_or_update_sts_account(&credential.access_key, &user, OffsetDateTime::now_utc());
+        let iam = crate::sys::IamSys::new(cache);
+        iam.revoke_local_oidc_sessions_tracked("corp", parent, &mut revoked)
+            .await
+            .expect("session already gone at delete");
+        assert!(revoked.is_empty());
+        assert!(!iam.has_oidc_provider_references("corp"));
     }
 
     #[tokio::test]

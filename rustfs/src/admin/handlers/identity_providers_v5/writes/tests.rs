@@ -137,6 +137,147 @@ fn oidc_revoke_defaults_to_the_signer_parent_and_never_accepts_an_empty_selector
     }
 }
 
+#[test]
+fn oidc_revoke_tokens_publishes_only_removed_sessions_once() {
+    // Keep the process-wide Express engine and synthetic IAM credentials local to this store.
+    const CHILD: &str = "RUSTFS_TEST_ADMIN_V5_EXPRESS_OIDC_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = concat!(
+            "admin::handlers::identity_providers_v5::writes::tests::",
+            "oidc_revoke_tokens_publishes_only_removed_sessions_once"
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1", "--color=never"])
+            .env(CHILD, "1")
+            .env_remove("RUSTFS_ZONES")
+            .env_remove("RUSTFS_ZONE_ID")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.lines().any(|line| line.starts_with("test result: ok. 1 passed;")),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    crate::app::gating_test_env::run_large_stack_test("oidc-express-revoke", check_oidc_revocation);
+}
+
+async fn check_oidc_revocation() {
+    use super::super::GetIdentityProviderV5Handler;
+    use crate::admin::runtime_sources::ServerContextSlot;
+    use crate::admin::storage_api::{config::save_admin_server_config, runtime::ECStore};
+    use crate::app::express_usecase::{get_or_init_express_engine, publish_revocation_watermark, sync_from_ecstore};
+    use crate::storage::storage_api::ecstore_config::com;
+    use rustfs_iam::store::{
+        Store as _, UserType,
+        object::{IAM_CONFIG_PREFIX, ObjectStore},
+    };
+    use rustfs_s3express::ExpressEngine;
+    use std::collections::HashMap;
+
+    async fn response(result: S3Result<AdminResponse>) -> Value {
+        let (status, _, mut body) = result.expect("OIDC handler").into_parts();
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice(&body.store_all_limited(4096).await.unwrap()).unwrap()
+    }
+
+    rustfs_credentials::init_global_action_credentials(None, None).unwrap();
+    let root = rustfs_credentials::get_global_action_cred().unwrap();
+    let (_directory, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+    let storage = ObjectStore::new(store.clone());
+    storage
+        .save_iam_config(json!({"version":1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+        .await
+        .unwrap();
+    let iam = rustfs_iam::build_iam_sys(store.clone()).await.unwrap();
+    let app = Arc::new(AppContext::with_default_interfaces(
+        store.clone(),
+        iam.clone(),
+        Arc::new(rustfs_kms::KmsServiceManager::new()),
+    ));
+    assert!(app.publish_action_credentials(root.clone()));
+    let engine = get_or_init_express_engine(Some(&app)).await.unwrap();
+    publish_revocation_watermark(&store, &engine).await.unwrap();
+    let slot = ServerContextSlot::new();
+    assert!(slot.install(app));
+    let config = configure("corp", create(false), &Config::new()).unwrap();
+    save_admin_server_config(store.clone(), &config).await.unwrap();
+    let request = |method, suffix: &str| {
+        TestRequest::new(method, format!("/rustfs/admin/v5/identityProviders/oidc:corp{suffix}"))
+            .credentials(&root.access_key, &root.secret_key, None)
+            .extension(slot.clone())
+    };
+    let provider = response(
+        GetIdentityProviderV5Handler
+            .call(request(Method::GET, "").build(), Params::new())
+            .await,
+    )
+    .await;
+    let revoke = |parent: &str, id: Uuid| {
+        let body = json!({"principal":format!("users/{parent}"),"etag":provider["etag"],"reason":"test","requestId":id});
+        let req = request(Method::POST, ":revokeTokens")
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .build();
+        IdentityProviderWriteV5Handler::RevokeTokens.call(req, Params::new())
+    };
+    let issue = async |provider: &str, parent: &str| {
+        let expiration = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let claims = HashMap::from([
+            ("iss".into(), json!("rustfs-oidc")),
+            ("oidc_provider".into(), json!(provider)),
+            ("sub".into(), json!(parent)),
+            ("parent".into(), json!(parent)),
+            ("exp".into(), json!(expiration.unix_timestamp())),
+        ]);
+        let mut session = rustfs_policy::auth::get_new_credentials_with_metadata(&claims, &root.secret_key).unwrap();
+        session.parent_user = parent.into();
+        iam.set_temp_user(&session.access_key, &session, None).await.unwrap();
+        session.access_key
+    };
+    let first = issue("corp", "alice").await;
+    let second = issue("corp", "alice").await;
+    let other_provider = issue("partner", "alice").await;
+    let other_parent = issue("corp", "bob").await;
+    let removed = async |key: &str| matches!(storage.load_user_identity(key, UserType::Sts).await, Err(err) if rustfs_iam::error::is_err_no_such_user(&err));
+    let id = Uuid::new_v4();
+    let accepted = response(revoke("alice", id).await).await;
+    assert_eq!(accepted, json!({"accepted":true}));
+    assert!(removed(&first).await && removed(&second).await);
+    assert!(storage.load_user_identity(&other_parent, UserType::Sts).await.is_ok());
+    let remaining = iam.list_sts_accounts("alice").await.unwrap();
+    assert!(remaining.len() == 1 && remaining[0].access_key == other_provider);
+    let watermark = engine.sessions.export_revocation_watermark();
+    assert_eq!((watermark.global_epoch, watermark.iam_min_epoch), (1, 0));
+    assert!(watermark.principal_min_epoch == std::collections::BTreeMap::from([(first, 1), (second, 1)]));
+
+    assert_eq!(response(revoke("alice", Uuid::new_v4()).await).await, accepted);
+    assert_eq!(engine.sessions.current_revocation_epoch(), 1);
+    // A replay must return the old receipt without selecting newly issued sessions.
+    let successor = issue("corp", "alice").await;
+    assert_eq!(response(revoke("alice", id).await).await, accepted);
+    assert!(storage.load_user_identity(&successor, UserType::Sts).await.is_ok());
+    assert_eq!(engine.sessions.current_revocation_epoch(), 1);
+    let peer = ExpressEngine::in_memory(store.id, "region".into(), "account".into(), b"test");
+    sync_from_ecstore(&store, &peer).await.unwrap();
+    let persisted = peer.sessions.export_revocation_watermark();
+    assert_eq!((persisted.global_epoch, persisted.iam_min_epoch), (1, 0));
+    assert!(persisted.principal_min_epoch == watermark.principal_min_epoch);
+
+    // IAM committed, but failed publication must not seal a successful receipt.
+    com::save_config(store, ECStore::EXPRESS_REVOCATION_META_KEY, b"invalid".to_vec())
+        .await
+        .unwrap();
+    let failed = Uuid::new_v4();
+    for _ in 0..2 {
+        assert_eq!(revoke("bob", failed).await.unwrap_err().code(), &S3ErrorCode::ServiceUnavailable);
+        assert!(removed(&other_parent).await);
+        assert!(storage.load_user_identity(&other_provider, UserType::Sts).await.is_ok());
+    }
+}
+
 #[tokio::test]
 async fn oidc_typed_requests_reject_ambiguous_or_unsupported_input() {
     let root = "/rustfs/admin/v5/identityProviders";

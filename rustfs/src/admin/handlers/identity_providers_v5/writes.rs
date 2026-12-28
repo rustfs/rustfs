@@ -19,7 +19,7 @@ use crate::admin::{
         },
         cluster_v5::authorize_with_credentials,
         groups_v5::standalone_write,
-        iam_directory_v5::provider_target_id,
+        iam_directory_v5::{confirm_iam_change, provider_target_id},
         mutation_receipt_v5::{Admission, Request},
         operation_claims_v5::credential_digest,
         service_account::request_user_name,
@@ -32,6 +32,7 @@ use crate::admin::{
         oidc_config::{self, OidcAdminConfigError},
     },
 };
+use crate::app::express_usecase::revoke_express_principal_cluster_wide;
 use input::{Create, CreateQuery, DeleteQuery, Revoke, Update, UpdateQuery};
 use rustfs_config::oidc::IDENTITY_OPENID_SUB_SYS;
 use rustfs_iam::oidc::{
@@ -388,13 +389,21 @@ async fn apply(req: &AdminRequest, actor: &Actor, input: Input, receipt: Request
     } else {
         let parent = actor.target.as_deref().ok_or_else(unavailable)?;
         snapshot.ensure_lock_held().map_err(|_| unavailable())?;
-        actor
+        let mut revoked = Vec::new();
+        let committed = actor
             .app
             .iam()
             .handle()
-            .revoke_local_oidc_sessions(&input.id, parent)
+            .revoke_local_oidc_sessions_tracked(&input.id, parent, &mut revoked)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|_| unavailable());
+        // Publish completed deletions even if a later one failed. The parent may use other providers.
+        confirm_iam_change(
+            committed,
+            !revoked.is_empty(),
+            revoke_express_principal_cluster_wide(Some(&actor.app), revoked.iter().map(String::as_str)),
+        )
+        .await?;
         snapshot.ensure_lock_held().map_err(|_| unavailable())?;
         json!({"accepted":true})
     };

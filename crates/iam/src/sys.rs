@@ -1675,7 +1675,25 @@ where
     /// # Errors
     /// Returns an error on invalid selectors or a failure reading or deleting a session.
     pub fn revoke_local_oidc_sessions<'a>(&'a self, provider: &'a str, parent: &'a str) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.store.revoke_local_oidc_sessions(provider, parent))
+        Box::pin(self.store.revoke_local_oidc_sessions(provider, parent, None))
+    }
+
+    /// Like [`Self::revoke_local_oidc_sessions`], clearing `revoked` first and
+    /// recording only STS access keys whose deletion completed in this call.
+    ///
+    /// # Errors
+    /// Returns the original selector, read or delete error. Earlier successful
+    /// deletions remain in `revoked` so the caller can publish them on failure.
+    pub fn revoke_local_oidc_sessions_tracked<'a>(
+        &'a self,
+        provider: &'a str,
+        parent: &'a str,
+        revoked: &'a mut Vec<String>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            revoked.clear();
+            self.store.revoke_local_oidc_sessions(provider, parent, Some(revoked)).await
+        })
     }
 
     pub fn list_sts_accounts<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<Vec<Credentials>>> {
@@ -12555,6 +12573,52 @@ mod tests {
 
         assert!(err.to_string().contains("peer STS invalidation timed out"));
         assert_eq!(probe.attempts.load(std::sync::atomic::Ordering::SeqCst), STS_INVALIDATION_MAX_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn oidc_revocation_keeps_only_completed_deletions_on_partial_failure() {
+        use std::sync::atomic::Ordering;
+
+        let store = StsTestMockStore::new(true);
+        let keys = ["oidc-session-a", "oidc-session-b"];
+        for key in keys {
+            let session = UserIdentity::from(Credentials {
+                access_key: key.into(),
+                parent_user: "oidc-parent".into(),
+                session_token: "test-session".into(),
+                claims: Some(HashMap::from([
+                    ("iss".into(), Value::from("rustfs-oidc")),
+                    ("sub".into(), Value::from("external-subject")),
+                    ("oidc_provider".into(), Value::from("corp")),
+                ])),
+                ..Default::default()
+            });
+            store
+                .saved_sts_users
+                .lock()
+                .expect("seed sessions")
+                .insert(key.into(), session);
+        }
+        let iam = IamSys::new(IamCache::new(store.clone()).await.expect("initialize IAM cache"));
+        store.block_delete.store(true, Ordering::SeqCst);
+        let mut revoked = Vec::new();
+        let mut revoke = iam.revoke_local_oidc_sessions_tracked("corp", "oidc-parent", &mut revoked);
+        // Fail the second deletion regardless of the cache's iteration order.
+        for fail in [false, true] {
+            assert!(futures::poll!(&mut revoke).is_pending());
+            assert!(futures::poll!(std::pin::pin!(store.delete_started.notified())).is_ready());
+            store.fail_delete.store(fail, Ordering::SeqCst);
+            store.release_delete.notify_one();
+        }
+        assert!(matches!(revoke.await, Err(Error::Io(_))));
+        assert_eq!(revoked.len(), 1);
+        let saved = store.saved_sts_users.lock().expect("durable sessions");
+        let cache = iam.store.cache.snapshot();
+        for key in keys {
+            let retained = key != revoked[0];
+            assert_eq!(saved.contains_key(key), retained);
+            assert_eq!(cache.sts_accounts.contains_key(key), retained);
+        }
     }
 
     #[tokio::test]
