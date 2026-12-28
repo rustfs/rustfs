@@ -679,6 +679,14 @@ fn deterministic_pool_uuid(cluster_id: Uuid, pool_idx: usize, member_digest: &st
     Uuid::from_bytes(bytes)
 }
 
+#[cfg(feature = "e2e-test-hooks")]
+mod chaos_heal;
+#[cfg(feature = "e2e-test-hooks")]
+mod chaos_observer;
+#[cfg(feature = "e2e-test-hooks")]
+mod chaos_staging;
+#[cfg(feature = "e2e-test-hooks")]
+pub(crate) use chaos_observer::{is_append_reset_key, observe_incomplete_append};
 mod inventory;
 mod manifest;
 
@@ -1167,6 +1175,7 @@ async fn write_physical_segment(
     encryption_alg: DirectorySseAlgorithm,
     kms_key_id: Option<&str>,
     bucket_key_enabled: bool,
+    #[cfg(feature = "e2e-test-hooks")] observer: Option<&chaos_observer::Probe>,
 ) -> Result<
     (
         PhysicalSegmentRef,
@@ -1204,6 +1213,13 @@ async fn write_physical_segment(
             (Some(lease), sealed)
         }
     };
+
+    #[cfg(feature = "e2e-test-hooks")]
+    if let Some(probe) = observer {
+        probe
+            .sealed(&enc_identity, &enc_meta.nonce, encryption_alg, append_offset.unwrap_or(0))
+            .await?;
+    }
 
     let live = live_directory_pools(store, engine).await?;
     let candidates = live.active_pool_indices_in_zone(zone_id);
@@ -1945,7 +1961,9 @@ impl ExpressUsecase {
                 .clone()
                 .or_else(|| implicit_sha.map(|alg| alg.compute_raw(&body)));
 
-            let (new_segment, reservation, frame, _proof) = write_physical_segment(
+            #[cfg(feature = "e2e-test-hooks")]
+            let observer = chaos_observer::Probe::new(bucket_name, key);
+            let write = write_physical_segment(
                 &store,
                 &engine,
                 bucket_name,
@@ -1963,8 +1981,34 @@ impl ExpressUsecase {
                 eff_alg,
                 eff_kms.as_deref(),
                 eff_bkey,
-            )
-            .await?;
+                #[cfg(feature = "e2e-test-hooks")]
+                observer.as_ref(),
+            );
+            #[cfg(not(feature = "e2e-test-hooks"))]
+            let written = write.await?;
+            #[cfg(feature = "e2e-test-hooks")]
+            let written = if let (Some(probe), 1, Some(offset)) = (&observer, next_seg_id, write_offset_bytes) {
+                // Verify the immutable base concurrently with the retry, before publishing it.
+                let heal =
+                    chaos_heal::verify_append_base(&store, bucket_name, key, bucket.bucket_instance_id, target_object_id, offset);
+                let (written, base) = tokio::join!(write, heal);
+                let written = written?;
+                let observation = match base {
+                    Ok(base) => {
+                        probe
+                            .healed(bucket.bucket_instance_id, target_object_id, offset, base, written.0.attempt_id)
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = observation {
+                    return written.1.resolve(Err(error)).await;
+                }
+                written
+            } else {
+                write.await?
+            };
+            let (new_segment, reservation, frame, _proof) = written;
             transaction::check_guard(&reservation)?;
             let commit_res = transaction::commit_reserved(
                 reservation,
@@ -1996,6 +2040,14 @@ impl ExpressUsecase {
             match commit_res {
                 Ok(res) => {
                     manifest::remember(frame);
+                    #[cfg(feature = "e2e-test-hooks")]
+                    if let Some(probe) = observer
+                        && next_seg_id == 2
+                    {
+                        // Never turn an acknowledged durable commit into a failed S3 operation.
+                        // Missing or incomplete evidence instead fails the out-of-band verifier.
+                        let _ = probe.checkpoint(&store, bucket.bucket_instance_id, &res).await;
+                    }
                     return Ok((res, eff_alg, eff_kms, eff_bkey));
                 }
                 Err(ExpressError::Custom { ref code, .. }) if code == "RetryAppendSeal" && attempt < 2 => {
@@ -2275,6 +2327,8 @@ impl ExpressUsecase {
             upload.encryption_algorithm,
             upload.kms_key_id.as_deref(),
             upload.bucket_key_enabled,
+            #[cfg(feature = "e2e-test-hooks")]
+            None,
         )
         .await?;
         transaction::check_guard(&reservation)?;

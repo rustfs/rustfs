@@ -2037,9 +2037,13 @@ pub(super) async fn execute_delete_bucket_lifecycle(
     Ok(Resp::with_status(dto::DeleteBucketLifecycleOutput::default(), 204))
 }
 
+#[cfg(feature = "e2e-test-hooks")]
+use crate::app::express_usecase::is_append_reset_key;
+
 async fn read_express_body(
     body: Option<ByteStream>,
     declared_len: Option<i64>,
+    #[cfg(feature = "e2e-test-hooks")] mut observe_incomplete: impl FnMut(u64, u64),
 ) -> S3Result<(Vec<u8>, HeaderMap, ExpressMemoryLease)> {
     let mut trailers = HeaderMap::new();
     let Some(stream) = body else {
@@ -2066,7 +2070,15 @@ async fn read_express_body(
     }
     let mut http_body = stream.into_body();
     while let Some(frame_res) = http_body.frame().await {
-        let frame = frame_res.map_err(|e| s3_error!(IncompleteBody, "Failed reading request body: {e}"))?;
+        let frame = frame_res.map_err(|e| {
+            // A failed frame after a real prefix distinguishes an interrupted
+            // append from a request that never reached the body reader.
+            #[cfg(feature = "e2e-test-hooks")]
+            if !out.is_empty() && (out.len() as u64) < initial_lease_bytes {
+                observe_incomplete(initial_lease_bytes, out.len() as u64);
+            }
+            s3_error!(IncompleteBody, "Failed reading request body: {e}")
+        })?;
         match frame.into_data() {
             Ok(chunk) => {
                 let next_len = (out.len() as u64).saturating_add(chunk.len() as u64);
@@ -2398,7 +2410,26 @@ pub(super) async fn execute_put_object(
     )
     .await?;
 
-    let (body, trailers, _body_lease) = read_express_body(input.body, Some(input.content_length)).await?;
+    let (body, trailers, _body_lease) = read_express_body(
+        input.body,
+        Some(input.content_length),
+        #[cfg(feature = "e2e-test-hooks")]
+        |declared, received| {
+            if let Some(offset) = write_offset_bytes
+                && offset > 0
+                && is_append_reset_key(input.key.as_str())
+            {
+                crate::app::express_usecase::observe_incomplete_append(
+                    &target.bucket_name,
+                    input.key.as_str(),
+                    offset,
+                    declared,
+                    received,
+                );
+            }
+        },
+    )
+    .await?;
     let body_len = body.len() as u64;
     let (checksum_alg, checksum_type, expected_checksum_b64) =
         extract_checksum_request(envelope.headers(), &trailers, input.checksum_algorithm.as_ref().map(|a| a.as_str()), None)?;
@@ -3232,7 +3263,13 @@ pub(super) async fn execute_upload_part(
     let upload_meta = resolve_express_upload_meta(context, target, &input.bucket, &input.key, &input.upload_id).await?;
     authorize_express_upload_kms(&envelope, upload_meta.encryption_algorithm, upload_meta.kms_key_id.as_deref()).await?;
     let upload_id = upload_meta.upload_id;
-    let (body, trailers, _body_lease) = read_express_body(input.body, Some(input.content_length)).await?;
+    let (body, trailers, _body_lease) = read_express_body(
+        input.body,
+        Some(input.content_length),
+        #[cfg(feature = "e2e-test-hooks")]
+        |_, _| {},
+    )
+    .await?;
     let (algorithm, _, expected_cs) =
         extract_checksum_request(envelope.headers(), &trailers, input.checksum_algorithm.as_ref().map(|a| a.as_str()), None)?;
     let expected = match (algorithm, expected_cs.as_deref()) {
@@ -4311,6 +4348,68 @@ pub(super) async fn execute_upload_part_copy(
         checksum_sha256: s256,
         ..Default::default()
     }))
+}
+
+#[cfg(all(test, feature = "e2e-test-hooks"))]
+mod append_reset_tests {
+    use super::*;
+    use rustfs_gateway_stream::{PayloadCaps, PayloadRead, PayloadStream, StreamError};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct InterruptedBody(Option<Bytes>);
+
+    impl PayloadStream for InterruptedBody {
+        fn poll_read(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<PayloadRead, StreamError>> {
+            Poll::Ready(match self.0.take() {
+                Some(chunk) => Ok(PayloadRead::Chunk(chunk)),
+                None => Err(StreamError::upstream(Box::new(std::io::Error::from(std::io::ErrorKind::ConnectionReset)))),
+            })
+        }
+
+        fn caps(&self) -> PayloadCaps {
+            PayloadCaps::PUSH
+        }
+
+        fn len_hint(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    #[test]
+    fn append_reset_observer_only_matches_scenario_keys() {
+        let run = "run-74ca3f39-a5fc-4d1e-a9d0-071298123422";
+        assert!(is_append_reset_key(&format!("chaos01/{run}-0.bin")));
+        assert!(is_append_reset_key(&format!("chaos01/{run}-1.bin")));
+        assert!(!is_append_reset_key(&format!("other/{run}-0.bin")));
+        assert!(!is_append_reset_key(&format!("chaos01/{run}-2.bin")));
+        assert!(!is_append_reset_key("chaos01/run-invalid-0.bin"));
+    }
+
+    #[tokio::test]
+    async fn append_reset_observes_only_a_partial_frame_failure_and_preserves_the_error() {
+        let mut observed = Vec::new();
+        for size in [0, 512, 2048] {
+            let prefix = (size > 0).then(|| Bytes::from(vec![0x22; size]));
+            let body = ByteStream::new(Box::pin(InterruptedBody(prefix))).unwrap();
+            let result = read_express_body(Some(body), Some(2048), |declared, received| {
+                observed.push((declared, received));
+            })
+            .await;
+            let Err(error) = result else {
+                panic!("interrupted body was accepted");
+            };
+            assert_eq!(error.code(), &S3ErrorCode::IncompleteBody);
+        }
+        // A complete retry must not replace or duplicate the failed attempt.
+        let retry = ByteStream::from_bytes(Bytes::from(vec![0x33; 4096]));
+        read_express_body(Some(retry), Some(4096), |declared, received| {
+            observed.push((declared, received));
+        })
+        .await
+        .expect("complete retry");
+        assert_eq!(observed, [(2048, 512)]);
+    }
 }
 
 #[cfg(test)]

@@ -434,6 +434,8 @@ async fn deliver_to_source(
             alg,
             kms.as_deref(),
             bucket_key,
+            #[cfg(feature = "e2e-test-hooks")]
+            None,
         )
         .await?;
         reservations.push(lock);
