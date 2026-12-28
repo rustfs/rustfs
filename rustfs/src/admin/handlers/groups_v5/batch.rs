@@ -186,16 +186,19 @@ pub(in crate::admin::handlers) async fn owner(req: &AdminRequest) -> S3Result<[u
     let info = req.req_info().ok_or_else(|| s3_error!(AccessDenied))?;
     let cred = info.cred.as_ref().ok_or_else(|| s3_error!(AccessDenied))?;
     let caller = caller_digest(req)?;
-    if info.is_owner || !cred.session_token.is_empty() {
+    // Service accounts carry a JWT in `session_token` and root-owned service
+    // accounts carry `info.is_owner = true`; bind all service accounts (like
+    // regular users) to their current IAM generation/timestamp.
+    if !cred.is_service_account() && (info.is_owner || !cred.session_token.is_empty()) {
         return Ok(caller);
     }
     let app = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
-    let identity = app
-        .iam()
-        .handle()
-        .get_user(&cred.access_key)
-        .await
-        .ok_or_else(|| s3_error!(AccessDenied))?;
+    let identity = rustfs_iam::sys::with_scoped_root_credentials(
+        app.action_credentials().get(),
+        app.iam().handle().get_user(&cred.access_key),
+    )
+    .await
+    .ok_or_else(|| s3_error!(AccessDenied))?;
     let mut digest = Sha256::new();
     digest.update(caller);
     if let Some(generation) = identity.sts_generation {

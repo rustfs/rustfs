@@ -176,3 +176,165 @@ proptest! {
         prop_assert!(serde_json::from_str::<Receipt>(&duplicate).is_err());
     }
 }
+
+#[test]
+#[serial_test::serial]
+fn root_derived_service_account_write_authority_respects_opa_and_retains_builtin_access() {
+    use crate::admin::auth::check_admin_key_valid_with_context;
+    use crate::admin::runtime_sources::AppContext;
+    use crate::app::gating_test_env::{isolated_multi_pool_ecstore, run_large_stack_test};
+    use rustfs_iam::store::{Store as _, object::IAM_CONFIG_PREFIX};
+    use rustfs_iam::sys::{IamSys, NewServiceAccountOpts, with_scoped_root_credentials};
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq, UpdateServiceAccountReq};
+    use std::collections::HashMap;
+
+    run_large_stack_test("sa-writes-v5-root-derived-opa", || async {
+        let (_dir, _paths, store) = isolated_multi_pool_ecstore().await;
+        rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+            .save_iam_config(json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .expect("seed IAM format");
+        let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+        let root = StoredCredentials {
+            access_key: "sa-write-root".to_owned(),
+            secret_key: "sa-write-root-secret-1234".to_owned(),
+            status: "on".to_owned(),
+            ..Default::default()
+        };
+        let app = Arc::new(AppContext::with_default_interfaces(
+            Arc::clone(&store),
+            Arc::clone(&iam),
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
+        ));
+        assert!(app.publish_action_credentials(root.clone()));
+        iam.create_user(
+            "alice",
+            &AddOrUpdateUserReq {
+                secret_key: "alice-secret-1234".to_owned(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create alice");
+        let (sa_cred, _) = with_scoped_root_credentials(
+            Some(root.clone()),
+            iam.new_service_account(
+                &root.access_key,
+                None,
+                NewServiceAccountOpts {
+                    access_key: "root-derived-sa".to_owned(),
+                    secret_key: "root-derived-sa-secret-1234".to_owned(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("create root-derived SA");
+        let (sa_caller, is_owner) = check_admin_key_valid_with_context("", &sa_cred.access_key, Some(app.as_ref()))
+            .await
+            .expect("authenticate root-derived SA");
+        assert!(is_owner);
+        assert!(sa_caller.is_service_account());
+
+        let make_create = |parent: &str| Input {
+            id: "child-sa".to_owned(),
+            etag: None,
+            request_id: None,
+            binding: None,
+            change: Change::Create {
+                parent: parent.to_owned(),
+                opts: NewServiceAccountOpts {
+                    access_key: "child-sa".to_owned(),
+                    secret_key: "child-sa-secret-1234".to_owned(),
+                    ..Default::default()
+                },
+                issue: false,
+            },
+        };
+        let make_update = || Input {
+            id: "existing-sa".to_owned(),
+            etag: None,
+            request_id: None,
+            binding: None,
+            change: Change::Update(UpdateServiceAccountReq {
+                new_policy: None,
+                new_secret_key: None,
+                new_status: None,
+                new_name: None,
+                new_description: Some("updated".to_owned()),
+                new_expiration: None,
+            }),
+        };
+        let make_delete = || Input {
+            id: "existing-sa".to_owned(),
+            etag: None,
+            request_id: None,
+            binding: None,
+            change: Change::Delete,
+        };
+
+        let make_authority = |action: AdminAction, caller: &StoredCredentials| Authority {
+            action,
+            iam: Arc::clone(&iam),
+            caller: caller.clone(),
+            root: root.clone(),
+            owner: true,
+            self_service: false,
+            conditions: HashMap::new(),
+        };
+
+        // 1. OPA disabled: unrestricted root-owned SA retains full builtin access across
+        //    self/root creation, delegated user creation, root-parented update, and delete.
+        with_scoped_root_credentials(Some(root.clone()), async {
+            make_authority(AdminAction::CreateServiceAccountAdminAction, &sa_caller)
+                .authorize(&make_create(&root.access_key), None, None)
+                .await
+                .expect("root SA creates root SA when OPA is disabled");
+            make_authority(AdminAction::CreateServiceAccountAdminAction, &sa_caller)
+                .authorize(&make_create("alice"), None, None)
+                .await
+                .expect("root SA creates delegated SA when OPA is disabled");
+            make_authority(AdminAction::UpdateServiceAccountAdminAction, &sa_caller)
+                .authorize(&make_update(), Some(&root.access_key), None)
+                .await
+                .expect("root SA updates root SA when OPA is disabled");
+            make_authority(AdminAction::RemoveServiceAccountAdminAction, &sa_caller)
+                .authorize(&make_delete(), Some(&root.access_key), None)
+                .await
+                .expect("root SA deletes root SA when OPA is disabled");
+
+            // 2. OPA fail-closed: direct root remains allowed, root-owned SA is denied everywhere.
+            let _failed = IamSys::<rustfs_iam::store::object::ObjectStore>::set_policy_plugin_failed_for_test();
+            make_authority(AdminAction::CreateServiceAccountAdminAction, &root)
+                .authorize(&make_create(&root.access_key), None, None)
+                .await
+                .expect("direct root allowed when OPA fails closed");
+            make_authority(AdminAction::CreateServiceAccountAdminAction, &root)
+                .authorize(&make_create("alice"), None, None)
+                .await
+                .expect("direct root delegated create allowed when OPA fails closed");
+            for (action, input, parent) in [
+                (AdminAction::CreateServiceAccountAdminAction, make_create(&root.access_key), None),
+                (AdminAction::CreateServiceAccountAdminAction, make_create("alice"), None),
+                (
+                    AdminAction::UpdateServiceAccountAdminAction,
+                    make_update(),
+                    Some(root.access_key.as_str()),
+                ),
+                (
+                    AdminAction::RemoveServiceAccountAdminAction,
+                    make_delete(),
+                    Some(root.access_key.as_str()),
+                ),
+            ] {
+                let err = make_authority(action, &sa_caller)
+                    .authorize(&input, parent, None)
+                    .await
+                    .expect_err("root SA must not bypass OPA");
+                assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            }
+        })
+        .await;
+    });
+}

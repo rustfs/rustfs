@@ -243,7 +243,9 @@ async fn tier_access(req: &AdminRequest) -> Result<(), &'static str> {
         return Err("UNSUPPORTED");
     }
     let info = req.req_info().ok_or("UNAVAILABLE")?;
-    authorize_list_tiers(req, info.cred.as_ref().ok_or("UNAVAILABLE")?, info.is_owner)
+    let cred = info.cred.as_ref().ok_or("UNAVAILABLE")?;
+    let owner = info.is_owner && cred.session_token.is_empty() && !cred.is_service_account();
+    authorize_list_tiers(req, cred, owner)
         .await
         .map_err(|error| access_state(&error))?;
     Ok(())

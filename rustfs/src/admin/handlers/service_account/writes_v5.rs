@@ -217,6 +217,10 @@ struct Authority {
 impl Authority {
     async fn authorize(&self, input: &Input, parent: Option<&str>, expiration: Option<OffsetDateTime>) -> S3Result<()> {
         let cred = &self.caller;
+        // Only direct root may short-circuit OPA via `Args::is_owner`.
+        // Unrestricted derived root credentials keep `self.owner` for the
+        // root-parent scope checks and retain builtin access when OPA is disabled.
+        let policy_owner = self.owner && cred.session_token.is_empty() && !cred.is_service_account();
         let mut conditions = self.conditions.clone();
         match &input.change {
             Change::Create { parent, opts, .. } => {
@@ -226,7 +230,7 @@ impl Authority {
                 if parent != &cred.access_key && parent != &cred.parent_user {
                     return self
                         .iam
-                        .authorize_delegated_account(parent, cred, &conditions, self.owner)
+                        .authorize_delegated_account(parent, cred, &conditions, policy_owner)
                         .await
                         .map_err(write_error);
                 }
@@ -249,7 +253,7 @@ impl Authority {
             action: Action::AdminAction(self.action),
             bucket: "",
             conditions: &conditions,
-            is_owner: self.owner,
+            is_owner: policy_owner,
             object: "",
             claims: cred.claims_or_empty(),
             deny_only: false,

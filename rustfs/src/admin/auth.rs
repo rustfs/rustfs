@@ -547,6 +547,9 @@ impl<S: Store> UsageSnapshotAccess<S> {
     }
 
     async fn for_iam(req: &AdminRequest, iam: Arc<IamSys<S>>, cred: Credentials, owner: bool) -> S3Result<Self> {
+        // Derived root credentials must pass through policy/OPA evaluation rather
+        // than short-circuiting as direct owner.
+        let owner = owner && cred.session_token.is_empty() && !cred.is_service_account();
         let mut access = Self {
             iam,
             cred,
@@ -682,6 +685,9 @@ pub(crate) fn authorize_authenticated_admin_envelope_with_context_and_scope<'a>(
 ) -> BoxFuture<'a, S3Result<()>> {
     async move {
         let context = scoped_app_context_for_auth(req)?;
+        // Derived root credentials must pass through policy/OPA evaluation rather
+        // than short-circuiting as direct owner.
+        let owner = owner && cred.session_token.is_empty() && !cred.is_service_account();
         // Policy conditions see the verified proxy client, never the raw peer.
         with_admin_root_credentials(
             context.as_deref(),
@@ -2005,6 +2011,191 @@ mod tests {
             if let Some(previous) = previous {
                 publish_test_app_context(previous);
             }
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn root_derived_credentials_respect_opa_across_scoped_admin_gates() {
+        use crate::admin::operation::test_support::TestRequest;
+        use crate::admin::runtime_sources::{AppContext, ServerContextSlot};
+        use crate::app::gating_test_env::{isolated_multi_pool_ecstore, run_large_stack_test};
+        use rustfs_iam::store::{Store as _, object::IAM_CONFIG_PREFIX};
+        use rustfs_iam::sys::{IamSys, NewServiceAccountOpts, with_scoped_root_credentials};
+        use rustfs_policy::auth::get_new_credentials_with_metadata;
+        use rustfs_policy::policy::opa;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        run_large_stack_test("admin-auth-root-derived-opa", || async {
+            let (_dir, _paths, store) = isolated_multi_pool_ecstore().await;
+            rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+                .save_iam_config(serde_json::json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+                .await
+                .expect("seed IAM format");
+            let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+            let root = Credentials {
+                access_key: "opa-gate-root".to_owned(),
+                secret_key: "opa-gate-root-secret-1234".to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            };
+            let app = Arc::new(AppContext::with_default_interfaces(
+                Arc::clone(&store),
+                Arc::clone(&iam),
+                Arc::new(rustfs_kms::KmsServiceManager::new()),
+            ));
+            assert!(app.publish_action_credentials(root.clone()));
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(Arc::clone(&app)));
+
+            let (sa_cred, _) = with_scoped_root_credentials(
+                Some(root.clone()),
+                iam.new_service_account(
+                    &root.access_key,
+                    None,
+                    NewServiceAccountOpts {
+                        access_key: "opa-root-sa".to_owned(),
+                        secret_key: "opa-root-sa-secret-1234".to_owned(),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await
+            .expect("create root SA");
+
+            let exp_ts = (time::OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp();
+            let sts_claims = HashMap::from([
+                ("parent".to_owned(), serde_json::Value::String(root.access_key.clone())),
+                ("exp".to_owned(), serde_json::json!(exp_ts)),
+            ]);
+            let mut root_sts = get_new_credentials_with_metadata(&sts_claims, &root.secret_key).expect("mint root STS");
+            root_sts.parent_user = root.access_key.clone();
+            iam.set_temp_user(&root_sts.access_key, &root_sts, None)
+                .await
+                .expect("persist root STS");
+
+            let build_req = |ak: &str, sk: &str, token: Option<&str>| {
+                TestRequest::new(http::Method::GET, "/rustfs/admin/v5/storage")
+                    .extension(slot.clone())
+                    .credentials(ak, sk, token)
+                    .build()
+            };
+            let root_req = build_req(&root.access_key, &root.secret_key, None);
+            let sa_req = build_req(&sa_cred.access_key, &sa_cred.secret_key, None);
+            let sts_req = build_req(&root_sts.access_key, &root_sts.secret_key, Some(&root_sts.session_token));
+
+            // 1. OPA disabled: direct root, unrestricted root SA, and unrestricted root STS all succeed.
+            for (label, req) in [("root", &root_req), ("root-sa", &sa_req), ("root-sts", &sts_req)] {
+                authorize_admin_envelope_with_context_and_scope(
+                    req.envelope(),
+                    vec![admin_action()],
+                    AdminResourceScope::bucket_object("", ""),
+                )
+                .await
+                .unwrap_or_else(|err| panic!("{label} must succeed with OPA disabled: {err}"));
+                let usage = usage_snapshot_access(req)
+                    .await
+                    .unwrap_or_else(|err| panic!("{label} usage access must succeed with OPA disabled: {err}"));
+                assert!(usage.is_global(), "{label} must get global usage access when OPA is disabled");
+            }
+
+            // 2. OPA fail-closed: direct root still passes, derived root credentials are denied.
+            {
+                let _failed = IamSys::<rustfs_iam::store::object::ObjectStore>::set_policy_plugin_failed_for_test();
+                authorize_admin_envelope_with_context_and_scope(
+                    root_req.envelope(),
+                    vec![admin_action()],
+                    AdminResourceScope::bucket_object("", ""),
+                )
+                .await
+                .expect("direct root still allowed when OPA fails closed");
+                assert!(usage_snapshot_access(&root_req).await.expect("direct root usage").is_global());
+
+                for (label, req) in [("root-sa", &sa_req), ("root-sts", &sts_req)] {
+                    assert_access_denied(
+                        authorize_admin_envelope_with_context_and_scope(
+                            req.envelope(),
+                            vec![admin_action()],
+                            AdminResourceScope::bucket_object("", ""),
+                        )
+                        .await
+                        .map(|_| ()),
+                    );
+                    assert_access_denied(usage_snapshot_access(req).await.map(|_| ()));
+                    let (cred, owner) =
+                        authenticate_envelope_credentials_with_context(req.credentials().expect("cred"), req.envelope())
+                            .await
+                            .unwrap_or_else(|err| panic!("{label} must still authenticate: {err}"));
+                    assert!(owner, "{label} has root parent");
+                    assert_access_denied(
+                        authorize_authenticated_admin_envelope_with_context_and_scope(
+                            req.envelope(),
+                            &cred,
+                            owner,
+                            vec![admin_action()],
+                            AdminResourceScope::bucket_object("", ""),
+                        )
+                        .await,
+                    );
+                }
+            }
+
+            // 3. OPA active and denying: root SA reaches OPA with `is_owner: false` and is denied.
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind OPA mock");
+            let url = format!("http://{}/decision", listener.local_addr().expect("addr"));
+            let receiver = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.expect("accept OPA request");
+                let mut reader = BufReader::new(stream);
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).await.expect("header") > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, val)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = val.trim().parse().expect("content-length");
+                    }
+                }
+                let mut body = vec![0u8; length];
+                reader.read_exact(&mut body).await.expect("body");
+                let reply = r#"{"result":false}"#;
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                reader.get_mut().write_all(http_resp.as_bytes()).await.expect("write reply");
+                serde_json::from_slice::<serde_json::Value>(&body).expect("parse OPA input")
+            });
+            let _opa = IamSys::<rustfs_iam::store::object::ObjectStore>::set_policy_plugin_client_for_test(
+                opa::AuthZPlugin::new(opa::Args {
+                    url,
+                    auth_token: String::new(),
+                }),
+            );
+            // Direct root bypasses OPA without hitting the mock server.
+            authorize_admin_envelope_with_context_and_scope(
+                root_req.envelope(),
+                vec![admin_action()],
+                AdminResourceScope::bucket_object("", ""),
+            )
+            .await
+            .expect("direct root bypasses OPA");
+            assert_access_denied(
+                authorize_admin_envelope_with_context_and_scope(
+                    sa_req.envelope(),
+                    vec![admin_action()],
+                    AdminResourceScope::bucket_object("", ""),
+                )
+                .await
+                .map(|_| ()),
+            );
+            let opa_input = receiver.await.expect("OPA received root SA decision");
+            assert_eq!(opa_input["input"]["identity"]["account"], sa_cred.access_key);
+            assert_eq!(opa_input["input"]["identity"]["is_owner"], false);
         });
     }
 }

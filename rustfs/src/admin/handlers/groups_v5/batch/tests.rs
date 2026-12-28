@@ -98,3 +98,116 @@ proptest! {
         }
     }
 }
+
+#[test]
+#[serial_test::serial]
+fn root_owned_service_account_owner_digest_changes_on_recreation() {
+    use crate::admin::auth::check_admin_key_valid_with_context;
+    use crate::admin::operation::test_support::TestRequest;
+    use crate::admin::runtime_sources::{AppContext, ServerContextSlot};
+    use crate::admin::storage_api::access::ReqInfo;
+    use crate::app::gating_test_env::{isolated_multi_pool_ecstore, run_large_stack_test};
+    use http::Method;
+    use rustfs_credentials::Credentials;
+    use rustfs_iam::store::{Store as _, object::IAM_CONFIG_PREFIX};
+    use rustfs_iam::sys::{NewServiceAccountOpts, with_scoped_root_credentials};
+    use rustfs_s3_types::S3ErrorCode;
+
+    run_large_stack_test("groups-v5-batch-owner-root-sa", || async {
+        let (_dir, _paths, store) = isolated_multi_pool_ecstore().await;
+        rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+            .save_iam_config(json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .expect("seed IAM format");
+        let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+        let root = Credentials {
+            access_key: "batch-owner-root".to_owned(),
+            secret_key: "batch-owner-root-secret-1234".to_owned(),
+            status: "on".to_owned(),
+            ..Default::default()
+        };
+        let app = Arc::new(AppContext::with_default_interfaces(
+            Arc::clone(&store),
+            Arc::clone(&iam),
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
+        ));
+        assert!(app.publish_action_credentials(root.clone()));
+        let slot = ServerContextSlot::new();
+        assert!(slot.install(Arc::clone(&app)));
+
+        // Direct root stays bound to caller_digest without requiring an IAM user entry.
+        let root_req = TestRequest::new(Method::POST, "/rustfs/admin/v5/groups:batchModifyMembers")
+            .extension(slot.clone())
+            .extension(ReqInfo {
+                cred: Some(root.clone()),
+                is_owner: true,
+                ..Default::default()
+            })
+            .build();
+        assert_eq!(owner(&root_req).await.unwrap(), caller_digest(&root_req).unwrap());
+
+        let sa_key = "root-batch-sa";
+        let sa_secret = "root-batch-sa-secret-1234";
+        let create_sa = || {
+            with_scoped_root_credentials(
+                Some(root.clone()),
+                iam.new_service_account(
+                    &root.access_key,
+                    None,
+                    NewServiceAccountOpts {
+                        access_key: sa_key.to_owned(),
+                        secret_key: sa_secret.to_owned(),
+                        ..Default::default()
+                    },
+                ),
+            )
+        };
+        create_sa().await.expect("create root SA");
+        let (cred1, is_owner1) = check_admin_key_valid_with_context("", sa_key, Some(app.as_ref()))
+            .await
+            .expect("authenticate first root SA");
+        assert!(is_owner1);
+        assert!(cred1.is_service_account());
+        assert!(!cred1.session_token.is_empty());
+        let req1 = TestRequest::new(Method::POST, "/rustfs/admin/v5/groups:batchModifyMembers")
+            .extension(slot.clone())
+            .extension(ReqInfo {
+                cred: Some(cred1),
+                is_owner: is_owner1,
+                ..Default::default()
+            })
+            .build();
+        let first_owner = owner(&req1).await.expect("first root SA owner digest");
+        assert_ne!(
+            first_owner,
+            caller_digest(&req1).unwrap(),
+            "root SA owner digest must bind to its IAM generation/timestamp"
+        );
+
+        iam.delete_service_account(sa_key, false).await.expect("delete root SA");
+        assert_eq!(
+            owner(&req1).await.expect_err("deleted root SA must be rejected").code(),
+            &S3ErrorCode::AccessDenied
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        create_sa().await.expect("recreate root SA with same key");
+        let (cred2, is_owner2) = check_admin_key_valid_with_context("", sa_key, Some(app.as_ref()))
+            .await
+            .expect("authenticate recreated root SA");
+        assert!(is_owner2);
+        let req2 = TestRequest::new(Method::POST, "/rustfs/admin/v5/groups:batchModifyMembers")
+            .extension(slot)
+            .extension(ReqInfo {
+                cred: Some(cred2),
+                is_owner: is_owner2,
+                ..Default::default()
+            })
+            .build();
+        let second_owner = owner(&req2).await.expect("recreated root SA owner digest");
+        assert_ne!(
+            first_owner, second_owner,
+            "recreating a root-owned SA with the same access key must change batch::owner"
+        );
+    });
+}

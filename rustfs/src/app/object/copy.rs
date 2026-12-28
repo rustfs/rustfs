@@ -939,11 +939,16 @@ impl DefaultObjectUsecase {
             user_defined.insert(AMZ_STORAGE_CLASS.to_string(), destination_storage_class.to_string());
         }
 
+        let replaces_tags = tagging_directive.as_deref() == Some("REPLACE");
         user_defined.retain(|key, _| !key.eq_ignore_ascii_case(AMZ_OBJECT_TAGGING));
         if !effective_tags.is_empty() {
             user_defined.insert(AMZ_OBJECT_TAGGING.to_string(), effective_tags.clone());
         }
         src_info.user_tags = Arc::new(effective_tags);
+        if replaces_tags {
+            src_info.explicit_tag_clear = false;
+            dst_opts.replace_object_tags = true;
+        }
 
         // As on the replication PUT, a source retention timestamp is the
         // source's retention decision even when it carries no retention (a
@@ -3806,5 +3811,118 @@ mod tests {
         let err = apply_hoisted_copy_headers(&mut CopyObjectWriteInput::default(), &invalid)
             .expect_err("an invalid boolean header must be rejected");
         assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn copy_object_tagging_directives_preserve_or_rotate_tag_revision_and_clear_explicit_tag_clear() {
+        crate::app::gating_test_env::run_large_stack_test("copy-object-tag-revision-directives", || async {
+            use crate::app::storage_api::test::contract::bucket::{
+                BucketOperations as _, DeleteBucketOptions, MakeBucketOptions,
+            };
+
+            let (store, context) = real_store_test_context().await;
+            let bucket = format!("copy-tag-rev-{}", Uuid::new_v4().simple());
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            set_policy(&bucket, ALLOW_ALL).await;
+            let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
+            let incarnation = Uuid::new_v4();
+            let plain = ObjectOptions::default();
+
+            let mut reader = PutObjReader::from_vec(b"hello-tags".to_vec());
+            store.put_object(&bucket, "src", &mut reader, &plain).await.expect("put src");
+            // Two tag writes ensure TAG_REVISION_SUFFIX is present on disk.
+            store.put_object_tags(&bucket, "src", "a=1", &plain).await.unwrap();
+            let tagged = store.put_object_tags(&bucket, "src", "a=1", &plain).await.unwrap();
+            let rev_before = tagged.tag_revision(incarnation).unwrap();
+
+            let env_for = |dst_key: &str| {
+                let mut env = copy_envelope(HeaderMap::new());
+                env.install_req_info(crate::storage::req_info::ReqInfo {
+                    bucket: Some(bucket.clone()),
+                    object: Some(dst_key.to_owned()),
+                    ..Default::default()
+                });
+                env
+            };
+
+            // 1. MetadataDirective=REPLACE + TaggingDirective=COPY preserves tag_revision.
+            let meta_replace_input = CopyObjectWriteInput {
+                metadata_directive: Some("REPLACE".to_owned()),
+                metadata: Some(HashMap::from([("note".to_owned(), "updated".to_owned())])),
+                tagging_directive: Some("COPY".to_owned()),
+                ..copy_input(&bucket, "src", "src", None)
+            };
+            usecase
+                .execute_copy_object_owned(env_for("src"), meta_replace_input)
+                .await
+                .expect("metadata replace with tag copy");
+            let after_meta_replace = store.get_object_info(&bucket, "src", &plain).await.unwrap();
+            assert_eq!(after_meta_replace.user_tags.as_str(), "a=1");
+            assert_eq!(after_meta_replace.tag_revision(incarnation), Some(rev_before));
+
+            // 2. TaggingDirective=REPLACE with identical tags rotates tag_revision.
+            let replace_same_input = CopyObjectWriteInput {
+                tagging_directive: Some("REPLACE".to_owned()),
+                tagging: Some("a=1".to_owned()),
+                ..copy_input(&bucket, "src", "src", None)
+            };
+            usecase
+                .execute_copy_object_owned(env_for("src"), replace_same_input)
+                .await
+                .expect("tagging replace with identical tags");
+            let after_replace_same = store.get_object_info(&bucket, "src", &plain).await.unwrap();
+            let rev_after_same = after_replace_same.tag_revision(incarnation).unwrap();
+            assert_eq!(after_replace_same.user_tags.as_str(), "a=1");
+            assert_ne!(rev_after_same, rev_before);
+
+            // 3. DeleteObjectTagging sets explicit_tag_clear=true; copying to a new key with
+            //    TaggingDirective=REPLACE and empty tagging clears explicit_tag_clear so
+            //    AMZ_OBJECT_TAGGING="" is not leaked onto the destination.
+            let cleared = store.delete_object_tags(&bucket, "src", &plain).await.unwrap();
+            assert!(cleared.explicit_tag_clear);
+            let cleared_rev = cleared.tag_revision(incarnation).unwrap();
+
+            let copy_to_new = CopyObjectWriteInput {
+                tagging_directive: Some("REPLACE".to_owned()),
+                tagging: Some(String::new()),
+                ..copy_input(&bucket, "src", "dst", None)
+            };
+            usecase
+                .execute_copy_object_owned(env_for("dst"), copy_to_new)
+                .await
+                .expect("copy cleared object to new key with REPLACE empty tags");
+            let dst_info = store.get_object_info(&bucket, "dst", &plain).await.unwrap();
+            assert!(!dst_info.explicit_tag_clear, "new key must not inherit explicit_tag_clear");
+            assert!(!dst_info.user_defined.contains_key(AMZ_OBJECT_TAGGING));
+
+            // 4. In-place TaggingDirective=REPLACE with empty tags on a cleared object rotates tag_revision.
+            let clear_inplace = CopyObjectWriteInput {
+                tagging_directive: Some("REPLACE".to_owned()),
+                tagging: Some(String::new()),
+                ..copy_input(&bucket, "src", "src", None)
+            };
+            usecase
+                .execute_copy_object_owned(env_for("src"), clear_inplace)
+                .await
+                .expect("in-place clear with REPLACE empty tags");
+            let src_after_clear = store.get_object_info(&bucket, "src", &plain).await.unwrap();
+            assert!(!src_after_clear.explicit_tag_clear);
+            assert_ne!(src_after_clear.tag_revision(incarnation).unwrap(), cleared_rev);
+
+            store
+                .delete_bucket(
+                    &bucket,
+                    &DeleteBucketOptions {
+                        force: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("clean up bucket");
+        });
     }
 }

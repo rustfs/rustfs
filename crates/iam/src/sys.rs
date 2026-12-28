@@ -164,6 +164,18 @@ fn get_policy_plugin_state() -> &'static arc_swap::ArcSwap<PolicyPluginState> {
     })
 }
 
+#[cfg(any(test, feature = "test-util"))]
+pub struct PolicyPluginStateGuard {
+    previous: Arc<PolicyPluginState>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl Drop for PolicyPluginStateGuard {
+    fn drop(&mut self) {
+        get_policy_plugin_state().store(Arc::clone(&self.previous));
+    }
+}
+
 pub type SecretKeyRotationResult = Result<(OffsetDateTime, rustfs_madmin::AccountStatus, usize)>;
 pub type ServiceAccountWithClaimsResult = Result<(Credentials, OffsetDateTime, HashMap<String, Value>)>;
 
@@ -788,6 +800,22 @@ where
 {
     pub async fn set_policy_plugin_client(client: rustfs_policy::policy::opa::AuthZPlugin) {
         get_policy_plugin_state().store(Arc::new(PolicyPluginState::Ready(client)));
+    }
+
+    /// Test-only helper to install a policy plugin failure state and restore
+    /// the previous state when dropped.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_policy_plugin_failed_for_test() -> PolicyPluginStateGuard {
+        let previous = get_policy_plugin_state().swap(Arc::new(PolicyPluginState::Failed));
+        PolicyPluginStateGuard { previous }
+    }
+
+    /// Test-only helper to install an active OPA client and restore the
+    /// previous state when dropped.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_policy_plugin_client_for_test(client: rustfs_policy::policy::opa::AuthZPlugin) -> PolicyPluginStateGuard {
+        let previous = get_policy_plugin_state().swap(Arc::new(PolicyPluginState::Ready(client)));
+        PolicyPluginStateGuard { previous }
     }
 
     /// Restricted credentials require the built-in parent/session intersection.

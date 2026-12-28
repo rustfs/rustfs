@@ -784,7 +784,9 @@ fn authenticated_zip_download_req_info(req: &AdminRequest) -> S3Result<ReqInfo> 
 // separately from current object permissions, even when the name is unchanged.
 async fn download_identity_generation(req: &AdminRequest, info: &ReqInfo) -> S3Result<Option<[u8; 16]>> {
     let cred = info.cred.as_ref().ok_or_else(|| s3_error!(AccessDenied))?;
-    if info.is_owner || cred.access_key.starts_with("keystone:") {
+    if (info.is_owner && !cred.is_service_account() && !info.keystone_session_present.unwrap_or(!cred.session_token.is_empty()))
+        || cred.access_key.starts_with("keystone:")
+    {
         return Ok(None);
     }
     let app =
@@ -796,12 +798,20 @@ async fn download_identity_generation(req: &AdminRequest, info: &ReqInfo) -> S3R
         iam.service_account_version(&cred.access_key, &root)
             .await
             .map_err(|_| s3_error!(AccessDenied))?
-            .filter(|v| v.summary.enabled && v.summary.parent_user == cred.parent_user)
+            .filter(|v| {
+                v.summary.enabled
+                    && v.summary.parent_user == cred.parent_user
+                    && v.summary.expiration.is_none_or(|exp| exp > OffsetDateTime::now_utc())
+            })
             .and_then(|v| v.generation)
     } else if info.keystone_session_present.unwrap_or(!cred.session_token.is_empty()) {
         // Session tokens are deliberately absent from the encrypted snapshot.
         // check_key also validates the issuing parent's current STS generation.
-        let (user, valid) = iam.check_key(&cred.access_key).await.map_err(|_| s3_error!(AccessDenied))?;
+        let root =
+            crate::admin::auth::action_credentials_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let (user, valid) = rustfs_iam::sys::with_scoped_root_credentials(Some(root), iam.check_key(&cred.access_key))
+            .await
+            .map_err(|_| s3_error!(AccessDenied))?;
         let current = user.filter(|_| valid).ok_or_else(|| s3_error!(AccessDenied))?.credentials;
         if !current.is_temp()
             || current.is_service_account()
@@ -2771,5 +2781,183 @@ mod tests {
                 warnings: Vec::new(),
             }),
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn download_identity_generation_tracks_root_service_account_and_root_sts_liveness() {
+        use crate::admin::operation::test_support::TestRequest;
+        use crate::admin::runtime_sources::{AppContext, ServerContextSlot};
+        use crate::app::gating_test_env::{isolated_multi_pool_ecstore, run_large_stack_test};
+        use rustfs_iam::store::{Store as _, object::IAM_CONFIG_PREFIX};
+        use rustfs_iam::sys::{NewServiceAccountOpts, UpdateServiceAccountOpts, with_scoped_root_credentials};
+        use rustfs_policy::auth::get_new_credentials_with_metadata;
+        use std::collections::HashMap;
+
+        run_large_stack_test("zip-download-root-derived-generation", || async {
+            let (_dir, _paths, store) = isolated_multi_pool_ecstore().await;
+            rustfs_iam::store::object::ObjectStore::new(Arc::clone(&store))
+                .save_iam_config(serde_json::json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+                .await
+                .expect("seed IAM format");
+            let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.expect("init IAM");
+            let root = Credentials {
+                access_key: "zip-gen-root".to_owned(),
+                secret_key: "zip-gen-root-secret-1234".to_owned(),
+                status: "on".to_owned(),
+                ..Default::default()
+            };
+            let app = Arc::new(AppContext::with_default_interfaces(
+                Arc::clone(&store),
+                Arc::clone(&iam),
+                Arc::new(rustfs_kms::KmsServiceManager::new()),
+            ));
+            assert!(app.publish_action_credentials(root.clone()));
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(Arc::clone(&app)));
+            let req = TestRequest::new(Method::POST, "/rustfs/admin/v3/object-zip-downloads")
+                .extension(slot)
+                .build();
+
+            // 1. Direct root bypasses generation lookup both on create and snapshot redemption.
+            let root_info = ReqInfo {
+                cred: Some(root.clone()),
+                is_owner: true,
+                ..Default::default()
+            };
+            assert_eq!(download_identity_generation(&req, &root_info).await.unwrap(), None);
+            let root_snapshot_info = ReqInfo::from(ObjectZipDownloadReqInfoSnapshot::from(&root_info));
+            assert_eq!(download_identity_generation(&req, &root_snapshot_info).await.unwrap(), None);
+
+            // 2. Unrestricted root-owned service account (`is_owner == true`) tracks generation and liveness.
+            let sa_key = "zip-root-sa-key";
+            let sa_secret = "zip-root-sa-secret-1234";
+            let (sa_cred, _) = with_scoped_root_credentials(
+                Some(root.clone()),
+                iam.new_service_account(
+                    &root.access_key,
+                    None,
+                    NewServiceAccountOpts {
+                        access_key: sa_key.to_owned(),
+                        secret_key: sa_secret.to_owned(),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await
+            .expect("create root service account");
+            let (verified_sa, sa_is_owner) =
+                crate::admin::auth::check_admin_key_valid_with_context("", &sa_cred.access_key, Some(app.as_ref()))
+                    .await
+                    .expect("authenticate root service account");
+            assert!(sa_is_owner);
+            assert!(verified_sa.is_service_account());
+            let sa_info = ReqInfo {
+                cred: Some(verified_sa),
+                is_owner: sa_is_owner,
+                ..Default::default()
+            };
+            let sa_snapshot_info = ReqInfo::from(ObjectZipDownloadReqInfoSnapshot::from(&sa_info));
+            let gen1 = download_identity_generation(&req, &sa_info)
+                .await
+                .expect("active root SA has generation")
+                .expect("non-None generation");
+            assert_eq!(download_identity_generation(&req, &sa_snapshot_info).await.unwrap(), Some(gen1));
+
+            // Disabled root SA is rejected.
+            iam.update_service_account(
+                sa_key,
+                UpdateServiceAccountOpts {
+                    session_policy: None,
+                    secret_key: None,
+                    name: None,
+                    description: None,
+                    expiration: None,
+                    status: Some("off".to_owned()),
+                    parent_user: None,
+                    allow_site_replicator_account: false,
+                },
+            )
+            .await
+            .expect("disable root SA");
+            assert_eq!(
+                download_identity_generation(&req, &sa_snapshot_info)
+                    .await
+                    .expect_err("disabled root SA denied")
+                    .code(),
+                &S3ErrorCode::AccessDenied
+            );
+
+            // Deleted root SA is rejected.
+            iam.delete_service_account(sa_key, false).await.expect("delete root SA");
+            assert_eq!(
+                download_identity_generation(&req, &sa_snapshot_info)
+                    .await
+                    .expect_err("deleted root SA denied")
+                    .code(),
+                &S3ErrorCode::AccessDenied
+            );
+
+            // Recreated root SA with the exact same access key gets a distinct generation.
+            with_scoped_root_credentials(
+                Some(root.clone()),
+                iam.new_service_account(
+                    &root.access_key,
+                    None,
+                    NewServiceAccountOpts {
+                        access_key: sa_key.to_owned(),
+                        secret_key: sa_secret.to_owned(),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await
+            .expect("recreate root service account");
+            let gen2 = download_identity_generation(&req, &sa_snapshot_info)
+                .await
+                .expect("recreated root SA has generation")
+                .expect("non-None recreated generation");
+            assert_ne!(gen1, gen2, "recreated root SA must invalidate prior ticket generation");
+
+            // 3. Unrestricted root STS session (`is_owner == true`) checks liveness via check_key.
+            let exp_ts = (OffsetDateTime::now_utc() + time::Duration::hours(1)).unix_timestamp();
+            let sts_claims = HashMap::from([
+                ("parent".to_owned(), serde_json::Value::String(root.access_key.clone())),
+                ("exp".to_owned(), serde_json::json!(exp_ts)),
+            ]);
+            let mut root_sts = get_new_credentials_with_metadata(&sts_claims, &root.secret_key).expect("mint root STS");
+            root_sts.parent_user = root.access_key.clone();
+            iam.set_temp_user(&root_sts.access_key, &root_sts, None)
+                .await
+                .expect("persist root STS");
+            let (verified_sts, sts_is_owner) = crate::admin::auth::check_admin_key_valid_with_context(
+                &root_sts.session_token,
+                &root_sts.access_key,
+                Some(app.as_ref()),
+            )
+            .await
+            .expect("authenticate root STS");
+            assert!(sts_is_owner);
+            assert!(verified_sts.is_temp() && !verified_sts.is_service_account());
+            let sts_info = ReqInfo {
+                cred: Some(verified_sts),
+                is_owner: sts_is_owner,
+                ..Default::default()
+            };
+            let sts_snapshot_info = ReqInfo::from(ObjectZipDownloadReqInfoSnapshot::from(&sts_info));
+            assert_eq!(download_identity_generation(&req, &sts_info).await.unwrap(), None);
+            assert_eq!(download_identity_generation(&req, &sts_snapshot_info).await.unwrap(), None);
+
+            iam.delete_temp_account(&root_sts.access_key, false)
+                .await
+                .expect("revoke root STS");
+            assert_eq!(
+                download_identity_generation(&req, &sts_snapshot_info)
+                    .await
+                    .expect_err("revoked root STS denied")
+                    .code(),
+                &S3ErrorCode::AccessDenied
+            );
+        });
     }
 }

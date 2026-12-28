@@ -1571,6 +1571,10 @@ pub struct ObjectOptions {
     pub replica_tag_repair: Option<ReplicaTagRepairCondition>,
     /// Optional compare-and-swap guard for a local, authorized tag edit.
     pub expected_tag_revision: Option<[u8; 32]>,
+    /// True when `CopyObject` carried `x-amz-tagging-directive: REPLACE`, so an
+    /// in-place copy rotates `TAG_REVISION_SUFFIX` even when the resulting tag
+    /// string equals the previous tag string (identical tags or repeated clear).
+    pub replace_object_tags: bool,
     /// In-process only. A matching target payload and bucket incarnation are required before mutation.
     pub audited_replica_repair: Option<Arc<crate::bucket::replication::LegacyReplicaRepairEvidence>>,
     pub replication_retention_timestamp: Option<OffsetDateTime>,

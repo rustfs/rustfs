@@ -13418,6 +13418,13 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 value.to_owned(),
             );
         }
+        rustfs_utils::http::metadata_compat::remove_str(&mut replacement_metadata, crate::object_api::TAG_REVISION_SUFFIX);
+        if !src_info.version_only
+            && let Some(value) = rustfs_utils::http::get_consistent_str(&fi.metadata, crate::object_api::TAG_REVISION_SUFFIX)
+                .filter(|val| Uuid::parse_str(val.trim()).ok().is_some_and(|id| !id.is_nil()))
+        {
+            rustfs_utils::http::insert_str(&mut replacement_metadata, crate::object_api::TAG_REVISION_SUFFIX, value.to_owned());
+        }
         if src_info.version_only {
             // Shared shard files retain the selected version's persisted framing.
             let suffix = crate::object_api::EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX;
@@ -13466,11 +13473,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         if let Some(ReplicationCopyUpdate::Unlocked(existing)) = &replication_update {
             merge_replication_metadata_lww(&mut replacement_metadata, Some(existing.as_ref()), dst_opts);
         }
-        // An in-place COPY can clear tags while retaining both the version and
-        // the data directory. It must not revive the original empty revision.
+        // An in-place COPY can clear or explicitly replace tags while retaining
+        // both the version and the data directory. It must not revive an older
+        // tag revision, and `TaggingDirective=REPLACE` always rotates the revision
+        // even when the resulting tag string is unchanged.
+        let explicit_tag_replace = dst_opts.replace_object_tags && !dst_opts.replication_request;
         if !src_info.version_only
             && !matches!(replication_update, Some(ReplicationCopyUpdate::Locked(_)))
-            && fi.metadata.get(AMZ_OBJECT_TAGGING) != replacement_metadata.get(AMZ_OBJECT_TAGGING)
+            && (explicit_tag_replace || fi.metadata.get(AMZ_OBJECT_TAGGING) != replacement_metadata.get(AMZ_OBJECT_TAGGING))
         {
             rotate_tag_revision(&mut replacement_metadata);
         }
@@ -33127,6 +33137,117 @@ mod put_object_tags_early_stop_regression_tests {
             store.put_object_tags(bucket, key, "a=stale", &stale).await,
             Err(Error::PreconditionFailed)
         ));
+    }
+
+    #[tokio::test]
+    async fn in_place_copy_preserves_tag_revision_on_copy_and_rotates_on_explicit_replace() {
+        let (_dir, disks, store) = hermetic_set_disks(4).await;
+        let bucket = "tag-revision-copy-directives";
+        let key = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.unwrap();
+        }
+        let plain = ObjectOptions::default();
+        let incarnation = Uuid::new_v4();
+        let mut reader = PutObjReader::from_vec(vec![7; 1024]);
+        store.put_object(bucket, key, &mut reader, &plain).await.unwrap();
+
+        // Write twice so `TAG_REVISION_SUFFIX` is populated on disk.
+        store.put_object_tags(bucket, key, "a=1", &plain).await.unwrap();
+        let tagged = store.put_object_tags(bucket, key, "a=1", &plain).await.unwrap();
+        let tagged_rev = tagged.tag_revision(incarnation).unwrap();
+        let tagged_gen = rustfs_utils::http::get_consistent_str(&tagged.user_defined, crate::object_api::TAG_REVISION_SUFFIX)
+            .expect("tagged object must carry tag revision suffix")
+            .to_owned();
+
+        // Trace A: MetadataDirective=REPLACE, TaggingDirective=COPY (`user_defined` lacks
+        // `TAG_REVISION_SUFFIX` and `replace_object_tags == false`) must preserve the existing
+        // `TAG_REVISION_SUFFIX` and `tag_revision`.
+        let mut metadata_replace_copy_tags = tagged.clone();
+        metadata_replace_copy_tags.metadata_only = true;
+        metadata_replace_copy_tags.user_defined = Arc::new(HashMap::from([
+            ("content-type".to_owned(), "application/octet-stream".to_owned()),
+            ("x-amz-meta-custom".to_owned(), "v2".to_owned()),
+            (AMZ_OBJECT_TAGGING.to_owned(), "a=1".to_owned()),
+        ]));
+        let copy_tags_opts = ObjectOptions {
+            object_lock_config_snapshot: Some(Arc::new(ObjectLockConfigSnapshot::new(ObjectLockConfigState::ConfirmedAbsent))),
+            ..Default::default()
+        };
+        store
+            .copy_object(bucket, key, bucket, key, &mut metadata_replace_copy_tags, &plain, &copy_tags_opts)
+            .await
+            .unwrap();
+        let after_meta_replace = store.get_object_info(bucket, key, &plain).await.unwrap();
+        assert_eq!(after_meta_replace.user_tags.as_str(), "a=1");
+        assert_eq!(
+            rustfs_utils::http::get_consistent_str(&after_meta_replace.user_defined, crate::object_api::TAG_REVISION_SUFFIX),
+            Some(tagged_gen.as_str()),
+            "MetadataDirective=REPLACE with TaggingDirective=COPY must preserve TAG_REVISION_SUFFIX"
+        );
+        assert_eq!(after_meta_replace.tag_revision(incarnation), Some(tagged_rev));
+
+        // Trace B1: TaggingDirective=REPLACE with identical tags ("a=1" -> "a=1") must rotate `TAG_REVISION_SUFFIX`.
+        let mut replace_same_tags = after_meta_replace.clone();
+        replace_same_tags.metadata_only = true;
+        replace_same_tags.explicit_tag_clear = false;
+        let replace_tags_opts = ObjectOptions {
+            replace_object_tags: true,
+            object_lock_config_snapshot: Some(Arc::new(ObjectLockConfigSnapshot::new(ObjectLockConfigState::ConfirmedAbsent))),
+            ..Default::default()
+        };
+        store
+            .copy_object(bucket, key, bucket, key, &mut replace_same_tags, &plain, &replace_tags_opts)
+            .await
+            .unwrap();
+        let after_same_replace = store.get_object_info(bucket, key, &plain).await.unwrap();
+        let same_replace_rev = after_same_replace.tag_revision(incarnation).unwrap();
+        assert_eq!(after_same_replace.user_tags.as_str(), "a=1");
+        assert_ne!(
+            same_replace_rev, tagged_rev,
+            "TaggingDirective=REPLACE with identical tags must rotate TAG_REVISION_SUFFIX"
+        );
+
+        // Clear via DeleteObjectTagging (`explicit_tag_clear = true`, `AMZ_OBJECT_TAGGING = ""`).
+        let deleted_tags = store.delete_object_tags(bucket, key, &plain).await.unwrap();
+        assert!(deleted_tags.explicit_tag_clear);
+        let deleted_rev = deleted_tags.tag_revision(incarnation).unwrap();
+
+        // Trace B2: Repeated empty clear via TaggingDirective=REPLACE (`explicit_tag_clear = false`, empty tags)
+        // must rotate `TAG_REVISION_SUFFIX` and remove `AMZ_OBJECT_TAGGING=""`.
+        let mut replace_clear = deleted_tags.clone();
+        replace_clear.metadata_only = true;
+        replace_clear.explicit_tag_clear = false;
+        replace_clear.user_tags = Arc::default();
+        let mut cleared_meta = (*replace_clear.user_defined).clone();
+        cleared_meta.retain(|k, _| !k.eq_ignore_ascii_case(AMZ_OBJECT_TAGGING));
+        replace_clear.user_defined = Arc::new(cleared_meta);
+        store
+            .copy_object(bucket, key, bucket, key, &mut replace_clear, &plain, &replace_tags_opts)
+            .await
+            .unwrap();
+        let after_first_clear = store.get_object_info(bucket, key, &plain).await.unwrap();
+        let first_clear_rev = after_first_clear.tag_revision(incarnation).unwrap();
+        assert!(!after_first_clear.explicit_tag_clear);
+        assert!(after_first_clear.user_tags.is_empty());
+        assert_ne!(first_clear_rev, deleted_rev);
+
+        // A second empty TaggingDirective=REPLACE (`None` -> `None`) must rotate again.
+        let mut repeat_clear = after_first_clear.clone();
+        repeat_clear.metadata_only = true;
+        repeat_clear.explicit_tag_clear = false;
+        repeat_clear.user_tags = Arc::default();
+        store
+            .copy_object(bucket, key, bucket, key, &mut repeat_clear, &plain, &replace_tags_opts)
+            .await
+            .unwrap();
+        let after_second_clear = store.get_object_info(bucket, key, &plain).await.unwrap();
+        assert!(!after_second_clear.explicit_tag_clear);
+        assert_ne!(
+            after_second_clear.tag_revision(incarnation).unwrap(),
+            first_clear_rev,
+            "repeated TaggingDirective=REPLACE clear must rotate TAG_REVISION_SUFFIX"
+        );
     }
 
     #[tokio::test]
