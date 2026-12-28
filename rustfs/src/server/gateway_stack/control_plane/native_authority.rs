@@ -215,7 +215,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         | ops::get_v4_heal_mrf_cluster_responsibilities::NAME
         | ops::get_v4_heal_mrf_cluster_responsibilities_by_node_id_by_id::NAME
         | ops::post_v4_heal_mrf_cluster_responsibilities_actions::NAME => (AdminAction::HealAdminAction, ResourceShape::Service),
-        ops::get_v3_version_check::NAME => (AdminAction::ServerInfoAdminAction, ResourceShape::Service),
+        ops::get_v3_version_check::NAME | ops::get_v3_scanner_config::NAME | ops::get_v3_scanner_progress::NAME => {
+            (AdminAction::ServerInfoAdminAction, ResourceShape::Service)
+        }
+        ops::put_v3_scanner_config::NAME => (AdminAction::ConfigUpdateAdminAction, ResourceShape::Service),
         ops::get_v3_pools_maintenance_status::NAME => match request.action {
             "admin:ServerInfo" => (AdminAction::ServerInfoAdminAction, ResourceShape::Service),
             "admin:Decommission" => (AdminAction::DecommissionAdminAction, ResourceShape::Service),
@@ -383,6 +386,21 @@ mod tests {
                 ops::get_v3_version_check::NAME,
                 ops::get_v3_version_check::AUTH,
                 AdminAction::ServerInfoAdminAction,
+            ),
+            (
+                ops::get_v3_scanner_config::NAME,
+                ops::get_v3_scanner_config::AUTH,
+                AdminAction::ServerInfoAdminAction,
+            ),
+            (
+                ops::get_v3_scanner_progress::NAME,
+                ops::get_v3_scanner_progress::AUTH,
+                AdminAction::ServerInfoAdminAction,
+            ),
+            (
+                ops::put_v3_scanner_config::NAME,
+                ops::put_v3_scanner_config::AUTH,
+                AdminAction::ConfigUpdateAdminAction,
             ),
             (
                 ops::get_v4_heal_delete_residue::NAME,

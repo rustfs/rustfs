@@ -62,6 +62,8 @@ native_routes!(
     get_v3_bucket_etag_by_bucket::GetV3BucketEtagByBucket,
     get_v3_pools_maintenance_status::GetV3PoolsMaintenanceStatus,
     get_v3_replication_legacy_metadata::GetV3ReplicationLegacyMetadata,
+    get_v3_scanner_config::GetV3ScannerConfig,
+    get_v3_scanner_progress::GetV3ScannerProgress,
     get_v3_storage_units::GetV3StorageUnits,
     get_v3_site_replication_remove_v2_capabilities::GetV3SiteReplicationRemoveV2Capabilities,
     get_v3_version_check::GetV3VersionCheck,
@@ -83,6 +85,7 @@ native_routes!(
     post_v4_heal_delete_residue_discard::PostV4HealDeleteResidueDiscard,
     post_v4_heal_mrf_cluster_responsibilities_actions::PostV4HealMrfClusterResponsibilitiesActions,
     put_v3_bucket_etag_by_bucket::PutV3BucketEtagByBucket,
+    put_v3_scanner_config::PutV3ScannerConfig,
     put_v3_site_replication_peer_remove_v2::PutV3SiteReplicationPeerRemoveV2,
     put_v3_site_replication_remove_v2::PutV3SiteReplicationRemoveV2,
     put_v3_storage_units::PutV3StorageUnits,
@@ -130,8 +133,8 @@ mod tests {
             ],
             "unexpected routes on the control-plane catch-all"
         );
-        assert_eq!(added.iter().filter(|record| record.method == "GET").count(), 14);
-        assert_eq!(added.iter().filter(|record| record.method != "GET").count(), 19);
+        assert_eq!(added.iter().filter(|record| record.method == "GET").count(), 16);
+        assert_eq!(added.iter().filter(|record| record.method != "GET").count(), 20);
         assert_eq!(ROWS.len() + deferred.len(), added.len());
 
         for record in added {
