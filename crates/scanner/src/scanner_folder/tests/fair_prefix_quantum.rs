@@ -359,6 +359,103 @@ async fn fair_prefix_quantum_budget_stop_keeps_progress_without_certifying_it() 
     assert_eq!((totals.objects as u64, totals.versions as u64), (expected, expected));
 }
 
+/// Active rules must not send a mixed sweep back over its counted prefix. It
+/// ends with an observation; the next sweep visits every object again.
+#[tokio::test]
+#[serial]
+async fn mixed_sweep_with_active_rules_finishes_without_rewinding() {
+    use super::checkpoint_fixture::write_checkpoint_object;
+    use crate::DataUsageScanPlanDigest;
+    use rustfs_gateway_types::persistence::{
+        PersistedLifecycleConfiguration, PersistedLifecycleExpiration, PersistedLifecycleRule,
+    };
+
+    const OBJECTS: usize = 40;
+    let temp = tempfile::tempdir().expect("fixture directory");
+    let budget = ScannerCycleBudgetConfig {
+        max_objects: Some(6),
+        ..Default::default()
+    };
+    for (case, width, replicated) in [
+        ("linked-lifecycle", usize::MAX, false),
+        ("linked-replication", usize::MAX, true),
+        ("compacted-lifecycle", 16, false),
+        ("compacted-replication", 16, true),
+    ] {
+        let root = temp.path().join(case);
+        let walk = async {
+            let mut cache = seed_flat_bucket(&root, OBJECTS).await;
+            if replicated {
+                cache.info.replication = Some(Arc::new(
+                    serde_json::from_value(serde_json::json!({
+                        "config": { "role": "", "rules": [{
+                            "destination": { "bucket": "arn:test" }, "id": "all", "prefix": "", "priority": 1, "status": "Enabled"
+                        }] },
+                        "remotes": crate::storage_api::EcstoreBucketTargets::default(),
+                    }))
+                    .expect("active replication rule"),
+                ));
+            } else {
+                cache.info.lifecycle = Some(Arc::new(PersistedLifecycleConfiguration {
+                    rules: vec![PersistedLifecycleRule {
+                        id: Some("all".to_string()),
+                        status: "Enabled".to_string(),
+                        expiration: Some(PersistedLifecycleExpiration {
+                            days: Some(3650),
+                            ..Default::default()
+                        }),
+                        abort_incomplete_multipart_upload: None,
+                        del_marker_expiration: None,
+                        filter: None,
+                        noncurrent_version_expiration: None,
+                        noncurrent_version_transitions: None,
+                        prefix: None,
+                        transitions: None,
+                    }],
+                    ..Default::default()
+                }));
+            }
+            let source = cache.info.source.expect("fixture source");
+            // Match the scanner's registry, or every resume discards the checkpoint.
+            let tiers = runtime_tier_registry_for_cycle(cache.info.next_cycle, cache.info.leader_epoch).await;
+            let identity = crate::DataUsageScanIdentity {
+                tier_registry_generation: tiers.generation,
+                ..cache.info.scan_identity.expect("fixture identity")
+            };
+            cache.info.scan_identity = Some(identity);
+            cache.info.tier_registry_generation = Some(tiers.generation);
+            cache = scan_one_restart_round(&root, cache, budget).await.outcome;
+            // Changed after it was counted: only a fresh sweep can see this size.
+            write_checkpoint_object(&root, "object-0000", &[(Some(Uuid::from_u128(1)), 100)]).await;
+
+            let mut plan = 40;
+            while cache.completed_bucket_observation().is_none() {
+                plan += 1;
+                assert!(plan < 52, "{case}: the mixed sweep did not finish");
+                let cycle = cache.info.next_cycle + 1;
+                cache.prepare_bucket_checkpoint("bucket", cycle, 1, source, DataUsageScanPlanDigest([plan; 32]), identity);
+                let step = scan_one_restart_round(&root, cache, budget).await;
+                assert!(!step.finished, "{case}: a mixed sweep cannot certify");
+                cache = step.outcome;
+            }
+            let observed = &cache.completed_bucket_observation().expect("mixed observation").entry;
+            assert_eq!((observed.objects, observed.size), (OBJECTS, OBJECTS), "{case}");
+
+            let cycle = cache.info.next_cycle + 1;
+            cache.prepare_bucket_checkpoint("bucket", cycle, 1, source, DataUsageScanPlanDigest([plan; 32]), identity);
+            let next = scan_one_restart_round(&root, cache, Default::default()).await;
+            assert!(next.finished && next.outcome.info.snapshot_complete, "{case}");
+            let total = next.outcome.checked_flatten("bucket").expect("certified bucket");
+            assert_eq!(
+                (total.objects, total.size),
+                (OBJECTS, OBJECTS - 1 + 100),
+                "{case}: the next sweep starts over"
+            );
+        };
+        super::super::TEST_FORCE_COMPACTION_WIDTH.scope(width, walk).await;
+    }
+}
+
 #[tokio::test]
 #[serial]
 async fn cold_compacted_directory_totals_progress_after_every_executor_restart() {

@@ -783,7 +783,7 @@ impl Service<HyperDnsName> for OutboundHyperDnsResolver {
 fn outbound_policy_error_to_remote_client_error(err: OutboundPolicyError) -> RemoteS3ClientError {
     match err {
         OutboundPolicyError::MissingHost => RemoteS3ClientError::EndpointNotAllowed(OutboundUrlError::MissingHost),
-        OutboundPolicyError::ForbiddenHost { host, reason } => {
+        OutboundPolicyError::ForbiddenHost { host, reason, .. } => {
             RemoteS3ClientError::EndpointNotAllowed(OutboundUrlError::ForbiddenHost { host, reason })
         }
         other => RemoteS3ClientError::InvalidEndpoint(other.to_string()),
