@@ -1108,6 +1108,51 @@ fn disk_presence_for_delete_recovery(slot: &Option<DiskStore>) -> DiskPresenceSn
     }
 }
 
+impl ECStore {
+    /// An advisory, nonblocking check for a retry of an unversioned partial
+    /// write. Missing evidence leaves normal MRF scheduling in charge. This
+    /// never proves a deletion or authorizes retiring the obligation.
+    pub fn mrf_delete_waiting_for_member(&self, anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor) -> bool {
+        let (Some(scope), None, rustfs_common::mrf_channel::MrfKind::PartialWrite) =
+            (anchor.scope, anchor.version_id, anchor.kind)
+        else {
+            return false;
+        };
+        if anchor.bucket_incarnation_id.is_nil()
+            || is_reserved_or_invalid_bucket(&anchor.bucket, false)
+            || anchor.object.ends_with('/')
+        {
+            return false;
+        }
+        let key = DeleteRecoveryKey {
+            pool: scope.pool_index as usize,
+            set: scope.set_index as usize,
+            bucket: anchor.bucket.to_string(),
+            object: anchor.object.to_string(),
+            incarnation: Some(anchor.bucket_incarnation_id),
+        };
+        let Some(set) = self.pools.get(key.pool).and_then(|pool| pool.disk_set.get(key.set)) else {
+            return false;
+        };
+        // A registration alone may precede a write or outlive a cancellation.
+        // Require the recovery worker's own missing-quorum result for this key.
+        let waiting = self.ctx.delete_recovery_hints().state.try_lock().is_ok_and(|state| {
+            state
+                .pending
+                .get(&key)
+                .and_then(|hint| hint.retry)
+                .is_some_and(|retry| retry.reason == FailureReason::MissingQuorum)
+        });
+        if !waiting || set.pool_index != key.pool || set.set_index != key.set {
+            return false;
+        }
+        // The hint mutex is released before observing local slot state.
+        set.disks.try_read().is_ok_and(|disks| {
+            disks.len() == set.set_drive_count && disks.iter().any(|slot| !disk_presence_for_delete_recovery(slot).online)
+        })
+    }
+}
+
 async fn snapshot_set_disk_presence(store: &Arc<ECStore>, pool_idx: usize, set_idx: usize) -> Vec<DiskPresenceSnapshot> {
     let Some(set) = store.pools.get(pool_idx).and_then(|pool| pool.disk_set.get(set_idx)) else {
         return Vec::new();
@@ -1668,6 +1713,87 @@ mod tests {
             .map(|disk| disk.expect("online disk"))
             .collect();
         (dirs, store, disks)
+    }
+
+    #[tokio::test]
+    async fn mrf_delete_retry_requires_exact_quorum_failure_and_missing_member() {
+        use rustfs_common::mrf_channel::{
+            MrfDurableRepairAnchor, MrfIngressResult, MrfIntent, MrfKind, MrfScope, try_rearm_mrf_replay_intent,
+        };
+
+        let bucket = "mrf-delete-retry";
+        let (_dirs, store, disks) = fixture(bucket).await;
+        let incarnation = store.bucket_incarnation_id_from_disk(bucket).await.expect("bucket identity");
+        let mut intent = MrfIntent {
+            bucket: Arc::from(bucket),
+            object: Arc::from("object"),
+            version_id: None,
+            kind: MrfKind::PartialWrite,
+            scope: Some(MrfScope {
+                pool_index: 0,
+                set_index: 0,
+            }),
+            lease: None,
+            enqueued_at_ms: 0,
+            attempts: 0,
+            delete_marker_purge: None,
+        };
+        assert_eq!(try_rearm_mrf_replay_intent(&mut intent), MrfIngressResult::Enqueued);
+        let anchor = MrfDurableRepairAnchor::from_intent(&intent, incarnation).expect("anchor");
+        let key = DeleteRecoveryKey {
+            bucket: bucket.to_owned(),
+            incarnation: Some(incarnation),
+            ..key("object")
+        };
+        let hints = store.ctx.delete_recovery_hints();
+        let set = &store.pools[0].disk_set[0];
+        set.disks.write().await[0] = None;
+        assert!(!store.mrf_delete_waiting_for_member(&anchor), "degraded writes alone still retry");
+        for reason in [
+            FailureReason::Failed,
+            FailureReason::Corrupt,
+            FailureReason::Blocked,
+            FailureReason::MissingQuorum,
+        ] {
+            let _ticket = hints.register(key.clone()).expect("register");
+            assert!(!store.mrf_delete_waiting_for_member(&anchor), "a new ticket carries no evidence yet");
+            let attempt = hints.take_available(&HashSet::new()).expect("new attempt");
+            hints.requeue(attempt, Some(reason));
+            assert_eq!(store.mrf_delete_waiting_for_member(&anchor), reason == FailureReason::MissingQuorum);
+        }
+        for other in [
+            MrfDurableRepairAnchor {
+                bucket_incarnation_id: Uuid::new_v4(),
+                ..anchor.clone()
+            },
+            MrfDurableRepairAnchor {
+                bucket: Arc::from("another-bucket"),
+                ..anchor.clone()
+            },
+            MrfDurableRepairAnchor {
+                object: Arc::from("another-object"),
+                ..anchor.clone()
+            },
+            MrfDurableRepairAnchor {
+                version_id: Some([1; 16]),
+                ..anchor.clone()
+            },
+            MrfDurableRepairAnchor {
+                scope: None,
+                ..anchor.clone()
+            },
+        ] {
+            assert!(!store.mrf_delete_waiting_for_member(&other), "unrelated work must retry");
+        }
+        {
+            let _guard = hints.state.lock().expect("hold hint queue");
+            assert!(!store.mrf_delete_waiting_for_member(&anchor), "never wait for a busy hint queue");
+        }
+        let mut slots = set.disks.write().await;
+        assert!(!store.mrf_delete_waiting_for_member(&anchor), "never wait for a busy inventory");
+        slots[0] = Some(disks[0].clone());
+        drop(slots);
+        assert!(!store.mrf_delete_waiting_for_member(&anchor), "a stale hint cannot delay a recovered set");
     }
 
     #[tokio::test]

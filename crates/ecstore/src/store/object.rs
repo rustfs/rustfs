@@ -1048,6 +1048,16 @@ pub struct PreparedGetObjectReader {
 }
 
 impl PreparedGetObjectReader {
+    /// True only while this prepared snapshot still holds a live namespace
+    /// read lock. A caller coordinating two objects must check at the join
+    /// point, before relying on a lookup that completed earlier.
+    #[must_use]
+    pub fn has_live_read_lock(&self) -> bool {
+        self.read_lock_guard
+            .as_ref()
+            .is_some_and(|guard| !guard.is_lock_lost() && !guard.guard.as_ref().is_released())
+    }
+
     /// Returns the fresh metadata snapshot protected by this prepared read.
     pub fn object_info(&self) -> &ObjectInfo {
         self.metadata.object_info()
@@ -1459,6 +1469,21 @@ impl SourceCleanupMutationFence {
 
     pub(crate) fn add_namespace_lock_fence(&self, opts: &mut ObjectOptions) {
         self.guard.add_namespace_lock_fence(opts);
+    }
+}
+
+/// A fresh directory revocation lookup. Even a missing watermark keeps
+/// the same namespace read lock that excludes its first publication.
+pub struct ExpressRevocationRead {
+    lock: ObjectLockDiagGuard,
+    pub reader: Option<GetObjectReader>,
+}
+
+impl ExpressRevocationRead {
+    /// Check after joining with the checkpoint read, before confirming a lease.
+    #[must_use]
+    pub fn has_live_read_lock(&self) -> bool {
+        !self.lock.is_lock_lost() && !self.lock.guard.as_ref().is_released()
     }
 }
 
@@ -3765,6 +3790,33 @@ impl ECStore {
         })
     }
 
+    pub const EXPRESS_REVOCATION_META_KEY: &str = "s3express/revocation.json";
+
+    /// Keep the fixed-domain GET lock even on NotFound. The first conditional
+    /// PUT must acquire the corresponding write lock before publication.
+    /// A disabled lock manager requires the caller's serial lookup instead.
+    pub async fn read_express_revocation_locked(&self) -> Result<Option<ExpressRevocationRead>> {
+        if self.ctx.lock_manager().is_disabled() {
+            return Ok(None);
+        }
+        let mut opts = ObjectOptions::default();
+        let key = Self::EXPRESS_REVOCATION_META_KEY;
+        let guard = self
+            .acquire_object_read_lock_if_needed("get_object", RUSTFS_META_BUCKET, key, &mut opts)
+            .await?
+            .ok_or(StorageError::SlowDown)?;
+        // The lock helper sets no_lock for this same key. Use the regular
+        // quorum GET without attempting a recursive read behind a queued PUT.
+        // An authoritative watermark must never use a caller's body cache.
+        let lookup = self.get_object_reader(RUSTFS_META_BUCKET, key, None, HeaderMap::new(), &opts);
+        let reader = match crate::object_api::without_get_object_body_cache_hook(lookup).await {
+            Ok(reader) => Some(reader),
+            Err(err) if is_err_object_not_found(&err) => None,
+            Err(err) => return Err(err),
+        };
+        Ok(Some(ExpressRevocationRead { lock: guard, reader }))
+    }
+
     pub async fn prepare_get_object_reader(
         &self,
         bucket: &str,
@@ -5628,8 +5680,13 @@ impl ECStore {
         opts: &ObjectOptions,
     ) -> Result<(ObjectInfo, Option<OldCurrentSize>)> {
         let multipool_commit = self.uses_multipool_put_commit(bucket, object, opts).await?;
+        let mut selected_pool = selected_pool;
         if multipool_commit && opts.http_preconditions.is_some() {
-            self.read_current_for_put(bucket, object, opts).boxed().await?;
+            if selected_pool.is_none() && SetDisks::is_directory_checkpoint_match(bucket, object, opts) {
+                selected_pool = self.directory_checkpoint_preflight(bucket, object, opts).await?;
+            } else {
+                self.read_current_for_put(bucket, object, opts).boxed().await?;
+            }
         }
         let idx = match selected_pool {
             Some(idx) => idx,
@@ -5683,6 +5740,15 @@ impl ECStore {
     /// Lock enforcement still belong to the caller and locked delete.
     #[instrument(level = "trace", skip_all)]
     pub async fn get_object_info_for_delete(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
+        crate::set_disk::DELETE_INFO_LOOKUP
+            .scope((), self.get_object_info_snapshot(bucket, object, opts, true))
+            .await
+    }
+
+    /// Preserve marker visibility for HTTP HEAD while retaining the foreground
+    /// read contract for ambiguous unversioned deletes.
+    #[instrument(level = "trace", skip_all)]
+    pub async fn get_object_info_for_head(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
         self.get_object_info_snapshot(bucket, object, opts, true).await
     }
 
@@ -16100,7 +16166,14 @@ mod tests {
             .await
             .expect("prepared reader metadata should resolve");
         assert_prepared_reader_blocks_writer(&store, bucket, object).await;
+        assert!(prepared.has_live_read_lock());
         assert_eq!(prepared.into_object_info().size, payload.len() as i64);
+
+        let unlocked = store
+            .prepare_get_object_reader(bucket, object, None, HeaderMap::new(), &put_opts)
+            .await
+            .expect("a caller-managed snapshot has no read guard");
+        assert!(!unlocked.has_live_read_lock());
 
         drop(acquire_prepared_reader_writer(&store, bucket, object).await);
     }

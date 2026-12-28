@@ -161,6 +161,13 @@ fn resource_may_name_bucket(resource: &Resource, bucket: &str) -> bool {
         }
         Resource::Kms(_) => bucket.is_empty(),
         Resource::S3Vectors(_) => false,
+        Resource::S3Express(arn) => {
+            bucket.is_empty()
+                || arn.ends_with(":*")
+                || arn
+                    .split_once(":bucket/")
+                    .is_some_and(|(_, pat)| wildcard::is_match(pat, bucket))
+        }
     }
 }
 
@@ -641,7 +648,7 @@ fn object_policy_covers(
             None => unresolved_matches,
         },
         Resource::Kms(pattern) => pattern == "*",
-        Resource::S3Vectors(_) => false,
+        Resource::S3Vectors(_) | Resource::S3Express(_) => false,
     }
 }
 
@@ -658,7 +665,7 @@ fn object_policy_overlaps(
             None => unresolved_matches,
         },
         Resource::Kms(pattern) => pattern == "*",
-        Resource::S3Vectors(_) => false,
+        Resource::S3Vectors(_) | Resource::S3Express(_) => false,
     }
 }
 
@@ -676,7 +683,7 @@ async fn unknown_bucket_resource_matches(
             Some(tokens) => tokens_match_some_bucket(&tokens),
             None => pattern.contains("${") && unresolved_matches,
         },
-        Resource::Kms(_) | Resource::S3Vectors(_) => false,
+        Resource::Kms(_) | Resource::S3Vectors(_) | Resource::S3Express(_) => false,
     }
 }
 
@@ -1915,5 +1922,18 @@ mod tests {
         ];
         assert!(!tokens_cover_any_bucket_objects(&four_wildcards));
         assert!(tokens_cover_bucket_objects(&four_wildcards, "bucket"));
+    }
+
+    #[tokio::test]
+    async fn express_arns_do_not_cover_or_overlap_ordinary_s3_probes() {
+        let resource = Resource::S3Express("arn:aws:s3express:us-east-1:123456789012:bucket/*".to_owned());
+        let empty = HashMap::new();
+        for unresolved in [false, true] {
+            assert!(!object_policy_covers(&resource, None, "bucket", unresolved));
+            assert!(!object_policy_overlaps(&resource, None, "bucket", unresolved));
+            for covers in [false, true] {
+                assert!(!unknown_bucket_resource_matches(&resource, &empty, None, covers, unresolved).await);
+            }
+        }
     }
 }
