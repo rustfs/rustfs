@@ -34,7 +34,7 @@ class NightlyCandidateTests(unittest.TestCase):
         self.shims = self.root / "fake-tools.sh"
         self.shims.write_text(r'''aws() {
   printf '%s\n' "$*" >> "$FAKE_AWS_LOG"
-  if [[ "$1" == --version ]]; then printf 'aws-cli/1.44.79 fixture\n'; return; fi
+  if [[ "$1" == --version ]]; then printf 'aws-cli/1.46.3 fixture\n'; return; fi
   if [[ "$*" == *--generate-cli-skeleton* ]]; then
     if [[ "$FAKE_MODE" == broken-install || "$FAKE_MODE" =~ ^(old-cli|bootstrap-failure|install-failure)$ && ! -e "$FAKE_INSTALLED" ]]; then
       printf '{}\n'
@@ -87,7 +87,7 @@ python3() {
   mkdir -p "$3/bin"
   cat > "$3/bin/python" <<'SH'
 #!/usr/bin/env bash
-[[ "$*" == '-m pip install --disable-pip-version-check awscli==1.44.79' ]] || exit 51
+[[ "$*" == '-m pip install --disable-pip-version-check awscli==1.46.3' ]] || exit 51
 [[ "$FAKE_MODE" != install-failure ]] || exit 52
 : > "$FAKE_INSTALLED"
 SH

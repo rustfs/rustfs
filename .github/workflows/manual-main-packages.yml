@@ -68,7 +68,7 @@ jobs:
       # origin/main. A tag or other ref is fetched and pinned without
       # replacing this tree, because console resolution needs candidate.py.
       - name: Checkout repository
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
@@ -87,7 +87,7 @@ jobs:
             --version "$PACKAGE_VERSION" | tee -a "$GITHUB_OUTPUT"
 
       - name: Install stable Rust
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
 
@@ -144,7 +144,7 @@ jobs:
       matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
     steps:
       - name: Checkout the pinned source commit
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.source_sha }}
           fetch-depth: 0
@@ -155,7 +155,7 @@ jobs:
       # tagged script does not implement it, come from the prepare checkout.
       - name: Checkout packaging recipe
         if: ${{ needs.prepare.outputs.packaging == 'tool' || needs.prepare.outputs.confirm_from == 'tool' }}
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.tool_sha }}
           path: packaging-tools
@@ -315,7 +315,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y ruby ruby-dev build-essential rpm fakeroot cpio
-          sudo gem install fpm --version 1.17.0 --no-document
+          sudo gem install fpm --version 1.18.0 --no-document
 
       - name: Package zip, deb, and rpm
         shell: bash
@@ -460,7 +460,7 @@ jobs:
           exit 1
 
       - name: Upload packages
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages-${{ matrix.target_id }}-v${{ needs.prepare.outputs.version }}
           path: dist/*
