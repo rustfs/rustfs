@@ -57,6 +57,49 @@ fn decommission_start_resolves_the_entire_ordered_set_before_admission() {
 }
 
 #[test]
+#[serial_test::serial]
+fn directory_preflight_rejects_blocked_and_unverifiable_sources_without_claiming_the_request_id() {
+    use crate::admin::operation::test_support::TestRequest;
+    use crate::app::gating_test_env::{isolated_multi_pool_ecstore, run_large_stack_test};
+    use crate::storage::authorization::tests::fixture::server_context;
+    use crate::storage::storage_api::ecstore_config::com;
+
+    run_large_stack_test("decommission-directory-preflight", || async {
+        let (_dir, _paths, store) = isolated_multi_pool_ecstore().await;
+        let slot = server_context(store.clone());
+        let app = slot.installed_app_context().expect("installed context");
+        assert!(app.publish_action_credentials(rustfs_credentials::Credentials {
+            access_key: "decommission-fixture".into(),
+            secret_key: uuid::Uuid::new_v4().to_string(),
+            ..Default::default()
+        }));
+        let req = TestRequest::new(http::Method::POST, "/rustfs/admin/v5/decommissions")
+            .extension(slot)
+            .build();
+        // The source holding this record is occupied. A different source
+        // cannot be proved independent of the unreadable binding table.
+        com::save_config(store.pools[0].clone(), "s3express/state.json", b"invalid".to_vec())
+            .await
+            .expect("seed an unreadable directory snapshot");
+        for (index, expected) in [(0, S3ErrorCode::OperationAborted), (1, S3ErrorCode::ServiceUnavailable)] {
+            let id = uuid::Uuid::new_v4().to_string();
+            let sources = [index];
+            let request = || {
+                Request::for_owner(&req, "CreateDecommission", Some(&id), &sources, || Ok([1; 32]))
+                    .expect("build decommission receipt key")
+            };
+            for _ in 0..2 {
+                let Err(error) = admit(&store, request(), Some(&sources)).await else {
+                    panic!("unsafe directory source admitted");
+                };
+                assert_eq!(error.code(), &expected);
+                assert!(request().lookup(&store).await.expect("check request ID").is_none());
+            }
+        }
+    });
+}
+
+#[test]
 fn decommission_stop_and_clear_require_an_unambiguous_generation_in_the_right_state() {
     let cancel = Change::Cancel {
         name: task(),

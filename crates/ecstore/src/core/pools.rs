@@ -49,7 +49,7 @@ use crate::data_movement::backpressure::{self, DataMovementOperation};
 use crate::data_usage::{DATA_USAGE_CACHE_NAME, DATA_USAGE_ROOT, load_data_usage_cache};
 use crate::disk::error::DiskError;
 use crate::disk::{BUCKET_META_PREFIX, DiskAPI, RUSTFS_META_BUCKET};
-use crate::error::{Error, Result};
+use crate::error::{DirectoryDecommissionConflict, Error, Result};
 use crate::error::{
     StorageError, is_err_bucket_exists, is_err_bucket_not_found, is_err_data_movement_overwrite, is_err_invalid_upload_id,
     is_err_object_not_found, is_err_operation_canceled, is_err_version_not_found,
@@ -795,7 +795,10 @@ async fn ensure_directory_pool_drained(pool: &Sets) -> Result<()> {
                     Ok(entries) if !entries.is_empty() => {
                         return Err(Error::other_with_context(
                             "Cannot decommission a pool with S3 Express state or data. AZ-preserving migration is required",
-                            format!("pool {}, set {}, prefix {prefix}", pool.pool_idx, set.set_index),
+                            DirectoryDecommissionConflict(format!(
+                                "pool {}, set {}, prefix {prefix}",
+                                pool.pool_idx, set.set_index
+                            )),
                         ));
                     }
                     Ok(_) | Err(DiskError::FileNotFound) => {}
@@ -858,15 +861,23 @@ async fn ensure_directory_decommission_safe(store: &ECStore, idx: usize) -> Resu
         };
         let state: DirectoryRetirementSnapshot = serde_json::from_slice(&bytes)
             .map_err(|_| Error::other("Cannot decode S3 Express pool bindings during decommission"))?;
+        let reason = "Cannot decommission a pool while S3 Express directory bindings are active or unresolved";
+        let mut unresolved = None;
         for bucket in state.buckets.values() {
             for id in std::iter::once(&bucket.primary_pool_uuid).chain(&bucket.allowed_pool_uuids) {
-                if state.pool_identities.get(id).is_none_or(|pool| pool.member_digest == digest) {
-                    return Err(Error::other_with_context(
-                        "Cannot decommission a pool while S3 Express directory bindings are active or unresolved",
-                        format!("pool {idx}, binding {id} in pool {other_idx}"),
-                    ));
+                // A confirmed binding takes precedence regardless of bucket iteration order.
+                match state.pool_identities.get(id) {
+                    Some(pool) if pool.member_digest == digest => {
+                        let detail = format!("pool {idx}, binding {id} in pool {other_idx}");
+                        return Err(Error::other_with_context(reason, DirectoryDecommissionConflict(detail)));
+                    }
+                    Some(pool) if !pool.member_digest.is_empty() => {}
+                    _ => unresolved = Some(id),
                 }
             }
+        }
+        if let Some(id) = unresolved {
+            return Err(Error::other_with_context(reason, format!("pool {idx}, binding {id} in pool {other_idx}")));
         }
     }
     Ok(())
@@ -18992,6 +19003,16 @@ impl ECStore {
         self.submit_decommission(rx, indices, false).await.map(|_| ())
     }
 
+    /// Check the entire source set before reserving a durable request ID.
+    /// The movement gate still protects the final check at activation.
+    pub async fn preflight_directory_decommission(&self, indices: &[usize]) -> Result<()> {
+        for &idx in indices {
+            ensure_valid_decommission_pool_index(self.pools.len(), idx)?;
+            ensure_directory_decommission_safe(self, idx).await?;
+        }
+        Ok(())
+    }
+
     /// Activate a single batch and return its first source as committed, before
     /// background workers can advance it or a later start can replace it.
     ///
@@ -25061,6 +25082,7 @@ mod tests {
                 assert!(matches!(absent, Err(ref error) if is_err_object_not_found(error)));
             }
             let blocked = ensure_directory_pool_drained(pool).await.expect_err("unsafe source");
+            assert!(blocked.is_directory_decommission_conflict());
             assert!(blocked.to_string().contains("S3 Express"));
             let blocked = Box::pin(store.start_decommission(vec![idx]))
                 .await
@@ -25078,15 +25100,22 @@ mod tests {
         let (_dirs, store, _other) = Box::pin(crate::services::rebalance::test_two_pool_stores(None)).await;
         store.ensure_directory_write_capability().expect("local-only fixture");
         ensure_directory_decommission_safe(&store, 1).await.expect("no Express state");
-        let id = uuid::Uuid::new_v4();
-        for bound in [None, Some(1usize), Some(0)] {
-            let mut state = serde_json::json!({
-                "buckets": {"empty": {"primary_pool_uuid": id, "allowed_pool_uuids": [id]}}
+        let [other, source, missing, empty] = std::array::from_fn(|_| uuid::Uuid::new_v4());
+        for (primary, allowed) in [
+            (missing, missing),
+            (empty, empty),
+            (source, source),
+            (other, other),
+            (missing, source),
+        ] {
+            let state = serde_json::json!({
+                "buckets": {"empty": {"primary_pool_uuid": primary, "allowed_pool_uuids": [allowed]}},
+                "pool_identities": {
+                    (other.to_string()): {"member_digest": store.pools[0].directory_member_digest(store.id)},
+                    (source.to_string()): {"member_digest": store.pools[1].directory_member_digest(store.id)},
+                    (empty.to_string()): {"member_digest": ""}
+                }
             });
-            if let Some(idx) = bound {
-                let digest = store.pools[idx].directory_member_digest(store.id);
-                state["pool_identities"] = serde_json::json!({(id.to_string()): {"member_digest": digest}});
-            }
             store.pools[0]
                 .put_object(
                     RUSTFS_META_BUCKET,
@@ -25096,8 +25125,15 @@ mod tests {
                 )
                 .await
                 .expect("snapshot on pool zero");
-            let result = ensure_directory_decommission_safe(&store, 1).await;
-            assert_eq!(result.is_ok(), bound == Some(0), "bound={bound:?}, result={result:?}");
+            let result = store.preflight_directory_decommission(&[1]).await;
+            assert_eq!(
+                result.is_ok(),
+                primary == other,
+                "primary={primary}, allowed={allowed}, result={result:?}"
+            );
+            if let Err(error) = result {
+                assert_eq!(error.is_directory_decommission_conflict(), allowed == source);
+            }
         }
     }
 

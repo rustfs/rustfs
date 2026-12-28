@@ -74,6 +74,7 @@ fn unavailable() -> S3Error {
 fn native_error(error: StorageError) -> S3Error {
     match error {
         StorageError::PreconditionFailed => etag_mismatch(),
+        error if error.is_directory_decommission_conflict() => s3_error!(OperationAborted),
         StorageError::InvalidArgument(..)
         | StorageError::DecommissionAlreadyRunning
         | StorageError::RebalanceAlreadyRunning
@@ -81,6 +82,15 @@ fn native_error(error: StorageError) -> S3Error {
         | StorageError::DecommissionCapacityBlocked { .. } => s3_error!(OperationAborted),
         _ => unavailable(),
     }
+}
+
+async fn admit(store: &Arc<ECStore>, request: Request, new_sources: Option<&[usize]>) -> S3Result<Admission> {
+    // A pending receipt cannot be retried as a fresh mutation, even after
+    // the operator unblocks the source. Reject known blockers before claiming it.
+    if let Some(sources) = new_sources {
+        store.preflight_directory_decommission(sources).await.map_err(native_error)?;
+    }
+    request.begin(store).await
 }
 
 impl Start {
@@ -196,7 +206,8 @@ impl Change {
         } else {
             vec![self.target(&snapshot)?]
         };
-        let permit = match request.begin(store).await? {
+        let new_sources = (request_id.is_some() && matches!(self, Self::Start(_))).then_some(sources.as_slice());
+        let permit = match admit(store, request, new_sources).await? {
             Admission::Replay(value) => return Ok(value),
             Admission::Fresh(permit) => permit,
         };
