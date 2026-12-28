@@ -2262,7 +2262,10 @@ impl MrfRuntime {
                 response,
                 _permit,
             } => {
-                let _ = response.send(self.guarded_action(manager, *request).await);
+                let result = self.guarded_action(manager, *request).await;
+                self.publish_metrics();
+                let _ = response.send(result);
+                return;
             }
             MrfLifecycleCommand::Recheck {
                 responsibility_id,
@@ -2272,7 +2275,9 @@ impl MrfRuntime {
                 let result = self
                     .recheck_legacy_generation(manager, responsibility_id, expected_bucket_incarnation_id)
                     .await;
+                self.publish_metrics();
                 let _ = response.send(result);
+                return;
             }
             MrfLifecycleCommand::Refresh {
                 responsibility_id,
@@ -2282,11 +2287,15 @@ impl MrfRuntime {
                 let result = self
                     .refresh_legacy_generation(manager, responsibility_id, expected_bucket_incarnation_id)
                     .await;
+                self.publish_metrics();
                 let _ = response.send(result);
+                return;
             }
             MrfLifecycleCommand::AcceptUnverifiedRisk { request, response } => {
                 let result = self.accept_legacy_risk(manager, request).await;
+                self.publish_metrics();
                 let _ = response.send(result);
+                return;
             }
         }
         self.publish_metrics();
@@ -3944,8 +3953,8 @@ async fn complete_mrf_replay_retry(
                     retry.attempts = retry.attempts.saturating_add(1);
                     retry.next_retry = runtime.clock().now_instant()
                         + compute_mrf_replay_retry_backoff(retry.attempts, runtime.config.flush_interval);
-                    counter!("rustfs_heal_mrf_replay_retry_total", "result" => "failed").increment(1);
                     runtime.publish_metrics();
+                    counter!("rustfs_heal_mrf_replay_retry_total", "result" => "failed").increment(1);
                     return;
                 }
                 retry.requires_fence = false;
@@ -3975,7 +3984,6 @@ async fn complete_mrf_replay_retry(
             }
             let attempts = retry.attempts.saturating_add(1);
             *startup_retry = None;
-            counter!("rustfs_heal_mrf_replay_retry_total", "result" => "recovered").increment(1);
             tracing::info!(
                 target: "rustfs::heal::mrf",
                 event = EVENT_MRF_CHECKPOINT,
@@ -3988,6 +3996,7 @@ async fn complete_mrf_replay_retry(
             );
             runtime.dispatch(manager.as_ref()).await;
             runtime.publish_metrics();
+            counter!("rustfs_heal_mrf_replay_retry_total", "result" => "recovered").increment(1);
             return;
         }
         Ok(Err(err)) => err.to_string(),
@@ -3996,7 +4005,6 @@ async fn complete_mrf_replay_retry(
     retry.attempts = retry.attempts.saturating_add(1);
     retry.next_retry =
         runtime.clock().now_instant() + compute_mrf_replay_retry_backoff(retry.attempts, runtime.config.flush_interval);
-    counter!("rustfs_heal_mrf_replay_retry_total", "result" => "failed").increment(1);
     if retry.last_error != error {
         tracing::warn!(
             target: "rustfs::heal::mrf",
@@ -4010,6 +4018,7 @@ async fn complete_mrf_replay_retry(
         retry.last_error = error;
     }
     runtime.publish_metrics();
+    counter!("rustfs_heal_mrf_replay_retry_total", "result" => "failed").increment(1);
 }
 
 /// Replay the journal, then keep draining the channel into the heal manager
