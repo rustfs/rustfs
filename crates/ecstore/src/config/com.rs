@@ -3862,6 +3862,7 @@ mod tests {
                 restore_ongoing: false,
                 restore_expires: None,
                 user_tags: Arc::new(String::new()),
+                explicit_tag_clear: false,
                 parts: Arc::new(Vec::new()),
                 is_latest: true,
                 content_type: Some("application/json".to_string()),

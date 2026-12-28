@@ -2238,6 +2238,8 @@ pub struct ObjectInfo {
     pub restore_ongoing: bool,
     pub restore_expires: Option<OffsetDateTime>,
     pub user_tags: Arc<String>,
+    /// A legacy DELETE stores an empty tag field. An untouched object has none.
+    pub explicit_tag_clear: bool,
     pub parts: Arc<Vec<ObjectPartInfo>>,
     pub is_latest: bool,
     pub content_type: Option<String>,
@@ -2293,6 +2295,7 @@ impl Default for ObjectInfo {
             restore_ongoing: false,
             restore_expires: None,
             user_tags: empty_user_tags(),
+            explicit_tag_clear: false,
             parts: empty_parts(),
             is_latest: false,
             content_type: None,
@@ -2340,6 +2343,7 @@ impl Clone for ObjectInfo {
             restore_ongoing: self.restore_ongoing,
             restore_expires: self.restore_expires,
             user_tags: self.user_tags.clone(),
+            explicit_tag_clear: self.explicit_tag_clear,
             parts: self.parts.clone(),
             is_latest: self.is_latest,
             content_type: self.content_type.clone(),
@@ -2744,9 +2748,14 @@ impl ObjectInfo {
             .or_else(|| self.data_dir.filter(|id| !id.is_nil()))
     }
 
+    /// Reconstruct the stored tag field when retaining the same object identity.
+    pub(crate) fn persisted_user_tags(&self) -> Option<&str> {
+        (self.explicit_tag_clear || !self.user_tags.is_empty()).then_some(self.user_tags.as_str())
+    }
+
     /// Revision of the exact tag set within one bucket incarnation and object version.
-    /// Older objects have no marker until their first tag edit. Conflicting aliases
-    /// or a malformed marker must never be mistaken for an older object.
+    /// An initial S3 tag assignment uses the legacy layout. Conflicting aliases
+    /// or a malformed marker must never be mistaken for an unmarked object.
     pub fn tag_revision(&self, incarnation: Uuid) -> Option<[u8; 32]> {
         if incarnation.is_nil() || self.delete_marker {
             return None;
@@ -2764,6 +2773,12 @@ impl ObjectInfo {
         hash.update(body.as_bytes());
         hash.update(self.version_id.unwrap_or_default().as_bytes());
         hash.update(generation.as_bytes());
+        if generation.is_nil() {
+            // Older writers can clear tags by DELETE (empty field) or by
+            // self-copy (absent field and a new modification time).
+            hash.update([u8::from(self.explicit_tag_clear)]);
+            hash.update(self.mod_time.map_or(0, |time| time.unix_timestamp_nanos()).to_be_bytes());
+        }
         hash.update(self.user_tags.as_bytes());
         Some(hash.finalize().into())
     }
@@ -2853,10 +2868,9 @@ impl ObjectInfo {
         };
 
         // tags
-        let user_tags: Arc<String> = metadata
-            .remove(AMZ_OBJECT_TAGGING)
-            .map(Arc::new)
-            .unwrap_or_else(empty_user_tags);
+        let tags = metadata.remove(AMZ_OBJECT_TAGGING);
+        let explicit_tag_clear = tags.as_ref().is_some_and(String::is_empty);
+        let user_tags = tags.map(Arc::new).unwrap_or_else(empty_user_tags);
 
         // Parse expires from metadata (HTTP date format RFC 7231 or ISO 8601)
         let expires = metadata.remove("expires").and_then(|s| {
@@ -2953,6 +2967,7 @@ impl ObjectInfo {
             parts,
             is_latest: fi.is_latest,
             user_tags,
+            explicit_tag_clear,
             content_type,
             content_encoding,
             expires,
@@ -3629,6 +3644,27 @@ mod tests {
             assert!(independent.source_reads.try_acquire().is_ok());
             assert!(independent.journal_publications.try_acquire().is_ok());
         }
+    }
+
+    #[test]
+    fn legacy_tag_removals_do_not_restore_the_untagged_deletion_revision() {
+        let incarnation = Uuid::new_v4();
+        let mut fi = FileInfo {
+            data_dir: Some(Uuid::new_v4()),
+            mod_time: Some(OffsetDateTime::UNIX_EPOCH),
+            ..Default::default()
+        };
+        let revision = |fi: &FileInfo| {
+            let info = ObjectInfo::from_file_info(fi, "bucket", "object", false);
+            assert!(info.user_tags.is_empty());
+            info.deletion_revision(incarnation).unwrap()
+        };
+        let original = revision(&fi);
+        fi.metadata.insert(AMZ_OBJECT_TAGGING.to_owned(), String::new());
+        assert_ne!(revision(&fi), original);
+        fi.metadata.remove(AMZ_OBJECT_TAGGING);
+        fi.mod_time = Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1));
+        assert_ne!(revision(&fi), original);
     }
 
     #[test]

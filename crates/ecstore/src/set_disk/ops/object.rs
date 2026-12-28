@@ -5177,6 +5177,12 @@ pub(in crate::set_disk) fn merge_replication_metadata_lww(
     changed
 }
 
+fn rotate_tag_revision(metadata: &mut HashMap<String, String>) {
+    let suffix = crate::object_api::TAG_REVISION_SUFFIX;
+    rustfs_utils::http::remove_str(metadata, suffix);
+    insert_str(metadata, suffix, Uuid::new_v4().to_string());
+}
+
 /// Applies only the LWW-judged replication metadata categories (tags, Object
 /// Lock retention, Object Lock legal hold) from `inbound` onto a WORM-locked
 /// existing version's `FileInfo::metadata`.
@@ -5247,6 +5253,11 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
             target.retain(|key, _| !is_category_value_key(key));
             for (key, value) in next_values {
                 target.insert(key.to_owned(), value.to_owned());
+            }
+            // Only a committing replica write owns a new revision. Repair
+            // projections must produce identical metadata on every disk.
+            if timestamp_suffix == SUFFIX_TAGGING_TIMESTAMP && opts.replication_request {
+                rotate_tag_revision(target);
             }
             changed = true;
         }
@@ -11334,14 +11345,29 @@ impl SetDisks {
                 return Err(Error::PreconditionFailed);
             }
         }
-        if let Some(repair) = &opts.replica_tag_repair {
+        let rotate_revision = if let Some(repair) = &opts.replica_tag_repair {
             if !apply_replica_tag_repair(&mut fi, tags, opts, repair)? {
                 ensure_lock_held()?;
                 return Ok(ObjectInfo::from_file_info(&fi, bucket, object, opts.versioned || opts.version_suspended));
             }
+            true
         } else {
             let replica_edit =
                 !opts.replication_request && object_replication_status(&fi, &fi.metadata) == ReplicationStatusType::Replica;
+            // The first S3 tag assignment already changes the revision through
+            // the tag bytes. Keep its legacy layout. An explicit empty tag set
+            // is a prior edit, as is either spelling of a generation marker.
+            let first_assignment = !tags.is_empty()
+                && opts.expected_tag_revision.is_none()
+                && !opts.replication_request
+                && !replica_edit
+                && opts.eval_metadata.is_none()
+                && !fi.metadata.keys().any(|key| key.eq_ignore_ascii_case(AMZ_OBJECT_TAGGING))
+                && !contains_key_str(&fi.metadata, crate::object_api::TAG_REVISION_SUFFIX)
+                && !contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_TAGGING_TIMESTAMP)
+                && !self.ctx.lock_manager().is_disabled()
+                && (!opts.no_lock
+                    || WriteCommitContext::from_options(opts, bucket, object, false).is_ok_and(|ctx| ctx.has_borrowed_owner()));
             fi.metadata.insert(AMZ_OBJECT_TAGGING.to_owned(), tags.to_owned());
             if let Some(eval_metadata) = &opts.eval_metadata
                 && merge_evaluated_metadata(&mut fi.metadata, eval_metadata)?
@@ -11356,10 +11382,12 @@ impl SetDisks {
                     .map_err(Error::other)?;
                 insert_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_TAGGING_TIMESTAMP, timestamp);
             }
+            !first_assignment
+        };
+        if rotate_revision {
+            // Identical PUT and repeated DELETE requests invalidate stale edits.
+            rotate_tag_revision(&mut fi.metadata);
         }
-        // Rotate the revision even for identical PUT requests and repeated DELETE
-        // requests. Replication clocks cannot distinguish all local tag edits.
-        insert_str(&mut fi.metadata, crate::object_api::TAG_REVISION_SUFFIX, Uuid::new_v4().to_string());
         fi.acknowledge_data_movement();
 
         #[cfg(test)]
@@ -13366,10 +13394,10 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         }
         // ObjectInfo externalizes these fields; copy callers supply the effective
         // values, including empty tags/absent expiry for explicit replacement.
-        if !src_info.user_tags.is_empty() {
+        if let Some(tags) = src_info.persisted_user_tags() {
             replacement_metadata
                 .entry(rustfs_utils::http::headers::AMZ_OBJECT_TAGGING.to_string())
-                .or_insert_with(|| (*src_info.user_tags).clone());
+                .or_insert_with(|| tags.to_owned());
         }
         if let Some(expires) = src_info.expires
             && !replacement_metadata.contains_key("expires")
@@ -13387,6 +13415,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // receiver clock the copy handler stamped.
         if let Some(ReplicationCopyUpdate::Unlocked(existing)) = &replication_update {
             merge_replication_metadata_lww(&mut replacement_metadata, Some(existing.as_ref()), dst_opts);
+        }
+        // An in-place COPY can clear tags while retaining both the version and
+        // the data directory. It must not revive the original empty revision.
+        if !src_info.version_only
+            && !matches!(replication_update, Some(ReplicationCopyUpdate::Locked(_)))
+            && fi.metadata.get(AMZ_OBJECT_TAGGING) != replacement_metadata.get(AMZ_OBJECT_TAGGING)
+        {
+            rotate_tag_revision(&mut replacement_metadata);
         }
         fi.metadata = replacement_metadata.clone();
 
@@ -18514,6 +18550,7 @@ mod replication_lww_tests {
         assert_eq!(tagged.mod_time, original.mod_time);
         assert_eq!(tagged.checksum, original.checksum);
         assert_eq!(tagged.user_tags.as_str(), "owner=source");
+        assert!(contains_key_str(&tagged.user_defined, crate::object_api::TAG_REVISION_SUFFIX));
         for key in [
             metadata_keys::OBJECT_LOCK_LEGAL_HOLD,
             metadata_keys::OBJECT_LOCK_MODE,
@@ -19424,7 +19461,9 @@ mod replication_lww_tests {
         assert!(apply_replication_lww_categories_to_locked_metadata(&mut target, &inbound, &opts));
         assert!(!target.contains_key(AMZ_OBJECT_TAGGING));
         assert_eq!(get_str(&target, SUFFIX_TAGGING_TIMESTAMP).as_deref(), Some(T_NEW));
+        let revision = get_str(&target, crate::object_api::TAG_REVISION_SUFFIX).unwrap();
         assert!(!apply_replication_lww_categories_to_locked_metadata(&mut target, &inbound, &opts));
+        assert_eq!(get_str(&target, crate::object_api::TAG_REVISION_SUFFIX), Some(revision));
     }
 
     #[tokio::test]
@@ -23618,9 +23657,11 @@ mod metadata_mutation_generation_tests {
         let old_time = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
         let latest_time = old_time + time::Duration::days(1);
         let expires = latest_time + time::Duration::days(365);
-        for deleted in [false, true] {
-            let object = if deleted { "deleted" } else { "live" };
-            let tags = "classification=secret&owner=alice";
+        for (object, deleted, tags) in [
+            ("live", false, "classification=secret&owner=alice"),
+            ("deleted", true, "classification=secret&owner=alice"),
+            ("cleared", false, ""),
+        ] {
             let old = set
                 .put_object(
                     bucket,
@@ -23686,6 +23727,8 @@ mod metadata_mutation_generation_tests {
                 ..opts.clone()
             };
             let mut source = set.get_object_info(bucket, object, &opts).await.expect("read old metadata");
+            let incarnation = Uuid::new_v4();
+            let revision = source.tag_revision(incarnation).unwrap();
             assert_eq!(source.user_tags.as_str(), tags);
             assert_eq!(source.expires, Some(expires));
             assert!(!source.user_defined.contains_key(AMZ_OBJECT_TAGGING));
@@ -23701,6 +23744,7 @@ mod metadata_mutation_generation_tests {
                 .await
                 .expect("read restored metadata");
             assert_eq!(restored.user_tags.as_str(), tags);
+            assert_eq!(restored.tag_revision(incarnation), Some(revision));
             assert_eq!(restored.expires, Some(expires));
             assert_eq!(restored.mod_time, Some(old_time));
             for disk in &disks {
@@ -32970,6 +33014,65 @@ mod put_object_tags_early_stop_regression_tests {
     use crate::disk::ReadOptions;
 
     #[tokio::test]
+    async fn first_s3_tag_set_preserves_legacy_metadata_and_copy_clear_fences_stale_edits() {
+        let (_dir, disks, store) = hermetic_set_disks(4).await;
+        let bucket = "tag-revision-copy";
+        let key = "object";
+        for disk in &disks {
+            disk.make_volume(bucket).await.unwrap();
+        }
+        let opts = ObjectOptions::default();
+        let incarnation = Uuid::new_v4();
+        let mut reader = PutObjReader::from_vec(vec![1; 1024]);
+        store.put_object(bucket, key, &mut reader, &opts).await.unwrap();
+        let original = store.get_object_info(bucket, key, &opts).await.unwrap();
+        let revision = original.tag_revision(incarnation).unwrap();
+        let mut tagged = {
+            // Multi-pool writes arrive with the outer namespace lock held.
+            let lock = store.new_ns_lock(bucket, key).await.unwrap();
+            let guard = crate::object_api::WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
+                .await
+                .unwrap();
+            let mut borrowed = ObjectOptions::default();
+            borrowed.add_write_commit_guard(&guard);
+            store.put_object_tags(bucket, key, "a=1", &borrowed).await.unwrap()
+        };
+        assert_ne!(tagged.tag_revision(incarnation), Some(revision));
+        for disk in &disks {
+            let fi = disk.read_version("", bucket, key, "", &ReadOptions::default()).await.unwrap();
+            assert_eq!(fi.metadata.get(AMZ_OBJECT_TAGGING).map(String::as_str), Some("a=1"));
+            assert!(!contains_key_str(&fi.metadata, crate::object_api::TAG_REVISION_SUFFIX));
+        }
+
+        tagged.metadata_only = true;
+        tagged.user_tags = Arc::default();
+        let dst_opts = ObjectOptions {
+            mod_time: original.mod_time,
+            object_lock_config_snapshot: Some(Arc::new(ObjectLockConfigSnapshot::new(ObjectLockConfigState::ConfirmedAbsent))),
+            ..Default::default()
+        };
+        store
+            .copy_object(bucket, key, bucket, key, &mut tagged, &opts, &dst_opts)
+            .await
+            .unwrap();
+        let cleared = store.get_object_info(bucket, key, &opts).await.unwrap();
+        assert!(cleared.user_tags.is_empty());
+        assert_eq!(cleared.mod_time, original.mod_time);
+        assert_eq!(cleared.logical_body_revision(), original.logical_body_revision());
+        assert!(contains_key_str(&cleared.user_defined, crate::object_api::TAG_REVISION_SUFFIX));
+        assert_ne!(cleared.tag_revision(incarnation).unwrap(), revision);
+        let stale = ObjectOptions {
+            expected_tag_revision: Some(revision),
+            expected_bucket_incarnation_id: Some(incarnation),
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.put_object_tags(bucket, key, "a=stale", &stale).await,
+            Err(Error::PreconditionFailed)
+        ));
+    }
+
+    #[tokio::test]
     async fn conditional_object_tags_fence_equal_s3_put_delete_and_concurrent_edits() {
         let (_dir, disks, store) = hermetic_set_disks(4).await;
         let bucket = "object-tag-guard";
@@ -32988,7 +33091,9 @@ mod put_object_tags_early_stop_regression_tests {
             ..Default::default()
         };
         let first = store.put_object_tags(bucket, key, "a=1", &plain).await.unwrap();
+        assert!(!contains_key_str(&first.user_defined, crate::object_api::TAG_REVISION_SUFFIX));
         let second = store.put_object_tags(bucket, key, "a=1", &plain).await.unwrap();
+        assert!(contains_key_str(&second.user_defined, crate::object_api::TAG_REVISION_SUFFIX));
         assert_ne!(first.tag_revision(incarnation), second.tag_revision(incarnation));
         assert_ne!(first.tag_revision(incarnation), first.tag_revision(Uuid::new_v4()));
         assert!(matches!(
