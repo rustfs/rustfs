@@ -19,7 +19,7 @@ use super::{OpRow, Served, row};
 use crate::app::RequestEnvelope;
 use crate::app::bucket_usecase::{DefaultBucketUsecase, NotificationDestination};
 use crate::runtime_sources::AppContext;
-use crate::storage_api::server::http::access::authorize_bucket_request;
+use crate::storage_api::server::http::access::{REPLICA_REPAIR_DEPLOYMENT_HEADER, authorize_bucket_request};
 use futures::future::BoxFuture;
 use rustfs_gateway::{Req, Resp, dto, validate_versioning};
 use rustfs_gateway_types::persistence::{
@@ -56,14 +56,27 @@ impl Served for dto::GetBucketVersioning {
 
     fn execute(
         context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
+        envelope: RequestEnvelope,
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
-            DefaultBucketUsecase::with_context(context)
+            let deployment_id = if envelope.credentials().is_some()
+                && envelope
+                    .headers()
+                    .get(REPLICA_REPAIR_DEPLOYMENT_HEADER)
+                    .is_some_and(|value| value == "true")
+            {
+                context.as_ref().and_then(|context| context.deployment_id().get())
+            } else {
+                None
+            };
+            let mut response = DefaultBucketUsecase::with_context(context)
                 .execute_get_bucket_versioning(request.into_input())
-                .await
-                .map(super::resp::<Self>)
+                .await?;
+            if let Some(value) = deployment_id.and_then(|id| http::HeaderValue::from_str(&id).ok()) {
+                response.headers.insert(REPLICA_REPAIR_DEPLOYMENT_HEADER, value);
+            }
+            Ok(super::resp::<Self>(response))
         })
     }
 }

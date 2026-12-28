@@ -1212,9 +1212,11 @@ fn schedule_embedded_runtime_cleanup(cleanup: EmbeddedRuntimeCleanup) {
     runtime.spawn(run_embedded_shutdown_cleanup(cleanup));
 }
 
-pub(crate) fn signal_embedded_startup_shutdown(shutdown_handle: &ShutdownHandle, ctx: &CancellationToken) {
-    shutdown_handle.signal();
+pub(crate) fn signal_embedded_startup_shutdown(shutdown_handles: &[ShutdownHandle], ctx: &CancellationToken) {
     ctx.cancel();
+    for shutdown_handle in shutdown_handles {
+        shutdown_handle.signal();
+    }
 }
 
 async fn release_embedded_runtime_after_drain(
@@ -1254,7 +1256,7 @@ pub(crate) struct EmbeddedShutdownWorkers {
 pub(crate) fn run_embedded_server_drop_cleanup(
     runtime: &tokio::runtime::Handle,
     ctx: &CancellationToken,
-    shutdown_handle: &mut Option<ShutdownHandle>,
+    shutdown_handles: &mut Vec<ShutdownHandle>,
     temp_dir: &mut Option<PathBuf>,
     runtime_owner: Option<EmbeddedRuntimeOwner>,
     workers: EmbeddedShutdownWorkers,
@@ -1265,12 +1267,9 @@ pub(crate) fn run_embedded_server_drop_cleanup(
         #[cfg(feature = "swift")]
         swift_expiration_worker,
     } = workers;
-    ctx.cancel();
-    if let Some(shutdown_handle) = shutdown_handle.as_ref() {
-        shutdown_handle.signal();
-    }
+    signal_embedded_startup_shutdown(shutdown_handles, ctx);
 
-    let shutdown_handle = shutdown_handle.take();
+    let shutdown_handles = std::mem::take(shutdown_handles);
     let temp_dir = temp_dir.take();
     let process_cleanup = async move {
         #[cfg(feature = "swift")]
@@ -1279,15 +1278,15 @@ pub(crate) fn run_embedded_server_drop_cleanup(
         }
         release_embedded_runtime_after_drain(runtime_owner, table_rename_recovery, vector_maintenance).await;
     };
-    runtime.spawn(finish_embedded_server_cleanup(shutdown_handle, temp_dir, process_cleanup));
+    runtime.spawn(finish_embedded_server_cleanup(shutdown_handles, temp_dir, process_cleanup));
 }
 
-async fn finish_embedded_server_cleanup<F>(shutdown_handle: Option<ShutdownHandle>, temp_dir: Option<PathBuf>, process_cleanup: F)
+async fn finish_embedded_server_cleanup<F>(shutdown_handles: Vec<ShutdownHandle>, temp_dir: Option<PathBuf>, process_cleanup: F)
 where
     F: Future<Output = ()>,
 {
-    if let Some(shutdown_handle) = shutdown_handle {
-        shutdown_handle.shutdown().await;
+    for shutdown_handle in shutdown_handles {
+        shutdown_handle.wait().await;
     }
 
     process_cleanup.await;
@@ -1310,7 +1309,7 @@ where
 pub(crate) async fn run_embedded_server_shutdown(
     runtime: &tokio::runtime::Handle,
     ctx: &CancellationToken,
-    shutdown_handle: &mut Option<ShutdownHandle>,
+    shutdown_handles: &mut Vec<ShutdownHandle>,
     temp_dir: &mut Option<PathBuf>,
     runtime_owner: Option<EmbeddedRuntimeOwner>,
     workers: EmbeddedShutdownWorkers,
@@ -1330,18 +1329,14 @@ pub(crate) async fn run_embedded_server_shutdown(
         "Embedded server state changed"
     );
 
-    ctx.cancel();
+    signal_embedded_startup_shutdown(shutdown_handles, ctx);
     #[cfg(feature = "swift")]
     if let Some(handle) = swift_expiration_worker {
         rustfs_protocols::swift::expiration_worker::stop_global_expiration_worker(handle).await;
     }
 
-    if let Some(shutdown_handle) = shutdown_handle.as_ref() {
-        shutdown_handle.signal();
-    }
-
     let cleanup_task = runtime.spawn(finish_embedded_server_cleanup(
-        shutdown_handle.take(),
+        std::mem::take(shutdown_handles),
         temp_dir.take(),
         release_embedded_runtime_after_drain(runtime_owner, table_rename_recovery, vector_maintenance),
     ));
@@ -2091,7 +2086,7 @@ mod tests {
         let shutdown_handle = ShutdownHandle::new(shutdown_tx, shutdown_task);
         let cancel_token = CancellationToken::new();
 
-        signal_embedded_startup_shutdown(&shutdown_handle, &cancel_token);
+        signal_embedded_startup_shutdown(std::slice::from_ref(&shutdown_handle), &cancel_token);
 
         tokio::time::timeout(Duration::from_secs(1), shutdown_handle.wait())
             .await
@@ -2108,7 +2103,7 @@ mod tests {
             let _ = observed_tx.send(());
         });
         let shutdown_handle = ShutdownHandle::new(shutdown_tx, shutdown_task);
-        let mut shutdown_handle = Some(shutdown_handle);
+        let mut shutdown_handles = vec![shutdown_handle];
         let cancel_token = CancellationToken::new();
         let temp_dir = tempfile::tempdir().expect("temp dir should create");
         let temp_path = temp_dir.path().to_path_buf();
@@ -2124,7 +2119,7 @@ mod tests {
         run_embedded_server_drop_cleanup(
             &tokio::runtime::Handle::current(),
             &cancel_token,
-            &mut shutdown_handle,
+            &mut shutdown_handles,
             &mut owned_temp_path,
             None,
             super::EmbeddedShutdownWorkers {
@@ -2153,7 +2148,7 @@ mod tests {
         .await
         .expect("drop cleanup should remove the temporary directory");
         assert!(cancel_token.is_cancelled());
-        assert!(shutdown_handle.is_none());
+        assert!(shutdown_handles.is_empty());
         assert!(owned_temp_path.is_none());
         assert!(!temp_path.exists());
     }
@@ -2256,8 +2251,9 @@ mod tests {
         let (cleanup_entered_tx, mut cleanup_entered_rx) = tokio::sync::oneshot::channel();
         let (allow_cleanup_tx, allow_cleanup_rx) = tokio::sync::oneshot::channel();
 
+        shutdown_handle.signal();
         let cleanup_task = tokio::spawn(finish_embedded_server_cleanup(
-            Some(shutdown_handle),
+            vec![shutdown_handle],
             Some(temp_path.clone()),
             async move {
                 cleanup_entered_tx.send(()).expect("cleanup should be observed");

@@ -108,6 +108,16 @@ impl ReplicationMetadataStore {
         let resync_dir_path = Self::bucket_resync_dir_path(bucket);
         path_join_buf(&[&resync_dir_path, RESYNC_FILE_NAME])
     }
+
+    pub(crate) fn batch_result_path(bucket: &str, reset_id: &str, before: Option<time::OffsetDateTime>) -> Option<String> {
+        let id = uuid::Uuid::parse_str(reset_id.strip_prefix("batch-")?).ok()?;
+        let cutoff = before?.unix_timestamp_nanos();
+        Some(path_join_buf(&[
+            &Self::bucket_resync_dir_path(bucket),
+            "jobs",
+            &format!("{id}-{cutoff}.bin"),
+        ]))
+    }
 }
 
 #[cfg(test)]

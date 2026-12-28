@@ -38,7 +38,7 @@ use crate::admin::runtime_sources::{
     current_notification_system_for_context, object_store_from_envelope,
 };
 use crate::admin::storage_api::bucket::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG;
-use crate::admin::storage_api::bucket::metadata_sys;
+use crate::admin::storage_api::bucket::metadata_sys::{self, BucketSettingsSnapshot};
 use crate::admin::storage_api::contract::bucket::{BucketOperations as _, BucketOptions};
 use crate::admin::storage_api::error::StorageError;
 use crate::admin::storage_api::s3::{S3Error, S3ErrorCode, S3Result, error as admin_s3_error};
@@ -75,6 +75,13 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tracing::{info, warn};
+use uuid::Uuid;
+
+mod changes_v5;
+
+pub(super) use changes_v5::{
+    ResetBucketMigrationV5Handler, StartBucketBackfillV5Handler, UpdateBucketMigrationV5Handler, get, list_ids, visible,
+};
 
 const LOG_COMPONENT_ADMIN: &str = "admin";
 const LOG_SUBSYSTEM_ON_DEMAND_MIGRATION: &str = "bucket_on_demand_migration";
@@ -391,15 +398,14 @@ fn bucket_from_params(params: &Params<'_, '_>) -> S3Result<String> {
     Ok(bucket)
 }
 
+fn authorize_migration<'a>(req: &'a AdminRequest, action: AdminAction, bucket: &'a str) -> BoxFuture<'a, S3Result<Credentials>> {
+    authorize_admin_envelope_with_scope(req.envelope(), vec![Action::AdminAction(action)], AdminResourceScope::bucket(bucket))
+}
+
 /// Authorize with `action` scoped to `bucket` and confirm the bucket exists (404 otherwise).
 fn authorize_for_bucket<'a>(req: &'a AdminRequest, action: AdminAction, bucket: &'a str) -> BoxFuture<'a, S3Result<Credentials>> {
     Box::pin(async move {
-        let cred = authorize_admin_envelope_with_scope(
-            req.envelope(),
-            vec![Action::AdminAction(action)],
-            AdminResourceScope::bucket(bucket),
-        )
-        .await?;
+        let cred = authorize_migration(req, action, bucket).await?;
 
         let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(admin_s3_error(S3ErrorCode::InternalError, "object store is not initialized"));
@@ -966,6 +972,241 @@ impl Operation for GetBucketOnDemandMigrationBackfillHandler {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum BucketMigrationRead {
+    Config,
+    Status,
+    Backfill,
+}
+
+pub(super) struct CancelBucketBackfillV5Handler;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CancelBucketBackfillRequest {
+    run_id: Uuid,
+    #[serde(default, deserialize_with = "super::bucket_settings_v5::present_value")]
+    request_id: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl Operation for CancelBucketBackfillV5Handler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        use super::mutation_receipt_v5::{Admission, Request};
+        use crate::on_demand_migration::host::OdmStorageError;
+        use rustfs_s3_types::s3_error;
+
+        let bucket = bucket_from_params(&params)?;
+        let credential = authorize_migration(&req, AdminAction::SetBucketOnDemandMigrationAction, &bucket).await?;
+        let CancelBucketBackfillRequest { run_id, request_id } = super::admin_v5::read_json_body(&mut req).await?;
+        if run_id.is_nil() {
+            return Err(s3_error!(InvalidArgument, "runId must identify a backfill run"));
+        }
+        let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let snapshot = BucketSettingsSnapshot::read(store.clone(), &bucket)
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable))?;
+        let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
+        let target = (&bucket, row.bucket_incarnation_id, run_id);
+        let receipt = Request::for_owner(&req, "CancelBucketBackfill", request_id.as_deref(), &target, || {
+            Ok(super::operation_claims_v5::credential_digest(&credential))
+        })?;
+        if let Some(job) = receipt.lookup(&store).await? {
+            return bucket_backfill_response(&bucket, row.bucket_incarnation_id, job);
+        }
+        let stale = || {
+            custom_error(
+                "BackfillRunChanged",
+                StatusCode::CONFLICT,
+                "The current backfill run has changed".to_string(),
+            )
+        };
+        let (_, updated_at) = row.on_demand_migration_config().ok_or_else(stale)?;
+        let runner = global_backfill_runner().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let permit = match receipt.begin(&store).await? {
+            Admission::Fresh(permit) => permit,
+            Admission::Replay(job) => return bucket_backfill_response(&bucket, row.bucket_incarnation_id, job),
+        };
+        let job = runner
+            .cancel_run(&bucket, row.bucket_incarnation_id, run_id, updated_at)
+            .await
+            .map_err(|err| match err {
+                BackfillError::Conflict(_)
+                | BackfillError::LeaseBusy(_)
+                | BackfillError::NotFound(_)
+                | BackfillError::Storage(OdmStorageError::BucketNotFound(_) | OdmStorageError::PreconditionFailed) => stale(),
+                _ => s3_error!(ServiceUnavailable),
+            })?;
+        let result = public_migration_backfill(&job)?;
+        permit.finish(&result).await?;
+        bucket_backfill_response(&bucket, row.bucket_incarnation_id, result)
+    }
+}
+
+fn bucket_backfill_response(bucket: &str, incarnation_id: Uuid, job: serde_json::Value) -> S3Result<AdminResponse> {
+    crate::admin::utils::owned_json_response(
+        StatusCode::OK,
+        &serde_json::json!({
+            "name": format!("buckets/{bucket}/backfill"),
+            "bucketIncarnationId": incarnation_id,
+            "job": job,
+        }),
+    )
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum MigrationStatusView {
+    #[default]
+    Basic,
+    Management,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MigrationStatusQuery {
+    #[serde(default)]
+    view: MigrationStatusView,
+}
+
+fn public_migration_config(config: &OnDemandMigrationConfig) -> S3Result<serde_json::Value> {
+    let mut config = config.redacted();
+    config.source.credentials = None;
+    config.source.gcs = None;
+    if let Some(azure) = config.source.azure.as_mut() {
+        azure.account_key = None;
+        azure.sas_token = None;
+    }
+    serde_json::to_value(config).map_err(|_| rustfs_s3_types::s3_error!(InternalError))
+}
+
+fn public_migration_backfill(job: &BackfillCheckpoint) -> S3Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "runId": job.job_id,
+        "state": job.state,
+        "prefix": job.prefix,
+        "dryRun": job.dry_run,
+        "listed": job.listed.to_string(),
+        "enqueued": job.enqueued.to_string(),
+        "pulled": job.pulled.to_string(),
+        "skippedExisting": job.skipped_existing.to_string(),
+        "failed": job.failed.to_string(),
+        "bytes": job.bytes.to_string(),
+        "startedAt": format_updated_at(job.started_at)?,
+        "updatedAt": format_updated_at(job.updated_at)?,
+        "lastError": job.last_error.as_ref().map(|error| -> S3Result<_> {
+            Ok(serde_json::json!({"class": error.class, "at": format_updated_at(error.at)?}))
+        }).transpose()?,
+    }))
+}
+
+fn public_migration_counters(counters: RuntimeCounters) -> serde_json::Value {
+    fn counts(values: BTreeMap<String, u64>) -> BTreeMap<String, String> {
+        values.into_iter().map(|(key, count)| (key, count.to_string())).collect()
+    }
+
+    let latency = counters.source_latency;
+    serde_json::json!({
+        "requestsTotal": counters.requests_total.into_iter().map(|(key, values)| (key, counts(values))).collect::<BTreeMap<_, _>>(),
+        "pulledBytesTotal": counters.pulled_bytes_total.to_string(),
+        "pulledObjectsTotal": counts(counters.pulled_objects_total),
+        "pullFailuresTotal": counts(counters.pull_failures_total),
+        "sourceLatency": {
+            "buckets": latency.buckets.into_iter().map(|bucket| serde_json::json!({
+                "leMs": bucket.le_ms.to_string(),
+                "count": bucket.count.to_string(),
+            })).collect::<Vec<_>>(),
+            "count": latency.count.to_string(),
+            "sumMs": latency.sum_ms.to_string(),
+        },
+    })
+}
+
+#[async_trait::async_trait]
+impl Operation for BucketMigrationRead {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        use crate::admin::utils::owned_json_response;
+        use rustfs_s3_types::s3_error;
+        use serde_json::json;
+
+        let query = req.uri().query();
+        let view = if matches!(self, Self::Status) {
+            super::pagination_v5::parse_query::<MigrationStatusQuery>(query)?.view
+        } else {
+            if query.is_some_and(|query| !query.is_empty()) {
+                return Err(s3_error!(InvalidArgument));
+            }
+            MigrationStatusView::Basic
+        };
+        let bucket = bucket_from_params(&params)?;
+        authorize_migration(&req, AdminAction::GetBucketOnDemandMigrationAction, &bucket).await?;
+        let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let snapshot = BucketSettingsSnapshot::read(store, &bucket)
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable, "bucket migration metadata unavailable"))?;
+        let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
+        let config = row
+            .on_demand_migration_config()
+            .map(|(bytes, updated_at)| {
+                OnDemandMigrationConfig::from_json(bytes)
+                    .map(|config| (config, updated_at))
+                    .map_err(|_| s3_error!(ServiceUnavailable, "bucket migration configuration unreadable"))
+            })
+            .transpose()?;
+        let config_ref = config.as_ref().map(|(config, updated_at)| (config, *updated_at));
+        let configuration = || changes_v5::current_configuration(row, config_ref.map(|(config, _)| config));
+        if matches!(self, Self::Config) {
+            return owned_json_response(StatusCode::OK, &configuration()?);
+        }
+
+        let backfill = if let (Some(runner), Some((_, updated_at))) = (global_backfill_runner(), config_ref) {
+            runner
+                .status(&bucket)
+                .await
+                .map_err(|err| backfill_error(&bucket, err))?
+                .filter(|job| job.config_updated_at == updated_at)
+        } else {
+            None
+        };
+        let status_etag = changes_v5::status_etag(row, backfill.as_ref(), module_enabled());
+        let backfill = backfill.as_ref().map(public_migration_backfill).transpose()?;
+        if matches!(self, Self::Backfill) {
+            let job = backfill.ok_or_else(|| s3_error!(NoSuchResource, "no backfill for the current migration configuration"))?;
+            return bucket_backfill_response(&bucket, row.bucket_incarnation_id, job);
+        }
+
+        let runtime = config_ref.and_then(|(config, _)| {
+            OnDemandMigrationSys::get()
+                .state(&bucket)
+                .and_then(|state| state.filter_incarnation(row.bucket_incarnation_id))
+                .filter(|state| state.config() == config)
+                .map(|state| state.snapshot())
+        });
+        let status = bucket_status(config_ref, runtime, module_enabled())?;
+        let mut response = json!({
+            "name": format!("buckets/{bucket}/migrationStatus"),
+            "etag":status_etag,
+            "bucketIncarnationId": row.bucket_incarnation_id,
+            "configured": status.configured,
+            "enabled": status.enabled,
+            "moduleEnabled": status.module_enabled,
+            "provider": status.provider,
+            "endpointHost": status.endpoint_host,
+            "breaker": status.breaker.map(|breaker| json!({"state": breaker.state, "openedAt": breaker.opened_at})),
+            "counters": status.counters.map(public_migration_counters),
+            "lastSourceError": status.last_source_error,
+            "inflightPulls": status.inflight_pulls.to_string(),
+            "queueDepth": status.queue_depth.to_string(),
+            "updatedAt": status.updated_at,
+            "backfill": backfill,
+        });
+        if matches!(view, MigrationStatusView::Management) {
+            response["migration"] = configuration()?;
+        }
+        owned_json_response(StatusCode::OK, &response)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -988,6 +1229,28 @@ mod tests {
     const STATUS_WITH_BACKFILL_FIXTURE: &str =
         include_str!("../../../../crates/madmin/fixtures/on_demand_migration/status_with_backfill.json");
     const BACKFILL_JOB_FIXTURE: &str = include_str!("../../../../crates/madmin/fixtures/on_demand_migration/backfill_job.json");
+
+    #[test]
+    fn v5_migration_reads_omit_credentials_and_checkpoint_resume_data() {
+        let config = OnDemandMigrationConfig::from_json(SET_REQUEST_FIXTURE.as_bytes()).unwrap();
+        assert!(config.source.credentials.is_some());
+        let public = public_migration_config(&config).unwrap();
+        assert!(public["source"]["credentials"].is_null());
+        assert_eq!(public["source"]["bucket"], config.source.bucket.as_str());
+
+        let mut fixture: serde_json::Value = serde_json::from_str(BACKFILL_JOB_FIXTURE).unwrap();
+        fixture["job"]["continuation_token"] = serde_json::json!("private-resume-token");
+        fixture["job"]["last_key"] = serde_json::json!("private-source-key");
+        fixture["job"]["bytes"] = serde_json::json!(u64::MAX);
+        let checkpoint = BackfillCheckpoint::from_json(&serde_json::to_vec(&fixture["job"]).unwrap()).unwrap();
+        let public = public_migration_backfill(&checkpoint).unwrap();
+        assert_eq!(public["bytes"], u64::MAX.to_string());
+        assert_eq!(public["runId"], checkpoint.job_id.to_string());
+        assert!(public.get("continuationToken").is_none());
+        assert!(public.get("lastKey").is_none());
+        assert!(!public.to_string().contains("private-"));
+    }
+
     const FIXTURE_UPDATED_AT: &str = "2026-09-02T10:00:00Z";
 
     fn fixture_config() -> OnDemandMigrationConfig {
@@ -1143,7 +1406,7 @@ mod tests {
         assert_eq!(config_endpoint_host(&config).as_deref(), Some("bucket.s3.example"));
     }
 
-    fn fixture_job() -> BackfillCheckpoint {
+    pub(super) fn fixture_job() -> BackfillCheckpoint {
         let value: serde_json::Value = serde_json::from_str(BACKFILL_JOB_FIXTURE.trim()).expect("fixture parses");
         BackfillCheckpoint::from_json(value["job"].to_string().as_bytes()).expect("fixture job decodes")
     }
@@ -1369,7 +1632,22 @@ mod tests {
         };
         let router = bucket_router();
         let params = router.at("/photos").expect("route matches").params;
-        let handlers: [(&dyn Operation, Method, &'static str); 4] = [
+        let handlers: [(&dyn Operation, Method, &'static str); 7] = [
+            (
+                &UpdateBucketMigrationV5Handler,
+                Method::PATCH,
+                "/rustfs/admin/v5/buckets/photos/migration?updateMask=enabled",
+            ),
+            (
+                &ResetBucketMigrationV5Handler,
+                Method::POST,
+                "/rustfs/admin/v5/buckets/photos/migration:reset",
+            ),
+            (
+                &StartBucketBackfillV5Handler,
+                Method::POST,
+                "/rustfs/admin/v5/buckets/photos/backfill:start",
+            ),
             (
                 &SetBucketOnDemandMigrationHandler {},
                 Method::PUT,
@@ -1913,6 +2191,41 @@ mod store_tests {
                     (SCOPED_READER_ACCESS_KEY, SCOPED_READER_SECRET_KEY),
                     (DENY_READER_ACCESS_KEY, DENY_READER_SECRET_KEY),
                 ] {
+                    let response = BucketMigrationRead::Config
+                        .call(
+                            admin_request(
+                                Method::GET,
+                                format!("/rustfs/admin/v5/buckets/{BUCKET}/migration"),
+                                Vec::new(),
+                                caller,
+                                secret,
+                            ),
+                            bucket_params(&router),
+                        )
+                        .await
+                        .expect("v5 must honor a grant on the selected bucket");
+                    assert_eq!(response.into_parts().0, StatusCode::OK);
+                    let cases: [(&dyn Operation, Method, &str); 7] = [
+                        (&BucketMigrationRead::Config, Method::GET, "migration"),
+                        (&BucketMigrationRead::Status, Method::GET, "migrationStatus"),
+                        (&BucketMigrationRead::Backfill, Method::GET, "backfill"),
+                        (&UpdateBucketMigrationV5Handler, Method::PATCH, "migration?updateMask=enabled"),
+                        (&ResetBucketMigrationV5Handler, Method::POST, "migration:reset"),
+                        (&StartBucketBackfillV5Handler, Method::POST, "backfill:start"),
+                        (&CancelBucketBackfillV5Handler, Method::POST, "backfill:cancel"),
+                    ];
+                    for (handler, method, suffix) in cases {
+                        let path = format!("/rustfs/admin/v5/buckets/victim-bucket/{suffix}");
+                        let err = handler
+                            .call(
+                                admin_request(method, path, Vec::new(), caller, secret),
+                                router.at("/victim-bucket").expect("victim route matches").params,
+                            )
+                            .await
+                            .expect_err("v5 must check the selected bucket before reading metadata or the body");
+                        assert_eq!(err.code(), &S3ErrorCode::AccessDenied, "{suffix}");
+                    }
+
                     let victim_params = router.at("/victim-bucket").expect("victim route matches").params;
                     let err = DeleteBucketOnDemandMigrationHandler {}
                         .call(
@@ -2024,6 +2337,7 @@ mod store_tests {
                 &'a self,
                 _bucket: &'a str,
                 _incarnation_id: uuid::Uuid,
+                _config_revision: Option<OffsetDateTime>,
             ) -> BoxFuture<'a, Result<Box<dyn FencedCheckpointAccess>, OdmStorageError>> {
                 Box::pin(async { Err(OdmStorageError::other("unused in status test")) })
             }

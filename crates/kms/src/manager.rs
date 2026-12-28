@@ -15,7 +15,7 @@
 //! KMS manager for handling key operations and backend coordination
 
 use crate::audit::{KmsAuditOperation, KmsAuditRecord, KmsAuditSink};
-use crate::backends::KmsBackend;
+use crate::backends::{KeyListAccess, KmsBackend};
 use crate::bucket_key::BucketKeyCache;
 use crate::cache::{KmsCache, KmsCacheStats};
 use crate::config::{ENV_KMS_ALLOW_IMMEDIATE_DELETION, ENV_KMS_ROTATION_MAX_AGE_SECS, ENV_KMS_ROTATION_MAX_WRAPS, KmsConfig};
@@ -25,8 +25,8 @@ use crate::types::{
     CancelKeyDeletionRequest, CancelKeyDeletionResponse, CreateKeyRequest, CreateKeyResponse,
     DEFAULT_PENDING_DELETION_WINDOW_DAYS, DecryptRequest, DecryptResponse, DeleteKeyRequest, DeleteKeyResponse,
     DescribeDataKeyWrappingRequest, DescribeDataKeyWrappingResponse, DescribeKeyRequest, DescribeKeyResponse, EncryptRequest,
-    EncryptResponse, GenerateDataKeyRequest, GenerateDataKeyResponse, KeyInfo, ListKeysRequest, ListKeysResponse,
-    MAX_PENDING_DELETION_WINDOW_DAYS, MIN_PENDING_DELETION_WINDOW_DAYS, OperationContext, RewrapDataKeyRequest,
+    EncryptResponse, GenerateDataKeyRequest, GenerateDataKeyResponse, KeyInfo, KeyStateEdit, ListKeysRequest, ListKeysResponse,
+    MAX_PENDING_DELETION_WINDOW_DAYS, MIN_PENDING_DELETION_WINDOW_DAYS, ObservedKey, OperationContext, RewrapDataKeyRequest,
     RewrapDataKeyResponse, RotationDueReason,
 };
 use jiff::ZonedDateTime;
@@ -184,6 +184,12 @@ impl KmsManager {
         self.default_key_id.as_ref()
     }
 
+    /// Keep the running backend, audit sink and caches pinned to this service.
+    pub(crate) fn with_default_key_id(mut self, key_id: String) -> Self {
+        self.default_key_id = Some(key_id);
+        self
+    }
+
     /// Emit an audit record for a completed management operation.
     ///
     /// Called after the operation resolved, so nothing here can change its
@@ -222,15 +228,24 @@ impl KmsManager {
         request: CreateKeyRequest,
         context: &OperationContext,
     ) -> Result<CreateKeyResponse> {
+        self.create_key_audited(request, context, false).await
+    }
+
+    pub(crate) async fn create_key_audited(
+        &self,
+        request: CreateKeyRequest,
+        context: &OperationContext,
+        require_unused_name: bool,
+    ) -> Result<CreateKeyResponse> {
         let started = Instant::now();
         let key_name = request.key_name.clone();
-        let result = self.create_key_inner(request).await;
+        let result = self.create_key_inner(request, require_unused_name).await;
         let key_id = result.as_ref().ok().map(|r| r.key_id.as_str()).or(key_name.as_deref());
         self.audit(KmsAuditOperation::CreateKey, context, key_id, started, &result);
         result
     }
 
-    async fn create_key_inner(&self, request: CreateKeyRequest) -> Result<CreateKeyResponse> {
+    async fn create_key_inner(&self, request: CreateKeyRequest, require_unused_name: bool) -> Result<CreateKeyResponse> {
         if request.key_name.as_deref() == Some(crate::probe::PROBE_KEY_ID) {
             return Err(KmsError::invalid_operation("the KMS probe key is reserved for internal health checks"));
         }
@@ -240,6 +255,15 @@ impl KmsManager {
         // a different backend-specific error.
         if request.key_name.as_deref().is_some_and(|name| name.trim().is_empty()) {
             return Err(KmsError::validation_error("key name must not be empty or whitespace"));
+        }
+        // Some backends recover a repeated create from identical metadata. A
+        // new administrative request must reject an existing name, even then.
+        if require_unused_name && let Some(name) = request.key_name.as_ref() {
+            match self.backend.describe_key(DescribeKeyRequest { key_id: name.clone() }).await {
+                Ok(_) => return Err(KmsError::key_already_exists(name)),
+                Err(KmsError::KeyNotFound { key_id }) if &key_id == name => {}
+                Err(error) => return Err(error),
+            }
         }
         let response = self.backend.create_key(request).await?;
 
@@ -314,6 +338,30 @@ impl KmsManager {
         result
     }
 
+    /// Read one generation and its public metadata together. Providers without
+    /// conditional rotation retain their original description cache behavior.
+    pub async fn observe_key_with_context(&self, key_id: &str, context: &OperationContext) -> Result<ObservedKey> {
+        let started = Instant::now();
+        let result = async {
+            if let Some(observed) = self.backend.rotation_target(key_id).await? {
+                return Ok(observed);
+            }
+            let metadata = self
+                .describe_key_inner(DescribeKeyRequest {
+                    key_id: key_id.to_owned(),
+                })
+                .await?
+                .key_metadata;
+            Ok(ObservedKey {
+                revision: metadata.revision()?,
+                metadata,
+            })
+        }
+        .await;
+        self.audit(KmsAuditOperation::DescribeKey, context, Some(key_id), started, &result);
+        result
+    }
+
     async fn describe_key_inner(&self, request: DescribeKeyRequest) -> Result<DescribeKeyResponse> {
         // Check cache first if enabled
         if self.enable_cache {
@@ -348,8 +396,18 @@ impl KmsManager {
 
     /// List keys on behalf of `context`'s principal
     pub async fn list_keys_with_context(&self, request: ListKeysRequest, context: &OperationContext) -> Result<ListKeysResponse> {
+        self.list_keys_with_access(request, context, None).await
+    }
+
+    /// List keys with the caller's per-key authorization and a single audit record.
+    pub async fn list_keys_with_access(
+        &self,
+        request: ListKeysRequest,
+        context: &OperationContext,
+        access: Option<&dyn KeyListAccess>,
+    ) -> Result<ListKeysResponse> {
         let started = Instant::now();
-        let mut result = self.backend.list_keys(request).await;
+        let mut result = self.backend.list_keys_with_access(request, access).await;
         if let Ok(response) = result.as_mut() {
             let rotates = self.backend.capabilities().rotate;
             let now = ZonedDateTime::now();
@@ -631,6 +689,97 @@ impl KmsManager {
         result
     }
 
+    pub(crate) fn supports_conditional_destruction(&self) -> bool {
+        self.allow_immediate_deletion && self.reference_checker.is_some() && self.local_backup_client().is_some()
+    }
+
+    /// The server opt-in and explicit confirmation are mandatory even when
+    /// the caller has already obtained a current pending-deletion revision.
+    pub(crate) async fn destroy_local_key(
+        &self,
+        key_id: &str,
+        expected: &[u8; 32],
+        confirmation: &str,
+        context: &OperationContext,
+    ) -> Result<Option<()>> {
+        let started = Instant::now();
+        let result = async {
+            if key_id == crate::probe::PROBE_KEY_ID || self.reference_checker.is_none() {
+                return Err(KmsError::invalid_operation("key destruction is unavailable"));
+            }
+            let client = self
+                .local_backup_client()
+                .ok_or_else(|| KmsError::unsupported_capability("non-local", "conditional key destruction"))?;
+            self.check_deletion_request(&DeleteKeyRequest {
+                key_id: key_id.to_owned(),
+                force_immediate: Some(true),
+                confirm_key_id: Some(confirmation.to_owned()),
+                ..Default::default()
+            })?;
+            let check = async {
+                tokio::time::timeout(Duration::from_secs(30), self.refuse_referenced_immediate_deletion(key_id))
+                    .await
+                    .map_err(|_| KmsError::backend_error("key references unavailable"))?
+            };
+            let result = client.destroy_if_current(key_id, expected, check).await;
+            // A failed directory sync may still have published a tombstone.
+            self.bucket_keys.invalidate();
+            self.invalidate_cached_metadata(key_id).await;
+            result
+        }
+        .await;
+        if matches!(result, Ok(None)) {
+            let conflict = Err::<(), _>(KmsError::invalid_operation("key metadata revision changed"));
+            self.audit(KmsAuditOperation::DeleteKey, context, Some(key_id), started, &conflict);
+        } else {
+            self.audit(KmsAuditOperation::DeleteKey, context, Some(key_id), started, &result);
+        }
+        result
+    }
+
+    /// Conditional state changes are supported only by a Local client. Keep
+    /// the same audit identity and cache invalidation as ordinary key control.
+    pub(crate) async fn update_local_key_state(
+        &self,
+        key_id: &str,
+        expected: &[u8; 32],
+        edit: KeyStateEdit,
+        context: &OperationContext,
+    ) -> Result<Option<crate::types::KeyMetadata>> {
+        let started = Instant::now();
+        let operation = edit.audit_operation();
+        let result = async {
+            if key_id == crate::probe::PROBE_KEY_ID && matches!(edit, KeyStateEdit::Disable | KeyStateEdit::ScheduleDeletion(_)) {
+                return Err(KmsError::invalid_operation("the KMS probe key is reserved for internal health checks"));
+            }
+            if let KeyStateEdit::ScheduleDeletion(days) = edit {
+                self.check_deletion_request(&DeleteKeyRequest {
+                    key_id: key_id.to_owned(),
+                    pending_window_in_days: Some(days),
+                    ..Default::default()
+                })?;
+            }
+            let client = self
+                .local_backup_client()
+                .ok_or_else(|| KmsError::unsupported_capability("non-local", "conditional key state changes"))?;
+            client.update_key_state(key_id, Some(expected), edit).await
+        }
+        .await;
+        if result.is_ok() {
+            if matches!(edit, KeyStateEdit::Disable | KeyStateEdit::ScheduleDeletion(_)) && matches!(result, Ok(Some(_))) {
+                self.bucket_keys.invalidate();
+            }
+            self.invalidate_cached_metadata(key_id).await;
+        }
+        if matches!(result, Ok(None)) {
+            let conflict = Err::<(), _>(KmsError::invalid_operation("key metadata revision changed"));
+            self.audit(operation, context, Some(key_id), started, &conflict);
+        } else {
+            self.audit(operation, context, Some(key_id), started, &result);
+        }
+        result
+    }
+
     /// Rotate a key to a new version
     ///
     /// Audited as an internal operation; callers serving an authenticated
@@ -648,6 +797,30 @@ impl KmsManager {
             self.invalidate_cached_metadata(key_id).await;
         }
         self.audit(KmsAuditOperation::RotateKey, context, Some(key_id), started, &result);
+        result
+    }
+
+    pub(crate) async fn rotate_if_current(
+        &self,
+        key_id: &str,
+        expected: &[u8; 32],
+        context: &OperationContext,
+    ) -> Result<Option<ObservedKey>> {
+        let started = Instant::now();
+        let result = if key_id == crate::probe::PROBE_KEY_ID {
+            Err(KmsError::invalid_operation("the KMS probe key is reserved for internal health checks"))
+        } else {
+            self.backend.rotate_if_current(key_id, expected).await
+        };
+        // A transport failure can hide a committed pointer switch.
+        self.bucket_keys.invalidate();
+        self.invalidate_cached_metadata(key_id).await;
+        if matches!(result, Ok(None)) {
+            let conflict = Err::<(), _>(KmsError::invalid_operation("key generation changed"));
+            self.audit(KmsAuditOperation::RotateKey, context, Some(key_id), started, &conflict);
+        } else {
+            self.audit(KmsAuditOperation::RotateKey, context, Some(key_id), started, &result);
+        }
         result
     }
 
@@ -674,7 +847,7 @@ impl KmsManager {
 
     /// Drop cached metadata after a state mutation so the next describe
     /// observes backend truth instead of the pre-mutation snapshot.
-    async fn invalidate_cached_metadata(&self, key_id: &str) {
+    pub(crate) async fn invalidate_cached_metadata(&self, key_id: &str) {
         if self.enable_cache {
             let mut cache = self.cache.write().await;
             cache.remove_key_metadata(key_id).await;
@@ -888,6 +1061,34 @@ mod tests {
             .with_source_ip("192.0.2.10".to_string())
             .with_user_agent("rustfs-admin/1".to_string())
             .with_context("requestID".to_string(), "req-42".to_string())
+    }
+
+    #[tokio::test]
+    async fn strict_named_create_does_not_adopt_an_existing_key_or_change_legacy_recovery() {
+        // This backend would accept returning an existing key as a create.
+        let (manager, sink) = scripted_manager(ScriptedBackend::succeeding());
+        let context = request_context();
+        let named = CreateKeyRequest {
+            key_name: Some(AUDITED_KEY_ID.to_owned()),
+            ..Default::default()
+        };
+        let strict = manager.create_key_audited(named.clone(), &context, true).await;
+        assert!(matches!(strict, Err(KmsError::KeyAlreadyExists { key_id }) if key_id == AUDITED_KEY_ID));
+        let records = sink.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].operation, KmsAuditOperation::CreateKey);
+        assert_eq!(records[0].outcome, KmsAuditOutcome::Failure);
+        assert_eq!(records[0].principal, context.principal);
+        let legacy = manager
+            .create_key_with_context(named, &context)
+            .await
+            .expect("preserve legacy recovery");
+        assert_eq!(legacy.key_id, AUDITED_KEY_ID);
+        let unnamed = manager
+            .create_key_audited(CreateKeyRequest::default(), &context, true)
+            .await
+            .expect("the backend assigns an unnamed ID");
+        assert_eq!(unnamed.key_id, "scripted-key");
     }
 
     /// Drive one management operation and return the single record it emitted.
@@ -1679,6 +1880,127 @@ mod tests {
         );
 
         assert_key_material_intact(&manager, &key_id, &probe).await;
+    }
+
+    #[tokio::test]
+    async fn checked_destroy_requires_pending_revision_confirmation_opt_in_and_live_references() {
+        let temp_dir = tempdir().expect("temp dir");
+        let manager = deletion_manager(&temp_dir, true)
+            .await
+            .with_deletion_reference_checker(Some(Arc::new(StaticReferences(Vec::new()))));
+        let ctx = OperationContext::internal();
+        let key = create_named_key(&manager, "conditional-destroy").await;
+        let active = manager.observe_key_with_context(&key, &ctx).await.expect("active").revision;
+        assert!(matches!(
+            manager.destroy_local_key(&key, &active, &key, &ctx).await,
+            Err(KmsError::InvalidOperation { .. })
+        ));
+        schedule_deletion(&manager, &key).await;
+        let pending = manager.observe_key_with_context(&key, &ctx).await.expect("pending").revision;
+        assert_ne!(active, pending);
+        assert!(
+            manager
+                .destroy_local_key(&key, &active, &key, &ctx)
+                .await
+                .expect("stale")
+                .is_none()
+        );
+        assert!(matches!(
+            manager.destroy_local_key(&key, &pending, "conditional-destroy ", &ctx).await,
+            Err(KmsError::InvalidOperation { .. })
+        ));
+        let missing_checker = manager.clone().with_deletion_reference_checker(None);
+        let mut closed = manager.clone();
+        closed.allow_immediate_deletion = false;
+        for blocked in [closed, missing_checker] {
+            assert!(!blocked.supports_conditional_destruction());
+            assert!(matches!(
+                blocked.destroy_local_key(&key, &pending, &key, &ctx).await,
+                Err(KmsError::InvalidOperation { .. })
+            ));
+        }
+        for blocked in [
+            manager.clone().with_default_key_id(key.clone()),
+            manager
+                .clone()
+                .with_deletion_reference_checker(Some(Arc::new(StaticReferences(vec!["bucket:managed".into()])))),
+        ] {
+            assert!(matches!(
+                blocked.destroy_local_key(&key, &pending, &key, &ctx).await,
+                Err(KmsError::KeyStillReferenced { .. })
+            ));
+        }
+        assert_eq!(
+            manager
+                .observe_key_with_context(&key, &ctx)
+                .await
+                .expect("still pending")
+                .revision,
+            pending
+        );
+        manager
+            .cancel_key_deletion(CancelKeyDeletionRequest { key_id: key.clone() })
+            .await
+            .expect("legacy cancellation");
+        assert!(
+            manager
+                .destroy_local_key(&key, &pending, &key, &ctx)
+                .await
+                .expect("cancelled generation")
+                .is_none()
+        );
+        assert_eq!(
+            manager
+                .observe_key_with_context(&key, &ctx)
+                .await
+                .expect("active")
+                .metadata
+                .key_state,
+            KeyState::Enabled
+        );
+    }
+
+    #[tokio::test]
+    async fn checked_destroy_removes_only_one_pending_generation_and_invalidates_cache() {
+        let temp_dir = tempdir().expect("temp dir");
+        let manager = deletion_manager(&temp_dir, true)
+            .await
+            .with_deletion_reference_checker(Some(Arc::new(StaticReferences(Vec::new()))));
+        assert!(manager.supports_conditional_destruction());
+        let ctx = OperationContext::internal();
+        let key = create_named_key(&manager, "single-pending-generation").await;
+        schedule_deletion(&manager, &key).await;
+        let pending = manager.observe_key_with_context(&key, &ctx).await.expect("pending").revision;
+        let first = manager.destroy_local_key(&key, &pending, &key, &ctx);
+        let second = manager.destroy_local_key(&key, &pending, &key, &ctx);
+        let (first, second) = tokio::join!(first, second);
+        assert!(matches!(
+            (first, second),
+            (Ok(Some(())), Err(KmsError::KeyNotFound { .. })) | (Err(KmsError::KeyNotFound { .. }), Ok(Some(())))
+        ));
+        assert!(matches!(
+            manager.observe_key_with_context(&key, &ctx).await,
+            Err(KmsError::KeyNotFound { .. })
+        ));
+        let replacement = create_named_key(&manager, &key).await;
+        assert_eq!(replacement, key);
+        schedule_deletion(&manager, &key).await;
+        assert!(
+            manager
+                .destroy_local_key(&key, &pending, &key, &ctx)
+                .await
+                .expect("old generation")
+                .is_none()
+        );
+        assert_eq!(
+            manager
+                .observe_key_with_context(&key, &ctx)
+                .await
+                .expect("replacement")
+                .metadata
+                .key_state,
+            KeyState::PendingDeletion
+        );
     }
 
     /// The refusal is the only thing the checker adds: a fully authorized

@@ -12425,7 +12425,7 @@ mod tests {
     async fn test_server_info() {
         let service = create_test_node_service();
 
-        let request = Request::new(ServerInfoRequest { metrics: false });
+        let request = Request::new(ServerInfoRequest::default());
 
         let response = service.server_info(request).await;
         assert!(response.is_ok());
@@ -12680,7 +12680,7 @@ mod tests {
     async fn test_server_info_round_trip() {
         let service = create_test_node_service();
         let response = service
-            .server_info(Request::new(ServerInfoRequest { metrics: false }))
+            .server_info(Request::new(ServerInfoRequest::default()))
             .await
             .unwrap()
             .into_inner();

@@ -36,7 +36,7 @@ use super::replication_queue_boundary::{
 use super::replication_resync_boundary::ResyncStatusType;
 use super::replication_resync_boundary::{
     BucketReplicationResyncStatus, RESYNC_FILE_MAX_BYTES, ResyncOpts, TargetReplicationResyncStatus, decode_mrf_file,
-    decode_resync_file, encode_mrf_file, should_auto_resume_resync,
+    decode_resync_file, encode_mrf_file, encode_resync_file, should_auto_resume_resync,
 };
 use super::replication_resyncer::{
     DeleteReplicationAttempt, ReplicationAttemptDisposition, ReplicationAttemptOrigin, ReplicationResyncer,
@@ -2638,6 +2638,28 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                         active_resync_id,
                     }));
                 }
+                // The admission lock keeps the previous terminal run stable until
+                // its result is durable, even if the successor is a legacy reset.
+                if let Some(path) =
+                    ReplicationMetadataStore::batch_result_path(&opts.bucket, &active.resync_id, active.resync_before_date)
+                {
+                    let result = batch_result(&opts.arn, active);
+                    let create = HTTPPreconditions {
+                        if_none_match: Some("*".into()),
+                        ..Default::default()
+                    };
+                    match ReplicationConfigStore::save_conditional(
+                        self.storage.clone(),
+                        &path,
+                        encode_resync_file(&result)?,
+                        create,
+                    )
+                    .await
+                    {
+                        Ok(()) | Err(EcstoreError::PreconditionFailed) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
             }
 
             let now = OffsetDateTime::now_utc();
@@ -2700,19 +2722,29 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
         bucket: &'a str,
         arn: &'a str,
     ) -> BoxFuture<'a, Result<Option<ResyncOpts>, EcstoreError>> {
+        self.cancel_target_resync(bucket, arn, None)
+    }
+
+    fn cancel_target_resync<'a>(
+        self: Arc<Self>,
+        bucket: &'a str,
+        arn: &'a str,
+        expected_run: Option<(ResyncOpts, OffsetDateTime)>,
+    ) -> BoxFuture<'a, Result<Option<ResyncOpts>, EcstoreError>> {
         Box::pin(async move {
             let bucket = bucket.to_string();
             let arn = arn.to_string();
-            tokio::spawn(async move { self.cancel_bucket_resync_for_removed_target_transaction(bucket, arn).await })
+            tokio::spawn(self.cancel_target_resync_transaction(bucket, arn, expected_run))
                 .await
                 .map_err(|error| EcstoreError::other(format!("replication resync cancellation task failed: {error}")))?
         })
     }
 
-    fn cancel_bucket_resync_for_removed_target_transaction(
+    fn cancel_target_resync_transaction(
         self: Arc<Self>,
         bucket: String,
         arn: String,
+        expected_run: Option<(ResyncOpts, OffsetDateTime)>,
     ) -> BoxFuture<'static, Result<Option<ResyncOpts>, EcstoreError>> {
         Box::pin(async move {
             let admission_lock_key = ReplicationMetadataStore::resync_admission_lock_key(&bucket);
@@ -2732,7 +2764,14 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                 let Some(intent) = persisted.targets_map.get_mut(&arn) else {
                     return Ok(false);
                 };
-                if !should_auto_resume_resync(intent.resync_status) {
+                if !should_auto_resume_resync(intent.resync_status)
+                    || expected_run.as_ref().is_some_and(|(opts, started)| {
+                        opts.resync_id.is_empty()
+                            || opts.resync_id != intent.resync_id
+                            || opts.resync_before != intent.resync_before_date
+                            || Some(*started) != intent.start_time
+                    })
+                {
                     return Ok(false);
                 }
                 let now = OffsetDateTime::now_utc();
@@ -2749,7 +2788,10 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
             })
             .await?;
 
-            // Converge only the removed target's cached entry: cached progress
+            if expected_run.is_some() && canceled.is_none() {
+                return Ok(None);
+            }
+            // Converge only the selected target's cached entry: cached progress
             // counters for this node's other running targets stay authoritative.
             {
                 let mut status_map = self.resyncer.status_map.write().await;
@@ -4091,6 +4133,16 @@ fn duration_millis_u64(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+// Retain counters and a failure indicator, never a raw object key or backend error.
+fn batch_result(arn: &str, previous: &TargetReplicationResyncStatus) -> BucketReplicationResyncStatus {
+    let mut history = BucketReplicationResyncStatus::new();
+    let mut result = previous.clone();
+    result.object.clear();
+    result.error = result.error.map(|_| "REPLICATION_FAILED".to_owned());
+    history.targets_map.insert(arn.to_owned(), result);
+    history
+}
+
 /// Load bucket resync metadata from disk
 fn load_bucket_resync_metadata<S: ReplicationObjectIO>(
     bucket: &str,
@@ -4143,6 +4195,17 @@ pub trait ReplicationPoolTrait: std::fmt::Debug {
     async fn get_bucket_resync_status(&self, bucket: &str) -> Result<BucketReplicationResyncStatus, EcstoreError>;
     async fn read_durable_bucket_resync_status(&self, bucket: &str) -> Result<BucketReplicationResyncStatus, EcstoreError>;
     async fn cancel_bucket_resync(&self, opts: ResyncOpts) -> Result<(), EcstoreError>;
+    /// Cancel only a matching, still active durable run. A different or terminal run is left untouched.
+    async fn cancel_bucket_resync_run(
+        self: Arc<Self>,
+        _opts: ResyncOpts,
+        _started: OffsetDateTime,
+    ) -> Result<bool, EcstoreError> {
+        Err(EcstoreError::other("conditional resync cancellation is unavailable"))
+    }
+    async fn read_batch_result(&self, _opts: &ResyncOpts) -> Result<BucketReplicationResyncStatus, EcstoreError> {
+        Err(EcstoreError::other("batch result storage is unavailable"))
+    }
     async fn cancel_bucket_resync_for_removed_target(
         self: Arc<Self>,
         bucket: &str,
@@ -4207,6 +4270,23 @@ impl<S: ReplicationStorage> ReplicationPoolTrait for ReplicationPool<S> {
 
     async fn cancel_bucket_resync(&self, opts: ResyncOpts) -> Result<(), EcstoreError> {
         self.cancel_bucket_resync(opts).await
+    }
+
+    async fn cancel_bucket_resync_run(self: Arc<Self>, opts: ResyncOpts, started: OffsetDateTime) -> Result<bool, EcstoreError> {
+        Ok(self
+            .cancel_target_resync(&opts.bucket, &opts.arn, Some((opts.clone(), started)))
+            .await?
+            .is_some())
+    }
+
+    async fn read_batch_result(&self, opts: &ResyncOpts) -> Result<BucketReplicationResyncStatus, EcstoreError> {
+        let path = ReplicationMetadataStore::batch_result_path(&opts.bucket, &opts.resync_id, opts.resync_before)
+            .ok_or_else(|| EcstoreError::other("invalid batch result identity"))?;
+        match ReplicationConfigStore::read_limited(self.storage.clone(), &path, RESYNC_FILE_MAX_BYTES).await {
+            Ok(bytes) => decode_resync_file(&bytes),
+            Err(EcstoreError::ConfigNotFound) => Ok(BucketReplicationResyncStatus::new()),
+            Err(error) => Err(error),
+        }
     }
 
     async fn cancel_bucket_resync_for_removed_target(
@@ -5732,6 +5812,7 @@ mod tests {
             arn: arn.clone(),
             reset_id: String::new(),
             site_peer_deployment_id: String::new(),
+            replica_repair_endpoint: None,
             secure: false,
             health_check_duration: Duration::from_secs(5),
             replicate_sync: false,
@@ -6676,6 +6757,113 @@ mod tests {
         assert_eq!(retried_status.start_time, first_status.start_time);
         assert_eq!(retried_status.resync_status, ResyncStatusType::ResyncPending);
         assert_eq!(pool.resyncer.cancel_tokens.read().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn batch_cancel_only_stops_the_matching_active_resync_run() {
+        let shared = empty_resync_shared_state();
+        let first = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("node-a", shared.clone()))).await;
+        let peer = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("node-b", shared))).await;
+        let bucket = "batch-conditional-cancel";
+        let arn = "arn:target";
+        // The wire format maps the Unix epoch to an absent cutoff. Use a
+        // real cutoff so dropping it actually changes the cancellation key.
+        let cutoff = Some(OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap());
+        let mut old = test_resync_opts(bucket, arn, "old");
+        old.resync_before = cutoff;
+        let mut next = test_resync_opts(bucket, arn, "next");
+        next.resync_before = cutoff;
+        assert!(first.clone().admit_bucket_resync(old.clone()).await.expect("admit old run"));
+        first
+            .resyncer
+            .mark_status(ResyncStatusType::ResyncCompleted, old.clone(), first.storage.clone())
+            .await
+            .expect("complete old run");
+        let completed = peer
+            .read_durable_bucket_resync_status(bucket)
+            .await
+            .expect("read completed run");
+        assert_eq!(completed.targets_map[arn].resync_status, ResyncStatusType::ResyncCompleted);
+        let started = completed.targets_map[arn].start_time.unwrap();
+        assert!(
+            !peer
+                .clone()
+                .cancel_bucket_resync_run(old.clone(), started)
+                .await
+                .expect("late cancel")
+        );
+        assert!(peer.clone().admit_bucket_resync(next.clone()).await.expect("admit next run"));
+        assert!(
+            !first
+                .clone()
+                .cancel_bucket_resync_run(old.clone(), started)
+                .await
+                .expect("stale cancel")
+        );
+        let active = first.read_durable_bucket_resync_status(bucket).await.expect("read successor");
+        assert_eq!(active.targets_map[arn].resync_id, "next");
+        assert_eq!(active.targets_map[arn].resync_before_date, cutoff);
+        assert_eq!(active.targets_map[arn].resync_status, ResyncStatusType::ResyncPending);
+        let successor = active.targets_map[arn].start_time.unwrap();
+        let mut mismatched = next.clone();
+        mismatched.resync_before = None;
+        assert!(!peer.clone().cancel_bucket_resync_run(mismatched, successor).await.unwrap());
+        assert!(
+            first
+                .clone()
+                .cancel_bucket_resync_run(next.clone(), successor)
+                .await
+                .expect("cancel successor")
+        );
+        assert!(
+            !peer
+                .clone()
+                .cancel_bucket_resync_run(next, successor)
+                .await
+                .expect("repeat cancel")
+        );
+        let canceled = peer
+            .read_durable_bucket_resync_status(bucket)
+            .await
+            .expect("read canceled run");
+        assert_eq!(canceled.targets_map[arn].resync_status, ResyncStatusType::ResyncCanceled);
+        // A legacy reset can reuse A's ID and cutoff after B. It must not
+        // become cancelable with the first A's receipt.
+        assert!(peer.clone().admit_bucket_resync(old.clone()).await.unwrap());
+        assert!(!first.clone().cancel_bucket_resync_run(old, started).await.unwrap());
+        let reused = peer.read_durable_bucket_resync_status(bucket).await.unwrap();
+        assert_eq!(reused.targets_map[arn].resync_status, ResyncStatusType::ResyncPending);
+        assert_ne!(reused.targets_map[arn].start_time, Some(started));
+    }
+
+    #[test]
+    fn batch_result_keeps_progress_without_recording_object_names_or_backend_errors() {
+        let run = format!("batch-{}", Uuid::new_v4());
+        let cutoff = OffsetDateTime::now_utc();
+        let target = TargetReplicationResyncStatus {
+            resync_id: run.clone(),
+            resync_before_date: Some(cutoff),
+            start_time: Some(cutoff),
+            bucket: "batch-source".into(),
+            object: "private-object".into(),
+            error: Some("private-backend".into()),
+            replicated_count: 17,
+            failed_count: 1,
+            resync_status: ResyncStatusType::ResyncFailed,
+            ..Default::default()
+        };
+        let bytes = encode_resync_file(&super::batch_result("arn:target", &target)).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("private-"));
+        let saved = decode_resync_file(&bytes).unwrap();
+        let archived = &saved.targets_map["arn:target"];
+        assert_eq!((archived.replicated_count, archived.failed_count), (17, 1));
+        assert_eq!(archived.resync_status, ResyncStatusType::ResyncFailed);
+        assert_eq!(archived.start_time, Some(cutoff));
+        assert_eq!(archived.resync_before_date, Some(cutoff));
+        let key = |id, date| super::ReplicationMetadataStore::batch_result_path("batch-source", id, date);
+        assert_ne!(key(&run, Some(cutoff)), key(&run, Some(OffsetDateTime::UNIX_EPOCH)));
+        assert!(key("batch-../../result", Some(cutoff)).is_none());
+        assert!(key(&run, None).is_none());
     }
 
     /// Removing a target on node A must cancel only A's intent. Node A's cached

@@ -24,7 +24,7 @@ use crate::config;
 use crate::server::gateway_stack::{GatewayAssembly, GatewayStack, keystone_provider_in_configuration};
 use crate::server::stack::{DispatchFuture, S3StackService};
 use crate::server::{
-    Http12ShutdownOutcome, ReadinessGateLayer, RemoteAddr, ShutdownHandle,
+    Http12ShutdownOutcome, ListenerRole, ReadinessGateLayer, RemoteAddr, ShutdownHandle,
     compress::{HttpCompressionConfig, PathCategoryInjectionLayer, ResponseCompressionLayer},
     hybrid::hybrid,
     layer::{
@@ -271,8 +271,8 @@ fn validated_domains(variable: &str, domains: &[String]) -> Result<LegacyRustfsV
     })
 }
 
-fn s3_host_domains(config: &config::Config) -> Result<Option<Vec<String>>> {
-    if config.server_domains.is_empty() || config.console_enable {
+fn s3_host_domains(config: &config::Config, role: ListenerRole) -> Result<Option<Vec<String>>> {
+    if config.server_domains.is_empty() || role == ListenerRole::Management {
         return Ok(None);
     }
 
@@ -280,8 +280,8 @@ fn s3_host_domains(config: &config::Config) -> Result<Option<Vec<String>>> {
     Ok(Some(hosts.domains().map(str::to_owned).collect()))
 }
 
-fn website_host_domains(config: &config::Config) -> Result<Option<Vec<String>>> {
-    if config.console_enable {
+fn website_host_domains(config: &config::Config, role: ListenerRole) -> Result<Option<Vec<String>>> {
+    if role == ListenerRole::Management {
         return Ok(None);
     }
     let raw = std::env::var("RUSTFS_WEBSITE_DOMAINS").unwrap_or_default();
@@ -361,6 +361,54 @@ struct HttpStatusClassMetrics {
     request_duration: metrics::Histogram,
     failures: metrics::Counter,
     response_body_size: metrics::Histogram,
+}
+
+impl ListenerRole {
+    fn metric_label(self) -> &'static str {
+        match self {
+            Self::Data => "s3",
+            Self::Management => "management",
+        }
+    }
+}
+
+/// One bounded set of handles per listener and route, never per URL or connection.
+pub(super) struct ListenerRoute {
+    name: &'static str,
+    handles: [std::sync::OnceLock<ListenerRouteMetrics>; 2],
+}
+
+struct ListenerRouteMetrics {
+    responses: [metrics::Counter; HTTP_STATUS_CLASS_LABELS.len()],
+    duration: metrics::Histogram,
+}
+
+impl ListenerRoute {
+    #[cfg(test)]
+    pub(super) fn label(&self) -> &'static str {
+        self.name
+    }
+
+    pub(super) const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            handles: [const { std::sync::OnceLock::new() }; 2],
+        }
+    }
+
+    pub(super) fn observe(&self, role: ListenerRole, status: Option<http::StatusCode>, elapsed: Duration) {
+        let handles = self.handles[role as usize].get_or_init(|| {
+            let listener = role.metric_label();
+            ListenerRouteMetrics {
+                responses: HTTP_STATUS_CLASS_LABELS.map(|class| {
+                    counter!("rustfs_listener_requests_total", "listener" => listener, "route" => self.name, LABEL_HTTP_STATUS_CLASS => class)
+                }),
+                duration: histogram!("rustfs_listener_request_duration_seconds", "listener" => listener, "route" => self.name),
+            }
+        });
+        handles.responses[status.map_or(HTTP_STATUS_UNKNOWN_INDEX, status_class_index)].increment(1);
+        handles.duration.record(elapsed.as_secs_f64());
+    }
 }
 
 impl HttpStatusClassMetrics {
@@ -728,7 +776,8 @@ fn record_response_body_stream_duration(stream_duration: Duration) {
     RESP_BODY_STREAM_DURATION_HISTOGRAM.record(stream_duration.as_secs_f64());
 }
 
-fn log_tls_handshake_failure(peer_addr: &str, kind: TlsHandshakeFailureKind, err: &dyn std::fmt::Display) {
+fn record_tls_handshake_failure(role: ListenerRole, peer_addr: &str, kind: TlsHandshakeFailureKind, err: &dyn std::fmt::Display) {
+    counter!("rustfs_tls_handshake_failures", "failure_type" => kind.as_str(), "listener" => role.metric_label()).increment(1);
     match kind {
         TlsHandshakeFailureKind::UnexpectedEof => {
             debug!(
@@ -1948,7 +1997,17 @@ where
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, request: HttpRequest<B>) -> Self::Future {
+    fn call(&mut self, mut request: HttpRequest<B>) -> Self::Future {
+        if let Some(FrozenPost(request_id)) = request.extensions_mut().remove::<FrozenPost>() {
+            let (head, body) = request.into_parts();
+            if !self.0.is_select(&head) {
+                let response = write_fence_response(FROZEN_MESSAGE, &request_id, head.version < http::Version::HTTP_2);
+                return GatewayEdgeFuture {
+                    inner: Box::pin(std::future::ready(response.map(rustfs_gateway::Body::from_bytes))),
+                };
+            }
+            request = HttpRequest::from_parts(head, body);
+        }
         GatewayEdgeFuture {
             inner: Box::pin(self.0.call(request)),
         }
@@ -1965,11 +2024,18 @@ struct NativeConsoleEdgeService {
 impl crate::server::stack::StatelessReadyService for NativeConsoleEdgeService {}
 
 impl NativeConsoleEdgeService {
-    fn for_config(config: &config::Config, server_ctx: Arc<ServerContextSlot>) -> Option<Self> {
-        config.console_enable.then(|| Self {
-            router: admin::console::make_console_server(),
-            server_ctx,
-        })
+    fn for_config(config: &config::Config, server_ctx: Arc<ServerContextSlot>) -> Result<Option<Self>> {
+        if !config.console_enable {
+            return Ok(None);
+        }
+        let mut router = admin::console::make_console_server();
+        if let Some(endpoints) = admin::console::ConsoleEndpoints::from_env()? {
+            router = router.layer(axum::Extension(endpoints));
+        }
+        if config.admin_legacy_on_s3.is_some() {
+            router = router.layer(axum::Extension(admin::console::ExportedConsoleRoutes));
+        }
+        Ok(Some(Self { router, server_ctx }))
     }
 }
 
@@ -2049,10 +2115,18 @@ fn assemble_s3_stack(
     website: Option<crate::app::website::WebsiteHost>,
     mut assembly: GatewayAssembly,
 ) -> Result<GatewayS3Service> {
-    assembly.console_origin = config.console_enable;
+    assembly.console_origin |= config.console_enable;
     let server_ctx = Arc::clone(&assembly.server_ctx);
     let native_admin = GatewayEdgeService(GatewayStack::assemble_admin(assembly.clone()).map_err(Error::other)?);
-    let router = admin::make_admin_router(config.console_enable, Arc::clone(&server_ctx))?;
+    let mut router = admin::make_admin_router(config.console_enable, Arc::clone(&server_ctx))?;
+    router.disable_v5_methods(&config.admin_v5_disabled_methods)?;
+    router.set_management_listener(assembly.console_origin);
+    if assembly.console_origin && config.admin_legacy_on_s3.is_some() {
+        server_ctx.admin_v5_peer_capabilities.get_or_init(|| {
+            let methods = admin::handlers::admin_v5::cluster_methods(router.admin_v5_disabled_methods());
+            admin::handlers::admin_v5::peer_capabilities(&methods)
+        });
+    }
     let control_plane =
         GatewayEdgeService(GatewayStack::assemble_control_plane(assembly.clone(), Arc::new(router)).map_err(Error::other)?);
     let reserved_console = (!config.console_enable)
@@ -2073,13 +2147,20 @@ fn assemble_s3_stack(
         )
     };
     Ok(S3StackService::new(s3)
-        .with_native_console(NativeConsoleEdgeService::for_config(config, server_ctx))
+        .with_native_console(NativeConsoleEdgeService::for_config(config, server_ctx)?)
         .with_reserved_console(reserved_console)
         .with_native_website(NativeWebsiteEdgeService::claiming(website))
         .with_native_admin(Some(native_admin))
         .with_production_ready_policy()
         .with_control_plane(Some(control_plane)))
 }
+
+const FROZEN_MESSAGE: &str = "S3 writes are suspended on this node";
+
+// Only a frozen POST needs route classification. The gateway must decide
+// whether this is Select before accepting a request body.
+#[derive(Clone)]
+struct FrozenPost(String);
 
 /// Gates S3 data-plane write requests (`PUT`, `POST`, `DELETE`) against the exact per-instance
 /// [`ServerContextSlot`] while a distributed pool topology cutover write fence is active.
@@ -2110,26 +2191,48 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, request: HttpRequest<B>) -> Self::Future {
-        let is_s3_write = matches!(*request.method(), http::Method::PUT | http::Method::POST | http::Method::DELETE)
-            && !admin::router::claims_route(request.method(), request.uri(), request.headers())
-            && !admin::router::claims_native_console_route(request.method(), request.uri());
-        if !is_s3_write {
+    fn call(&mut self, mut request: HttpRequest<B>) -> Self::Future {
+        if !matches!(*request.method(), http::Method::PUT | http::Method::POST | http::Method::DELETE) {
             return DispatchFuture::Left(self.inner.call(request));
         }
-        let server_ctx = Arc::clone(&self.server_ctx);
+        let is_s3_write = !admin::router::claims_route(request.method(), request.uri(), request.headers())
+            && !admin::router::claims_native_console_route(request.method(), request.uri());
+        // Check per request, including new streams on an existing connection.
+        // Native S3 extensions also use the control-plane router. Management,
+        // STS and independent protocol dispatchers must remain reachable.
+        let frozen = self
+            .server_ctx
+            .installed_app_context()
+            .is_some_and(|app| app.s3_writes_frozen())
+            && (is_s3_write || admin::handlers::s3_extension::route_key(request.method(), request.uri()).is_some())
+            && !super::vector::claims_scope_service(&request, "s3vectors")
+            && !rustfs_s3tables_protocol::s3tables::claims_tables_control_plane(&request);
+        if !is_s3_write && !frozen {
+            return DispatchFuture::Left(self.inner.call(request));
+        }
         let http1 = request.version() < http::Version::HTTP_2;
         let request_id = request
             .extensions()
             .get::<crate::storage_api::server::http::request_context::RequestContext>()
             .and_then(rustfs_gateway_adapter::host_request_id)
             .map(|id| id.request_id().as_str().to_owned());
+        if frozen {
+            let id = request_id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+            if request.method() != http::Method::POST {
+                let response = write_fence_response(FROZEN_MESSAGE, &id, http1).map(EdgeBody::from);
+                return DispatchFuture::Right(Box::pin(std::future::ready(Ok(response))));
+            }
+            request.extensions_mut().insert(FrozenPost(id));
+        }
+        let server_ctx = Arc::clone(&self.server_ctx);
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         DispatchFuture::Right(Box::pin(async move {
             if let Err(message) = crate::pool_reload::wait_or_fence_s3_write_during_cutover(Some(&server_ctx)).await {
                 let request_id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-                return Ok(topology_cutover_write_fence_response(&message, &request_id, http1));
+                return Ok(write_fence_response(&message, &request_id, http1).map(EdgeBody::from));
             }
             inner.call(request).await
         }))
@@ -2149,16 +2252,15 @@ fn escape_cutover_xml_text(input: &str) -> String {
     escaped
 }
 
-/// Renders an S3 `503 ServiceUnavailable` response when data-plane writes are fenced during an
-/// unresolved distributed pool topology cutover.
-fn topology_cutover_write_fence_response(message: &str, request_id: &str, http1: bool) -> Response<EdgeBody> {
+/// A frozen node and a topology cutover both reject new writes without consuming a body.
+fn write_fence_response(message: &str, request_id: &str, http1: bool) -> Response<Bytes> {
     let message = escape_cutover_xml_text(message);
     let request_id_xml = escape_cutover_xml_text(request_id);
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>ServiceUnavailable</Code><Message>{message}</Message><RequestId>{request_id_xml}</RequestId></Error>"
     );
     let content_length = xml.len();
-    let mut response = Response::new(EdgeBody::from(Bytes::from(xml)));
+    let mut response = Response::new(Bytes::from(xml));
     *response.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
     let headers = response.headers_mut();
     headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/xml"));
@@ -2237,25 +2339,45 @@ fn make_http_trace_span<ReqBody>(request: &HttpRequest<ReqBody>) -> Span {
     span
 }
 
-fn console_api_prefix_layer(is_console: bool) -> Option<ApiPrefixLayer> {
-    (is_console && crate::server::console_api_prefix().is_some()).then_some(ApiPrefixLayer)
+#[derive(Clone, Copy)]
+struct ListenerSettings {
+    role: ListenerRole,
+    admin_legacy_on_s3: Option<bool>,
+    is_console: bool,
+}
+
+#[cfg(test)]
+impl ListenerSettings {
+    const DATA: Self = Self {
+        role: ListenerRole::Data,
+        admin_legacy_on_s3: None,
+        is_console: false,
+    };
+}
+
+fn console_api_prefix_layer(is_management: bool) -> Option<ApiPrefixLayer> {
+    (is_management && crate::server::console_api_prefix().is_some()).then_some(ApiPrefixLayer)
 }
 
 // Keep TCP and QUIC on the same external request stack. A macro preserves the
 // concrete Tower types for each streaming request body without boxing TCP.
 macro_rules! external_service_stack {
-    ($service:expr, $remote_addr:expr, $trusted_proxy_layer:expr, $is_console:expr,
+    ($service:expr, $remote_addr:expr, $trusted_proxy_layer:expr, $listener:expr,
      $rate_limit_layer:expr, $connection_is_tls:expr, $readiness:expr, $keystone_auth:expr,
-     $compression_config:expr, $server_ctx:expr, $vh_domain_hosts:expr) => {{
+     $compression_config:expr, $server_ctx:expr, $vh_domain_hosts:expr, $management_shutdown:expr) => {{
         let remote_addr = $remote_addr;
         let trusted_proxy_layer = $trusted_proxy_layer;
-        let is_console = $is_console;
+        let ListenerSettings { role, admin_legacy_on_s3, is_console } = $listener;
         let rate_limit_layer = $rate_limit_layer;
         let connection_is_tls = $connection_is_tls;
         let readiness = $readiness;
         let keystone_auth = $keystone_auth;
         let compression_config = $compression_config;
         let server_ctx = $server_ctx;
+        let health = match $management_shutdown {
+            Some(shutdown) => PublicHealthEndpointLayer::management(server_ctx, shutdown),
+            None => PublicHealthEndpointLayer::new(server_ctx, Arc::clone(&readiness)),
+        };
         let vh_domain_hosts: std::sync::Arc<[String]> = $vh_domain_hosts;
         ServiceBuilder::new()
             // NOTE: Both extension types are intentionally inserted to maintain compatibility:
@@ -2284,11 +2406,12 @@ macro_rules! external_service_stack {
                 }
                 request
             })
-            // Only present on the Console listener with RUSTFS_CONSOLE_API_PREFIX;
+            // Only present on the management listener with RUSTFS_CONSOLE_API_PREFIX;
             // must precede every layer that reads the path. The S3 listener must
             // never strip a console API prefix from S3 keys or presigned URLs.
-            .option_layer(console_api_prefix_layer(is_console))
+            .option_layer(console_api_prefix_layer(role == ListenerRole::Management))
             .layer(ExternalRequestContextLayer::new(is_console))
+            .layer(crate::server::layer::ListenerBoundaryLayer::new(role, admin_legacy_on_s3, is_console))
             .layer(StsQueryApiCompatLayer)
             .layer(EmptyBodyContentLengthCompatLayer)
             .layer(CatchPanicLayer::new())
@@ -2308,7 +2431,7 @@ macro_rules! external_service_stack {
             .layer(SsecTransportLayer::new(connection_is_tls))
             // CRITICAL: Insert ReadinessGateLayer before business logic
             // This stops requests from hitting IAMAuth or Storage if they are not ready.
-            .layer(ReadinessGateLayer::new(readiness.clone()))
+            .layer(ReadinessGateLayer::new(readiness))
             // Add Keystone authentication middleware
             // This validates X-Auth-Token headers and stores credentials in task-local storage
             // Must be placed AFTER ReadinessGateLayer but BEFORE business logic
@@ -2379,50 +2502,51 @@ macro_rules! external_service_stack {
             .option_layer(compression_config.enabled.then_some(PathCategoryInjectionLayer))
             .layer(IcebergRestErrorCompatLayer)
             .layer(PostObjectLocationFixLayer::new(vh_domain_hosts.clone(), connection_is_tls))
-            .layer(ConditionalCorsLayer::new().with_vh_domain_hosts(vh_domain_hosts))
+            .layer(ConditionalCorsLayer::for_listener(role == ListenerRole::Management && admin_legacy_on_s3.is_some()).with_vh_domain_hosts(vh_domain_hosts))
             .option_layer(if is_console { Some(RedirectLayer) } else { None })
             .layer(BodylessStatusFixLayer)
             .layer(HeadRequestBodyFixLayer)
-            .layer(PublicHealthEndpointLayer::new(server_ctx, readiness))
+            .layer(health)
             .service($service)
     }};
 }
 
+/// Start one listener using the original single-listener library API.
 pub async fn start_http_server(
     config: &config::Config,
     readiness: Arc<GlobalReadiness>,
     server_ctx: Arc<ServerContextSlot>,
 ) -> Result<(ShutdownHandle, SocketAddr)> {
-    #[cfg(test)]
-    {
-        start_http_server_inner(config, readiness, server_ctx, None).await
-    }
-    #[cfg(not(test))]
-    {
-        start_http_server_inner(config, readiness, server_ctx).await
-    }
+    let role = if config.console_enable {
+        ListenerRole::Management
+    } else {
+        ListenerRole::Data
+    };
+    BoundHttpListener::bind(config, role)?
+        .start(config, readiness, server_ctx)
+        .await
 }
 
-async fn start_http_server_inner(
-    config: &config::Config,
-    readiness: Arc<GlobalReadiness>,
-    server_ctx: Arc<ServerContextSlot>,
-    #[cfg(test)] test_control: Option<Arc<HttpLeafTestControl>>,
-) -> Result<(ShutdownHandle, SocketAddr)> {
-    crate::server::init_console_prefix()?;
-    let server_addr = parse_and_resolve_address(config.address.as_str()).map_err(Error::other)?;
+/// Retain each prebound socket with its role until all required addresses are reserved.
+pub(crate) struct BoundHttpListener {
+    socket: TcpListener,
+    role: ListenerRole,
+}
 
-    // The listening address and port are obtained from the parameters
-    let listener = {
-        let mut server_addr = server_addr;
+impl BoundHttpListener {
+    pub(crate) fn bind(config: &config::Config, role: ListenerRole) -> Result<Self> {
+        let mut server_addr = parse_and_resolve_address(&config.address).map_err(Error::other)?;
+        let exclusive = role == ListenerRole::Management || config.admin_legacy_on_s3.is_some();
 
-        // Try to create a socket for the address family; if that fails, fallback to IPv4.
+        // Only the legacy data listener may fall back to an IPv4 wildcard.
+        // Migrated listeners must bind exactly the configured endpoints.
         let mut socket = match socket2::Socket::new(
             socket2::Domain::for_address(server_addr),
             socket2::Type::STREAM,
             Some(socket2::Protocol::TCP),
         ) {
             Ok(s) => s,
+            Err(e) if exclusive => return Err(e),
             Err(e) => {
                 warn!(
                     event = EVENT_SOCKET_FALLBACK,
@@ -2439,11 +2563,14 @@ async fn start_http_server_inner(
             }
         };
 
-        // If address is IPv6 try to enable dual-stack; on failure, switch to IPv4 socket.
+        // Preserve dual-stack wildcard behavior where supported.
         #[cfg(not(target_os = "openbsd"))]
         if server_addr.is_ipv6()
             && let Err(e) = socket.set_only_v6(false)
         {
+            if exclusive {
+                return Err(e);
+            }
             warn!(
                 event = EVENT_SOCKET_FALLBACK,
                 component = LOG_COMPONENT_SERVER,
@@ -2465,9 +2592,8 @@ async fn start_http_server_inner(
             rustfs_config::DEFAULT_HTTP_SOCKET_RECV_BUFFER_BYTES,
         );
 
-        configure_listener_socket(&socket, recv_buffer_bytes)?;
+        configure_listener_socket(&socket, recv_buffer_bytes, exclusive)?;
 
-        // Attempt bind; if bind fails for IPv6, try IPv4 fallback once more.
         if let Err(bind_err) = socket.bind(&server_addr.into()) {
             warn!(
                 event = EVENT_HTTP_BIND_FAILED,
@@ -2477,12 +2603,12 @@ async fn start_http_server_inner(
                 error = %bind_err,
                 "HTTP listener bind failed"
             );
-            if server_addr.is_ipv6() {
+            if !exclusive && server_addr.is_ipv6() {
                 // Try IPv4 fallback
                 let ipv4_addr = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), server_addr.port());
                 server_addr = ipv4_addr;
                 socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-                configure_listener_socket(&socket, recv_buffer_bytes)?;
+                configure_listener_socket(&socket, recv_buffer_bytes, exclusive)?;
                 socket.bind(&server_addr.into())?;
                 socket.listen(backlog)?;
             } else {
@@ -2492,14 +2618,50 @@ async fn start_http_server_inner(
             // Listen on the socket when initial bind succeeded
             socket.listen(backlog)?;
         }
-        TcpListener::from_std(socket.into())?
+        Ok(Self {
+            socket: TcpListener::from_std(socket.into())?,
+            role,
+        })
+    }
+
+    pub(crate) async fn start(
+        self,
+        config: &config::Config,
+        readiness: Arc<GlobalReadiness>,
+        server_ctx: Arc<ServerContextSlot>,
+    ) -> Result<(ShutdownHandle, SocketAddr)> {
+        start_http_server_inner(
+            config,
+            self,
+            readiness,
+            server_ctx,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+}
+
+async fn start_http_server_inner(
+    config: &config::Config,
+    bound: BoundHttpListener,
+    readiness: Arc<GlobalReadiness>,
+    server_ctx: Arc<ServerContextSlot>,
+    #[cfg(test)] test_control: Option<Arc<HttpLeafTestControl>>,
+) -> Result<(ShutdownHandle, SocketAddr)> {
+    crate::server::init_console_prefix()?;
+    let BoundHttpListener { socket: listener, role } = bound;
+    let listener_settings = ListenerSettings {
+        role,
+        admin_legacy_on_s3: config.admin_legacy_on_s3,
+        is_console: role == ListenerRole::Management && config.console_enable,
     };
 
     let tls_path = config.tls_path.as_deref().map(str::trim).unwrap_or_default();
     let tls_path_configured = !tls_path.is_empty();
 
     #[cfg(feature = "http3")]
-    let http3_enabled = !config.console_enable
+    let http3_enabled = role == ListenerRole::Data
         && rustfs_utils::get_env_bool(rustfs_config::ENV_HTTP3_ENABLE, rustfs_config::DEFAULT_HTTP3_ENABLE);
 
     #[cfg(feature = "http3")]
@@ -2583,7 +2745,7 @@ async fn start_http_server_inner(
     let api_endpoints = format!("{protocol}://{local_ip_str}:{local_port}");
     let localhost_endpoint = format!("{protocol}://127.0.0.1:{local_port}");
     let now_time = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S").to_string();
-    if config.console_enable {
+    if listener_settings.is_console {
         admin::console::init_console_cfg(local_ip, local_port);
         let console_prefix = crate::server::console_prefix();
 
@@ -2605,6 +2767,18 @@ async fn start_http_server_inner(
             endpoint = %format!("{protocol}://127.0.0.1:{local_port}{console_prefix}/index.html"),
             "Startup endpoint available"
         );
+    } else if role == ListenerRole::Management {
+        info!(
+            target: "rustfs::main::startup",
+            event = EVENT_HTTP_STARTUP_ENDPOINTS,
+            component = LOG_COMPONENT_SERVER,
+            subsystem = LOG_SUBSYSTEM_STARTUP,
+            state = "listening",
+            service = "management",
+            endpoint = %format!("{protocol}://{local_addr}"),
+            console_enabled = false,
+            "Management endpoint available"
+        );
     } else {
         info!(
             target: "rustfs::main::startup",
@@ -2624,12 +2798,12 @@ async fn start_http_server_inner(
     // Canonical virtual-hosted-style base domains for the S3 listener. s3s
     // matching is port-agnostic, so synthesized listener-port variants would
     // overlap with the bare domains they were generated from.
-    let host_domain_sets = s3_host_domains(config)?;
+    let host_domain_sets = s3_host_domains(config, role)?;
     let rate_limit_vh_domains: Vec<String> = host_domain_sets.iter().flatten().cloned().collect();
     // Same domain set for resolving the bucket of virtual-hosted-style CORS requests.
     let vh_domain_hosts = rate_limit_vh_domain_hosts(rate_limit_vh_domains.clone());
 
-    let website_domains = website_host_domains(config)?.unwrap_or_default();
+    let website_domains = website_host_domains(config, role)?.unwrap_or_default();
 
     // Create shutdown channel
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel(1);
@@ -2742,7 +2916,7 @@ async fn start_http_server_inner(
             root_secret_key: config.secret_key.clone(),
             region: config.region.clone(),
             server_domains: vh_domain_hosts.to_vec(),
-            console_origin: false,
+            console_origin: role == ListenerRole::Management,
             body_read_timeout: http_request_body_read_timeout,
             keystone_auth: keystone_provider_in_configuration().map_err(Error::other)?,
         },
@@ -2755,11 +2929,8 @@ async fn start_http_server_inner(
             region: config.region.clone(),
             body_read_timeout: http_request_body_read_timeout,
         },
-        crate::vector::lance::ManifestIoLimits {
-            max_manifest_bytes: std::num::NonZeroU64::new(64 * 1024 * 1024).expect("positive manifest read limit"),
-            max_concurrent_reads: std::num::NonZeroUsize::new(4).expect("positive manifest concurrency"),
-        },
-        std::num::NonZeroUsize::new(3).expect("positive Vector write attempt limit"),
+        crate::app::vector_usecase::VECTOR_MANIFEST_LIMITS,
+        crate::app::vector_usecase::VECTOR_WRITE_ATTEMPTS,
     );
     let s3_service = super::vector::VectorDispatch::new(s3_service, vector_service);
     let tables_service = super::s3tables::assemble(super::s3tables::TablesAssembly {
@@ -2800,14 +2971,15 @@ async fn start_http_server_inner(
                 service,
                 Some(remote_addr),
                 h3_trusted_proxy.clone(),
-                false,
+                listener_settings,
                 h3_rate_limit.clone(),
                 true,
                 h3_readiness.clone(),
                 h3_keystone.clone(),
                 h3_compression.clone(),
                 h3_server_ctx.clone(),
-                h3_vh_domain_hosts.clone()
+                h3_vh_domain_hosts.clone(),
+                None
             ))
         };
 
@@ -2849,7 +3021,6 @@ async fn start_http_server_inner(
         None
     };
 
-    let is_console = config.console_enable;
     let task_handle = tokio::spawn(async move {
         // Note: CORS layer is removed from global middleware stack
         // - S3 API CORS is handled by bucket-level CORS configuration in apply_cors_headers()
@@ -2950,7 +3121,7 @@ async fn start_http_server_inner(
         ));
         let cluster_peer_ips = Arc::new(ClusterPeerIps::default());
         let peer_refresh_stop = tokio_util::sync::CancellationToken::new();
-        let stopped_during_warmup = if is_console {
+        let stopped_during_warmup = if role == ListenerRole::Management {
             false
         } else {
             let (initial_refresh, warmed) = tokio::sync::oneshot::channel();
@@ -3120,7 +3291,7 @@ async fn start_http_server_inner(
                 task_owner: tasks.clone(),
                 s3_service: s3_service.clone(),
                 compression_config: compression_config.clone(),
-                is_console,
+                listener_settings,
                 vh_domain_hosts: vh_domain_hosts.clone(),
                 readiness: readiness.clone(),
                 keystone_auth: auth_keystone::get_keystone_auth(),
@@ -3283,7 +3454,7 @@ struct ConnectionContext {
     task_owner: HttpTaskExecutor,
     s3_service: S3EdgeService,
     compression_config: HttpCompressionConfig,
-    is_console: bool,
+    listener_settings: ListenerSettings,
     /// Port-stripped virtual-hosted-style domains, for bucket-level CORS resolution.
     vh_domain_hosts: Arc<[String]>,
     readiness: Arc<GlobalReadiness>,
@@ -3313,14 +3484,14 @@ type PathResponseFuture<S, ReqBody, Body, R> =
 #[derive(Clone)]
 struct PathDispatchService<A, B> {
     external: TowerToHyperService<A>,
-    internode: TowerToHyperService<B>,
+    internode: Option<TowerToHyperService<B>>,
 }
 
 impl<A, B> PathDispatchService<A, B> {
-    fn new(external: A, internode: B) -> Self {
+    fn new(external: A, internode: Option<B>) -> Self {
         Self {
             external: TowerToHyperService::new(external),
-            internode: TowerToHyperService::new(internode),
+            internode: internode.map(TowerToHyperService::new),
         }
     }
 
@@ -3343,9 +3514,11 @@ where
 
     fn call(&self, req: HttpRequest<ReqBody>) -> Self::Future {
         use futures::{TryFutureExt as _, future::Either};
-        if Self::is_internode_path(req.uri().path()) {
+        if let Some(internode) = &self.internode
+            && Self::is_internode_path(req.uri().path())
+        {
             Either::Right(
-                self.internode
+                internode
                     .call(req)
                     .map_ok(|response| response.map(http_body_util::Either::Right)),
             )
@@ -3398,7 +3571,7 @@ fn build_tcp_external_stack(
     service: TcpCoreService,
     remote_addr: Option<RemoteAddr>,
     trusted_proxy_layer: Option<rustfs_trusted_proxies::TrustedProxyLayer>,
-    is_console: bool,
+    listener_settings: ListenerSettings,
     rate_limit_layer: Option<RateLimitLayer>,
     connection_is_tls: bool,
     readiness: Arc<GlobalReadiness>,
@@ -3406,6 +3579,7 @@ fn build_tcp_external_stack(
     compression_config: HttpCompressionConfig,
     server_ctx: Arc<ServerContextSlot>,
     vh_domain_hosts: Arc<[String]>,
+    management_shutdown: Option<tokio_util::sync::CancellationToken>,
 ) -> TcpExternalService {
     TcpExternalService::new(
         ServiceBuilder::new()
@@ -3415,14 +3589,15 @@ fn build_tcp_external_stack(
                 service,
                 remote_addr,
                 trusted_proxy_layer,
-                is_console,
+                listener_settings,
                 rate_limit_layer,
                 connection_is_tls,
                 readiness,
                 keystone_auth,
                 compression_config,
                 server_ctx,
-                vh_domain_hosts
+                vh_domain_hosts,
+                management_shutdown
             )),
     )
 }
@@ -3575,7 +3750,7 @@ fn process_connection(
                 task_owner,
                 s3_service,
                 compression_config,
-                is_console,
+                listener_settings,
                 vh_domain_hosts,
                 readiness,
                 keystone_auth,
@@ -3593,73 +3768,84 @@ fn process_connection(
             // deployment-wide setting.
             let tls_handshake = tls_acceptor.as_ref().map(|holder| holder.handshake_snapshot());
             let connection_is_tls = tls_handshake.is_some();
+            let stream_enabled = listener_settings.role == ListenerRole::Data
+                && matches!(
+                    rustfs_protos::ReadStreamMode::configured(),
+                    Ok(rustfs_protos::ReadStreamMode::Auto | rustfs_protos::ReadStreamMode::On)
+                );
 
-            // Build the hybrid service per-connection.
-            // Note: NodeService is not Clone (holds LocalPeerS3Client), and the SwiftService
-            // type is feature-gated, so we cannot pre-build the full hybrid service.
-            // The construction cost is negligible (struct wrapping only, no I/O).
-            // Align the server codec limit with the client (both default to
-            // `DEFAULT_GRPC_SERVER_MESSAGE_LEN`, 100 MiB) so `bytes`-carrying unary RPCs are not
-            // capped by tonic's 4 MiB default. Env-overridable via RUSTFS_INTERNODE_RPC_MAX_MESSAGE_SIZE.
-            // Codec size limits live on the generated service servers, so set them before wrapping
-            // each service in the auth interceptor.
-            let rpc_max_message_size = rustfs_protos::internode_rpc_max_message_size();
-            let node_service = NodeServiceServer::new(make_server_for_slot(Arc::clone(&server_ctx)))
-                .max_decoding_message_size(rpc_max_message_size)
-                .max_encoding_message_size(rpc_max_message_size);
-            let heal_control_max_message_size = rustfs_protos::HEAL_CONTROL_RPC_MAX_MESSAGE_SIZE;
-            let heal_control_service = InterceptedService::new(
-                HealControlServiceServer::new(storage::tonic_service::make_heal_control_server_with_cache(
-                    server_ctx.heal_topology_fingerprint(),
-                ))
-                .max_decoding_message_size(heal_control_max_message_size)
-                .max_encoding_message_size(heal_control_max_message_size),
-                check_auth,
-            );
-            let tier_mutation_control_max_message_size = rustfs_protos::TIER_MUTATION_RPC_MAX_MESSAGE_SIZE;
-            let tier_mutation_control_service = InterceptedService::new(
-                TierMutationControlServiceServer::new(storage::tonic_service::make_tier_mutation_control_server_for_slot(
-                    Arc::clone(&server_ctx),
-                ))
-                .max_decoding_message_size(tier_mutation_control_max_message_size)
-                .max_encoding_message_size(tier_mutation_control_max_message_size),
-                check_auth,
-            );
-            let mut controls = Routes::new(InterceptedService::new(
-                storage::tonic_service::make_scanner_control_server_for_slot(Arc::clone(&server_ctx)),
-                check_auth,
-            ))
-            .add_service(heal_control_service)
-            .add_service(tier_mutation_control_service);
-            let stream_enabled = matches!(
-                rustfs_protos::ReadStreamMode::configured(),
-                Ok(rustfs_protos::ReadStreamMode::Auto | rustfs_protos::ReadStreamMode::On)
-            );
-            if let Some((_, rotation)) = &tls_handshake
-                && stream_enabled
-            {
-                controls = controls.add_service(InterceptedService::new(
-                    make_server_for_slot(Arc::clone(&server_ctx))
-                        .into_read_version_service(internode_rpc_shutdown.clone(), rotation.clone()),
+            let core_service = if listener_settings.role == ListenerRole::Management {
+                // Do not install any direct RPC or Swift dispatch on the management listener.
+                let service =
+                    EarlyResponseBodyService::new(s3_service, request_body_idle_timeout).with_task_owner(task_owner.clone());
+                TcpCoreService::new(
+                    ServiceBuilder::new()
+                        .map_response(|response: Response<EdgeBody>| {
+                            response.map(|rest_body| super::hybrid::HybridBody::Rest { rest_body })
+                        })
+                        .service(service),
+                )
+            } else {
+                // Build the hybrid service per-connection.
+                // Note: NodeService is not Clone (holds LocalPeerS3Client), and the SwiftService
+                // type is feature-gated, so we cannot pre-build the full hybrid service.
+                // The construction cost is negligible (struct wrapping only, no I/O).
+                // Align the server codec limit with the client (both default to
+                // `DEFAULT_GRPC_SERVER_MESSAGE_LEN`, 100 MiB) so `bytes`-carrying unary RPCs are not
+                // capped by tonic's 4 MiB default. Env-overridable via RUSTFS_INTERNODE_RPC_MAX_MESSAGE_SIZE.
+                // Codec size limits live on the generated service servers, so set them before wrapping
+                // each service in the auth interceptor.
+                let rpc_max_message_size = rustfs_protos::internode_rpc_max_message_size();
+                let node_service = NodeServiceServer::new(make_server_for_slot(Arc::clone(&server_ctx)))
+                    .max_decoding_message_size(rpc_max_message_size)
+                    .max_encoding_message_size(rpc_max_message_size);
+                let heal_control_max_message_size = rustfs_protos::HEAL_CONTROL_RPC_MAX_MESSAGE_SIZE;
+                let heal_control_service = InterceptedService::new(
+                    HealControlServiceServer::new(storage::tonic_service::make_heal_control_server_with_cache(
+                        server_ctx.heal_topology_fingerprint(),
+                    ))
+                    .max_decoding_message_size(heal_control_max_message_size)
+                    .max_encoding_message_size(heal_control_max_message_size),
                     check_auth,
-                ));
-            }
-            let rpc_service = RpcRequestPathService::new(node_rpc_routes(node_service, controls));
+                );
+                let tier_mutation_control_max_message_size = rustfs_protos::TIER_MUTATION_RPC_MAX_MESSAGE_SIZE;
+                let tier_mutation_control_service = InterceptedService::new(
+                    TierMutationControlServiceServer::new(storage::tonic_service::make_tier_mutation_control_server_for_slot(
+                        Arc::clone(&server_ctx),
+                    ))
+                    .max_decoding_message_size(tier_mutation_control_max_message_size)
+                    .max_encoding_message_size(tier_mutation_control_max_message_size),
+                    check_auth,
+                );
+                let mut controls = Routes::new(InterceptedService::new(
+                    storage::tonic_service::make_scanner_control_server_for_slot(Arc::clone(&server_ctx)),
+                    check_auth,
+                ))
+                .add_service(heal_control_service)
+                .add_service(tier_mutation_control_service);
+                if let Some((_, rotation)) = &tls_handshake
+                    && stream_enabled
+                {
+                    controls = controls.add_service(InterceptedService::new(
+                        make_server_for_slot(Arc::clone(&server_ctx))
+                            .into_read_version_service(internode_rpc_shutdown.clone(), rotation.clone()),
+                        check_auth,
+                    ));
+                }
+                let rpc_service = RpcRequestPathService::new(node_rpc_routes(node_service, controls));
 
-            #[cfg(feature = "swift")]
-            let s3_service = SwiftService::new(!is_console, None, s3_service);
-            let http_service =
-                EarlyResponseBodyService::new(s3_service, request_body_idle_timeout).with_task_owner(task_owner.clone());
-            #[cfg(not(feature = "internode-transport"))]
-            let http_service = InternodeRpcService::new(http_service).with_shutdown(internode_rpc_shutdown);
-            #[cfg(feature = "internode-transport")]
-            let http_service = InternodeRpcService::with_external_control(
-                http_service,
-                if is_console { None } else { server_ctx.peer_control() },
-            )
-            .with_shutdown(internode_rpc_shutdown);
+                #[cfg(feature = "swift")]
+                let s3_service = SwiftService::new(true, None, s3_service);
+                let http_service =
+                    EarlyResponseBodyService::new(s3_service, request_body_idle_timeout).with_task_owner(task_owner.clone());
+                #[cfg(not(feature = "internode-transport"))]
+                let http_service = InternodeRpcService::new(http_service).with_shutdown(internode_rpc_shutdown);
+                #[cfg(feature = "internode-transport")]
+                let http_service = InternodeRpcService::with_external_control(http_service, server_ctx.peer_control())
+                    .with_shutdown(internode_rpc_shutdown);
 
-            let core_service = TcpCoreService::new(hybrid(http_service, rpc_service));
+                TcpCoreService::new(hybrid(http_service, rpc_service))
+            };
 
             let remote_addr = match socket.peer_addr() {
                 Ok(addr) => Some(RemoteAddr(addr)),
@@ -3676,7 +3862,7 @@ fn process_connection(
             };
             // ── Canonical External Middleware Stack Order (outermost → innermost) ──
             // This order MUST be preserved across refactorings.
-            // Only AddExtensionLayer (layers 1-2) are per-connection; layers 3-25 are stateless or conditional.
+            // Only AddExtensionLayer (layers 1-2) are per-connection; layers 3-26 are stateless or conditional.
             //
             //  1. AddExtensionLayer<RemoteAddr>           — per-connection peer address
             //  2. AddExtensionLayer<SocketAddr>           — per-connection raw socket addr (TrustedProxy)
@@ -3684,26 +3870,27 @@ fn process_connection(
             //  4. MapRequest                              — HTTP/3 forwarded-proto normalization
             //  5. ApiPrefixLayer                          — Console listener only when configured, strips RUSTFS_CONSOLE_API_PREFIX before routing and signature verification
             //  6. ExternalRequestContextLayer             — S3 canonical ID / control-plane propagated ID
-            //  7. StsQueryApiCompatLayer                  — route-scoped STS envelopes, including outer short-circuit errors
-            //  8. EmptyBodyContentLengthCompatLayer       — adds Content-Length: 0 for admin, console and internode routes (S3 half retired)
-            //  9. CatchPanicLayer                         — panic → 500
-            // 10. RateLimitLayer                          — conditional (external stack only), per-client 429 throttling
-            // 11. SsecTransportLayer                      — SSE-C plaintext transport check / RUSTFS_SSE_C_REQUIRE_TLS
-            // 12. ReadinessGateLayer                      — blocks until ready
-            // 13. KeystoneAuthLayer                       — X-Auth-Token validation
-            // 14. InFlightLayer                           — RAII in-flight request gauge guard
-            // 15. TraceLayer                              — request span creation + metrics
-            // 16. RequestLoggingLayer                     — single completion event per request
-            // 17. ResponseCompressionLayer                — response compression predicate (whitelist, path-aware)
-            // 18. PathCategoryInjectionLayer              — conditional, injects path category when compression is enabled
-            // 19. IcebergRestErrorCompatLayer             — Iceberg REST JSON error compatibility
-            // 20. PostObjectLocationFixLayer              — absolute, encoded POST Object Location
-            // 21. ConditionalCorsLayer                    — S3 API CORS
-            // 22. RedirectLayer                           — console redirect (conditional)
-            // 23. BodylessStatusFixLayer                  — clears body for 1xx/204/205/304 responses across gateway/website/console
-            // 24. HeadRequestBodyFixLayer                 — strips actual body bytes from HEAD responses across gateway/website/console
-            // 25. PublicHealthEndpointLayer               — handles public health before the stack
-            // `tests::stack_census` and `tests::middleware_matrix_census` pin this 25-layer order
+            //  7. ListenerBoundaryLayer                   — immutable data or management listener role
+            //  8. StsQueryApiCompatLayer                  — route-scoped STS envelopes, including outer short-circuit errors
+            //  9. EmptyBodyContentLengthCompatLayer       — adds Content-Length: 0 for admin, console and internode routes (S3 half retired)
+            // 10. CatchPanicLayer                         — panic → 500
+            // 11. RateLimitLayer                          — conditional (external stack only), per-client 429 throttling
+            // 12. SsecTransportLayer                      — SSE-C plaintext transport check / RUSTFS_SSE_C_REQUIRE_TLS
+            // 13. ReadinessGateLayer                      — blocks until ready
+            // 14. KeystoneAuthLayer                       — X-Auth-Token validation
+            // 15. InFlightLayer                           — RAII in-flight request gauge guard
+            // 16. TraceLayer                              — request span creation + metrics
+            // 17. RequestLoggingLayer                     — single completion event per request
+            // 18. ResponseCompressionLayer                — response compression predicate (whitelist, path-aware)
+            // 19. PathCategoryInjectionLayer              — conditional, injects path category when compression is enabled
+            // 20. IcebergRestErrorCompatLayer             — Iceberg REST JSON error compatibility
+            // 21. PostObjectLocationFixLayer              — absolute, encoded POST Object Location
+            // 22. ConditionalCorsLayer                    — S3 API CORS
+            // 23. RedirectLayer                           — console redirect (conditional)
+            // 24. BodylessStatusFixLayer                  — clears body for 1xx/204/205/304 responses across gateway/website/console
+            // 25. HeadRequestBodyFixLayer                 — strips actual body bytes from HEAD responses across gateway/website/console
+            // 26. PublicHealthEndpointLayer               — handles public health before the stack
+            // `tests::stack_census` and `tests::middleware_matrix_census` pin this 26-layer order
             // against the real `external_service_stack!` expansion. Per T2.12 (rustfs/backlog#2771),
             // the five S3-only s3s patch layers were deleted (SigV4HeaderGuard, S3ErrorMessageCompat,
             // DoubleSlashListBucketsCompat, VirtualHostStyleHint, ObjectAttributesEtagFix), while
@@ -3716,7 +3903,7 @@ fn process_connection(
                 core_service.clone(),
                 remote_addr,
                 trusted_proxy_layer.clone(),
-                is_console,
+                listener_settings,
                 rate_limit_layer,
                 connection_is_tls,
                 readiness.clone(),
@@ -3724,15 +3911,18 @@ fn process_connection(
                 compression_config.clone(),
                 server_ctx,
                 vh_domain_hosts,
+                (listener_settings.role == ListenerRole::Management).then(|| tls_handshake_stop.clone()),
             );
-            let internode_stack_service = build_tcp_internode_stack(
-                core_service,
-                remote_addr,
-                trusted_proxy_layer,
-                readiness,
-                keystone_auth,
-                compression_config,
-            );
+            let internode_stack_service = (listener_settings.role == ListenerRole::Data).then(|| {
+                build_tcp_internode_stack(
+                    core_service,
+                    remote_addr,
+                    trusted_proxy_layer,
+                    readiness,
+                    keystone_auth,
+                    compression_config,
+                )
+            });
             let hybrid_service = PathDispatchService::new(external_stack_service, internode_stack_service);
 
             #[cfg(test)]
@@ -3742,7 +3932,7 @@ fn process_connection(
             };
 
             let conn_server = || {
-                if !is_console
+                if listener_settings.role == ListenerRole::Data
                     && let Some(remote) = remote_addr
                     && cluster_peer_ips.contains(remote.0.ip())
                 {
@@ -3786,16 +3976,14 @@ fn process_connection(
                     Err(TlsAcceptFailure::Timeout) => {
                         let kind = TlsHandshakeFailureKind::Timeout;
                         let err = format!("TLS handshake did not complete within {}s", tls_handshake_timeout.as_secs());
-                        log_tls_handshake_failure(&peer_addr, kind, &err);
-                        counter!("rustfs_tls_handshake_failures", &[("failure_type", kind.as_str())]).increment(1);
+                        record_tls_handshake_failure(listener_settings.role, &peer_addr, kind, &err);
 
                         return;
                     }
                     Err(TlsAcceptFailure::Handshake(err)) => {
                         let err_str = err.to_string();
                         let kind = TlsHandshakeFailureKind::classify(&err_str);
-                        log_tls_handshake_failure(&peer_addr, kind, &err);
-                        counter!("rustfs_tls_handshake_failures", &[("failure_type", kind.as_str())]).increment(1);
+                        record_tls_handshake_failure(listener_settings.role, &peer_addr, kind, &err);
                         trace!(
                             peer_addr = %peer_addr,
                             error_type = %std::any::type_name_of_val(&err),
@@ -4228,8 +4416,11 @@ fn get_listen_backlog() -> i32 {
     DEFAULT_BACKLOG
 }
 
-fn configure_listener_socket(socket: &socket2::Socket, recv_buffer_bytes: usize) -> Result<()> {
-    if let Err(e) = socket.set_reuse_address(true) {
+fn configure_listener_socket(socket: &socket2::Socket, recv_buffer_bytes: usize, exclusive: bool) -> Result<()> {
+    // On Windows SO_REUSEADDR can allow a second listener on a live endpoint.
+    if (!cfg!(windows) || !exclusive)
+        && let Err(e) = socket.set_reuse_address(true)
+    {
         debug!(
             event = EVENT_SOCKET_OPTION_UNAVAILABLE,
             component = LOG_COMPONENT_SERVER,
@@ -4255,9 +4446,9 @@ fn configure_listener_socket(socket: &socket2::Socket, recv_buffer_bytes: usize)
         );
     }
 
-    // 2. Enable SO_REUSEPORT for better multi-core scalability on supported platforms
+    // 2. A shared port could distribute requests across roles or unrelated processes.
     #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
-    if let Err(e) = socket.set_reuse_port(true) {
+    if !exclusive && let Err(e) = socket.set_reuse_port(true) {
         debug!(
             event = EVENT_SOCKET_OPTION_UNAVAILABLE,
             component = LOG_COMPONENT_SERVER,
@@ -4554,62 +4745,149 @@ mod tests {
     use tracing::Level;
 
     #[tokio::test]
-    #[serial_test::serial]
     async fn native_console_edge_service_injects_bound_server_context_slot() {
         use tower::ServiceExt;
-        temp_env::async_with_vars([(rustfs_config::ENV_HEALTH_MINIMAL_RESPONSE_ENABLE, Some("false"))], async {
-            let stalled_health =
-                Arc::new(crate::app::object_traffic_health::ObjectTrafficHealth::enabled_for_test(Duration::ZERO));
-            let stalled_guard = stalled_health.track_write_storage().expect("write tracking must be enabled");
-            let stalled_ctx =
-                crate::app::gating_test_env::app_context_with_object_traffic_health(Arc::clone(&stalled_health)).await;
-            let stalled_slot = ServerContextSlot::new();
-            assert!(stalled_slot.install(stalled_ctx));
+        let slot = ServerContextSlot::new();
+        let mut cfg = config::Config::new("127.0.0.1:9001", Vec::new());
+        cfg.console_enable = true;
+        let mut service = NativeConsoleEdgeService::for_config(&cfg, slot.clone())
+            .expect("console endpoints")
+            .expect("console service enabled");
+        service.router = axum::Router::new().route(
+            "/",
+            axum::routing::get(move |axum::Extension(bound): axum::Extension<Arc<ServerContextSlot>>| async move {
+                assert!(Arc::ptr_eq(&slot, &bound));
+                StatusCode::OK
+            }),
+        );
+        let response = service
+            .oneshot(HttpRequest::new(Empty::<Bytes>::new()))
+            .await
+            .expect("console response");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
 
-            let healthy_health = Arc::new(crate::app::object_traffic_health::ObjectTrafficHealth::enabled_for_test(
-                Duration::from_secs(60),
-            ));
-            let healthy_ctx =
-                crate::app::gating_test_env::app_context_with_object_traffic_health(Arc::clone(&healthy_health)).await;
-            let healthy_slot = ServerContextSlot::new();
-            assert!(healthy_slot.install(healthy_ctx));
+    #[test]
+    #[serial_test::serial]
+    fn production_management_probes_follow_listener_context() {
+        use crate::app::gating_test_env::{app_context_from_current_environment, shared_gating_ambient};
+        use crate::app::object_traffic_health::ObjectTrafficHealth;
+        use crate::server::{HEALTH_COMPAT_LIVE_PATH, HEALTH_PREFIX, HEALTH_READY_PATH, console_prefix};
+        use serde_json::json;
+        crate::app::gating_test_env::run_large_stack_test("management-probes", || async {
+            temp_env::async_with_vars(
+                [
+                    (rustfs_config::ENV_HEALTH_ENDPOINT_ENABLE, Some("true")),
+                    (rustfs_config::ENV_HEALTH_MINIMAL_RESPONSE_ENABLE, Some("false")),
+                ],
+                async {
+                    let ambient = shared_gating_ambient().await;
+                    let slot = ServerContextSlot::new();
+                    let data_reservation = TcpListener::bind("127.0.0.1:0").await.expect("reserve data port");
+                    let management_reservation = TcpListener::bind("127.0.0.1:0").await.expect("reserve management port");
+                    let data = data_reservation.local_addr().expect("data address");
+                    let address = management_reservation.local_addr().expect("management address");
+                    let mut cfg = config::Config::new(data.to_string(), Vec::new());
+                    cfg.console_enable = false;
+                    cfg.admin_legacy_on_s3 = Some(false);
+                    cfg.console_address = address.to_string();
+                    drop((data_reservation, management_reservation));
+                    let servers = crate::startup_server::init_startup_http_servers(
+                        &cfg,
+                        Arc::new(GlobalReadiness::new()),
+                        Arc::clone(&slot),
+                    )
+                    .await
+                    .expect("start both listeners with the UI disabled");
+                    let mut shutdown = servers.console_shutdown_tx.expect("management listener");
+                    let data_shutdown = servers.s3_shutdown_tx.expect("data listener");
+                    let client = reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(Duration::from_secs(5))
+                        .build()
+                        .expect("probe client");
+                    let probe = async |path: &str, status| {
+                        let url = format!("http://{address}{path}");
+                        let response = client.get(&url).send().await.expect("GET probe");
+                        assert_eq!(response.status(), status, "GET {path}");
+                        assert_eq!(response.headers()[http::header::CONTENT_TYPE], "application/json");
+                        assert_eq!(response.headers()[http::header::CACHE_CONTROL], "no-store");
+                        let head = client.head(&url).send().await.expect("HEAD probe");
+                        assert_eq!(head.status(), status, "HEAD {path}");
+                        assert!(head.bytes().await.expect("HEAD bytes").is_empty());
+                        serde_json::from_slice::<serde_json::Value>(&response.bytes().await.expect("probe body"))
+                            .expect("probe JSON")
+                    };
 
-            let mut cfg = config::Config::new("127.0.0.1:9001", Vec::new());
-            cfg.console_enable = true;
+                    for path in ["/", "/bucket/key", "/rustfs/rpc/put_file_stream", "/v1/AUTH_demo/container"] {
+                        let rejected = client
+                            .get(format!("http://{address}{path}"))
+                            .send()
+                            .await
+                            .expect("wrong listener");
+                        assert_eq!(rejected.status(), StatusCode::NOT_FOUND, "{path}");
+                    }
+                    assert_eq!(probe(HEALTH_PREFIX, StatusCode::OK).await, json!({"status":"ok"}));
+                    assert_eq!(probe(HEALTH_READY_PATH, StatusCode::SERVICE_UNAVAILABLE).await, json!({"ready":false}));
+                    assert!(
+                        slot.install(Arc::new(app_context_from_current_environment(&ambient).with_empty_action_credentials()))
+                    );
+                    assert_eq!(probe(HEALTH_READY_PATH, StatusCode::SERVICE_UNAVAILABLE).await, json!({"ready":false}));
 
-            let stalled_service = NativeConsoleEdgeService::for_config(&cfg, stalled_slot).expect("console service enabled");
-            let healthy_service = NativeConsoleEdgeService::for_config(&cfg, healthy_slot).expect("console service enabled");
-
-            let readiness_req = || {
-                HttpRequest::builder()
-                    .method(Method::GET)
-                    .uri(format!("{}{}", crate::server::CONSOLE_PREFIX, crate::server::HEALTH_READY_PATH))
-                    .body(Empty::<Bytes>::new())
-                    .expect("console readiness request")
-            };
-
-            let stalled_resp = stalled_service.oneshot(readiness_req()).await.expect("stalled readiness");
-            assert_eq!(
-                stalled_resp.status(),
-                StatusCode::SERVICE_UNAVAILABLE,
-                "NativeConsoleEdgeService must inject its bound ServerContextSlot rather than falling back to global context"
-            );
-            let stalled_body = stalled_resp.into_body().collect().await.expect("body").to_bytes();
-            let stalled_json: serde_json::Value = serde_json::from_slice(&stalled_body).expect("readiness JSON");
-            assert_eq!(stalled_json["ready"], false);
-            assert_eq!(stalled_json["degradedReasons"], serde_json::json!(["object_write_stalled"]));
-
-            let healthy_resp = healthy_service.oneshot(readiness_req()).await.expect("healthy readiness");
-            let healthy_body = healthy_resp.into_body().collect().await.expect("body").to_bytes();
-            let healthy_json: serde_json::Value = serde_json::from_slice(&healthy_body).expect("readiness JSON");
-            assert_ne!(
-                healthy_json["degradedReasons"],
-                serde_json::json!(["object_write_stalled"]),
-                "distinct ServerContextSlot must not inherit another server's stalled traffic state"
-            );
-            drop(stalled_guard);
-        })
-        .await;
+                    let traffic = Arc::new(ObjectTrafficHealth::enabled_for_test(Duration::ZERO));
+                    let _stalled = traffic.track_write_storage().expect("track write");
+                    let context =
+                        app_context_from_current_environment(&ambient).with_test_object_traffic_health(Arc::clone(&traffic));
+                    assert!(context.publish_action_credentials(rustfs_credentials::Credentials {
+                        access_key: "management-test-root".to_owned(),
+                        secret_key: "management-test-secret".to_owned(),
+                        ..Default::default()
+                    }));
+                    slot.swap_app_context(Arc::new(context))
+                        .expect("install authenticated context");
+                    assert_eq!(probe(HEALTH_READY_PATH, StatusCode::OK).await, json!({"ready":true}));
+                    let storage = client
+                        .get(format!("http://{data}{HEALTH_READY_PATH}"))
+                        .send()
+                        .await
+                        .expect("data readiness");
+                    assert_eq!(storage.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    let storage: serde_json::Value =
+                        serde_json::from_slice(&storage.bytes().await.expect("data probe body")).expect("data readiness JSON");
+                    assert_eq!(storage["ready"], false);
+                    assert!(
+                        storage["degradedReasons"]
+                            .as_array()
+                            .expect("data degradation reasons")
+                            .contains(&json!("object_write_stalled"))
+                    );
+                    let prefix = console_prefix();
+                    for path in [HEALTH_PREFIX, HEALTH_COMPAT_LIVE_PATH] {
+                        let live = probe(&format!("{prefix}{path}"), StatusCode::OK).await;
+                        assert_eq!(live["status"], "ok");
+                        assert!(live.get("ready").is_none());
+                        assert!(live.get("degradedReasons").is_none());
+                    }
+                    let legacy_ready = format!("{prefix}{HEALTH_READY_PATH}");
+                    let stalled = probe(&legacy_ready, StatusCode::SERVICE_UNAVAILABLE).await;
+                    assert_eq!(stalled["ready"], false);
+                    assert_eq!(stalled["degradedReasons"], json!(["object_write_stalled"]));
+                    slot.swap_app_context(Arc::new(app_context_from_current_environment(&ambient)))
+                        .expect("swap listener context");
+                    let healthy = probe(&legacy_ready, StatusCode::OK).await;
+                    assert_eq!(healthy["ready"], true);
+                    assert_eq!(healthy["degradedReasons"], json!([]));
+                    shutdown.signal();
+                    tokio::time::timeout(Duration::from_secs(5), shutdown.wait_checked())
+                        .await
+                        .expect("management listener shutdown deadline")
+                        .expect("management listener shutdown");
+                    data_shutdown.shutdown().await;
+                },
+            )
+            .await;
+        });
     }
 
     #[test]
@@ -5553,6 +5831,7 @@ mod tests {
 
     mod native_admin_tests {
         use super::*;
+        use crate::app::storage_api::test::ECStore;
         use crate::runtime_sources::{AppContext, ServerContextSlot, publish_test_app_context};
         use crate::server::gateway_handlers::test_support::{REQUEST_ID, Signed, signed_request_with_headers};
         use rustfs_iam::store::UserType;
@@ -5568,6 +5847,71 @@ mod tests {
         const ROOT_SECRET: &str = "rustfs-gateway-root-secret";
         const USER_SECRET: &str = "native-admin-user-secret";
 
+        #[path = "../admin_v5.rs"]
+        mod admin_v5;
+        #[path = "../admin_v5_access_keys.rs"]
+        mod admin_v5_access_keys;
+        #[path = "../admin_v5_account_usage.rs"]
+        mod admin_v5_account_usage;
+        #[path = "../admin_v5_cluster.rs"]
+        mod admin_v5_cluster;
+        #[path = "../admin_v5_delegations.rs"]
+        mod admin_v5_delegations;
+        #[path = "../admin_v5_entries.rs"]
+        mod admin_v5_entries;
+        #[path = "../admin_v5_freeze.rs"]
+        mod admin_v5_freeze;
+        #[path = "../admin_v5_groups.rs"]
+        mod admin_v5_groups;
+        #[path = "../admin_v5_identity.rs"]
+        mod admin_v5_identity;
+        #[path = "../admin_v5_inspection.rs"]
+        mod admin_v5_inspection;
+        #[cfg(feature = "bucket-engines")]
+        #[path = "../admin_v5_kv.rs"]
+        mod admin_v5_kv;
+        #[path = "../admin_v5_kv_verify.rs"]
+        mod admin_v5_kv_verify;
+        #[path = "../admin_v5_notifications.rs"]
+        mod admin_v5_notifications;
+        #[path = "../admin_v5_permissions.rs"]
+        mod admin_v5_permissions;
+        #[path = "../admin_v5_policies.rs"]
+        mod admin_v5_policies;
+        #[path = "../admin_v5_pools.rs"]
+        mod admin_v5_pools;
+        #[path = "../admin_v5_providers.rs"]
+        mod admin_v5_providers;
+        #[path = "../admin_v5_quota_stats.rs"]
+        mod admin_v5_quota_stats;
+        #[path = "../admin_v5_runtime.rs"]
+        mod admin_v5_runtime;
+        #[path = "../admin_v5_self_service.rs"]
+        mod admin_v5_self_service;
+        #[path = "../admin_v5_service_accounts.rs"]
+        mod admin_v5_service_accounts;
+        #[path = "../admin_v5_settings.rs"]
+        mod admin_v5_settings;
+        #[path = "../admin_v5_summaries.rs"]
+        mod admin_v5_summaries;
+        #[path = "../admin_v5_switches.rs"]
+        mod admin_v5_switches;
+        #[path = "../admin_v5_targets.rs"]
+        mod admin_v5_targets;
+        #[path = "../admin_v5_temporary_accounts.rs"]
+        mod admin_v5_temporary_accounts;
+        #[path = "../admin_v5_usage.rs"]
+        mod admin_v5_usage;
+        #[path = "../admin_v5_user_detail.rs"]
+        mod admin_v5_user_detail;
+        #[path = "../admin_v5_users.rs"]
+        mod admin_v5_users;
+        #[path = "../admin_v5_vector_keys.rs"]
+        mod admin_v5_vector_keys;
+        #[path = "../admin_v5_vector_query.rs"]
+        mod admin_v5_vector_query;
+        #[path = "../admin_v5_versions.rs"]
+        mod admin_v5_versions;
         #[path = "control_plane_tests.rs"]
         mod control_plane_tests;
         #[path = "metadata_route_parity_tests.rs"]
@@ -5658,14 +6002,36 @@ mod tests {
                 .build()
                 .await;
             crate::admin::storage_api::runtime::bootstrap_ctx().set_endpoints(env.endpoint_pools.clone());
-            ObjectStore::new(env.ecstore.clone())
+            let context = admin_context(env.ecstore.clone()).await;
+            publish_test_app_context(context.clone());
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(context));
+            let mut legacy = s3s::service::S3ServiceBuilder::new(UnusedS3);
+            legacy.set_auth(super::super::IAMAuth::with_server_context(ROOT, ROOT_SECRET, slot.clone()));
+            legacy.set_route(crate::admin::make_admin_router(false, slot.clone()).unwrap());
+            legacy.set_host(s3s::host::MultiDomain::new(["s3.example.test"]).unwrap());
+            (env, slot, legacy.build())
+        }
+
+        async fn isolated_admin_peer() -> (tempfile::TempDir, Arc<ECStore>, Arc<ServerContextSlot>) {
+            let (directory, _, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(admin_context(store.clone()).await));
+            (directory, store, slot)
+        }
+
+        async fn admin_context(store: Arc<ECStore>) -> Arc<AppContext> {
+            ObjectStore::new(store.clone())
                 .save_iam_config(serde_json::json!({"version":1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
                 .await
                 .unwrap();
-            let iam = rustfs_iam::build_iam_sys(env.ecstore.clone()).await.unwrap();
+            let iam = rustfs_iam::build_iam_sys(store.clone()).await.unwrap();
             for (key, action, denied, enabled, source_ip) in [
                 ("info-allowed", Some("admin:ServerInfo"), false, true, false),
                 ("info-no-policy", None, false, true, false),
+                ("quota-allowed", Some("s3:GetBucketQuota"), false, true, false),
+                ("quota-denied", Some("s3:GetBucketQuota"), true, true, false),
+                ("quota-writer", Some("admin:SetBucketQuota"), false, true, false),
                 ("info-unrelated", Some("admin:StorageInfo"), false, true, false),
                 ("info-denied", Some("admin:ServerInfo"), true, true, false),
                 ("info-disabled", Some("admin:ServerInfo"), false, false, false),
@@ -5694,7 +6060,7 @@ mod tests {
                 .unwrap();
                 if let Some(action) = action {
                     let mut statement = serde_json::json!({"Effect":"Allow","Action":action});
-                    if action.starts_with("s3:") {
+                    if action.starts_with("s3:") || action == "admin:SetBucketQuota" {
                         statement["Resource"] = serde_json::json!("*");
                     }
                     if source_ip {
@@ -5716,7 +6082,7 @@ mod tests {
                 }
             }
             let context = Arc::new(AppContext::with_default_interfaces(
-                env.ecstore.clone(),
+                store,
                 iam,
                 Arc::new(rustfs_kms::KmsServiceManager::new()),
             ));
@@ -5726,15 +6092,7 @@ mod tests {
                 status: "on".to_owned(),
                 ..Default::default()
             }));
-            publish_test_app_context(context.clone());
-            let slot = ServerContextSlot::new();
-            assert!(slot.install(context));
-            let mut legacy = s3s::service::S3ServiceBuilder::new(UnusedS3);
-            legacy.set_auth(super::super::IAMAuth::with_server_context(ROOT, ROOT_SECRET, slot.clone()));
-            legacy.set_route(crate::admin::make_admin_router(false, slot.clone()).unwrap());
-            legacy.set_host(s3s::host::MultiDomain::new(["s3.example.test"]).unwrap());
-            let legacy = legacy.build();
-            (env, slot, legacy)
+            context
         }
 
         fn admin_wire_failures(response: &(StatusCode, HeaderMap, Bytes), label: &str) -> Vec<String> {
@@ -7136,6 +7494,7 @@ mod tests {
             let control_plane = counted(answering(StatusCode::ACCEPTED), calls[0].clone());
             let gateway = counted(answering(StatusCode::IM_A_TEAPOT), calls[1].clone());
             let console = NativeConsoleEdgeService::for_config(&config, ServerContextSlot::new())
+                .expect("console endpoints")
                 .map(|service| counted(service, calls[2].clone()));
             let edge = S3StackService::new(gateway)
                 .with_native_console(console)
@@ -7320,7 +7679,7 @@ mod tests {
             inner,
             Some(RemoteAddr(peer)),
             proxy_layer,
-            false,
+            ListenerSettings::DATA,
             Some(RateLimitLayer::new(
                 Some(RateLimitQuota {
                     requests_per_minute: 1,
@@ -7334,7 +7693,8 @@ mod tests {
             None::<Arc<rustfs_keystone::KeystoneAuthProvider>>,
             HttpCompressionConfig::default(),
             ServerContextSlot::new(),
-            Arc::default()
+            Arc::default(),
+            None
         ))
     }
 
@@ -7343,9 +7703,15 @@ mod tests {
         config.console_enable = false;
         let readiness = Arc::new(GlobalReadiness::new());
         readiness.mark_stage(rustfs_common::SystemStage::FullReady);
-        start_http_server_inner(&config, readiness, ServerContextSlot::new(), Some(control))
-            .await
-            .expect("actual production HTTP listener")
+        start_http_server_inner(
+            &config,
+            BoundHttpListener::bind(&config, ListenerRole::Data).expect("bind data listener"),
+            readiness,
+            ServerContextSlot::new(),
+            Some(control),
+        )
+        .await
+        .expect("actual production HTTP listener")
     }
 
     async fn http_tls_leaf_fixture(control: Arc<HttpLeafTestControl>) -> (ShutdownHandle, SocketAddr, tempfile::TempDir) {
@@ -7363,9 +7729,15 @@ mod tests {
         config.tls_path = Some(directory.path().to_str().expect("TLS fixture path").to_owned());
         let readiness = Arc::new(GlobalReadiness::new());
         readiness.mark_stage(rustfs_common::SystemStage::FullReady);
-        let (shutdown, address) = start_http_server_inner(&config, readiness, ServerContextSlot::new(), Some(control))
-            .await
-            .expect("actual production TLS listener");
+        let (shutdown, address) = start_http_server_inner(
+            &config,
+            BoundHttpListener::bind(&config, ListenerRole::Data).expect("bind data listener"),
+            readiness,
+            ServerContextSlot::new(),
+            Some(control),
+        )
+        .await
+        .expect("actual production TLS listener");
         (shutdown, address, directory)
     }
 
@@ -8124,10 +8496,10 @@ mod tests {
         };
 
         /// Number of middleware layers in the canonical external stack order (see `EXTERNAL_STACK_CENSUS`).
-        /// Layers 1-2 are per-connection (`AddExtension`), 3-25 are stateless or conditional
+        /// Layers 1-2 are per-connection (`AddExtension`), 3-26 are stateless or conditional
         /// middleware layers retained after T2.12 (`rustfs/backlog#2771`) deleted the five
         /// S3-only s3s patch layers.
-        pub const MIDDLEWARE_LAYER_COUNT: usize = 25;
+        pub const MIDDLEWARE_LAYER_COUNT: usize = 26;
 
         /// Current HTTP/2 defaults (from rustfs_config).
         pub const H2_INITIAL_STREAM_WINDOW_SIZE: u32 = DEFAULT_H2_INITIAL_STREAM_WINDOW_SIZE;
@@ -8215,7 +8587,7 @@ mod tests {
 
     #[test]
     fn test_baseline_middleware_count() {
-        assert_eq!(baseline::MIDDLEWARE_LAYER_COUNT, 25);
+        assert_eq!(baseline::MIDDLEWARE_LAYER_COUNT, 26);
         assert_eq!(baseline::MIDDLEWARE_LAYER_COUNT, EXTERNAL_STACK_CENSUS.len());
     }
 
@@ -9493,7 +9865,7 @@ mod tests {
     fn s3_host_domains_accepts_bare_domain_without_listener_port_variant() {
         let config = test_config_with_domains(&["oss.example.com"]);
 
-        let domains = s3_host_domains(&config)
+        let domains = s3_host_domains(&config, ListenerRole::Data)
             .expect("bare domain should be valid")
             .expect("domains");
 
@@ -9504,7 +9876,7 @@ mod tests {
     fn s3_host_domains_deduplicates_port_equivalent_domains() {
         let config = test_config_with_domains(&["oss.example.com", "oss.example.com:9000", "logs.example.com:1234"]);
 
-        let domains = s3_host_domains(&config)
+        let domains = s3_host_domains(&config, ListenerRole::Data)
             .expect("port-equivalent duplicates should collapse")
             .expect("domains");
 
@@ -9515,7 +9887,7 @@ mod tests {
     fn s3_host_domains_rejects_real_subdomain_overlap_with_context() {
         let config = test_config_with_domains(&["example.com", "s3.example.com"]);
 
-        let err = s3_host_domains(&config).expect_err("real subdomain overlap must stay rejected");
+        let err = s3_host_domains(&config, ListenerRole::Data).expect_err("real subdomain overlap must stay rejected");
 
         assert_eq!(
             err.to_string(),
@@ -9527,7 +9899,7 @@ mod tests {
     fn s3_host_domains_reports_invalid_entries_before_later_overlaps() {
         let config = test_config_with_domains(&["example.com:9000", "example.com", "bad_name", "s3.example.com"]);
         assert_eq!(
-            s3_host_domains(&config).unwrap_err().to_string(),
+            s3_host_domains(&config, ListenerRole::Data).unwrap_err().to_string(),
             r#"invalid RUSTFS_SERVER_DOMAINS ["example.com:9000", "example.com", "bad_name", "s3.example.com"]: The domain is invalid"#
         );
     }
@@ -9550,26 +9922,31 @@ mod tests {
             ("site.example.", "invalid RUSTFS_WEBSITE_DOMAINS entry: site.example."),
         ] {
             temp_env::with_var("RUSTFS_WEBSITE_DOMAINS", Some(value), || {
-                assert_eq!(website_host_domains(&config).unwrap_err().to_string(), message);
+                assert_eq!(website_host_domains(&config, ListenerRole::Data).unwrap_err().to_string(), message);
             });
         }
         temp_env::with_var("RUSTFS_WEBSITE_DOMAINS", Some("Z.Example, ,A.Example"), || {
-            assert_eq!(website_host_domains(&config).unwrap().unwrap(), ["z.example", "a.example"]);
+            assert_eq!(
+                website_host_domains(&config, ListenerRole::Data).unwrap().unwrap(),
+                ["z.example", "a.example"]
+            );
         });
     }
 
     #[test]
     fn startup_host_domains_skip_empty_lists_and_console_configuration() {
         let mut config = test_config_with_domains(&[]);
-        assert_eq!(s3_host_domains(&config).unwrap(), None);
+        assert_eq!(s3_host_domains(&config, ListenerRole::Data).unwrap(), None);
         temp_env::with_var("RUSTFS_WEBSITE_DOMAINS", Some(", ,"), || {
-            assert_eq!(website_host_domains(&config).unwrap(), None);
+            assert_eq!(website_host_domains(&config, ListenerRole::Data).unwrap(), None);
         });
         config.server_domains.push("bad_name".to_owned());
-        config.console_enable = true;
         temp_env::with_var("RUSTFS_WEBSITE_DOMAINS", Some("bad_name"), || {
-            assert_eq!(s3_host_domains(&config).unwrap(), None);
-            assert_eq!(website_host_domains(&config).unwrap(), None);
+            for enabled in [false, true] {
+                config.console_enable = enabled;
+                assert_eq!(s3_host_domains(&config, ListenerRole::Management).unwrap(), None);
+                assert_eq!(website_host_domains(&config, ListenerRole::Management).unwrap(), None);
+            }
         });
     }
 
@@ -9588,6 +9965,42 @@ mod tests {
         assert!(s3_config.sig_v4_allowed_services.iter().any(|service| service == "s3"));
         assert!(s3_config.sig_v4_allowed_services.iter().any(|service| service == "sts"));
         assert!(s3_config.sig_v4_allowed_services.iter().any(|service| service == "s3tables"));
+    }
+
+    #[test]
+    fn listener_metrics_keep_roles_and_response_classes_separate() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let route = ListenerRoute::new("ready");
+        with_local_recorder(&recorder, || {
+            route.observe(ListenerRole::Management, Some(StatusCode::SERVICE_UNAVAILABLE), Duration::from_millis(5));
+            route.observe(ListenerRole::Data, Some(StatusCode::OK), Duration::from_millis(2));
+            record_tls_handshake_failure(ListenerRole::Management, "local", TlsHandshakeFailureKind::Timeout, &"timeout");
+        });
+        let rows = snapshotter.snapshot().into_vec();
+        for (listener, status, seconds) in [("s3", "2xx", 0.002), ("management", "5xx", 0.005)] {
+            assert_metric_counter(
+                &rows,
+                "rustfs_listener_requests_total",
+                &[("listener", listener), ("route", "ready"), ("status_class", status)],
+                1,
+            );
+            assert_metric_histogram(
+                &rows,
+                "rustfs_listener_request_duration_seconds",
+                &[("listener", listener), ("route", "ready")],
+                &[seconds],
+            );
+        }
+        assert_metric_counter(
+            &rows,
+            "rustfs_tls_handshake_failures",
+            &[
+                ("listener", "management"),
+                ("failure_type", TlsHandshakeFailureKind::Timeout.as_str()),
+            ],
+            1,
+        );
     }
 
     #[test]
@@ -11733,7 +12146,7 @@ mod tests {
         let hits = Arc::new(Mutex::new(Vec::new()));
         let service = PathDispatchService::new(
             MarkerService::new("external", Arc::clone(&hits)),
-            MarkerService::new("internode", Arc::clone(&hits)),
+            Some(MarkerService::new("internode", Arc::clone(&hits))),
         );
         for (path, expected) in [
             (crate::server::RPC_PREFIX, "internode"),
@@ -11747,6 +12160,18 @@ mod tests {
             assert_eq!(*hits, ["clone", "ready", expected], "{path}");
             hits.clear();
         }
+    }
+
+    #[tokio::test]
+    async fn management_rpc_paths_cannot_bypass_the_external_boundary() {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let service = PathDispatchService::new(MarkerService::new("external", Arc::clone(&hits)), None::<MarkerService>);
+        let request = HttpRequest::builder()
+            .uri("/rustfs/rpc/put_file_stream")
+            .body(())
+            .expect("request");
+        hyper::service::Service::call(&service, request).await.expect("response");
+        assert_eq!(*hits.lock().expect("hits"), ["clone", "ready", "external"]);
     }
 
     #[tokio::test]
@@ -11776,7 +12201,7 @@ mod tests {
                     )
                 });
                 hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), PathDispatchService::new(external, internode))
+                    .serve_connection(TokioIo::new(stream), PathDispatchService::new(external, Some(internode)))
                     .await
                     .expect("route connection completion");
             }
@@ -11959,9 +12384,9 @@ mod tests {
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Response::new(HybridBody::<EdgeBody, http_body_util::Empty<Bytes>>::Rest { rest_body: EdgeBody::from(Bytes::from(identity)) }))
                 });
                 let inner = Http3CoreService::new(inner);
-                Http3ExternalService::new(external_service_stack!(inner, Some(RemoteAddr(peer)), None::<rustfs_trusted_proxies::TrustedProxyLayer>, false,
+                Http3ExternalService::new(external_service_stack!(inner, Some(RemoteAddr(peer)), None::<rustfs_trusted_proxies::TrustedProxyLayer>, ListenerSettings::DATA,
                     Some(rate.clone()), true, server_readiness.clone(), Some(provider.clone()),
-                    HttpCompressionConfig::default(), ServerContextSlot::new(), Arc::default()))
+                    HttpCompressionConfig::default(), ServerContextSlot::new(), Arc::default(), None))
             }, 0, Duration::from_secs(1), receiver)?;
             let client_endpoint = client_endpoint(vec![cert])?;
             let (quic, mut client, driver) = connect(&client_endpoint, endpoint.local_addr()?).await?;
@@ -12008,14 +12433,15 @@ mod tests {
                     inner,
                     Some(RemoteAddr(peer)),
                     None::<rustfs_trusted_proxies::TrustedProxyLayer>,
-                    false,
+                    ListenerSettings::DATA,
                     None::<RateLimitLayer>,
                     true,
                     readiness.clone(),
                     None::<Arc<rustfs_keystone::KeystoneAuthProvider>>,
                     HttpCompressionConfig::default(),
                     ServerContextSlot::new(),
-                    Arc::default()
+                    Arc::default(),
+                    None
                 ))
             },
             0,
@@ -12152,13 +12578,14 @@ mod tests {
     /// is part of the chain whether or not the layer is installed at runtime.
     /// The fixture's own inner service is not part of it. `legacy_compat` marks
     /// the patch layers that `server::legacy_compat` still groups.
-    const EXTERNAL_STACK_CENSUS: [&str; 25] = [
+    const EXTERNAL_STACK_CENSUS: [&str; 26] = [
         "AddExtension",                        // Option<RemoteAddr>
         "AddExtension",                        // SocketAddr (optional)
         "TrustedProxyMiddleware",              // TrustedProxyLayer (optional)
         "MapRequest",                          // HTTP/3 forwarded-proto normalisation
         "ApiPrefixService",                    // RUSTFS_CONSOLE_API_PREFIX (optional)
         "ExternalRequestContextService",       //
+        "ListenerBoundaryService",             // immutable data or management role
         "StsQueryApiCompatService",            // legacy_compat
         "EmptyBodyContentLengthCompatService", // legacy_compat
         "CatchPanic",                          //
@@ -12262,13 +12689,14 @@ mod tests {
         KeepRetainedCompat,
     }
 
-    const EXTERNAL_MIDDLEWARE_MATRIX: [(&str, MatrixVerdict); 25] = [
+    const EXTERNAL_MIDDLEWARE_MATRIX: [(&str, MatrixVerdict); 26] = [
         ("AddExtension", MatrixVerdict::Keep),
         ("AddExtension", MatrixVerdict::Keep),
         ("TrustedProxyMiddleware", MatrixVerdict::Keep),
         ("MapRequest", MatrixVerdict::Keep),
         ("ApiPrefixService", MatrixVerdict::Keep),
         ("ExternalRequestContextService", MatrixVerdict::Keep),
+        ("ListenerBoundaryService", MatrixVerdict::Keep),
         ("StsQueryApiCompatService", MatrixVerdict::KeepRetainedCompat),
         ("EmptyBodyContentLengthCompatService", MatrixVerdict::KeepRetainedCompat),
         ("CatchPanic", MatrixVerdict::Keep),
@@ -12314,14 +12742,15 @@ mod tests {
             inner,
             None::<RemoteAddr>,
             None::<rustfs_trusted_proxies::TrustedProxyLayer>,
-            false,
+            ListenerSettings::DATA,
             None::<RateLimitLayer>,
             false,
             readiness,
             None::<Arc<rustfs_keystone::KeystoneAuthProvider>>,
             HttpCompressionConfig::default(),
             ServerContextSlot::new(),
-            Arc::default()
+            Arc::default(),
+            None
         );
         fn pin_request_type<S: Service<HttpRequest<Incoming>>>(_: &S) {}
         pin_request_type(&stack);
@@ -12352,7 +12781,7 @@ mod tests {
         assert_eq!(
             EXTERNAL_MIDDLEWARE_MATRIX.len(),
             baseline::MIDDLEWARE_LAYER_COUNT,
-            "baseline::MIDDLEWARE_LAYER_COUNT must match the 25-layer T2.12 matrix"
+            "baseline::MIDDLEWARE_LAYER_COUNT must match the external middleware matrix"
         );
 
         let keep_count = EXTERNAL_MIDDLEWARE_MATRIX
@@ -12363,7 +12792,7 @@ mod tests {
             .iter()
             .filter(|(_, verdict)| *verdict == MatrixVerdict::KeepRetainedCompat)
             .count();
-        assert_eq!(keep_count, 20);
+        assert_eq!(keep_count, 21);
         assert_eq!(retained_compat_count, 5);
 
         for retired in RETIRED_S3S_COMPAT_LAYERS {
@@ -12479,7 +12908,7 @@ mod tests {
     fn http_listener_socket_keepalive_policy() {
         let socket =
             socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP)).expect("TCP socket");
-        configure_listener_socket(&socket, 0).expect("configure listener socket");
+        configure_listener_socket(&socket, 0, false).expect("configure listener socket");
 
         #[cfg(target_vendor = "apple")]
         {
@@ -12507,7 +12936,7 @@ mod tests {
     async fn http_accepted_socket_receives_tcp_keepalive() {
         let raw_listener =
             socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP)).expect("TCP socket");
-        configure_listener_socket(&raw_listener, 0).expect("configure listener socket");
+        configure_listener_socket(&raw_listener, 0, false).expect("configure listener socket");
         let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback address");
         raw_listener.bind(&bind_addr.into()).expect("bind loopback listener");
         raw_listener.listen(16).expect("listen loopback listener");

@@ -30,7 +30,8 @@ use rustfs_storage_api as storage_contracts;
 
 pub(crate) mod ecstore_integrity {
     pub(crate) use rustfs_ecstore::api::integrity::{
-        IntegrityError, JobRequest, control_job, create_job, get_job, inventory, readiness, resume_job,
+        AuditPlan, IntegrityError, ItemState, Job, JobControl, JobMode, JobRequest, JobState, Protection, Readiness,
+        control_if_current, control_job, create_job, get_job, inventory, plan_audit, readiness, resume_job,
     };
 }
 
@@ -314,7 +315,8 @@ pub(crate) mod options_consumer {
         extract_metadata, extract_metadata_from_mime, extract_metadata_from_mime_with_object_name,
         get_complete_multipart_upload_opts_with_replication_authorization, get_content_sha256_with_query, get_opts,
         has_replication_retention_update, namespace_reserved_user_metadata, normalize_content_encoding_for_storage,
-        preserve_unclassified_user_metadata, put_opts_with_replication_authorization, validate_archive_content_encoding,
+        preserve_unclassified_user_metadata, put_opts_with_bucket_metadata, put_opts_with_replication_authorization,
+        validate_archive_content_encoding,
     };
     pub(crate) use rustfs_ecstore::api::rio::validate_compression_scheme;
 
@@ -503,6 +505,7 @@ pub(crate) mod s3_api_consumer {
 }
 
 pub(crate) mod sse_consumer {
+    pub(crate) use super::super::s3_support::resolve_bucket_object_lock_config_state;
     pub(crate) use super::super::sse::{
         EncryptionKeyKind, EncryptionMaterialExt, SseKmsPrincipalExt, bucket_default_write_sse, build_ssec_read_headers,
         encryption_material_to_metadata, extract_ssec_params_from_headers, extract_ssekms_context_from_headers, init_sse_startup,
@@ -713,11 +716,12 @@ pub(crate) mod ecstore_metrics {
 pub(crate) mod ecstore_notification {
     pub(crate) use rustfs_ecstore::api::notification::{
         ClusterTierDailyStats, CrossPoolFenceFleetProofToken, NotificationPeerErr, NotificationSys,
-        acquire_cross_pool_fence_fleet_proof, acquire_or_probe_cross_pool_fence_fleet_proof,
-        configured_fleet_topology_fingerprint, cross_pool_fence_fleet_proof_matches, get_global_notification_sys,
-        has_decommission_target_fence_fleet_proof, ilm_recovery_export_local_process_epoch,
-        mrf_lifecycle_reader_local_process_epoch, new_global_notification_sys, replace_remote_version_state_probe_topology,
-        start_remote_version_state_fleet_probe, trigger_fleet_capability_probe_refresh,
+        acquire_cross_pool_fence_fleet_proof, acquire_legacy_transition_state_reconcile_fleet_proof,
+        acquire_or_probe_cross_pool_fence_fleet_proof, configured_fleet_topology_fingerprint,
+        cross_pool_fence_fleet_proof_matches, get_global_notification_sys, has_decommission_target_fence_fleet_proof,
+        ilm_recovery_export_local_process_epoch, mrf_lifecycle_reader_local_process_epoch, new_global_notification_sys,
+        replace_remote_version_state_probe_topology, start_remote_version_state_fleet_probe,
+        trigger_fleet_capability_probe_refresh,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::notification::{
@@ -1042,12 +1046,26 @@ impl StorageReplicationPoolHandle {
         Box::pin(async move { self.inner.get_bucket_resync_status(bucket).await })
     }
 
-    #[cfg(test)]
     pub(crate) fn read_durable_bucket_resync_status<'a>(
         &'a self,
         bucket: &'a str,
     ) -> BoxFuture<'a, Result<ecstore_bucket::replication::BucketReplicationResyncStatus>> {
         Box::pin(async move { self.inner.read_durable_bucket_resync_status(bucket).await })
+    }
+
+    pub(crate) fn read_batch_result<'a>(
+        &'a self,
+        opts: &'a ecstore_bucket::replication::ResyncOpts,
+    ) -> BoxFuture<'a, Result<ecstore_bucket::replication::BucketReplicationResyncStatus>> {
+        Box::pin(async move { self.inner.read_batch_result(opts).await })
+    }
+
+    pub(crate) fn cancel_bucket_resync_run(
+        &self,
+        opts: ecstore_bucket::replication::ResyncOpts,
+        started: time::OffsetDateTime,
+    ) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move { self.inner.clone().cancel_bucket_resync_run(opts, started).await })
     }
 
     pub(crate) fn cancel_bucket_resync<'a>(&'a self, opts: ecstore_bucket::replication::ResyncOpts) -> BoxFuture<'a, Result<()>> {
@@ -2632,6 +2650,16 @@ pub(crate) fn update_bucket_metadata_config_if_incarnation<'a>(
         record_scanner_maintenance_config_change(bucket, config_file);
         Ok(updated_at)
     })
+}
+
+pub(crate) async fn update_versioned_bucket_replication(
+    bucket: &str,
+    data: Vec<u8>,
+    expected_incarnation: Option<uuid::Uuid>,
+) -> Result<time::OffsetDateTime> {
+    let updated = ecstore_bucket::metadata_sys::update_versioned_bucket_replication(bucket, data, expected_incarnation).await?;
+    record_scanner_maintenance_config_change(bucket, ecstore_bucket::metadata::BUCKET_REPLICATION_CONFIG);
+    Ok(updated)
 }
 
 pub(crate) fn acquire_bucket_metadata_transaction_lock<'a>(

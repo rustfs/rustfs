@@ -76,6 +76,92 @@ pub struct MrfResponsibilityObservation {
     pub revision: Option<String>,
 }
 
+/// The part of a responsibility that can be returned by the administrative list.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MrfRevisionRow {
+    pub id: Uuid,
+    pub state: String,
+    pub revision: String,
+    pub bucket_incarnation_id: Option<Uuid>,
+}
+
+impl MrfRevisionRow {
+    pub fn new(row: MrfLegacyResponsibility, revision: String) -> Self {
+        let bucket_incarnation_id = if row.status == "active" {
+            row.source_bucket_incarnation_id
+        } else {
+            row.bucket_incarnation_id
+        };
+        Self {
+            id: row.responsibility_id,
+            state: row.status.to_ascii_uppercase(),
+            revision,
+            bucket_incarnation_id,
+        }
+    }
+}
+
+/// One bounded observation of a single owner. No object keys or audit details
+/// cross the wire, and no per-row follow-up RPC can observe a later generation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MrfRevisionPage {
+    pub owner: Uuid,
+    pub generation: u64,
+    pub rows: Vec<MrfRevisionRow>,
+    pub next_cursor: Option<Uuid>,
+}
+
+pub(super) fn revision_page(
+    runtime: &MrfRuntime,
+    after: Option<Uuid>,
+    limit: usize,
+    parked: bool,
+) -> Result<MrfRevisionPage, MrfLifecycleControlError> {
+    runtime.management_history()?;
+    let owner = runtime.checkpoint_owner;
+    let (rows, next_cursor) = runtime.partial_writes.list_by_state(after, limit, parked);
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            let revision = runtime
+                .partial_writes
+                .management_revision(row.responsibility_id, owner)
+                .ok_or(MrfLifecycleControlError::Unavailable)?;
+            Ok(MrfRevisionRow::new(row, revision))
+        })
+        .collect::<Result<_, MrfLifecycleControlError>>()?;
+    Ok(MrfRevisionPage {
+        owner,
+        generation: runtime.partial_writes.management_generation(),
+        rows,
+        next_cursor,
+    })
+}
+
+/// Lists one bounded page of responsibilities and their guarded-write revisions.
+///
+/// # Errors
+/// Rejects invalid cursors, saturated admission and unavailable checkpoint history.
+pub async fn list_revisions(
+    after: Option<Uuid>,
+    limit: usize,
+    parked: bool,
+) -> Result<MrfRevisionPage, MrfLifecycleControlError> {
+    if limit == 0 || limit > super::MRF_LIFECYCLE_LIST_MAX_LIMIT || after.is_some_and(|id| id.is_nil()) {
+        return Err(MrfLifecycleControlError::InvalidAction("invalid responsibility page".into()));
+    }
+    query(|permit, response| MrfLifecycleCommand::ListRevisions {
+        after,
+        limit,
+        parked,
+        response,
+        _permit: permit,
+    })
+    .await
+}
+
 /// Returns the last published sample without scanning or queueing work.
 ///
 /// # Errors
@@ -574,6 +660,14 @@ mod tests {
             .expect("active revision");
         let request_id = Uuid::new_v4();
         let expected_bucket_incarnation_id = row.source_bucket_incarnation_id.expect("expected source generation");
+        let (listed, ()) = tokio::join!(list_revisions(None, 256, false), async {
+            let command = receiver.recv().await.expect("queued revision page");
+            runtime.handle_lifecycle_command(&manager, command).await;
+        });
+        let before_page = listed.expect("active revision page");
+        let key = before_page.rows.iter().find(|row| row.id == active).expect("active row");
+        assert_eq!(key.revision, revision);
+        assert_eq!(key.bucket_incarnation_id, Some(expected_bucket_incarnation_id));
         let request = |expected_revision, actor: &str| MrfManagementActionRequest {
             responsibility_id: active,
             request_id,
@@ -709,11 +803,17 @@ mod tests {
             .guarded_action(&manager, request(revision.clone(), "operator"))
             .await
             .expect("guarded recheck");
+        let after = revision_page(&runtime, None, 256, false).expect("active after recheck");
+        assert_eq!(before_page.rows.len(), after.rows.len());
+        assert_eq!(before_page.owner, after.owner);
+        assert_ne!(before_page.generation, after.generation);
+        assert_ne!(after.rows.iter().find(|row| row.id == active).expect("updated row").revision, revision);
         let (owner, sequence) = runtime.runtime_checkpoint.expect("guarded action published a checkpoint");
         runtime
             .guarded_action(&manager, request(revision.clone(), "operator"))
             .await
             .expect("same frozen request");
+        assert_eq!(runtime.partial_writes.management_generation(), after.generation);
         assert_eq!(
             runtime.runtime_checkpoint,
             Some((owner, sequence)),
@@ -784,6 +884,12 @@ mod tests {
 
     #[tokio::test]
     async fn management_query_bounds_and_queue_errors_are_explicit() {
+        for (cursor, limit) in [(Some(Uuid::nil()), 1), (None, 0), (None, 257)] {
+            assert!(matches!(
+                list_revisions(cursor, limit, true).await,
+                Err(MrfLifecycleControlError::InvalidAction(_))
+            ));
+        }
         assert!(matches!(
             responsibility(Uuid::nil()).await,
             Err(MrfLifecycleControlError::InvalidAction(_))

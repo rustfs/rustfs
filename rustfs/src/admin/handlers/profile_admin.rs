@@ -35,9 +35,10 @@ use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 use tracing::error;
 use url::form_urlencoded;
+
+pub(super) const LOCAL_PPROF_STATUS: &str = "not_supported";
 
 #[derive(Serialize)]
 struct ProfileStatus {
@@ -126,7 +127,7 @@ impl Operation for ProfileStatusHandler {
 
         let status = ProfileStatus {
             enabled: "false",
-            status: "not_supported",
+            status: LOCAL_PPROF_STATUS,
             platform: std::env::consts::OS,
             message: crate::profiling::LOCAL_CPU_PPROF_UNSUPPORTED_SUMMARY,
         };
@@ -425,7 +426,7 @@ impl Operation for TraceHandler {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/x-ndjson"));
         Ok(AdminResponse::with_headers(
             StatusCode::OK,
-            Body::from_stream(ReceiverStream::new(rx)),
+            Body::from_stream(super::observation_stream::authorized(req, AdminAction::TraceAdminAction, rx)),
             headers,
         ))
     }

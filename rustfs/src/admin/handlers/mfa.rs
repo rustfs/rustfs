@@ -42,7 +42,8 @@
 use super::account_audit::{
     AccountAuditContext, AccountAuditFailure, AccountAuditOperation, AccountAuditRecord, MfaMethod, emit as emit_audit,
 };
-use super::owned_admin_json_response;
+use super::{admin_v5::json_headers, owned_admin_json_response};
+use super::{admin_v5::read_limited_json_body, self_service_v5};
 use crate::admin::auth::{AdminRequestOrigin, SelfServiceMutation, action_credentials_from_envelope, validate_admin_request};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
@@ -50,7 +51,7 @@ use crate::admin::runtime_sources::{current_token_signing_key, object_store_from
 use crate::admin::service::caller_identity::CallerIdentity;
 use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::storage_api::s3::{self, S3Error, S3ErrorCode, S3Result};
-use crate::admin::utils::read_compatible_admin_body;
+use crate::admin::utils::{owned_json_response, read_admin_body, read_compatible_admin_body};
 use crate::app::RequestEnvelope;
 use crate::auth::constant_time_eq;
 use futures::future::BoxFuture;
@@ -59,11 +60,13 @@ use hyper::Method;
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_iam::mfa::{MfaServiceError, MfaVerification, service as mfa_service};
+use rustfs_iam::store::object::ObjectStore;
+use rustfs_iam::sys::{BindingTarget, IamSys};
 use rustfs_madmin::account::{MfaChallengeResponse, MfaCodeRequest, MfaDisableRequest, UserMfaStatus};
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::Body;
 use rustfs_utils::MaskedAccessKey;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use tracing::{info, warn};
@@ -82,13 +85,25 @@ pub(crate) const USER_MFA_ROUTE: &str = "/rustfs/admin/v3/user/mfa";
 
 pub fn register_mfa_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
     r.insert(Method::GET, ACCOUNT_MFA_ROUTE, AdminOperation(&AccountMfaStatusHandler {}))?;
-    r.insert(Method::POST, ACCOUNT_MFA_ENROLL_ROUTE, AdminOperation(&AccountMfaEnrollHandler {}))?;
-    r.insert(Method::POST, ACCOUNT_MFA_ACTIVATE_ROUTE, AdminOperation(&AccountMfaActivateHandler {}))?;
-    r.insert(Method::POST, ACCOUNT_MFA_DISABLE_ROUTE, AdminOperation(&AccountMfaDisableHandler {}))?;
+    r.insert(
+        Method::POST,
+        ACCOUNT_MFA_ENROLL_ROUTE,
+        AdminOperation(&AccountMfaEnrollHandler::Compatible),
+    )?;
+    r.insert(
+        Method::POST,
+        ACCOUNT_MFA_ACTIVATE_ROUTE,
+        AdminOperation(&AccountMfaActivateHandler::Compatible),
+    )?;
+    r.insert(
+        Method::POST,
+        ACCOUNT_MFA_DISABLE_ROUTE,
+        AdminOperation(&AccountMfaDisableHandler::Compatible),
+    )?;
     r.insert(
         Method::POST,
         ACCOUNT_MFA_RECOVERY_CODES_ROUTE,
-        AdminOperation(&AccountMfaRecoveryCodesHandler {}),
+        AdminOperation(&AccountMfaRecoveryCodesHandler::Compatible),
     )?;
     r.insert(Method::GET, MFA_CHALLENGE_ROUTE, AdminOperation(&MfaChallengeHandler {}))?;
     r.insert(Method::GET, USER_MFA_ROUTE, AdminOperation(&UserMfaStatusHandler {}))?;
@@ -246,8 +261,59 @@ impl Operation for AccountMfaStatusHandler {
     }
 }
 
+// Enrolling a new factor must not outlive the identity that requested it.
+// Pin the same parent as user deletion only after consuming the request body.
+struct EnrollmentOwner {
+    iam: Arc<IamSys<ObjectStore>>,
+    revision: Option<[u8; 16]>,
+}
+
+impl EnrollmentOwner {
+    async fn observe(req: &AdminRequest, store: &ECStore, caller: &CallerIdentity) -> S3Result<Option<Self>> {
+        if caller.credentials_source != rustfs_madmin::account::CredentialsSource::Iam
+            || !super::admin_v5::can_write_local_settings(store)
+        {
+            return Ok(None);
+        }
+        let iam = crate::admin::runtime_sources::app_context_from_envelope(req.envelope())
+            .filter(|app| app.iam().is_ready())
+            .ok_or_else(|| S3Error::new(S3ErrorCode::ServiceUnavailable))?
+            .iam()
+            .handle();
+        let (status, revision) = iam
+            .user_status_with_revision(&caller.access_key)
+            .await
+            .map_err(|_| S3Error::new(S3ErrorCode::AccessDenied))?;
+        if status != rustfs_madmin::AccountStatus::Enabled {
+            return Err(S3Error::new(S3ErrorCode::AccessDenied));
+        }
+        Ok(Some(Self { iam, revision }))
+    }
+
+    async fn pin<'a>(owner: Option<&'a Self>, id: &str) -> S3Result<Option<BindingTarget<'a>>> {
+        let Some(owner) = owner else { return Ok(None) };
+        let guard = owner
+            .iam
+            .lock_binding_target(id, false)
+            .await
+            .map_err(|_| S3Error::new(S3ErrorCode::ServiceUnavailable))?;
+        let (status, revision) = owner
+            .iam
+            .user_status_with_revision(id)
+            .await
+            .map_err(|_| S3Error::new(S3ErrorCode::AccessDenied))?;
+        if status != rustfs_madmin::AccountStatus::Enabled || revision != owner.revision {
+            return Err(S3Error::new(S3ErrorCode::AccessDenied));
+        }
+        Ok(Some(guard))
+    }
+}
+
 /// `POST /rustfs/admin/v3/account/mfa/enroll`
-pub struct AccountMfaEnrollHandler {}
+pub(super) enum AccountMfaEnrollHandler {
+    Compatible,
+    V5,
+}
 
 #[async_trait::async_trait]
 impl Operation for AccountMfaEnrollHandler {
@@ -255,6 +321,7 @@ impl Operation for AccountMfaEnrollHandler {
         let caller = resolve_self_service_caller(&req).await?;
         let audit = AccountAuditContext::from_envelope(req.envelope());
         let store = store_from_req(&req)?;
+        let owner = EnrollmentOwner::observe(&req, &store, &caller).await?;
         let path = req.uri().path().to_string();
         let now = OffsetDateTime::now_utc();
 
@@ -266,15 +333,26 @@ impl Operation for AccountMfaEnrollHandler {
             .await
             .map_err(map_service_error)?
         {
-            let body =
-                read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, &path, &caller.credentials.secret_key)
+            let request: MfaDisableRequest = match self {
+                Self::V5 => read_limited_json_body::<self_service_v5::FactorProof>(&mut req, self_service_v5::LIMIT)
+                    .await?
+                    .into(),
+                Self::Compatible => {
+                    let body = read_compatible_admin_body(
+                        req.take_body(),
+                        MAX_ADMIN_REQUEST_BODY_SIZE,
+                        &path,
+                        &caller.credentials.secret_key,
+                    )
                     .await?;
-            let request: MfaDisableRequest = serde_json::from_slice(&body).map_err(|e| {
-                s3::error(
-                    S3ErrorCode::InvalidRequest,
-                    format!("replacing an active second factor requires a code from it and the current secret key: {e}"),
-                )
-            })?;
+                    serde_json::from_slice(&body).map_err(|e| {
+                        s3::error(
+                            S3ErrorCode::InvalidRequest,
+                            format!("replacing an active second factor requires a code from it and the current secret key: {e}"),
+                        )
+                    })?
+                }
+            };
             ensure_current_secret_key(
                 req.envelope(),
                 &caller,
@@ -285,9 +363,20 @@ impl Operation for AccountMfaEnrollHandler {
             .await?;
             Some(request.code)
         } else {
+            // First-time enrollment has no input fields, but the stream must be
+            // verified before the handler persists the pending factor.
+            match self {
+                Self::Compatible => {
+                    read_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE).await?;
+                }
+                Self::V5 => {
+                    read_limited_json_body::<self_service_v5::FirstEnrollment>(&mut req, self_service_v5::LIMIT).await?;
+                }
+            }
             None
         };
 
+        let _parent = EnrollmentOwner::pin(owner.as_ref(), &caller.access_key).await?;
         let response = match mfa_service::enroll(store, &caller.access_key, current_code.as_deref(), now).await {
             Ok(response) => response,
             Err(err) => {
@@ -320,12 +409,18 @@ impl Operation for AccountMfaEnrollHandler {
             "admin mfa state"
         );
 
-        owned_admin_json_response(&path, &caller.credentials.secret_key, StatusCode::OK, &response)
+        match self {
+            Self::V5 => self_service_v5::enrollment(response),
+            Self::Compatible => owned_admin_json_response(&path, &caller.credentials.secret_key, StatusCode::OK, &response),
+        }
     }
 }
 
 /// `POST /rustfs/admin/v3/account/mfa/activate`
-pub struct AccountMfaActivateHandler {}
+pub(super) enum AccountMfaActivateHandler {
+    Compatible,
+    V5,
+}
 
 #[async_trait::async_trait]
 impl Operation for AccountMfaActivateHandler {
@@ -333,14 +428,27 @@ impl Operation for AccountMfaActivateHandler {
         let caller = resolve_self_service_caller(&req).await?;
         let audit = AccountAuditContext::from_envelope(req.envelope());
         let store = store_from_req(&req)?;
+        let owner = EnrollmentOwner::observe(&req, &store, &caller).await?;
         let path = req.uri().path().to_string();
 
-        let body =
-            read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, &path, &caller.credentials.secret_key)
+        let request: MfaCodeRequest = match self {
+            Self::V5 => read_limited_json_body::<self_service_v5::Code>(&mut req, self_service_v5::LIMIT)
+                .await?
+                .into(),
+            Self::Compatible => {
+                let body = read_compatible_admin_body(
+                    req.take_body(),
+                    MAX_ADMIN_REQUEST_BODY_SIZE,
+                    &path,
+                    &caller.credentials.secret_key,
+                )
                 .await?;
-        let request: MfaCodeRequest = serde_json::from_slice(&body)
-            .map_err(|e| s3::error(S3ErrorCode::InvalidRequest, format!("invalid activation request: {e}")))?;
+                serde_json::from_slice(&body)
+                    .map_err(|e| s3::error(S3ErrorCode::InvalidRequest, format!("invalid activation request: {e}")))?
+            }
+        };
 
+        let _parent = EnrollmentOwner::pin(owner.as_ref(), &caller.access_key).await?;
         let response = match mfa_service::activate(store, &caller.access_key, &request.code, OffsetDateTime::now_utc()).await {
             Ok(response) => response,
             Err(err) => {
@@ -374,12 +482,18 @@ impl Operation for AccountMfaActivateHandler {
                 .with_recovery_codes_remaining(response.recovery_codes.len() as u32),
         );
 
-        owned_admin_json_response(&path, &caller.credentials.secret_key, StatusCode::OK, &response)
+        match self {
+            Self::V5 => self_service_v5::recovery(response),
+            Self::Compatible => owned_admin_json_response(&path, &caller.credentials.secret_key, StatusCode::OK, &response),
+        }
     }
 }
 
 /// `POST /rustfs/admin/v3/account/mfa/disable`
-pub struct AccountMfaDisableHandler {}
+pub(super) enum AccountMfaDisableHandler {
+    Compatible,
+    V5,
+}
 
 #[async_trait::async_trait]
 impl Operation for AccountMfaDisableHandler {
@@ -389,11 +503,22 @@ impl Operation for AccountMfaDisableHandler {
         let store = store_from_req(&req)?;
         let path = req.uri().path().to_string();
 
-        let body =
-            read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, &path, &caller.credentials.secret_key)
+        let request: MfaDisableRequest = match self {
+            Self::V5 => read_limited_json_body::<self_service_v5::FactorProof>(&mut req, self_service_v5::LIMIT)
+                .await?
+                .into(),
+            Self::Compatible => {
+                let body = read_compatible_admin_body(
+                    req.take_body(),
+                    MAX_ADMIN_REQUEST_BODY_SIZE,
+                    &path,
+                    &caller.credentials.secret_key,
+                )
                 .await?;
-        let request: MfaDisableRequest = serde_json::from_slice(&body)
-            .map_err(|e| s3::error(S3ErrorCode::InvalidRequest, format!("invalid disable request: {e}")))?;
+                serde_json::from_slice(&body)
+                    .map_err(|e| s3::error(S3ErrorCode::InvalidRequest, format!("invalid disable request: {e}")))?
+            }
+        };
 
         // Step-up: the second factor alone is not enough to remove the second
         // factor. The console signs with a short-lived STS session, so a
@@ -437,12 +562,18 @@ impl Operation for AccountMfaDisableHandler {
             "admin mfa state"
         );
 
-        Ok(empty_ok())
+        match self {
+            Self::Compatible => Ok(empty_ok()),
+            Self::V5 => owned_json_response(StatusCode::OK, &serde_json::json!({})),
+        }
     }
 }
 
 /// `POST /rustfs/admin/v3/account/mfa/recovery-codes`
-pub struct AccountMfaRecoveryCodesHandler {}
+pub(super) enum AccountMfaRecoveryCodesHandler {
+    Compatible,
+    V5,
+}
 
 #[async_trait::async_trait]
 impl Operation for AccountMfaRecoveryCodesHandler {
@@ -452,11 +583,22 @@ impl Operation for AccountMfaRecoveryCodesHandler {
         let store = store_from_req(&req)?;
         let path = req.uri().path().to_string();
 
-        let body =
-            read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, &path, &caller.credentials.secret_key)
+        let request: MfaCodeRequest = match self {
+            Self::V5 => read_limited_json_body::<self_service_v5::Code>(&mut req, self_service_v5::LIMIT)
+                .await?
+                .into(),
+            Self::Compatible => {
+                let body = read_compatible_admin_body(
+                    req.take_body(),
+                    MAX_ADMIN_REQUEST_BODY_SIZE,
+                    &path,
+                    &caller.credentials.secret_key,
+                )
                 .await?;
-        let request: MfaCodeRequest = serde_json::from_slice(&body)
-            .map_err(|e| s3::error(S3ErrorCode::InvalidRequest, format!("invalid recovery-code request: {e}")))?;
+                serde_json::from_slice(&body)
+                    .map_err(|e| s3::error(S3ErrorCode::InvalidRequest, format!("invalid recovery-code request: {e}")))?
+            }
+        };
 
         let response =
             match mfa_service::regenerate_recovery_codes(store, &caller.access_key, &request.code, OffsetDateTime::now_utc())
@@ -489,7 +631,10 @@ impl Operation for AccountMfaRecoveryCodesHandler {
             .with_recovery_codes_remaining(response.recovery_codes.len() as u32),
         );
 
-        owned_admin_json_response(&path, &caller.credentials.secret_key, StatusCode::OK, &response)
+        match self {
+            Self::V5 => self_service_v5::recovery(response),
+            Self::Compatible => owned_admin_json_response(&path, &caller.credentials.secret_key, StatusCode::OK, &response),
+        }
     }
 }
 
@@ -506,40 +651,77 @@ pub struct MfaChallengeHandler {}
 impl Operation for MfaChallengeHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let caller = CallerIdentity::resolve_envelope_with_context(req.envelope()).await?;
-        let audit = AccountAuditContext::from_envelope(req.envelope());
-        let store = store_from_req(&req)?;
-        let now = OffsetDateTime::now_utc();
-
-        let required = mfa_service::is_enabled(store, &caller.access_key, now)
-            .await
-            .map_err(map_service_error)?;
-
-        let response = if required {
-            let Some(signing_key) = action_credentials_from_envelope(req.envelope()).map(|cred| cred.secret_key) else {
-                return Err(s3::error(S3ErrorCode::InternalError, "the session signing key is not initialized"));
-            };
-            let challenge = mfa_service::issue_challenge(&caller.access_key, now, signing_key.as_bytes());
-
-            emit_audit(
-                &audit,
-                AccountAuditRecord::success(AccountAuditOperation::MfaChallengeIssued, &caller.access_key, caller.identity_type)
-                    .with_session_access_key(caller.session_access_key.as_deref()),
-            );
-
-            MfaChallengeResponse {
-                required: true,
-                challenge: Some(challenge),
-                expires_at: Some(now + time::Duration::seconds(mfa_service::challenge_ttl_seconds() as i64)),
-            }
-        } else {
-            MfaChallengeResponse {
-                required: false,
-                challenge: None,
-                expires_at: None,
-            }
-        };
-
+        let response = login_challenge(&req, &caller).await?;
         owned_admin_json_response(req.uri().path(), &caller.credentials.secret_key, StatusCode::OK, &response)
+    }
+}
+
+async fn login_challenge(req: &AdminRequest, caller: &CallerIdentity) -> S3Result<MfaChallengeResponse> {
+    let audit = AccountAuditContext::from_envelope(req.envelope());
+    let store = store_from_req(req)?;
+    let now = OffsetDateTime::now_utc();
+
+    let required = mfa_service::is_enabled(store, &caller.access_key, now)
+        .await
+        .map_err(map_service_error)?;
+
+    Ok(if required {
+        let Some(signing_key) = action_credentials_from_envelope(req.envelope()).map(|cred| cred.secret_key) else {
+            return Err(s3::error(S3ErrorCode::InternalError, "the session signing key is not initialized"));
+        };
+        let challenge = mfa_service::issue_challenge(&caller.access_key, now, signing_key.as_bytes());
+
+        emit_audit(
+            &audit,
+            AccountAuditRecord::success(AccountAuditOperation::MfaChallengeIssued, &caller.access_key, caller.identity_type)
+                .with_session_access_key(caller.session_access_key.as_deref()),
+        );
+
+        MfaChallengeResponse {
+            required: true,
+            challenge: Some(challenge),
+            expires_at: Some(now + time::Duration::seconds(mfa_service::challenge_ttl_seconds() as i64)),
+        }
+    } else {
+        MfaChallengeResponse {
+            required: false,
+            challenge: None,
+            expires_at: None,
+        }
+    })
+}
+
+pub(super) struct BeginMfaChallengeV5Handler;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct V5MfaChallenge {
+    required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    challenge: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
+    expire_time: Option<OffsetDateTime>,
+}
+
+#[async_trait::async_trait]
+impl Operation for BeginMfaChallengeV5Handler {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.uri().query().is_some_and(|query| !query.is_empty()) || req.take_body().store_all_limited(0).await.is_err() {
+            return Err(s3::error(S3ErrorCode::InvalidRequest, "MFA challenge accepts no query or body"));
+        }
+        let caller = CallerIdentity::resolve_envelope_with_context(req.envelope()).await?;
+        let challenge = login_challenge(&req, &caller).await?;
+        let (status, mut headers, body) = owned_json_response(
+            StatusCode::OK,
+            &V5MfaChallenge {
+                required: challenge.required,
+                challenge: challenge.challenge,
+                expire_time: challenge.expires_at,
+            },
+        )?
+        .into_parts();
+        json_headers(&mut headers);
+        Ok(AdminResponse::with_headers(status, body, headers))
     }
 }
 
@@ -846,6 +1028,41 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn enrollment_waiting_for_user_deletion_cannot_target_the_replacement() {
+        use rustfs_iam::store::{Store as _, object::IAM_CONFIG_PREFIX};
+        use rustfs_iam::sys::UserChange;
+        use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+        crate::app::gating_test_env::run_large_stack_test("mfa-owner-replacement", || async {
+            let (_directory, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            ObjectStore::new(store.clone())
+                .save_iam_config(serde_json::json!({"version":1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+                .await
+                .unwrap();
+            let iam = rustfs_iam::build_iam_sys(store).await.unwrap();
+            let name = format!("mfa-owner-{}", uuid::Uuid::new_v4().simple());
+            let input = AddOrUpdateUserReq {
+                secret_key: "mfa-owner-fixture".to_owned(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            };
+            iam.create_user(&name, &input).await.unwrap();
+            let owner = EnrollmentOwner {
+                iam: iam.clone(),
+                revision: iam.user_status_with_revision(&name).await.unwrap().1,
+            };
+            assert!(owner.revision.is_some());
+            let deletion = iam.prepare_user_change(&name, UserChange::Delete, |_| true).await.unwrap();
+            let mut waiting = Box::pin(EnrollmentOwner::pin(Some(&owner), &name));
+            assert!(futures::poll!(&mut waiting).is_pending());
+            deletion.commit().await.unwrap();
+            assert!(waiting.await.is_err());
+            iam.create_user(&name, &input).await.unwrap();
+            assert!(EnrollmentOwner::pin(Some(&owner), &name).await.is_err());
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn reenroll_requires_step_up_and_enforces_lockout() {
         crate::app::gating_test_env::run_large_stack_test("admin-mfa-reenroll-step-up", || async {
             use crate::admin::operation::test_support::TestRequest;
@@ -921,7 +1138,7 @@ mod tests {
                     )
                     .build();
                 assert_eq!(
-                    AccountMfaEnrollHandler {}
+                    AccountMfaEnrollHandler::Compatible
                         .call(restricted_enroll_req, Params::new())
                         .await
                         .expect_err("restricted STS must not enroll parent MFA")
@@ -956,7 +1173,7 @@ mod tests {
                         .header("x-amz-security-token", &sts.session_token)
                         .credentials(&sts.access_key, &sts.secret_key, Some(&sts.session_token))
                         .build();
-                    let (status, _, mut body) = AccountMfaEnrollHandler {}
+                    let (status, _, mut body) = AccountMfaEnrollHandler::Compatible
                         .call(req, Params::new())
                         .await
                         .expect("first-time enroll should succeed")
@@ -972,7 +1189,7 @@ mod tests {
                         .credentials(&sts.access_key, &sts.secret_key, Some(&sts.session_token))
                         .body(serde_json::to_vec(&json!({ "code": code })).expect("serialize activate"))
                         .build();
-                    let (status, _, mut body) = AccountMfaActivateHandler {}
+                    let (status, _, mut body) = AccountMfaActivateHandler::Compatible
                         .call(activate_req, Params::new())
                         .await
                         .expect("activate should succeed")
@@ -985,6 +1202,28 @@ mod tests {
                 let codes_a = enroll_first(&console_a).await;
                 let codes_b = enroll_first(&console_b).await;
 
+                let challenge_request = TestRequest::new(Method::POST, "/rustfs/admin/v5/account:beginMfaChallenge")
+                    .credentials(&user_a, secret, None)
+                    .build();
+                let (status, headers, mut body) = BeginMfaChallengeV5Handler
+                    .call(challenge_request, Params::new())
+                    .await
+                    .expect("enrolled user's v5 challenge")
+                    .into_parts();
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(headers[http::header::CACHE_CONTROL], "no-store");
+                let payload = body.store_all_limited(4096).await.expect("small challenge response");
+                let challenge: serde_json::Value = serde_json::from_slice(&payload).expect("JSON challenge");
+                assert_eq!(challenge["required"], true);
+                assert!(challenge["challenge"].as_str().is_some_and(|token| !token.is_empty()));
+                assert!(
+                    challenge["expireTime"]
+                        .as_str()
+                        .and_then(|value| OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok())
+                        .is_some_and(|expiry| expiry > OffsetDateTime::now_utc())
+                );
+                assert_eq!(challenge.as_object().expect("challenge resource").len(), 3);
+
                 // Re-enrolling without a body is refused with 400 InvalidRequest.
                 let empty_reenroll = TestRequest::new(Method::POST, ACCOUNT_MFA_ENROLL_ROUTE)
                     .header("x-amz-security-token", &console_a.session_token)
@@ -992,7 +1231,7 @@ mod tests {
                     .body(b"{}".to_vec())
                     .build();
                 assert_eq!(
-                    AccountMfaEnrollHandler {}
+                    AccountMfaEnrollHandler::Compatible
                         .call(empty_reenroll, Params::new())
                         .await
                         .expect_err("re-enroll without step-up payload must fail")
@@ -1013,7 +1252,7 @@ mod tests {
                     )
                     .build();
                 assert_eq!(
-                    AccountMfaEnrollHandler {}
+                    AccountMfaEnrollHandler::Compatible
                         .call(wrong_secret_reenroll, Params::new())
                         .await
                         .expect_err("re-enroll with wrong secret key must fail")
@@ -1034,7 +1273,7 @@ mod tests {
                             .expect("serialize wrong-code payload"),
                         )
                         .build();
-                    let err = AccountMfaEnrollHandler {}
+                    let err = AccountMfaEnrollHandler::Compatible
                         .call(wrong_code_req, Params::new())
                         .await
                         .expect_err("wrong step-up code must fail");
@@ -1052,7 +1291,7 @@ mod tests {
                     )
                     .build();
                 assert_eq!(
-                    AccountMfaEnrollHandler {}
+                    AccountMfaEnrollHandler::Compatible
                         .call(locked_req, Params::new())
                         .await
                         .expect_err("locked identity must receive SlowDown even with a valid code")
@@ -1072,7 +1311,7 @@ mod tests {
                         .expect("serialize valid re-enroll payload"),
                     )
                     .build();
-                let (status, _, mut body) = AccountMfaEnrollHandler {}
+                let (status, _, mut body) = AccountMfaEnrollHandler::Compatible
                     .call(valid_reenroll, Params::new())
                     .await
                     .expect("proven re-enrollment should succeed")

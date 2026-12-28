@@ -389,8 +389,8 @@ fn data_movement_user_defined(object_info: &ObjectInfo) -> HashMap<String, Strin
             logical_rev.to_string(),
         );
     }
-    if !object_info.user_tags.is_empty() {
-        user_defined.insert(AMZ_OBJECT_TAGGING.to_string(), (*object_info.user_tags).clone());
+    if let Some(tags) = object_info.persisted_user_tags() {
+        user_defined.insert(AMZ_OBJECT_TAGGING.to_string(), tags.to_owned());
     }
     if let Some(expires) = object_info.expires
         && let Ok(expires) = expires.format(&Rfc3339)
@@ -1474,6 +1474,21 @@ pub(crate) fn is_equivalent_data_movement_capacity_target(source: &ObjectInfo, t
         && is_equivalent_data_movement_object_fields(source, target, true, false)
 }
 
+fn is_equivalent_data_movement_tag_set(source: &ObjectInfo, target: &ObjectInfo) -> bool {
+    // Older movers omitted an explicit empty tag field. Accept that omission
+    // only on a proven migration copy of the same logical body, in either
+    // direction. A client edit clears the movement proof.
+    let moved = match (source.persisted_user_tags(), target.persisted_user_tags()) {
+        (Some(""), None) => target,
+        (None, Some("")) => source,
+        (left, right) => return left == right,
+    };
+    source.mod_time.is_some()
+        && source.mod_time == target.mod_time
+        && data_movement_logical_body_revision_marker_presence(moved) == Some(true)
+        && is_owned_data_movement_target(moved)
+}
+
 fn is_equivalent_data_movement_object_fields(
     source: &ObjectInfo,
     target: &ObjectInfo,
@@ -1494,7 +1509,7 @@ fn is_equivalent_data_movement_object_fields(
         && (!compare_mod_time || source.mod_time == target.mod_time)
         && source.storage_class == target.storage_class
         && is_equivalent_data_movement_metadata(source, target, source_actual_size, target_actual_size)
-        && source.user_tags == target.user_tags
+        && is_equivalent_data_movement_tag_set(source, target)
         && source.expires == target.expires
         && source.replication_status_internal == target.replication_status_internal
         && source.replication_status == target.replication_status
@@ -3974,6 +3989,32 @@ mod tests {
     }
 
     #[test]
+    fn moving_a_legacy_tag_clear_preserves_the_deletion_revision() {
+        let incarnation = Uuid::new_v4();
+        let source = ObjectInfo {
+            data_dir: Some(Uuid::new_v4()),
+            mod_time: Some(OffsetDateTime::from_unix_timestamp(2_000).unwrap()),
+            explicit_tag_clear: true,
+            ..Default::default()
+        };
+        let expected = source.deletion_revision(incarnation).unwrap();
+        let put = data_movement_put_object_opts(&source, 1);
+        let multipart = data_movement_new_multipart_opts(&source, 1);
+        let complete = data_movement_complete_multipart_opts(&source, 1, false).unwrap();
+        for (metadata, mod_time) in [(put.user_defined, put.mod_time), (multipart.user_defined, complete.mod_time)] {
+            let fi = FileInfo {
+                data_dir: Some(Uuid::new_v4()),
+                mod_time,
+                metadata,
+                ..Default::default()
+            };
+            let moved = ObjectInfo::from_file_info(&fi, "bucket", "key", false);
+            assert!(moved.explicit_tag_clear);
+            assert_eq!(moved.deletion_revision(incarnation), Some(expected));
+        }
+    }
+
+    #[test]
     fn test_data_movement_opts_canonicalize_derived_binary_metadata() {
         let transition_version = Uuid::from_u128(400).to_string();
         let checksum = Checksum::new_from_data(ChecksumType::CRC32C, b"checksum-payload")
@@ -5263,6 +5304,42 @@ mod tests {
         };
 
         assert!(!overwrite_resume_for_target(&source, target));
+    }
+
+    #[test]
+    fn test_data_movement_overwrite_resume_recognizes_a_legacy_moved_tag_clear() {
+        let source = ObjectInfo {
+            data_dir: Some(Uuid::new_v4()),
+            mod_time: Some(OffsetDateTime::UNIX_EPOCH),
+            explicit_tag_clear: true,
+            ..Default::default()
+        };
+        let mut file = FileInfo {
+            data_dir: Some(Uuid::new_v4()),
+            metadata: data_movement_user_defined(&source),
+            ..Default::default()
+        };
+        // Old movers wrote the empty tag proof but omitted the empty tag field.
+        assert_eq!(file.metadata.remove(AMZ_OBJECT_TAGGING).as_deref(), Some(""));
+        file.set_data_moved();
+        let legacy = ObjectInfo {
+            data_dir: file.data_dir,
+            user_defined: Arc::new(file.metadata.clone()),
+            explicit_tag_clear: false,
+            ..source.clone()
+        };
+        assert!(overwrite_resume_for_target(&source, legacy.clone()));
+        assert!(overwrite_resume_for_target(&legacy, source.clone()));
+
+        let mut changed = source.clone();
+        changed.data_dir = Some(Uuid::new_v4());
+        assert!(!overwrite_resume_for_target(&changed, legacy.clone()));
+        file.acknowledge_data_movement();
+        let unowned = ObjectInfo {
+            user_defined: Arc::new(file.metadata),
+            ..legacy
+        };
+        assert!(!overwrite_resume_for_target(&source, unowned));
     }
 
     #[test]

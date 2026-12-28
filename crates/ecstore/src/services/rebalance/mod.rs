@@ -43,6 +43,7 @@ mod control;
 #[cfg(test)]
 pub(crate) use control::{REBALANCE_REFRESH_ACTIVATION_GATE, REBALANCE_REFRESH_MOVEMENT_GATE, REBALANCE_REFRESH_START_GATE};
 mod entry;
+mod history;
 mod meta;
 mod migration;
 mod planning;
@@ -200,6 +201,17 @@ pub(crate) async fn test_three_pool_stores_with_three_disk_sets_with_isolated_no
     test_pool_stores_with_contexts(rebalance_meta, true, 3, 3).await
 }
 
+/// History is keyed by the deployment ID, just as in `ECStore` startup.
+/// Other fixtures use distinct store IDs for node-specific test barriers.
+#[cfg(test)]
+async fn test_rebalance_history_stores() -> (
+    Vec<tempfile::TempDir>,
+    std::sync::Arc<crate::store::ECStore>,
+    std::sync::Arc<crate::store::ECStore>,
+) {
+    test_pool_stores_with_identity(None, true, 2, 2, Some(uuid::Uuid::new_v4())).await
+}
+
 #[cfg(test)]
 async fn test_pool_stores_with_contexts(
     rebalance_meta: Option<RebalanceMeta>,
@@ -211,13 +223,28 @@ async fn test_pool_stores_with_contexts(
     std::sync::Arc<crate::store::ECStore>,
     std::sync::Arc<crate::store::ECStore>,
 ) {
+    test_pool_stores_with_identity(rebalance_meta, isolate_node_contexts, pool_count, set_drive_count, None).await
+}
+
+#[cfg(test)]
+async fn test_pool_stores_with_identity(
+    rebalance_meta: Option<RebalanceMeta>,
+    isolate_node_contexts: bool,
+    pool_count: usize,
+    set_drive_count: usize,
+    shared_deployment: Option<uuid::Uuid>,
+) -> (
+    Vec<tempfile::TempDir>,
+    std::sync::Arc<crate::store::ECStore>,
+    std::sync::Arc<crate::store::ECStore>,
+) {
     crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
     use crate::core::pools::{POOL_META_VERSION, PoolMeta, PoolMetaWriteState, persist_pool_meta_identity_for_startup};
     use crate::layout::endpoints::{EndpointServerPools, SetupType};
 
     let ctx = std::sync::Arc::new(crate::runtime::instance::InstanceContext::new());
     ctx.update_erasure_type(SetupType::DistErasure).await;
-    let deployment_id = uuid::Uuid::new_v4();
+    let deployment_id = shared_deployment.unwrap_or_else(uuid::Uuid::new_v4);
     ctx.set_deployment_id(deployment_id);
     let mut temp_dirs = Vec::new();
     let mut pools = Vec::with_capacity(pool_count);
@@ -341,7 +368,7 @@ async fn test_pool_stores_with_contexts(
             std::sync::Arc::make_mut(pool).set_instance_ctx_for_test(std::sync::Arc::clone(&store_ctx));
         }
         std::sync::Arc::new(crate::store::ECStore {
-            id: uuid::Uuid::new_v4(),
+            id: shared_deployment.unwrap_or_else(uuid::Uuid::new_v4),
             disk_map: std::collections::HashMap::new(),
             pools: store_pools,
             peer_sys: crate::cluster::rpc::S3PeerSys::new_with_instance_ctx(&endpoint_pools, std::sync::Arc::clone(&store_ctx)),

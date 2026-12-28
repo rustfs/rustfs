@@ -35,24 +35,24 @@ use crate::common::rustfs_binary_path_with_features;
 use crate::common::{
     AdminTransport, admin_add_canned_policy_via, admin_attach_user_policy_via, admin_create_user_via, signed_s3_request,
 };
-use crate::common::{FAST_DATA_USAGE_SCANNER_ENV, admin_request, build_test_s3_config};
+use crate::common::{FAST_DATA_USAGE_SCANNER_ENV, RustFSTestEnvironment, admin_request, build_test_s3_config};
 use crate::protocols::test_env::{DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY, ProtocolTestEnvironment};
 use anyhow::Result;
 use http::Method;
 use reqwest::Client;
 use std::time::{Duration, Instant};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::time::sleep;
 use tracing::info;
 
 // Fixed WebDAV port for testing
-const WEBDAV_PORT: u16 = 9080;
 const WEBDAV_ADDRESS: &str = "127.0.0.1:9080";
 const S3_TEST_ADDRESS: &str = "127.0.0.1:9010";
 
 /// Create HTTP client with basic auth
 fn create_client() -> Client {
     Client::builder()
+        .no_proxy()
         .danger_accept_invalid_certs(true)
         .build()
         .expect("Failed to create HTTP client")
@@ -106,6 +106,67 @@ async fn admin_attach_policy_to_user(base_url: &str, policy_name: &str, username
     )
     .await
     .map_err(|e| anyhow::anyhow!(e))
+}
+
+async fn start_webdav(
+    env: &ProtocolTestEnvironment,
+    s3_address: &str,
+    webdav_address: &str,
+    extra_env: &[(&str, &str)],
+) -> Result<(Child, String)> {
+    let s3_port = s3_address.parse::<std::net::SocketAddr>()?.port();
+    let webdav_port = webdav_address.parse::<std::net::SocketAddr>()?.port();
+    let reserved = [s3_port.saturating_sub(1), s3_port, s3_port.saturating_add(1), webdav_port];
+    let admin_port = RustFSTestEnvironment::find_available_port_excluding(&reserved)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let admin_address = format!("127.0.0.1:{admin_port}");
+    let child = Command::new(rustfs_binary_path_with_features(Some("webdav")))
+        .arg("--address")
+        .arg(s3_address)
+        .env("RUSTFS_CONSOLE_ENABLE", "false")
+        .env("RUSTFS_CONSOLE_ADDRESS", &admin_address)
+        .env("RUSTFS_ADMIN_LEGACY_ON_S3", "false")
+        .env("RUSTFS_WEBDAV_ENABLE", "true")
+        .env("RUSTFS_WEBDAV_ADDRESS", webdav_address)
+        .env("RUSTFS_WEBDAV_TLS_ENABLED", "false")
+        .envs(extra_env.iter().copied())
+        .arg(&env.temp_dir)
+        .kill_on_drop(true)
+        .spawn()?;
+    for port in [webdav_port, s3_port, admin_port] {
+        ProtocolTestEnvironment::wait_for_port_ready(port, 30)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+    }
+
+    let admin_url = format!("http://{admin_address}");
+    let s3_url = format!("http://{s3_address}");
+    // TCP can accept connections before the management handler has its store.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for (endpoint, expected) in [(&admin_url, http::StatusCode::OK), (&s3_url, http::StatusCode::NOT_FOUND)] {
+        loop {
+            let (status, _) = admin_request(
+                endpoint,
+                Method::GET,
+                "/rustfs/admin/v3/info",
+                None,
+                DEFAULT_ACCESS_KEY,
+                DEFAULT_SECRET_KEY,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+            if status == expected {
+                break;
+            }
+            anyhow::ensure!(
+                expected == http::StatusCode::OK && status == http::StatusCode::SERVICE_UNAVAILABLE && Instant::now() < deadline,
+                "GET /rustfs/admin/v3/info on {endpoint} returned {status}, expected {expected}"
+            );
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+    Ok((child, admin_url))
 }
 
 async fn check_unsupported_copy(client: &Client, base_url: &str, s3_url: &str) -> Result<()> {
@@ -235,33 +296,16 @@ async fn check_move_overwrite(client: &Client, s3_url: &str) -> Result<()> {
 /// Test WebDAV: MKCOL (create bucket), PUT, GET, DELETE, PROPFIND operations
 pub async fn test_webdav_core_operations() -> Result<()> {
     let env = ProtocolTestEnvironment::new().map_err(|e| anyhow::anyhow!("{}", e))?;
-    let admin_base_url = format!("http://{}", S3_TEST_ADDRESS);
-
-    // Start server manually
     info!("Starting WebDAV server on {}", WEBDAV_ADDRESS);
-    let binary_path = rustfs_binary_path_with_features(Some("webdav"));
-    let mut server_process = Command::new(&binary_path)
-        .arg("--address")
-        .arg(S3_TEST_ADDRESS)
-        .env("RUSTFS_CONSOLE_ENABLE", "false")
-        .env("RUSTFS_WEBDAV_ENABLE", "true")
-        .env("RUSTFS_WEBDAV_ADDRESS", WEBDAV_ADDRESS)
-        .env("RUSTFS_WEBDAV_TLS_ENABLED", "false") // No TLS for testing
-        .arg(&env.temp_dir)
-        .spawn()?;
+    let (mut server_process, admin_base_url) = start_webdav(&env, S3_TEST_ADDRESS, WEBDAV_ADDRESS, &[]).await?;
 
-    // Ensure server is cleaned up even on failure
     let result = async {
-        // Wait for server to be ready
-        ProtocolTestEnvironment::wait_for_port_ready(WEBDAV_PORT, 30)
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-
         let client = create_client();
         let auth_header = basic_auth_header();
         let base_url = format!("http://{}", WEBDAV_ADDRESS);
+        let s3_base_url = format!("http://{S3_TEST_ADDRESS}");
 
-        check_unsupported_copy(&client, &base_url, &admin_base_url).await?;
+        check_unsupported_copy(&client, &base_url, &s3_base_url).await?;
 
         // Test PROPFIND at root (list buckets)
         info!("Testing WebDAV: PROPFIND at root (list buckets)");
@@ -723,7 +767,7 @@ pub async fn test_webdav_core_operations() -> Result<()> {
         );
         info!("PASS: File in renamed nested directory has correct content");
 
-        check_move_overwrite(&client, &admin_base_url).await?;
+        check_move_overwrite(&client, &s3_base_url).await?;
 
         // Test directory MOVE authz failure does not create partial destination writes
         info!("Testing WebDAV: directory MOVE denied by missing DeleteObject must not create partial writes");
@@ -887,7 +931,7 @@ pub async fn test_webdav_core_operations() -> Result<()> {
         );
         info!("PASS: WebDAV authentication failure (GHSA-3p3x) test successful");
 
-        propfind_lists_all_s3_pages(&client, &base_url, &admin_base_url).await?;
+        propfind_lists_all_s3_pages(&client, &base_url, &s3_base_url).await?;
         info!("WebDAV core tests passed");
         Ok(())
     }
@@ -994,23 +1038,9 @@ async fn propfind_lists_all_s3_pages(client: &Client, base_url: &str, s3_url: &s
 #[tokio::test]
 async fn test_webdav_content_type_directory_marker() -> Result<()> {
     let env = ProtocolTestEnvironment::new().map_err(|e| anyhow::anyhow!("{}", e))?;
-    let admin_base_url = format!("http://{}", S3_TEST_ADDRESS);
-    let binary_path = rustfs_binary_path_with_features(Some("webdav"));
-    let mut server_process = Command::new(&binary_path)
-        .arg("--address")
-        .arg(S3_TEST_ADDRESS)
-        .env("RUSTFS_CONSOLE_ENABLE", "false")
-        .env("RUSTFS_WEBDAV_ENABLE", "true")
-        .env("RUSTFS_WEBDAV_ADDRESS", WEBDAV_ADDRESS)
-        .env("RUSTFS_WEBDAV_TLS_ENABLED", "false")
-        .arg(&env.temp_dir)
-        .spawn()?;
+    let (mut server_process, _) = start_webdav(&env, S3_TEST_ADDRESS, WEBDAV_ADDRESS, &[]).await?;
 
     let result = async {
-        ProtocolTestEnvironment::wait_for_port_ready(WEBDAV_PORT, 30)
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-
         let client = create_client();
         let bucket_name = "webdav-content-type-bucket";
         let directory_name = "content-type-directory";
@@ -1043,7 +1073,7 @@ async fn test_webdav_content_type_directory_marker() -> Result<()> {
             mkcol_directory.status()
         );
 
-        let head_url = format!("{}/{}/{}/", admin_base_url, bucket_name, directory_name);
+        let head_url = format!("http://{S3_TEST_ADDRESS}/{bucket_name}/{directory_name}/");
         let head = signed_s3_request(http::Method::HEAD, &head_url, None, None, DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY)
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -1150,38 +1180,17 @@ async fn set_bucket_quota_with_retry(admin_base_url: &str, bucket: &str, quota_b
 pub async fn test_webdav_quota_reporting() -> Result<()> {
     // Dedicated ports: the core WebDAV test owns 9010/9080.
     const QUOTA_S3_ADDRESS: &str = "127.0.0.1:9011";
-    const QUOTA_WEBDAV_PORT: u16 = 9081;
     const QUOTA_WEBDAV_ADDRESS: &str = "127.0.0.1:9081";
     const QUOTA_LIMIT: u64 = 1_073_741_824; // 1 GiB
     const OBJECT_CONTENT: &[u8] = b"Hello, WebDAV!";
 
     let env = ProtocolTestEnvironment::new().map_err(|e| anyhow::anyhow!("{}", e))?;
-    let admin_base_url = format!("http://{QUOTA_S3_ADDRESS}");
-
     info!("Starting WebDAV server on {}", QUOTA_WEBDAV_ADDRESS);
-    let binary_path = rustfs_binary_path_with_features(Some("webdav"));
-    let mut server_command = Command::new(&binary_path);
-    server_command
-        .arg("--address")
-        .arg(QUOTA_S3_ADDRESS)
-        .env("RUSTFS_CONSOLE_ENABLE", "false")
-        .env("RUSTFS_WEBDAV_ENABLE", "true")
-        .env("RUSTFS_WEBDAV_ADDRESS", QUOTA_WEBDAV_ADDRESS)
-        .env("RUSTFS_WEBDAV_TLS_ENABLED", "false") // No TLS for testing
-        .arg(&env.temp_dir);
-    // Quota-mode reporting reads the data-usage scanner cache; run the scanner
-    // on a fast cycle so the uploaded object converges quickly.
-    for (key, value) in FAST_DATA_USAGE_SCANNER_ENV {
-        server_command.env(key, value);
-    }
-    let mut server_process = server_command.spawn()?;
+    // Quota reporting reads the scanner cache. Keep its fast cycle for the uploaded object.
+    let (mut server_process, admin_base_url) =
+        start_webdav(&env, QUOTA_S3_ADDRESS, QUOTA_WEBDAV_ADDRESS, FAST_DATA_USAGE_SCANNER_ENV).await?;
 
-    // Ensure server is cleaned up even on failure
     let result = async {
-        ProtocolTestEnvironment::wait_for_port_ready(QUOTA_WEBDAV_PORT, 30)
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-
         let client = create_client();
         let auth_header = basic_auth_header();
         let base_url = format!("http://{QUOTA_WEBDAV_ADDRESS}");

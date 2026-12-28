@@ -127,7 +127,11 @@ pub(crate) mod kms {
         }
     }
 
-    pub(crate) use crate::storage::storage_api::{ECStore, StorageError};
+    #[cfg(test)]
+    pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::test_support::{
+        isolated_store_over_temp_disks, open_store_over_temp_disks,
+    };
+    pub(crate) use crate::storage::storage_api::{ECStore, InstanceContext, StorageError};
     pub(crate) type StorageObjectOptions = crate::storage::storage_api::StorageObjectOptions;
     pub(crate) use crate::storage::storage_api::{
         BucketKeyRewrapCache, ObjectDekRewrapOutcome, rewrap_object_encryption_metadata,
@@ -266,6 +270,7 @@ pub(crate) mod server {
                 set_requested_object_lock_retain_until, table_data_plane_content_mutation, versioned_acl_action,
                 versioned_read_action, versioned_tagging_action,
             };
+            pub(crate) use crate::storage::storage_api::ecstore_bucket::replication::REPLICA_REPAIR_DEPLOYMENT_HEADER;
 
             #[cfg(test)]
             pub(crate) mod test_support {
@@ -320,9 +325,12 @@ pub(crate) mod server {
     }
 
     pub(crate) mod module_switch {
+        pub(crate) use crate::storage::storage_api::ecstore_config::com::{
+            read_config_preserve_empty_with_metadata_opts, save_config_if_current_no_lock,
+        };
         pub(crate) use crate::storage::storage_api::{
-            Error, read_config, read_config_no_lock, save_config_no_lock, with_config_object_read_lock,
-            with_config_object_write_lock,
+            Error, StorageObjectOptions as ObjectOptions, read_config, read_config_no_lock, save_config_no_lock,
+            with_config_object_read_lock, with_config_object_write_lock,
         };
     }
 
@@ -384,11 +392,12 @@ pub(crate) mod site_replication {
     pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata::{
         BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE, BUCKET_VERSIONING_CONFIG, BucketMetadata,
     };
+    pub(crate) use crate::storage::storage_api::ecstore_config::com::read_config_preserve_empty_with_metadata_opts;
     pub(crate) use crate::storage::storage_api::ecstore_object::WriteCommitGuard;
 
     pub(crate) use crate::storage::storage_api::ecstore_bucket::replication::OperatorRuleContract;
     pub(crate) use crate::storage::storage_api::ecstore_bucket::target::{
-        BucketTarget, BucketTargetType, BucketTargets, Credentials, LatencyStat,
+        BucketTarget, BucketTargetType, BucketTargets, Credentials, LatencyStat, ReplicaRepairEndpoint,
     };
     pub(crate) use crate::storage::storage_api::ecstore_bucket::versioning::VersioningApi;
     #[cfg(test)]
@@ -416,6 +425,8 @@ pub(crate) mod startup {
         #[cfg(test)]
         pub(crate) use crate::storage::storage_api::heal_control_startup_consumer::heal_topology_fingerprint;
         pub(crate) use crate::storage::storage_api::heal_control_startup_consumer::initialize_heal_topology_fingerprint;
+        #[cfg(test)]
+        pub(crate) use crate::storage::storage_api::start_remote_version_state_fleet_probe;
     }
 
     pub(crate) mod background {
@@ -594,11 +605,20 @@ pub(crate) mod table {
 }
 
 pub(crate) mod pool_reload {
-    pub(crate) use crate::storage::storage_api::ecstore_config::com::{read_config, save_config};
+    pub(crate) use super::storage_contracts::NamespaceLocking;
+    pub(crate) use crate::storage::storage_api::ecstore_config::com::{
+        read_config, read_config_limited_preserve_empty_with_metadata_opts,
+    };
     pub(crate) use crate::storage::storage_api::ecstore_config::storageclass;
     pub(crate) use crate::storage::storage_api::ecstore_layout::{EndpointServerPools, SetupType};
     pub(crate) use crate::storage::storage_api::ecstore_notification::{
         NotificationSys, has_decommission_target_fence_fleet_proof, trigger_fleet_capability_probe_refresh,
+    };
+    pub(crate) use crate::storage::storage_api::ecstore_object::WriteCommitGuard;
+    pub(crate) use crate::storage::storage_api::ecstore_rebalance::{RebalStatus, RebalanceMeta};
+    #[cfg(test)]
+    pub(crate) use crate::storage::storage_api::ecstore_rebalance::{
+        RebalanceInfo, RebalanceStats, test_util::test_store_with_persisted_rebalance_meta,
     };
     pub(crate) use crate::storage::storage_api::ecstore_rpc::PeerRestClient;
     pub(crate) use crate::storage::storage_api::ecstore_runtime::current_ctx;
@@ -607,7 +627,10 @@ pub(crate) mod pool_reload {
         TopologyTransitionKind, analyze_topology_transition, summarize_endpoint_pools,
     };
     pub(crate) use crate::storage::storage_api::heal_control_startup_consumer::compute_heal_topology_fingerprint;
-    pub(crate) use crate::storage::storage_api::{StorageError, get_global_notification_sys};
+    pub(crate) use crate::storage::storage_api::{
+        RUSTFS_META_BUCKET, StorageError, StorageObjectOptions, get_global_notification_sys, get_lock_acquire_timeout,
+        save_config_no_lock, with_config_object_write_lock,
+    };
 }
 
 pub(crate) mod bucket_engine {
@@ -630,7 +653,8 @@ pub(crate) mod on_demand_migration {
     };
     pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG;
     pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
-        get_on_demand_migration_config, get_on_demand_migration_config_in, register_bucket_config_subscriber,
+        BucketSettingsSnapshot, get_on_demand_migration_config, get_on_demand_migration_config_in,
+        register_bucket_config_subscriber,
     };
     pub(crate) use crate::storage::storage_api::ecstore_bucket::remote_s3_client;
     pub(crate) use crate::storage::storage_api::ecstore_config::com::{read_config_with_metadata, save_config_with_opts};

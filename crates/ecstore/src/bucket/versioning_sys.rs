@@ -98,6 +98,17 @@ impl BucketVersioningSys {
         resolve_versioning_for_write(bucket, Self::get(bucket).await, bucket_config_parse_mode())
     }
 
+    /// Resolve versioning for a write using the metadata system that owns the bucket.
+    /// # Errors
+    /// Returns a configuration error for unreadable versioning metadata in strict mode.
+    pub async fn get_for_write_with_metadata(
+        bucket: &str,
+        metadata: &super::metadata_sys::BucketMetadataSys,
+    ) -> Result<VersioningConfiguration> {
+        let lookup = metadata.get_versioning_config(bucket).await.map(|(config, _)| config);
+        resolve_versioning_for_write(bucket, lookup, bucket_config_parse_mode())
+    }
+
     /// `(versioned, version_suspended)` for an object write under `prefix`,
     /// from one [`Self::get_for_write`] lookup.
     pub async fn write_state(bucket: &str, prefix: &str) -> Result<(bool, bool)> {

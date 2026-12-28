@@ -440,6 +440,12 @@ impl DefaultMultipartUsecase {
                 .map_err(map_get_object_reader_error)?;
 
             let src_info = prepared_source.object_info();
+            // Check the exact opened generation, even for a same-content rewrite.
+            if envelope.transfer_source_revision.is_some_and(|expected| {
+                src_info.deletion_revision(current_source_incarnation_id) != Some(expected)
+            }) {
+                return Err(s3_error!(PreconditionFailed));
+            }
             if src_info.delete_marker {
                 let error = if get_opts.version_id.is_none() {
                     StorageError::ObjectNotFound(src_bucket.clone(), src_key.clone())

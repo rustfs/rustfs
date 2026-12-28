@@ -261,7 +261,7 @@ async fn test_tiering_url_validation() -> Result<(), Box<dyn Error + Send + Sync
     let mut env = RustFSTestEnvironment::new().await?;
     env.start_rustfs_server(vec![]).await?;
 
-    let tier_url = format!("{}/rustfs/admin/v3/tier", env.url);
+    let tier_url = format!("{}/rustfs/admin/v3/tier", env.management_url()?);
     let sentinel = TcpListener::bind("127.0.0.1:0").await?;
     let sentinel_endpoint = format!("http://{}", sentinel.local_addr()?);
     let internal_endpoints = [

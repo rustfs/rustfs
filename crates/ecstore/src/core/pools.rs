@@ -49,7 +49,7 @@ use crate::data_movement::backpressure::{self, DataMovementOperation};
 use crate::data_usage::{DATA_USAGE_CACHE_NAME, DATA_USAGE_ROOT, load_data_usage_cache};
 use crate::disk::error::DiskError;
 use crate::disk::{BUCKET_META_PREFIX, DiskAPI, RUSTFS_META_BUCKET};
-use crate::error::{Error, Result};
+use crate::error::{DirectoryDecommissionConflict, Error, Result};
 use crate::error::{
     StorageError, is_err_bucket_exists, is_err_bucket_not_found, is_err_data_movement_overwrite, is_err_invalid_upload_id,
     is_err_object_not_found, is_err_operation_canceled, is_err_version_not_found,
@@ -795,7 +795,10 @@ async fn ensure_directory_pool_drained(pool: &Sets) -> Result<()> {
                     Ok(entries) if !entries.is_empty() => {
                         return Err(Error::other_with_context(
                             "Cannot decommission a pool with S3 Express state or data. AZ-preserving migration is required",
-                            format!("pool {}, set {}, prefix {prefix}", pool.pool_idx, set.set_index),
+                            DirectoryDecommissionConflict(format!(
+                                "pool {}, set {}, prefix {prefix}",
+                                pool.pool_idx, set.set_index
+                            )),
                         ));
                     }
                     Ok(_) | Err(DiskError::FileNotFound) => {}
@@ -858,15 +861,23 @@ async fn ensure_directory_decommission_safe(store: &ECStore, idx: usize) -> Resu
         };
         let state: DirectoryRetirementSnapshot = serde_json::from_slice(&bytes)
             .map_err(|_| Error::other("Cannot decode S3 Express pool bindings during decommission"))?;
+        let reason = "Cannot decommission a pool while S3 Express directory bindings are active or unresolved";
+        let mut unresolved = None;
         for bucket in state.buckets.values() {
             for id in std::iter::once(&bucket.primary_pool_uuid).chain(&bucket.allowed_pool_uuids) {
-                if state.pool_identities.get(id).is_none_or(|pool| pool.member_digest == digest) {
-                    return Err(Error::other_with_context(
-                        "Cannot decommission a pool while S3 Express directory bindings are active or unresolved",
-                        format!("pool {idx}, binding {id} in pool {other_idx}"),
-                    ));
+                // A confirmed binding takes precedence regardless of bucket iteration order.
+                match state.pool_identities.get(id) {
+                    Some(pool) if pool.member_digest == digest => {
+                        let detail = format!("pool {idx}, binding {id} in pool {other_idx}");
+                        return Err(Error::other_with_context(reason, DirectoryDecommissionConflict(detail)));
+                    }
+                    Some(pool) if !pool.member_digest.is_empty() => {}
+                    _ => unresolved = Some(id),
                 }
             }
+        }
+        if let Some(id) = unresolved {
+            return Err(Error::other_with_context(reason, format!("pool {idx}, binding {id} in pool {other_idx}")));
         }
     }
     Ok(())
@@ -4794,6 +4805,12 @@ fn running_decommission_generation(pool: &PoolStatus) -> OffsetDateTime {
         .unwrap_or(pool.last_update)
 }
 
+fn decommission_promotion_identity(pool: &PoolStatus) -> Option<(bool, OffsetDateTime)> {
+    let info = pool.decommission.as_ref()?;
+    (is_decommission_active(info.complete, info.failed, info.canceled) && (info.queued || info.start_time.is_some()))
+        .then(|| (info.queued, running_decommission_generation(pool)))
+}
+
 fn pool_decommission_movement_snapshot(
     info: Option<&PoolDecommissionInfo>,
 ) -> (bool, bool, bool, bool, bool, Option<OffsetDateTime>) {
@@ -5909,6 +5926,17 @@ fn observe_pool_activation_preflight_side_effect_attempt(kind: PoolActivationSta
 
 fn rollback_decommission_pool_meta(pool_meta: &mut PoolMeta, previous_pool_meta: &PoolMeta, indices: &[usize]) {
     publish_pool_meta_updates(pool_meta, previous_pool_meta, indices);
+}
+
+type DecommissionCondition = Box<dyn Fn(&PoolStatus) -> bool + Send + Sync>;
+
+fn ensure_decommission_condition(meta: &PoolMeta, idx: usize, condition: &Option<DecommissionCondition>) -> Result<()> {
+    if let Some(matches) = condition
+        && !meta.pools.get(idx).is_some_and(|row| row.id == idx && matches(row))
+    {
+        return Err(Error::PreconditionFailed);
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -17145,7 +17173,7 @@ impl ECStore {
         decom_buckets: Vec<DecomBucketInfo>,
     ) -> Result<PoolMeta> {
         let budget = self.decommission_start_gate_budget();
-        self.save_decommission_start_activation(indices, decom_buckets, &budget)
+        self.save_decommission_start_activation(indices, decom_buckets, &budget, false)
             .await
             .map(|(previous_pool_meta, _)| previous_pool_meta)
     }
@@ -17161,6 +17189,7 @@ impl ECStore {
         indices: &[usize],
         decom_buckets: Vec<DecomBucketInfo>,
         budget: &GateWaitBudget,
+        exclusive: bool,
     ) -> Result<(PoolMeta, PoolMeta)> {
         const DECOMMISSION_ACTIVATION_LOCK_MAX_ATTEMPTS: usize = 3;
         const DECOMMISSION_ACTIVATION_LOCK_RETRY_BASE_MS: u64 = 150;
@@ -17253,6 +17282,14 @@ impl ECStore {
             latest_pool_meta = current_pool_meta;
         }
 
+        if exclusive
+            && latest_pool_meta
+                .pools
+                .iter()
+                .any(|row| decommission_start_pool_state(Some(row)) == DecommissionStartPoolState::Decommissioning)
+        {
+            return Err(Error::DecommissionAlreadyRunning);
+        }
         ensure_decommission_start_pool_states(&latest_pool_meta, indices)?;
         ensure_decommission_ledger_persistence_supported(&latest_pool_meta)?;
         ensure_decommission_capacity_writer_supported(&latest_pool_meta)?;
@@ -17473,6 +17510,21 @@ impl ECStore {
     #[tracing::instrument(skip_all)]
     pub async fn pool_status_meta_snapshot(&self) -> Result<PoolMeta> {
         self.try_refresh_pool_status_meta().await.map(|(snapshot, _)| snapshot)
+    }
+
+    /// Read the committed pool records without publishing them to workers or
+    /// latching the writer on a transient read failure. Dropping the future
+    /// releases both read guards and never starts a repair.
+    ///
+    /// # Errors
+    /// Returns an error if the metadata authority, replicas or fence cannot be verified.
+    pub async fn admin_pool_meta_read_snapshot(&self) -> Result<PoolMeta> {
+        const OPERATION: &str = "read admin pool inventory";
+        // As in capacity admission, acquire the save gate before the namespace lock.
+        let save_guard = self.pool_meta_save_gate.read().await;
+        let (guard, snapshot) = self.acquire_pool_meta_read_guard(&save_guard, OPERATION).await?;
+        ensure_pool_meta_write_fence(&guard, OPERATION)?;
+        Ok(snapshot)
     }
 
     /// Admin-only diagnostic snapshot. A transient metadata read failure is
@@ -17913,11 +17965,26 @@ impl ECStore {
 
     #[tracing::instrument(skip(self))]
     pub async fn decommission_cancel(self: &Arc<Self>, idx: usize) -> Result<()> {
-        self.decommission_cancel_with_owner(idx, None).await
+        self.decommission_cancel_with_owner(idx, None, None).await.map(|_| ())
+    }
+
+    /// Cancel only the exact record observed by the caller. The predicate runs
+    /// on the durable and local rows under the terminal transaction's locks.
+    ///
+    /// # Errors
+    /// Returns a precondition failure on a changed record, or a native cancellation error.
+    pub async fn decommission_cancel_if(
+        self: &Arc<Self>,
+        idx: usize,
+        matches: impl Fn(&PoolStatus) -> bool + Send + Sync + 'static,
+    ) -> Result<PoolStatus> {
+        self.decommission_cancel_with_owner(idx, None, Some(Box::new(matches)))
+            .await?
+            .ok_or(Error::PreconditionFailed)
     }
 
     async fn decommission_cancel_for_operation(self: &Arc<Self>, idx: usize, owner: &DecommissionCanceler) -> Result<()> {
-        self.decommission_cancel_with_owner(idx, Some(owner)).await
+        self.decommission_cancel_with_owner(idx, Some(owner), None).await.map(|_| ())
     }
 
     #[cfg(test)]
@@ -17935,9 +18002,14 @@ impl ECStore {
         let owner = owner.cloned();
         // Dropping the RPC waiter detaches this task; the transaction retains
         // the store and exact owner until persistence is resolved.
-        tokio::spawn(async move { store.decommission_cancel_transaction(idx, owner, false, save_pool_meta).await })
-            .await
-            .map_err(|err| Error::other(format!("decommission cancel transaction task join error: {err}")))?
+        tokio::spawn(async move {
+            store
+                .decommission_cancel_transaction(idx, owner, false, None, save_pool_meta)
+                .await
+                .map(|_| ())
+        })
+        .await
+        .map_err(|err| Error::other(format!("decommission cancel transaction task join error: {err}")))?
     }
 
     async fn decommission_cancel_transaction<Save, SaveFuture>(
@@ -17945,8 +18017,9 @@ impl ECStore {
         idx: usize,
         owner: Option<DecommissionCanceler>,
         acquire_runtime_fence: bool,
+        condition: Option<DecommissionCondition>,
         save_pool_meta: Save,
-    ) -> Result<()>
+    ) -> Result<Option<PoolStatus>>
     where
         Save: FnOnce(PoolMeta, PoolMetaPersistenceFence<'static>) -> SaveFuture + Send,
         SaveFuture: Future<Output = Result<()>> + Send,
@@ -17959,6 +18032,9 @@ impl ECStore {
                 pause_decommission_cancel_before_start_gate(self.id).await;
             }
             let _start_guard = self.start_gate.lock().await;
+            if condition.is_some() {
+                self.ensure_not_retired()?;
+            }
             // Read the fence model from durable metadata without retaining the
             // global lock, then fence the exact target cohort before taking the
             // write lock used to publish the terminal transition.
@@ -17991,6 +18067,7 @@ impl ECStore {
                 (None, None)
             };
             if let Some(persisted_pool_meta) = persisted_pool_meta.as_ref() {
+                ensure_decommission_condition(persisted_pool_meta, idx, &condition)?;
                 let committed_plan = decommission_capacity_terminal_fence_plan(persisted_pool_meta, idx)?;
                 if committed_plan != terminal_fence_plan {
                     return Err(decommission_capacity_blocked_error(
@@ -18018,6 +18095,7 @@ impl ECStore {
             let terminal_at = OffsetDateTime::now_utc();
             let mut cancelers = self.decommission_cancelers.write().await;
             let mut pool_meta = self.pool_meta.write().await;
+            ensure_decommission_condition(&pool_meta, idx, &condition)?;
             if acquire_runtime_fence {
                 let local_plan = decommission_capacity_terminal_fence_plan(&pool_meta, idx)?;
                 if local_plan != terminal_fence_plan {
@@ -18059,7 +18137,7 @@ impl ECStore {
                         pool_meta.decommission_cancel_at(idx, terminal_at, rebalance_meta.as_ref())
                     })
                 else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let pending = if changed {
                     let canceled_pool = snapshot
@@ -18140,6 +18218,7 @@ impl ECStore {
             if let Some(canceler) = terminal_canceler.as_ref() {
                 take_and_cancel_decommission_canceler_for_operation(cancelers.as_mut_slice(), idx, canceler);
             }
+            let receipt = condition.and_then(|_| pool_meta.pools.get(idx).cloned());
             drop(pool_meta);
             drop(cancelers);
             drop(_pool_meta_guard);
@@ -18172,7 +18251,7 @@ impl ECStore {
                 }
             }
 
-            Ok(())
+            Ok(receipt)
         }
         .boxed()
         .await
@@ -18285,13 +18364,18 @@ impl ECStore {
         }
     }
 
-    async fn decommission_cancel_with_owner(self: &Arc<Self>, idx: usize, owner: Option<&DecommissionCanceler>) -> Result<()> {
+    async fn decommission_cancel_with_owner(
+        self: &Arc<Self>,
+        idx: usize,
+        owner: Option<&DecommissionCanceler>,
+        condition: Option<DecommissionCondition>,
+    ) -> Result<Option<PoolStatus>> {
         let pools = self.pools.clone();
         let store = self.clone();
         let owner = owner.cloned();
         tokio::spawn(async move {
             store
-                .decommission_cancel_transaction(idx, owner, true, move |snapshot, pool_meta_fence| async move {
+                .decommission_cancel_transaction(idx, owner, true, condition, move |snapshot, pool_meta_fence| async move {
                     snapshot.save_no_lock_with_fence(pools, pool_meta_fence, &[idx]).await
                 })
                 .await
@@ -18307,36 +18391,71 @@ impl ECStore {
         SaveFuture: Future<Output = Result<()>> + Send + 'static,
     {
         let store = self.clone();
-        tokio::spawn(async move { store.clear_decommission_transaction(idx, save_pool_meta).await })
+        tokio::spawn(async move { store.clear_decommission_transaction(idx, None, save_pool_meta).await })
             .await
             .map_err(|err| Error::other(format!("clear decommission transaction task join error: {err}")))?
     }
 
     #[tracing::instrument(skip(self))]
     pub async fn clear_decommission(self: &Arc<Self>, idx: usize) -> Result<()> {
+        self.clear_decommission_with_condition(idx, None).await
+    }
+
+    /// Clear only a failed or cancelled record matching the caller's revision.
+    ///
+    /// # Errors
+    /// Returns a precondition failure on a changed record, or a native clear error.
+    pub async fn clear_decommission_if(
+        self: &Arc<Self>,
+        idx: usize,
+        matches: impl Fn(&PoolStatus) -> bool + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.clear_decommission_with_condition(idx, Some(Box::new(matches))).await
+    }
+
+    async fn clear_decommission_with_condition(
+        self: &Arc<Self>,
+        idx: usize,
+        condition: Option<DecommissionCondition>,
+    ) -> Result<()> {
         let store = self.clone();
         let save_store = store.clone();
         // Dropping the RPC waiter detaches this task; once in-memory state can
         // change, the transaction must persist or roll it back before ending.
         tokio::spawn(async move {
             store
-                .clear_decommission_transaction(idx, move || async move { save_store.save_current_pool_meta(&[idx]).await })
+                .clear_decommission_transaction(
+                    idx,
+                    condition,
+                    move || async move { save_store.save_current_pool_meta(&[idx]).await },
+                )
                 .await
         })
         .await
         .map_err(|err| Error::other(format!("clear decommission transaction task join error: {err}")))?
     }
 
-    async fn clear_decommission_transaction<Save, SaveFuture>(&self, idx: usize, save_pool_meta: Save) -> Result<()>
+    async fn clear_decommission_transaction<Save, SaveFuture>(
+        &self,
+        idx: usize,
+        condition: Option<DecommissionCondition>,
+        save_pool_meta: Save,
+    ) -> Result<()>
     where
         Save: FnOnce() -> SaveFuture,
         SaveFuture: Future<Output = Result<()>>,
     {
         ensure_decommission_terminal_operation_supported(self.single_pool(), "clear decommission")?;
         let _start_guard = self.start_gate.lock().await;
+        if condition.is_some() {
+            self.ensure_not_retired()?;
+            let durable = self.admin_pool_meta_read_snapshot().await?;
+            ensure_decommission_condition(&durable, idx, &condition)?;
+        }
 
         {
             let pool_meta = self.pool_meta.read().await;
+            ensure_decommission_condition(&pool_meta, idx, &condition)?;
             let pool_count = pool_meta.pools.len();
             ensure_valid_decommission_pool_index(pool_count, idx)?;
             let Some(pool) = pool_meta.pools.get(idx) else {
@@ -18367,6 +18486,7 @@ impl ECStore {
             let rebalance_meta = self.rebalance_meta.read().await.clone();
             let terminal_at = OffsetDateTime::now_utc();
             let mut pool_meta = self.pool_meta.write().await;
+            ensure_decommission_condition(&pool_meta, idx, &condition)?;
             let previous_pool_meta = pool_meta.clone();
             let changed = pool_meta.clear_decommission_at(idx, terminal_at, rebalance_meta.as_ref())?;
             (changed, changed.then_some(previous_pool_meta))
@@ -18446,9 +18566,20 @@ impl ECStore {
                 self.get_decommission_all_pool_capacity_infos_with_owned_usage().await?
             };
             let target_fence_proof = crate::services::notification_sys::acquire_decommission_target_fence_fleet_proof();
+            // A queued worker may outlive cancellation, clear, and reuse of its slot.
+            // Do not add metadata buckets to a clear tombstone or a successor's queue.
+            let cancelers = self.decommission_cancelers.read().await;
+            if owner.token().is_cancelled() || !decommission_canceler_is_owned_by(&cancelers, idx, owner) {
+                return Err(Error::OperationCanceled);
+            }
             let mut pool_meta = self.pool_meta.write().await;
-            if pool_meta.pools.get(idx).is_none() {
+            drop(cancelers);
+            let Some(current) = pool_meta.pools.get(idx) else {
                 return Err(Error::other("failed to start decommission: target pool was not found"));
+            };
+            let identity = decommission_promotion_identity(current).ok_or(Error::OperationCanceled)?;
+            if snapshot.pools.get(idx).and_then(decommission_promotion_identity) != Some(identity) {
+                return Err(Error::OperationCanceled);
             }
             let capacity_recovery_needed = active_decommission_source_indices(&pool_meta).into_iter().any(|source_idx| {
                 pool_meta
@@ -18611,14 +18742,14 @@ impl ECStore {
     #[cfg(test)]
     pub(crate) async fn promote_queued_decommission_for_test(&self, idx: usize) -> Result<()> {
         let owner = DecommissionCanceler::new(CancellationToken::new());
-        self.promote_queued_decommission(idx, &owner).await?;
-        let mut cancelers = self.decommission_cancelers.write().await;
-        if let Some(slot) = cancelers.get_mut(idx)
-            && let Some(previous) = slot.replace(owner)
-        {
+        if let Some(previous) = self.decommission_cancelers.write().await[idx].replace(owner.clone()) {
             previous.release();
         }
-        Ok(())
+        let result = self.promote_queued_decommission(idx, &owner).await;
+        if result.is_err() {
+            self.release_decommission_canceler_slot(idx, &owner).await;
+        }
+        result.map(|_| ())
     }
 
     async fn record_decommission_terminal_reload_failure(&self, idx: usize, stage: &str, err: Error) -> Result<()> {
@@ -18869,6 +19000,39 @@ impl ECStore {
     /// rather than queueing a second detached start behind it.
     #[tracing::instrument(skip(self, rx))]
     pub async fn decommission(self: &Arc<Self>, rx: CancellationToken, indices: Vec<usize>) -> Result<()> {
+        self.submit_decommission(rx, indices, false).await.map(|_| ())
+    }
+
+    /// Check the entire source set before reserving a durable request ID.
+    /// The movement gate still protects the final check at activation.
+    pub async fn preflight_directory_decommission(&self, indices: &[usize]) -> Result<()> {
+        for &idx in indices {
+            ensure_valid_decommission_pool_index(self.pools.len(), idx)?;
+            ensure_directory_decommission_safe(self, idx).await?;
+        }
+        Ok(())
+    }
+
+    /// Activate a single batch and return its first source as committed, before
+    /// background workers can advance it or a later start can replace it.
+    ///
+    /// # Errors
+    /// Rejects any concurrent batch, invalid source set or failed activation.
+    pub async fn start_exclusive_decommission(self: &Arc<Self>, indices: Vec<usize>) -> Result<PoolStatus> {
+        let first = indices
+            .first()
+            .copied()
+            .ok_or_else(|| invalid_decommission_request("no source pool"))?;
+        let activation = self.submit_decommission(CancellationToken::new(), indices, true).await?;
+        activation.pools.into_iter().nth(first).ok_or(Error::PreconditionFailed)
+    }
+
+    async fn submit_decommission(
+        self: &Arc<Self>,
+        rx: CancellationToken,
+        indices: Vec<usize>,
+        exclusive: bool,
+    ) -> Result<PoolMeta> {
         let Some(start_slot) = DecommissionStartSlot::claim(&self.ctx) else {
             return Err(Error::DecommissionAlreadyRunning);
         };
@@ -18879,7 +19043,7 @@ impl ECStore {
             let _start_slot = start_slot;
             // Keep the detached task's root future small; the start's own
             // state lives behind this box.
-            let result = store.run_decommission_start(rx, indices).boxed().await;
+            let result = store.run_decommission_start(rx, indices, exclusive).boxed().await;
             if let Err(err) = &result
                 && !caller_waiting.load(Ordering::Acquire)
             {
@@ -18899,7 +19063,12 @@ impl ECStore {
         .await?
     }
 
-    async fn run_decommission_start(self: Arc<Self>, rx: CancellationToken, indices: Vec<usize>) -> Result<()> {
+    async fn run_decommission_start(
+        self: Arc<Self>,
+        rx: CancellationToken,
+        indices: Vec<usize>,
+        exclusive: bool,
+    ) -> Result<PoolMeta> {
         let indices = dedup_indices(&indices);
 
         info!(
@@ -18920,8 +19089,8 @@ impl ECStore {
         #[cfg(not(test))]
         let endpoints = self.endpoints();
         let local_indices = local_decommission_queue_prefix(&endpoints, &indices)?;
-        let index_cancelers = self
-            .start_decommission_inner(indices, Some((&rx, local_indices.as_slice())), &budget)
+        let (index_cancelers, activation) = self
+            .start_decommission_inner(indices, Some((&rx, local_indices.as_slice())), &budget, exclusive)
             .await?;
         drop(spawn_decommission_index_cancelers(
             Arc::clone(&self),
@@ -18930,7 +19099,7 @@ impl ECStore {
             Arc::new(Semaphore::new(decommission_entry_concurrency_limit())),
         ));
 
-        Ok(())
+        Ok(activation)
     }
 
     async fn active_decommission_generation(&self, idx: usize) -> Result<OffsetDateTime> {
@@ -22666,7 +22835,7 @@ impl ECStore {
     #[tracing::instrument(skip(self))]
     pub async fn start_decommission(&self, indices: Vec<usize>) -> Result<()> {
         let budget = self.decommission_start_gate_budget();
-        self.start_decommission_inner(indices, None, &budget).await.map(|_| ())
+        self.start_decommission_inner(indices, None, &budget, false).await.map(|_| ())
     }
 
     /// Every gate this start waits for draws on `budget`; once it is spent the
@@ -22676,7 +22845,8 @@ impl ECStore {
         indices: Vec<usize>,
         reservation: Option<(&CancellationToken, &[usize])>,
         budget: &GateWaitBudget,
-    ) -> Result<Vec<(usize, DecommissionCancelerGuard)>> {
+        exclusive: bool,
+    ) -> Result<(Vec<(usize, DecommissionCancelerGuard)>, PoolMeta)> {
         async move {
             let indices = dedup_indices(&indices);
             validate_start_decommission_request(&indices, self.single_pool())?;
@@ -22736,6 +22906,9 @@ impl ECStore {
                 .acquire(DECOMMISSION_ACTIVATION_START_GATE, self.start_gate.lock())
                 .await?;
             self.ensure_not_retired()?;
+            if exclusive && self.is_decommission_running().await {
+                return Err(Error::DecommissionAlreadyRunning);
+            }
             self.ensure_decommission_rebalance_idle_after_refresh_under_start_gate(budget)
                 .await?;
             // Another start may have activated these pools since the unlocked
@@ -22790,7 +22963,7 @@ impl ECStore {
             };
 
             let (previous_pool_meta, activation) = self
-                .save_decommission_start_activation(&indices, decom_buckets, budget)
+                .save_decommission_start_activation(&indices, decom_buckets, budget, exclusive)
                 .await?;
             self.ctx.advance_data_movement_operation_epoch();
             // The local durable transition is now fenced. Release the writer
@@ -22880,7 +23053,7 @@ impl ECStore {
                 return Err(Error::other(format!("{err}; decommission start rollback succeeded")));
             }
 
-            Ok(index_cancelers)
+            Ok((index_cancelers, activation))
         }
         .boxed()
         .await
@@ -24844,6 +25017,28 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn admin_pool_meta_read_snapshot_never_publishes_or_latches_on_read_failure() {
+        let (_dirs, store, _peer) = Box::pin(crate::services::rebalance::test_two_pool_stores(None)).await;
+        let baseline = store.admin_pool_meta_read_snapshot().await.expect("committed pool inventory");
+        assert_eq!(baseline.pools.len(), 2);
+        store.pool_meta.write().await.pools[0].cmd_line = "worker-only".to_owned();
+        let observed = store.admin_pool_meta_read_snapshot().await.expect("independent inventory");
+        assert_eq!(observed.pools[0].cmd_line, baseline.pools[0].cmd_line);
+        assert_eq!(store.pool_meta.read().await.pools[0].cmd_line, "worker-only");
+
+        for set in &store.pools[1].disk_set {
+            set.disks.write().await.fill(None);
+        }
+        assert!(store.admin_pool_meta_read_snapshot().await.is_err());
+        store
+            .pool_meta_write_status()
+            .await
+            .expect("read-only failures must not latch the writer");
+        assert_eq!(store.pool_meta.read().await.pools[0].cmd_line, "worker-only");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn directory_data_and_state_block_decommission_on_their_own_pool() {
         use crate::object_api::PutObjReader;
 
@@ -24887,6 +25082,7 @@ mod tests {
                 assert!(matches!(absent, Err(ref error) if is_err_object_not_found(error)));
             }
             let blocked = ensure_directory_pool_drained(pool).await.expect_err("unsafe source");
+            assert!(blocked.is_directory_decommission_conflict());
             assert!(blocked.to_string().contains("S3 Express"));
             let blocked = Box::pin(store.start_decommission(vec![idx]))
                 .await
@@ -24904,15 +25100,22 @@ mod tests {
         let (_dirs, store, _other) = Box::pin(crate::services::rebalance::test_two_pool_stores(None)).await;
         store.ensure_directory_write_capability().expect("local-only fixture");
         ensure_directory_decommission_safe(&store, 1).await.expect("no Express state");
-        let id = uuid::Uuid::new_v4();
-        for bound in [None, Some(1usize), Some(0)] {
-            let mut state = serde_json::json!({
-                "buckets": {"empty": {"primary_pool_uuid": id, "allowed_pool_uuids": [id]}}
+        let [other, source, missing, empty] = std::array::from_fn(|_| uuid::Uuid::new_v4());
+        for (primary, allowed) in [
+            (missing, missing),
+            (empty, empty),
+            (source, source),
+            (other, other),
+            (missing, source),
+        ] {
+            let state = serde_json::json!({
+                "buckets": {"empty": {"primary_pool_uuid": primary, "allowed_pool_uuids": [allowed]}},
+                "pool_identities": {
+                    (other.to_string()): {"member_digest": store.pools[0].directory_member_digest(store.id)},
+                    (source.to_string()): {"member_digest": store.pools[1].directory_member_digest(store.id)},
+                    (empty.to_string()): {"member_digest": ""}
+                }
             });
-            if let Some(idx) = bound {
-                let digest = store.pools[idx].directory_member_digest(store.id);
-                state["pool_identities"] = serde_json::json!({(id.to_string()): {"member_digest": digest}});
-            }
             store.pools[0]
                 .put_object(
                     RUSTFS_META_BUCKET,
@@ -24922,8 +25125,15 @@ mod tests {
                 )
                 .await
                 .expect("snapshot on pool zero");
-            let result = ensure_directory_decommission_safe(&store, 1).await;
-            assert_eq!(result.is_ok(), bound == Some(0), "bound={bound:?}, result={result:?}");
+            let result = store.preflight_directory_decommission(&[1]).await;
+            assert_eq!(
+                result.is_ok(),
+                primary == other,
+                "primary={primary}, allowed={allowed}, result={result:?}"
+            );
+            if let Err(error) = result {
+                assert_eq!(error.is_directory_decommission_conflict(), allowed == source);
+            }
         }
     }
 
@@ -25704,7 +25914,7 @@ mod tests {
 
                 let budget = GateWaitBudget::new(std::time::Duration::from_secs(10));
                 store
-                    .save_decommission_start_activation(&[0], Vec::new(), &budget)
+                    .save_decommission_start_activation(&[0], Vec::new(), &budget, false)
                     .await
                     .expect("decommission activation should retry after transient pool.bin shared lock timeout");
                 releaser.await.expect("shared lock releaser should complete");
@@ -25735,7 +25945,7 @@ mod tests {
                     let budget = GateWaitBudget::new(std::time::Duration::from_millis(250));
                     let started = tokio::time::Instant::now();
                     let err = store
-                        .save_decommission_start_activation(&[0], Vec::new(), &budget)
+                        .save_decommission_start_activation(&[0], Vec::new(), &budget, false)
                         .await
                         .expect_err("held lock should fail within remaining gate budget");
                     let elapsed = started.elapsed();
@@ -27696,6 +27906,75 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn conditional_decommission_checks_current_records_before_signalling_or_clearing() {
+        let (_disks, store, _other) = crate::services::rebalance::test_three_pool_stores_with_isolated_node_contexts(None).await;
+        let (_, canceler) = start_target_fenced_cancel_test(&store, 0).await;
+        let started = store.admin_pool_meta_read_snapshot().await.unwrap().pools[0].last_update;
+        let err = store.decommission_cancel_if(0, |row| row.id == 1).await.unwrap_err();
+        assert!(matches!(err, Error::PreconditionFailed));
+        assert!(!canceler.is_cancelled());
+        // A stale caller cannot stop a different generation even if the
+        // originally observed row is still present on disk.
+        let actual = store.pool_meta.read().await.pools[0].last_update;
+        store.pool_meta.write().await.pools[0].last_update = actual + time::Duration::seconds(1);
+        let err = store
+            .decommission_cancel_if(0, move |row| row.last_update == started)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::PreconditionFailed));
+        assert!(!canceler.is_cancelled());
+        store.pool_meta.write().await.pools[0].last_update = actual;
+        let cancelled = store
+            .decommission_cancel_if(0, move |row| row.last_update == started)
+            .await
+            .unwrap();
+        assert!(canceler.is_cancelled());
+        assert!(cancelled.decommission.as_ref().unwrap().canceled);
+        assert_ne!(cancelled.last_update, started);
+        let err = store
+            .clear_decommission_if(0, move |row| row.last_update == started)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::PreconditionFailed));
+        assert!(
+            store.admin_pool_meta_read_snapshot().await.unwrap().pools[0]
+                .decommission
+                .as_ref()
+                .unwrap()
+                .canceled
+        );
+        store
+            .clear_decommission_if(0, move |row| row.last_update == cancelled.last_update)
+            .await
+            .unwrap();
+        let cleared = store.admin_pool_meta_read_snapshot().await.unwrap();
+        let tombstone = cleared.pools[0].decommission.as_ref().expect("scanner generation tombstone");
+        assert!(!tombstone.has_decommission_state());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn exclusive_decommission_rechecks_other_sources_at_durable_activation() {
+        let (_disks, store, _other) = crate::services::rebalance::test_three_pool_stores_with_isolated_node_contexts(None).await;
+        let (_, canceler) = start_target_fenced_cancel_test(&store, 0).await;
+        let budget = store.decommission_start_gate_budget();
+        let err = store
+            .save_decommission_start_activation(&[1], Vec::new(), &budget, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::DecommissionAlreadyRunning));
+        let durable = store.admin_pool_meta_read_snapshot().await.unwrap();
+        assert!(
+            !durable.pools[1]
+                .decommission
+                .as_ref()
+                .is_some_and(PoolDecommissionInfo::has_decommission_state)
+        );
+        assert!(!canceler.is_cancelled());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn decommission_cancel_waits_for_target_contention_past_one_lock_timeout() {
         temp_env::async_with_vars([(rustfs_config::ENV_OBJECT_LOCK_ACQUIRE_TIMEOUT, Some("5"))], async {
             let (_temp_dirs, store, _other_store) =
@@ -27992,7 +28271,7 @@ mod tests {
             let owner = canceler.clone();
             let cancel = tokio::spawn(async move {
                 cancel_store
-                    .decommission_cancel_transaction(0, Some(owner), true, move |_, _| async move {
+                    .decommission_cancel_transaction(0, Some(owner), true, None, move |_, _| async move {
                         calls.fetch_add(1, Ordering::AcqRel);
                         Err(Error::Timeout)
                     })
@@ -46649,6 +46928,64 @@ mod pools_tests {
         let owner = DecommissionCanceler::new(CancellationToken::new());
         store.decommission_cancelers.write().await[0] = Some(owner.clone());
         (directories, store, owner)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pool_meta_version_env)]
+    async fn test_decommission_promotion_after_queued_clear_preserves_the_empty_tombstone() {
+        let (_directories, store, owner) = pending_convergence_fixture().await;
+        store
+            .decommission_cancel(0)
+            .await
+            .expect("cancel the second source while it waits");
+        store.clear_decommission(0).await.expect("clear the cancelled source");
+        let cleared = store.admin_pool_meta_read_snapshot().await.expect("read the cleared source");
+        let tombstone = cleared.pools[0].decommission.as_ref().expect("scanner tombstone");
+        assert!(!tombstone.has_decommission_state());
+
+        // The supervisor still has the original worker and can reach it after
+        // the preceding source completes. No transaction should be started.
+        let result = store.promote_queued_decommission(0, &owner).await;
+        assert!(matches!(result, Err(Error::OperationCanceled)));
+        assert!(store.pool_meta_writes_ready().await);
+        let after = store
+            .admin_pool_meta_read_snapshot()
+            .await
+            .expect("metadata remains readable");
+        let before = serde_json::to_value(&cleared.pools[0]).expect("cleared record");
+        assert_eq!(serde_json::to_value(&after.pools[0]).expect("persisted record"), before);
+        assert_eq!(
+            serde_json::to_value(&store.pool_meta.read().await.pools[0]).expect("runtime record"),
+            before
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pool_meta_version_env)]
+    async fn test_decommission_promotion_requires_the_current_owner_and_durable_queue_generation() {
+        let (_directories, store, old_owner) = pending_convergence_fixture().await;
+        let replacement = DecommissionCanceler::new(CancellationToken::new());
+        store.decommission_cancelers.write().await[0] = Some(replacement.clone());
+        let queued = store.pool_meta.read().await.pools[0].clone();
+        assert!(matches!(
+            store.promote_queued_decommission(0, &old_owner).await,
+            Err(Error::OperationCanceled)
+        ));
+        assert!(replacement.is_active());
+
+        store.pool_meta.write().await.pools[0].last_update += time::Duration::seconds(1);
+        assert!(matches!(
+            store.promote_queued_decommission(0, &replacement).await,
+            Err(Error::OperationCanceled)
+        ));
+        let persisted = store.admin_pool_meta_read_snapshot().await.expect("queue remains readable");
+        assert_eq!(persisted.pools[0].last_update, queued.last_update);
+        assert!(persisted.pools[0].decommission.as_ref().expect("queued source").queued);
+        store.pool_meta.write().await.pools[0] = queued;
+        store
+            .promote_queued_decommission(0, &replacement)
+            .await
+            .expect("current owner may promote");
     }
 
     #[test]

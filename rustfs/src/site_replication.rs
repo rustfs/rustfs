@@ -33,10 +33,10 @@ use crate::storage_api::site_replication::save_config as save_admin_config;
 use crate::storage_api::site_replication::{
     BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE, BUCKET_VERSIONING_CONFIG, BucketMetadata, BucketOperations, BucketOptions,
     BucketTarget, BucketTargetSys, BucketTargetType, BucketTargets, Credentials, ECStore, EndpointServerPools, LatencyStat,
-    NamespaceLocking, OperatorRuleContract, RUSTFS_META_BUCKET, StorageError, VersioningApi as _, WriteCommitGuard,
-    delete_config_no_lock, get_lock_acquire_timeout, is_err_bucket_not_found, lock_bucket_targets_metadata, metadata_sys,
-    read_config as read_admin_config, read_config_no_lock, save_config_no_lock, with_config_object_read_lock,
-    with_config_object_write_lock,
+    NamespaceLocking, OperatorRuleContract, RUSTFS_META_BUCKET, ReplicaRepairEndpoint, StorageError, VersioningApi as _,
+    WriteCommitGuard, delete_config_no_lock, get_lock_acquire_timeout, is_err_bucket_not_found, lock_bucket_targets_metadata,
+    metadata_sys, read_config as read_admin_config, read_config_no_lock, read_config_preserve_empty_with_metadata_opts,
+    save_config_no_lock, with_config_object_read_lock, with_config_object_write_lock,
 };
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -56,7 +56,8 @@ use rustfs_site_replication::host::{
     SiteReplicationIamInfoSnapshot,
 };
 use rustfs_site_replication::target::{
-    SiteBucketTarget, SiteBucketTargetType, SiteBucketTargets, SiteTargetCredentials, SiteTargetLatencyStat,
+    SiteBucketTarget, SiteBucketTargetType, SiteBucketTargets, SiteReplicaRepairEndpoint, SiteTargetCredentials,
+    SiteTargetLatencyStat,
 };
 use rustfs_tls_runtime::{GlobalPublishedOutboundTlsState, TlsGeneration};
 use serde::Serialize;
@@ -185,9 +186,9 @@ pub(crate) mod state_lock {
 // Host implementation
 // ---------------------------------------------------------------------------
 
-struct RustfsSiteReplicationHost;
+pub(crate) struct RustfsSiteReplicationHost;
 
-static HOST: RustfsSiteReplicationHost = RustfsSiteReplicationHost;
+pub(crate) static HOST: RustfsSiteReplicationHost = RustfsSiteReplicationHost;
 
 struct RustfsConfigReadTx {
     store: Arc<ECStore>,
@@ -766,6 +767,7 @@ fn bucket_target_to_site(target: BucketTarget) -> SiteBucketTarget {
         online,
         latency,
         deployment_id,
+        replica_repair_endpoint,
         edge,
         edge_sync_before_expiry,
         offline_count,
@@ -813,6 +815,10 @@ fn bucket_target_to_site(target: BucketTarget) -> SiteBucketTarget {
             max: latency.max,
         },
         deployment_id,
+        replica_repair_endpoint: replica_repair_endpoint.map(|binding| SiteReplicaRepairEndpoint {
+            origin: binding.origin,
+            deployment_id: binding.deployment_id,
+        }),
         edge,
         edge_sync_before_expiry,
         offline_count,
@@ -845,6 +851,7 @@ fn site_to_bucket_target(target: SiteBucketTarget) -> BucketTarget {
         online,
         latency,
         deployment_id,
+        replica_repair_endpoint,
         edge,
         edge_sync_before_expiry,
         offline_count,
@@ -892,6 +899,10 @@ fn site_to_bucket_target(target: SiteBucketTarget) -> BucketTarget {
             max: latency.max,
         },
         deployment_id,
+        replica_repair_endpoint: replica_repair_endpoint.map(|binding| ReplicaRepairEndpoint {
+            origin: binding.origin,
+            deployment_id: binding.deployment_id,
+        }),
         edge,
         edge_sync_before_expiry,
         offline_count,
@@ -1162,6 +1173,20 @@ pub(crate) fn site_replication_enabled() -> BoxFuture<'static, S3Result<bool>> {
     rustfs_site_replication::site_replication_enabled(&HOST)
 }
 
+/// Read the serving instance's topology, including any removal in progress.
+pub(crate) async fn site_replication_inactive_on(store: Arc<ECStore>) -> S3Result<bool> {
+    let bytes =
+        match read_config_preserve_empty_with_metadata_opts(store, state_lock::SITE_REPLICATION_STATE_PATH, &Default::default())
+            .await
+        {
+            Ok((bytes, _)) => bytes,
+            Err(StorageError::ConfigNotFound) => return Ok(true),
+            Err(_) => return Err(s3_error!(ServiceUnavailable)),
+        };
+    let state = rustfs_site_replication::parse_site_replication_state(&bytes).map_err(|_| s3_error!(ServiceUnavailable))?;
+    Ok(!state.enabled() && !state.removal_pending() && state.pending_endpoint_refresh.is_none())
+}
+
 pub(crate) fn site_replication_edit_context() -> BoxFuture<'static, S3Result<(HashSet<String>, OperatorRuleContract)>> {
     rustfs_site_replication::site_replication_edit_context(&HOST)
 }
@@ -1172,6 +1197,22 @@ pub(crate) fn site_replication_deployment_ids() -> BoxFuture<'static, S3Result<H
 
 pub(crate) fn site_replication_remote_peer_deployment_ids() -> BoxFuture<'static, S3Result<HashSet<String>>> {
     rustfs_site_replication::site_replication_remote_peer_deployment_ids(&HOST)
+}
+
+pub(crate) fn update_site_replication_topology<T, F>(update: F) -> BoxFuture<'static, S3Result<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut SiteReplicationState) -> S3Result<T> + Send + 'static,
+{
+    update_site_replication_topology_when_changed(move |state| update(state).map(StateCommit::Changed))
+}
+
+pub(crate) fn update_site_replication_topology_when_changed<T, F>(update: F) -> BoxFuture<'static, S3Result<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut SiteReplicationState) -> S3Result<StateCommit<T>> + Send + 'static,
+{
+    rustfs_site_replication::update_site_replication_topology_when_changed(&HOST, update)
 }
 
 pub(crate) fn update_site_replication_state<T, F>(update: F) -> BoxFuture<'static, S3Result<T>>
@@ -1241,6 +1282,30 @@ pub(crate) fn site_replicator_service_account_secret(access_key: &str) -> BoxFut
 
 pub(crate) fn site_replication_client_for(connection: &PeerConnection) -> BoxFuture<'_, S3Result<reqwest::Client>> {
     rustfs_site_replication::site_replication_client_for(&HOST, connection)
+}
+
+pub(crate) async fn runtime_peer_admin_connection(peer: &PeerInfo) -> S3Result<PeerConnection> {
+    rustfs_site_replication::runtime_peer_admin_connection(&HOST, peer).await
+}
+
+pub(crate) async fn registered_peer_admin_connection(store: Arc<ECStore>, peer: &PeerInfo) -> S3Result<Option<PeerConnection>> {
+    use rustfs_site_replication::admin_endpoint::{ENDPOINTS_PATH, REQUIRED_REVISIONS_PATH, site_admin_endpoint_from_config};
+
+    async fn read_registration(store: Arc<ECStore>, path: &str) -> S3Result<Option<Vec<u8>>> {
+        match read_admin_config(store, path).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(StorageError::ConfigNotFound) => Ok(None),
+            Err(err) => Err(ApiError::from(err).into()),
+        }
+    }
+
+    let deployment_id =
+        Uuid::parse_str(&peer.deployment_id).map_err(|_| s3_error!(InvalidRequest, "invalid site replication deployment ID"))?;
+    let required = read_registration(store.clone(), REQUIRED_REVISIONS_PATH).await?;
+    let bytes = read_registration(store, ENDPOINTS_PATH).await?;
+    site_admin_endpoint_from_config(bytes.as_deref(), required.as_deref(), deployment_id)?
+        .map(|registration| registration.admin_connection(peer))
+        .transpose()
 }
 
 pub(crate) fn runtime_site_replication_targets() -> BoxFuture<'static, S3Result<Option<SiteReplicationRuntime>>> {
