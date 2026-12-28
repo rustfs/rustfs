@@ -1649,3 +1649,31 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         assert_eq!(current["mode"], "UNLIMITED");
     });
 }
+
+#[test]
+fn admin_v5_peer_capabilities_require_explicit_admin_listener_configuration() {
+    for (console_enable, console_origin, admin_legacy_on_s3, expected_advertised) in [
+        (true, false, None, false),
+        (true, true, None, false),
+        (false, true, None, false),
+        (true, false, Some(true), true),
+        (true, false, Some(false), true),
+        (false, true, Some(false), true),
+        (false, true, Some(true), true),
+        (false, false, Some(false), false),
+        (false, false, Some(true), false),
+    ] {
+        let slot = ServerContextSlot::new();
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = console_enable;
+        config.admin_legacy_on_s3 = admin_legacy_on_s3;
+        let mut stack_assembly = assembly(Arc::clone(&slot));
+        stack_assembly.console_origin = console_origin;
+        assemble_s3_stack(&config, None, stack_assembly).expect("stack assembles");
+        assert_eq!(
+            slot.admin_v5_peer_capabilities.get().is_some(),
+            expected_advertised,
+            "console_enable={console_enable} console_origin={console_origin} admin_legacy_on_s3={admin_legacy_on_s3:?}"
+        );
+    }
+}

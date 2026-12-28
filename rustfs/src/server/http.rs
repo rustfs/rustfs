@@ -2121,7 +2121,7 @@ fn assemble_s3_stack(
     let mut router = admin::make_admin_router(config.console_enable, Arc::clone(&server_ctx))?;
     router.disable_v5_methods(&config.admin_v5_disabled_methods)?;
     router.set_management_listener(assembly.console_origin);
-    if assembly.console_origin {
+    if assembly.console_origin && config.admin_legacy_on_s3.is_some() {
         server_ctx.admin_v5_peer_capabilities.get_or_init(|| {
             let methods = admin::handlers::admin_v5::cluster_methods(router.admin_v5_disabled_methods());
             admin::handlers::admin_v5::peer_capabilities(&methods)

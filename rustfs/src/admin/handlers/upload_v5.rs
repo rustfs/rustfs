@@ -159,6 +159,8 @@ struct Upload {
     state: State,
     revision: Uuid,
     deleted_from: Option<String>,
+    #[serde(skip)]
+    retired: bool,
 }
 
 impl Upload {
@@ -169,6 +171,7 @@ impl Upload {
             state: State::Pending,
             revision: Uuid::new_v4(),
             deleted_from: None,
+            retired: false,
         }
     }
 
@@ -190,7 +193,7 @@ impl Upload {
     }
 
     fn active(&self) -> bool {
-        self.state != State::Deleted && self.expires > OffsetDateTime::now_utc()
+        !self.retired && self.state != State::Deleted && self.expires > OffsetDateTime::now_utc()
     }
 
     fn change_state(&mut self, state: State) {
@@ -433,8 +436,9 @@ impl Caller {
         let metadata = get_str_ref(&info.user_defined, UPLOAD_METADATA)
             .filter(|record| record.len() <= MAX_RECORD)
             .ok_or_else(unavailable)?;
-        let upload: Upload = serde_json::from_str(metadata).map_err(|_| unavailable())?;
+        let mut upload: Upload = serde_json::from_str(metadata).map_err(|_| unavailable())?;
         upload.binding.size().map_err(|_| unavailable())?;
+        upload.retired = info.size <= 1;
         let storage_etag = info.etag.filter(|etag| !etag.is_empty()).ok_or_else(unavailable)?;
         Ok(Some(StoredUpload { upload, storage_etag }))
     }
@@ -483,6 +487,33 @@ fn new_record_options(previous: Option<String>) -> StorageObjectOptions {
         http_preconditions: Some(preconditions),
         ..Default::default()
     }
+}
+
+/// Overwrite expired or deleted upload payloads with a one-byte tombstone while
+/// retaining `user_defined` metadata so `requestId` reuse and delete replays stay intact.
+pub(in crate::admin::handlers) async fn retire_expired(
+    store: &Arc<ECStore>,
+    name: &str,
+    now: OffsetDateTime,
+) -> Result<(), StorageError> {
+    let info = store
+        .get_object_info(RUSTFS_META_BUCKET, name, &StorageObjectOptions::default())
+        .await?;
+    if info.size <= 1 {
+        return Ok(());
+    }
+    let metadata = get_str_ref(&info.user_defined, UPLOAD_METADATA)
+        .filter(|record| record.len() <= MAX_RECORD)
+        .ok_or(StorageError::CorruptedFormat)?;
+    let upload: Upload = serde_json::from_str(metadata).map_err(|_| StorageError::CorruptedFormat)?;
+    upload.binding.size().map_err(|_| StorageError::CorruptedFormat)?;
+    if upload.state != State::Deleted && upload.expires > now {
+        return Ok(());
+    }
+    let etag = info.etag.filter(|tag| !tag.is_empty()).ok_or(StorageError::CorruptedFormat)?;
+    let mut opts = new_record_options(Some(etag));
+    insert_str(&mut opts.user_defined, UPLOAD_METADATA, metadata.to_owned());
+    com::save_config_with_opts_quiet(store.clone(), name, vec![0], &opts).await
 }
 
 #[async_trait::async_trait]
@@ -956,6 +987,98 @@ mod tests {
         assert!(caller.active_upload(id).await.is_err());
         assert!(caller.load_upload(id).await.unwrap().unwrap().upload.state == State::Deleted);
         assert_eq!(com::read_config(caller.store, &path).await.unwrap(), upload.revision.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn expired_and_deleted_upload_payloads_are_reclaimed_without_breaking_idempotency() {
+        use crate::storage::storage_api::ecstore_bucket::metadata_sys::test_support::{
+            isolated_store_over_temp_disks, open_store_over_temp_disks,
+        };
+
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        let owner = [9u8; 32];
+        let prefix = Caller::prefix(&owner);
+        let caller = Caller {
+            bucket: None,
+            store: store.clone(),
+            purpose: Purpose::IamImport,
+            prefix: prefix.clone(),
+        };
+        let now = OffsetDateTime::now_utc();
+        let plaintext = vec![0x42u8; 4096];
+        let sealed = rustfs_crypto::encrypt_stream_io(b"upload-cleanup-fixture", &plaintext).unwrap();
+        let binding = Binding {
+            bucket: None,
+            purpose: Purpose::IamImport,
+            target: "iamImports".to_owned(),
+            size_bytes: plaintext.len().to_string(),
+            sha256: faster_hex::hex_string(&Sha256::digest(&plaintext)),
+        };
+
+        let expired_id = Uuid::new_v4();
+        let mut expired = Upload::new(binding.clone());
+        expired.expires = now - Duration::minutes(1);
+        expired.change_state(State::Ready);
+        caller
+            .save_upload(expired_id, &expired, None, Some(sealed.clone()))
+            .await
+            .unwrap();
+
+        let active_id = Uuid::new_v4();
+        let mut active = Upload::new(binding.clone());
+        active.expires = now + UPLOAD_LIFETIME;
+        active.change_state(State::Ready);
+        caller
+            .save_upload(active_id, &active, None, Some(sealed.clone()))
+            .await
+            .unwrap();
+
+        let deleted_id = Uuid::new_v4();
+        let mut deleted = Upload::new(binding.clone());
+        deleted.expires = now + UPLOAD_LIFETIME;
+        let deleted_etag = deleted.etag();
+        deleted.deleted_from = Some(deleted_etag.clone());
+        deleted.change_state(State::Deleted);
+        caller.save_upload(deleted_id, &deleted, None, None).await.unwrap();
+
+        let claim_id = Uuid::new_v4();
+        let claim_path = format!("{prefix}/delete/{claim_id}.json");
+        let claim = DeleteClaim {
+            upload: deleted_id,
+            etag: deleted_etag.clone(),
+        };
+        caller.put_claim(&claim_path, &claim).await.unwrap();
+
+        drop((caller, store));
+        let store = open_store_over_temp_disks(&dirs).await;
+        let (a, b) = tokio::join!(
+            crate::admin::handlers::artifact_v5::diagnostic_report_v5::sweep_uploads(store.clone(), None, now),
+            crate::admin::handlers::artifact_v5::diagnostic_report_v5::sweep_uploads(store.clone(), None, now),
+        );
+        assert!(a.unwrap().is_none() && b.unwrap().is_none());
+
+        let caller = Caller {
+            bucket: None,
+            store: store.clone(),
+            purpose: Purpose::IamImport,
+            prefix,
+        };
+        assert_eq!(com::read_config(store.clone(), &caller.record(expired_id)).await.unwrap(), vec![0]);
+        assert_eq!(com::read_config(store.clone(), &caller.record(deleted_id)).await.unwrap(), vec![0]);
+        assert_eq!(com::read_config(store.clone(), &caller.record(active_id)).await.unwrap(), sealed);
+        assert!(caller.read::<DeleteClaim>(&claim_path).await.unwrap() == Some(claim));
+
+        assert!(caller.active_upload(expired_id).await.is_err());
+        assert!(caller.active_upload(deleted_id).await.is_err());
+        assert!(caller.active_upload(active_id).await.is_ok());
+
+        let retired_expired = caller.load_upload(expired_id).await.unwrap().expect("expired claim");
+        assert!(retired_expired.upload.retired);
+        assert!(retired_expired.upload.binding == binding);
+
+        let retired_deleted = caller.load_upload(deleted_id).await.unwrap().expect("deleted claim");
+        assert!(retired_deleted.upload.retired);
+        assert_eq!(retired_deleted.upload.deleted_from.as_deref(), Some(deleted_etag.as_str()));
     }
 
     proptest! {

@@ -43,6 +43,21 @@ use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::{Uuid, Variant, Version};
 
 const OPERATION_PREFIX: &str = "save-replication-rule-";
+const MAX_LIST_SCAN: usize = 512;
+
+#[cfg(test)]
+static LIST_SCAN_BUDGET_OVERRIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn list_scan_budget() -> usize {
+    #[cfg(test)]
+    {
+        let override_limit = LIST_SCAN_BUDGET_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst);
+        if override_limit > 0 {
+            return override_limit;
+        }
+    }
+    MAX_LIST_SCAN
+}
 
 pub(in crate::admin::handlers) struct GetOperationV5Handler;
 pub(in crate::admin::handlers) struct ListOperationsV5Handler;
@@ -57,7 +72,7 @@ struct ListQuery {
     page_token: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct ListCursor {
     after: Uuid,
     admitted_by: OffsetDateTime,
@@ -615,7 +630,11 @@ impl Operation for ListOperationsV5Handler {
         }
 
         // Iterate the receipt prefixes in operation-name order.
-        // Only emit a continuation when there is another authorized, matching receipt.
+        // Only emit a continuation when there is another authorized, matching receipt,
+        // or when the per-request scan budget is reached before exhausting candidates.
+        let budget = list_scan_budget();
+        let mut scanned = 0usize;
+        let mut scanned_cursor = None;
         let mut operations = Vec::with_capacity(size);
         let mut last = None;
         let mut more = false;
@@ -671,6 +690,11 @@ impl Operation for ListOperationsV5Handler {
             let start = cursor.as_ref().filter(|c| c.family() == family).map(|c| c.after);
             let mut continuation = None;
             loop {
+                if scanned >= budget {
+                    more = true;
+                    last = scanned_cursor;
+                    break 'kinds;
+                }
                 let (ids, next) = match family {
                     Family::Groups | Family::DeleteServiceAccounts | Family::DeleteUsers | Family::ReplaceBindings => {
                         batch::list_ids(
@@ -712,6 +736,18 @@ impl Operation for ListOperationsV5Handler {
                 }
                 .map_err(|_| s3_error!(ServiceUnavailable))?;
                 for id in ids {
+                    if scanned >= budget {
+                        more = true;
+                        last = scanned_cursor;
+                        break 'kinds;
+                    }
+                    scanned += 1;
+                    let candidate_cursor = ListCursor {
+                        after: id,
+                        admitted_by,
+                        groups,
+                        family: Some(family),
+                    };
                     let visible = match family {
                         Family::Groups | Family::DeleteServiceAccounts | Family::DeleteUsers | Family::ReplaceBindings => {
                             match batch::get(&req, &store, family.batch_kind().ok_or_else(|| s3_error!(ServiceUnavailable))?, id)
@@ -761,21 +797,27 @@ impl Operation for ListOperationsV5Handler {
                     };
                     let operation = match visible {
                         Ok(Some(operation)) => operation,
-                        Ok(None) => continue,
+                        Ok(None) => {
+                            scanned_cursor = Some(candidate_cursor);
+                            continue;
+                        }
                         Err(error)
                             if matches!(
                                 error.code(),
                                 S3ErrorCode::AccessDenied | S3ErrorCode::NoSuchKey | S3ErrorCode::NoSuchBucket
                             ) =>
                         {
+                            scanned_cursor = Some(candidate_cursor);
                             continue;
                         }
                         Err(error) => return Err(error),
                     };
                     if (bucket.is_some() || standalone.is_some()) && query.target.as_deref() != family.list_target(&operation) {
+                        scanned_cursor = Some(candidate_cursor);
                         continue;
                     }
                     if state.as_deref().is_some_and(|state| operation["metadata"]["state"] != state) {
+                        scanned_cursor = Some(candidate_cursor);
                         continue;
                     }
                     if operations.len() == size {
@@ -783,12 +825,8 @@ impl Operation for ListOperationsV5Handler {
                         break 'kinds;
                     }
                     operations.push(operation);
-                    last = Some(ListCursor {
-                        after: id,
-                        admitted_by,
-                        groups,
-                        family: Some(family),
-                    });
+                    last = Some(candidate_cursor.clone());
+                    scanned_cursor = Some(candidate_cursor);
                 }
                 if next.is_none() {
                     break;
@@ -1305,5 +1343,171 @@ mod tests {
         assert_eq!(partial["response"]["state"], "PARTIAL");
         assert_eq!(partial["response"]["steps"][1]["reason"], "PEER_UPDATE_FAILED");
         assert!(partial.get("error").is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn list_operations_stops_at_scan_budget_and_resumes_without_skipping() {
+        use crate::admin::runtime_sources::AppContext;
+        use crate::app::context::ServerContextSlot;
+        use crate::storage::storage_api::{
+            contract::bucket::{BucketOperations as _, MakeBucketOptions},
+            ecstore_bucket::metadata_sys::init_bucket_metadata_sys,
+        };
+        use rustfs_iam::store::{Store as _, UserType, object::IAM_CONFIG_PREFIX, object::ObjectStore};
+        use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+        use rustfs_policy::policy::Policy;
+        use std::sync::{Arc, atomic::Ordering};
+
+        struct RestoreScanBudget(usize);
+
+        impl Drop for RestoreScanBudget {
+            fn drop(&mut self) {
+                LIST_SCAN_BUDGET_OVERRIDE.store(self.0, Ordering::SeqCst);
+            }
+        }
+
+        crate::app::gating_test_env::run_large_stack_test("list-operations-scan-budget", || async {
+            let _budget_guard = RestoreScanBudget(LIST_SCAN_BUDGET_OVERRIDE.swap(3, Ordering::SeqCst));
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            ObjectStore::new(Arc::clone(&store))
+                .save_iam_config(json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+                .await
+                .unwrap();
+            let iam = rustfs_iam::build_iam_sys(Arc::clone(&store)).await.unwrap();
+            let access_key = "scan-budget-reader";
+            let secret_key = "scan-budget-fixture-secret";
+            iam.create_user(
+                access_key,
+                &AddOrUpdateUserReq {
+                    secret_key: secret_key.to_owned(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .unwrap();
+            let bucket = "scan-budget-visible";
+            let hidden_bucket = "scan-budget-hidden";
+            let policy = "scan-budget-policy";
+            iam.set_policy(
+                policy,
+                Policy::parse_config(br#"{
+                    "Version":"2012-10-17",
+                    "Statement":[{"Effect":"Allow","Action":["s3:GetReplicationConfiguration"],"Resource":"arn:aws:s3:::scan-budget-visible"}]
+                }"#).unwrap(),
+            )
+            .await
+            .unwrap();
+            iam.policy_db_set(access_key, UserType::Reg, false, policy).await.unwrap();
+            init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+            store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+            store.make_bucket(hidden_bucket, &MakeBucketOptions::default()).await.unwrap();
+
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(Arc::new(AppContext::with_default_interfaces(
+                Arc::clone(&store),
+                Arc::clone(&iam),
+                Arc::new(rustfs_kms::KmsServiceManager::new()),
+            ))));
+            assert!(
+                slot.installed_app_context()
+                    .unwrap()
+                    .publish_action_credentials(rustfs_credentials::Credentials {
+                        access_key: "scan-budget-root".to_owned(),
+                        secret_key: "scan-budget-root-secret".to_owned(),
+                        status: "on".to_owned(),
+                        ..Default::default()
+                    })
+            );
+
+            let list_caller = |query: &str| {
+                TestRequest::new(Method::GET, format!("/rustfs/admin/v5/operations{query}").as_str())
+                    .header("host", "manage.test")
+                    .extension(slot.clone())
+                    .credentials(access_key, secret_key, None)
+                    .build()
+            };
+            let mut auth_req = list_caller("");
+            authenticate_settings_request(&mut auth_req).await.unwrap();
+            let owner = caller_digest(&auth_req).unwrap();
+
+            let visible_snap = BucketSettingsSnapshot::read(Arc::clone(&store), bucket).await.unwrap();
+            let hidden_snap = BucketSettingsSnapshot::read(Arc::clone(&store), hidden_bucket).await.unwrap();
+            let hidden_binding = OperationBinding {
+                bucket: hidden_bucket.to_owned(),
+                bucket_incarnation: hidden_snap.metadata().unwrap().bucket_incarnation_id,
+                request_digest: [1; 32],
+            };
+            let visible_binding = OperationBinding {
+                bucket: bucket.to_owned(),
+                bucket_incarnation: visible_snap.metadata().unwrap().bucket_incarnation_id,
+                request_digest: [2; 32],
+            };
+
+            // Seed 5 hidden operations before 1 matching visible operation, followed by 1 more visible operation.
+            for index in 1u128..=5 {
+                let id = Uuid::from_u128((index << 96) | 0x0000_4000_8000_0000_0000_0000);
+                claim_operation(
+                    Arc::clone(&store),
+                    ReplicationRuleRequest {
+                        id,
+                        caller_digest: owner,
+                    },
+                    &hidden_binding,
+                    false,
+                )
+                .await
+                .unwrap();
+            }
+            let match_one = Uuid::from_u128((6u128 << 96) | 0x0000_4000_8000_0000_0000_0000);
+            let match_two = Uuid::from_u128((7u128 << 96) | 0x0000_4000_8000_0000_0000_0000);
+            for id in [match_one, match_two] {
+                claim_operation(
+                    Arc::clone(&store),
+                    ReplicationRuleRequest {
+                        id,
+                        caller_digest: owner,
+                    },
+                    &visible_binding,
+                    false,
+                )
+                .await
+                .unwrap();
+            }
+
+            let fetch = |query: String| async move {
+                let response = ListOperationsV5Handler
+                    .call(list_caller(&query), Params::new())
+                    .await
+                    .unwrap();
+                let (status, _, mut body) = response.into_parts();
+                assert_eq!(status, StatusCode::OK);
+                serde_json::from_slice::<Value>(&body.store_all_limited(8192).await.unwrap()).unwrap()
+            };
+
+            // Page 1 scans 3 hidden entries and stops at the budget with an empty page + valid continuation token.
+            let page1 = fetch(format!("?target=buckets/{bucket}/replication&pageSize=10")).await;
+            assert_eq!(page1["operations"], json!([]));
+            let token1 = page1["nextPageToken"]
+                .as_str()
+                .expect("budget exhaustion must emit a continuation token")
+                .to_owned();
+
+            // Page 2 scans the remaining 2 hidden entries + match_one, stopping at budget=3 before match_two.
+            let page2 = fetch(format!("?target=buckets/{bucket}/replication&pageSize=10&pageToken={token1}")).await;
+            assert_eq!(page2["operations"].as_array().unwrap().len(), 1);
+            assert_eq!(page2["operations"][0]["name"], format!("operations/{OPERATION_PREFIX}{match_one}"));
+            let token2 = page2["nextPageToken"]
+                .as_str()
+                .expect("budget exhaustion before match_two must emit a continuation token")
+                .to_owned();
+
+            // Page 3 scans match_two and completes with no nextPageToken.
+            let page3 = fetch(format!("?target=buckets/{bucket}/replication&pageSize=10&pageToken={token2}")).await;
+            assert_eq!(page3["operations"].as_array().unwrap().len(), 1);
+            assert_eq!(page3["operations"][0]["name"], format!("operations/{OPERATION_PREFIX}{match_two}"));
+            assert!(page3.get("nextPageToken").is_none());
+        });
     }
 }

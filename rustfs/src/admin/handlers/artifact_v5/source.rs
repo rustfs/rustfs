@@ -216,6 +216,16 @@ pub(super) enum Source {
 }
 
 impl Source {
+    pub(super) fn deployment(&self) -> Option<Uuid> {
+        match self {
+            Self::DiagnosticReport { report } => Some(report.deployment),
+            Self::Profile { deployment, .. } => Some(*deployment),
+            Self::KmsBackup { backup } => Some(backup.deployment),
+            Self::Inspection { inspection } => Some(inspection.deployment()),
+            Self::Iam(_) | Self::BucketMetadata { .. } | Self::RecoveryRecord { .. } | Self::ReplicationDiff { .. } => None,
+        }
+    }
+
     pub(super) fn same_request(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::DiagnosticReport { report: a }, Self::DiagnosticReport { report: b }) => a.same_request(b),
@@ -398,6 +408,7 @@ mod tests {
                 size: 32,
                 sha256: "0".repeat(64),
                 created: OffsetDateTime::now_utc(),
+                retired: false,
             };
             let metadata = serde_json::to_string(&artifact).expect("record");
             let view = artifact.view(id).expect("view");
@@ -429,6 +440,7 @@ mod tests {
             size: 56,
             sha256: "a".repeat(64),
             created: OffsetDateTime::now_utc(),
+            retired: false,
         };
         Artifact::from_metadata(&serde_json::to_string(&artifact).expect("record"), Purpose::BucketMetadata)
             .expect("bounded record");

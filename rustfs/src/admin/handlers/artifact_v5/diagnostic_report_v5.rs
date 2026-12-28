@@ -16,6 +16,8 @@ use std::time::Duration as StdDuration;
 
 mod cleanup;
 pub(crate) use cleanup::start_diagnostic_cleanup;
+#[cfg(test)]
+pub(in crate::admin::handlers) use cleanup::sweep_uploads;
 
 pub(in crate::admin::handlers) struct CreateDiagnosticReportV5Handler;
 
@@ -255,7 +257,7 @@ pub(super) async fn visible_export(
         Err(err) if err.code().as_str() == "NoSuchKey" => return Ok(None),
         Err(err) => return Err(err),
     };
-    if admitted_by.is_some_and(|limit| row.created > limit) || row.expiration()? <= OffsetDateTime::now_utc() {
+    if row.retired || admitted_by.is_some_and(|limit| row.created > limit) || row.expiration()? <= OffsetDateTime::now_utc() {
         return Ok(None);
     }
     row.source.authorize_buckets(req, store).await?;
