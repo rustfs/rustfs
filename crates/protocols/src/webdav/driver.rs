@@ -20,16 +20,17 @@ use dav_server::davpath::DavPath;
 use dav_server::fs::{
     DavDirEntry, DavFile, DavFileSystem, DavMetaData, FsError, FsFuture, FsResult, FsStream, OpenOptions, ReadDirMeta,
 };
-use futures_util::{FutureExt, stream};
+use futures_util::{FutureExt, StreamExt, TryStreamExt, stream};
 use percent_encoding::percent_decode_str;
 use rustfs_credentials::Credentials;
 use rustfs_gateway_stream::ByteStream;
 use rustfs_gateway_stream::{PayloadRead, PayloadStream};
 use rustfs_gateway_types::dto::*;
-use rustfs_gateway_types::{BucketName, ETag, ObjectKey, Timestamp};
+use rustfs_gateway_types::{BucketName, ETag, ObjectKey, OpaqueString, Timestamp};
 use rustfs_s3_types::S3ErrorCode;
 use rustfs_utils::MaskedAccessKey;
 use rustfs_utils::path;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Debug;
 use std::io::SeekFrom;
 use std::sync::{Arc, LazyLock};
@@ -140,6 +141,46 @@ impl DavDirEntry for WebDavDirEntry {
     fn metadata(&self) -> FsFuture<'_, Box<dyn DavMetaData>> {
         let meta = self.metadata.clone();
         async move { Ok(Box::new(meta) as Box<dyn DavMetaData>) }.boxed()
+    }
+}
+
+struct DirectoryListing {
+    input: ListObjectsV2Input,
+    seen_tokens: HashSet<OpaqueString>,
+    pending_empty_files: BTreeMap<String, WebDavDirEntry>,
+}
+
+fn direct_child_name<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+    key.strip_prefix(prefix)
+        .filter(|name| !matches!(*name, "" | "." | "..") && !name.contains('/'))
+}
+
+impl DirectoryListing {
+    fn finish_page(
+        &mut self,
+        is_truncated: bool,
+        next_token: Option<OpaqueString>,
+        last_key: Option<&str>,
+        mut entries: Vec<WebDavDirEntry>,
+    ) -> FsResult<Vec<WebDavDirEntry>> {
+        self.input.continuation_token = if is_truncated {
+            let token = next_token.ok_or(FsError::GeneralFailure)?;
+            if token.as_str().is_empty() || !self.seen_tokens.insert(token.clone()) {
+                return Err(FsError::GeneralFailure);
+            }
+            Some(token)
+        } else {
+            None
+        };
+
+        // "foo-bar" can fall between "foo" and "foo/" across S3 pages.
+        while let Some(file) = self.pending_empty_files.first_entry() {
+            if is_truncated && Some(file.key().as_str()) > last_key {
+                break;
+            }
+            entries.push(file.remove());
+        }
+        Ok(entries)
     }
 }
 
@@ -1459,92 +1500,76 @@ where
             .collect()
     }
 
-    /// List objects in a bucket
-    async fn list_objects(&self, bucket: &str, prefix: Option<&str>) -> FsResult<Vec<WebDavDirEntry>> {
-        let prefix_with_slash = prefix.map(|p| if p.ends_with('/') { p.to_string() } else { format!("{}/", p) });
-
-        let list_input = ListObjectsV2Input::builder()
+    async fn list_objects(&self, bucket: &str, prefix: Option<&str>) -> FsResult<FsStream<Box<dyn DavDirEntry>>> {
+        let input = ListObjectsV2Input::builder()
             .bucket(BucketName::new(bucket.to_string()).map_err(|_| FsError::GeneralFailure)?)
-            .prefix(prefix_with_slash.clone().unwrap_or_default())
+            .prefix(path::retain_slash(prefix.unwrap_or_default()))
             .delimiter("/".to_string())
             .build();
+        let mut listing = DirectoryListing {
+            input,
+            seen_tokens: HashSet::new(),
+            pending_empty_files: BTreeMap::new(),
+        };
 
+        // Preserve read_dir's immediate authorization and first-page errors.
+        let first = self.list_page(&mut listing).await?;
+        let rest = stream::try_unfold((self.clone(), listing), |(driver, mut listing)| async move {
+            if listing.input.continuation_token.is_none() {
+                return Ok::<_, FsError>(None);
+            }
+            let entries = driver.list_page(&mut listing).await?;
+            Ok(Some((stream::iter(entries.into_iter().map(Ok)), (driver, listing))))
+        });
+        let entries = stream::iter(first.into_iter().map(Ok)).chain(rest.try_flatten());
+        Ok(Box::pin(entries.map_ok(|entry| Box::new(entry) as Box<dyn DavDirEntry>)))
+    }
+
+    async fn list_page(&self, listing: &mut DirectoryListing) -> FsResult<Vec<WebDavDirEntry>> {
+        let input = &listing.input;
         self.storage
-            .authorize_list_objects(&self.session_context, &list_input)
+            .authorize_list_objects(&self.session_context, input)
             .await
             .map_err(|_| FsError::Forbidden)?;
 
-        match self.storage.list_objects_v2(&self.session_context, list_input).await {
-            Ok(output) => {
+        let prefix = input.prefix.as_deref().unwrap_or_default();
+        match self.storage.list_objects_v2(&self.session_context, input.clone()).await {
+            Ok(page) => {
                 let mut entries = Vec::new();
+                let mut last_key = None;
+                for obj in &page.contents {
+                    let key = obj.key.as_str();
+                    let Some(name) = direct_child_name(key, prefix) else { continue };
 
-                // Collect common prefix base names for filtering
-                let common_prefix_names: std::collections::HashSet<String> = output
-                    .common_prefixes
-                    .iter()
-                    .map(|p| {
-                        std::path::PathBuf::from(p.prefix.trim_end_matches('/'))
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| p.prefix.clone())
-                    })
-                    .collect();
-
-                // Add files (objects)
-                for obj in output.contents {
-                    let key = obj.key.as_str().to_owned();
-                    // Filter: only show files directly in current directory
-                    let should_show = if prefix.is_none() {
-                        !key.contains('/')
-                    } else {
-                        key.starts_with(&prefix_with_slash.clone().unwrap_or_default())
-                    };
-
-                    if !should_show {
-                        continue;
-                    }
-
-                    let filename = std::path::PathBuf::from(key.as_str())
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| key.clone());
-
-                    let size = obj.size as u64;
-
-                    // Skip directory markers (keys ending with /)
-                    if key.ends_with('/') {
-                        continue;
-                    }
-
-                    // Skip 0-byte objects that match a directory name (Windows WebDAV duplicates)
-                    if size == 0 && common_prefix_names.contains(&filename) {
-                        continue;
-                    }
-
+                    last_key = Some(key);
                     let modified = timestamp_to_system_time(obj.last_modified);
-
-                    entries.push(WebDavDirEntry {
-                        name: filename,
+                    let entry = WebDavDirEntry {
+                        name: name.to_owned(),
                         metadata: WebDavMetaData {
-                            size,
+                            size: obj.size.max(0) as u64,
                             modified,
                             created: modified,
                             is_dir: false,
                             etag: obj.e_tag.as_ref().map(etag_to_string),
                             content_type: None,
                         },
-                    });
+                    };
+                    if entry.metadata.size == 0 {
+                        listing.pending_empty_files.insert(format!("{key}/"), entry);
+                    } else {
+                        entries.push(entry);
+                    }
                 }
 
                 // Add directories (common prefixes)
-                for prefix in output.common_prefixes {
-                    let dir_name = std::path::PathBuf::from(prefix.prefix.trim_end_matches('/'))
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| prefix.prefix.clone());
-
+                for dir in &page.common_prefixes {
+                    let Some(dir_name) = dir.prefix.strip_suffix('/').and_then(|key| direct_child_name(key, prefix)) else {
+                        continue;
+                    };
+                    last_key = last_key.max(Some(dir.prefix.as_str()));
+                    listing.pending_empty_files.remove(&dir.prefix);
                     entries.push(WebDavDirEntry {
-                        name: dir_name,
+                        name: dir_name.to_owned(),
                         metadata: WebDavMetaData {
                             size: 0,
                             modified: SystemTime::now(),
@@ -1556,15 +1581,16 @@ where
                     });
                 }
 
-                Ok(entries)
+                listing.finish_page(page.is_truncated, page.next_continuation_token, last_key, entries)
             }
             Err(e) => {
                 error!(
                     event = EVENT_WEBDAV_LIST_FAILED,
                     component = LOG_COMPONENT_PROTOCOLS,
                     subsystem = LOG_SUBSYSTEM_WEBDAV_DRIVER,
-                    bucket = %bucket,
-                    prefix = %prefix_with_slash.unwrap_or_default(),
+                    result = "failed",
+                    bucket = %input.bucket.as_str(),
+                    prefix = %prefix,
                     error = %e,
                     "webdav list failed"
                 );
@@ -1749,17 +1775,14 @@ where
 
     fn read_dir<'a>(&'a self, path: &'a DavPath, _meta: ReadDirMeta) -> FsFuture<'a, FsStream<Box<dyn DavDirEntry>>> {
         async move {
-            let entries = if self.is_root(path) {
-                self.list_buckets().await?
-            } else {
+            if !self.is_root(path) {
                 let (bucket, prefix) = self.parse_path(path)?;
-                if bucket.is_empty() {
-                    self.list_buckets().await?
-                } else {
-                    self.list_objects(&bucket, prefix.as_deref()).await?
+                if !bucket.is_empty() {
+                    return self.list_objects(&bucket, prefix.as_deref()).await;
                 }
-            };
+            }
 
+            let entries = self.list_buckets().await?;
             let stream = stream::iter(entries.into_iter().map(|e| Ok(Box::new(e) as Box<dyn DavDirEntry>)));
             Ok(Box::pin(stream) as FsStream<Box<dyn DavDirEntry>>)
         }
@@ -2422,8 +2445,8 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use dav_server::davpath::DavPath;
-    use dav_server::fs::{DavFile, DavFileSystem, FsError, OpenOptions};
-    use futures_util::future::poll_fn;
+    use dav_server::fs::{DavFile, DavFileSystem, FsError, OpenOptions, ReadDirMeta};
+    use futures_util::{StreamExt, future::poll_fn};
     use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
     use rustfs_credentials::Credentials;
     use rustfs_gateway_stream::{ByteStream, PayloadRead, PayloadStream};
@@ -2924,15 +2947,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_dir_pages_on_demand_and_filters_split_directory_markers() {
+        let backend = DummyBackend::new();
+        let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+        let object = |key: &str, size| Object {
+            key: ObjectKey::new(key.to_owned()).expect("test key"),
+            size,
+            ..Default::default()
+        };
+        backend.queue_list_objects_v2_ok(ListObjectsV2Output {
+            common_prefixes: vec![CommonPrefix { prefix: "other/".into() }],
+            contents: vec![object("logs/", 0), object("logs/a", 1), object("logs/sub", 0)],
+            is_truncated: true,
+            next_continuation_token: Some("opaque+/=".into()),
+            ..Default::default()
+        });
+        backend.queue_list_objects_v2_ok(ListObjectsV2Output {
+            common_prefixes: ["logs/", "logs/../", "logs/sub/", "logs/sub/nested/"]
+                .map(|prefix| CommonPrefix { prefix: prefix.into() })
+                .into(),
+            contents: vec![object("logs/.", 1), object("logs/z", 0)],
+            ..Default::default()
+        });
+
+        let path = DavPath::new("/bucket/logs/").expect("directory path");
+        with_test_auth_override(|_, _, prefix| prefix == Some("logs/"), async {
+            let mut entries = driver.read_dir(&path, ReadDirMeta::Data).await.expect("read directory");
+            let first = entries.next().await.expect("first entry").expect("first page");
+            assert_eq!(first.name(), b"a");
+            assert_eq!(backend.list_objects_calls().len(), 1);
+            let mut rest = Vec::new();
+            while let Some(entry) = entries.next().await {
+                let entry = entry.expect("continued listing");
+                rest.push((entry.name(), entry.is_dir().await.expect("entry type")));
+            }
+            rest.sort();
+            assert_eq!(rest, [(b"sub".to_vec(), true), (b"z".to_vec(), false)]);
+        })
+        .await;
+        let calls = backend.list_objects_calls();
+        let auth = backend.list_authorizations();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(auth.len(), 2);
+        assert_eq!(calls[1].continuation_token.as_ref().map(|t| t.as_str()), Some("opaque+/="));
+        assert_eq!(auth[1].continuation_token, calls[1].continuation_token);
+        assert_eq!(auth[1].delimiter.as_deref(), Some("/"));
+        assert_eq!(calls[1].delimiter, auth[1].delimiter);
+    }
+
+    #[tokio::test]
+    async fn read_dir_stops_after_page_or_cursor_error() {
+        let page = |token: Option<&'static str>| ListObjectsV2Output {
+            is_truncated: true,
+            next_continuation_token: token.map(Into::into),
+            ..Default::default()
+        };
+        for second in [Some(page(None)), Some(page(Some(""))), Some(page(Some("cursor"))), None] {
+            let backend = DummyBackend::new();
+            let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
+            backend.queue_list_objects_v2_ok(page(Some("cursor")));
+            if let Some(output) = second {
+                backend.queue_list_objects_v2_ok(output);
+            } else {
+                backend.queue_list_objects_v2_err(DummyError::Injected("listing failed".into()));
+            }
+            let path = DavPath::new("/bucket/").expect("bucket path");
+            with_test_auth_override(|_, _, _| true, async {
+                let mut entries = driver.read_dir(&path, ReadDirMeta::Data).await.expect("first page");
+                assert!(matches!(entries.next().await, Some(Err(FsError::GeneralFailure))));
+                assert!(entries.next().await.is_none());
+            })
+            .await;
+            assert_eq!(backend.list_objects_calls().len(), 2);
+        }
+    }
+
+    #[tokio::test]
     async fn listing_authorizes_normalized_prefix_and_delimiter() {
         let backend = DummyBackend::new();
         let driver = WebDavDriver::new(backend.clone(), Arc::new(test_session(Protocol::WebDav)));
-        with_test_auth_override(
+        let mut entries = with_test_auth_override(
             |_, bucket, prefix| bucket == "bucket" && prefix == Some("private/"),
             driver.list_objects("bucket", Some("private")),
         )
         .await
         .expect("normalized prefix satisfies conditional allow");
+        assert!(entries.next().await.is_none());
         let authorized = backend.list_authorizations();
         let executed = backend.list_objects_calls();
         assert_eq!(authorized.len(), 1);
