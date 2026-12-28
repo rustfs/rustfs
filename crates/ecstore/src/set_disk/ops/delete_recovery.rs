@@ -11177,6 +11177,17 @@ mod tests {
             .await
             .expect("resume cleanup");
         assert_eq!(finished.state, DeleteRecoveryState::CommitFinished);
+        let incarnation = store.bucket_incarnation_id_from_disk(bucket).await.expect("incarnation");
+        let set = &store.pools[0].disk_set[0];
+        for _ in 0..2 {
+            let summary = set
+                .recover_delete_object(bucket, "object", DeleteRecoveryContext::new(Some(incarnation), &|| true))
+                .await
+                .expect("set recovery must tolerate the successor and repeated cleanup");
+            assert_eq!(summary.pending, 0, "{summary:?}");
+            assert_eq!(summary.blocked, summary.legacy_ambiguous, "{summary:?}");
+            assert_eq!(summary.conflicting_transaction, None, "{summary:?}");
+        }
         assert_eq!(std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("live metadata"), live);
         assert_eq!(body(&store, bucket, None).await, successor);
     }
