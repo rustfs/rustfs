@@ -1,18 +1,20 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! Local, multi-pool decommission commands. The historical peer RPC identifies
-//! a pool by position only and cannot carry the operator's precondition.
+//! Decommission commands run on the target pool's first endpoint. Never
+//! forward them through a peer RPC that cannot carry the caller's conditions.
 
 #[cfg(test)]
 mod tests;
 
 use super::admin_v5::{
-    deployment_methods, etag_mismatch, read_json_body, read_json_body_with_validated_query, single_node_deployment, valid_etag,
+    decommission_not_pool_leader, deployment_methods, etag_mismatch, read_json_body, read_json_body_with_validated_query,
+    single_node_deployment, supports_revisioned_writes, valid_etag,
 };
 use super::bucket_settings_v5::present_request_id;
-use super::cluster_v5::{authorize, authorize_with_credentials};
+use super::cluster_v5::authorize_with_credentials;
 use super::mutation_receipt_v5::{Admission, Request};
+use super::operation_claims_v5::credential_digest;
 use super::pagination_v5::parse_query;
 use super::pool_inventory_v5::{Inventory, decommission_value, inventory};
 use super::pools_v5::pool_id;
@@ -22,7 +24,9 @@ use crate::admin::runtime_sources::AppContext;
 use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::utils::owned_json_response;
 use crate::app::storage_api::capacity::PoolStatus;
-use crate::pool_reload::{PoolReloadError, run_local_decommission};
+use crate::pool_reload::{
+    PoolReloadError, coordinate_decommission_start, lock_maintenance_for_decommission, run_local_decommission,
+};
 use crate::storage::helper::spawn_detached_mutation_owner;
 use crate::storage_api::error::StorageError;
 use http::StatusCode;
@@ -84,11 +88,24 @@ fn native_error(error: StorageError) -> S3Error {
     }
 }
 
-async fn admit(store: &Arc<ECStore>, request: Request, new_sources: Option<&[usize]>) -> S3Result<Admission> {
+async fn authorize(req: &AdminRequest) -> S3Result<(Arc<AppContext>, [u8; 32])> {
+    let (app, credential) = authorize_with_credentials(req, AdminAction::DecommissionAdminAction).await?;
+    Ok((app, credential_digest(&credential)))
+}
+
+async fn admit(
+    store: &Arc<ECStore>,
+    request: Request,
+    new_sources: Option<&[usize]>,
+    coordinator: Option<&rustfs_lock::NamespaceLockGuard>,
+) -> S3Result<Admission> {
     // A pending receipt cannot be retried as a fresh mutation, even after
     // the operator unblocks the source. Reject known blockers before claiming it.
     if let Some(sources) = new_sources {
         store.preflight_directory_decommission(sources).await.map_err(native_error)?;
+    }
+    if coordinator.is_some_and(|guard| guard.is_lock_lost() || guard.is_released()) {
+        return Err(unavailable());
     }
     request.begin(store).await
 }
@@ -170,31 +187,61 @@ impl Change {
         }
     }
 
+    async fn resolve_sources(&self, app: &AppContext, store: &ECStore) -> S3Result<(Inventory, Vec<usize>)> {
+        let snapshot = inventory(app, true).await?;
+        if !snapshot.decommission_available || snapshot.generation != store.topology_generation() {
+            return Err(unavailable());
+        }
+        let sources = if let Self::Start(input) = self {
+            input.sources(&snapshot)?
+        } else {
+            vec![self.target(&snapshot)?]
+        };
+        let index = sources[0];
+        // The first source owns the batch. Later sources may be queued on
+        // other leaders. Never claim a request ID on a non-owning node.
+        if !store.decommission_pool_leader(index).map_err(|_| unavailable())? {
+            return Err(decommission_not_pool_leader());
+        }
+        Ok((snapshot, sources))
+    }
+
     async fn apply(
         self,
         req: &AdminRequest,
         app: &Arc<AppContext>,
         store: &Arc<ECStore>,
-        request_id: Option<String>,
+        request: Request,
+        owner: [u8; 32],
+        coordinator: Option<Arc<rustfs_lock::NamespaceLockGuard>>,
     ) -> S3Result<Value> {
-        let (current, credential) = authorize_with_credentials(req, AdminAction::DecommissionAdminAction).await?;
-        if !Arc::ptr_eq(&current, app) || !Arc::ptr_eq(&current.object_store(), store) || store.is_retired() {
+        // Authorization can change while waiting for the local reload gate.
+        let (current, current_owner) = authorize(req).await?;
+        if current_owner != owner
+            || !Arc::ptr_eq(&current, app)
+            || !Arc::ptr_eq(&current.object_store(), store)
+            || store.is_retired()
+        {
             return Err(unavailable());
         }
         recovery_identity::require_active(req, app)?;
-        let request = Request::for_owner(req, self.method(), request_id.as_deref(), &self, || {
-            Ok(super::operation_claims_v5::credential_digest(&credential))
-        })?;
-        // An identical completed request is valid even after its record was cleared.
+        // A concurrent owner may have committed before this gate was acquired.
         if let Some(value) = request.lookup(store).await? {
             return Ok(value);
         }
-        let snapshot = inventory(app, true).await?;
-        if !snapshot.decommission_available || snapshot.generation != store.topology_generation() {
-            return Err(unavailable());
-        }
-        let sources = if let Self::Start(input) = &self {
-            let sources = input.sources(&snapshot)?;
+        let (snapshot, sources) = self.resolve_sources(app, store).await?;
+        let index = sources[0];
+        let starting = matches!(self, Self::Start(_));
+        if starting {
+            // The prior coordinator may have committed on a peer before this
+            // instance received its metadata reload. The snapshot is durable.
+            if snapshot
+                .pools
+                .iter()
+                .any(|row| matches!(row["decommission"]["progress"]["state"].as_str(), Some("QUEUED" | "RUNNING")))
+            {
+                return Err(s3_error!(OperationAborted));
+            }
             store
                 .load_rebalance_meta_for_decommission_start()
                 .await
@@ -202,22 +249,22 @@ impl Change {
             if store.is_decommission_running().await || store.is_rebalance_started().await {
                 return Err(s3_error!(OperationAborted));
             }
-            sources
-        } else {
-            vec![self.target(&snapshot)?]
-        };
-        let new_sources = (request_id.is_some() && matches!(self, Self::Start(_))).then_some(sources.as_slice());
-        let permit = match admit(store, request, new_sources).await? {
+        }
+        let new_sources = starting.then_some(sources.as_slice());
+        let permit = match admit(store, request, new_sources, coordinator.as_deref()).await? {
             Admission::Replay(value) => return Ok(value),
             Admission::Fresh(permit) => permit,
         };
-        let index = sources[0];
+        let window = lock_maintenance_for_decommission(store.clone(), starting);
         let pool = &snapshot.names[index];
         let deployment = store.id;
         let cancel = matches!(self, Self::Cancel { .. });
         let result = match self {
             Self::Start(_) => {
-                let row = store.start_exclusive_decommission(sources).await.map_err(native_error)?;
+                let row = store
+                    .start_exclusive_decommission_in_window(sources, Some((window, coordinator)))
+                    .await
+                    .map_err(native_error)?;
                 decommission_value(deployment, pool, &row)?
             }
             Self::Cancel { name, etag } | Self::Clear { name, etag } => {
@@ -229,10 +276,16 @@ impl Change {
                             .is_ok_and(|record| record["name"] == name && record["etag"] == etag)
                 };
                 if cancel {
-                    let row = store.decommission_cancel_if(index, matches).await.map_err(native_error)?;
+                    let row = store
+                        .decommission_cancel_if_in_window(index, matches, Some(window))
+                        .await
+                        .map_err(native_error)?;
                     decommission_value(deployment, pool, &row)?
                 } else {
-                    store.clear_decommission_if(index, matches).await.map_err(native_error)?;
+                    store
+                        .clear_decommission_if_in_window(index, matches, Some(window))
+                        .await
+                        .map_err(native_error)?;
                     json!({})
                 }
             }
@@ -241,25 +294,46 @@ impl Change {
         Ok(result)
     }
 
-    async fn commit(self, req: AdminRequest, app: Arc<AppContext>, request_id: Option<String>) -> S3Result<AdminResponse> {
+    async fn commit(
+        self,
+        req: AdminRequest,
+        caller: (Arc<AppContext>, [u8; 32]),
+        request_id: Option<String>,
+    ) -> S3Result<AdminResponse> {
+        let (app, owner) = caller;
         let store = app.object_store();
-        if store.single_pool() || !single_node_deployment(&store) {
+        let deployment = store.id;
+        recovery_identity::check(req.headers(), req.uri().query(), deployment)?;
+        recovery_identity::require_active(&req, &app)?;
+        let request = Request::for_owner(&req, self.method(), request_id.as_deref(), &self, || Ok(owner))?;
+        // Completed receipts survive a cleared source, a new window and a
+        // topology change. An uncommitted receipt never authorizes a retry.
+        if let Some(value) = request.lookup(&store).await? {
+            return Ok(recovery_identity::attach(owned_json_response(StatusCode::OK, &value)?, deployment));
+        }
+        if store.single_pool() {
             return Err(s3_error!(NotImplemented));
         }
-        if !deployment_methods(&req, &store).await.contains(&self.method()) {
+        if !supports_revisioned_writes(&store) || !deployment_methods(&req, &store).await.contains(&self.method()) {
             return Err(unavailable());
         }
-        recovery_identity::check(req.headers(), req.uri().query(), store.id)?;
-        let deployment = store.id;
         // Keep the orchestration guard, durable claim and native transaction
         // together if the caller disconnects during preflight or persistence.
         let value = spawn_detached_mutation_owner(async move {
             let starting = matches!(self, Self::Start(_));
+            let coordinator = if starting && !single_node_deployment(&store) {
+                // Reject the wrong host and stale selectors before queueing on
+                // another pool's start. Revalidate everything under both gates.
+                self.resolve_sources(&app, &store).await?;
+                Some(coordinate_decommission_start(&store).await.map_err(native_error)?)
+            } else {
+                None
+            };
             run_local_decommission(
                 req.envelope().server_context(),
                 &store,
                 starting,
-                self.apply(&req, &app, &store, request_id),
+                self.apply(&req, &app, &store, request, owner, coordinator),
             )
             .await
             .map_err(|error| match error {
@@ -277,15 +351,20 @@ impl Change {
 #[async_trait::async_trait]
 impl Operation for CreateDecommissionV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let app = authorize(&req, AdminAction::DecommissionAdminAction).await?;
+        let caller = authorize(&req).await?;
         let query: CreateQuery = parse_query(req.uri().query())?;
         let input: Start = read_json_body_with_validated_query(&mut req, 16 * 1024).await?;
         input.validate()?;
-        Change::Start(input).commit(req, app, query.request_id).await
+        Change::Start(input).commit(req, caller, query.request_id).await
     }
 }
 
-async fn control(mut req: AdminRequest, params: Params<'_, '_>, app: Arc<AppContext>, cancel: bool) -> S3Result<AdminResponse> {
+async fn control(
+    mut req: AdminRequest,
+    params: Params<'_, '_>,
+    caller: (Arc<AppContext>, [u8; 32]),
+    cancel: bool,
+) -> S3Result<AdminResponse> {
     let id = params
         .get("decommission")
         .filter(|id| pool_id(id))
@@ -300,21 +379,21 @@ async fn control(mut req: AdminRequest, params: Params<'_, '_>, app: Arc<AppCont
     } else {
         Change::Clear { name, etag }
     };
-    change.commit(req, app, request_id).await
+    change.commit(req, caller, request_id).await
 }
 
 #[async_trait::async_trait]
 impl Operation for CancelDecommissionV5Handler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let app = authorize(&req, AdminAction::DecommissionAdminAction).await?;
-        control(req, params, app, true).await
+        let caller = authorize(&req).await?;
+        control(req, params, caller, true).await
     }
 }
 
 #[async_trait::async_trait]
 impl Operation for ClearDecommissionV5Handler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let app = authorize(&req, AdminAction::DecommissionAdminAction).await?;
-        control(req, params, app, false).await
+        let caller = authorize(&req).await?;
+        control(req, params, caller, false).await
     }
 }

@@ -343,8 +343,16 @@ impl KmsServiceManager {
         Persist: FnOnce() -> PersistFuture,
         PersistFuture: Future<Output = Result<()>>,
     {
-        new_config.validate()?;
         let _guard = self.lifecycle_mutex.lock().await;
+        self.configure_locked(new_config, persist).await
+    }
+
+    async fn configure_locked<Persist, PersistFuture>(&self, new_config: KmsConfig, persist: Persist) -> Result<()>
+    where
+        Persist: FnOnce() -> PersistFuture,
+        PersistFuture: Future<Output = Result<()>>,
+    {
+        new_config.validate()?;
         let current = self.state.load_full();
         validate_local_transition(current.config.as_ref(), &new_config)?;
         if current.current_service.is_some() {

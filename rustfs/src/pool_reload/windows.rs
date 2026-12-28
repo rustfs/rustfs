@@ -177,7 +177,7 @@ async fn save_inner(
     let state = state.clone();
     with_config_object_write_lock(store.clone(), POOL_MAINTENANCE_CONFIG_FILE.into(), move |guard| async move {
         let current = read_window_data(store.clone(), true).await.map_err(|_| unavailable())?;
-        let (epoch, revision, mut history, was_active) = if let Some((bytes, generation)) = current {
+        let (epoch, revision, mut history, was_active, was_pending) = if let Some((bytes, generation)) = current {
             // A native abort can release an old window that lacks modern
             // projection fields. A v5 change requires a complete snapshot.
             let previous = if condition.is_some() {
@@ -188,9 +188,15 @@ async fn save_inner(
                 )
             };
             let history = History::read(&bytes, generation, previous.epoch, OffsetDateTime::now_utc().unix_timestamp())?;
-            (previous.epoch, Some(generation), history, previous.active)
+            (
+                previous.epoch,
+                Some(generation),
+                history,
+                previous.active,
+                previous.pending_commit.is_some(),
+            )
         } else {
-            (0, None, History::default(), false)
+            (0, None, History::default(), false, false)
         };
         if expected_epoch.is_some_and(|expected| expected != epoch) || state.epoch <= epoch {
             return Err(stale());
@@ -214,6 +220,28 @@ async fn save_inner(
                 return Err(PoolReloadError::Conflict(
                     "rebalance is active or awaiting terminal acknowledgement".into(),
                 ));
+            }
+        }
+        // The peer that initiated a drain may not have refreshed this node.
+        // Exclude a new window or cutover under the same window writer that
+        // serializes with activation. Existing pending intents must still converge.
+        if !store.single_pool() && ((state.active && !was_active) || (state.pending_commit.is_some() && !was_pending)) {
+            let snapshot = store.admin_pool_meta_read_snapshot().await.map_err(|_| unavailable())?;
+            if snapshot.pools.len() != store.pools.len()
+                || snapshot
+                    .pools
+                    .iter()
+                    .enumerate()
+                    .any(|(idx, row)| row.id != idx || row.cmd_line != store.pools[idx].endpoints.cmd_line)
+            {
+                return Err(stale());
+            }
+            if snapshot.pools.iter().any(|row| {
+                row.decommission
+                    .as_ref()
+                    .is_some_and(|info| info.has_decommission_state() && !info.complete && !info.failed && !info.canceled)
+            }) {
+                return Err(PoolReloadError::Conflict("decommission is active or queued".into()));
             }
         }
         if let Some(check) = &condition {
@@ -315,6 +343,141 @@ mod tests {
             save(&store, &closed, Some(1), None).await.unwrap();
             let guard = lock_maintenance_for_rebalance(store).await.unwrap();
             assert!(!guard.is_lock_lost());
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn decommission_window_coordinator_serializes_reload_before_the_maintenance_reader() {
+        use crate::app::gating_test_env::{isolated_multi_pool_ecstore_with_context, run_large_stack_test};
+
+        run_large_stack_test("pool-window-coordinator", || async {
+            let (_dir, _paths, store, ctx) = isolated_multi_pool_ecstore_with_context().await;
+            let manager = ctx.lock_manager().as_fast_lock_manager().expect("isolated namespace locks");
+            let coordinator = coordinate_decommission_start(&store).await.expect("start preflight");
+            let waiters = manager.current_lock_counts().1;
+            let mut reload =
+                tokio::spawn(with_config_object_write_lock(store.clone(), pool_coordinator_key(), |guard| async move {
+                    !guard.is_lock_lost()
+                }));
+            timeout(Duration::from_secs(5), async {
+                while manager.current_lock_counts().1 <= waiters {
+                    assert!(!reload.is_finished(), "reload bypassed the preflight coordinator");
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("reload queued");
+            // Admission must be able to read the maintenance object while the
+            // other coordinator queues. Neither waiter holds a local start gate.
+            let reader = lock_maintenance_for_decommission(store.clone(), true)
+                .await
+                .expect("maintenance reader");
+            assert!(!coordinator.is_released());
+            assert!(!reload.is_finished());
+            drop(reader);
+            drop(coordinator);
+            assert!(
+                timeout(Duration::from_secs(5), &mut reload)
+                    .await
+                    .expect("no lock cycle")
+                    .expect("join reload")
+                    .expect("reload grant")
+            );
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn pool_window_waits_for_decommission_and_rechecks_a_cold_nodes_durable_state() {
+        use crate::app::gating_test_env::{isolated_multi_pool_ecstore_with_context, run_large_stack_test};
+        run_large_stack_test("pool-window-decommission-writer", || async {
+            let (_dir, _paths, store, ctx) = isolated_multi_pool_ecstore_with_context().await;
+            let manager = ctx.lock_manager().as_fast_lock_manager().expect("isolated namespace locks");
+            let before = store.pool_meta.read().await.clone();
+            let lease = lock_maintenance_for_decommission(store.clone(), true)
+                .await
+                .expect("start lease");
+            let waiters = manager.current_lock_counts().1;
+            let writer = store.clone();
+            let mut entering = tokio::spawn(async move {
+                let state = PoolMaintenanceState {
+                    epoch: 1,
+                    active: true,
+                    mode: Some(TopologyReloadMode::Expand),
+                    config_locked: true,
+                    ..Default::default()
+                };
+                save(&writer, &state, Some(0), None).await
+            });
+            timeout(Duration::from_secs(5), async {
+                while manager.current_lock_counts().1 <= waiters {
+                    assert!(!entering.is_finished(), "a writer bypassed the start lease");
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the maintenance writer must queue behind the shared lease");
+            store
+                .prepare_scanner_pause_backlog_retirement_for_test(0, 1024)
+                .await
+                .expect("publish active source");
+            // Simulate a peer that has not received the pool metadata refresh.
+            *store.pool_meta.write().await = before;
+            assert!(!store.is_decommission_running().await);
+            assert!(!lease.is_lock_lost());
+            drop(lease);
+            let result = timeout(Duration::from_secs(10), &mut entering)
+                .await
+                .expect("maintenance writer blocked")
+                .expect("join writer");
+            assert!(matches!(result, Err(PoolReloadError::Conflict(ref reason)) if reason.contains("decommission")));
+            assert!(read_maintenance_snapshot(store).await.expect("window status").is_none());
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn decommission_window_blocks_start_and_pending_cutover_blocks_control() {
+        crate::app::gating_test_env::run_large_stack_test("pool-window-decommission-admission", || async {
+            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+            let state = PoolMaintenanceState {
+                epoch: 1,
+                active: true,
+                mode: Some(TopologyReloadMode::Expand),
+                config_locked: true,
+                ..Default::default()
+            };
+            save(&store, &state, Some(0), None).await.expect("open expansion window");
+            assert!(matches!(
+                lock_maintenance_for_decommission(store.clone(), true).await,
+                Err(StorageError::PreconditionFailed)
+            ));
+            drop(
+                lock_maintenance_for_decommission(store.clone(), false)
+                    .await
+                    .expect("stop can still proceed"),
+            );
+            let pending = PoolMaintenanceState {
+                epoch: 2,
+                pending_commit: Some(PendingReloadCommit {
+                    target_generation: 2,
+                    target_volumes: vec!["new-pool".into()],
+                    mode: TopologyReloadMode::Expand,
+                    unacknowledged_peers: vec!["peer".into()],
+                    started_at: "2026-12-10T00:00:00Z".into(),
+                    persist_config: false,
+                    expected_topologies: Vec::new(),
+                }),
+                ..state
+            };
+            save(&store, &pending, Some(1), None).await.expect("persist pending cutover");
+            for starting in [true, false] {
+                assert!(matches!(
+                    lock_maintenance_for_decommission(store.clone(), starting).await,
+                    Err(StorageError::PreconditionFailed)
+                ));
+            }
         });
     }
 

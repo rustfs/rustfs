@@ -570,6 +570,11 @@ where
     }
 
     pub async fn delete_policy(&self, name: &str, is_from_notify: bool) -> Result<()> {
+        if !is_from_notify && self.api.distributed() {
+            // A delayed eviction must preserve any replacement already stored
+            // and acknowledged by a newer writer.
+            return self.policy_notification_handler(name).await;
+        }
         validate_iam_policy_name(name)?;
         let _policies = self.cache.policy_edit.read().await;
 
@@ -669,6 +674,7 @@ where
     }
 
     pub async fn list_policies(&self, bucket_name: &str) -> Result<HashMap<String, Policy>> {
+        let documents = self.cache.policy_edit.read().await;
         let mut m = HashMap::new();
 
         self.api.load_policy_docs(&mut m).await?;
@@ -678,6 +684,7 @@ where
 
         self.cache
             .with_write_lock(|cache| cache.replace_policy_docs(policy_docs_cache));
+        drop(documents);
 
         let items: Vec<_> = m.into_iter().map(|(k, v)| (k, v.policy)).collect();
 
@@ -801,6 +808,7 @@ where
     }
 
     pub async fn list_policy_docs(&self, bucket_name: &str) -> Result<HashMap<String, PolicyDoc>> {
+        let documents = self.cache.policy_edit.read().await;
         let mut m = HashMap::new();
 
         self.api.load_policy_docs(&mut m).await?;
@@ -810,6 +818,7 @@ where
 
         self.cache
             .with_write_lock(|cache| cache.replace_policy_docs(policy_docs_cache));
+        drop(documents);
 
         let items: Vec<_> = m.into_iter().collect();
 
@@ -1097,7 +1106,7 @@ where
         u.update_at = Some(updated_at);
 
         self.api
-            .save_user_identity(&u.credentials.access_key, UserType::Svc, u.clone(), None)
+            .save_derived_identity(&u.credentials.access_key, UserType::Svc, u.clone(), &self.cache, None)
             .await?;
 
         self.update_user_with_claims(&u.credentials.access_key, u.clone(), true)?;
@@ -1152,9 +1161,9 @@ where
         }
         drop(cache);
 
-        let u = Self::updated_service_account(name, ui.credentials, opts, updated_at, allow_past_expiration)?;
+        let u = Self::updated_service_account(name, ui.credentials.clone(), opts, updated_at, allow_past_expiration)?;
         self.api
-            .save_user_identity(&u.credentials.access_key, UserType::Svc, u.clone(), None)
+            .save_derived_identity(&u.credentials.access_key, UserType::Svc, u.clone(), &self.cache, Some(&ui))
             .await?;
         self.update_user_with_claims(&u.credentials.access_key, u.clone(), true)?;
 
@@ -1425,6 +1434,9 @@ where
         let mp = match user_policies.get(name) {
             Some(p) => p.clone(),
             None => {
+                // A peer may be acknowledging a replacement or a clear. Drain
+                // older cache fills before publishing its exact generation.
+                let _documents = self.cache.policy_edit.read().await;
                 let mut m = HashMap::new();
                 if let Err(err) = self.api.load_mapped_policy(name, UserType::Reg, false, &mut m).await
                     && !is_err_no_such_policy(&err)
@@ -1542,7 +1554,11 @@ where
 
         if policy.is_empty() {
             let result = if user_type == UserType::Reg {
-                self.api.clear_regular_binding(name, is_group, updated_at).await
+                let mut mapping = MappedPolicy::new("");
+                mapping.update_at = updated_at;
+                self.api
+                    .publish_mapping(name, user_type, is_group, mapping, &self.cache)
+                    .await
             } else {
                 self.api.delete_mapped_policy(name, user_type, is_group).await
             };
@@ -1576,7 +1592,7 @@ where
         }
 
         self.api
-            .save_mapped_policy(name, user_type, is_group, mp.clone(), None)
+            .publish_mapping(name, user_type, is_group, mp.clone(), &self.cache)
             .await?;
 
         if is_group {
@@ -1624,7 +1640,7 @@ where
             }
 
             self.api
-                .save_mapped_policy(&cred.parent_user, UserType::Sts, false, mp.clone(), None)
+                .publish_mapping(&cred.parent_user, UserType::Sts, false, mp.clone(), &self.cache)
                 .await?;
 
             Some(mp)
@@ -1634,7 +1650,9 @@ where
 
         let mut to_save = UserIdentity::new(cred.clone());
         to_save.sts_generation = generation;
-        self.api.save_user_identity(access_key, UserType::Sts, to_save, None).await?;
+        self.api
+            .save_derived_identity(access_key, UserType::Sts, to_save, &self.cache, None)
+            .await?;
         // Cache the identity as the store loads it so the issuing node holds the decoded token
         // claims just like a node that loads the session from disk or a peer notification, while
         // strictly preserving the saved `sts_generation`.
@@ -1822,6 +1840,7 @@ where
                 return Err(Error::AccessKeyAlreadyExists);
             }
         }
+        let observed = self.api.distributed().then(|| users.get(access_key).cloned());
         drop(cache);
         drop(users);
 
@@ -1841,7 +1860,7 @@ where
 
         let secret_changed = self
             .api
-            .upsert_regular_user(access_key, &mut user_entry, allow_status_change)
+            .upsert_observed_user(access_key, &mut user_entry, allow_status_change, observed.as_ref().map(Option::as_ref))
             .await?;
 
         self.update_user_with_claims(access_key, user_entry, false)?;
@@ -1931,6 +1950,15 @@ where
         } else {
             None
         };
+
+        if utype == UserType::Reg && self.api.distributed() {
+            let observed = self.cache.snapshot().users.get(access_key).cloned();
+            self.api.delete_shared_user(access_key, observed.as_ref()).await?;
+            let now = OffsetDateTime::now_utc();
+            self.cache
+                .with_write_lock(|cache| self.forget_regular_user(cache, access_key, now));
+            return Ok(now);
+        }
 
         if utype == UserType::Reg {
             let cache = self.cache.snapshot();
@@ -2649,7 +2677,7 @@ where
     }
 
     async fn save_group_and_publish(&self, group: &str, edit: &dyn GroupEdit, gi: GroupInfo) -> Result<GroupInfo> {
-        edit.save(&gi).await?;
+        edit.save_with_cache(&gi, &self.cache).await?;
         self.cache
             .with_write_lock(|cache| self.publish_group_unlocked(cache, group, &gi));
         Ok(gi)
@@ -2684,16 +2712,46 @@ where
         }
     }
 
-    fn remove_user_from_cached_groups(&self, cache: &mut LockedCache, user: &str, now: OffsetDateTime) {
+    pub(crate) fn forget_regular_user(&self, cache: &mut LockedCache, user: &str, now: OffsetDateTime) {
+        let identities = Arc::clone(&cache.state().users);
+        for (key, child) in identities.iter() {
+            if child.credentials.parent_user == user && child.credentials.is_service_account() {
+                cache.delete_user(key, now);
+                cache.delete_user_policy(key, now);
+            }
+        }
+        let sessions = Arc::clone(&cache.state().sts_accounts);
+        for (key, child) in sessions.iter() {
+            if child.credentials.parent_user == user {
+                cache.delete_sts_account(key, now);
+            }
+        }
+        self.retain_cached_groups(cache, user, &HashSet::new(), now);
+        cache.delete_sts_policy(user, now);
+        cache.delete_user_policy(user, now);
+        cache.delete_user(user, now);
+    }
+
+    pub(crate) fn retain_cached_groups(
+        &self,
+        cache: &mut LockedCache,
+        user: &str,
+        retained: &HashSet<String>,
+        now: OffsetDateTime,
+    ) {
         let member_of = cache.state().user_group_memberships.get(user).cloned().unwrap_or_default();
-        for group in member_of.iter() {
+        for group in member_of.difference(retained) {
             if let Some(group_info) = cache.state().groups.get(group).cloned() {
                 let mut group_info = group_info;
                 group_info.members.retain(|member| member != user);
                 cache.add_or_update_group(group, &group_info, now);
             }
         }
-        cache.delete_user_group_membership(user, now);
+        if retained.is_empty() {
+            cache.delete_user_group_membership(user, now);
+        } else if retained != &member_of {
+            cache.add_or_update_user_group_membership(user, retained, now);
+        }
     }
 
     pub async fn group_notification_handler(&self, group: &str) -> Result<()> {
@@ -2847,6 +2905,14 @@ where
                 return Err(err);
             }
 
+            if user_type == UserType::Reg && self.api.distributed() {
+                // The writer already applied its cascade under the old owner.
+                // A delayed notification must never delete a new owner's keys.
+                self.cache
+                    .with_write_lock(|cache| self.forget_regular_user(cache, name, OffsetDateTime::now_utc()));
+                return Ok(());
+            }
+
             let mut service_accounts_to_delete = Vec::new();
             let mut temp_accounts_to_delete = HashSet::new();
             if user_type == UserType::Reg {
@@ -2882,7 +2948,7 @@ where
                     UserType::None => {}
                 }
                 if user_type != UserType::Sts {
-                    self.remove_user_from_cached_groups(cache, name, now);
+                    self.retain_cached_groups(cache, name, &HashSet::new(), now);
                 }
                 if user_type == UserType::Reg {
                     for access_key in service_accounts_to_delete.iter() {

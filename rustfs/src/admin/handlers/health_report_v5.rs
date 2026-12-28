@@ -98,6 +98,10 @@ fn memory_check() -> Reason {
 #[async_trait::async_trait]
 impl Operation for GetHealthReportV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if super::cluster_v5::detail::requested(&req)? {
+            let app = super::cluster_v5::authorize(&req, AdminAction::HealthInfoAdminAction).await?;
+            return super::cluster_v5::detail::running(&req, &app, super::diagnostics::health_detail()).await;
+        }
         let scope = Scope::parse(req.uri().query())?;
         authorize_admin_envelope_with_context_and_scope(
             req.envelope(),

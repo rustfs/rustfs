@@ -76,6 +76,7 @@ use uuid::Uuid;
 #[cfg(feature = "e2e-test-hooks")]
 mod e2e_rpc_delay;
 pub(crate) mod heal;
+mod iam_cache;
 pub(crate) mod mrf;
 
 const LOG_COMPONENT_STORAGE: &str = "storage";
@@ -2679,7 +2680,9 @@ impl Node for NodeService {
             }));
         };
 
-        let resp = iam_sys.delete_user(&access_key, false).await;
+        // The sender already committed the deletion. A delayed notification
+        // must never delete an account recreated under the same name.
+        let resp = iam_sys.refresh_user_revision(&access_key, None).await;
         if let Err(err) = resp {
             return Ok(Response::new(DeleteUserResponse {
                 error_code: None,
@@ -3315,6 +3318,13 @@ impl Node for NodeService {
             .map_err(|_| Status::unavailable("scanner publication lease response authentication is unavailable"))?
             .into();
         Ok(Response::new(response))
+    }
+
+    async fn refresh_iam_cache(
+        &self,
+        request: Request<RefreshIamCacheRequest>,
+    ) -> Result<Response<RefreshIamCacheResponse>, Status> {
+        self.apply_iam_cache_refresh(request).await
     }
 
     async fn mrf_lifecycle(&self, request: Request<MrfLifecycleRequest>) -> Result<Response<MrfLifecycleResponse>, Status> {
@@ -5126,6 +5136,38 @@ mod tests {
         let service = make_server();
         // LocalPeerS3Client is a struct, not an Option, so we just check it exists
         assert!(format!("{:?}", service.local_peer).contains("LocalPeerS3Client"));
+    }
+
+    #[tokio::test]
+    async fn iam_cache_refresh_requires_a_bound_rpc_before_accessing_the_instance() {
+        use crate::storage::storage_api::set_tonic_canonical_body_digest;
+        use rustfs_protos::proto_gen::node_service::{RefreshIamCacheRequest, node_service_server::NodeService as _};
+        use rustfs_protos::{CanonicalMutationBody as _, IamCacheRevision};
+
+        let service = make_server_for_context(None);
+        let request = RefreshIamCacheRequest::for_member(
+            uuid::Uuid::new_v4(),
+            &"a".repeat(64),
+            "member",
+            "http://node:9000",
+            "owner",
+            IamCacheRevision::User(Some([1; 16])),
+        );
+        let digest = request.canonical_body().unwrap();
+        let mut without_auth = tonic::Request::new(request.clone());
+        set_tonic_canonical_body_digest(&mut without_auth, &digest).unwrap();
+        let mut without_body = tonic::Request::new(request.clone());
+        mark_v2_authenticated(&mut without_body);
+        for incomplete in [without_auth, without_body] {
+            assert_eq!(
+                service.refresh_iam_cache(incomplete).await.unwrap_err().code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+        let mut signed = tonic::Request::new(request);
+        set_tonic_canonical_body_digest(&mut signed, &digest).unwrap();
+        mark_v2_authenticated(&mut signed);
+        assert_eq!(service.refresh_iam_cache(signed).await.unwrap_err().code(), tonic::Code::Unavailable);
     }
 
     mod mrf_lifecycle_rpc_tests {

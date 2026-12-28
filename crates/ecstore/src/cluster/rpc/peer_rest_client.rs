@@ -1919,6 +1919,41 @@ impl PeerRestClient {
         })
     }
 
+    /// A transport success is insufficient. Require a fresh acknowledgement for this exact projection.
+    pub(crate) async fn refresh_iam_cache(
+        &self,
+        deployment: Uuid,
+        topology: &str,
+        name: &str,
+        revision: rustfs_protos::IamCacheRevision,
+        budget: std::time::Duration,
+    ) -> Result<()> {
+        use rustfs_protos::proto_gen::node_service::RefreshIamCacheRequest;
+        let payload =
+            RefreshIamCacheRequest::for_member(deployment, topology, self.topology_member(), &self.grid_host, name, revision);
+        if payload.revision() != Some(revision) {
+            return Err(Error::other("invalid IAM cache projection"));
+        }
+        let mut request = Request::new(payload.clone());
+        request.set_timeout(budget);
+        set_tonic_mutation_body_digest(&mut request)?;
+        let response = self
+            .get_client()
+            .await?
+            .max_decoding_message_size(1024)
+            .refresh_iam_cache(request)
+            .await?
+            .into_inner();
+        let canonical = rustfs_protos::canonical_iam_cache_response_body(&payload, &response)
+            .map_err(|_| Error::other("invalid IAM cache acknowledgement"))?;
+        verify_tonic_rpc_response_proof(&canonical, &response.response_proof)
+            .map_err(|_| Error::other("IAM cache acknowledgement authentication failed"))?;
+        if response.protocol_version != payload.protocol_version || !response.applied {
+            return Err(Error::other("IAM cache projection not acknowledged"));
+        }
+        Ok(())
+    }
+
     /// Routes one authorized MRF operation without retrying ambiguous mutations.
     /// `None` means the selected node lacks this protocol version or the RPC itself.
     pub fn mrf_lifecycle(

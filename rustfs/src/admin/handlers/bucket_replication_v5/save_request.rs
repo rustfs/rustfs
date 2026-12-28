@@ -303,6 +303,18 @@ impl TargetCredentials {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct TargetOptions {
     replication_sync: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::admin::handlers::bucket_settings_v5::present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    health_check_duration: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::admin::handlers::bucket_settings_v5::present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    storage_class: Option<String>,
     bandwidth_limit: Option<i64>,
     disable_proxy: Option<bool>,
     skip_tls_verify: Option<bool>,
@@ -315,6 +327,8 @@ struct TargetOptions {
 impl TargetOptions {
     fn is_empty(&self) -> bool {
         self.replication_sync.is_none()
+            && self.health_check_duration.is_none()
+            && self.storage_class.is_none()
             && self.bandwidth_limit.is_none()
             && self.disable_proxy.is_none()
             && self.skip_tls_verify.is_none()
@@ -324,6 +338,20 @@ impl TargetOptions {
     }
 
     fn apply(self, target: &mut BucketTarget) -> S3Result<()> {
+        if let Some(raw) = self.health_check_duration {
+            let nanos = raw
+                .parse::<u64>()
+                .ok()
+                .filter(|nanos| nanos.to_string() == raw)
+                .ok_or_else(|| s3_error!(InvalidArgument, "healthCheckDuration must be a decimal nanosecond count"))?;
+            target.health_check_duration = std::time::Duration::from_nanos(nanos);
+        }
+        if let Some(class) = self.storage_class {
+            if class.chars().any(char::is_control) {
+                return Err(s3_error!(InvalidArgument, "invalid storageClass"));
+            }
+            target.storage_class = class;
+        }
         if let Some(limit) = self.bandwidth_limit {
             if limit < 0 {
                 return Err(s3_error!(InvalidArgument, "bandwidthLimit cannot be negative"));
@@ -749,6 +777,37 @@ mod tests {
                 if target_arn == ARN && observed == etag
                     && patch.options.as_ref().and_then(|options| options.replication_sync) == Some(true)
         ));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn health_check_interval_is_an_exact_count_of_nanoseconds(nanos in proptest::prelude::any::<u64>()) {
+            let options: TargetOptions = serde_json::from_value(json!({
+                "healthCheckDuration":nanos.to_string(), "storageClass":"STANDARD"
+            })).unwrap();
+            let mut target = BucketTarget::default();
+            proptest::prop_assert!(!options.is_empty());
+            options.apply(&mut target).unwrap();
+            proptest::prop_assert_eq!(target.health_check_duration.as_nanos(), u128::from(nanos));
+            proptest::prop_assert_eq!(target.storage_class.as_str(), "STANDARD");
+        }
+    }
+
+    #[test]
+    fn target_options_reject_ambiguous_intervals_and_invalid_storage_classes() {
+        for raw in ["", "00", "01", "+1", "-1", "1.0", "60s", "18446744073709551616"] {
+            let options: TargetOptions = serde_json::from_value(json!({"healthCheckDuration":raw})).unwrap();
+            assert!(options.apply(&mut BucketTarget::default()).is_err());
+        }
+        for value in [
+            json!({"healthCheckDuration":null}),
+            json!({"healthCheckDuration":1}),
+            json!({"storageClass":null}),
+        ] {
+            assert!(serde_json::from_value::<TargetOptions>(value).is_err());
+        }
+        let options: TargetOptions = serde_json::from_value(json!({"storageClass":"bad\nvalue"})).unwrap();
+        assert!(options.apply(&mut BucketTarget::default()).is_err());
     }
 
     #[test]

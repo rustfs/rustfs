@@ -9,6 +9,22 @@ fn example() -> Value {
 }
 
 #[test]
+fn tier_force_is_explicit_and_bound_to_the_request_receipt() {
+    let mut payload = example();
+    let ordinary: Create = serde_json::from_value(payload.clone()).unwrap();
+    assert!(ordinary.force.is_none());
+    assert!(serde_json::to_value(&ordinary).unwrap().get("force").is_none());
+    payload["force"] = json!(true);
+    let forced: Create = serde_json::from_value(payload.clone()).unwrap();
+    assert_eq!(forced.force, Some(true));
+    assert_ne!(digest(&ordinary).unwrap(), digest(&forced).unwrap());
+    for invalid in [json!(null), json!("true"), json!(1)] {
+        payload["force"] = invalid;
+        assert!(serde_json::from_value::<Create>(payload.clone()).is_err());
+    }
+}
+
+#[test]
 fn tier_changes_keep_both_keys_out_of_response_and_reject_userinfo_or_mixed_credentials() {
     let input: Create = serde_json::from_value(example()).unwrap();
     let row = input.config("COLD").unwrap();

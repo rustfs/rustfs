@@ -80,12 +80,12 @@ pub const SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH: &str = "internal
 pub fn collapsed_retry_queue_path(path: &str) -> Option<&'static str> {
     let base_path = path.split_once('?').map(|(base, _)| base).unwrap_or(path);
     match base_path {
-        "/rustfs/admin/v3/site-replication/peer/iam-item" | SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH => {
-            Some(SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH)
-        }
-        "/rustfs/admin/v3/site-replication/peer/bucket-meta" | SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH => {
-            Some(SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH)
-        }
+        "/rustfs/admin/v3/site-replication/peer/iam-item"
+        | SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH
+        | SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH => Some(SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH),
+        "/rustfs/admin/v3/site-replication/peer/bucket-meta"
+        | "/rustfs/admin/peer/v5/siteReplication/bucketMetadata"
+        | SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH => Some(SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH),
         _ => None,
     }
 }
@@ -94,6 +94,17 @@ pub fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicationRetr
     let mut changed = false;
     let mut normalized: Vec<SiteReplicationRetryEvent> = Vec::with_capacity(queue.len());
     for mut event in queue.drain(..) {
+        // Upgrade durable retry keys once, before deduplication. Old URLs
+        // are never used for transport, even when recovering after a stop.
+        let (base, suffix) = event.path.split_at(event.path.find('?').unwrap_or(event.path.len()));
+        if let Some(path) = match base {
+            "/rustfs/admin/v3/site-replication/peer/bucket-ops" => Some(SITE_REPLICATION_PEER_BUCKET_OPS_PATH),
+            "/rustfs/admin/v3/site-replication/peer/edit" => Some(SITE_REPLICATION_PEER_EDIT_PATH),
+            _ => None,
+        } {
+            event.path = format!("{path}{suffix}");
+            changed = true;
+        }
         if let Some(path) = collapsed_retry_queue_path(&event.path)
             && event.path != path
         {
@@ -515,7 +526,7 @@ pub fn enqueue_site_replication_iam_snapshot<'a>(
     })
 }
 
-pub const SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH: &str = "/rustfs/admin/v3/site-replication/peer/iam-item";
+pub const SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/iamItem";
 
 /// Per-peer cap on recorded deletion bodies. Beyond it the peer's collapsed
 /// IAM entry degrades to the escalation semantics (an unrecorded deletion may
@@ -1160,7 +1171,7 @@ async fn current_retry_connection(
     {
         binding.admin_connection(current)?
     } else {
-        runtime_peer_connection(current)?
+        return Ok(None);
     };
     Ok((&connection == expected).then_some(connection))
 }
@@ -1320,8 +1331,8 @@ pub fn classify_site_replication_retry_event(event: &SiteReplicationRetryEvent) 
     }
     let base_path = event.path.split_once('?').map(|(base, _)| base).unwrap_or(&event.path);
     match base_path {
-        "/rustfs/admin/v3/site-replication/peer/iam-item" => Some(RetryDrainAction::IamSnapshot),
-        "/rustfs/admin/v3/site-replication/peer/bucket-meta" => Some(RetryDrainAction::BucketMetadataSnapshot),
+        "/rustfs/admin/peer/v5/siteReplication/iamItem" => Some(RetryDrainAction::IamSnapshot),
+        "/rustfs/admin/peer/v5/siteReplication/bucketMetadata" => Some(RetryDrainAction::BucketMetadataSnapshot),
         SITE_REPLICATION_PEER_EDIT_PATH => Some(RetryDrainAction::PeerEdit),
         SITE_REPLICATION_PEER_BUCKET_OPS_PATH => {
             let operation = retry_bucket_operation(&event.path)?;
@@ -1616,7 +1627,7 @@ pub fn deferred_site_replication_retry_events(
 /// Peer link-check upload drain: a bodiless-in-spirit POST every peer accepts
 /// with the replication service account, discarding the payload. The cheapest
 /// authenticated proof that the peer is reachable again.
-pub const SITE_REPLICATION_PEER_DEVNULL_PATH: &str = "/rustfs/admin/v3/site-replication/devnull";
+pub const SITE_REPLICATION_PEER_DEVNULL_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/speedTest";
 
 pub fn probe_site_replication_peer_reachable<'a>(
     host: &'static dyn SiteReplicationHost,

@@ -458,6 +458,7 @@ impl GatewayStack {
         let http1 = request.version() < http::Version::HTTP_2;
         let is_head = request.method() == http::Method::HEAD;
         let v5 = self.control_plane && crate::admin::route_table::is_admin_v5_path(request.uri().path());
+        let oidc = v5 && crate::admin::handlers::oidc::is_v5_oidc_path(request.uri().path());
         // The v5 GET methods have no payload. A body-discarding codec
         // must never turn a request with data into a successful signed read.
         let v5_body = v5
@@ -519,6 +520,7 @@ impl GatewayStack {
             let mut response = crate::app::express_usecase::with_request_read_scope(read_only, call).await;
             if v5
                 && !response.status().is_success()
+                && !(oidc && response.status().is_redirection())
                 && !response
                     .headers()
                     .get(http::header::CONTENT_TYPE)

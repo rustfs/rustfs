@@ -239,6 +239,51 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route_sample(Method::GET, "/v5/accessKeys/{key}", "/v5/accessKeys/example"),
         admin_route(Method::POST, "/v5/accessKeys:search"),
         admin_route_sample(Method::GET, "/v5/temporaryAccounts/{temporary_account}", "/v5/temporaryAccounts/example"),
+        admin_route(Method::GET, "/peer/v5/siteReplication/removalCapabilities"),
+        admin_route(Method::PUT, "/peer/v5/siteReplication/removeMember"),
+        admin_route(Method::GET, "/peer/v5/siteReplication/metadata"),
+        admin_route(Method::POST, "/peer/v5/siteReplication/speedTest"),
+        admin_route(Method::PUT, "/peer/v5/siteReplication/join"),
+        admin_route(Method::PUT, "/peer/v5/siteReplication/bucketOperations"),
+        admin_route(Method::PUT, "/peer/v5/siteReplication/iamItem"),
+        admin_route(Method::PUT, "/peer/v5/siteReplication/bucketMetadata"),
+        admin_route(Method::GET, "/peer/v5/siteReplication/identityProviderSettings"),
+        admin_route(Method::PUT, "/peer/v5/siteReplication/editCapabilities"),
+        admin_route(Method::PUT, "/peer/v5/siteReplication/edit"),
+        admin_route(Method::PUT, "/peer/v5/siteReplication/remove"),
+        admin_route(Method::GET, "/auth/v5/oidc/providers"),
+        admin_route_sample(Method::GET, "/auth/v5/oidc/authorize/{provider_id}", "/auth/v5/oidc/authorize/default"),
+        admin_route_sample(Method::GET, "/auth/v5/oidc/callback/{provider_id}", "/auth/v5/oidc/callback/default"),
+        admin_route(Method::GET, "/auth/v5/oidc/logout"),
+        admin_route_sample(
+            Method::GET,
+            "/media/v5/objectZipDownloads/{id}.zip",
+            "/media/v5/objectZipDownloads/eacb62ab-a6bd-4365-baaa-eebf7566432c.zip",
+        ),
+        admin_route(Method::POST, "/media/v5/speedTest"),
+        admin_route(Method::GET, "/media/v5/speedTest"),
+        admin_route(Method::GET, "/media/v5/inspectData"),
+        admin_route(Method::POST, "/media/v5/inspectData"),
+        admin_route_sample(
+            Method::POST,
+            "/peer/v5/replicaRepair/tags/{bucket}",
+            "/peer/v5/replicaRepair/tags/demo-bucket",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/peer/v5/replicaRepair/metadata/{bucket}",
+            "/peer/v5/replicaRepair/metadata/demo-bucket",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/buckets/{bucket}/integrityJobs:createFromManifest",
+            "/v5/buckets/example-bucket/integrityJobs:createFromManifest",
+        ),
+        admin_route(Method::GET, "/v5/configuration/directives"),
+        admin_route(Method::PUT, "/v5/configuration/directives"),
+        admin_route(Method::GET, "/v5/deleteResidueInspection"),
+        admin_route(Method::GET, "/media/v5/realtime"),
+        admin_route(Method::GET, "/v5/oidcRuntime"),
         admin_route(Method::GET, "/v5/identityProviders"),
         admin_route_sample(Method::GET, "/v5/identityProviders/{provider}", "/v5/identityProviders/oidc:default"),
         admin_route(Method::POST, "/v5/identityProviders"),
@@ -277,6 +322,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/integrityReadiness"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/integrityInventory"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/integrityJobs/{job}"),
+        admin_route(Method::GET, "/v5/siteReplication/adminEndpoint"),
+        admin_route(Method::PUT, "/v5/siteReplication/adminEndpoint"),
         admin_route(Method::GET, "/v5/siteReplication/metadata"),
         admin_route(Method::GET, "/v5/siteReplication/repairStatus"),
         admin_route(Method::GET, "/v5/siteReplication/removalCapabilities"),
@@ -465,6 +512,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/metricSamples"),
         admin_route(Method::GET, "/v5/rebalance"),
         admin_route(Method::GET, "/v5/kms"),
+        admin_route(Method::POST, "/v5/kms:configure"),
+        admin_route(Method::POST, "/v5/kms:reconfigure"),
         admin_route(Method::POST, "/v5/kms:start"),
         admin_route(Method::POST, "/v5/kms:stop"),
         admin_route(Method::POST, "/v5/kms:reload"),
@@ -1547,6 +1596,7 @@ fn v5_openapi_preserves_header_signing_and_wire_media() {
             }
             let responses = operation["responses"].as_object().unwrap();
             let status = match name {
+                "CreateIntegrityJobFromManifest" => "201",
                 "SaveBucketReplicationRule" | "StartBucketBackfill" => "202",
                 _ => "200",
             };
@@ -1609,7 +1659,7 @@ fn disabling_plugin_detail_keeps_create_but_removes_conditional_writes() {
 
 #[test]
 #[serial]
-fn v5_openapi_matches_registered_methods_and_paths() {
+fn v5_openapi_and_transport_contracts_match_registered_methods_and_paths() {
     let spec: serde_json::Value = serde_json::from_str(include_str!("openapi.v5.json")).unwrap();
     let base = spec["servers"][0]["url"].as_str().unwrap();
     assert_eq!(base, "/rustfs/admin/v5");
@@ -1623,6 +1673,36 @@ fn v5_openapi_matches_registered_methods_and_paths() {
             let operation_base = super::router::v5_operation_base(operation).unwrap();
             declared.insert(format!("{}|{operation_base}{path}", verb.to_ascii_uppercase()));
         }
+    }
+    // Browser navigation, byte streams and the peer protocol are not
+    // management JSON methods. Keep the independent transport set exact.
+    for transport in [
+        "GET|/rustfs/admin/media/v5/realtime",
+        "POST|/rustfs/admin/peer/v5/replicaRepair/metadata/{bucket}",
+        "POST|/rustfs/admin/peer/v5/replicaRepair/tags/{bucket}",
+        "GET|/rustfs/admin/peer/v5/siteReplication/removalCapabilities",
+        "PUT|/rustfs/admin/peer/v5/siteReplication/removeMember",
+        "GET|/rustfs/admin/peer/v5/siteReplication/metadata",
+        "POST|/rustfs/admin/peer/v5/siteReplication/speedTest",
+        "PUT|/rustfs/admin/peer/v5/siteReplication/join",
+        "PUT|/rustfs/admin/peer/v5/siteReplication/bucketOperations",
+        "PUT|/rustfs/admin/peer/v5/siteReplication/iamItem",
+        "PUT|/rustfs/admin/peer/v5/siteReplication/bucketMetadata",
+        "GET|/rustfs/admin/peer/v5/siteReplication/identityProviderSettings",
+        "PUT|/rustfs/admin/peer/v5/siteReplication/editCapabilities",
+        "PUT|/rustfs/admin/peer/v5/siteReplication/edit",
+        "PUT|/rustfs/admin/peer/v5/siteReplication/remove",
+        "GET|/rustfs/admin/auth/v5/oidc/providers",
+        "GET|/rustfs/admin/auth/v5/oidc/authorize/{provider_id}",
+        "GET|/rustfs/admin/auth/v5/oidc/callback/{provider_id}",
+        "GET|/rustfs/admin/auth/v5/oidc/logout",
+        "GET|/rustfs/admin/media/v5/objectZipDownloads/{id}.zip",
+        "POST|/rustfs/admin/media/v5/speedTest",
+        "GET|/rustfs/admin/media/v5/speedTest",
+        "GET|/rustfs/admin/media/v5/inspectData",
+        "POST|/rustfs/admin/media/v5/inspectData",
+    ] {
+        assert!(declared.insert(transport.to_owned()));
     }
     let mut router = registered_admin_router();
     let registered = router

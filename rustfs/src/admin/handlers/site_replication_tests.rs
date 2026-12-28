@@ -1254,6 +1254,12 @@ async fn spawn_recording_tls_server(
             }
         }
         let method = std::str::from_utf8(&request).ok()?.split_whitespace().next()?.to_string();
+        if method == "HEAD" {
+            let headers = std::str::from_utf8(&request).unwrap().to_ascii_lowercase();
+            assert!(headers.starts_with("head / http/"));
+            assert!(!headers.contains("authorization:"));
+            assert!(!headers.contains("x-amz-security-token:"));
+        }
         stream.write_all(response).await.ok()?;
         Some(method)
     });
@@ -1285,10 +1291,12 @@ fn persisted_peer_connection_errors_are_internal_and_refresh_can_use_valid_candi
         },
         ..Default::default()
     };
-    let candidates = endpoint_refresh_route_endpoints(&invalid_peer, &pending)
-        .expect("valid replacement endpoint must survive invalid persisted endpoint");
-    assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0].endpoint(), "https://replacement.example.com");
+    assert!(std::ptr::eq(endpoint_refresh_peer(&invalid_peer, &pending), &pending.peer));
+    let other = PeerInfo {
+        deployment_id: "other".into(),
+        ..Default::default()
+    };
+    assert!(std::ptr::eq(endpoint_refresh_peer(&other, &pending), &other));
 }
 
 #[tokio::test]
@@ -1301,7 +1309,7 @@ async fn peer_admin_transport_uses_full_connection_for_get_and_put() {
                 .await;
         let ca_connection =
             PeerConnection::new(&ca_endpoint, false, &ca_identity.cert_pem).expect("production custom-CA peer connection");
-        let get_body = PeerAdminRequest::get(&ca_connection, "/rustfs/admin/v3/site-replication/metainfo", "ak")
+        let get_body = PeerAdminRequest::get(&ca_connection, "/rustfs/admin/peer/v5/siteReplication/metadata", "ak")
             .send_get("sk")
             .await
             .expect("production custom-CA GET");
@@ -1313,7 +1321,7 @@ async fn peer_admin_transport_uses_full_connection_for_get_and_put() {
             spawn_recording_tls_server(&skip_identity, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
                 .await;
         let skip_connection = PeerConnection::new(&skip_endpoint, true, "").expect("production skip-verify peer connection");
-        let (status, put_body) = PeerAdminRequest::put(&skip_connection, "/rustfs/admin/v3/site-replication/peer/edit", "ak")
+        let (status, put_body) = PeerAdminRequest::put(&skip_connection, "/rustfs/admin/peer/v5/siteReplication/edit", "ak")
             .send_raw("sk", Some(&serde_json::json!({"peer": "test"})))
             .await
             .expect("production skip-verify PUT");
@@ -1920,6 +1928,33 @@ fn test_internal_endpoint_refresh_retry_is_strictly_idempotent() {
 }
 
 #[tokio::test]
+async fn proposed_data_tls_is_checked_without_admin_credentials_or_fallback() {
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        let identity = test_tls_identity();
+        for (response, accepted) in [
+            (
+                b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".as_slice(),
+                true,
+            ),
+            (
+                b"HTTP/1.1 307 Temporary Redirect\r\nlocation: /other\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .as_slice(),
+                false,
+            ),
+        ] {
+            let (endpoint, server) = spawn_recording_tls_server(&identity, response).await;
+            let proposed = PeerInfo {
+                ca_cert_pem: identity.cert_pem.clone(),
+                ..peer("remote", &endpoint)
+            };
+            assert_eq!(probe_peer_data_transport(&proposed).await.is_ok(), accepted);
+            assert_eq!(server.await.unwrap().as_deref(), Some("HEAD"));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn test_wrong_proposed_ca_fails_before_committed_state_changes() {
     temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
         let server_identity = test_tls_identity();
@@ -2060,103 +2095,112 @@ fn test_tls_capability_gates_run_before_add_or_edit_state_side_effects() {
 }
 
 #[derive(Clone, Default)]
-struct LegacyPeerTestState {
+struct RefreshPeerTestState {
     requests: Arc<StdMutex<Vec<String>>>,
-    minio_operation_supported: Arc<AtomicBool>,
+    supported: Arc<AtomicBool>,
 }
 
-async fn legacy_peer_test_handler(State(state): State<LegacyPeerTestState>, method: Method, uri: Uri) -> (StatusCode, String) {
-    state
-        .requests
-        .lock()
-        .expect("legacy peer request log")
-        .push(format!("{method} {}", uri.path_and_query().map_or("/", |value| value.as_str())));
-    match (method, uri.path()) {
-        (Method::GET, "/minio/admin/v3/site-replication/metainfo") => {
-            (StatusCode::OK, r#"{"Buckets":{"photos":{}}}"#.to_string())
-        }
-        (Method::PUT, "/minio/admin/v3/site-replication/peer/edit") => (StatusCode::OK, String::new()),
-        (Method::PUT, "/minio/admin/v3/site-replication/peer/bucket-ops")
-            if !uri
-                .query()
-                .is_some_and(|query| query.contains("operation=ConfigureReplication"))
-                || state.minio_operation_supported.load(Ordering::Relaxed) =>
-        {
-            (StatusCode::OK, String::new())
-        }
-        _ => (StatusCode::NOT_FOUND, String::new()),
+async fn refresh_peer_test_handler(State(state): State<RefreshPeerTestState>, method: Method, uri: Uri) -> (StatusCode, String) {
+    let path = uri.path_and_query().map_or("/", |value| value.as_str());
+    state.requests.lock().unwrap().push(format!("{method} {path}"));
+    if method == Method::PUT
+        && state.supported.load(Ordering::Relaxed)
+        && matches!(path, SITE_REPLICATION_PEER_EDIT_CAPABILITY_PATH | SITE_REPLICATION_PEER_EDIT_REFRESH_PATH)
+    {
+        return (StatusCode::OK, r#"{"success":true}"#.to_owned());
     }
+    (StatusCode::NOT_FOUND, String::new())
 }
 
 #[tokio::test]
 #[serial]
-async fn legacy_endpoint_refresh_executes_peer_edit_and_bucket_repair() {
-    temp_env::async_with_vars(
-        [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))],
-        legacy_endpoint_refresh_executes_peer_edit_and_bucket_repair_inner(),
-    )
-    .await;
-}
-
-async fn legacy_endpoint_refresh_executes_peer_edit_and_bucket_repair_inner() {
-    let listener = match TcpListener::bind("127.0.0.1:0").await {
-        Ok(listener) => listener,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
-        Err(err) => panic!("bind legacy peer test server: {err}"),
-    };
-    let endpoint = format!("http://{}", listener.local_addr().expect("legacy peer test address"));
-    let state = LegacyPeerTestState::default();
-    state.minio_operation_supported.store(true, Ordering::Relaxed);
-    let requests = state.requests.clone();
-    let minio_operation_supported = state.minio_operation_supported.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, Router::new().fallback(any(legacy_peer_test_handler)).with_state(state))
-            .await
-            .expect("serve legacy peer test requests");
-    });
-
-    let target = PeerInfo {
-        deployment_id: "remote".to_string(),
-        endpoint: endpoint.clone(),
-        ..Default::default()
-    };
-    let pending = PendingEndpointRefresh {
-        id: "refresh-legacy".to_string(),
-        peer: PeerInfo {
-            deployment_id: "remote".to_string(),
-            endpoint,
+async fn endpoint_refresh_uses_one_registered_origin_and_never_replays_bucket_edits() {
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let data = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let state = RefreshPeerTestState::default();
+        let requests = state.requests.clone();
+        let supported = state.supported.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(any(refresh_peer_test_handler)).with_state(state))
+                .await
+                .unwrap();
+        });
+        let peer = PeerInfo {
+            deployment_id: "unregistered".into(),
+            endpoint: format!("http://{}", data.local_addr().unwrap()),
             ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    refresh_legacy_peer_bucket_targets(&target, &pending, "site-replicator-0", "test-secret")
+        };
+        let pending = PendingEndpointRefresh {
+            id: "refresh".into(),
+            peer: peer.clone(),
+            ..Default::default()
+        };
+        assert!(
+            send_endpoint_refresh_admin_request_raw(
+                &peer,
+                &pending,
+                SITE_REPLICATION_PEER_EDIT_CAPABILITY_PATH,
+                "site-replicator-0",
+                "test-secret",
+                &()
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), data.accept())
+                .await
+                .is_err()
+        );
+        let connection = PeerConnection::new(&endpoint, false, "").unwrap();
+        let client = site_replication_client_for(&connection).await.unwrap();
+        let transport = PeerTransport { connection, client };
+        let probe = || {
+            send_refresh(
+                &transport,
+                SITE_REPLICATION_PEER_EDIT_CAPABILITY_PATH,
+                "site-replicator-0",
+                "test-secret",
+                &(),
+            )
+        };
+        let (status, body) = probe().await.unwrap();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(require_endpoint_refresh(&peer, status, &body).is_err());
+        assert_eq!(
+            requests.lock().unwrap().as_slice(),
+            [format!("PUT {SITE_REPLICATION_PEER_EDIT_CAPABILITY_PATH}")]
+        );
+        requests.lock().unwrap().clear();
+        supported.store(true, Ordering::Relaxed);
+        let (status, body) = probe().await.unwrap();
+        require_endpoint_refresh(&peer, status, &body).unwrap();
+        let request = EndpointRefreshRequest {
+            id: pending.id,
+            peer: peer.clone(),
+        };
+        let (status, body) = send_refresh(
+            &transport,
+            SITE_REPLICATION_PEER_EDIT_REFRESH_PATH,
+            "site-replicator-0",
+            "test-secret",
+            &request,
+        )
         .await
-        .expect("legacy peer endpoint refresh");
-    assert_eq!(
-        *requests.lock().expect("legacy peer request log"),
-        vec![
-            "PUT /minio/admin/v3/site-replication/peer/edit".to_string(),
-            "GET /minio/admin/v3/site-replication/metainfo?buckets=true".to_string(),
-            "PUT /minio/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=ConfigureReplication".to_string(),
-        ]
-    );
-
-    requests.lock().expect("legacy peer request log").clear();
-    minio_operation_supported.store(false, Ordering::Relaxed);
-    refresh_legacy_peer_bucket_targets(&target, &pending, "site-replicator-0", "test-secret")
-        .await
-        .expect("legacy RustFS peer endpoint refresh");
-    server.abort();
-    assert_eq!(
-        *requests.lock().expect("legacy peer request log"),
-        vec![
-            "PUT /minio/admin/v3/site-replication/peer/edit".to_string(),
-            "GET /minio/admin/v3/site-replication/metainfo?buckets=true".to_string(),
-            "PUT /minio/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=ConfigureReplication".to_string(),
-            "PUT /minio/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=configure-replication".to_string(),
-        ]
-    );
+        .unwrap();
+        parse_endpoint_refresh_status(&peer, &endpoint_refresh_response(&peer, status, body).unwrap()).unwrap();
+        assert_eq!(
+            requests.lock().unwrap().as_slice(),
+            [
+                format!("PUT {SITE_REPLICATION_PEER_EDIT_CAPABILITY_PATH}"),
+                format!("PUT {SITE_REPLICATION_PEER_EDIT_REFRESH_PATH}"),
+            ]
+        );
+        server.abort();
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -3775,7 +3819,7 @@ fn test_sr_metainfo_path_preserves_status_query() {
 
     assert_eq!(
         sr_metainfo_path(&uri),
-        "/rustfs/admin/v3/site-replication/metainfo?buckets=true&entity=bucket&entityvalue=photos"
+        "/rustfs/admin/peer/v5/siteReplication/metadata?buckets=true&entity=bucket&entityvalue=photos"
     );
 }
 
@@ -4059,8 +4103,10 @@ fn test_add_bootstrap_token_round_trips_from_join_to_bucket_operation() {
     let join_path = with_site_replication_bootstrap_token(SITE_REPLICATION_PEER_JOIN_PATH, &token);
     let join_uri: Uri = join_path.parse().expect("parse peer join path");
     let received_token = site_replication_bootstrap_token(&join_uri).expect("peer join bootstrap token");
-    let bucket_path =
-        with_site_replication_bootstrap_token(&bootstrap_bucket_op_path("photos", "configure-replication"), &received_token);
+    let bucket_path = with_site_replication_bootstrap_token(
+        &rustfs_site_replication::bootstrap_bucket_op_path("photos", "configure-replication"),
+        &received_token,
+    );
     let bucket_uri: Uri = bucket_path.parse().expect("parse bucket operation path");
     let query = query_pairs(&bucket_uri);
 
@@ -4210,20 +4256,28 @@ async fn heavyweight_reconcile_waits_out_a_concurrent_retry_drain() {
 #[derive(Clone)]
 struct PreflightFanoutTestState {
     metainfo_barrier: Arc<tokio::sync::Barrier>,
+    deployment_id: Uuid,
 }
 
 async fn preflight_fanout_test_handler(State(state): State<PreflightFanoutTestState>, uri: Uri) -> (StatusCode, String) {
-    if uri.path().ends_with("/site-replication/metainfo") {
-        state.metainfo_barrier.wait().await;
+    match uri.path() {
+        "/rustfs/admin/peer/v5/siteReplication/metadata" => {
+            state.metainfo_barrier.wait().await;
+            let info = SRInfo {
+                deployment_id: state.deployment_id.to_string(),
+                ..Default::default()
+            };
+            (StatusCode::OK, serde_json::to_string(&info).unwrap())
+        }
+        "/rustfs/admin/peer/v5/siteReplication/identityProviderSettings" => (StatusCode::OK, "{}".to_string()),
+        _ => (StatusCode::NOT_FOUND, String::new()),
     }
-    (StatusCode::OK, "{}".to_string())
 }
 
 #[test]
 #[serial]
 fn test_add_preflight_probes_sites_concurrently() {
     crate::app::gating_test_env::run_large_stack_test("site-add-preflight-fanout", || async {
-        // Even unregistered peers require a successful lookup in the local endpoint registry.
         let _context = crate::app::gating_test_env::shared_gating_ambient().await;
         temp_env::async_with_vars(
             [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))],
@@ -4234,31 +4288,47 @@ fn test_add_preflight_probes_sites_concurrently() {
 }
 
 async fn add_preflight_probes_sites_concurrently_inner() {
-    const REMOTE_SITES: usize = 3;
-    let listener = match TcpListener::bind("127.0.0.1:0").await {
-        Ok(listener) => listener,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
-        Err(err) => panic!("bind preflight test server: {err}"),
-    };
-    let endpoint = format!("http://{}", listener.local_addr().expect("preflight test address"));
-    let state = PreflightFanoutTestState {
-        metainfo_barrier: Arc::new(tokio::sync::Barrier::new(REMOTE_SITES)),
-    };
-    let server = tokio::spawn(async move {
-        axum::serve(listener, Router::new().fallback(any(preflight_fanout_test_handler)).with_state(state))
-            .await
-            .expect("serve preflight test requests");
-    });
+    use crate::site_replication::HOST;
+    use rustfs_site_replication::admin_endpoint::save_verified_site_admin_endpoint;
 
-    let sites: Vec<PeerSite> = (0..REMOTE_SITES)
-        .map(|index| PeerSite {
-            name: format!("site-{index}"),
-            endpoint: endpoint.clone(),
+    const REMOTE_SITES: usize = 3;
+    let barrier = Arc::new(tokio::sync::Barrier::new(REMOTE_SITES));
+    let mut servers = tokio::task::JoinSet::new();
+    let mut sites = Vec::new();
+    let mut data_listeners = Vec::new();
+    let mut deployments = Vec::new();
+    for index in 0..REMOTE_SITES {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind management listener");
+        let admin = format!("http://{}", listener.local_addr().unwrap());
+        // Keep each data port reserved. Only the registered management port serves probes.
+        let data = TcpListener::bind("127.0.0.1:0").await.expect("bind data listener");
+        let endpoint = format!("http://{}", data.local_addr().unwrap());
+        data_listeners.push(data);
+        let id = Uuid::new_v4();
+        let name = format!("site-{index}");
+        let mut remote = peer(&name, &endpoint);
+        remote.deployment_id = id.to_string();
+        save_verified_site_admin_endpoint(&HOST, &remote, &admin, "", id, id, 0)
+            .await
+            .expect("register management origin");
+        deployments.push(remote.deployment_id);
+        let state = PreflightFanoutTestState {
+            metainfo_barrier: barrier.clone(),
+            deployment_id: id,
+        };
+        servers.spawn(async move {
+            axum::serve(listener, Router::new().fallback(any(preflight_fanout_test_handler)).with_state(state))
+                .await
+                .expect("serve preflight test requests");
+        });
+        sites.push(PeerSite {
+            name,
+            endpoint,
             access_key: "test-access".to_string(),
             secret_key: "test-secret".to_string(),
             ..Default::default()
-        })
-        .collect();
+        });
+    }
     let local_peer = PeerInfo {
         deployment_id: "local".to_string(),
         endpoint: "http://192.0.2.1:9000".to_string(),
@@ -4279,7 +4349,8 @@ async fn add_preflight_probes_sites_concurrently_inner() {
     .expect("preflight probes must fan out concurrently, not serially")
     .expect("preflight infos");
     assert_eq!(infos.len(), REMOTE_SITES);
-    server.abort();
+    assert!(infos.iter().map(|info| &info.deployment_id).eq(&deployments));
+    servers.shutdown().await;
 }
 
 #[test]
@@ -7553,16 +7624,15 @@ fn test_reconcile_site_replication_bucket_targets_upserts_remote_peer_targets() 
     assert!(parse_endpoint_refresh_status(&mismatched, b"").is_err());
     assert!(parse_endpoint_refresh_status(&mismatched, br#"{"success":false,"errorDetail":"refresh failed"}"#).is_err());
     assert!(parse_endpoint_refresh_status(&mismatched, br#"{"success":true}"#).is_ok());
-    assert!(
-        endpoint_refresh_capability_supported(&mismatched, StatusCode::OK, br#"{"success":true}"#)
-            .expect("current peer capability response")
-    );
-    assert!(!endpoint_refresh_capability_supported(&mismatched, StatusCode::OK, b"").expect("legacy empty response"));
-    assert!(
-        !endpoint_refresh_capability_supported(&mismatched, StatusCode::BAD_REQUEST, b"unsupported")
-            .expect("legacy bad request response")
-    );
-    assert!(endpoint_refresh_capability_supported(&mismatched, StatusCode::UNAUTHORIZED, b"denied").is_err());
+    require_endpoint_refresh(&mismatched, StatusCode::OK, br#"{"success":true}"#).unwrap();
+    for status in [
+        StatusCode::OK,
+        StatusCode::BAD_REQUEST,
+        StatusCode::NOT_FOUND,
+        StatusCode::UNAUTHORIZED,
+    ] {
+        assert!(require_endpoint_refresh(&mismatched, status, b"").is_err());
+    }
 
     let old_target = PeerInfo {
         deployment_id: "remote".to_string(),
@@ -7578,19 +7648,7 @@ fn test_reconcile_site_replication_bucket_targets_upserts_remote_peer_targets() 
         },
         ..Default::default()
     };
-    let route_endpoints = endpoint_refresh_route_endpoints(&old_target, &pending)
-        .expect("endpoint refresh routes")
-        .into_iter()
-        .map(|connection| connection.endpoint().to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        route_endpoints,
-        vec![
-            "http://old.example.com:9000".to_string(),
-            "https://new.example.com:9001".to_string()
-        ]
-    );
-
+    assert_eq!(endpoint_refresh_peer(&old_target, &pending).endpoint, "https://new.example.com:9001");
     let tls_changed = PendingEndpointRefresh {
         peer: PeerInfo {
             deployment_id: "remote".to_string(),
@@ -7605,12 +7663,7 @@ fn test_reconcile_site_replication_bucket_targets_upserts_remote_peer_targets() 
         endpoint: "https://same.example.com".to_string(),
         ..Default::default()
     };
-    assert_eq!(
-        endpoint_refresh_route_endpoints(&old_tls_target, &tls_changed)
-            .expect("TLS-only endpoint refresh routes")
-            .len(),
-        2
-    );
+    assert!(std::ptr::eq(endpoint_refresh_peer(&old_tls_target, &tls_changed), &tls_changed.peer));
     let routing_peers = BTreeMap::from([
         (
             "local".to_string(),
@@ -7635,16 +7688,6 @@ fn test_reconcile_site_replication_bucket_targets_upserts_remote_peer_targets() 
         .expect("endpoint refresh request object")
         .insert("unexpected".to_string(), Value::Bool(true));
     assert!(serde_json::from_value::<EndpointRefreshRequest>(request).is_err());
-    assert_eq!(
-        peer_bucket_names_from_metainfo("https://minio.example.com", br#"{"Buckets":{"archive":{},"photos":{}}}"#)
-            .expect("MinIO metainfo bucket inventory"),
-        vec!["archive".to_string(), "photos".to_string()]
-    );
-    assert_eq!(
-        peer_bucket_names_from_metainfo("https://rustfs.example.com", br#"{"buckets":{"photos":{}}}"#)
-            .expect("RustFS metainfo bucket inventory"),
-        vec!["photos".to_string()]
-    );
 }
 
 #[test]
@@ -7964,19 +8007,13 @@ fn test_status_peer_error_summarizes_details() {
 }
 
 #[test]
-fn test_site_replication_peer_wire_path_matches_minio_routes() {
+fn peer_control_paths_use_the_management_protocol() {
+    assert_eq!(SITE_REPLICATION_PEER_JOIN_PATH, "/rustfs/admin/peer/v5/siteReplication/join");
     assert_eq!(
-        site_replication_peer_wire_path(SITE_REPLICATION_PEER_JOIN_PATH),
-        "/minio/admin/v3/site-replication/peer/join"
+        SITE_REPLICATION_PEER_EDIT_REFRESH_PATH,
+        "/rustfs/admin/peer/v5/siteReplication/edit?refresh-targets=true"
     );
-    assert_eq!(
-        site_replication_peer_wire_path("/rustfs/admin/v3/site-replication/peer/bucket-meta"),
-        "/minio/admin/v3/site-replication/peer/bucket-meta"
-    );
-    assert_eq!(
-        site_replication_peer_wire_path("/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos"),
-        "/minio/admin/v3/site-replication/peer/bucket-ops?bucket=photos"
-    );
+    assert_eq!(SITE_REPLICATION_DEVNULL_PATH, "/rustfs/admin/peer/v5/siteReplication/speedTest");
 }
 
 #[test]

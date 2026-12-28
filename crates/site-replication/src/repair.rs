@@ -321,9 +321,9 @@ impl SiteReplicationRepairTask<'_> {
 
     pub fn path(&self) -> &str {
         match self {
-            Self::Iam(_) => "/rustfs/admin/v3/site-replication/peer/iam-item",
+            Self::Iam(_) => "/rustfs/admin/peer/v5/siteReplication/iamItem",
             Self::BucketMake(path) | Self::Replication(path) => path,
-            Self::BucketMetadata(_) => "/rustfs/admin/v3/site-replication/peer/bucket-meta",
+            Self::BucketMetadata(_) => "/rustfs/admin/peer/v5/siteReplication/bucketMetadata",
         }
     }
 

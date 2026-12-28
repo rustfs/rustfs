@@ -11786,6 +11786,7 @@ dependencies = [
  "sysinfo",
  "time",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -12118,6 +12119,7 @@ dependencies = [
  "flatbuffers 26.12.11",
  "hyper",
  "hyper-util",
+ "proptest",
  "prost 0.14.6",
  "rcgen",
  "rmp-serde",

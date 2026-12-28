@@ -168,7 +168,7 @@ impl From<ClusterReadOnlySnapshot> for ClusterSnapshotView {
 }
 
 impl ClusterSnapshotView {
-    fn from_snapshot(snapshot: ClusterReadOnlySnapshot, server_info_endpoint: Option<String>) -> Self {
+    pub(super) fn from_snapshot(snapshot: ClusterReadOnlySnapshot, server_info_endpoint: Option<String>) -> Self {
         let components = ClusterComponentStatusView::from_snapshot(&snapshot);
         let summary = ClusterSnapshotSummary::from_snapshot_and_components(&snapshot, &components);
         let actionable_pressure = cluster_has_actionable_pressure(&snapshot);

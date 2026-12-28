@@ -167,6 +167,22 @@ fn is_valid_scheme(scheme: &str) -> bool {
 pub fn register_oidc_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
     r.insert(
         Method::GET,
+        "/rustfs/admin/auth/v5/oidc/providers",
+        AdminOperation(&ListOidcProvidersHandler {}),
+    )?;
+    r.insert(
+        Method::GET,
+        "/rustfs/admin/auth/v5/oidc/authorize/{provider_id}",
+        AdminOperation(&OidcAuthorizeHandler {}),
+    )?;
+    r.insert(
+        Method::GET,
+        "/rustfs/admin/auth/v5/oidc/callback/{provider_id}",
+        AdminOperation(&OidcCallbackHandler {}),
+    )?;
+    r.insert(Method::GET, "/rustfs/admin/auth/v5/oidc/logout", AdminOperation(&OidcLogoutHandler {}))?;
+    r.insert(
+        Method::GET,
         &format!("{ADMIN_PREFIX}/v3/oidc/providers"),
         AdminOperation(&ListOidcProvidersHandler {}),
     )?;
@@ -207,6 +223,21 @@ pub fn register_oidc_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<
     )?;
 
     Ok(())
+}
+
+/// Browser navigation is restricted to the four bootstrap routes. Provider
+/// configuration always belongs to the signed management API.
+pub(crate) fn is_v5_oidc_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/rustfs/admin/auth/v5/oidc/") else {
+        return false;
+    };
+    matches!(rest, "providers" | "logout")
+        || rest.split_once('/').is_some_and(|(operation, id)| {
+            matches!(operation, "authorize" | "callback")
+                && !id.is_empty()
+                && id.len() <= 255
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
 }
 
 /// Returns true if the given path is an OIDC endpoint (requires unauthenticated access).
@@ -694,7 +725,11 @@ fn derive_callback_uri_with_redirect_policy(
         return Ok(uri.clone());
     }
 
-    let callback_path = oidc_callback_path_under(req.console_api_prefix(), provider_id);
+    let callback_path = if is_v5_oidc_path(req.uri().path()) {
+        format!("{}/rustfs/admin/auth/v5/oidc/callback/{provider_id}", req.console_api_prefix())
+    } else {
+        oidc_callback_path_under(req.console_api_prefix(), provider_id)
+    };
     if let Some(url) = browser_redirect_url(&callback_path)? {
         return Ok(url);
     }
@@ -1404,6 +1439,25 @@ mod tests {
     }
 
     #[test]
+    fn v5_bootstrap_matches_only_a_single_provider_segment() {
+        for suffix in ["providers", "authorize/okta", "callback/sso_2", "logout"] {
+            assert!(is_v5_oidc_path(&format!("/rustfs/admin/auth/v5/oidc/{suffix}")));
+            assert!(!is_v5_oidc_path(&format!("/minio/admin/auth/v5/oidc/{suffix}")));
+        }
+        for suffix in [
+            "config",
+            "logout/",
+            "authorize/",
+            "callback/a/b",
+            "callback/%2F",
+            "callback/..",
+            "authorize/a?",
+        ] {
+            assert!(!is_v5_oidc_path(&format!("/rustfs/admin/auth/v5/oidc/{suffix}")));
+        }
+    }
+
+    #[test]
     fn oidc_callback_path_includes_console_api_prefix() {
         assert_eq!(oidc_callback_path_under("", "default"), "/rustfs/admin/v3/oidc/callback/default");
         assert_eq!(
@@ -1450,6 +1504,12 @@ mod tests {
             true,
         );
 
+        let v5_request = build_oidc_request_on_listener(
+            "http://internal/rustfs/admin/auth/v5/oidc/authorize/default",
+            Some("internal:9000"),
+            None,
+            true,
+        );
         with_var(ENV_RUSTFS_BROWSER_REDIRECT_URL, None::<&str>, || {
             assert_eq!(
                 derive_callback_uri_with_redirect_policy(&s3_request, "default", None)
@@ -1460,6 +1520,10 @@ mod tests {
                 derive_callback_uri_with_redirect_policy(&console_request, "default", None)
                     .expect("Console listener callback URI should carry the API prefix"),
                 "http://internal:9000/tools/rustfs/api/rustfs/admin/v3/oidc/callback/default"
+            );
+            assert_eq!(
+                derive_callback_uri_with_redirect_policy(&v5_request, "default", None).expect("prefixed V5 callback"),
+                "http://internal:9000/tools/rustfs/api/rustfs/admin/auth/v5/oidc/callback/default"
             );
         });
     }

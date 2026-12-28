@@ -6,7 +6,8 @@
 mod changes;
 
 pub(super) use changes::{
-    CancelIntegrityJobV5Handler, CreateIntegrityJobV5Handler, PauseIntegrityJobV5Handler, ResumeIntegrityJobV5Handler,
+    CancelIntegrityJobV5Handler, CreateIntegrityJobFromManifestV5Handler, CreateIntegrityJobV5Handler,
+    PauseIntegrityJobV5Handler, ResumeIntegrityJobV5Handler,
 };
 
 use super::integrity::map_error;
@@ -49,7 +50,9 @@ async fn authorize_read(req: &AdminRequest, action: AdminAction, target: Option<
     if req.method() != Method::GET {
         return Err(s3_error!(MethodNotAllowed));
     }
-    if !req.body_is_known_empty() || (action != AdminAction::InspectDataAction && req.uri().query().is_some()) {
+    if !req.body_is_known_empty()
+        || (action != AdminAction::InspectDataAction && !matches!(req.uri().query(), None | Some("view=DETAIL")))
+    {
         return Err(s3_error!(InvalidArgument));
     }
     let scope = if let Some((bucket, object)) = target {
@@ -84,18 +87,29 @@ fn readiness(status: &service::Readiness) -> Value {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct InventoryQuery {
-    prefix: Option<String>,
+    #[serde(default)]
+    prefix: String,
+    view: Option<String>,
+    key_marker: Option<String>,
+    version_marker: Option<String>,
+    limit: Option<i32>,
 }
 
-fn inventory_prefix(query: Option<&str>) -> S3Result<String> {
-    let InventoryQuery { prefix } = parse_query(query)?;
-    let prefix = prefix.unwrap_or_default();
-    if prefix.len() > 1024 || prefix.contains('\0') || has_bad_path_component(&prefix) {
+fn inventory_query(query: Option<&str>) -> S3Result<InventoryQuery> {
+    let page: InventoryQuery = parse_query(query)?;
+    if page.prefix.len() > 1024
+        || page.prefix.contains('\0')
+        || has_bad_path_component(&page.prefix)
+        || !matches!(page.view.as_deref(), None | Some("DETAIL"))
+        || (page.view.is_none() && (page.key_marker.is_some() || page.version_marker.is_some() || page.limit.is_some()))
+        || (page.version_marker.is_some() && page.key_marker.is_none())
+        || page.limit.is_some_and(|limit| !(1..=100).contains(&limit))
+    {
         return Err(s3_error!(InvalidArgument));
     }
-    Ok(prefix)
+    Ok(page)
 }
 
 fn inventory(bucket: &str, prefix: &str, truncated: bool, items: impl IntoIterator<Item = service::Protection>) -> Value {
@@ -146,6 +160,15 @@ fn job_etag(deployment: Uuid, job: &service::Job) -> S3Result<String> {
     Ok(format!("\"{digest}\""))
 }
 
+fn job_detail(deployment: Uuid, bucket: &str, id: Uuid, job: &service::Job) -> S3Result<Value> {
+    if job.bucket != bucket || job.id != id {
+        return Err(s3_error!(NoSuchKey));
+    }
+    let mut detail = serde_json::to_value(job).map_err(|_| s3_error!(InternalError))?;
+    detail["etag"] = json!(job_etag(deployment, job)?);
+    Ok(detail)
+}
+
 fn job_view(deployment: Uuid, bucket: &str, id: Uuid, job: &service::Job) -> S3Result<Value> {
     use service::{ItemState, JobMode, JobState};
     if job.bucket != bucket || job.id != id {
@@ -193,6 +216,9 @@ fn job_view(deployment: Uuid, bucket: &str, id: Uuid, job: &service::Job) -> S3R
 impl Operation for GetIntegrityReadinessV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize_read(&req, AdminAction::ServerInfoAdminAction, None).await?;
+        if req.uri().query() == Some("view=DETAIL") {
+            return owned_json_response(StatusCode::OK, &service::readiness());
+        }
         owned_json_response(StatusCode::OK, &readiness(&service::readiness()))
     }
 }
@@ -201,11 +227,17 @@ impl Operation for GetIntegrityReadinessV5Handler {
 impl Operation for GetBucketIntegrityInventoryV5Handler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidArgument))?;
-        let prefix = inventory_prefix(req.uri().query());
-        let target = (bucket, prefix.as_deref().unwrap_or_default());
+        let query = inventory_query(req.uri().query());
+        let target = (bucket, query.as_ref().map_or("", |page| page.prefix.as_str()));
         let app = authorize_read(&req, AdminAction::InspectDataAction, Some(target)).await?;
-        let prefix = prefix?;
-        let page = service::inventory(app.object_store(), bucket, &prefix, None, None, 100)
+        let InventoryQuery {
+            prefix,
+            view,
+            key_marker,
+            version_marker,
+            limit,
+        } = query?;
+        let page = service::inventory(app.object_store(), bucket, &prefix, key_marker, version_marker, limit.unwrap_or(100))
             .await
             .map_err(map_error)?;
         // A permitted prefix may still contain objects covered by a more specific deny.
@@ -230,6 +262,9 @@ impl Operation for GetBucketIntegrityInventoryV5Handler {
             .await?;
         }
         recovery_identity::require_active(&req, &app)?;
+        if view.is_some() {
+            return owned_json_response(StatusCode::OK, &page);
+        }
         let view = inventory(bucket, &prefix, page.is_truncated, page.items.iter().map(|item| item.protection));
         owned_json_response(StatusCode::OK, &view)
     }
@@ -246,7 +281,11 @@ impl Operation for GetIntegrityJobV5Handler {
         recovery_identity::check(req.headers(), req.uri().query(), deployment)?;
         let job = service::get_job(store, bucket, id).await.map_err(map_error)?;
         recovery_identity::require_active(&req, &app)?;
-        let view = job_view(deployment, bucket, id, &job)?;
+        let view = if req.uri().query() == Some("view=DETAIL") {
+            job_detail(deployment, bucket, id, &job)?
+        } else {
+            job_view(deployment, bucket, id, &job)?
+        };
         owned_json_response(StatusCode::OK, &view).map(|response| recovery_identity::attach(response, deployment))
     }
 }

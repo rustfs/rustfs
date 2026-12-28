@@ -562,53 +562,56 @@ pub struct ScannerStatusHandler {}
 impl Operation for ScannerStatusHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let _cred = validate_scanner_status_request(&req).await?;
-        let enabled = scanner_enabled_from_env();
-        let mut metrics = current_scanner_metrics_report().await;
-        let runtime_config = rustfs_scanner::scanner_runtime_config_status();
-        let cycle_schedule = rustfs_scanner::scanner_cycle_schedule_status();
-        let store = app_context_from_envelope(req.envelope())
-            .and_then(|context| current_object_store_handle_for_context(Some(context.as_ref())));
-        let delete_recovery_status = store.as_ref().and_then(|store| store.delete_recovery_status());
-        let has_store = store.is_some();
-        let (data_movement_pause, pause_backlog) = match store {
-            Some(store) => {
-                if let Some(durable) = load_cluster_durable_usage_cycle(&store).await {
-                    merge_durable_usage_cycle_into_metrics(&mut metrics, durable);
-                }
-                (
-                    store.scanner_data_movement_pause_status().await,
-                    pause_backlog_status_with_deadline(rustfs_scanner::scanner_pause_backlog_status(store)).await,
-                )
-            }
-            None => (
-                ScannerDataMovementPauseStatus::default(),
-                unavailable_pause_backlog("storage layer not initialized"),
-            ),
-        };
-        if enabled && has_store && !data_movement_pause.paused {
-            let count_budget_serial =
-                runtime_config.cycle_max_objects.value.is_some() || runtime_config.cycle_max_directories.value.is_some();
-            if !count_budget_serial {
-                let parallel_budget = (runtime_config.max_concurrent_set_scans.value as u64)
-                    .max(runtime_config.max_concurrent_disk_scans.value as u64);
-                metrics.current_set_scan_concurrency_limit = metrics.current_set_scan_concurrency_limit.max(parallel_budget);
-            }
-        }
-        let response = scanner_status_response(
-            enabled,
-            metrics,
-            runtime_config,
-            cycle_schedule,
-            data_movement_pause,
-            pause_backlog,
-            delete_recovery_status,
-        );
-        let body = serde_json::to_vec(&response).map_err(|err| {
-            S3Error::with_message(S3ErrorCode::InternalError, format!("failed to encode scanner status: {err}"))
-        })?;
-
-        json_response(body)
+        scanner_detail(&req).await
     }
+}
+
+pub(super) async fn scanner_detail(req: &AdminRequest) -> S3Result<AdminResponse> {
+    let enabled = scanner_enabled_from_env();
+    let mut metrics = current_scanner_metrics_report().await;
+    let runtime_config = rustfs_scanner::scanner_runtime_config_status();
+    let cycle_schedule = rustfs_scanner::scanner_cycle_schedule_status();
+    let store = app_context_from_envelope(req.envelope())
+        .and_then(|context| current_object_store_handle_for_context(Some(context.as_ref())));
+    let delete_recovery_status = store.as_ref().and_then(|store| store.delete_recovery_status());
+    let has_store = store.is_some();
+    let (data_movement_pause, pause_backlog) = match store {
+        Some(store) => {
+            if let Some(durable) = load_cluster_durable_usage_cycle(&store).await {
+                merge_durable_usage_cycle_into_metrics(&mut metrics, durable);
+            }
+            (
+                store.scanner_data_movement_pause_status().await,
+                pause_backlog_status_with_deadline(rustfs_scanner::scanner_pause_backlog_status(store)).await,
+            )
+        }
+        None => (
+            ScannerDataMovementPauseStatus::default(),
+            unavailable_pause_backlog("storage layer not initialized"),
+        ),
+    };
+    if enabled && has_store && !data_movement_pause.paused {
+        let count_budget_serial =
+            runtime_config.cycle_max_objects.value.is_some() || runtime_config.cycle_max_directories.value.is_some();
+        if !count_budget_serial {
+            let parallel_budget =
+                (runtime_config.max_concurrent_set_scans.value as u64).max(runtime_config.max_concurrent_disk_scans.value as u64);
+            metrics.current_set_scan_concurrency_limit = metrics.current_set_scan_concurrency_limit.max(parallel_budget);
+        }
+    }
+    let response = scanner_status_response(
+        enabled,
+        metrics,
+        runtime_config,
+        cycle_schedule,
+        data_movement_pause,
+        pause_backlog,
+        delete_recovery_status,
+    );
+    let body = serde_json::to_vec(&response)
+        .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("failed to encode scanner status: {err}")))?;
+
+    json_response(body)
 }
 
 pub struct IlmExpiryStatusHandler {}

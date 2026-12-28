@@ -107,6 +107,7 @@ pub(crate) use crate::site_replication::*;
 
 pub(super) mod add_v5;
 mod admin_endpoint;
+pub(super) use admin_endpoint::{GetSiteAdminEndpointHandler, SiteAdminEndpointHandler};
 mod health_v5;
 pub(super) mod network_v5;
 mod reads_v5;
@@ -150,14 +151,14 @@ const SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT: Duration = Duration::from_secs(30
 const SITE_REPLICATION_INITIAL_SYNC_ERROR_LIMIT: usize = 32;
 const IDENTITY_LDAP_SUB_SYS: &str = "identity_ldap";
 const LEGACY_LDAP_SUB_SYS: &str = "ldapserverconfig";
-const SITE_REPLICATION_PEER_JOIN_PATH: &str = "/rustfs/admin/v3/site-replication/peer/join";
+const SITE_REPLICATION_PEER_JOIN_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/join";
 const SITE_REPLICATION_PEER_EDIT_CAPABILITY_PATH: &str =
-    "/rustfs/admin/v3/site-replication/peer/edit-capabilities?capability=endpoint-target-refresh";
+    "/rustfs/admin/peer/v5/siteReplication/editCapabilities?capability=endpoint-target-refresh";
 const SITE_REPLICATION_PEER_TLS_CAPABILITY_PATH: &str =
-    "/rustfs/admin/v3/site-replication/peer/edit-capabilities?capability=peer-tls-settings";
-const SITE_REPLICATION_PEER_EDIT_REFRESH_PATH: &str = "/rustfs/admin/v3/site-replication/peer/edit?refresh-targets=true";
-const SITE_REPLICATION_PEER_REMOVE_PATH: &str = "/rustfs/admin/v3/site-replication/peer/remove";
-const SITE_REPLICATION_DEVNULL_PATH: &str = "/rustfs/admin/v3/site-replication/devnull";
+    "/rustfs/admin/peer/v5/siteReplication/editCapabilities?capability=peer-tls-settings";
+const SITE_REPLICATION_PEER_EDIT_REFRESH_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/edit?refresh-targets=true";
+const SITE_REPLICATION_PEER_REMOVE_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/remove";
+const SITE_REPLICATION_DEVNULL_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/speedTest";
 fn site_replicator_service_account_policy() -> S3Result<Policy> {
     Policy::parse_config(
         br#"{
@@ -542,6 +543,54 @@ pub fn register_site_replication_route(r: &mut S3Router<AdminOperation>) -> std:
     crate::site_replication_reconcile::register_site_replication_retry_drainer(reconcile_site_replication_retry_drain);
 
     for (method, path, operation) in [
+        (
+            Method::GET,
+            "/peer/v5/siteReplication/removalCapabilities",
+            AdminOperation(&SiteRemovalV2CapabilitiesHandler),
+        ),
+        (
+            Method::PUT,
+            "/peer/v5/siteReplication/removeMember",
+            AdminOperation(&SiteRemovalV2PeerHandler),
+        ),
+        (
+            Method::GET,
+            "/peer/v5/siteReplication/metadata",
+            AdminOperation(&SiteReplicationMetaInfoHandler {}),
+        ),
+        (
+            Method::POST,
+            "/peer/v5/siteReplication/speedTest",
+            AdminOperation(&SiteReplicationDevNullHandler {}),
+        ),
+        (Method::PUT, "/peer/v5/siteReplication/join", AdminOperation(&SRPeerJoinHandler {})),
+        (
+            Method::PUT,
+            "/peer/v5/siteReplication/bucketOperations",
+            AdminOperation(&SRPeerBucketOpsHandler {}),
+        ),
+        (
+            Method::PUT,
+            "/peer/v5/siteReplication/iamItem",
+            AdminOperation(&SRPeerReplicateIAMItemHandler {}),
+        ),
+        (
+            Method::PUT,
+            "/peer/v5/siteReplication/bucketMetadata",
+            AdminOperation(&SRPeerReplicateBucketItemHandler {}),
+        ),
+        (
+            Method::GET,
+            "/peer/v5/siteReplication/identityProviderSettings",
+            AdminOperation(&SRPeerGetIDPSettingsHandler {}),
+        ),
+        (
+            Method::PUT,
+            "/peer/v5/siteReplication/editCapabilities",
+            AdminOperation(&SRPeerEditCapabilitiesHandler {}),
+        ),
+        (Method::PUT, "/peer/v5/siteReplication/edit", AdminOperation(&SRPeerEditHandler {})),
+        (Method::PUT, "/peer/v5/siteReplication/remove", AdminOperation(&SRPeerRemoveHandler {})),
         (Method::PUT, "/v3/site-replication/add", AdminOperation(&SiteReplicationAddHandler {})),
         (
             Method::GET,
@@ -1431,7 +1480,7 @@ async fn add_management_connection(
     site: &PeerSite,
     admission: Option<&add_v5::Admission>,
     probe_data: bool,
-) -> S3Result<(PeerConnection, Option<Uuid>)> {
+) -> S3Result<(PeerConnection, Uuid)> {
     match admission {
         Some(add) => add.connection(site, probe_data).await,
         None => admin_endpoint::site_add_management_connection(site).await,
@@ -1445,7 +1494,7 @@ fn remote_add_preflight_info<'a>(
     Box::pin(async move {
         let (connection, registered_deployment) = add_management_connection(site, admission, true).await?;
         let client = site_replication_client_for(&connection).await?;
-        let info_body = PeerAdminRequest::get(&connection, "/rustfs/admin/v3/site-replication/metainfo", &site.access_key)
+        let info_body = PeerAdminRequest::get(&connection, "/rustfs/admin/peer/v5/siteReplication/metadata", &site.access_key)
             .with_client(&client)
             .send_get(&site.secret_key)
             .await?;
@@ -1455,31 +1504,16 @@ fn remote_add_preflight_info<'a>(
                 format!("invalid site replication metainfo from `{}`: {e}", site.endpoint),
             )
         })?;
-        if let Some(deployment_id) = registered_deployment {
-            admin_endpoint::require_same_deployment(deployment_id, &info.deployment_id)?;
-        } else if let Some(binding) = admin_endpoint::registered_peer(&info.deployment_id).await? {
-            let mut peer = normalize_peer_site(site.clone(), false);
-            peer.deployment_id = info.deployment_id.clone();
-            binding.admin_connection(&peer)?;
-        }
-        if info.deployment_id.is_empty() {
-            // The peer will be tracked under a locally derived fallback ID
-            // (deployment_id_for_endpoint) instead of its real deployment ID.
-            warn!(
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                result = "peer_deployment_id_missing",
-                peer_endpoint = %site.endpoint,
-                "admin site replication state"
-            );
-        }
+        admin_endpoint::require_same_deployment(registered_deployment, &info.deployment_id)?;
 
-        let idp_body =
-            PeerAdminRequest::get(&connection, "/rustfs/admin/v3/site-replication/peer/idp-settings", &site.access_key)
-                .with_client(&client)
-                .send_get(&site.secret_key)
-                .await?;
+        let idp_body = PeerAdminRequest::get(
+            &connection,
+            "/rustfs/admin/peer/v5/siteReplication/identityProviderSettings",
+            &site.access_key,
+        )
+        .with_client(&client)
+        .send_get(&site.secret_key)
+        .await?;
         let idp_settings: IDPSettings = serde_json::from_slice(&idp_body).map_err(|e| {
             S3Error::with_message(
                 S3ErrorCode::InvalidRequest,
@@ -2514,7 +2548,7 @@ fn send_site_replication_bootstrap_plan<'a>(
         for item in &plan.iam_items {
             PeerAdminRequest::put(
                 &transport.connection,
-                "/rustfs/admin/v3/site-replication/peer/iam-item",
+                "/rustfs/admin/peer/v5/siteReplication/iamItem",
                 service_account_access_key,
             )
             .with_client(&transport.client)
@@ -2533,7 +2567,7 @@ fn send_site_replication_bootstrap_plan<'a>(
         for item in &plan.bucket_items {
             PeerAdminRequest::put(
                 &transport.connection,
-                "/rustfs/admin/v3/site-replication/peer/bucket-meta",
+                "/rustfs/admin/peer/v5/siteReplication/bucketMetadata",
                 service_account_access_key,
             )
             .with_client(&transport.client)
@@ -2886,8 +2920,8 @@ fn build_metrics_summary<'a>(
 
 fn sr_metainfo_path(uri: &Uri) -> String {
     uri.query()
-        .map(|query| format!("/rustfs/admin/v3/site-replication/metainfo?{query}"))
-        .unwrap_or_else(|| "/rustfs/admin/v3/site-replication/metainfo".to_string())
+        .map(|query| format!("/rustfs/admin/peer/v5/siteReplication/metadata?{query}"))
+        .unwrap_or_else(|| "/rustfs/admin/peer/v5/siteReplication/metadata".to_string())
 }
 
 fn fetch_peer_sr_info<'a>(
@@ -3792,8 +3826,11 @@ fn endpoint_refresh_target_state(state: &SiteReplicationState, pending: &Pending
     target_state
 }
 
-fn endpoint_refresh_capability_supported(peer: &PeerInfo, status: StatusCode, body: &[u8]) -> S3Result<bool> {
-    peer_capability_response_supported(peer, status, body)
+fn require_endpoint_refresh(peer: &PeerInfo, status: StatusCode, body: &[u8]) -> S3Result<()> {
+    if !peer_capability_response_supported(peer, status, body)? {
+        return Err(s3_error!(NotImplemented, "site peer does not support endpoint target refresh"));
+    }
+    Ok(())
 }
 
 fn require_add_peer_tls_capability<'a>(
@@ -3887,12 +3924,30 @@ fn require_edit_peer_tls_capability<'a>(
     })
 }
 
+// The proposed CA and verification mode apply to S3. The registered management
+// listener has its own trust settings, so its signed probe cannot verify this TLS handshake.
+async fn probe_peer_data_transport(peer: &PeerInfo) -> S3Result<()> {
+    let data = runtime_peer_connection(peer)?;
+    let response = site_replication_client_for(&data)
+        .await?
+        .head(data.endpoint())
+        .send()
+        .await
+        .map_err(|_| s3_error!(InvalidRequest, "cannot connect to site data endpoint with proposed TLS settings"))?;
+    if response.status().is_success() || matches!(response.status().as_u16(), 401 | 403) {
+        Ok(())
+    } else {
+        Err(s3_error!(InvalidRequest, "unexpected response from site data endpoint"))
+    }
+}
+
 fn probe_proposed_peer_tls_transport<'a>(
     peer: &'a PeerInfo,
     access_key: &'a str,
     secret_key: &'a str,
 ) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
+        probe_peer_data_transport(peer).await?;
         let connection = runtime_peer_admin_connection(peer).await?;
         let client = site_replication_client_for(&connection).await?;
         let (status, body) = PeerAdminRequest::put(&connection, SITE_REPLICATION_PEER_TLS_CAPABILITY_PATH, access_key)
@@ -3911,72 +3966,12 @@ fn probe_proposed_peer_tls_transport<'a>(
     })
 }
 
-fn endpoint_refresh_route_endpoints(target: &PeerInfo, pending: &PendingEndpointRefresh) -> S3Result<Vec<PeerConnection>> {
-    let mut endpoints = Vec::new();
-    let mut invalid = None;
-    match runtime_peer_connection(target) {
-        Ok(connection) => endpoints.push(connection),
-        Err(err) => invalid = Some(err),
-    }
+fn endpoint_refresh_peer<'a>(target: &'a PeerInfo, pending: &'a PendingEndpointRefresh) -> &'a PeerInfo {
     if target.deployment_id == pending.peer.deployment_id {
-        match runtime_peer_connection(&pending.peer) {
-            Ok(connection) if !endpoints.contains(&connection) => endpoints.push(connection),
-            Ok(_) => {}
-            Err(err) if invalid.is_none() => invalid = Some(err),
-            Err(_) => {}
-        }
+        &pending.peer
+    } else {
+        target
     }
-    if endpoints.is_empty() {
-        return Err(invalid.unwrap_or_else(|| {
-            S3Error::with_message(
-                S3ErrorCode::InternalError,
-                format!("site replication peer `{}` has no usable endpoint", target.endpoint),
-            )
-        }));
-    }
-    Ok(endpoints)
-}
-
-fn endpoint_refresh_route_transports<'a>(
-    target: &'a PeerInfo,
-    pending: &'a PendingEndpointRefresh,
-) -> BoxFuture<'a, S3Result<Vec<PeerTransport>>> {
-    async move {
-        let mut transports = Vec::new();
-        let mut first_error = None;
-        let connections = if let Some(binding) = admin_endpoint::registered_peer(&target.deployment_id).await? {
-            let routing_peer = if target.deployment_id == pending.peer.deployment_id {
-                &pending.peer
-            } else {
-                target
-            };
-            vec![binding.admin_connection(routing_peer)?]
-        } else {
-            endpoint_refresh_route_endpoints(target, pending)?
-        };
-        for connection in connections {
-            match site_replication_client_for(&connection).await {
-                Ok(client) => transports.push(PeerTransport { connection, client }),
-                Err(err) if first_error.is_none() => {
-                    first_error = Some(S3Error::with_message(
-                        S3ErrorCode::InternalError,
-                        format!("initialize persisted site replication peer `{}` transport failed: {err}", target.endpoint),
-                    ));
-                }
-                Err(_) => {}
-            }
-        }
-        if transports.is_empty() {
-            return Err(first_error.unwrap_or_else(|| {
-                S3Error::with_message(
-                    S3ErrorCode::InternalError,
-                    format!("site replication peer `{}` has no usable transport", target.endpoint),
-                )
-            }));
-        }
-        Ok(transports)
-    }
-    .boxed()
 }
 
 fn endpoint_refresh_remote_targets<'a>(
@@ -4008,22 +4003,6 @@ fn send_endpoint_refresh_admin_request<'a, T: Serialize + Sync>(
     })
 }
 
-fn send_endpoint_refresh_admin_request_with_transports<'a, T: Serialize + Sync>(
-    target: &'a PeerInfo,
-    transports: &'a [PeerTransport],
-    path: &'a str,
-    access_key: &'a str,
-    secret_key: &'a str,
-    body: &'a T,
-) -> BoxFuture<'a, S3Result<Vec<u8>>> {
-    Box::pin(async move {
-        let (status, response) =
-            send_endpoint_refresh_admin_request_raw_with_transports(target, transports, path, access_key, secret_key, body)
-                .await?;
-        endpoint_refresh_response(target, status, response)
-    })
-}
-
 fn endpoint_refresh_response(target: &PeerInfo, status: StatusCode, response: Vec<u8>) -> S3Result<Vec<u8>> {
     if status.is_success() {
         return Ok(response);
@@ -4031,11 +4010,7 @@ fn endpoint_refresh_response(target: &PeerInfo, status: StatusCode, response: Ve
 
     Err(S3Error::with_message(
         S3ErrorCode::InternalError,
-        format!(
-            "peer {} endpoint target refresh failed with {status}: {}",
-            target.endpoint,
-            String::from_utf8_lossy(&response)
-        ),
+        format!("peer {} endpoint target refresh failed with {status}", target.endpoint),
     ))
 }
 
@@ -4048,167 +4023,23 @@ fn send_endpoint_refresh_admin_request_raw<'a, T: Serialize + Sync>(
     body: &'a T,
 ) -> BoxFuture<'a, S3Result<(StatusCode, Vec<u8>)>> {
     Box::pin(async move {
-        let transports = endpoint_refresh_route_transports(target, pending).await?;
-        send_endpoint_refresh_admin_request_raw_with_transports(target, &transports, path, access_key, secret_key, body).await
+        let peer = endpoint_refresh_peer(target, pending);
+        let transport = PeerTransport::for_runtime_peer(peer).await?;
+        send_refresh(&transport, path, access_key, secret_key, body).await
     })
 }
 
-fn send_endpoint_refresh_admin_request_raw_with_transports<'a, T: Serialize + Sync>(
-    target: &'a PeerInfo,
-    transports: &'a [PeerTransport],
-    path: &'a str,
-    access_key: &'a str,
-    secret_key: &'a str,
-    body: &'a T,
-) -> BoxFuture<'a, S3Result<(StatusCode, Vec<u8>)>> {
-    Box::pin(async move {
-        let mut last_error = None;
-        let mut last_response = None;
-        for transport in transports {
-            match PeerAdminRequest::put(&transport.connection, path, access_key)
-                .with_client(&transport.client)
-                .send_raw(secret_key, Some(body))
-                .await
-            {
-                Ok((status, response))
-                    if matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::GONE)
-                        || status.is_server_error() =>
-                {
-                    last_response = Some((status, response));
-                }
-                Ok(response) => return Ok(response),
-                Err(err) => last_error = Some(err),
-            }
-        }
-
-        if let Some(response) = last_response {
-            return Ok(response);
-        }
-        Err(last_error.unwrap_or_else(|| {
-            S3Error::with_message(
-                S3ErrorCode::InternalError,
-                format!("peer {} endpoint target refresh failed", target.endpoint),
-            )
-        }))
-    })
-}
-
-fn legacy_peer_bucket_names_with_transports<'a>(
-    target: &'a PeerInfo,
-    transports: &'a [PeerTransport],
-    access_key: &'a str,
-    secret_key: &'a str,
-) -> BoxFuture<'a, S3Result<Vec<String>>> {
-    Box::pin(async move {
-        let mut last_error = None;
-        for transport in transports {
-            match PeerAdminRequest::get(
-                &transport.connection,
-                "/rustfs/admin/v3/site-replication/metainfo?buckets=true",
-                access_key,
-            )
-            .with_client(&transport.client)
-            .send_get(secret_key)
-            .await
-            {
-                Ok(body) => return peer_bucket_names_from_metainfo(transport.connection.endpoint(), &body),
-                Err(err) => last_error = Some(err),
-            }
-        }
-
-        Err(last_error.unwrap_or_else(|| {
-            S3Error::with_message(
-                S3ErrorCode::InternalError,
-                format!("list site replication buckets on peer {} failed", target.endpoint),
-            )
-        }))
-    })
-}
-
-fn peer_bucket_names_from_metainfo(endpoint: &str, body: &[u8]) -> S3Result<Vec<String>> {
-    let info: Value = serde_json::from_slice(body).map_err(|err| {
-        S3Error::with_message(
-            S3ErrorCode::InternalError,
-            format!("parse site replication metainfo from {endpoint} failed: {err}"),
-        )
-    })?;
-    let Some(buckets) = info.get("buckets").or_else(|| info.get("Buckets")) else {
-        return Ok(Vec::new());
-    };
-    let buckets = buckets.as_object().ok_or_else(|| {
-        S3Error::with_message(
-            S3ErrorCode::InternalError,
-            format!("site replication metainfo from {endpoint} has invalid buckets"),
-        )
-    })?;
-    Ok(buckets.keys().cloned().collect())
-}
-
-fn refresh_legacy_peer_bucket_targets<'a>(
-    target: &'a PeerInfo,
-    pending: &'a PendingEndpointRefresh,
-    access_key: &'a str,
-    secret_key: &'a str,
-) -> BoxFuture<'a, S3Result<()>> {
-    Box::pin(async move {
-        let transports = endpoint_refresh_route_transports(target, pending).await?;
-        send_endpoint_refresh_admin_request_with_transports(
-            target,
-            &transports,
-            SITE_REPLICATION_PEER_EDIT_PATH,
-            access_key,
-            secret_key,
-            &pending.peer,
-        )
-        .await?;
-
-        let buckets = legacy_peer_bucket_names_with_transports(target, &transports, access_key, secret_key).await?;
-        let mut configure_operation = None;
-        for bucket in &buckets {
-            if let Some(operation) = configure_operation {
-                let path = bootstrap_bucket_op_path(bucket, operation);
-                send_endpoint_refresh_admin_request_with_transports(
-                    target,
-                    &transports,
-                    &path,
-                    access_key,
-                    secret_key,
-                    &serde_json::json!({}),
-                )
-                .await?;
-                continue;
-            }
-
-            let minio_path = bootstrap_bucket_op_path(bucket, "ConfigureReplication");
-            let (status, _) = send_endpoint_refresh_admin_request_raw_with_transports(
-                target,
-                &transports,
-                &minio_path,
-                access_key,
-                secret_key,
-                &serde_json::json!({}),
-            )
-            .await?;
-            if status.is_success() {
-                configure_operation = Some("ConfigureReplication");
-                continue;
-            }
-
-            let rustfs_path = bootstrap_bucket_op_path(bucket, SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION);
-            send_endpoint_refresh_admin_request_with_transports(
-                target,
-                &transports,
-                &rustfs_path,
-                access_key,
-                secret_key,
-                &serde_json::json!({}),
-            )
-            .await?;
-            configure_operation = Some(SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION);
-        }
-
-        Ok(())
-    })
+async fn send_refresh<T: Serialize + Sync>(
+    transport: &PeerTransport,
+    path: &str,
+    access_key: &str,
+    secret_key: &str,
+    body: &T,
+) -> S3Result<(StatusCode, Vec<u8>)> {
+    PeerAdminRequest::put(&transport.connection, path, access_key)
+        .with_client(&transport.client)
+        .send_raw(secret_key, Some(body))
+        .await
 }
 
 fn align_peer_edit_deployment_id(state: &SiteReplicationState, incoming: &mut PeerInfo) {
@@ -4973,30 +4804,21 @@ fn drive_pending_endpoint_refresh<'a>(
                     &(),
                 )
                 .await?;
-                if endpoint_refresh_capability_supported(target, status, &body)? {
-                    let request = EndpointRefreshRequest {
-                        id: pending.id.clone(),
-                        peer: pending.peer.clone(),
-                    };
-                    let body = send_endpoint_refresh_admin_request(
-                        target,
-                        pending,
-                        SITE_REPLICATION_PEER_EDIT_REFRESH_PATH,
-                        &state.service_account_access_key,
-                        &service_account_secret_key,
-                        &request,
-                    )
-                    .await?;
-                    parse_endpoint_refresh_status(target, &body)
-                } else {
-                    refresh_legacy_peer_bucket_targets(
-                        target,
-                        pending,
-                        &state.service_account_access_key,
-                        &service_account_secret_key,
-                    )
-                    .await
-                }
+                require_endpoint_refresh(target, status, &body)?;
+                let request = EndpointRefreshRequest {
+                    id: pending.id.clone(),
+                    peer: pending.peer.clone(),
+                };
+                let body = send_endpoint_refresh_admin_request(
+                    target,
+                    pending,
+                    SITE_REPLICATION_PEER_EDIT_REFRESH_PATH,
+                    &state.service_account_access_key,
+                    &service_account_secret_key,
+                    &request,
+                )
+                .await?;
+                parse_endpoint_refresh_status(target, &body)
             }
             .await;
 
@@ -8027,18 +7849,9 @@ async fn execute_site_add(
                         peer_join_req.defer_initial_sync = defer_initial_sync;
                         peer_join_req.request.svc_acct_parent = site.access_key.clone();
                         let (connection, registered_deployment) = add_management_connection(site, admission.as_deref(), false).await?;
-                        if let Some(deployment_id) = registered_deployment {
-                            admin_endpoint::require_same_deployment(deployment_id, &preflight.deployment_id)?;
-                        }
-                        let pinned_path;
-                        let path = if admission.is_some() {
-                            let expected = registered_deployment.ok_or_else(|| s3_error!(PreconditionFailed))?;
-                            pinned_path = format!("{path}&expectedDeploymentId={expected}");
-                            &pinned_path
-                        } else {
-                            path
-                        };
-                        let body = PeerAdminRequest::put(&connection, path, &site.access_key)
+                        admin_endpoint::require_same_deployment(registered_deployment, &preflight.deployment_id)?;
+                        let pinned_path = format!("{path}&expectedDeploymentId={registered_deployment}");
+                        let body = PeerAdminRequest::put(&connection, &pinned_path, &site.access_key)
                             .send(&site.secret_key, &peer_join_req)
                             .await?;
 
@@ -8051,9 +7864,7 @@ async fn execute_site_add(
                                 format!("parse peer join response from {} failed: {e}", site.endpoint),
                             )
                         })?;
-                        if let Some(deployment_id) = registered_deployment {
-                            admin_endpoint::require_same_deployment(deployment_id, &join_response.peer.deployment_id)?;
-                        }
+                        admin_endpoint::require_same_deployment(registered_deployment, &join_response.peer.deployment_id)?;
                         if let Some(add) = &admission {
                             add.acknowledge(&join_response, defer_initial_sync).await?;
                         }
@@ -9037,7 +8848,6 @@ impl Operation for SiteReplicationEditHandler {
                     )
                 }))
                 .await;
-                let mut legacy_deployment_ids = BTreeSet::new();
                 for (target, probe) in remote_targets.iter().zip(probes) {
                     let (status, body) = probe.map_err(|err| {
                         S3Error::with_message(
@@ -9045,11 +8855,7 @@ impl Operation for SiteReplicationEditHandler {
                             format!("probe endpoint target refresh on peer {} failed: {err}", target.endpoint),
                         )
                     })?;
-                    if endpoint_refresh_capability_supported(target, status, &body)? {
-                        continue;
-                    } else {
-                        legacy_deployment_ids.insert(target.deployment_id.clone());
-                    }
+                    require_endpoint_refresh(target, status, &body)?;
                 }
 
                 let pending_id = pending.id.clone();
@@ -9070,26 +8876,16 @@ impl Operation for SiteReplicationEditHandler {
                 })
                 .await?;
                 let responses = futures::future::join_all(remote_targets.iter().map(|target| async {
-                    if legacy_deployment_ids.contains(&target.deployment_id) {
-                        refresh_legacy_peer_bucket_targets(
-                            target,
-                            &pending,
-                            &current_state.service_account_access_key,
-                            &service_account_secret_key,
-                        )
-                        .await
-                    } else {
-                        let body = send_endpoint_refresh_admin_request(
-                            target,
-                            &pending,
-                            SITE_REPLICATION_PEER_EDIT_REFRESH_PATH,
-                            &current_state.service_account_access_key,
-                            &service_account_secret_key,
-                            &refresh_request,
-                        )
-                        .await?;
-                        parse_endpoint_refresh_status(target, &body)
-                    }
+                    let body = send_endpoint_refresh_admin_request(
+                        target,
+                        &pending,
+                        SITE_REPLICATION_PEER_EDIT_REFRESH_PATH,
+                        &current_state.service_account_access_key,
+                        &service_account_secret_key,
+                        &refresh_request,
+                    )
+                    .await?;
+                    parse_endpoint_refresh_status(target, &body)
                 }))
                 .await;
                 let mut acked_deployment_ids = BTreeSet::new();

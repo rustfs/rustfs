@@ -275,6 +275,18 @@ expression: kms_route_contract()
   },
   {
     "method": "POST",
+    "path": "/rustfs/admin/v5/kms:configure",
+    "action": "kms:Configure",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kms:reconfigure",
+    "action": "kms:Configure",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
     "path": "/rustfs/admin/v5/kms:rekey",
     "action": "kms:Rekey",
     "risk": "High"

@@ -96,8 +96,43 @@ impl DataUsage {
 }
 
 pub(super) async fn read_usage(req: &AdminRequest) -> S3Result<DataUsage> {
+    let (current, view, global) = read_authorized_snapshot(req, false).await?;
+    Ok(DataUsage::from_snapshot(current, view, global))
+}
+
+// The persisted object contains cluster-only details as well as measured
+// bucket rows. List-only callers get the loader's filtered rows and their
+// recalculated totals, never global publication, capacity or peer metadata.
+fn scoped_usage(usage: rustfs_data_usage::DataUsageInfo) -> rustfs_data_usage::DataUsageInfo {
+    rustfs_data_usage::DataUsageInfo {
+        objects_total_count: usage.objects_total_count,
+        versions_total_count: usage.versions_total_count,
+        delete_markers_total_count: usage.delete_markers_total_count,
+        objects_total_size: usage.objects_total_size,
+        buckets_count: usage.buckets_count,
+        buckets_usage: usage.buckets_usage,
+        bucket_sizes: usage.bucket_sizes,
+        usage_snapshot_pending_buckets: usage.usage_snapshot_pending_buckets,
+        usage_snapshot_pending_bucket_count: usage.usage_snapshot_pending_bucket_count,
+        usage_snapshot_admin_projection: true,
+        usage_snapshot_partial: true,
+        ..Default::default()
+    }
+}
+
+async fn read_authorized_snapshot(
+    req: &AdminRequest,
+    detail: bool,
+) -> S3Result<(Option<usize>, Option<AdminUsageSnapshot>, bool)> {
+    let store = object_store_from_envelope(req.envelope());
     let access = usage_snapshot_access(req).await?;
-    let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    let store = store.ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    if detail
+        && (store.id.is_nil()
+            || !object_store_from_envelope(req.envelope()).is_some_and(|active| std::sync::Arc::ptr_eq(&store, &active)))
+    {
+        return Err(s3_error!(ServiceUnavailable));
+    }
     let generation = store.topology_generation();
     tokio::time::timeout(Duration::from_secs(5), async {
         // Only list bucket volumes. Unlike list_bucket, this also reports when
@@ -128,7 +163,7 @@ pub(super) async fn read_usage(req: &AdminRequest) -> S3Result<DataUsage> {
             }
         }
         let current = complete.then_some(names.len());
-        let view = if names.is_empty() {
+        let view = if names.is_empty() && !detail {
             None
         } else {
             Some(
@@ -137,10 +172,13 @@ pub(super) async fn read_usage(req: &AdminRequest) -> S3Result<DataUsage> {
                     .map_err(|_| s3_error!(ServiceUnavailable, "Usage snapshot unavailable"))?,
             )
         };
-        if generation != store.topology_generation() {
+        if generation != store.topology_generation()
+            || (detail
+                && !object_store_from_envelope(req.envelope()).is_some_and(|active| std::sync::Arc::ptr_eq(&store, &active)))
+        {
             return Err(s3_error!(ServiceUnavailable, "Bucket inventory changed"));
         }
-        Ok(DataUsage::from_snapshot(current, view, access.is_global()))
+        Ok((current, view, access.is_global()))
     })
     .await
     .map_err(|_| s3_error!(ServiceUnavailable, "Usage snapshot timed out"))?
@@ -149,6 +187,19 @@ pub(super) async fn read_usage(req: &AdminRequest) -> S3Result<DataUsage> {
 #[async_trait::async_trait]
 impl Operation for GetDataUsageV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if super::cluster_v5::detail::requested(&req)? {
+            let (current, snapshot, global) = read_authorized_snapshot(&req, true).await?;
+            let mut view = snapshot.ok_or_else(|| s3_error!(ServiceUnavailable))?;
+            if !global {
+                view.usage = scoped_usage(view.usage);
+            }
+            if current.is_none() {
+                view.usage.usage_snapshot_complete = false;
+                view.usage.usage_snapshot_partial = true;
+                view.usage.usage_snapshot_converged = Some(false);
+            }
+            return owned_json_response(StatusCode::OK, &view);
+        }
         if req.uri().query().is_some_and(|query| !query.is_empty()) {
             return Err(s3_error!(InvalidArgument, "dataUsage takes no query parameters"));
         }
@@ -192,6 +243,27 @@ mod tests {
             initial_scan_progress: Default::default(),
             unmeasured_buckets: Vec::new(),
         }
+    }
+
+    #[test]
+    fn detail_never_exports_cluster_metadata_to_a_bucket_only_reader() {
+        let mut usage = DataUsageInfo {
+            last_update: Some(UNIX_EPOCH),
+            total_capacity: 1000,
+            objects_total_count: 5,
+            usage_snapshot_converged: Some(true),
+            ..Default::default()
+        };
+        usage.buckets_usage.insert("visible".into(), BucketUsageInfo::default());
+        usage
+            .usage_snapshot_noninitial_buckets
+            .insert("hidden".into(), "secret".into());
+        let scoped = scoped_usage(usage);
+        assert_eq!(scoped.objects_total_count, 5);
+        assert!(scoped.buckets_usage.contains_key("visible"));
+        assert!(scoped.last_update.is_none() && scoped.usage_snapshot_converged.is_none());
+        assert_eq!(scoped.total_capacity, 0);
+        assert!(!serde_json::to_string(&scoped).unwrap().contains("hidden"));
     }
 
     #[test]

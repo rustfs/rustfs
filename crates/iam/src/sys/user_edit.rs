@@ -4,11 +4,14 @@
 //! Conditional mutations of local IAM users only. No endpoint may
 //! turn a stale edit into an upsert or a best-effort cascade.
 
-mod access;
+pub(super) mod access;
+mod refresh;
 pub use access::{PreparedUserAccess, UserAccessRecord};
 
 use super::{Credentials, Error, IamSys, OffsetDateTime, Result, SITE_REPLICATOR_SERVICE_ACCOUNT, UserIdentity};
 use crate::cache::MutationLockState;
+use crate::storage_api::object_store::WriteCommitGuard;
+use crate::store::Store;
 use crate::store::object::{ObjectStore, initial_access::Activation, user_edit::UserEdit, validate_iam_record_name};
 use rustfs_madmin::AccountStatus;
 use rustfs_policy::auth::{ACCOUNT_OFF, ACCOUNT_ON, contains_reserved_chars, is_access_key_valid, is_secret_key_valid};
@@ -80,6 +83,9 @@ impl IamSys<ObjectStore> {
             return Err(Error::UserInUse);
         }
         drop(state);
+        if self.store.api.distributed() {
+            self.store.api.ensure_no_references(name).await?;
+        }
         self.store.api.ensure_user_unbound(name).await
     }
 
@@ -131,7 +137,9 @@ impl IamSys<ObjectStore> {
             return Err(Error::AccessKeyAlreadyExists);
         }
         drop(state);
-        self.store.api.ensure_no_derived_user(name).await?;
+        if !self.store.api.distributed() {
+            self.store.api.ensure_no_derived_user(name).await?;
+        }
         let edit = self.store.api.lock_user(name).await?;
         match edit.current(name).await {
             Err(Error::NoSuchUser(_)) => {}
@@ -183,6 +191,32 @@ impl IamSys<ObjectStore> {
         secret_key: String,
         matches: impl FnOnce([u8; 16]) -> bool + Send,
     ) -> Result<Option<usize>> {
+        let mut changed = false;
+        self.reset_user_secret_with_revision(name, secret_key, matches, None, &mut changed)
+            .await
+            .map(|(count, _)| count)
+    }
+
+    /// Rotate a password and return the generation read back before releasing
+    /// the identity lock. A shared deployment must supply its site lease.
+    /// The caller must revoke existing sessions when the password changed,
+    /// even if the read-back or a subsequent lease check failed.
+    ///
+    /// # Errors
+    /// In addition to the ordinary reset preconditions, fails on a lost lease
+    /// or unconfirmed write. A readback failure does not undo the rotation.
+    pub async fn reset_user_secret_with_revision(
+        &self,
+        name: &str,
+        secret_key: String,
+        matches: impl FnOnce([u8; 16]) -> bool + Send,
+        site: Option<&WriteCommitGuard>,
+        changed: &mut bool,
+    ) -> Result<(Option<usize>, [u8; 16])> {
+        *changed = false;
+        if self.store.api.distributed() && site.is_none() {
+            return Err(Error::IAMActionNotAllowed);
+        }
         validate_target(name)?;
         if !is_access_key_valid(name) || !is_secret_key_valid(&secret_key) {
             return Err(Error::InvalidArgument);
@@ -197,10 +231,40 @@ impl IamSys<ObjectStore> {
         current.credentials.secret_key = secret_key;
         current.sts_generation = Some(rand::random());
         current.update_at = Some(OffsetDateTime::now_utc());
-        edit.save(&current, false).await?;
+        if let Some(guard) = site {
+            if guard.lock_lost_signal().is_none() {
+                return Err(Error::other("missing site fence"));
+            }
+            edit.save_with_assignments(&current, false, &[guard]).await?;
+        } else {
+            edit.save(&current, false).await?;
+        }
+        *changed = true;
         cache.add_or_update_user(name, &current, OffsetDateTime::now_utc());
-        drop(edit);
-        Ok(self.revoke_sts_sessions_for_parent(name).await.ok())
+        let confirmation = edit.current(name).await;
+        let count = if let Some(site) = site {
+            // An issuing peer may never have notified us. Keep the parent
+            // locked until its old generation's durable children are retired.
+            let count = self
+                .store
+                .api
+                .remove_children(name, crate::store::UserType::Sts, &edit, Some(site))
+                .await
+                .ok();
+            edit.ensure_live()?;
+            count
+        } else {
+            drop(edit);
+            self.revoke_sts_sessions_for_parent(name).await.ok()
+        };
+        let (published, next) = confirmation?;
+        if next == revision
+            || published.sts_generation != current.sts_generation
+            || site.is_some_and(WriteCommitGuard::is_lock_lost)
+        {
+            return Err(Error::other("unconfirmed password rotation"));
+        }
+        Ok((count, next))
     }
 
     /// Read the status and generation from one identity object. Missing
@@ -302,6 +366,21 @@ impl PreparedUserCreation<'_> {
     /// # Errors
     /// Fails if creation lost its lock, collided, failed to persist or cannot be confirmed.
     pub async fn commit(self) -> Result<[u8; 16]> {
+        self.commit_inner(None).await
+    }
+
+    /// Create one unbound regular user under the site state lease.
+    ///
+    /// # Errors
+    /// Rejects initial assignments, a lost fence, or unconfirmed storage.
+    pub async fn commit_fenced(self, site: &WriteCommitGuard) -> Result<[u8; 16]> {
+        if self.access.is_some() || site.lock_lost_signal().is_none() {
+            return Err(Error::IAMActionNotAllowed);
+        }
+        self.commit_inner(Some(site)).await
+    }
+
+    async fn commit_inner(self, site: Option<&WriteCommitGuard>) -> Result<[u8; 16]> {
         if let Some(plan) = self.access {
             let store = &self.iam.store;
             let _reload = store.cache.pause_reload().await;
@@ -338,13 +417,14 @@ impl PreparedUserCreation<'_> {
             *recovery = None;
             return revision.ok_or_else(|| write.err().unwrap_or_else(|| Error::other("unconfirmed user activation")));
         }
-        self.edit.save(&self.identity, true).await?;
+        self.edit.save_with_assignments(&self.identity, true, site.as_slice()).await?;
         self.iam
             .store
             .cache
             .add_or_update_user(self.name, &self.identity, OffsetDateTime::now_utc());
         let (published, revision) = self.edit.current(self.name).await?;
-        if published.sts_generation != self.identity.sts_generation {
+        self.edit.ensure_live()?;
+        if published.sts_generation != self.identity.sts_generation || site.is_some_and(WriteCommitGuard::is_lock_lost) {
             return Err(Error::other("unconfirmed user creation"));
         }
         Ok(revision)
@@ -365,20 +445,42 @@ impl PreparedUserChange<'_> {
     ///
     /// # Errors
     /// Returns the same errors as `commit`. A failed readback does not undo a write.
-    pub async fn commit_tracked(mut self, changed: &mut bool) -> Result<Option<[u8; 16]>> {
+    pub async fn commit_tracked(self, changed: &mut bool) -> Result<Option<[u8; 16]>> {
+        self.commit_inner(changed, None).await
+    }
+
+    /// Delete the verified, unbound identity with an extra site state fence.
+    ///
+    /// # Errors
+    /// Rejects status changes, loss of ownership or an unconfirmed deletion.
+    pub async fn commit_fenced(self, changed: &mut bool, site: &WriteCommitGuard) -> Result<Option<[u8; 16]>> {
+        *changed = false;
+        if !matches!(self.change, UserChange::Delete) {
+            return Err(Error::IAMActionNotAllowed);
+        }
+        self.commit_inner(changed, Some(site)).await
+    }
+
+    async fn commit_inner(mut self, changed: &mut bool, site: Option<&WriteCommitGuard>) -> Result<Option<[u8; 16]>> {
         *changed = false;
         let cache = &self.iam.store.cache;
         let status = match self.change {
             UserChange::Status(AccountStatus::Enabled) => ACCOUNT_ON,
             UserChange::Status(AccountStatus::Disabled) => ACCOUNT_OFF,
             UserChange::Delete => {
-                self.edit.delete().await?;
+                self.edit.delete(site).await?;
                 *changed = true;
                 cache.with_write_lock(|snapshot| {
                     let now = OffsetDateTime::now_utc();
                     snapshot.delete_user_policy(self.name, now);
                     snapshot.delete_user(self.name, now);
                 });
+                if let Some(site) = site
+                    && (!matches!(self.edit.current(self.name).await, Err(Error::NoSuchUser(_))) || site.is_lock_lost())
+                {
+                    return Err(Error::other("unconfirmed user deletion"));
+                }
+                self.edit.ensure_live()?;
                 return Ok(None);
             }
         };

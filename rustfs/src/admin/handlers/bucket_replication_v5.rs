@@ -471,6 +471,14 @@ fn target_at(row: &BucketMetadata, target: &BucketTarget, updated: OffsetDateTim
         })),
         "options": without_nulls(json!({
             "replicationSync": target.replication_sync,
+            "skipTlsVerify": target.skip_tls_verify,
+            "hasCaCert": !target.ca_cert_pem.is_empty(),
+            "hasCredentials": target.credentials.is_some(),
+            "healthCheckDuration": target.health_check_duration.as_nanos().to_string(),
+            "storageClass": target.storage_class,
+            "bandwidthLimit": target.bandwidth_limit,
+            "disableProxy": target.disable_proxy,
+            "path": target.path,
             "adminEndpoint": target.replica_repair_endpoint.as_ref().and_then(|endpoint| endpoint.deployment_id.map(|_| &endpoint.origin)),
         })),
         "state": "UNKNOWN",
@@ -1076,7 +1084,15 @@ mod tests {
             }),
             ..Default::default()
         };
+        item.health_check_duration = std::time::Duration::from_nanos(9_007_199_254_740_993);
+        item.storage_class = "STANDARD".to_owned();
+        item.bandwidth_limit = 1024;
+        item.disable_proxy = true;
         let projection = target(&row, &item);
+        assert_eq!(projection["options"]["healthCheckDuration"], "9007199254740993");
+        assert_eq!(projection["options"]["storageClass"], "STANDARD");
+        assert_eq!(projection["options"]["bandwidthLimit"], 1024);
+        assert_eq!(projection["options"]["disableProxy"], true);
         assert_eq!(projection["source"]["endpoint"], "https://remote.test:9000");
         assert!(!projection.to_string().contains("redacted"));
         item.endpoint = "https://user:redacted@remote.test".to_owned();

@@ -60,6 +60,24 @@ fn service_control_inputs_are_disjoint_and_never_treat_a_null_key_as_a_full_clea
 }
 
 #[test]
+fn forced_start_requires_a_revision_request_id_and_a_running_service() {
+    let snapshot = publication_fixture();
+    let revision = etag(snapshot.revision);
+    let id = Uuid::new_v4();
+    let start = parse(Start, json!({"force":true,"etag":revision,"requestId":id})).expect("guarded restart");
+    assert!(Start.preflight(&start, &snapshot).is_err());
+    assert!(parse(Start, json!({"force":true,"requestId":id})).is_err());
+    assert!(parse(Start, json!({"force":true,"etag":revision})).is_err());
+    assert!(parse(Start, json!({"force":null})).is_err());
+    assert!(parse(Start, json!({"force":false})).is_ok());
+    for method in [Stop, Reload, ClearCache] {
+        assert!(parse(method, json!({"force":true,"etag":revision,"requestId":id})).is_err());
+    }
+    let old = parse(Start, json!({"requestId":id})).expect("original start");
+    assert!(serde_json::to_value(old).unwrap().get("force").is_none());
+}
+
+#[test]
 fn reload_operation_reconstructs_exact_request_and_never_returns_config_or_provider_errors() {
     let snapshot = publication_fixture();
     let input = parse(Reload, json!({"etag":etag(snapshot.revision)})).expect("reload");

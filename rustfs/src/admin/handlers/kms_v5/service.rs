@@ -40,6 +40,8 @@ pub(in crate::admin::handlers) enum KmsServiceV5Handler {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Input {
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    force: Option<bool>,
     #[serde(default, deserialize_with = "present_value")]
     etag: Option<String>,
     #[serde(default, deserialize_with = "present_value")]
@@ -59,7 +61,10 @@ fn unavailable() -> S3Error {
 impl Input {
     fn validate(&mut self, method: KmsServiceV5Handler) -> S3Result<()> {
         use KmsServiceV5Handler::*;
-        if matches!(method, Stop | Reload) != self.etag.is_some()
+        let restart = self.force == Some(true);
+        if self.force.is_some() && method != Start
+            || restart && self.request_id.is_none()
+            || (matches!(method, Stop | Reload) || restart) != self.etag.is_some()
             || self.key.as_deref().is_some_and(|id| method != ClearCache || !valid_id(id))
         {
             return Err(invalid());
@@ -91,6 +96,7 @@ impl Input {
             return Err(invalid());
         }
         let mut input = Self {
+            force: None,
             etag: Some(format!("\"{digest}\"")),
             key: None,
             request_id: Some(id.to_owned()),
@@ -138,6 +144,9 @@ impl KmsServiceV5Handler {
             return Err(etag_mismatch());
         }
         let ready = match self {
+            Self::Start if input.force == Some(true) => {
+                snapshot.status == KmsServiceStatus::Running && snapshot.service.is_some()
+            }
             Self::Start => snapshot.backend.is_some() && snapshot.service.is_none(),
             Self::Stop | Self::ClearCache => snapshot.status == KmsServiceStatus::Running && snapshot.service.is_some(),
             Self::Reload => true,
@@ -172,6 +181,7 @@ impl KmsServiceV5Handler {
             Admission::Fresh(permit) => permit,
         };
         let result = match self {
+            Self::Start if input.force == Some(true) => guard.restart().await,
             Self::Start => guard.start().await,
             Self::Stop => guard.stop().await,
             Self::Reload => reload(&mut guard, &service, &snapshot, store).await,

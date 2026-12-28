@@ -15,6 +15,7 @@
 pub(crate) mod initial_access;
 pub(crate) mod policy_binding;
 pub(crate) mod policy_edit;
+pub(crate) mod references;
 pub(crate) mod service_edit;
 pub(crate) mod user_edit;
 
@@ -349,11 +350,17 @@ impl ObjectGroupEdit {
         }
         Ok(opts)
     }
-}
 
-#[async_trait::async_trait]
-impl GroupEdit for ObjectGroupEdit {
-    async fn save(&self, group: &GroupInfo) -> Result<()> {
+    async fn save_referenced(&self, group: &GroupInfo, cache: Option<&Cache>) -> Result<()> {
+        let parents = if references::distributed(&self.api) {
+            self.lock_changed_members(group, cache).await?
+        } else {
+            Vec::new()
+        };
+        self.save_with_parents(group, &parents).await
+    }
+
+    async fn save_with_parents(&self, group: &GroupInfo, parents: &[WriteCommitGuard]) -> Result<()> {
         let data = ObjectStore::prepare_data_for_storage(&serde_json::to_vec(group)?)?;
         let mut opts = self.fenced(IamObjectOptions {
             max_parity: true,
@@ -367,12 +374,26 @@ impl GroupEdit for ObjectGroupEdit {
         if let GroupWriteMode::Conditional(target) = &self.mode {
             opts.add_write_commit_guard(target);
         }
+        for guard in parents {
+            references::fence(&mut opts, guard)?;
+        }
         match save_iam_config_with_opts(self.api.clone(), &self.path, data, &opts).await {
             Err(IamStorageError::PreconditionFailed) if matches!(self.mode, GroupWriteMode::CreateOnly) => {
                 Err(Error::GroupAlreadyExists)
             }
             result => result.map_err(Error::from),
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl GroupEdit for ObjectGroupEdit {
+    async fn save(&self, group: &GroupInfo) -> Result<()> {
+        self.save_referenced(group, None).await
+    }
+
+    async fn save_with_cache(&self, group: &GroupInfo, cache: &Cache) -> Result<()> {
+        self.save_referenced(group, Some(cache)).await
     }
 
     async fn delete_empty(&self) -> Result<()> {
@@ -1000,11 +1021,19 @@ impl ObjectStore {
                 ..Default::default()
             },
         };
-        let opts = IamObjectOptions {
+        let mut opts = IamObjectOptions {
             max_parity: true,
             http_preconditions: Some(conditions),
             ..Default::default()
         };
+        if revision.is_none() && self.distributed() {
+            // A legacy create must serialize with an STS or service-account
+            // writer reserving this key and with removal of the previous user.
+            let edit = self.lock_user(name).await?;
+            self.ensure_no_references(name).await?;
+            self.ensure_user_unbound(name).await?;
+            opts.add_write_commit_guard(&edit.guard);
+        }
         let data = Self::prepare_data_for_storage(&serde_json::to_vec(record)?)?;
         save_iam_config_with_opts(self.api(), &path, data, &opts).await?;
         Ok(())
@@ -1348,6 +1377,10 @@ impl Store for ObjectStore {
     fn has_watcher(&self) -> bool {
         false
     }
+
+    fn distributed(&self) -> bool {
+        references::distributed(&self.api())
+    }
     async fn load_iam_config<Item: DeserializeOwned>(&self, path: impl AsRef<str> + Send) -> Result<Item> {
         self.load_iam_config_with(path, LoadMode::Locked).await
     }
@@ -1406,6 +1439,21 @@ impl Store for ObjectStore {
         Ok(())
     }
 
+    async fn save_derived_identity(
+        &self,
+        name: &str,
+        kind: UserType,
+        identity: UserIdentity,
+        cache: &Cache,
+        previous: Option<&UserIdentity>,
+    ) -> Result<()> {
+        if !self.distributed() {
+            return self.save_user_identity(name, kind, identity, None).await;
+        }
+        self.save_derived_reference(name, kind, &identity, Some(cache), previous)
+            .await
+    }
+
     async fn save_user_identity(
         &self,
         name: &str,
@@ -1420,6 +1468,9 @@ impl Store for ObjectStore {
             let mut identity = user_identity;
             self.upsert_regular_user(name, &mut identity, true).await?;
             return Ok(());
+        }
+        if self.distributed() {
+            return self.save_derived_reference(name, user_type, &user_identity, None, None).await;
         }
         // Pre-check storage health
         self.check_storage_readiness().await?;
@@ -1485,6 +1536,10 @@ impl Store for ObjectStore {
             return Err(Error::IAMActionNotAllowed);
         }
         Ok((epoch, revision))
+    }
+
+    async fn delete_shared_user(&self, name: &str, observed: Option<&UserIdentity>) -> Result<()> {
+        self.delete_referenced_user(name, observed).await
     }
 
     async fn delete_user_identity(&self, name: &str, user_type: UserType) -> Result<()> {
@@ -1582,6 +1637,9 @@ impl Store for ObjectStore {
     }
 
     async fn save_group_info(&self, name: &str, item: GroupInfo) -> Result<()> {
+        if self.distributed() {
+            return self.begin_group_edit(name).await?.0.save(&item).await;
+        }
         self.save_iam_config(item, get_group_info_path(name)).await
     }
     async fn delete_group_info(&self, name: &str) -> Result<()> {
@@ -1629,6 +1687,12 @@ impl Store for ObjectStore {
         self.save_iam_config(policy_doc, path).await
     }
     async fn delete_policy_doc(&self, name: &str) -> Result<()> {
+        if self.distributed() {
+            let edit = self.lock_policy(name).await?;
+            edit.current().await?;
+            self.ensure_policy_unbound(name).await?;
+            return edit.delete().await;
+        }
         let path = get_policy_doc_path(name)?;
         self.delete_iam_config(path).await.map_err(|err| {
             if is_err_config_not_found(&err) {
@@ -1672,6 +1736,13 @@ impl Store for ObjectStore {
         Ok(())
     }
 
+    async fn publish_mapping(&self, name: &str, kind: UserType, group: bool, mapping: MappedPolicy, cache: &Cache) -> Result<()> {
+        if self.distributed() {
+            return self.save_mapping_reference(name, kind, group, &mapping, Some(cache)).await;
+        }
+        self.save_mapped_policy(name, kind, group, mapping, None).await
+    }
+
     async fn save_mapped_policy(
         &self,
         name: &str,
@@ -1680,6 +1751,11 @@ impl Store for ObjectStore {
         mapped_policy: MappedPolicy,
         _ttl: Option<usize>,
     ) -> Result<()> {
+        if self.distributed() {
+            return self
+                .save_mapping_reference(name, user_type, is_group, &mapped_policy, None)
+                .await;
+        }
         self.save_iam_config(mapped_policy, get_mapped_policy_path(name, user_type, is_group))
             .await
     }
@@ -2044,6 +2120,8 @@ tokio::task_local! {
 
 #[cfg(test)]
 mod tests {
+    mod peer_revision;
+
     use super::{DecryptSource, LoadMode, ObjectStore, map_delete_user_identity_error};
     use crate::error::Error;
     use crate::keyring;

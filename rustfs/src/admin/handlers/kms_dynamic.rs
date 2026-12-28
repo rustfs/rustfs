@@ -328,6 +328,16 @@ fn normalize_configure_request_secrets(
     validate_vault_local_file_access(&request.to_kms_config(), existing_config, true)
 }
 
+/// Apply exactly the same credential inheritance and path restrictions as the
+/// existing dynamic service. Never forward provider errors to the caller.
+pub(super) fn prepare_configuration(mut request: ConfigureKmsRequest, existing: Option<&KmsConfig>) -> S3Result<KmsConfig> {
+    normalize_configure_request_secrets(&mut request, existing).map_err(|_| s3_error!(InvalidArgument))?;
+    ensure_kms_request_persistable(&request).map_err(|_| s3_error!(PreconditionFailed))?;
+    let config = request.to_kms_config();
+    config.validate().map_err(|_| s3_error!(InvalidArgument))?;
+    Ok(config)
+}
+
 fn ensure_kms_config_persistable(config: &KmsConfig) -> Result<(), String> {
     if matches!(&config.backend_config, rustfs_kms::BackendConfig::Static(_)) {
         return Err(STATIC_KMS_LOCAL_CONFIG_REQUIRED.to_string());

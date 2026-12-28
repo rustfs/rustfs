@@ -20,6 +20,8 @@ pub mod compat_manifest;
 #[allow(unsafe_code)]
 mod generated;
 pub mod heal_control;
+mod iam_cache;
+pub use iam_cache::{IamCacheRevision, canonical_iam_cache_response_body};
 mod runtime_sources;
 
 use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioIo};

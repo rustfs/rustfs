@@ -17,6 +17,7 @@ use serde::Serialize;
 
 const BODY_LIMIT: usize = 16 * 1024;
 
+pub(in crate::admin::handlers) struct CreateIntegrityJobFromManifestV5Handler;
 pub(in crate::admin::handlers) struct CreateIntegrityJobV5Handler;
 pub(in crate::admin::handlers) struct PauseIntegrityJobV5Handler;
 pub(in crate::admin::handlers) struct ResumeIntegrityJobV5Handler;
@@ -98,6 +99,27 @@ async fn authorize(req: &AdminRequest, bucket: &str) -> S3Result<[u8; 32]> {
     )
     .await?;
     Ok(credential_digest(&credential))
+}
+
+#[async_trait::async_trait]
+impl Operation for CreateIntegrityJobFromManifestV5Handler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidBucketName))?;
+        let caller = authorize(&req, bucket).await?;
+        let app = app_context_from_envelope(req.envelope()).ok_or_else(unavailable)?;
+        let store = app.object_store();
+        let deployment = store.id;
+        recovery_identity::check(req.headers(), req.uri().query(), deployment)?;
+        let request: service::JobRequest = read_limited_json_body(&mut req, 128 * 1024).await?;
+        if authorize(&req, bucket).await? != caller {
+            return Err(s3_error!(AccessDenied));
+        }
+        recovery_identity::require_active(&req, &app)?;
+        // The manifest names exact versions. Never substitute a prefix-based audit.
+        let job = service::create_job(store, bucket, request).await.map_err(map_error)?;
+        let detail = job_detail(deployment, bucket, job.id, &job)?;
+        owned_json_response(StatusCode::CREATED, &detail).map(|response| recovery_identity::attach(response, deployment))
+    }
 }
 
 #[async_trait::async_trait]

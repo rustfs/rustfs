@@ -19,7 +19,7 @@ use futures::future::BoxFuture;
 use rustfs_s3_types::s3_error;
 use std::any::Any;
 
-pub const SITE_REPLICATION_PEER_EDIT_PATH: &str = "/rustfs/admin/v3/site-replication/peer/edit";
+pub const SITE_REPLICATION_PEER_EDIT_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/edit";
 
 /// Peer-edit fencing token, carried as query parameters so a peer that predates
 /// the fence simply ignores them (unknown query keys are dropped) and keeps the

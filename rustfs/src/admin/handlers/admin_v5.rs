@@ -4,6 +4,10 @@
 //! Admin v5 operations. Legacy clients retain their own wire formats.
 
 use super::artifact_v5::inspection::CreateInspectionArchiveV5Handler;
+use super::config_admin::directives_v5::GetConfigurationDirectivesHandler;
+use super::config_admin::directives_v5::UpdateConfigurationDirectivesHandler;
+use super::delete_residue_v5::InspectDeleteResidueV5Handler;
+use super::integrity_v5::CreateIntegrityJobFromManifestV5Handler;
 use super::{
     access_keys_v5::{GetAccessKeyV5Handler, ListAccessKeysV5Handler, SearchAccessKeysV5Handler},
     account::{ChangeOwnPasswordHandler, GetAccountAdminStatusV5Handler, GetAccountMfaV5Handler, GetAccountV5Handler},
@@ -84,8 +88,8 @@ use super::{
     kms_backup::v5::KmsBackupV5Handler,
     kms_v5::{
         CreateKmsKeyV5Handler, GetKmsBackupStatusV5Handler, GetKmsConfigV5Handler, GetKmsKeyV5Handler, GetKmsStatusV5Handler,
-        GetKmsV5Handler, KeyLifecycleV5Handler, KmsMetadataV5Handler, KmsServiceV5Handler, ListKmsKeysV5Handler,
-        OneShotKmsV5Handler, RekeyKmsV5Handler, RotateKmsKeyV5Handler, UpdateKmsConfigV5Handler,
+        GetKmsV5Handler, KeyLifecycleV5Handler, KmsConfigurationV5Handler, KmsMetadataV5Handler, KmsServiceV5Handler,
+        ListKmsKeysV5Handler, OneShotKmsV5Handler, RekeyKmsV5Handler, RotateKmsKeyV5Handler, UpdateKmsConfigV5Handler,
     },
     kv_overview::GetKvOverviewV5Handler,
     kv_verify_v5::VerifyKvEntryReadV5Handler,
@@ -149,9 +153,9 @@ use super::{
     site_replication::member_v5::UpdateReplicationSiteV5Handler,
     site_replication::rotation_v5::RotateSiteServiceAccountV5Handler,
     site_replication::{
-        EditSiteReplicationStateV5Handler, GetSiteRemovalCapabilitiesV5Handler, GetSiteRepairStatusV5Handler,
-        GetSiteReplicationMetadataV5Handler, GetSiteReplicationStatusV5Handler, GetSiteReplicationV5Handler,
-        TestSiteNetworkV5Handler, UpdateSiteReplicationV5Handler,
+        EditSiteReplicationStateV5Handler, GetSiteAdminEndpointHandler, GetSiteRemovalCapabilitiesV5Handler,
+        GetSiteRepairStatusV5Handler, GetSiteReplicationMetadataV5Handler, GetSiteReplicationStatusV5Handler,
+        GetSiteReplicationV5Handler, SiteAdminEndpointHandler, TestSiteNetworkV5Handler, UpdateSiteReplicationV5Handler,
     },
     site_replication::{
         add_v5::AddReplicationSitesV5Handler, removal_v5::RemoveReplicationSitesV5Handler,
@@ -315,6 +319,16 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     )?;
     router.insert(
         Method::GET,
+        "/rustfs/admin/v5/siteReplication/adminEndpoint",
+        AdminOperation(&GetSiteAdminEndpointHandler),
+    )?;
+    router.insert(
+        Method::PUT,
+        "/rustfs/admin/v5/siteReplication/adminEndpoint",
+        AdminOperation(&SiteAdminEndpointHandler),
+    )?;
+    router.insert(
+        Method::GET,
         "/rustfs/admin/v5/siteReplication/metadata",
         AdminOperation(&GetSiteReplicationMetadataV5Handler),
     )?;
@@ -337,6 +351,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::POST,
         "/rustfs/admin/v5/buckets:migrateQuotaProtocol",
         AdminOperation(&MigrateQuotaProtocolV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs:createFromManifest",
+        AdminOperation(&CreateIntegrityJobFromManifestV5Handler),
     )?;
     router.insert(
         Method::POST,
@@ -736,6 +755,11 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     )?;
     router.insert(
         Method::GET,
+        "/rustfs/admin/v5/oidcRuntime",
+        AdminOperation(&super::oidc::GetOidcConfigHandler {}),
+    )?;
+    router.insert(
+        Method::GET,
         "/rustfs/admin/v5/identityProviders",
         AdminOperation(&ListIdentityProvidersV5Handler),
     )?;
@@ -845,6 +869,21 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::POST,
         "/rustfs/admin/v5/policyBindings:replace",
         AdminOperation(&ReplacePolicyBindingsV5Handler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/configuration/directives",
+        AdminOperation(&GetConfigurationDirectivesHandler),
+    )?;
+    router.insert(
+        Method::PUT,
+        "/rustfs/admin/v5/configuration/directives",
+        AdminOperation(&UpdateConfigurationDirectivesHandler),
+    )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/deleteResidueInspection",
+        AdminOperation(&InspectDeleteResidueV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/configuration", AdminOperation(&GetConfigurationV5Handler))?;
     router.insert(
@@ -1170,6 +1209,16 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/rebalance", AdminOperation(&PoolRead::GetRebalance))?;
     router.insert(Method::GET, "/rustfs/admin/v5/kms", AdminOperation(&GetKmsV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kms:configure",
+        AdminOperation(&KmsConfigurationV5Handler::Configure),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kms:reconfigure",
+        AdminOperation(&KmsConfigurationV5Handler::Reconfigure),
+    )?;
     router.insert(Method::POST, "/rustfs/admin/v5/kms:start", AdminOperation(&KmsServiceV5Handler::Start))?;
     router.insert(Method::POST, "/rustfs/admin/v5/kms:stop", AdminOperation(&KmsServiceV5Handler::Stop))?;
     router.insert(Method::POST, "/rustfs/admin/v5/kms:reload", AdminOperation(&KmsServiceV5Handler::Reload))?;
@@ -1617,6 +1666,15 @@ fn upload_state_changed_body() -> Bytes {
 
 pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResponse, StatusCode> {
     let status = error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status == StatusCode::NOT_FOUND && error.code().as_str() == "SiteAdminEndpointNotFound" {
+        let body = error_details(
+            status,
+            "NOT_FOUND",
+            "SITE_ADMIN_ENDPOINT_NOT_FOUND",
+            "No management endpoint is registered for this site.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::PRECONDITION_FAILED && error.code().as_str() == "UserInUse" {
         let body = error_details(
             status,
@@ -1712,6 +1770,15 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
     }
     if status == StatusCode::CONFLICT && error.code().as_str() == "TierInUse" {
         let body = error_details(status, "FAILED_PRECONDITION", "TIER_IN_USE", "The tier is still in use.");
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
+    if status == StatusCode::CONFLICT && error.code().as_str() == "DecommissionNotPoolLeader" {
+        let body = error_details(
+            status,
+            "ABORTED",
+            "DECOMMISSION_NOT_POOL_LEADER",
+            "Submit this operation to the management listener of the pool's first node.",
+        );
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
     if status == StatusCode::CONFLICT && error.code().as_str() == "TierMutationCancelled" {
@@ -1866,6 +1933,12 @@ pub(super) fn valid_etag(etag: &str) -> bool {
         .is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
+pub(super) fn decommission_not_pool_leader() -> S3Error {
+    let mut error = S3Error::new(S3ErrorCode::Custom("DecommissionNotPoolLeader".into()));
+    error.set_status_code(StatusCode::CONFLICT);
+    error
+}
+
 pub(super) fn etag_mismatch() -> S3Error {
     let mut error = S3Error::new(S3ErrorCode::Custom("EtagMismatch".into()));
     error.set_status_code(StatusCode::CONFLICT);
@@ -1879,8 +1952,12 @@ pub(super) fn single_node_deployment(store: &ECStore) -> bool {
 }
 
 pub(super) fn can_write_local_settings(store: &ECStore) -> bool {
+    single_node_deployment(store) && supports_revisioned_writes(store)
+}
+
+pub(super) fn supports_revisioned_writes(store: &ECStore) -> bool {
     !store.id.is_nil()
-        && single_node_deployment(store)
+        && store.instance_endpoint_snapshot().is_some()
         && store
             .weak_instance_ctx()
             .upgrade()
@@ -1959,6 +2036,7 @@ fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetAccessKey",
         "SearchAccessKeys",
         "GetTemporaryAccount",
+        "GetOidcRuntime",
         "ListIdentityProviders",
         "GetIdentityProvider",
         "CreateIdentityProvider",
@@ -1989,6 +2067,8 @@ fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
         "ReplacePolicyBindings",
         "GetConfiguration",
         "UpdateConfiguration",
+        "GetConfigurationDirectives",
+        "UpdateConfigurationDirectives",
         "RestoreConfigRevision",
         "PurgeConfigRevisions",
         "GetConfigSection",
@@ -2062,11 +2142,14 @@ fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
         "ListDeleteResidues",
         "GetDeleteResidue",
         "DiscardDeleteResidue",
+        "InspectDeleteResidue",
         "ListLogEntries",
         "ListTraceEntries",
         "ListMetricSamples",
         "GetRebalance",
         "GetKms",
+        "ConfigureKms",
+        "ReconfigureKms",
         "StartKms",
         "StopKms",
         "ReloadKms",
@@ -2172,12 +2255,15 @@ fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
         "GetIntegrityReadiness",
         "GetBucketIntegrityInventory",
         "GetIntegrityJob",
+        "GetSiteAdminEndpoint",
+        "RegisterSiteAdminEndpoint",
         "GetSiteReplicationMetadata",
         "GetSiteRepairStatus",
         "GetSiteRemovalCapabilities",
         "CheckBucketQuota",
         "MigrateQuotaProtocol",
         "CreateIntegrityJob",
+        "CreateIntegrityJobFromManifest",
         "PauseIntegrityJob",
         "ResumeIntegrityJob",
         "CancelIntegrityJob",
@@ -2347,7 +2433,15 @@ fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
                     .any(|method| matches!(method.as_str(), "GetProfilingStatus" | "StopProfile"))
         })
         .filter(|name| *name != "CreateHealJob" || !disabled.iter().any(|method| method == "GetHealJob"))
-        .filter(|name| *name != "UpdateKmsConfig" || !disabled.iter().any(|method| method == "GetKmsConfig"))
+        .filter(|name| {
+            *name != "UpdateConfigurationDirectives" || !disabled.iter().any(|method| method == "GetConfigurationDirectives")
+        })
+        .filter(|name| *name != "CreateIntegrityJobFromManifest" || !disabled.iter().any(|method| method == "GetIntegrityJob"))
+        .filter(|name| *name != "RegisterSiteAdminEndpoint" || !disabled.iter().any(|method| method == "GetSiteAdminEndpoint"))
+        .filter(|name| {
+            !matches!(*name, "ConfigureKms" | "ReconfigureKms" | "UpdateKmsConfig")
+                || !disabled.iter().any(|method| method == "GetKmsConfig")
+        })
         .filter(|name| {
             !(is_conditional_kms_key_write(name) || matches!(*name, "RotateKmsKey" | "DestroyKmsKey"))
                 || !disabled.iter().any(|method| method == "GetKmsKey")
@@ -2364,6 +2458,7 @@ fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
             !matches!(*name, "UpdateNotificationTarget" | "DeleteNotificationTarget")
                 || !disabled.iter().any(|method| method == "ListNotificationTargets")
         })
+        .filter(|name| !matches!(*name, "CreateTier" | "UpdateTier") || !disabled.iter().any(|method| method == "ListTiers"))
         .filter(|name| !configuration::dependency_disabled(name, disabled))
         .filter(|name| {
             !matches!(*name, "UpdateConfigSection" | "ResetConfigSection")
@@ -2446,9 +2541,32 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
             matches!(
                 *method,
                 "GetApiCapabilities"
+                    | "BeginMfaChallenge"
+                    | "GetAccount"
+                    | "GetAccountAdminStatus"
+                    | "CheckAccountPermissions"
                     | "ListPools"
                     | "GetPool"
+                    | "ListDecommissions"
+                    | "CreateDecommission"
+                    | "CancelDecommission"
+                    | "ClearDecommission"
+                    | "ListUsers"
+                    | "GetUser"
+                    | "ListPolicies"
+                    | "GetPolicy"
+                    | "GetGroup"
+                    | "ListServiceAccounts"
+                    | "CreatePolicy"
+                    | "UpdatePolicy"
+                    | "CreateUser"
+                    | "ResetUserSecret"
+                    | "SetUserAccess"
+                    | "DeleteUser"
                     | "GetPoolMaintenance"
+                    | "ListTiers"
+                    | "CreateTier"
+                    | "UpdateTier"
                     | "CheckPoolConfig"
                     | "EnterPoolMaintenance"
                     | "ExitPoolMaintenance"
@@ -2482,6 +2600,8 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "RecheckNodeHealResponsibility"
                     | "AcceptNodeHealUnverifiedRisk"
                     | "ListDeleteResidues"
+                    | "InspectDeleteResidue"
+                    | "GetConfigurationDirectives"
                     | "GetDeleteResidue"
                     | "DiscardDeleteResidue"
                     | "ListLogEntries"
@@ -2503,6 +2623,8 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "GetOperation"
                     | "GetSiteReplication"
                     | "GetSiteReplicationStatus"
+                    | "GetSiteAdminEndpoint"
+                    | "RegisterSiteAdminEndpoint"
                     | "GetSiteRemovalCapabilities"
                     | "GetSiteResync"
                     | "ListOperations"
@@ -2511,6 +2633,12 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "ResumeBucketProvisioning"
                     | "SaveBucketReplicationRule"
             )
+        })
+        .filter(|method| match *method {
+            "CreatePolicy" | "UpdatePolicy" => !disabled.iter().any(|name| name == "GetPolicy"),
+            "CreateUser" | "ResetUserSecret" | "DeleteUser" => !disabled.iter().any(|name| name == "GetUser"),
+            "SetUserAccess" => !disabled.iter().any(|name| matches!(name.as_str(), "GetGroup" | "GetPolicy")),
+            _ => true,
         })
         .collect()
 }
@@ -2535,7 +2663,10 @@ fn intersect_peer_methods(mut methods: Vec<&'static str>, peers: &[AdminV5PeerCa
 }
 
 fn local_pool_methods(disabled: &[String], pools: usize) -> Vec<&'static str> {
-    let mut methods = local_methods(disabled);
+    filter_pool_count(local_methods(disabled), pools)
+}
+
+fn filter_pool_count(mut methods: Vec<&'static str>, pools: usize) -> Vec<&'static str> {
     if pools < 2 {
         methods.retain(|method| !matches!(*method, "CreateDecommission" | "CancelDecommission" | "ClearDecommission"));
     }
@@ -2594,6 +2725,7 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                     "UpdateStorageUnits"
                         | "GetConfiguration"
                         | "UpdateConfiguration"
+                        | "UpdateConfigurationDirectives"
                         | "CreateInspectionArchive"
                         | "RestoreConfigRevision"
                         | "PurgeConfigRevisions"
@@ -2610,6 +2742,8 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                         | "RekeyKms"
                         | "DestroyKmsKey"
                         | "GenerateDataKey"
+                        | "ConfigureKms"
+                        | "ReconfigureKms"
                         | "StartKms"
                         | "StopKms"
                         | "ReloadKms"
@@ -2624,7 +2758,7 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                         | "UpdateNotificationTarget"
                         | "DeleteNotificationTarget"
                         | "DeletePluginInstance"
-                ) && !is_local_iam_write(method)
+                ) && !is_iam_write(method)
             });
         }
         if !super::diagnostics::locks_v5::supported(store).await {
@@ -2646,10 +2780,20 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
     {
         return Vec::new();
     }
-    intersect_peer_methods(cluster_methods(disabled), &peers)
+    let mut methods = filter_pool_count(intersect_peer_methods(cluster_methods(disabled), &peers), store.pools.len());
+    if !supports_revisioned_writes(store) {
+        methods.retain(|method| {
+            !is_iam_write(method)
+                && !matches!(
+                    *method,
+                    "CreateDecommission" | "CancelDecommission" | "ClearDecommission" | "CreateTier" | "UpdateTier"
+                )
+        });
+    }
+    methods
 }
 
-fn render_capabilities(enabled: Vec<&str>) -> Value {
+fn render_capabilities(enabled: Vec<&str>, single_node: bool) -> Value {
     if enabled.is_empty() {
         return json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []});
     }
@@ -2689,6 +2833,52 @@ fn render_capabilities(enabled: Vec<&str>) -> Value {
     }
     if enabled.contains(&"ListBucketSummaries") {
         views.push(json!({"method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG"]}));
+    }
+    for method in [
+        "GetCluster",
+        "GetStorage",
+        "GetHealthReport",
+        "GetScanner",
+        "GetDataUsage",
+        "GetReplicationMetrics",
+        "GetIntegrityReadiness",
+        "GetBucketIntegrityInventory",
+        "GetIntegrityJob",
+        "GetTransitionJob",
+        "ListDeleteResidues",
+        "DiscardDeleteResidue",
+    ] {
+        if enabled.contains(&method) {
+            views.push(json!({"method":method,"views":["DETAIL"]}));
+        }
+    }
+    for (method, dependencies) in [
+        ("GetClusterSnapshot", &["GetCluster", "GetStorage", "GetDataUsage"][..]),
+        (
+            "ListExtensions",
+            &[
+                "GetClusterSnapshot",
+                "GetCluster",
+                "GetStorage",
+                "GetDataUsage",
+                "GetRuntimeCapabilities",
+            ][..],
+        ),
+        ("GetHealSummary", &["GetBackgroundHeal"][..]),
+        ("ListReplicationFailures", &["GetReplicationMetrics"][..]),
+    ] {
+        if enabled.contains(&method) && dependencies.iter().all(|dep| enabled.contains(dep)) {
+            views.push(json!({"method":method,"views":["DETAIL"]}));
+        }
+    }
+    if enabled.contains(&"GetKmsConfig") {
+        views.push(json!({"method":"GetKmsConfig","views":["REVISION_ONLY"]}));
+    }
+    if enabled.contains(&"ListHealResponsibilities") {
+        views.push(json!({"method":"ListHealResponsibilities","views":["SUMMARY","DETAIL"]}));
+    }
+    if enabled.contains(&"GetNodeHealResponsibility") {
+        views.push(json!({"method":"GetNodeHealResponsibility","views":["DETAIL","DIAGNOSTICS","RECEIPT"]}));
     }
     let mut features = Vec::new();
     if enabled.contains(&"GetClusterSnapshot") {
@@ -2739,8 +2929,11 @@ fn render_capabilities(enabled: Vec<&str>) -> Value {
     if enabled.contains(&"GetModuleSwitches") && enabled.contains(&"UpdateModuleSwitches") {
         features.push("MODULE_CONVERGENCE");
     }
-    if enabled.contains(&"CreateUser") {
+    if single_node && enabled.contains(&"CreateUser") {
         features.push("CREATE_USER_INITIAL_ACCESS");
+    }
+    if !single_node && enabled.contains(&"SetUserAccess") {
+        features.push("USER_ACCESS_POLICIES_ONLY");
     }
     let mut result = json!({
         "name": "apiCapabilities",
@@ -2754,7 +2947,7 @@ fn render_capabilities(enabled: Vec<&str>) -> Value {
     result
 }
 
-fn is_local_iam_write(method: &str) -> bool {
+fn is_iam_write(method: &str) -> bool {
     matches!(
         method,
         "CreateUser"
@@ -2787,7 +2980,7 @@ fn is_local_iam_write(method: &str) -> bool {
 }
 
 fn requires_inactive_site_replication(method: &str) -> bool {
-    method == "ProvisionBucket" || super::groups_v5::is_group_write(method) || is_local_iam_write(method)
+    method == "ProvisionBucket" || super::groups_v5::is_group_write(method) || is_iam_write(method)
 }
 
 #[async_trait::async_trait]
@@ -2801,6 +2994,7 @@ impl Operation for GetApiCapabilitiesHandler {
             return Err(s3_error!(InvalidArgument, "apiCapabilities takes no query parameters"));
         }
         let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let single_node = single_node_deployment(&store);
         let mut methods = deployment_methods(&req, &store).await;
         if methods.iter().any(|method| requires_inactive_site_replication(method))
             && !crate::site_replication::site_replication_inactive_on(store)
@@ -2809,7 +3003,10 @@ impl Operation for GetApiCapabilitiesHandler {
         {
             methods.retain(|method| !requires_inactive_site_replication(method));
         }
-        Ok(AdminResponse::new(StatusCode::OK, Body::from(render_capabilities(methods).to_string())))
+        Ok(AdminResponse::new(
+            StatusCode::OK,
+            Body::from(render_capabilities(methods, single_node).to_string()),
+        ))
     }
 }
 
@@ -2820,7 +3017,7 @@ mod tests {
 
     fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         let methods = if single_node { local_methods(disabled) } else { Vec::new() };
-        render_capabilities(methods)
+        render_capabilities(methods, single_node)
     }
 
     #[test]
@@ -2882,17 +3079,53 @@ mod tests {
     }
 
     #[test]
+    fn cluster_tier_changes_require_every_peer_to_offer_the_revision_read() {
+        let all = cluster_methods(&[]);
+        let peer = peer_capabilities(&all);
+        let available = intersect_peer_methods(all.clone(), &[peer]);
+        let no_read = peer_capabilities(&cluster_methods(&["ListTiers".to_owned()]));
+        let limited = intersect_peer_methods(all, &[no_read]);
+        for method in ["ListTiers", "CreateTier", "UpdateTier"] {
+            assert!(available.contains(&method));
+            assert!(!limited.contains(&method));
+        }
+        assert!(limited.contains(&"GetCluster"));
+        assert!(!available.contains(&"DeleteTier"));
+    }
+
+    #[test]
+    fn site_admin_endpoint_writes_need_the_registration_read() {
+        for methods in [local_methods, cluster_methods] {
+            let enabled = methods(&[]);
+            assert!(enabled.contains(&"GetSiteAdminEndpoint"));
+            assert!(enabled.contains(&"RegisterSiteAdminEndpoint"));
+            assert!(!methods(&["GetSiteAdminEndpoint".into()]).contains(&"RegisterSiteAdminEndpoint"));
+            assert!(!methods(&["RegisterSiteAdminEndpoint".into()]).contains(&"RegisterSiteAdminEndpoint"));
+        }
+    }
+
+    #[test]
     fn kms_service_controls_are_single_node_and_keep_their_read_dependencies() {
-        for method in ["StartKms", "StopKms", "ReloadKms", "ClearKmsCache"] {
+        for method in [
+            "StartKms",
+            "StopKms",
+            "ReloadKms",
+            "ClearKmsCache",
+            "ConfigureKms",
+            "ReconfigureKms",
+        ] {
             assert!(local_methods(&[]).contains(&method));
             assert!(!cluster_methods(&[]).contains(&method));
             assert!(!local_methods(&[method.into()]).contains(&method));
             assert_eq!(
                 local_methods(&["GetKms".into()]).contains(&method),
-                matches!(method, "StartKms" | "ClearKmsCache")
+                matches!(method, "StartKms" | "ClearKmsCache" | "ConfigureKms" | "ReconfigureKms")
             );
             assert_eq!(local_methods(&["GetOperation".into()]).contains(&method), method != "ReloadKms");
-            assert!(local_methods(&["GetKmsConfig".into()]).contains(&method));
+            assert_eq!(
+                local_methods(&["GetKmsConfig".into()]).contains(&method),
+                !matches!(method, "ConfigureKms" | "ReconfigureKms")
+            );
         }
     }
 
@@ -3108,7 +3341,7 @@ mod tests {
             assert!(local_methods(&[]).contains(&method));
             assert!(!local_methods(&[method.to_owned()]).contains(&method));
             assert!(!cluster_methods(&[]).contains(&method));
-            assert!(is_local_iam_write(method));
+            assert!(is_iam_write(method));
             assert!(requires_inactive_site_replication(method));
             assert_eq!(
                 local_methods(&["GetIdentityProvider".into()]).contains(&method),
@@ -3120,13 +3353,17 @@ mod tests {
     }
 
     #[test]
-    fn set_user_access_is_local_and_requires_a_user_read() {
+    fn set_user_access_requires_the_target_and_cluster_binding_reads() {
         assert!(local_methods(&[]).contains(&"SetUserAccess"));
         for method in ["GetUser", "SetUserAccess"] {
             assert!(!local_methods(&[method.to_string()]).contains(&"SetUserAccess"));
         }
-        assert!(!cluster_methods(&[]).contains(&"SetUserAccess"));
-        assert!(is_local_iam_write("SetUserAccess"));
+        assert!(cluster_methods(&[]).contains(&"SetUserAccess"));
+        for dependency in ["GetGroup", "GetUser", "GetPolicy", "SetUserAccess"] {
+            let peer = peer_capabilities(&cluster_methods(&[dependency.to_owned()]));
+            assert!(!intersect_peer_methods(cluster_methods(&[]), &[peer]).contains(&"SetUserAccess"));
+        }
+        assert!(is_iam_write("SetUserAccess"));
         assert!(requires_inactive_site_replication("SetUserAccess"));
     }
 
@@ -3134,7 +3371,7 @@ mod tests {
     fn iam_import_requires_staging_results_and_local_writes() {
         assert!(local_methods(&[]).contains(&"CreateIamImport"));
         assert!(!cluster_methods(&[]).contains(&"CreateIamImport"));
-        assert!(is_local_iam_write("CreateIamImport"));
+        assert!(is_iam_write("CreateIamImport"));
         assert!(requires_inactive_site_replication("CreateIamImport"));
         for method in [
             "CreateIamImport",
@@ -3159,7 +3396,7 @@ mod tests {
         ] {
             assert!(local_methods(&[]).contains(&method));
             assert!(!cluster_methods(&[]).contains(&method));
-            assert!(is_local_iam_write(method));
+            assert!(is_iam_write(method));
             assert!(requires_inactive_site_replication(method));
             for dependency in [
                 method,
@@ -3186,7 +3423,7 @@ mod tests {
             assert!(local_methods(&[]).contains(&method));
             assert!(!local_methods(&[method.to_owned()]).contains(&method));
             assert!(!cluster_methods(&[]).contains(&method));
-            assert!(is_local_iam_write(method));
+            assert!(is_iam_write(method));
             assert!(requires_inactive_site_replication(method));
             assert_eq!(
                 local_methods(&["GetServiceAccount".into()]).contains(&method),
@@ -3197,7 +3434,7 @@ mod tests {
     }
 
     #[test]
-    fn user_writes_require_local_locks_and_inactive_site_replication() {
+    fn user_writes_require_locks_and_inactive_site_replication() {
         for method in [
             "CreateUser",
             "ResetUserSecret",
@@ -3208,8 +3445,11 @@ mod tests {
         ] {
             assert!(local_methods(&[]).contains(&method));
             assert!(!local_methods(&[method.to_owned()]).contains(&method));
-            assert!(!cluster_methods(&[]).contains(&method));
-            assert!(is_local_iam_write(method));
+            assert_eq!(
+                cluster_methods(&[]).contains(&method),
+                matches!(method, "CreateUser" | "ResetUserSecret" | "DeleteUser")
+            );
+            assert!(is_iam_write(method));
             assert!(requires_inactive_site_replication(method));
         }
         assert!(!requires_inactive_site_replication("GetUser"));
@@ -3218,7 +3458,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_writes_require_local_locks_and_inactive_site_replication() {
+    fn policy_writes_require_locks_and_inactive_site_replication() {
         for method in [
             "CreatePolicy",
             "UpdatePolicy",
@@ -3229,7 +3469,7 @@ mod tests {
         ] {
             assert!(local_methods(&[]).contains(&method));
             assert!(!local_methods(&[method.to_owned()]).contains(&method));
-            assert!(!cluster_methods(&[]).contains(&method));
+            assert_eq!(cluster_methods(&[]).contains(&method), matches!(method, "CreatePolicy" | "UpdatePolicy"));
             assert!(requires_inactive_site_replication(method));
         }
         assert!(!requires_inactive_site_replication("GetPolicy"));
@@ -3259,6 +3499,32 @@ mod tests {
             assert!(!methods.contains(&"CreateObjectDeletion"));
             assert!(methods.contains(&"CreateObjectTransfer"));
         }
+    }
+
+    #[test]
+    fn cluster_login_and_permission_checks_require_peer_support() {
+        let all = cluster_methods(&[]);
+        let methods = intersect_peer_methods(all.clone(), &[peer_capabilities(&all)]);
+        let login = [
+            "BeginMfaChallenge",
+            "GetAccount",
+            "GetAccountAdminStatus",
+            "CheckAccountPermissions",
+        ];
+        for method in login {
+            assert!(methods.contains(&method), "{method}");
+            let peer = peer_capabilities(&cluster_methods(&[method.to_owned()]));
+            let negotiated = intersect_peer_methods(all.clone(), &[peer]);
+            assert!(!negotiated.contains(&method));
+            assert!(negotiated.contains(&"GetCluster"));
+        }
+        assert!(!methods.contains(&"ResetUserMfa"));
+        assert!(!methods.contains(&"ChangeAccountPassword"));
+        let offer = render_capabilities(methods, false);
+        assert!(offer["supportedViews"].as_array().unwrap().contains(&json!({
+            "method": "GetAccount",
+            "views": ["BASIC", "SESSION"]
+        })));
     }
 
     #[test]
@@ -3319,13 +3585,16 @@ mod tests {
     }
 
     #[test]
-    fn decommission_writes_require_multiple_local_pools_and_readable_revisions() {
+    fn decommission_writes_require_multiple_pools_and_readable_revisions() {
         for method in ["CreateDecommission", "CancelDecommission", "ClearDecommission"] {
             assert!(local_pool_methods(&[], 2).contains(&method));
             assert!(!local_pool_methods(&[], 1).contains(&method));
-            assert!(!cluster_methods(&[]).contains(&method));
+            assert!(filter_pool_count(cluster_methods(&[]), 2).contains(&method));
+            assert!(!filter_pool_count(cluster_methods(&[]), 1).contains(&method));
             for disabled in ["ListPools", "ListDecommissions"] {
                 assert!(!local_pool_methods(&[disabled.to_owned()], 2).contains(&method));
+                let peer = peer_capabilities(&cluster_methods(&[disabled.to_owned()]));
+                assert!(!intersect_peer_methods(cluster_methods(&[]), &[peer]).contains(&method));
             }
         }
     }
@@ -3482,6 +3751,17 @@ mod tests {
     }
 
     #[test]
+    fn distributed_assignments_advertise_only_the_supported_shape() {
+        let methods = vec!["CreateUser", "SetUserAccess"];
+        assert_eq!(
+            render_capabilities(methods.clone(), true)["features"],
+            json!(["CREATE_USER_INITIAL_ACCESS"])
+        );
+        assert_eq!(render_capabilities(methods, false)["features"], json!(["USER_ACCESS_POLICIES_ONLY"]));
+        assert!(render_capabilities(vec!["CreateUser"], false).get("features").is_none());
+    }
+
+    #[test]
     fn optional_features_follow_the_final_method_intersection() {
         for (method, feature) in [
             ("CreateUser", "CREATE_USER_INITIAL_ACCESS"),
@@ -3489,7 +3769,7 @@ mod tests {
             ("GetSiteReplicationStatus", "SITE_DRIFT_PAGING"),
             ("CreateObjectZipDownload", "ZIP_PREFIX_SELECTION"),
         ] {
-            assert_eq!(render_capabilities(vec![method])["features"], json!([feature]));
+            assert_eq!(render_capabilities(vec![method], true)["features"], json!([feature]));
             let disabled = capabilities(true, &[method.to_owned()]);
             assert!(!disabled["features"].as_array().unwrap().contains(&json!(feature)));
         }
@@ -3500,13 +3780,13 @@ mod tests {
             ("SaveBucketReplicationRule", "GetOperation", "SHARED_TARGET_CONFIRMATION"),
             ("GetModuleSwitches", "UpdateModuleSwitches", "MODULE_CONVERGENCE"),
         ] {
-            assert_eq!(render_capabilities(vec![read, list])["features"], json!([feature]));
+            assert_eq!(render_capabilities(vec![read, list], true)["features"], json!([feature]));
             for method in [read, list] {
-                assert!(render_capabilities(vec![method]).get("features").is_none());
+                assert!(render_capabilities(vec![method], true).get("features").is_none());
             }
         }
         let peer = peer_capabilities(&cluster_methods(&["GetSiteReplicationStatus".to_owned()]));
-        let negotiated = render_capabilities(intersect_peer_methods(cluster_methods(&[]), &[peer]));
+        let negotiated = render_capabilities(intersect_peer_methods(cluster_methods(&[]), &[peer]), false);
         assert!(
             !negotiated["methods"]
                 .as_array()
@@ -3628,6 +3908,26 @@ mod tests {
     }
 
     #[test]
+    fn detail_views_require_all_aggregated_methods() {
+        for (method, dependency) in [
+            ("GetClusterSnapshot", "GetDataUsage"),
+            ("ListExtensions", "GetRuntimeCapabilities"),
+            ("GetHealSummary", "GetBackgroundHeal"),
+            ("ListReplicationFailures", "GetReplicationMetrics"),
+        ] {
+            let published = |disabled: &[String]| {
+                capabilities(true, disabled)["supportedViews"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["method"] == method && entry["views"] == json!(["DETAIL"]))
+            };
+            assert!(published(&[]), "{method}");
+            assert!(!published(&[dependency.to_owned()]), "{method} depends on {dependency}");
+        }
+    }
+
+    #[test]
     fn discovery_matches_the_openapi_contract() {
         use std::collections::BTreeSet;
         let doc: Value = serde_json::from_str(include_str!("../openapi.v5.json")).expect("v5 OpenAPI document");
@@ -3652,9 +3952,10 @@ mod tests {
         for views in local["supportedViews"].as_array().unwrap() {
             let method = paths
                 .values()
-                .find(|path| path["get"]["operationId"] == views["method"])
+                .flat_map(|verbs| verbs.as_object().unwrap().values())
+                .find(|operation| operation["operationId"] == views["method"])
                 .unwrap();
-            let view = method["get"]["parameters"]
+            let view = method["parameters"]
                 .as_array()
                 .unwrap()
                 .iter()

@@ -54,8 +54,8 @@ fn inventory_reports_only_observed_missing_commitments_within_its_sample() {
 
 #[test]
 fn integrity_inventory_accepts_one_literal_prefix_and_no_legacy_markers() {
-    assert_eq!(inventory_prefix(None).unwrap(), "");
-    assert_eq!(inventory_prefix(Some("prefix=logs%2F%2B%20%25")).unwrap(), "logs/+ %");
+    assert_eq!(inventory_query(None).unwrap().prefix, "");
+    assert_eq!(inventory_query(Some("prefix=logs%2F%2B%20%25")).unwrap().prefix, "logs/+ %");
     for raw in [
         "prefix=..%2Fprivate",
         "prefix=public%2F.%2Ffile",
@@ -67,7 +67,7 @@ fn integrity_inventory_accepts_one_literal_prefix_and_no_legacy_markers() {
         "prefix=%FF",
         "prefix=%G",
     ] {
-        assert!(inventory_prefix(Some(raw)).is_err(), "{raw}");
+        assert!(inventory_query(Some(raw)).is_err(), "{raw}");
     }
 }
 
@@ -140,7 +140,7 @@ proptest! {
         prop_assert_eq!(job_id(&id.to_string()).is_ok(), !id.is_nil());
         prop_assert!(job_id(&id.simple().to_string()).is_err());
         let query = format!("prefix={}", "x".repeat(n));
-        prop_assert_eq!(inventory_prefix(Some(&query)).is_ok(), n <= 1024);
+        prop_assert_eq!(inventory_query(Some(&query)).is_ok(), n <= 1024);
     }
 }
 
@@ -169,5 +169,24 @@ async fn integrity_reads_reject_bodies_writes_and_missing_credentials_before_sto
             let result = handler.call(req.build(), router.at(&params_path).unwrap().params).await;
             assert!(matches!(result, Err(err) if err.code() == &code));
         }
+    }
+}
+
+#[test]
+fn detail_inventory_keeps_version_cursors_and_bounds() {
+    let query = inventory_query(Some("view=DETAIL&prefix=a%2F&keyMarker=a%2Fb%2B&versionMarker=null&limit=1")).unwrap();
+    assert_eq!(query.prefix, "a/");
+    assert_eq!(query.key_marker.as_deref(), Some("a/b+"));
+    assert_eq!(query.version_marker.as_deref(), Some("null"));
+    assert_eq!(query.limit, Some(1));
+    for bad in [
+        "view=OTHER",
+        "view=DETAIL&limit=0",
+        "view=DETAIL&limit=101",
+        "view=DETAIL&versionMarker=null",
+        "view=DETAIL&keyMarker=a&keyMarker=b",
+        "keyMarker=a",
+    ] {
+        assert!(inventory_query(Some(bad)).is_err(), "{bad}");
     }
 }

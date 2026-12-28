@@ -1069,7 +1069,7 @@ fn execute_connect_client_performance(options: ConnectClientPerformanceOpts) -> 
             None
         };
         let probe = HttpClientProbe::new(
-            options.admin_endpoint.as_deref().unwrap_or(&options.endpoint),
+            &options.admin_endpoint,
             root_ca.as_deref(),
             options.proxy.as_deref(),
             access_key,
@@ -1369,15 +1369,10 @@ fn execute_connect_site_replication_performance(
             duration,
         )
         .map_err(Error::other)?;
-        let probe = S3SiteReplicationProbe::new(source, destination);
-        let probe = if let Some(endpoint) = options.source_admin_endpoint.as_deref() {
-            let ca = read_optional_root_ca(options.source_admin_ca_file.as_deref(), "source management")?;
-            probe
-                .with_source_admin_endpoint(endpoint, ca.as_deref(), duration)
-                .map_err(Error::other)?
-        } else {
-            probe
-        };
+        let ca = read_optional_root_ca(options.source_admin_ca_file.as_deref(), "source management")?;
+        let probe = S3SiteReplicationProbe::new(source, destination)
+            .with_source_admin_endpoint(&options.source_admin_endpoint, ca.as_deref(), duration)
+            .map_err(Error::other)?;
         let executable_sha256 = hash_current_executable()?;
         let produced_at_unix = unix_now()?;
         let mut nonce = [0_u8; 32];
