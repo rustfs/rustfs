@@ -123,6 +123,8 @@ fn decommission(deployment: Uuid, pool: &str, row: &PoolStatus) -> S3Result<Opti
     let revision = if reservation.released_at.is_none() {
         digest(&("rustfs.admin.v5.decommission-control", &name, reservation.owner_nonce, state, reason))?
     } else {
+        // The record's ETag must not depend on serde_json's preserve_order feature.
+        progress.sort_all_objects();
         digest(&("rustfs.admin.v5.decommission-record", &name, &progress))?
     };
     Ok(Some(Decommission {
