@@ -15,6 +15,91 @@
 use super::*;
 
 #[test]
+fn admin_cache_hits_share_the_observation_only_baseline() {
+    let baseline = Arc::new(data_usage_info_for_test("known", 1, 42, SystemTime::UNIX_EPOCH));
+    let mut snapshot = UsageSnapshot::new(DataUsageInfo::default(), false);
+    snapshot.observation_only_baseline = Some(Arc::clone(&baseline));
+    let entry = snapshot.clone_admin_entry();
+    let fallback = entry.observation_only_baseline.expect("cached baseline");
+    assert!(Arc::ptr_eq(&fallback, &baseline));
+}
+
+#[test]
+fn predating_admin_companion_cannot_poison_newer_converged_cache_entry() {
+    let loaded_at = tokio::time::Instant::now();
+    let t_old = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+    let t_new = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
+
+    // Converged baseline B2 is already cached at (epoch=1, cycle=5, t_new).
+    let mut b2 = data_usage_info_for_test("known", 50, 5000, t_new);
+    b2.scanner_epoch = Some(1);
+    b2.scanner_cycle = Some(5);
+    b2.usage_snapshot_complete = true;
+    b2.usage_snapshot_converged = Some(true);
+
+    let mut cache = Some(CachedDataUsageSnapshot {
+        snapshot: Some(UsageSnapshot::new(b2.clone(), false)),
+        last_load_failed: false,
+        loaded_at,
+        degraded_baseline: HashMap::new(),
+    });
+
+    // Stale read returns an observation-only companion stamped with the exact
+    // same top-level snapshot_identity() as B2, but anchored to an older
+    // baseline B1 (epoch=1, cycle=3, t_old).
+    let mut b1 = data_usage_info_for_test("known", 10, 1000, t_old);
+    b1.scanner_epoch = Some(1);
+    b1.scanner_cycle = Some(3);
+    b1.usage_snapshot_complete = true;
+    b1.usage_snapshot_converged = Some(true);
+
+    let mut stale_companion = b1.clone();
+    stale_companion.last_update = b2.last_update;
+    stale_companion.scanner_epoch = b2.scanner_epoch;
+    stale_companion.scanner_cycle = b2.scanner_cycle;
+    stale_companion.usage_snapshot_complete = false;
+    stale_companion.usage_snapshot_partial = true;
+    stale_companion.usage_snapshot_converged = Some(false);
+    stale_companion.usage_snapshot_observational = true;
+    stale_companion.usage_snapshot_authoritative_baseline = Some(b1.snapshot_identity());
+    assert_eq!(stale_companion.snapshot_identity(), b2.snapshot_identity());
+    assert!(snapshot_predates(&stale_companion, &b2));
+
+    let entry = cache_data_usage_snapshot_result_with_admin_metadata(
+        &mut cache,
+        Ok(LoadedUsageBaseline {
+            info: stale_companion,
+            degraded_baseline: HashMap::new(),
+            invalid_certification_claim: false,
+            observed_unavailable: false,
+        }),
+        loaded_at + Duration::from_secs(1),
+        1,
+        1,
+        Some(b1.snapshot_identity()),
+        Some(Arc::new(b1)),
+        UsageSnapshot::clone_admin_entry,
+    )
+    .expect("matching generation")
+    .expect("cached B2 returned");
+
+    assert_eq!(entry.info.objects_total_count, 50);
+    assert_eq!(entry.info.objects_total_size, 5000);
+    assert_eq!(entry.info.usage_snapshot_converged, Some(true));
+    assert!(
+        entry.observation_only_baseline.is_none(),
+        "retained newer converged baseline must not be poisoned with stale observation_only_baseline"
+    );
+    assert!(
+        entry.bootstrap_certified_identity.is_none(),
+        "retained newer converged baseline must not be poisoned with stale bootstrap_certified_identity"
+    );
+    let cached_snap = cache.as_ref().unwrap().snapshot.as_ref().unwrap();
+    assert!(cached_snap.observation_only_baseline.is_none());
+    assert!(cached_snap.bootstrap_certified_identity.is_none());
+}
+
+#[test]
 fn scalar_projection_borrows_snapshot_and_preserves_unknown_and_zero() {
     let loaded_at = tokio::time::Instant::now();
     let mut info = data_usage_info_for_test("known", 1, 42, SystemTime::UNIX_EPOCH);

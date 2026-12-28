@@ -226,6 +226,10 @@ mod table_list_isolation_test;
 #[cfg(test)]
 mod oidc_web_identity_e2e_test;
 
+// OIDC browser login (authorization code flow) through the Console listener.
+#[cfg(test)]
+mod oidc_browser_login_e2e_test;
+
 // Authentication/authorization failure audit delivery E2E suite (rustfs/backlog#1151 sec-15).
 #[cfg(test)]
 mod auth_failure_audit_test;

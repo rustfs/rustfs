@@ -24,46 +24,65 @@ pub(crate) fn has_http_scheme(endpoint: &str) -> bool {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
 }
 
-pub fn canonical_endpoint(endpoint: &str) -> String {
-    let trimmed = endpoint.trim().trim_end_matches('/');
-    let candidate = if has_http_scheme(trimmed) {
-        trimmed.to_string()
+fn trim_endpoint(endpoint: &str) -> &str {
+    let mut trimmed = endpoint.trim();
+    loop {
+        let next = trimmed.trim_end_matches('/').trim_end();
+        if next.len() == trimmed.len() {
+            return trimmed;
+        }
+        trimmed = next;
+    }
+}
+
+fn parse_endpoint_authority(lowered_trimmed: &str) -> Option<(String, String, Option<u16>)> {
+    if lowered_trimmed.is_empty() || lowered_trimmed == "http:" || lowered_trimmed == "https:" {
+        return None;
+    }
+    let candidate = if has_http_scheme(lowered_trimmed) {
+        lowered_trimmed.to_string()
+    } else if lowered_trimmed.starts_with('/') {
+        return None;
     } else {
-        format!("http://{trimmed}")
+        format!("http://{lowered_trimmed}")
     };
 
-    Url::parse(&candidate)
-        .ok()
-        .map(|url| {
-            let scheme = url.scheme().to_ascii_lowercase();
-            let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-            let port = url.port_or_known_default();
-            match port {
-                Some(port) => format!("{scheme}://{host}:{port}"),
-                None => format!("{scheme}://{host}"),
-            }
+    let url = Url::parse(&candidate).ok()?;
+    let scheme = url.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = url.host_str().filter(|h| !h.is_empty())?.to_ascii_lowercase();
+    let port = url.port_or_known_default();
+    let canonical = match port {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    };
+    let reparsed = Url::parse(&canonical).ok()?;
+    if reparsed.host_str().filter(|h| !h.is_empty())?.to_ascii_lowercase() != host || reparsed.port_or_known_default() != port {
+        return None;
+    }
+    Some((scheme, host, port))
+}
+
+pub fn canonical_endpoint(endpoint: &str) -> String {
+    let lowered = trim_endpoint(endpoint).to_ascii_lowercase();
+    parse_endpoint_authority(&lowered)
+        .map(|(scheme, host, port)| match port {
+            Some(port) => format!("{scheme}://{host}:{port}"),
+            None => format!("{scheme}://{host}"),
         })
-        .unwrap_or_else(|| trimmed.to_ascii_lowercase())
+        .unwrap_or(lowered)
 }
 
 pub fn site_identity_key(endpoint: &str) -> String {
-    let trimmed = endpoint.trim().trim_end_matches('/');
-    let candidate = if has_http_scheme(trimmed) {
-        trimmed.to_string()
-    } else {
-        format!("http://{trimmed}")
-    };
-
-    Url::parse(&candidate)
-        .ok()
-        .map(|url| {
-            let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-            match url.port_or_known_default() {
-                Some(port) => format!("{host}:{port}"),
-                None => host,
-            }
+    let lowered = trim_endpoint(endpoint).to_ascii_lowercase();
+    parse_endpoint_authority(&lowered)
+        .map(|(_, host, port)| match port {
+            Some(port) => format!("{host}:{port}"),
+            None => host,
         })
-        .unwrap_or_else(|| trimmed.to_ascii_lowercase())
+        .unwrap_or(lowered)
 }
 
 /// Fallback deployment ID for a peer that reported none. UUIDv5 over the
@@ -319,5 +338,29 @@ mod tests {
         assert!(normalized.contains_key("shared"));
         assert!(normalized.contains_key(&expected_second_id));
         assert_eq!(normalized[&expected_second_id].deployment_id, expected_second_id);
+    }
+
+    #[test]
+    fn canonical_endpoint_and_identity_key_are_idempotent_on_malformed_inputs() {
+        let fuzz_crash = "//\n\x00Pe///Node-00.EXAMPLE.c:o0m9\x06\x070\u{95}\x030\x0f\x02//\x04\x07\n/";
+        for sample in [
+            fuzz_crash,
+            "http://bad:port /",
+            "http://bad:port / / \n/",
+            "//example.com/",
+            "http:///only-path",
+            "https://",
+            "HTTPS:///",
+            "   /   ",
+        ] {
+            let canon1 = canonical_endpoint(sample);
+            let canon2 = canonical_endpoint(&canon1);
+            assert_eq!(canon1, canon2, "canonical_endpoint must be idempotent for {sample:?}");
+            assert_eq!(
+                site_identity_key(sample),
+                site_identity_key(&canon1),
+                "canonical_endpoint must preserve site_identity_key for {sample:?}"
+            );
+        }
     }
 }

@@ -379,6 +379,8 @@ pub(crate) mod prepared_publication_test_hooks {
         /// Pause an accepted native read/open before its original syscall.
         #[cfg(not(windows))]
         NativeReadOpen,
+        #[cfg(all(test, not(windows)))]
+        ListingReadDir,
         #[cfg(not(windows))]
         MetadataReadAfterOpen,
         #[cfg(not(windows))]
