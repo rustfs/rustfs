@@ -343,7 +343,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             missing += 1;
             continue;
         }
-        let raw: [u64; 182] = line
+        let raw: [u64; 187] = line
             .split_ascii_whitespace()
             .map(str::parse)
             .collect::<Result<Vec<_>, _>>()?

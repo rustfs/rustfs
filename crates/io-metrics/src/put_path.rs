@@ -31,6 +31,8 @@ pub struct Path {
     trace: Mutex<Trace>,
     stamps: [OnceLock<Instant>; N],
     limit: OnceLock<u64>,
+    primed: OnceLock<()>,
+    critical: OnceLock<[u64; 4]>,
     decision: OnceLock<[u64; 2]>,
     change: OnceLock<[u64; 3]>,
     admission: OnceLock<[u64; 3]>,
@@ -375,6 +377,8 @@ impl Path {
             .chain([self.limit.get().copied().unwrap_or_default()])
             .chain(self.change.get().copied().unwrap_or_default())
             .chain(self.decision.get().copied().unwrap_or_default())
+            .chain([u64::from(self.primed.get().is_some())])
+            .chain(self.critical.get().copied().unwrap_or_default())
         {
             let _ = write!(out, " {value}");
         }
@@ -405,6 +409,25 @@ impl Path {
     }
     pub fn mark(&self, step: Step) {
         self.stamps[step as usize].get_or_init(Instant::now);
+    }
+    pub fn remote_poll(&self) {
+        let _ = self.primed.set(());
+    }
+    pub fn quorum(&self, slot: Option<(bool, Instant, Instant)>) {
+        let end = *self.stamps[Step::Votes as usize].get_or_init(Instant::now);
+        if let Some((local, start, ready)) = slot
+            && let Some(rename) = self.stamps[Step::Rename as usize].get()
+            && *rename <= start
+            && start <= ready
+            && ready <= end
+        {
+            let _ = self.critical.set([
+                if local { 1 } else { 2 },
+                nanos(start.duration_since(*rename)),
+                nanos(ready.duration_since(start)),
+                nanos(end.duration_since(ready)),
+            ]);
+        }
     }
     pub fn produced(&self, early: bool) {
         self.mark(Step::ProducerReady);
@@ -512,7 +535,7 @@ mod tests {
         out.clear();
         path.write(&mut out);
         let row: Vec<u64> = out.split_whitespace().map(|v| v.parse().expect("ticks")).collect();
-        assert_eq!(row.len(), N + 2 + 28 + 21 + 12 + 15 + 24 + 28 + 24 + 6 + 4 + 2);
+        assert_eq!(row.len(), N + 2 + 28 + 21 + 12 + 15 + 24 + 28 + 24 + 6 + 4 + 2 + 5);
         assert_eq!(row[0], row[3..N + 2].iter().sum::<u64>());
         assert_eq!(row[1], 0);
     }
@@ -602,5 +625,25 @@ mod tests {
         assert_eq!(result, Ok(42));
         let [first, wait, wake] = p.sample(start);
         assert!(wake <= wait && first + wait <= nanos(start.elapsed()));
+    }
+
+    #[test]
+    fn p1313_quorum_clock_closes_once() {
+        let path = Path::default();
+        path.mark(Step::Rename);
+        let start = Instant::now();
+        path.quorum(Some((false, start, Instant::now())));
+        path.quorum(Some((true, start, Instant::now())));
+        let [kind, before, slot, merge] = *path.critical.get().unwrap();
+        assert_eq!(kind, 2);
+        assert_eq!(
+            before + slot + merge,
+            nanos(
+                path.stamps[Step::Votes as usize]
+                    .get()
+                    .unwrap()
+                    .duration_since(*path.stamps[Step::Rename as usize].get().unwrap())
+            )
+        );
     }
 }

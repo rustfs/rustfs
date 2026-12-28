@@ -3920,6 +3920,7 @@ enum RenameDispatchState {
 }
 
 struct SlotRenameOutcome {
+    timing: Option<(bool, Instant, Instant)>,
     slot: usize,
     dispatch_state: RenameDispatchState,
     completion: std::thread::Result<disk::error::Result<disk::RenameDataResp>>,
@@ -3928,6 +3929,7 @@ struct SlotRenameOutcome {
 impl SlotRenameOutcome {
     fn unavailable_disk(slot: usize) -> Self {
         Self {
+            timing: None,
             slot,
             dispatch_state: RenameDispatchState::NotDispatched,
             completion: Ok(Err(DiskError::DiskNotFound)),
@@ -5432,6 +5434,7 @@ impl SetDisks {
 
     async fn run_unary_rename_slot(context: RenameSlotContext) -> SlotRenameOutcome {
         let slot = context.slot;
+        let started = rustfs_io_metrics::put_stage_timer().map(|at| (context.disk.as_ref().is_some_and(|d| d.is_local()), at));
         let mut dispatch_state = RenameDispatchState::NotDispatched;
         let completion = std::panic::AssertUnwindSafe(async {
             let admitted = Self::prepare_and_admit_rename_slot(context).await?;
@@ -5440,6 +5443,7 @@ impl SetDisks {
         .catch_unwind()
         .await;
         SlotRenameOutcome {
+            timing: started.map(|(local, start)| (local, start, Instant::now())),
             slot,
             dispatch_state,
             completion,
@@ -5448,12 +5452,16 @@ impl SetDisks {
 
     async fn run_admitted_unary_slot(admitted: AdmittedRenameSlot, observation: RenameSlotObservation) -> SlotRenameOutcome {
         let slot = admitted.prepared.context.slot;
+        let started = observation
+            .started_at
+            .map(|at| (admitted.prepared.context.disk.as_ref().is_some_and(|d| d.is_local()), at));
         let mut dispatch_state = RenameDispatchState::NotDispatched;
         let completion =
             std::panic::AssertUnwindSafe(Self::execute_prepared_unary_slot(admitted, &mut dispatch_state, Some(observation)))
                 .catch_unwind()
                 .await;
         SlotRenameOutcome {
+            timing: started.map(|(local, start)| (local, start, Instant::now())),
             slot,
             dispatch_state,
             completion,
@@ -5471,6 +5479,7 @@ impl SetDisks {
             && let Err(error) = rollback_fault_injection::after_rename(&admitted.prepared.context.paths.dst_object, slot)
         {
             return SlotRenameOutcome {
+                timing: None,
                 slot,
                 dispatch_state: RenameDispatchState::MayHavePublished,
                 completion: Ok(Err(error)),
@@ -5479,8 +5488,10 @@ impl SetDisks {
         if let Some(Disk::Remote(remote)) = admitted.prepared.context.disk.as_deref() {
             remote.record_operation_outcome_progress(&result);
         }
+        let timing = observation.started_at.map(|at| (false, at, Instant::now()));
         observation.finish(&result);
         SlotRenameOutcome {
+            timing,
             slot,
             dispatch_state: RenameDispatchState::MayHavePublished,
             completion: Ok(result),
@@ -5651,6 +5662,7 @@ impl SetDisks {
                         Err(error) => {
                             let _ = outcome_tx
                                 .send(SlotRenameOutcome {
+                                    timing: None,
                                     slot,
                                     dispatch_state: RenameDispatchState::NotDispatched,
                                     completion: Ok(Err(error)),
@@ -5666,6 +5678,7 @@ impl SetDisks {
                         Err(error) => {
                             let _ = outcome_tx
                                 .send(SlotRenameOutcome {
+                                    timing: None,
                                     slot: slot.prepared.context.slot,
                                     dispatch_state: RenameDispatchState::NotDispatched,
                                     completion: Ok(Err(error)),
@@ -5750,6 +5763,7 @@ impl SetDisks {
                                 observation.finish(&result);
                                 let _ = outcome_tx
                                     .send(SlotRenameOutcome {
+                                        timing: None,
                                         slot: slot.prepared.context.slot,
                                         dispatch_state: RenameDispatchState::MayHavePublished,
                                         completion: Ok(result),
@@ -5781,6 +5795,7 @@ impl SetDisks {
                             observation.finish(&result);
                             let _ = outcome_tx
                                 .send(SlotRenameOutcome {
+                                    timing: None,
                                     slot: slot.prepared.context.slot,
                                     dispatch_state: RenameDispatchState::NotDispatched,
                                     completion: Ok(result),
@@ -5795,6 +5810,7 @@ impl SetDisks {
                             observation.finish(&result);
                             let _ = outcome_tx
                                 .send(SlotRenameOutcome {
+                                    timing: None,
                                     slot: slot.prepared.context.slot,
                                     dispatch_state: RenameDispatchState::MayHavePublished,
                                     completion: Ok(result),
@@ -5944,6 +5960,7 @@ impl SetDisks {
                     let Some(outcome) = next else {
                         break;
                     };
+                    let ready = outcome.timing;
                     match outcome {
                         outcome if outcome.slot < disk_count && !seen_slots[outcome.slot] => {
                             let idx = outcome.slot;
@@ -5989,7 +6006,7 @@ impl SetDisks {
 
                     if let Some(path) = &timing {
                         if success_count == write_quorum {
-                            path.mark(rustfs_io_metrics::put_path::Step::Votes);
+                            path.quorum(ready);
                         }
                         if results_seen == disk_count {
                             path.last();
@@ -6420,7 +6437,7 @@ impl SetDisks {
                     successful += 1;
                     if successful == write_quorum {
                         if let Some(path) = &timing {
-                            path.mark(rustfs_io_metrics::put_path::Step::Votes);
+                            path.quorum(outcome.timing);
                         }
                         if let Some(tx) = dispatch_deadline_tx.as_ref() {
                             tx.send_replace(Some(tokio::time::Instant::now() + PUT_RENAME_POST_QUORUM_DISPATCH_GRACE));
