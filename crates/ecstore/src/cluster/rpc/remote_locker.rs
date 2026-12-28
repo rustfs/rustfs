@@ -518,6 +518,8 @@ const DIRECT_UNLOCKS: usize = 8;
 const BUSY_DIRECT_UNLOCKS: usize = 4;
 const BUSY_UNLOCK_WINDOW: usize = 32;
 const MAX_UNLOCK_BATCH: usize = 32;
+// Ordinary release bursts can batch without delaying any new votes.
+const FOLLOWER_RELEASE_BACKLOG: usize = 16;
 
 // Keep the common channel payload small. All waiters on a failed RPC
 // share its error until they resume their own cleanup.
@@ -2454,6 +2456,11 @@ enum AcquireLockAttempt {
 
 #[async_trait]
 impl LockClient for RemoteClient {
+    fn busy_release_count(&self) -> Option<usize> {
+        let active = self.unlocks.active.load(Ordering::Relaxed);
+        (active >= FOLLOWER_RELEASE_BACKLOG).then_some(active)
+    }
+
     async fn acquire_lock(&self, request: &LockRequest) -> Result<LockResponse> {
         let attempt = match self.acquire_lock_once(request).await? {
             AcquireLockAttempt::RpcErr(err) if Self::is_replay_capability_changed_error(&err) => {
@@ -2847,6 +2854,7 @@ mod tests {
             let mut call = other.cleanup_grant(id);
             assert!(futures::poll!(&mut call).is_pending());
             calls.push(call);
+            assert_eq!(client.busy_release_count(), (i + 1 >= FOLLOWER_RELEASE_BACKLOG).then_some(i + 1));
             let queued = (i + 1).saturating_sub(DIRECT_UNLOCKS).min(MAX_UNLOCK_BATCH);
             assert_eq!(client.unlocks.pending.lock().len(), queued);
             if !(DIRECT_UNLOCKS..DIRECT_UNLOCKS + MAX_UNLOCK_BATCH).contains(&i) {
@@ -2870,6 +2878,7 @@ mod tests {
         // Two slow calls can outlive the burst. The next pair must still
         // bypass the queue while the lower threshold is active.
         calls.truncate(2);
+        assert_eq!(client.busy_release_count(), None);
         for id in quiet {
             let mut call = client.cleanup_grant(id);
             assert!(futures::poll!(&mut call).is_pending());
