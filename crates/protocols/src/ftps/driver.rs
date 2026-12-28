@@ -50,6 +50,17 @@ const EVENT_FTPS_CWD_FAILED: &str = "ftps_cwd_failed";
 const EVENT_FTPS_RENAME_STATE: &str = "ftps_rename_state";
 const FTPS_MAX_COPY_OBJECT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
+// unftp buffers both the entries and the formatted listing. Bound storage work
+// separately because truncated pages can contain no visible children.
+const FTPS_LIST_MAX_ENTRIES: usize = 10_000;
+const FTPS_LIST_MAX_PAGES: usize = 1_000;
+const FTPS_LIST_MAX_EMPTY_PAGES: usize = 16;
+
+fn direct_child_name<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+    let name = key.strip_prefix(prefix)?;
+    (!matches!(name, "" | "." | "..") && !name.contains('/')).then_some(name)
+}
+
 fn parse_s3_path(path_input: &str) -> std::result::Result<(String, Option<String>), String> {
     if path_input.chars().any(char::is_control) {
         return Err("control characters are not allowed in FTPS paths".to_string());
@@ -464,7 +475,8 @@ where
 
         let mut fileinfos = Vec::new();
         let mut seen_tokens = HashSet::new();
-        loop {
+        let mut empty_pages = 0;
+        for _ in 0..FTPS_LIST_MAX_PAGES {
             self.storage
                 .authorize_list_objects(session_context, &list_input)
                 .await
@@ -486,19 +498,11 @@ where
                     Error::new(ErrorKind::PermanentFileNotAvailable, format!("List failed: {e}"))
                 })?;
 
+            let previous_len = fileinfos.len();
             for obj in output.contents {
-                let Some(name) = obj.key.as_str().strip_prefix(&prefix) else {
+                let Some(name) = direct_child_name(obj.key.as_str(), &prefix) else {
                     continue;
                 };
-                // Exclude the directory's own marker and descendants of its children.
-                if name.is_empty() || name.contains('/') {
-                    continue;
-                }
-                let path = Path::new(name)
-                    .file_name()
-                    .ok_or_else(|| Error::new(ErrorKind::PermanentFileNotAvailable, format!("Invalid filename: {:?}", obj.key)))
-                    .map(PathBuf::from)?;
-
                 let size = obj.size.max(0) as u64;
                 let modified = time::OffsetDateTime::from_unix_timestamp(obj.last_modified.secs())
                     .ok()
@@ -506,7 +510,7 @@ where
                     .map(std::time::SystemTime::from);
 
                 fileinfos.push(Fileinfo {
-                    path,
+                    path: PathBuf::from(name),
                     metadata: FtpsMetadata {
                         size,
                         modified,
@@ -515,13 +519,12 @@ where
                 });
             }
 
-            for CommonPrefix { prefix } in output.common_prefixes {
-                let path = Path::new(&prefix)
-                    .file_name()
-                    .ok_or_else(|| Error::new(ErrorKind::PermanentFileNotAvailable, format!("Invalid directory: {prefix}")))
-                    .map(PathBuf::from)?;
+            for dir in output.common_prefixes {
+                let Some(name) = dir.prefix.strip_suffix('/').and_then(|key| direct_child_name(key, &prefix)) else {
+                    continue;
+                };
                 fileinfos.push(Fileinfo {
-                    path,
+                    path: PathBuf::from(name),
                     metadata: FtpsMetadata {
                         size: 0,
                         modified: Some(std::time::SystemTime::now()),
@@ -530,8 +533,15 @@ where
                 });
             }
 
+            if fileinfos.len() > FTPS_LIST_MAX_ENTRIES {
+                return Err(Error::new(ErrorKind::PermanentFileNotAvailable, "Too many directory entries"));
+            }
             if !output.is_truncated {
                 return Ok(fileinfos);
+            }
+            empty_pages = if fileinfos.len() == previous_len { empty_pages + 1 } else { 0 };
+            if empty_pages > FTPS_LIST_MAX_EMPTY_PAGES {
+                return Err(Error::new(ErrorKind::PermanentFileNotAvailable, "Too many empty listing pages"));
             }
             let token = output
                 .next_continuation_token
@@ -542,6 +552,7 @@ where
             }
             list_input.continuation_token = Some(token);
         }
+        Err(Error::new(ErrorKind::PermanentFileNotAvailable, "Too many listing pages"))
     }
 
     async fn get<P: AsRef<Path> + Send>(
@@ -1227,9 +1238,17 @@ mod tests {
         let user = listing_user();
         backend.queue_list_objects_v2_ok(first_listing_page());
         backend.queue_list_objects_v2_ok(ListObjectsV2Output {
-            common_prefixes: vec![CommonPrefix {
-                prefix: "private/sub/".into(),
-            }],
+            common_prefixes: [
+                "private/",
+                "private//",
+                "private/sub/",
+                "private/sub/nested/",
+                "other/",
+                "private/no-slash",
+            ]
+            .into_iter()
+            .map(|prefix| CommonPrefix { prefix: prefix.into() })
+            .collect(),
             ..Default::default()
         });
         let entries = with_test_auth_override(
@@ -1264,6 +1283,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listing_skips_dot_segments_at_bucket_root() {
+        use crate::common::dummy_storage::DummyBackend;
+        use crate::common::gateway::with_test_auth_override;
+        use rustfs_gateway_types::dto::{CommonPrefix, ListObjectsV2Output};
+        use unftp_core::storage::StorageBackend as _;
+
+        let backend = DummyBackend::new();
+        backend.queue_list_objects_v2_ok_with_keys(&[".", "..", "file", "sub/nested"]);
+        let driver = super::FtpsDriver::new(backend.clone());
+        let user = listing_user();
+        let entries = with_test_auth_override(|_, _, prefix| prefix == Some(""), driver.list(&user, "/bucket"))
+            .await
+            .expect("dot keys must not hide siblings");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, std::path::Path::new("file"));
+
+        backend.queue_list_objects_v2_ok(first_listing_page());
+        backend.queue_list_objects_v2_ok(ListObjectsV2Output {
+            common_prefixes: ["private/./", "private/../"]
+                .into_iter()
+                .map(|prefix| CommonPrefix { prefix: prefix.into() })
+                .collect(),
+            ..Default::default()
+        });
+        let entries = with_test_auth_override(|_, _, _| true, driver.list(&user, "/bucket/private"))
+            .await
+            .expect("dot prefixes must not discard the first page");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, std::path::Path::new("file"));
+    }
+
+    #[tokio::test]
+    async fn listing_stops_before_fetching_a_denied_page() {
+        use crate::common::dummy_storage::DummyBackend;
+        use crate::common::gateway::with_test_auth_override;
+        use unftp_core::storage::StorageBackend as _;
+
+        let backend = DummyBackend::new();
+        backend.queue_list_objects_v2_ok(first_listing_page());
+        let driver = super::FtpsDriver::new(backend.clone());
+        let first = std::cell::Cell::new(true);
+        let result =
+            with_test_auth_override(move |_, _, _| first.replace(false), driver.list(&listing_user(), "/bucket/private")).await;
+        assert!(result.is_err());
+        assert_eq!(backend.list_authorizations().len(), 2);
+        assert_eq!(backend.list_objects_calls().len(), 1);
+    }
+
+    async fn check_listing_limit(pages: usize, entries_per_page: usize, truncated: bool, expect_success: bool) {
+        use crate::common::dummy_storage::DummyBackend;
+        use crate::common::gateway::with_test_auth_override;
+        use unftp_core::storage::StorageBackend as _;
+
+        let backend = DummyBackend::new();
+        for index in 0..pages {
+            let mut page = first_listing_page();
+            let file = page.contents.pop().expect("fixture includes file");
+            page.contents = vec![file; entries_per_page];
+            page.is_truncated = truncated || index + 1 < pages;
+            page.next_continuation_token = page.is_truncated.then(|| index.to_string().into());
+            backend.queue_list_objects_v2_ok(page);
+        }
+        let driver = super::FtpsDriver::new(backend.clone());
+        let result = with_test_auth_override(|_, _, _| true, driver.list(&listing_user(), "/bucket/private")).await;
+        assert_eq!(
+            result.is_ok(),
+            expect_success,
+            "{pages} pages of {entries_per_page}, truncated={truncated}"
+        );
+        assert_eq!(backend.list_objects_calls().len(), pages);
+    }
+
+    #[tokio::test]
+    async fn listing_bounds_consecutive_empty_pages() {
+        let pages = super::FTPS_LIST_MAX_EMPTY_PAGES + 1;
+        check_listing_limit(pages, 0, false, true).await;
+        check_listing_limit(pages, 0, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn listing_bounds_total_pages() {
+        check_listing_limit(super::FTPS_LIST_MAX_PAGES, 1, false, true).await;
+        check_listing_limit(super::FTPS_LIST_MAX_PAGES, 1, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn listing_bounds_buffered_entries() {
+        let pages = super::FTPS_LIST_MAX_ENTRIES / 1000;
+        check_listing_limit(pages, 1000, false, true).await;
+        check_listing_limit(pages + 1, 1000, false, false).await;
+    }
+
+    #[tokio::test]
     async fn listing_rejects_incomplete_results() {
         use crate::common::dummy_storage::{DummyBackend, DummyError};
         use crate::common::gateway::with_test_auth_override;
@@ -1273,6 +1385,11 @@ mod tests {
         for tail in [
             Err(DummyError::Injected("second page failed".into())),
             Ok(first_listing_page()),
+            Ok(rustfs_gateway_types::dto::ListObjectsV2Output {
+                is_truncated: true,
+                next_continuation_token: Some("".into()),
+                ..Default::default()
+            }),
             Ok(rustfs_gateway_types::dto::ListObjectsV2Output {
                 is_truncated: true,
                 ..Default::default()
