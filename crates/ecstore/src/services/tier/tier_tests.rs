@@ -2071,6 +2071,56 @@ async fn persisted_remove_nonforce_preserves_backend_in_use_error() {
     assert!(candidate.tiers.contains_key("COLD-A"));
 }
 
+#[test]
+fn tier_write_revision_fences_identical_configuration_after_recreation() {
+    let time = OffsetDateTime::UNIX_EPOCH;
+    let before = tier_write_revision("same", time);
+    assert_eq!(before, tier_write_revision("same", time));
+    assert_ne!(before, tier_write_revision("same", time + time::Duration::SECOND));
+    assert_ne!(before, tier_write_revision("changed", time));
+}
+
+#[tokio::test]
+async fn selected_tier_clear_proves_only_removed_backends_and_rejects_empty_selection() {
+    let mut candidate = empty_mgr();
+    let mut current = empty_mgr();
+    for name in ["COLD-A", "COLD-B", "COLD-C"] {
+        current.tiers.insert(name.to_owned(), build_s3_tier(name));
+        inject_mock(
+            &mut candidate,
+            name,
+            build_s3_tier(name),
+            MockWarmBackend {
+                in_use_value: Some(name == "COLD-B"),
+                healthy: true,
+                probe_present: AtomicBool::new(false),
+            },
+        );
+    }
+    assert!(
+        TierCandidateMutation::RemoveSelected(Vec::new())
+            .apply(&mut candidate, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        TierCandidateMutation::RemoveSelected(vec!["COLD-B".into()])
+            .apply(&mut candidate, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(candidate.tiers.len(), 3);
+    let names = vec!["COLD-A".to_owned(), "COLD-C".to_owned()];
+    TierCandidateMutation::RemoveSelected(names.clone())
+        .apply(&mut candidate, None)
+        .await
+        .unwrap();
+    assert_eq!(candidate.tiers.len(), 1);
+    assert!(candidate.tiers.contains_key("COLD-B"));
+    let targets = tier_mutation_proof_targets(TierMutationIntentKind::Clear, None, &current, &candidate);
+    assert_eq!(targets, names.into_iter().collect());
+}
+
 #[tokio::test]
 async fn clear_preserves_force_and_nonforce_semantics() {
     let mut forced = empty_mgr();
@@ -8290,6 +8340,7 @@ struct CasConfigStore {
     #[cfg(feature = "diagnostic-read-version-caller")]
     reload_contexts: Mutex<Vec<ReloadDiagnosticObservation>>,
     objects: tokio::sync::Mutex<HashMap<String, (Vec<u8>, String)>>,
+    metadata: Mutex<HashMap<String, HashMap<String, String>>>,
     legacy_state: tokio::sync::Mutex<Option<Vec<u8>>>,
     if_match_race_rewrite: tokio::sync::Mutex<std::collections::VecDeque<(String, Vec<u8>)>>,
     read_timeout_after_if_match_race: tokio::sync::Mutex<Option<String>>,
@@ -8323,6 +8374,7 @@ impl Default for CasConfigStore {
             #[cfg(feature = "diagnostic-read-version-caller")]
             reload_contexts: Mutex::new(Vec::new()),
             objects: tokio::sync::Mutex::new(HashMap::new()),
+            metadata: Mutex::default(),
             legacy_state: tokio::sync::Mutex::new(None),
             if_match_race_rewrite: tokio::sync::Mutex::new(std::collections::VecDeque::new()),
             read_timeout_after_if_match_race: tokio::sync::Mutex::new(None),
@@ -8504,14 +8556,15 @@ impl ObjectIO for CasConfigStore {
             }
         }
         let legacy_config_path = tier_config_path(TIER_CONFIG_LEGACY_FILE);
-        let (data, etag) = if object == legacy_config_path {
+        let (data, etag, metadata) = if object == legacy_config_path {
             let state = self.legacy_state.lock().await;
             let data = state.as_ref().ok_or(Error::ConfigNotFound)?;
-            (data.clone(), "legacy-config-etag".to_string())
+            (data.clone(), "legacy-config-etag".to_string(), HashMap::new())
         } else {
             let objects = self.objects.lock().await;
             let (data, etag) = objects.get(object).ok_or(Error::ConfigNotFound)?;
-            (data.clone(), etag.clone())
+            let metadata = self.metadata.lock().unwrap().get(object).cloned().unwrap_or_default();
+            (data.clone(), etag.clone(), metadata)
         };
         Ok(GetObjectReader {
             stream: Box::new(Cursor::new(data.clone())),
@@ -8521,6 +8574,7 @@ impl ObjectIO for CasConfigStore {
                 size: data.len() as i64,
                 actual_size: data.len() as i64,
                 etag: Some(etag),
+                user_defined: Arc::new(metadata),
                 ..Default::default()
             },
             buffered_body: None,
@@ -8616,6 +8670,10 @@ impl ObjectIO for CasConfigStore {
         }
         let etag = self.next_object_etag(&payload);
         objects.insert(object.to_string(), (payload.clone(), etag.clone()));
+        self.metadata
+            .lock()
+            .unwrap()
+            .insert(object.to_owned(), opts.user_defined.clone());
         let info = ObjectInfo {
             bucket: bucket.to_string(),
             name: object.to_string(),
@@ -13859,6 +13917,71 @@ async fn force_release_during_peer_prepare_skips_reference_scan() {
     assert!(current.tiers.contains_key("COLD-A"));
 }
 
+#[tokio::test]
+async fn tier_cleanup_proof_requires_one_matching_durable_failure() {
+    let store = Arc::new(CasConfigStore::default());
+    let written = OffsetDateTime::now_utc();
+    let target = CleanupTarget {
+        tier: "COLD-A",
+        etag: "etag-old",
+        revision: tier_write_revision("etag-old", written),
+        backend: [2; 32],
+    };
+    let find = |target| ProofControl::find_cleanup(store.clone(), target);
+    for (state, expected) in [(ProofState::Aborted, true), (ProofState::TimedOut, false)] {
+        let id = uuid::Uuid::new_v4();
+        let intent = prepared_remove_intent(target.tier, id);
+        let mut record = ProofControl::new(&intent);
+        let original = serde_json::to_vec(&record).unwrap();
+        record.config_revision = Some(target.revision);
+        assert_eq!(serde_json::to_vec(&record).unwrap(), original);
+        record.save(store.clone(), None).await.unwrap();
+        ProofControl::change(store.clone(), id, |_| Some(state), Some((1, 2)))
+            .await
+            .unwrap();
+        assert!(find(target).await.is_none(), "coordinator cleanup is not yet confirmed");
+        ProofControl::record_coordinator_cleanup(store.clone(), &intent)
+            .await
+            .unwrap();
+        let (saved, _) = ProofControl::read(store.clone(), id).await.unwrap().unwrap();
+        assert_eq!(saved.config_revision, Some(target.revision));
+        assert!(saved.failed_target(target.tier) == Some(target));
+        if !expected {
+            assert!(find(target).await.is_none(), "two failures have no unique retry target");
+            continue;
+        }
+        assert_eq!(find(target).await.unwrap().mutation_id(), id);
+        // Old writers may retain the JSON but drop the separate revision.
+        let path = format!("tier/controls/{id}.json");
+        let aliases = store.metadata.lock().unwrap().remove(&path).unwrap();
+        let (legacy, _) = ProofControl::read(store.clone(), id).await.unwrap().unwrap();
+        assert_eq!(legacy.status(target.tier).phase(), "ABORTED");
+        assert!(legacy.failed_target(target.tier).is_none());
+        assert!(find(target).await.is_none());
+        store.metadata.lock().unwrap().insert(path, aliases);
+        for changed in [
+            CleanupTarget {
+                tier: "COLD-B",
+                ..target
+            },
+            CleanupTarget {
+                backend: [3; 32],
+                ..target
+            },
+            CleanupTarget { etag: "other", ..target },
+            CleanupTarget {
+                revision: tier_write_revision(target.etag, written + time::Duration::nanoseconds(1)),
+                ..target
+            },
+        ] {
+            assert!(find(changed).await.is_none());
+        }
+        store.reference_list_incomplete.store(true, Ordering::SeqCst);
+        assert!(find(target).await.is_none());
+        store.reference_list_incomplete.store(false, Ordering::SeqCst);
+    }
+}
+
 const PROOF_GC_NANOS_PER_SECOND: i64 = 1_000_000_000;
 const PROOF_GC_RETENTION_NANOS: i64 = 20 * 60 * PROOF_GC_NANOS_PER_SECOND;
 const PROOF_GC_NOW: i64 = 1_800_000_000 * PROOF_GC_NANOS_PER_SECOND;
@@ -14075,7 +14198,10 @@ async fn active_proof_keeps_live_progress_after_cancellation_is_accepted() {
     tokio::time::advance(Duration::from_millis(47)).await;
     assert!(!progress.seal());
     tokio::time::advance(Duration::from_secs(2)).await;
-    let status = serde_json::to_value(control.status("COLD-A")).unwrap();
+    let report = control.status("COLD-A");
+    assert_eq!(report.mutation_id(), intent.mutation_id);
+    assert_eq!(report.phase(), "CANCELLING");
+    let status = serde_json::to_value(report).unwrap();
     assert_eq!(status["state"], "cancelling");
     assert_eq!(status["progressSeq"], 5);
     assert_eq!(status["idleMillis"], 47);

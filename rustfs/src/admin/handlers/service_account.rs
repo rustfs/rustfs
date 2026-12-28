@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod writes_v5;
+pub(super) use writes_v5::ServiceAccountWriteV5Handler;
+
 use super::iam_error::iam_error_to_s3_error;
 use crate::admin::access_key_identity;
 use crate::admin::handlers::site_replication::{encode_service_account_replication_policy, site_replication_iam_change_hook};
@@ -241,7 +244,7 @@ fn add_service_account_parent_within_scope(
 /// qualify. Service accounts and credentials narrowed by a session policy or
 /// policy boundary must pass the full `Allow`/`Deny` IAM evaluation instead of
 /// acting as their parent identity.
-fn may_use_owner_self_service_fallback(cred: &StoredCredentials) -> bool {
+pub(super) fn may_use_owner_self_service_fallback(cred: &StoredCredentials) -> bool {
     !cred.is_service_account() && !claims_have_policy_boundary(cred.claims_or_empty())
 }
 
@@ -256,7 +259,7 @@ fn may_use_owner_self_service_fallback(cred: &StoredCredentials) -> bool {
 ///    non-empty parent matching the caller's resolved identity (`request_user_name`).
 ///    A `None` target — meaning `get_service_account` failed with a not-found or
 ///    decode error — denies fail-closed (backlog#806).
-fn non_admin_may_access_owned_service_account(
+pub(super) fn non_admin_may_access_owned_service_account(
     caller: &StoredCredentials,
     target_parent_user: Option<&str>,
     no_explicit_deny: bool,
@@ -679,7 +682,7 @@ struct AccessKeyQuery {
     pub access_key: String,
 }
 
-fn request_user_name(cred: &StoredCredentials) -> &str {
+pub(super) fn request_user_name(cred: &StoredCredentials) -> &str {
     if cred.parent_user.is_empty() {
         &cred.access_key
     } else {
@@ -687,7 +690,7 @@ fn request_user_name(cred: &StoredCredentials) -> &str {
     }
 }
 
-fn can_fallback_view_access_key_info(requester: &StoredCredentials, target: &StoredCredentials) -> bool {
+pub(super) fn can_fallback_view_access_key_info(requester: &StoredCredentials, target: &StoredCredentials) -> bool {
     if !may_use_owner_self_service_fallback(requester) {
         return false;
     }

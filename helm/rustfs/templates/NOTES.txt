@@ -1,10 +1,26 @@
+{{- $hosts := include "rustfs.ingressHosts" . | fromJsonArray }}
 1. Watch all pods come up
   kubectl get pods -w -l app.kubernetes.io/name={{ include "rustfs.name" . }} -n {{ .Release.Namespace }}
-{{- if .Values.ingress.enabled }}
-2. Visit the dashboard
-{{- range $host := .Values.ingress.hosts }}
+{{- if and .Values.ingress.enabled $hosts }}
+2. Configured proxy URLs
+{{- range $host := $hosts }}
   {{- range .paths }}
-  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ $host.host }}{{ .path }}
+  http{{ if $.Values.ingress.tls.enabled }}s{{ end }}://{{ $host.host }}{{ .path }}
   {{- end }}
 {{- end }}
 {{- end }}
+{{- $np := .Values.networkPolicy }}
+{{- $rfs := .Values.config.rustfs }}
+{{- if and $np.enabled (not $np.allowExternalEgress) (empty $np.extraEgress) (or $rfs.kms.enabled $rfs.obs_endpoint.enabled) }}
+
+WARNING: networkPolicy.allowExternalEgress is false and networkPolicy.extraEgress is empty,
+so RustFS cannot reach the configured KMS or OTLP endpoint. Add an extraEgress rule for it.
+{{- end }}
+
+Management access from your workstation:
+  kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "rustfs.managementServiceName" . }} {{ .Values.service.console.port }}:{{ .Values.service.console.port }}
+
+If data readiness removes a Pod from both Services, use a kubeconfig scoped to that Pod for recovery. Set POD to its name and verify its UID before and after opening the tunnel.
+  kubectl get pod -n {{ .Release.Namespace }} "$POD" -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,IP:.status.podIP
+  kubectl port-forward -n {{ .Release.Namespace }} --address 127.0.0.1 "pod/$POD" {{ .Values.service.console.port }}:{{ .Values.service.console.port }}
+On the forwarded management port, require HTTP 200 from GET /health/ready or use a signed node-local diagnostic if anonymous probes are disabled. Verify the CA and server name for TLS and supply the client identity for mTLS.

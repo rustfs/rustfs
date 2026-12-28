@@ -39,6 +39,8 @@
 //! startup writes and post-construction reads hit the same cell and
 //! single-instance behavior is byte-for-byte unchanged.
 
+mod applied_config;
+
 use super::global::TypeLocalDiskSetDrives;
 use crate::bucket::bandwidth::monitor::Monitor;
 use crate::bucket::lifecycle::bucket_lifecycle_ops::{ExpiryState, TransitionState};
@@ -405,6 +407,7 @@ pub struct InstanceContext {
     /// Write-once identity, mirrored by `ECStore::id` (both come from the same
     /// startup value). Replaces the process-global deployment-id static.
     deployment_id: OnceLock<Uuid>,
+    applied_config: applied_config::AppliedConfig,
     /// This instance's endpoint topology (Phase 5 Slice 6, backlog#939).
     ///
     /// Published once during startup via [`Self::set_endpoints`] and atomically
@@ -695,6 +698,7 @@ impl InstanceContext {
             region: OnceLock::new(),
             additional_regions: OnceLock::new(),
             deployment_id: OnceLock::new(),
+            applied_config: applied_config::AppliedConfig::default(),
             endpoints: ArcSwapOption::empty(),
             topology_generation: AtomicU64::new(0),
             topology_generation_tx: tokio::sync::watch::channel(0).0,

@@ -508,6 +508,35 @@ async fn scanner_recovery_intent_accept_is_durable_and_idempotent() {
 
 #[tokio::test]
 #[serial]
+async fn scanner_recovery_intent_read_waits_for_the_transition_writer() {
+    let (_dir, store) = setup_scanner_cycle_store().await;
+    let id = "d".repeat(64);
+    let path = format!(".usage.v2.recovery-intents/{id}.json");
+    let record = synthetic_recovery_intent_record(id.clone(), "running");
+    save_config(store.clone(), &path, serde_json::to_vec(&record).expect("encode intent"))
+        .await
+        .expect("persist running intent");
+
+    let lock = store.new_ns_lock(RUSTFS_META_BUCKET, &path).await.expect("intent lock");
+    let writer = lock
+        .get_write_lock_quiet(Duration::from_secs(1))
+        .await
+        .expect("hold the transition writer");
+    let mut read = Box::pin(get_scanner_usage_recovery_intent(store, &id));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut read).await.is_err(),
+        "a status read must not access an intent while the writer is replacing its shards"
+    );
+    drop(writer);
+    let observed = tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .expect("the same read should resume after the writer releases the lock")
+        .expect("read intent after transition");
+    assert_eq!(observed, Some(record));
+}
+
+#[tokio::test]
+#[serial]
 async fn scanner_recovery_intent_accept_requires_confirmed_readback() {
     let (_dir, store) = setup_scanner_cycle_store().await;
     let _fault = recovery_intent_accept_fault::corrupt_next_accept_readback();
@@ -1720,4 +1749,43 @@ async fn issue_9629_concurrent_reset_yield_leases_stay_active_until_all_release(
         !resumed_leader_a.is_cancelled(),
         "leader registering after all yield leases release must run normally"
     );
+}
+
+#[tokio::test]
+#[serial]
+async fn conditional_reset_preview_is_read_only_and_observes_legacy_commits() {
+    let (_dir, store) = setup_scanner_cycle_store().await;
+    let missing = scanner_reset_revision(&store).await.expect("empty scanner slots");
+    seed_cleanup(&store, "blocked").await;
+    let baseline = persisted_state(&store).await;
+    let observed = scanner_reset_revision(&store).await.expect("observed reset slots");
+    assert_ne!(observed, missing);
+    validate_scanner_usage_reset(store.clone())
+        .await
+        .expect("full rebuild preview");
+    assert_eq!(baseline, persisted_state(&store).await);
+    assert_eq!(observed, scanner_reset_revision(&store).await.unwrap());
+
+    reset_scanner_cycle_recovery(CancellationToken::new(), store.clone())
+        .await
+        .expect("legacy cycle reset");
+    let permit = ScannerResetGuard::acquire(store.clone()).await.expect("reset guard");
+    let current = scanner_reset_revision(&store).await.unwrap();
+    assert_ne!(current, observed, "a stale admin observation cannot cross the legacy reset");
+    assert!(!permit.is_lock_lost());
+    let result = permit.reset_usage().await.expect("full rebuild");
+    assert_eq!(result.usage_state, "bootstrap-pending");
+    assert_ne!(current, scanner_reset_revision(&store).await.unwrap());
+}
+
+#[tokio::test]
+#[serial]
+async fn conditional_cycle_reset_uses_the_original_fences_and_preserves_usage() {
+    let (_dir, store) = setup_scanner_cycle_store().await;
+    seed_cleanup(&store, "blocked").await;
+    let permit = ScannerResetGuard::acquire(store.clone()).await.expect("reset guard");
+    permit.reset_cycle().await.expect("cycle reset");
+    // Re-fence the original usage baseline at epoch 8 while retaining cycle
+    // 41. A full usage rebuild would replace it with a bootstrap marker.
+    assert_reset_fences(&store).await;
 }

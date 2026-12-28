@@ -20,7 +20,8 @@ use rustfs_storage_api as storage_contracts;
 
 pub(crate) mod integrity {
     pub(crate) use crate::storage::storage_api::ecstore_integrity::{
-        IntegrityError, JobRequest, control_job, create_job, get_job, inventory, readiness, resume_job,
+        AuditPlan, IntegrityError, ItemState, Job, JobControl, JobMode, JobRequest, JobState, Protection, Readiness,
+        control_if_current, control_job, create_job, get_job, inventory, plan_audit, readiness, resume_job,
     };
 }
 use time::OffsetDateTime;
@@ -79,7 +80,7 @@ mod ecstore_metrics {
 mod ecstore_notification {
     pub(crate) use crate::storage::storage_api::ecstore_notification::{
         ClusterTierDailyStats, CrossPoolFenceFleetProofToken, NotificationPeerErr, NotificationSys,
-        acquire_or_probe_cross_pool_fence_fleet_proof,
+        acquire_legacy_transition_state_reconcile_fleet_proof, acquire_or_probe_cross_pool_fence_fleet_proof,
     };
 }
 
@@ -156,7 +157,6 @@ pub(crate) type Endpoint = ecstore_disk::endpoint::Endpoint;
 pub(crate) type Endpoints = ecstore_layout::Endpoints;
 #[cfg(test)]
 pub(crate) type PoolEndpoints = ecstore_layout::PoolEndpoints;
-#[cfg(test)]
 pub(crate) type RebalStatus = ecstore_rebalance::RebalStatus;
 #[cfg(test)]
 pub(crate) type RebalanceCleanupWarningEntry = ecstore_rebalance::RebalanceCleanupWarningEntry;
@@ -174,6 +174,7 @@ pub(crate) fn encode_rebalance_stop_propagation_record(record: &RebalanceStopPro
 
 pub(crate) trait AdminReplicationConfigExt {
     fn filter_all_replication_target_arns(&self) -> Vec<String>;
+    fn filter_metadata_target_arns(&self, key: &str, tags: &str, version: uuid::Uuid) -> Vec<String>;
     fn has_existing_object_replication(&self, arn: &str) -> (bool, bool);
 }
 
@@ -186,6 +187,17 @@ impl AdminReplicationConfigExt for rustfs_gateway_types::persistence::PersistedR
         <rustfs_gateway_types::persistence::PersistedReplicationConfiguration as ecstore_bucket::replication::ReplicationConfigurationExt>::filter_target_arns(
             self, &obj,
         )
+    }
+
+    fn filter_metadata_target_arns(&self, key: &str, tags: &str, version: uuid::Uuid) -> Vec<String> {
+        let obj = ecstore_bucket::replication::ObjectOpts {
+            name: key.to_owned(),
+            user_tags: tags.to_owned(),
+            version_id: Some(version),
+            op_type: ecstore_bucket::replication::ReplicationType::Metadata,
+            ..Default::default()
+        };
+        <Self as ecstore_bucket::replication::ReplicationConfigurationExt>::filter_target_arns(self, &obj)
     }
 
     fn has_existing_object_replication(&self, arn: &str) -> (bool, bool) {
@@ -236,6 +248,12 @@ pub(crate) mod bucket_target_sys {
 }
 
 pub(crate) mod lifecycle {
+    pub(crate) async fn legacy_transition_reconcile_ready() -> bool {
+        super::ecstore_notification::acquire_legacy_transition_state_reconcile_fleet_proof()
+            .await
+            .is_some()
+    }
+
     pub(crate) use super::ecstore_bucket::lifecycle::manual_transition_job::{
         ManualTransitionJobRecord, ManualTransitionJobState, ManualTransitionScopeAdmission, ManualTransitionScopeAdmissionClaim,
         claim_manual_transition_scope_admission, delete_manual_transition_scope_admission_if_current,
@@ -245,8 +263,8 @@ pub(crate) mod lifecycle {
         update_manual_transition_job_record,
     };
     pub(crate) use crate::storage::storage_api::ecstore_bucket::lifecycle::legacy_transition_state_reconcile::{
-        LegacyTransitionStateReconcileError, LegacyTransitionStateReconcileRequest, LegacyTransitionStateReconcileResponse,
-        LegacyTransitionStateReconcileSelector,
+        LegacyTransitionStateReconcileError, LegacyTransitionStateReconcileOutcome, LegacyTransitionStateReconcileRequest,
+        LegacyTransitionStateReconcileResponse, LegacyTransitionStateReconcileSelector,
     };
     pub(crate) type ManualTransitionCancelCheck =
         super::ecstore_bucket::lifecycle::bucket_lifecycle_ops::ManualTransitionCancelCheck;
@@ -268,9 +286,10 @@ pub(crate) mod lifecycle {
         IlmRecoveryExportObservation, create_recovery_export, inspect_recovery_export_observation, load_recovery_export,
     };
     pub(crate) use super::ecstore_bucket::lifecycle::transition_transaction::{
-        TransitionOperatorDeleteResult, TransitionOperatorError, TransitionRecoveryRetryResult, TransitionRecoveryRetryStatus,
-        delete_transition_candidate_for_operator, finalize_missing_transition_transaction_for_operator,
-        inspect_transition_recovery_retry_for_operator, inspect_transition_transaction_for_operator,
+        TransitionOperatorDeleteResult, TransitionOperatorError, TransitionOperatorStatus, TransitionReconcileStep,
+        TransitionRecoveryRetryResult, TransitionRecoveryRetryStatus, delete_transition_candidate_for_operator,
+        finalize_missing_transition_transaction_for_operator, inspect_transition_recovery_retry_for_operator,
+        inspect_transition_transaction_for_operator, reconcile_transition_transaction_if_current,
         retry_transition_recovery_for_operator,
     };
 
@@ -325,10 +344,13 @@ pub(crate) mod etag {
 }
 
 pub(crate) mod metadata_sys {
+    pub(crate) use super::ecstore_bucket::metadata_sys::BucketSettingsSnapshot;
     #[cfg(test)]
     pub(crate) use super::ecstore_bucket::metadata_sys::ConfigWriteLockProbe;
     pub(crate) use super::ecstore_bucket::metadata_sys::{
-        HourlyLifecycleConfiguration, HourlyLifecycleUpdate, MAX_HOURLY_LIFECYCLE_CONFIG_BYTES, replace_hourly_lifecycle_config,
+        BucketEngineSnapshot, HourlyLifecycleConfiguration, HourlyLifecycleFilter, HourlyLifecycleRule, HourlyLifecycleStatus,
+        HourlyLifecycleTag, HourlyLifecycleUpdate, MAX_HOURLY_LIFECYCLE_CONFIG_BYTES, read_scoped_engine_snapshot,
+        read_scoped_listing_snapshot, replace_hourly_lifecycle_config,
     };
     use std::sync::Arc;
 
@@ -582,7 +604,9 @@ pub(crate) mod metadata_sys {
 pub(crate) mod quota {
     pub(crate) mod checker {
         pub(crate) type QuotaChecker = super::super::ecstore_bucket::quota::checker::QuotaChecker;
-        pub(crate) use super::super::ecstore_bucket::quota::checker::record_reservation_protocol_migration;
+        pub(crate) use super::super::ecstore_bucket::quota::checker::{
+            BucketQuotaSnapshot, record_reservation_protocol_migration,
+        };
     }
 
     pub(crate) type BucketQuota = super::ecstore_bucket::quota::BucketQuota;
@@ -600,9 +624,11 @@ pub(crate) mod replication {
     pub(crate) use super::ecstore_bucket::replication::{
         AuditedReplicaRepairKind, LegacyReplicaRepairEvidence, OperatorRuleContract, REMOTE_TARGET_CAPABILITY_CONTRACT_VERSION,
         REMOTE_TARGET_READ_ONLY_HISTORICAL_FIELDS, REMOTE_TARGET_UNSUPPORTED_FIELDS, REMOTE_TARGET_WRITABLE_FIELDS,
-        REPLICA_REPAIR_EVIDENCE_SHA256, REPLICATION_CAPABILITY_CONTRACT_VERSION, REPLICATION_READ_ONLY_HISTORICAL_FIELDS,
-        REPLICATION_WRITABLE_FIELDS, ReplicaTagRepairRequest, assign_site_replication_rule_priorities, effective_role_target_arn,
-        inspect_legacy_replica_metadata, merge_incoming_replication_config, replication_target_arn_deployment_id,
+        REPLICA_REPAIR_DEPLOYMENT_HEADER, REPLICA_REPAIR_EVIDENCE_SHA256, REPLICA_REPAIR_GUARDED_DIGEST_HEADER,
+        REPLICATION_CAPABILITY_CONTRACT_VERSION, REPLICATION_READ_ONLY_HISTORICAL_FIELDS, REPLICATION_WRITABLE_FIELDS,
+        ReplicaTagRepairRequest, SiteReplicaRepairEndpoint, SiteReplicaRepairEndpointResolver,
+        assign_site_replication_rule_priorities, effective_role_target_arn, inspect_legacy_replica_metadata_with_site_admin,
+        merge_incoming_replication_config, repair_previewed_replica_tags, replication_target_arn_deployment_id,
         site_replication_rule_deployment_id,
     };
     pub(crate) type BucketReplicationResyncStatus = super::ecstore_bucket::replication::BucketReplicationResyncStatus;
@@ -811,7 +837,7 @@ pub(crate) mod replication {
 }
 
 pub(crate) mod target {
-    pub(crate) use super::ecstore_bucket::target::{ARN, duration_from_secs_or_nanos};
+    pub(crate) use super::ecstore_bucket::target::{ARN, ReplicaRepairEndpoint, duration_from_secs_or_nanos};
     pub(crate) type BucketTarget = super::ecstore_bucket::target::BucketTarget;
     pub(crate) type BucketTargetType = super::ecstore_bucket::target::BucketTargetType;
     pub(crate) type BucketTargets = super::ecstore_bucket::target::BucketTargets;
@@ -950,8 +976,8 @@ pub(crate) fn read_admin_server_config_snapshot(api: Arc<ECStore>) -> BoxFuture<
 
 pub(crate) fn read_optional_admin_server_config(
     api: Arc<ECStore>,
-) -> BoxFuture<'static, Result<Option<rustfs_config::server_config::Config>>> {
-    Box::pin(async move { ecstore_config::com::read_optional_server_config(api).await })
+) -> BoxFuture<'static, Result<Option<ecstore_config::com::PersistedServerConfig>>> {
+    Box::pin(async move { ecstore_config::com::read_optional_server_config_with_generation(api).await })
 }
 
 pub(crate) fn save_admin_server_config_snapshot<'a>(
@@ -1079,6 +1105,7 @@ pub(crate) mod cluster {
     pub(crate) type NotificationPeerErr = super::ecstore_notification::NotificationPeerErr;
 
     pub(crate) use crate::storage::storage_api::ecstore_admin::get_online_offline_disks_stats;
+    pub(crate) use crate::storage::storage_api::ecstore_cluster::ClusterControlPlane;
 
     pub(crate) use super::ecstore_cluster::{
         ClusterDriveMembership, ClusterEndpointType, ClusterLocalNodeStorage, ClusterLocalNodeStorageSnapshot,
@@ -1150,12 +1177,12 @@ pub(crate) mod rebalance {
     #[cfg(test)]
     pub(crate) use super::RebalSaveOpt;
     pub(crate) use super::{
-        DiskStat, RebalanceCleanupWarnings, RebalanceMeta, RebalanceStats, RebalanceStopPropagationRecord,
+        DiskStat, RebalStatus, RebalanceCleanupWarnings, RebalanceMeta, RebalanceStats, RebalanceStopPropagationRecord,
         decode_rebalance_stop_propagation_record,
     };
 
     #[cfg(test)]
-    pub(crate) use super::{RebalStatus, RebalanceCleanupWarningEntry, RebalanceInfo, encode_rebalance_stop_propagation_record};
+    pub(crate) use super::{RebalanceCleanupWarningEntry, RebalanceInfo, encode_rebalance_stop_propagation_record};
 }
 
 pub(crate) mod runtime {

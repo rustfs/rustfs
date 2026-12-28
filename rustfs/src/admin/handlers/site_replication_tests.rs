@@ -319,6 +319,7 @@ fn replicated_sts_item(item_type: &str) -> SRIAMItem {
             session_token: "not-a-valid-session-token".to_string(),
             parent_user: "replicated-sts-parent".to_string(),
             parent_policy_mapping: String::new(),
+            parent_updated_at: None,
             api_version: Some(SITE_REPL_API_VERSION.to_string()),
         }),
         updated_at: Some(OffsetDateTime::UNIX_EPOCH),
@@ -1903,7 +1904,7 @@ fn test_pending_endpoint_refresh_ack_merge_is_monotonic() {
 fn a_pending_endpoint_refresh_still_drains_the_retry_queue() {
     let source = include_str!("site_replication.rs");
     let body = source
-        .split("fn reconcile_site_replication_wiring()")
+        .split("fn reconcile_site_replication_wiring(")
         .nth(1)
         .and_then(|rest| rest.split("fn send_site_replication_bootstrap_plan").next())
         .expect("reconcile function body");
@@ -1927,7 +1928,7 @@ fn a_pending_endpoint_refresh_still_drains_the_retry_queue() {
 fn reconcile_redrives_a_pending_endpoint_refresh() {
     let source = include_str!("site_replication.rs");
     let body = source
-        .split("fn reconcile_site_replication_wiring()")
+        .split("fn reconcile_site_replication_wiring(")
         .nth(1)
         .and_then(|rest| rest.split("fn send_site_replication_bootstrap_plan").next())
         .expect("reconcile function body");
@@ -2102,7 +2103,7 @@ fn test_tls_capability_gates_run_before_add_or_edit_state_side_effects() {
     );
     assert!(
         edit.find("require_edit_peer_tls_capability").expect("edit capability gate")
-            < edit.find("update_site_replication_state(").expect("state commit"),
+            < edit.find("update_site_replication_topology(").expect("state commit"),
         "edit capability gate must run before the state is committed"
     );
 }
@@ -2823,7 +2824,7 @@ fn test_sr_peer_edit_handler_uses_site_replication_operation_action() {
     // lock would let the check pass on one snapshot and the write land on
     // another — which is the interleaving the fence exists to reject.
     assert!(
-        handler_block.contains("update_site_replication_state_when_changed(move |state| {"),
+        handler_block.contains("update_site_replication_topology_when_changed(move |state| {"),
         "SRPeerEditHandler must take the fence decision inside the state transaction"
     );
     assert!(
@@ -3755,6 +3756,67 @@ fn ghsa_99r2_peer_join_handler_enforces_owner_bootstrap_and_replicator_rotation(
 }
 
 #[test]
+fn test_peer_state_metainfo_matches_filtered_inventory() {
+    let uri: Uri = "/rustfs/admin/v3/site-replication/metainfo?peer-state=true"
+        .parse()
+        .expect("peer state URI");
+    let (local, mut state) = ilm_expiry_group_state(true);
+    state.updated_at = Some(OffsetDateTime::UNIX_EPOCH);
+
+    let mut full = SRInfo {
+        enabled: true,
+        name: local.name.clone(),
+        deployment_id: local.deployment_id.clone(),
+        state: SRStateInfo {
+            name: local.name.clone(),
+            peers: state.peers.clone(),
+            updated_at: state.updated_at,
+            api_version: Some(SITE_REPL_API_VERSION.to_string()),
+        },
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+        ..Default::default()
+    };
+    full.buckets.entry("photos".to_string()).or_default();
+    full.replication_cfg.entry("photos".to_string()).or_default();
+    full.ilm_expiry_rules.entry("expire".to_string()).or_default();
+    full.policies.entry("readonly".to_string()).or_default();
+    full.user_info_map.entry("alice".to_string()).or_default();
+    full.user_policies.entry("alice".to_string()).or_default();
+    full.group_desc_map.entry("readers".to_string()).or_default();
+    full.group_policies.entry("readers".to_string()).or_default();
+
+    let expected = filter_sr_info(full, &sr_status_options(&uri));
+    let actual = peer_state_metainfo(&uri, &state, &local).expect("peer state needs no inventory");
+    assert_eq!(
+        serde_json::to_value(actual).expect("peer state response"),
+        serde_json::to_value(expected).expect("filtered inventory response")
+    );
+}
+
+#[test]
+fn test_peer_state_metainfo_requires_standalone_probe() {
+    let (local, state) = ilm_expiry_group_state(false);
+    for suffix in [
+        "",
+        "?peer-state=false",
+        "?peer-state",
+        "?peer-state=true&peer-state=false",
+        "?buckets=true&peer-state=true",
+        "?peer-state=true&policies=true",
+        "?peer-state=true&users=true",
+        "?peer-state=true&groups=true",
+        "?peer-state=true&metrics=true",
+        "?peer-state=true&ilm-expiry-rules=true",
+        "?peer-state=true&entity=bucket&entityvalue=photos",
+    ] {
+        let uri: Uri = format!("/rustfs/admin/v3/site-replication/metainfo{suffix}")
+            .parse()
+            .expect("metainfo URI");
+        assert!(peer_state_metainfo(&uri, &state, &local).is_none(), "inventory required for {uri}");
+    }
+}
+
+#[test]
 fn test_sr_metainfo_path_preserves_status_query() {
     let uri: Uri = "/rustfs/admin/v3/site-replication/status?buckets=true&entity=bucket&entityvalue=photos"
         .parse()
@@ -4122,6 +4184,54 @@ async fn test_lifecycle_guard_acquire_times_out_with_retryable_503() {
         .expect("acquire after release");
 }
 
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn test_heavy_reconcile_waits_for_lifecycle_lock() {
+    let holder = SiteReplicationLifecycleGuard::acquire().await.expect("hold lifecycle lock");
+    let mut heavy = reconcile_site_replication_wiring(CancellationToken::new());
+    assert!(futures::poll!(heavy.as_mut()).is_pending());
+
+    let mut light = reconcile_site_replication_retry_drain(CancellationToken::new());
+    assert!(futures::poll!(light.as_mut()).is_ready());
+
+    drop(holder);
+    tokio::time::timeout(Duration::from_secs(1), heavy)
+        .await
+        .expect("heavy reconcile should resume on the same tick after the lock is released");
+}
+
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn test_heavy_reconcile_times_out_waiting_for_lifecycle_lock() {
+    let _holder = SiteReplicationLifecycleGuard::acquire().await.expect("hold lifecycle lock");
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(
+        SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT + Duration::from_secs(1),
+        reconcile_site_replication_wiring(CancellationToken::new()),
+    )
+    .await
+    .expect("heavy reconcile must stop waiting at the lifecycle deadline");
+    assert!(started.elapsed() >= SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT);
+}
+
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn test_heavy_reconcile_cancels_while_waiting_for_lifecycle_lock() {
+    let holder = SiteReplicationLifecycleGuard::acquire().await.expect("hold lifecycle lock");
+    let shutdown = CancellationToken::new();
+    let mut heavy = reconcile_site_replication_wiring(shutdown.clone());
+    assert!(futures::poll!(heavy.as_mut()).is_pending());
+
+    shutdown.cancel();
+    assert!(
+        futures::poll!(heavy.as_mut()).is_ready(),
+        "shutdown must end the wait while the lifecycle lock is still held"
+    );
+
+    drop(holder);
+    assert!(SiteReplicationLifecycleGuard::try_acquire().is_some());
+}
+
 /// The 30-second retry drain holds the lifecycle lock for its admission check
 /// at every instant the 600-second reconciler fires. The reconciler must wait
 /// that out; giving up skipped every pass after startup, so IAM and
@@ -4130,7 +4240,7 @@ async fn test_lifecycle_guard_acquire_times_out_with_retryable_503() {
 #[serial]
 async fn heavyweight_reconcile_waits_out_a_concurrent_retry_drain() {
     let drain = SiteReplicationLifecycleGuard::try_acquire().expect("the retry drain takes the lock first");
-    let mut reconcile = reconcile_site_replication_wiring();
+    let mut reconcile = reconcile_site_replication_wiring(CancellationToken::new());
     assert!(
         futures::poll!(reconcile.as_mut()).is_pending(),
         "a held lifecycle lock must delay the heavyweight pass, not cancel it"
@@ -4158,14 +4268,18 @@ async fn preflight_fanout_test_handler(State(state): State<PreflightFanoutTestSt
     (StatusCode::OK, "{}".to_string())
 }
 
-#[tokio::test]
+#[test]
 #[serial]
-async fn test_add_preflight_probes_sites_concurrently() {
-    temp_env::async_with_vars(
-        [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))],
-        add_preflight_probes_sites_concurrently_inner(),
-    )
-    .await;
+fn test_add_preflight_probes_sites_concurrently() {
+    crate::app::gating_test_env::run_large_stack_test("site-add-preflight-fanout", || async {
+        // Even unregistered peers require a successful lookup in the local endpoint registry.
+        let _context = crate::app::gating_test_env::shared_gating_ambient().await;
+        temp_env::async_with_vars(
+            [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))],
+            add_preflight_probes_sites_concurrently_inner(),
+        )
+        .await;
+    });
 }
 
 async fn add_preflight_probes_sites_concurrently_inner() {
@@ -4208,7 +4322,7 @@ async fn add_preflight_probes_sites_concurrently_inner() {
     // which is what caps k unreachable sites at one timeout, not k.
     let infos = tokio::time::timeout(
         SITE_REPLICATION_PEER_REQUEST_TIMEOUT / 2,
-        add_preflight_infos(&sites, &current_state, &local_peer),
+        add_preflight_infos(&sites, &current_state, &local_peer, None),
     )
     .await
     .expect("preflight probes must fan out concurrently, not serially")
@@ -5850,6 +5964,43 @@ fn test_remove_sites_prunes_retry_queue_for_removed_peer() {
         state.iam_deletion_replays.is_empty(),
         "a departed peer's recorded deletions can never be replayed"
     );
+}
+
+#[test]
+fn remove_sites_preserves_pending_work_for_another_deployment_at_the_same_address() {
+    let endpoint = "https://remote.example.com";
+    let mut state = SiteReplicationState::default();
+    state.peers.insert(
+        "current".to_owned(),
+        PeerInfo {
+            deployment_id: "current".to_owned(),
+            ..peer("remote", endpoint)
+        },
+    );
+    for id in ["previous", "current"] {
+        state.retry_queue.push(SiteReplicationRetryEvent {
+            peer_deployment_id: id.to_owned(),
+            peer_endpoint: endpoint.to_owned(),
+            ..Default::default()
+        });
+        state.iam_deletion_replays.push(SiteReplicationIamDeletionReplay {
+            peer_deployment_id: id.to_owned(),
+            peer_endpoint: endpoint.to_owned(),
+            ..Default::default()
+        });
+    }
+    let state = remove_sites(
+        state,
+        SRRemoveReq {
+            site_names: vec!["remote".to_owned()],
+            ..Default::default()
+        },
+    );
+    assert!(state.peers.is_empty());
+    assert_eq!(state.retry_queue.len(), 1);
+    assert_eq!(state.retry_queue[0].peer_deployment_id, "previous");
+    assert_eq!(state.iam_deletion_replays.len(), 1);
+    assert_eq!(state.iam_deletion_replays[0].peer_deployment_id, "previous");
 }
 
 #[test]
@@ -9168,6 +9319,158 @@ fn test_remove_all_purges_local_state_unconditionally() {
         status.err_detail.contains("403 Forbidden"),
         "peer errors are included in err_detail for diagnostics"
     );
+}
+
+fn site_resync_read_fixture() -> SiteReplicationState {
+    let mut state = state_with_peer("remote", "http://data.example:9000");
+    state
+        .peers
+        .extend(state_with_peer("local", "http://local.example:9000").peers);
+    state.resync_status.insert(
+        "remote".into(),
+        SRResyncOpStatus {
+            resync_id: "run-1".into(),
+            op_type: SITE_REPL_RESYNC_START.into(),
+            state: "running".into(),
+            generation: 7,
+            updated_at: Some(OffsetDateTime::UNIX_EPOCH),
+            buckets: vec![
+                ResyncBucketStatus {
+                    bucket: "photos".into(),
+                    target_arn: "arn:minio:replication::remote:photos".into(),
+                    generation: 7,
+                    status: "running".into(),
+                    updated_at: Some(OffsetDateTime::UNIX_EPOCH),
+                    ..Default::default()
+                },
+                ResyncBucketStatus {
+                    bucket: "pending".into(),
+                    status: "pending".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    );
+    state
+}
+
+#[test]
+fn site_resync_read_matches_only_the_exact_run_and_returns_the_full_manifest() {
+    let state = site_resync_read_fixture();
+    for id in ["", "run", "run-1 ", "RUN-1", "remote", "http://data.example:9000"] {
+        let error = recorded_site_resync_status(state.clone(), "local", id).expect_err("unknown run");
+        assert_eq!(error.code(), &S3ErrorCode::NoSuchKey);
+    }
+    let (peer_id, status) = recorded_site_resync_status(state, "local", "run-1").expect("recorded run");
+    assert_eq!(peer_id, "remote");
+    assert_eq!(status.generation, 7);
+    assert_eq!(status.buckets.len(), 2);
+    assert_eq!(status.buckets[1].status, "pending");
+    assert_eq!(status.buckets[1].generation, 0);
+    assert!(status.buckets[1].target_arn.is_empty());
+}
+
+#[test]
+fn site_resync_read_rejects_ambiguous_local_or_reassigned_runs() {
+    let rejected = |state| {
+        let error = recorded_site_resync_status(state, "local", "run-1").expect_err("unsafe identity");
+        assert_eq!(error.code(), &S3ErrorCode::ServiceUnavailable);
+    };
+    let mut duplicate = site_resync_read_fixture();
+    duplicate
+        .peers
+        .extend(state_with_peer("other", "http://other.example:9000").peers);
+    duplicate
+        .resync_status
+        .insert("other".into(), duplicate.resync_status["remote"].clone());
+    rejected(duplicate);
+
+    let mut orphan = site_resync_read_fixture();
+    orphan.peers.remove("remote");
+    orphan
+        .peers
+        .extend(state_with_peer("replacement", "http://data.example:9000").peers);
+    rejected(orphan);
+
+    let mut local = site_resync_read_fixture();
+    let mut run = local.resync_status.remove("remote").expect("run");
+    run.buckets.clear();
+    local.resync_status.insert("local".into(), run);
+    rejected(local);
+
+    let mut wrong_generation = site_resync_read_fixture();
+    wrong_generation.resync_status.get_mut("remote").expect("run").buckets[0].generation = 6;
+    rejected(wrong_generation);
+    let mut wrong_target = site_resync_read_fixture();
+    wrong_target.resync_status.get_mut("remote").expect("run").buckets[0].target_arn =
+        "arn:rustfs:replication::other:photos".into();
+    rejected(wrong_target);
+}
+
+#[test]
+fn site_resync_read_ignores_progress_for_another_target_bucket_or_run() {
+    let (_, status) = recorded_site_resync_status(site_resync_read_fixture(), "local", "run-1").expect("run");
+    let mut bucket = status.buckets[0].clone();
+    let original = serde_json::to_value(&bucket).expect("bucket");
+    for (arn, name, id) in [
+        ("other", "photos", "run-1"),
+        (bucket.target_arn.as_str(), "other", "run-1"),
+        (bucket.target_arn.as_str(), "photos", "run-2"),
+    ] {
+        let mut live = replication::BucketReplicationResyncStatus::default();
+        live.targets_map.insert(
+            arn.into(),
+            replication::TargetReplicationResyncStatus {
+                resync_id: id.into(),
+                bucket: name.into(),
+                replicated_count: 999,
+                resync_status: replication::ResyncStatusType::ResyncCompleted,
+                ..Default::default()
+            },
+        );
+        let mut observed = bucket.clone();
+        assert!(!observe_site_resync_bucket(&mut observed, "run-1", &live));
+        assert_eq!(serde_json::to_value(&observed).expect("bucket"), original);
+    }
+    assert!(!observe_site_resync_bucket(
+        &mut bucket,
+        "run-1",
+        &replication::BucketReplicationResyncStatus::default()
+    ));
+}
+
+#[test]
+fn site_resync_read_uses_observed_progress_without_changing_the_snapshot_clock() {
+    let (_, mut status) = recorded_site_resync_status(site_resync_read_fixture(), "local", "run-1").expect("run");
+    status.buckets.pop();
+    let timestamp = OffsetDateTime::from_unix_timestamp(123).expect("observation time");
+    let mut live = replication::BucketReplicationResyncStatus::default();
+    live.targets_map.insert(
+        status.buckets[0].target_arn.clone(),
+        replication::TargetReplicationResyncStatus {
+            resync_id: "run-1".into(),
+            bucket: "photos".into(),
+            replicated_count: 9,
+            replicated_size: 72,
+            last_update: Some(timestamp),
+            resync_status: replication::ResyncStatusType::ResyncCompleted,
+            ..Default::default()
+        },
+    );
+    let mut snapshot = None;
+    for _ in 0..2 {
+        assert!(observe_site_resync_bucket(&mut status.buckets[0], "run-1", &live));
+        status.updated_at = status.updated_at.max(status.buckets[0].updated_at);
+        summarize_site_resync_progress(&mut status);
+        assert_eq!((status.completed_buckets, status.replicated_objects, status.replicated_bytes), (1, 9, 72));
+        assert_eq!(status.updated_at, Some(timestamp));
+        assert_eq!(status.completed_at, Some(timestamp));
+        let encoded = serde_json::to_vec(&status).expect("snapshot");
+        if let Some(previous) = snapshot.replace(encoded.clone()) {
+            assert_eq!(previous, encoded);
+        }
+    }
 }
 
 #[test]

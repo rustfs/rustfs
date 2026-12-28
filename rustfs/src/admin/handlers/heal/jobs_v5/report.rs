@@ -1,0 +1,220 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use rustfs_madmin::heal_commands::HealResultItem;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum State {
+    Running,
+    Succeeded,
+    Partial,
+    Failed,
+    Cancelled,
+}
+
+impl State {
+    pub(super) fn from_report(payload: &HealTaskStatusPayload) -> S3Result<Self> {
+        let execution = payload
+            .outcome
+            .as_ref()
+            .and_then(|outcome| outcome["execution"]["state"].as_str());
+        match (payload.summary.as_str(), payload.cancelled) {
+            ("running", false) => Ok(Self::Running),
+            ("finished", false) => Ok(Self::Succeeded),
+            ("stopped", true) => Ok(Self::Cancelled),
+            ("stopped", false) if execution == Some("completed_with_errors") => Ok(Self::Partial),
+            ("stopped", false) => Ok(Self::Failed),
+            _ => Err(unavailable()),
+        }
+    }
+
+    fn progress(self, payload: &HealTaskStatusPayload) -> Value {
+        let mut result = json!({"state":self});
+        if let Some(counts) = payload.progress.as_ref()
+            && counts["counterUnknown"] != true
+        {
+            if let Some(scanned) = counts["objectsScanned"].as_u64() {
+                result["completed"] = json!(scanned.to_string());
+            }
+            if counts["baselineKnown"] == true
+                && let Some(total) = counts["objectsTotalCount"].as_u64()
+            {
+                result["total"] = json!(total.to_string());
+            }
+        }
+        if matches!(self, Self::Failed | Self::Partial) {
+            result["lastError"] =
+                json!({"field":"progress","reason":if self == Self::Partial {"HEAL_PARTIAL"} else {"HEAL_FAILED"}});
+        }
+        result
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Page {
+    page_size: Option<String>,
+    page_token: Option<String>,
+}
+
+// Only the bounded, redacted observations go in the authenticated cursor.
+// The live ring can slide and a legacy terminal marker can lack its report.
+// Pinning this projection keeps continuation stable through both transitions.
+const MAX_ITEMS: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum Observation {
+    #[serde(rename = "r")]
+    Repaired,
+    #[serde(rename = "i")]
+    Issue,
+    #[serde(rename = "o")]
+    Observed,
+    #[serde(rename = "t")]
+    Truncated,
+}
+
+impl Observation {
+    fn from_item(item: &HealResultItem) -> Self {
+        if item.after.drives.iter().any(|drive| drive.state != "ok") {
+            Self::Issue
+        } else if item.drives_healed().is_some_and(|count| count > 0) {
+            Self::Repaired
+        } else {
+            Self::Observed
+        }
+    }
+
+    fn finding(self, position: usize) -> Value {
+        let reason = match self {
+            Self::Repaired => "DRIVE_STATE_IMPROVED",
+            Self::Issue => "DRIVE_NOT_OK",
+            Self::Observed => "HEAL_RESULT_RECORDED",
+            Self::Truncated => "HEAL_RESULTS_TRUNCATED",
+        };
+        json!({"field":format!("items[{position}]"),"reason":reason})
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    offset: usize,
+    items: Vec<Observation>,
+}
+
+impl Snapshot {
+    fn capture(payload: &HealTaskStatusPayload) -> S3Result<Self> {
+        if payload.items.len() > MAX_ITEMS {
+            return Err(unavailable());
+        }
+        let items = payload
+            .items
+            .iter()
+            .map(Observation::from_item)
+            .chain(payload.truncated.then_some(Observation::Truncated))
+            .collect();
+        Ok(Self { offset: 0, items })
+    }
+
+    fn take(&mut self, size: usize) -> S3Result<Vec<Value>> {
+        if self.items.len() > MAX_ITEMS + 1 || self.offset > self.items.len() || size == 0 {
+            return Err(invalid_page_token());
+        }
+        let end = self.offset.saturating_add(size).min(self.items.len());
+        let items = (self.offset..end).map(|i| self.items[i].finding(i)).collect();
+        self.offset = end;
+        Ok(items)
+    }
+}
+
+pub(super) struct Window {
+    size: Option<usize>,
+    snapshot: Option<Snapshot>,
+}
+
+impl Page {
+    pub(super) fn open(self, scope: &PageScope) -> S3Result<Window> {
+        let details = self.page_size.is_some() || self.page_token.is_some();
+        let size = details.then(|| page_size(self.page_size.as_deref())).transpose()?;
+        let snapshot = scope.decode(self.page_token.as_deref())?;
+        Ok(Window { size, snapshot })
+    }
+}
+
+impl Window {
+    pub(super) fn needs_items(&self) -> bool {
+        self.size.is_some() && self.snapshot.is_none()
+    }
+
+    pub(super) fn render(self, job: &Job, payload: &HealTaskStatusPayload, scope: &PageScope) -> S3Result<Value> {
+        let mut view = job.accepted()?;
+        view["progress"] = State::from_report(payload)?.progress(payload);
+        if let Some(size) = self.size {
+            let mut snapshot = match self.snapshot {
+                Some(snapshot) => snapshot,
+                None => Snapshot::capture(payload)?,
+            };
+            view["items"] = Value::Array(snapshot.take(size)?);
+            if snapshot.offset < snapshot.items.len() {
+                view["nextPageToken"] = json!(scope.encode(&snapshot)?);
+            }
+        }
+        Ok(view)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_resumes_after_ring_eviction_and_redacts_the_wire_items() {
+        let item = HealResultItem {
+            object: "private-key".into(),
+            detail: "private-endpoint".into(),
+            ..Default::default()
+        };
+        let mut report = HealTaskStatusPayload {
+            items: vec![item; MAX_ITEMS],
+            truncated: true,
+            ..Default::default()
+        };
+        let mut cursor = Snapshot::capture(&report).expect("bounded projection");
+        let mut result = cursor.take(2).expect("first two");
+        report.items.clear();
+        let bytes = serde_json::to_vec(&cursor).expect("checkpoint");
+        assert!(bytes.len() < 8 * 1024);
+        let mut restored: Snapshot = serde_json::from_slice(&bytes).expect("resume");
+        for size in [500, 500, 23] {
+            result.extend(restored.take(size).expect("next page"));
+        }
+        assert_eq!(result.len(), MAX_ITEMS + 1);
+        for (index, finding) in result.iter().enumerate() {
+            assert_eq!(finding["field"], format!("items[{index}]"));
+        }
+        assert_eq!(result[MAX_ITEMS]["reason"], "HEAL_RESULTS_TRUNCATED");
+        assert!(!serde_json::to_string(&result).expect("findings").contains("private-"));
+        restored.offset = usize::MAX;
+        assert!(restored.take(1).is_err());
+    }
+
+    #[test]
+    fn heal_job_progress_never_invents_a_total_or_discloses_current_object() {
+        let mut payload = HealTaskStatusPayload {
+            summary: "running".into(),
+            progress: Some(json!({"currentObject":"private-key","objectsTotalCount":0,"objectsScanned":u64::MAX})),
+            ..Default::default()
+        };
+        assert_eq!(
+            State::Running.progress(&payload),
+            json!({"state":"RUNNING","completed":u64::MAX.to_string()})
+        );
+        payload.progress = Some(json!({"baselineKnown":true,"objectsTotalCount":0,"objectsScanned":0}));
+        assert_eq!(State::Running.progress(&payload)["total"], "0");
+        payload.progress = Some(json!({"counterUnknown":true,"objectsScanned":4}));
+        assert_eq!(State::Running.progress(&payload), json!({"state":"RUNNING"}));
+    }
+}

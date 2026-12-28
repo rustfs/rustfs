@@ -56,7 +56,7 @@ def _verify_sigv4(method, path, headers, body, access, secret):
     return True, "ok"
 
 
-def _fixture_server(target, value, *, permissions_status=200):
+def _fixture_server(target, value, *, permissions_status=200, headless_permissions_status=200):
     version = (
         f"rustfs {value['version']}\n"
         f"build target : {verify.TRIPLES[target]}\n"
@@ -64,9 +64,10 @@ def _fixture_server(target, value, *, permissions_status=200):
         f"rust version : {value['toolchain']}\n"
     )
     return f'''#!/usr/bin/env python3
-import json, sys, threading
+import json, os, sys, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 store = {{}}
+console_enabled = os.environ.get('RUSTFS_CONSOLE_ENABLE') == 'true'
 if '--version' in sys.argv:
     print({version!r}, end='')
 else:
@@ -74,6 +75,8 @@ else:
         def log_message(self, format, *args):
             pass
         def do_GET(self):
+            if self.path.startswith('/rustfs/console/') and not console_enabled:
+                self.send_response(404); self.end_headers(); return
             if self.path == '/rustfs/console/version':
                 payload = json.dumps({{'version': {value['version']!r}, 'version_info': 'RELEASE.fixture', 'date': '2026-01-01T00:00:00Z'}}).encode()
                 self.send_response(200)
@@ -97,8 +100,9 @@ else:
             length = int(self.headers.get('Content-Length', '0'))
             body = json.loads(self.rfile.read(length).decode())
             if self.path == '/rustfs/admin/v4/account/permissions':
-                if {permissions_status} != 200:
-                    self.send_response({permissions_status})
+                status = {permissions_status} if console_enabled else {headless_permissions_status}
+                if status != 200:
+                    self.send_response(status)
                     self.end_headers()
                     return
                 results = [{{'id': item['id'], 'decision': 'allowed'}} for item in body.get('checks', [])]
@@ -500,6 +504,7 @@ class NativeCliHardeningTests(unittest.TestCase):
         self.assertIn("== linkage (readelf -d --wide) ==", identity_log)
         self.assertIn("There is no dynamic section in this file.", identity_log)
         self.assertIn("POST /rustfs/admin/v4/account/permissions HTTP 200", startup_log)
+        self.assertIn("Management API with Console disabled: GET /rustfs/admin/v3/info HTTP 200", startup_log)
 
         dynamic_readelf = (
             "#!/bin/sh\n"
@@ -525,6 +530,16 @@ class NativeCliHardeningTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("POST /rustfs/admin/v4/account/permissions returned HTTP 426", result.stderr)
         self.assertNotIn("identity-macos-aarch64-startup.json", receipts)
+
+
+    def test_cli_rejects_missing_permissions_when_console_is_disabled(self):
+        value = inputs()
+        source = _fixture_server("linux-x86_64-musl", value, headless_permissions_status=404)
+        static_readelf = "#!/bin/sh\nprintf 'There is no dynamic section in this file.\\n'\n"
+        result, receipts, _, _ = self._run_native("linux-x86_64-musl", source, {"readelf": static_readelf})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("POST /rustfs/admin/v4/account/permissions returned HTTP 404", result.stderr)
+        self.assertNotIn("identity-linux-x86_64-musl-startup.json", receipts)
 
 
 if __name__ == "__main__":

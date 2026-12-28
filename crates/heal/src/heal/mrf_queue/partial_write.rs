@@ -374,6 +374,9 @@ pub(super) struct PartialWriteLifecycleSummary {
 struct ResponsibilityIndex {
     active: BTreeMap<Uuid, PartialWriteKey>,
     parked: BTreeMap<Uuid, PartialWriteKey>,
+    // Paired with the process-local checkpoint owner. Counts alone cannot
+    // detect an in-place transition or an insertion followed by a removal.
+    generation: u64,
     held_since: BTreeSet<(u64, Uuid)>,
     accepted_at: BTreeSet<(u64, Uuid)>,
     blocked_generation: usize,
@@ -388,6 +391,7 @@ impl ResponsibilityIndex {
     }
 
     fn insert(&mut self, entry: &Responsibility, key: PartialWriteKey) {
+        self.generation = self.generation.wrapping_add(1);
         if entry.is_parked() {
             self.parked.insert(entry.responsibility_id, key);
             self.track_parked(entry, true);
@@ -397,6 +401,7 @@ impl ResponsibilityIndex {
     }
 
     fn remove(&mut self, entry: &Responsibility) {
+        self.generation = self.generation.wrapping_add(1);
         if entry.is_parked() {
             self.parked.remove(&entry.responsibility_id);
             self.track_parked(entry, false);
@@ -1289,7 +1294,12 @@ impl PartialWrites {
     pub(super) fn rotate_management_revision(&mut self, id: Uuid) {
         if let Some(entry) = self.index.get(&id).and_then(|key| self.entries.get_mut(key)) {
             entry.revision = entry.revision.wrapping_add(1);
+            self.index.generation = self.index.generation.wrapping_add(1);
         }
+    }
+
+    pub(super) fn management_generation(&self) -> u64 {
+        self.index.generation
     }
 
     pub(super) fn management_revision(&self, id: Uuid, owner: Uuid) -> Option<String> {

@@ -3232,6 +3232,44 @@ impl NotificationSys {
         })
     }
 
+    /// Read capabilities from every remote member of the pinned store topology.
+    /// A missing member, old node or exhausted deadline invalidates the set.
+    pub fn admin_v5_peer_capabilities<'a>(
+        &'a self,
+        endpoints: &'a EndpointServerPools,
+    ) -> BoxFuture<'a, Option<Vec<rustfs_protos::proto_gen::node_service::AdminV5PeerCapabilities>>> {
+        Box::pin(async move {
+            let expected: Vec<_> = endpoints
+                .peer_grid_host_slots_sorted()
+                .into_iter()
+                .filter_map(|(host, grid_host, is_local)| (!is_local).then_some((host, grid_host)))
+                .collect();
+            if expected.is_empty()
+                || expected.iter().map(|(host, _)| host).ne(&self.peer_topology_hosts)
+                || expected.len() != self.peer_clients.len()
+                || !self.peer_clients.iter().zip(expected).all(|(client, (host, grid_host))| {
+                    client.as_ref().is_some_and(|client| {
+                        client.topology_member() == host && Some(client.grid_host.as_str()) == grid_host.as_deref()
+                    })
+                })
+            {
+                return None;
+            }
+
+            timeout(
+                admin_peer_probe_timeout(),
+                stream::iter(0..self.peer_clients.len())
+                    .map(|idx| async move { self.peer_clients[idx].as_ref()?.admin_v5_capabilities().await.ok().flatten() })
+                    .buffer_unordered(LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY)
+                    .collect::<Vec<_>>(),
+            )
+            .await
+            .ok()?
+            .into_iter()
+            .collect()
+        })
+    }
+
     pub fn server_info(&self) -> BoxFuture<'_, Vec<ServerProperties>> {
         Box::pin(async move {
             let mut futures = Vec::with_capacity(self.peer_clients.len());
@@ -3578,14 +3616,6 @@ impl NotificationSys {
 
     pub fn stop_rebalance_failures<'a>(&'a self, expected_rebalance_id: Option<&'a str>) -> BoxFuture<'a, Result<Vec<String>>> {
         Box::pin(async move {
-            info!(
-                event = EVENT_NOTIFICATION_PEER_PROPAGATION,
-                component = LOG_COMPONENT_ECSTORE,
-                subsystem = LOG_SUBSYSTEM_NOTIFICATION,
-                action = "stop_rebalance",
-                state = "started",
-                "notification peer propagation"
-            );
             let Some(store) = runtime_sources::object_store_handle() else {
                 error!(
                     event = EVENT_NOTIFICATION_PEER_PROPAGATION,
@@ -3598,7 +3628,13 @@ impl NotificationSys {
                 );
                 return Err(Error::other("stop_rebalance: object layer not initialized"));
             };
+            self.stop_rebalance_failures_for_store(&store, expected_rebalance_id).await
+        })
+    }
 
+    /// Propagate a stop without repeating the caller's durable local transition.
+    pub fn stop_rebalance_peer_failures<'a>(&'a self, expected_rebalance_id: Option<&'a str>) -> BoxFuture<'a, Vec<String>> {
+        Box::pin(async move {
             let mut failures = Vec::new();
 
             let mut futures = Vec::with_capacity(self.peer_clients.len());
@@ -3650,6 +3686,27 @@ impl NotificationSys {
                 }
             }
 
+            failures
+        })
+    }
+
+    /// Stop the named run on the request's storage instance and its remote peers.
+    pub fn stop_rebalance_failures_for_store<'a>(
+        &'a self,
+        store: &'a Arc<crate::store::ECStore>,
+        expected_rebalance_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            info!(
+                event = EVENT_NOTIFICATION_PEER_PROPAGATION,
+                component = LOG_COMPONENT_ECSTORE,
+                subsystem = LOG_SUBSYSTEM_NOTIFICATION,
+                action = "stop_rebalance",
+                state = "started",
+                "notification peer propagation"
+            );
+
+            let failures = self.stop_rebalance_peer_failures(expected_rebalance_id).await;
             let local_rebalance_id = match expected_rebalance_id {
                 Some(expected_id) => Some(expected_id.to_owned()),
                 None => store.current_rebalance_id().await,

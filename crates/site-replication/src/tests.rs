@@ -45,6 +45,34 @@ pub(crate) struct StubSiteReplicationHost;
 
 pub(crate) static TEST_HOST: StubSiteReplicationHost = StubSiteReplicationHost;
 
+#[derive(Clone, Default)]
+pub(super) struct RetryConfig {
+    objects: HashMap<&'static str, Vec<u8>>,
+    registry_reads: Arc<AtomicU64>,
+    tls_builds: Arc<AtomicU64>,
+    pub(super) edit_received: Option<Arc<AtomicBool>>,
+}
+
+impl RetryConfig {
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        if path == admin_endpoint::ENDPOINTS_PATH {
+            self.registry_reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.objects.get(path).cloned()
+    }
+}
+
+#[async_trait]
+impl ConfigObjectReadTx for RetryConfig {
+    async fn read_no_lock(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.read(path))
+    }
+}
+
+tokio::task_local! {
+    pub(super) static RETRY_CONFIG: RetryConfig;
+}
+
 struct StubStateLockProbe {
     lock: tokio::sync::RwLock<()>,
     state_json: Vec<u8>,
@@ -80,8 +108,8 @@ struct StubConfigReadTx {
 
 #[async_trait]
 impl ConfigObjectReadTx for StubConfigReadTx {
-    async fn read_no_lock(&self, _path: &str) -> Result<Option<Vec<u8>>, String> {
-        Ok(Some(self.state_json.clone()))
+    async fn read_no_lock(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok((path == SITE_REPLICATION_STATE_PATH).then(|| self.state_json.clone()))
     }
 }
 
@@ -91,8 +119,8 @@ struct StubConfigWriteTx {
 
 #[async_trait]
 impl ConfigObjectWriteTx for StubConfigWriteTx {
-    async fn read_no_lock(&self, _path: &str) -> Result<Option<Vec<u8>>, String> {
-        Ok(Some(self.state_json.clone()))
+    async fn read_no_lock(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok((path == SITE_REPLICATION_STATE_PATH).then(|| self.state_json.clone()))
     }
 
     async fn save_no_lock(&self, _path: &str, _data: Vec<u8>) -> Result<(), String> {
@@ -139,16 +167,23 @@ impl SiteReplicationHost for StubSiteReplicationHost {
     }
 
     async fn current_outbound_tls_state(&self) -> GlobalPublishedOutboundTlsState {
-        empty_outbound_tls_state()
+        let _ = RETRY_CONFIG.try_with(|config| config.tls_builds.fetch_add(1, Ordering::Relaxed));
+        GlobalPublishedOutboundTlsState {
+            generation: self.current_outbound_tls_generation(),
+            ..empty_outbound_tls_state()
+        }
     }
 
     fn is_storage_ready(&self) -> bool {
         false
     }
 
-    async fn read_config(&self, _path: &str) -> Result<Option<Vec<u8>>, ConfigLockError> {
+    async fn read_config(&self, path: &str) -> Result<Option<Vec<u8>>, ConfigLockError> {
+        if let Ok(data) = RETRY_CONFIG.try_with(|config| config.read(path)) {
+            return Ok(data);
+        }
         match STUB_STATE_LOCK_PROBE.lock().expect("state lock probe").clone() {
-            Some(probe) => Ok(Some(probe.state_json.clone())),
+            Some(probe) => Ok((path == SITE_REPLICATION_STATE_PATH).then(|| probe.state_json.clone())),
             None => Err(ConfigLockError::NotInit),
         }
     }
@@ -170,9 +205,18 @@ impl SiteReplicationHost for StubSiteReplicationHost {
 
     async fn with_config_read_lock(
         &self,
-        _path: String,
+        path: String,
         operation: ConfigReadLockOp,
     ) -> Result<S3Result<BoxedAny>, ConfigLockError> {
+        if let Ok(config) = RETRY_CONFIG.try_with(Clone::clone) {
+            assert_eq!(path, SITE_REPLICATION_STATE_PATH);
+            let edit_received = config.edit_received.clone();
+            let result = operation(Box::new(config)).await;
+            if let Some(received) = edit_received {
+                assert!(!received.load(Ordering::SeqCst), "peer edit sent before the read lock was released");
+            }
+            return Ok(result);
+        }
         let Some(probe) = STUB_STATE_LOCK_PROBE.lock().expect("state lock probe").clone() else {
             return Err(ConfigLockError::NotInit);
         };
@@ -565,6 +609,39 @@ fn peer_url_join_preserves_wire_path_and_query_encoding() {
 }
 
 #[tokio::test]
+#[serial]
+async fn cached_legacy_peer_client_does_not_retain_removed_tls_trust() {
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        for skip_tls_verify in [false, true] {
+            let (endpoint, ca, server) = spawn_test_tls_server().await;
+            let mut peer = PeerInfo {
+                endpoint,
+                deployment_id: Uuid::new_v4().to_string(),
+                ca_cert_pem: if skip_tls_verify { String::new() } else { ca },
+                skip_tls_verify,
+                ..PeerInfo::default()
+            };
+            let original = PeerConnection::try_from(&peer).expect("configured peer");
+            site_replication_client_for(&TEST_HOST, &original)
+                .await
+                .expect("prime trusted pool");
+            peer.skip_tls_verify = false;
+            peer.ca_cert_pem.clear();
+            let reset = PeerConnection::try_from(&peer).expect("reverted peer");
+            let client = site_replication_client_for(&TEST_HOST, &reset).await.expect("strict client");
+            let err = client
+                .get(reset.endpoint())
+                .send()
+                .await
+                .expect_err("removed trust cannot survive in a pool");
+            assert!(err.is_connect());
+            assert!(!server.await.expect("peer TLS handshake"));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn peer_clients_isolate_skip_and_custom_ca_trust() {
     let outbound_tls = empty_outbound_tls_state();
 
@@ -725,6 +802,13 @@ fn test_stored_peer_tls_settings_preserve_configured_values() {
 
     assert_eq!(stored_peer_tls_settings(Some(&stored_peer)), (true, "custom-ca".to_string()));
     assert_eq!(stored_peer_tls_settings(None), (false, String::new()));
+}
+
+fn drain_peer(id: &str) -> PeerInfo {
+    PeerInfo {
+        deployment_id: id.to_string(),
+        ..peer(id, &format!("https://{id}.example.com"))
+    }
 }
 
 fn drain_event(peer: &str, path: &str, retry_count: u32, updated_at: Option<OffsetDateTime>) -> SiteReplicationRetryEvent {
@@ -1618,7 +1702,7 @@ fn test_delete_bucket_broadcast_fences_target_membership_through_delivery() {
 
 #[test]
 fn test_bucket_retry_settlement_preserves_a_newer_same_path_failure() {
-    let peer = peer("remote", "https://remote.example.com");
+    let peer = drain_peer("remote");
     let path = "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=configure-replication";
     let observed_at = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("timestamp");
     let observed = drain_event("remote", path, 1, Some(observed_at));
@@ -1632,6 +1716,40 @@ fn test_bucket_retry_settlement_preserves_a_newer_same_path_failure() {
     let current = queue[0].clone();
     assert_eq!(settle_observed_site_replication_retry_event(&mut queue, &peer, &current), 1);
     assert!(queue.is_empty());
+}
+
+#[test]
+fn successful_make_settles_only_its_observed_configuration() {
+    let peer = drain_peer("east");
+    let make = "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=make-with-versioning";
+    let configure = "/rustfs/admin/v3/site-replication/peer/bucket-ops?operation=configure-replication&bucket=photos";
+    let other = "/rustfs/admin/v3/site-replication/peer/bucket-ops?operation=configure-replication&bucket=photos-2";
+    let observed = drain_event("east", make, 2, None);
+    let initial = vec![
+        observed.clone(),
+        drain_event("east", configure, 1, None),
+        drain_event("east", other, 1, None),
+        drain_event("west", configure, 1, None),
+    ];
+    let covered = retry::observed_bucket_configurations(&initial, &peer, "photos");
+    assert_eq!(covered.len(), 1);
+
+    let mut queue = initial.clone();
+    assert!(retry::settle_observed_replay(&mut queue, &peer, &observed, &covered));
+    assert_eq!(queue.len(), 2);
+    assert_eq!(queue[0].path, other);
+    assert_eq!(queue[1].peer_deployment_id, "west");
+
+    let mut refreshed = initial.clone();
+    refreshed[1].id = "new-configuration".to_owned();
+    assert!(retry::settle_observed_replay(&mut refreshed, &peer, &observed, &covered));
+    assert_eq!(refreshed.len(), 3);
+    assert_eq!(refreshed[0].id, "new-configuration");
+
+    let mut replaced = initial;
+    replaced[0].id = "new-make".to_owned();
+    assert!(!retry::settle_observed_replay(&mut replaced, &peer, &observed, &covered));
+    assert_eq!(replaced.len(), 4);
 }
 
 #[test]
@@ -1748,7 +1866,7 @@ fn test_site_replication_retry_backoff_schedule() {
 #[test]
 fn test_retry_error_marks_peer_unreachable_only_for_connection_failures() {
     let mut queue = Vec::new();
-    let peer = peer("remote", "https://remote.example.com");
+    let peer = drain_peer("remote");
     let bucket_make = "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=make-with-versioning";
 
     upsert_site_replication_retry_event(
@@ -1871,6 +1989,47 @@ fn test_actionable_site_replication_retry_events_filters() {
     let actionable = actionable_site_replication_retry_events(&state, now);
     assert_eq!(actionable.len(), 1, "only the due, replayable, known-peer event is actionable");
     assert_eq!(actionable[0].path, SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH);
+}
+
+#[test]
+fn retry_configuration_waits_for_the_same_peer_and_bucket_make() {
+    let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("timestamp");
+    let mut state = SiteReplicationState::default();
+    for id in ["east", "west"] {
+        state
+            .peers
+            .insert(id.to_owned(), peer(id, &format!("https://{id}.example.com")));
+    }
+    let make = "/rustfs/admin/v3/site-replication/peer/bucket-ops?operation=make-with-versioning&bucket=photos";
+    let configure = "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=configure-replication";
+    let other = "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos-2&operation=configure-replication";
+    state.retry_queue = vec![
+        drain_event("east", configure, 1, None),
+        drain_event("west", configure, 1, None),
+        drain_event("east", other, 1, None),
+        drain_event("east", make, 2, Some(now)),
+    ];
+    let selected = |events: Vec<SiteReplicationRetryEvent>| {
+        events
+            .into_iter()
+            .map(|event| (event.peer_deployment_id, event.path))
+            .collect::<Vec<_>>()
+    };
+    let mut expected = vec![
+        ("west".to_owned(), configure.to_owned()),
+        ("east".to_owned(), other.to_owned()),
+    ];
+    assert_eq!(selected(lightweight_retry_drain_partition(&state, now).0), expected);
+    assert_eq!(selected(actionable_site_replication_retry_events(&state, now)), expected);
+
+    // Promotion does not guarantee that the make will succeed this tick.
+    state.retry_queue[3].updated_at = None;
+    expected.push(("east".to_owned(), make.to_owned()));
+    assert_eq!(selected(actionable_site_replication_retry_events(&state, now)), expected);
+    state.retry_queue.pop();
+    expected.pop();
+    expected.insert(0, ("east".to_owned(), configure.to_owned()));
+    assert_eq!(selected(lightweight_retry_drain_partition(&state, now).0), expected);
 }
 
 /// The deferred subset is the probe's territory: replayable events held back
@@ -2045,7 +2204,7 @@ fn test_heavyweight_horizon_absorbs_tick_phase() {
 /// falls through to removal), or the drain would spin on them forever.
 #[test]
 fn test_settle_clears_legacy_none_generation_event_for_generation_scoped_success() {
-    let target = peer("remote", "https://remote.example.com");
+    let target = drain_peer("remote");
     let mut queue = vec![drain_event("remote", SITE_REPLICATION_PEER_EDIT_PATH, 1, None)];
     assert!(queue[0].edit_generation.is_none());
 
@@ -2061,7 +2220,7 @@ fn test_settle_clears_legacy_none_generation_event_for_generation_scoped_success
 /// during the delivery window, which keeps the entry drain-eligible.
 #[test]
 fn test_escalate_up_to_marks_snapshot_replayed_and_keeps_newer_failures() {
-    let target = peer("remote", "https://remote.example.com");
+    let target = drain_peer("remote");
     let path = "/rustfs/admin/v3/site-replication/peer/iam-item";
     let snapshot_at = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("timestamp");
 
@@ -2878,6 +3037,7 @@ fn test_site_replication_repair_partial_retry_skips_completed_tasks_and_survives
     let (second_index, second_task) = &tasks[1];
     let now = OffsetDateTime::UNIX_EPOCH;
     let mut operation = SiteReplicationRepairOperation {
+        binding: None,
         operation_id: Uuid::new_v4().to_string(),
         preflight_token: site_replication_repair_preflight_token(&state, &plan, b"test-signing-key").expect("preflight token"),
         plan_token: site_replication_repair_plan_token(&state, &plan).expect("plan token"),
@@ -3257,7 +3417,7 @@ fn test_retry_stats_for_state_counts_pending_and_failed() {
 }
 
 #[test]
-fn test_retry_event_dequeue_matches_deployment_id_or_endpoint() {
+fn retry_identity_follows_the_deployment_across_moves_but_not_endpoint_reuse() {
     let peer = PeerInfo {
         deployment_id: "current-dep".to_string(),
         ..peer("remote", "https://remote.example.com")
@@ -3273,18 +3433,93 @@ fn test_retry_event_dequeue_matches_deployment_id_or_endpoint() {
         },
         SiteReplicationRetryEvent {
             id: "different-path".to_string(),
-            peer_deployment_id: "old-dep".to_string(),
+            peer_deployment_id: peer.deployment_id.clone(),
             peer_endpoint: "https://remote.example.com".to_string(),
             path: "/rustfs/admin/v3/site-replication/peer/bucket-meta".to_string(),
             ..Default::default()
         },
+        drain_event("current-dep", path, 1, None),
+        SiteReplicationRetryEvent {
+            id: "unbound".to_string(),
+            peer_endpoint: peer.endpoint.clone(),
+            path: path.to_string(),
+            ..Default::default()
+        },
     ];
 
+    let unbound = PeerInfo {
+        deployment_id: String::new(),
+        ..peer.clone()
+    };
+    assert_eq!(dequeue_site_replication_retry_events(&mut queue, &unbound, path), 0);
     let removed = dequeue_site_replication_retry_events(&mut queue, &peer, path);
 
     assert_eq!(removed, 1);
-    assert_eq!(queue.len(), 1);
-    assert_eq!(queue[0].id, "different-path");
+    assert_eq!(
+        queue.iter().map(|event| event.id.as_str()).collect::<Vec<_>>(),
+        ["same-endpoint", "different-path", "unbound"]
+    );
+}
+
+#[test]
+fn retry_identity_keeps_legacy_rows_separate_when_the_endpoint_is_reused() {
+    let mut queue = ["old", "new", "", ""]
+        .map(|id| SiteReplicationRetryEvent {
+            peer_endpoint: "https://shared.example.com".to_string(),
+            ..drain_event(id, SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH, 1, None)
+        })
+        .to_vec();
+    assert!(normalize_collapsed_retry_queue_paths(&mut queue));
+    assert_eq!(queue.len(), 4);
+    assert!(
+        queue
+            .iter()
+            .all(|event| event.path == SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH)
+    );
+    assert!(!normalize_collapsed_retry_queue_paths(&mut queue));
+}
+
+#[test]
+fn retry_identity_isolates_iam_deletion_replay_and_settlement() {
+    let old = PeerInfo {
+        deployment_id: "old".to_string(),
+        ..peer("remote", "https://shared.example.com")
+    };
+    let replacement = PeerInfo {
+        deployment_id: "new".to_string(),
+        ..old.clone()
+    };
+    let mut state = deletion_replay_state(&replacement);
+    let item = user_delete_item("alice");
+    record_failed_iam_delivery(&mut state, &old, &item, "offline").expect("historical delivery");
+    let retained = state.iam_deletion_replays[0].id.clone();
+    let event = state.retry_queue[0].id.clone();
+    let mut state = parse_site_replication_state(&serde_json::to_vec(&state).expect("persist queue")).expect("reload queue");
+    assert_eq!(state.iam_deletion_replays.len(), 1);
+    assert!(iam_deletion_replays_for_peer(&state, &replacement).is_empty());
+    record_failed_iam_delivery(&mut state, &replacement, &item, "offline").expect("new delivery");
+    assert_eq!(state.retry_queue.len(), 2);
+    assert_eq!(state.iam_deletion_replays.len(), 2);
+    let due = actionable_site_replication_retry_events(&state, OffsetDateTime::now_utc() + time::Duration::days(2));
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].peer_deployment_id, replacement.deployment_id);
+    clear_iam_deletion_replays_for_peer(&mut state, &replacement);
+    assert_eq!(
+        dequeue_site_replication_retry_events_including_escalated(
+            &mut state.retry_queue,
+            &replacement,
+            SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH
+        ),
+        1
+    );
+    assert_eq!(state.retry_queue[0].id, event);
+    assert_eq!(state.iam_deletion_replays.len(), 1);
+    assert_eq!(state.iam_deletion_replays[0].id, retained);
+    let moved = PeerInfo {
+        endpoint: "https://moved.example.com".to_string(),
+        ..old
+    };
+    assert_eq!(iam_deletion_replays_for_peer(&state, &moved)[0].id, retained);
 }
 
 #[test]
@@ -4296,7 +4531,7 @@ fn test_retry_snapshot_tombstones_removed_service_accounts() {
 
 /// Spawns a one-shot HTTP peer that answers 200 and flips the returned flag
 /// once a request head has arrived.
-async fn spawn_reached_probe_peer() -> (String, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+pub(super) async fn spawn_reached_probe_peer() -> (String, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind healthy peer");
     let endpoint = format!("http://{}", listener.local_addr().expect("healthy peer address"));
     let reached = Arc::new(AtomicBool::new(false));
@@ -4465,6 +4700,258 @@ fn broadcast_runtime_with_failing_peer_before_healthy(failing_endpoint: &str, he
 
 const BROADCAST_PROBE_DELETE_BUCKET_PATH: &str =
     "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=delete-bucket";
+
+pub(super) fn retry_peer() -> PeerInfo {
+    PeerInfo {
+        deployment_id: Uuid::new_v4().to_string(),
+        endpoint: "http://data.example.com:9000".into(),
+        ..Default::default()
+    }
+}
+
+pub(super) fn retry_config(peer: &PeerInfo, endpoint: &str, revision: u64) -> RetryConfig {
+    let state = SiteReplicationState {
+        peers: BTreeMap::from([(peer.deployment_id.clone(), peer.clone())]),
+        ..Default::default()
+    };
+    let bindings = serde_json::json!({
+        (peer.deployment_id.clone()): {
+            "deployment_id": peer.deployment_id,
+            "revision": revision,
+            "data_origin": peer.endpoint,
+            "admin_origin": endpoint
+        }
+    });
+    RetryConfig {
+        objects: HashMap::from([
+            (SITE_REPLICATION_STATE_PATH, serde_json::to_vec(&state).expect("state")),
+            (admin_endpoint::ENDPOINTS_PATH, serde_json::to_vec(&bindings).expect("bindings")),
+        ]),
+        ..Default::default()
+    }
+}
+
+async fn retry_send(peer: &PeerInfo, transport: &PeerTransport) -> S3Result<bool> {
+    send_retry_request_if_peer_current(
+        &TEST_HOST,
+        peer,
+        transport,
+        BROADCAST_PROBE_DELETE_BUCKET_PATH,
+        "test-access",
+        "test-secret",
+        serde_json::json!({}),
+    )
+    .await
+}
+
+#[tokio::test]
+#[serial]
+async fn replay_requires_the_registered_deployment_on_the_live_management_connection() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let peer = retry_peer();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let actual = serde_json::json!({"deploymentID": peer.deployment_id});
+    let other = serde_json::json!({"deploymentID": Uuid::new_v4().to_string()});
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        for (status, body, allowed) in [
+            ("403 Forbidden", actual.to_string(), false),
+            ("200 OK", serde_json::json!({"deploymentID": Uuid::nil()}).to_string(), false),
+            ("200 OK", "{}".to_string(), false),
+            ("200 OK", "not json".to_string(), false),
+            ("200 OK", other.to_string(), false),
+            ("200 OK", actual.to_string(), true),
+        ] {
+            let respond = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "GET /minio/admin/v3/site-replication/metainfo?peer-state=true HTTP/1.1\r\n");
+                let mut signed = false;
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    signed |= line.to_ascii_lowercase().starts_with("authorization: aws4-hmac-sha256 ");
+                }
+                assert!(signed);
+                let reply = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            };
+            let request = RETRY_CONFIG.scope(
+                retry_config(&peer, &endpoint, 1),
+                PeerTransport::for_replay(&TEST_HOST, &peer, "test-access", "test-secret"),
+            );
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(request, respond) })
+                .await
+                .expect("signed peer-state read");
+            if allowed {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(error) if error.code() == &S3ErrorCode::PreconditionFailed));
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn repair_stops_at_a_changed_registration_and_resumes_on_the_new_transport() {
+    let (old, reached_old, old_server) = spawn_reached_probe_peer().await;
+    let (new, reached_new, new_server) = spawn_reached_probe_peer().await;
+    let peer = retry_peer();
+    let task = SiteReplicationRepairTask::BucketMake(
+        "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=make-bucket",
+    );
+    let id = task.id().expect("repair task ID");
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        let previous = RETRY_CONFIG
+            .scope(retry_config(&peer, &old, 1), PeerTransport::for_runtime_peer(&TEST_HOST, &peer))
+            .await
+            .expect("initial registration");
+        RETRY_CONFIG
+            .scope(retry_config(&peer, &new, 2), async {
+                let error = task
+                    .send_if_current(&TEST_HOST, &peer, &previous, "test-access", "test-secret")
+                    .await
+                    .expect_err("a stale repair must not send to either endpoint");
+                assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed);
+                assert!(!reached_old.load(Ordering::SeqCst));
+                assert!(!reached_new.load(Ordering::SeqCst));
+                let current = PeerTransport::for_runtime_peer(&TEST_HOST, &peer)
+                    .await
+                    .expect("new registration");
+                task.send_if_current(&TEST_HOST, &peer, &current, "test-access", "test-secret")
+                    .await
+                    .expect("resume the original task");
+                assert_eq!(task.id().expect("resumed task ID"), id);
+                assert!(!reached_old.load(Ordering::SeqCst));
+                assert!(reached_new.load(Ordering::SeqCst));
+            })
+            .await;
+    })
+    .await;
+    old_server.abort();
+    new_server.abort();
+}
+
+#[tokio::test]
+#[serial]
+async fn retry_transport_stops_on_new_registration_even_with_unchanged_origins() {
+    let (endpoint, reached, server) = spawn_reached_probe_peer().await;
+    let peer = retry_peer();
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        let transport = RETRY_CONFIG
+            .scope(retry_config(&peer, &endpoint, 1), PeerTransport::for_runtime_peer(&TEST_HOST, &peer))
+            .await
+            .expect("first registration");
+        let second = retry_config(&peer, &endpoint, 2);
+        let sent = RETRY_CONFIG
+            .scope(second.clone(), retry_send(&peer, &transport))
+            .await
+            .expect("defer stale delivery");
+        assert!(!sent, "a new revision must defer the remaining batch");
+        assert!(!reached.load(Ordering::SeqCst));
+        assert_eq!(second.registry_reads.load(Ordering::Relaxed), 1, "reuse the topology registry read");
+        RETRY_CONFIG
+            .scope(second, async {
+                let fresh = PeerTransport::for_runtime_peer(&TEST_HOST, &peer)
+                    .await
+                    .expect("new registration");
+                assert!(retry_send(&peer, &fresh).await.expect("next batch"));
+            })
+            .await;
+        assert!(reached.load(Ordering::SeqCst));
+    })
+    .await;
+    server.abort();
+}
+
+#[tokio::test]
+#[serial]
+async fn retry_transport_rechecks_tls_generation_before_each_send() {
+    let (endpoint, reached, server) = spawn_reached_probe_peer().await;
+    let peer = retry_peer();
+    let config = retry_config(&peer, &endpoint, 1);
+    let generation = TEST_HOST.current_outbound_tls_generation().0;
+    temp_env::async_with_vars(
+        [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))],
+        RETRY_CONFIG.scope(config.clone(), async {
+            let transport = PeerTransport::for_runtime_peer(&TEST_HOST, &peer)
+                .await
+                .expect("first client");
+            set_test_outbound_tls_generation(generation + 1);
+            let result = retry_send(&peer, &transport).await;
+            set_test_outbound_tls_generation(generation);
+            assert!(result.expect("send using the new TLS generation"));
+        }),
+    )
+    .await;
+    assert!(reached.load(Ordering::SeqCst));
+    assert_eq!(config.tls_builds.load(Ordering::Relaxed), 2, "rebuild once for each TLS generation");
+    server.abort();
+}
+
+#[tokio::test]
+#[serial]
+async fn retry_transport_rechecks_loopback_before_each_send() {
+    let (endpoint, reached, server) = spawn_reached_probe_peer().await;
+    let peer = retry_peer();
+    RETRY_CONFIG
+        .scope(retry_config(&peer, &endpoint, 1), async {
+            let transport = temp_env::async_with_vars(
+                [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))],
+                PeerTransport::for_runtime_peer(&TEST_HOST, &peer),
+            )
+            .await
+            .expect("allow loopback initially");
+            let result = temp_env::async_with_vars(
+                [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("false"))],
+                retry_send(&peer, &transport),
+            )
+            .await;
+            assert!(result.is_err());
+            assert!(!reached.load(Ordering::SeqCst));
+        })
+        .await;
+    server.abort();
+}
+
+#[tokio::test]
+#[serial]
+async fn retry_transport_rejects_missing_or_stale_registration_after_a_new_revision_was_reserved() {
+    let (endpoint, reached, server) = spawn_reached_probe_peer().await;
+    let peer = retry_peer();
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        let mut config = retry_config(&peer, &endpoint, 1);
+        let transport = RETRY_CONFIG
+            .scope(config.clone(), PeerTransport::for_runtime_peer(&TEST_HOST, &peer))
+            .await
+            .expect("first registration");
+        config.objects.insert(
+            admin_endpoint::REQUIRED_REVISIONS_PATH,
+            serde_json::to_vec(&serde_json::json!({(peer.deployment_id.clone()): 2})).expect("revision floor"),
+        );
+        for missing in [false, true] {
+            if missing {
+                config.objects.remove(admin_endpoint::ENDPOINTS_PATH);
+            }
+            let err = RETRY_CONFIG
+                .scope(config.clone(), retry_send(&peer, &transport))
+                .await
+                .expect_err("incomplete registration");
+            assert_eq!(err.code(), &S3ErrorCode::PreconditionFailed);
+            assert!(!reached.load(Ordering::SeqCst));
+        }
+    })
+    .await;
+    server.abort();
+}
 
 /// The generic JSON broadcast (bucket make/delete, bucket-meta hook, bucket
 /// ops) attempts every remote peer: a peer whose request fails must not stop

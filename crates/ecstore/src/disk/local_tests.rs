@@ -17683,7 +17683,6 @@ async fn scan_cached_page(disk: &LocalDisk, bucket: &str, forward_to: Option<&st
         .collect()
 }
 
-#[cfg(target_os = "linux")]
 fn put_raw_object(bucket_dir: &std::path::Path, name: &str) {
     let object_dir = bucket_dir.join(name);
     std::fs::create_dir_all(&object_dir).expect("object dir");
@@ -17956,6 +17955,82 @@ async fn scan_dir_read_ahead_stays_bounded_across_nested_directories() {
         LISTING_SUSPENDED_BATCHES_MOST_HELD.with(std::cell::Cell::get),
         0,
         "background walks must drop the parent batch before acquiring a child directory's sole admission"
+    );
+}
+
+/// A directory whose entries are all plain directories is walked one level
+/// deeper for each entry. Read-ahead batches started for those entries are
+/// discarded by the descent before they are consumed, so only the speculative
+/// batches started before the first result arrives may be dropped.
+#[tokio::test]
+async fn scan_dir_does_not_read_ahead_plain_directory_entries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "read-ahead-plain-dirs";
+    let bucket_dir = dir.path().join(bucket);
+    let mut expected = Vec::new();
+    for i in 0..150 {
+        let key = format!("files/f{i:03}/content");
+        put_raw_object(&bucket_dir, &key);
+        expected.push(key);
+    }
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    settle_directory().await;
+
+    LISTING_READ_AHEAD_STARTED.with(|count| count.set(0));
+    let listed = scan_entries_with(&disk, bucket, None, 0, true).await;
+    let started = LISTING_READ_AHEAD_STARTED.with(std::cell::Cell::get);
+    let mut objects: Vec<String> = listed
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| !name.ends_with('/'))
+        .collect();
+    objects.sort();
+    assert_eq!(objects, expected);
+    assert!(
+        started <= LISTING_READ_AHEAD_BATCHES,
+        "every entry in files/ is a plain directory that descends and discards read-ahead; at most the batches speculatively started before the first result ({LISTING_READ_AHEAD_BATCHES}) may be dropped, but {started} were started"
+    );
+}
+
+/// Empty plain directories do not descend and must not discard read-ahead
+/// batches that still serve the remaining objects of the current frame.
+#[tokio::test]
+async fn scan_dir_keeps_read_ahead_across_empty_plain_directories() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "read-ahead-empty-plain-dirs";
+    let bucket_dir = dir.path().join(bucket);
+    let mut expected = Vec::new();
+    for i in 0..200 {
+        let key = format!("o-{i:04}");
+        put_raw_object(&bucket_dir, &key);
+        expected.push(key);
+    }
+    for i in [8usize, 40, 72, 104, 136] {
+        std::fs::create_dir_all(bucket_dir.join(format!("o-{i:04}-empty"))).expect("empty plain directory");
+    }
+    expected.sort();
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    settle_directory().await;
+
+    LISTING_READ_AHEAD_STARTED.with(|count| count.set(0));
+    let listed = scan_entries_with(&disk, bucket, None, 0, true).await;
+    let started = LISTING_READ_AHEAD_STARTED.with(std::cell::Cell::get);
+    let mut objects: Vec<String> = listed
+        .into_iter()
+        .filter(|(_, metadata)| !metadata.is_empty())
+        .map(|(name, _)| name)
+        .collect();
+    objects.sort();
+    assert_eq!(objects, expected);
+    let entries: usize = 200 + 5;
+    let batches = entries.div_ceil(LISTING_READ_AHEAD_BATCH_SIZE);
+    assert_eq!(
+        started,
+        batches - 1,
+        "empty plain directories must not drop read-ahead batches and restart them; {entries} entries take {batches} batches, so only {} read-ahead batches are needed",
+        batches - 1
     );
 }
 

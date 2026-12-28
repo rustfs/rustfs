@@ -12,20 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::health::HealthResponseParts;
+use super::http::ListenerRoute;
 use super::runtime_sources;
 use crate::admin::console::is_console_path;
 use crate::app::object_traffic_health::ObjectTrafficHealth;
-use crate::server::RemoteAddr;
 use crate::server::cors;
 use crate::server::hybrid::{HybridBody, is_grpc_request};
 use crate::server::rate_limit::virtual_host_bucket;
 use crate::server::{
     ADMIN_PREFIX, ApiPathMatch, HEALTH_COMPAT_LIVE_PATH, HEALTH_PREFIX, HEALTH_READY_PATH, HealthProbe, MINIO_ADMIN_PREFIX,
     MINIO_HEALTH_CLUSTER_PATH, MINIO_HEALTH_CLUSTER_READ_PATH, MINIO_HEALTH_LIVE_PATH, MINIO_HEALTH_READY_PATH, PROFILE_CPU_PATH,
-    PROFILE_MEMORY_PATH, RPC_PREFIX, active_http_requests, build_health_response_parts, collect_probe_readiness,
+    PROFILE_MEMORY_PATH, RPC_PREFIX, VERSION, active_http_requests, build_health_response_parts, collect_probe_readiness,
     console_api_prefix, console_prefix, has_path_prefix, is_admin_path, is_table_catalog_path, kms_probe_staleness_limit,
     kms_ready_from_probe, strip_console_api_prefix,
 };
+use crate::server::{ListenerRole, RemoteAddr};
 use crate::shared_types::ReadinessDegradedReason;
 use crate::storage_api::server::layer::apply_cors_headers;
 #[cfg(feature = "diagnostic-local-batch")]
@@ -62,6 +64,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 use tower::{Layer, Service};
 use tracing::{Level, debug, error, info, warn};
 use url::form_urlencoded;
@@ -321,6 +324,238 @@ fn rewrite_console_api_prefixed_uri(uri: &Uri, remainder: &str) -> Option<Uri> {
     let mut parts = uri.clone().into_parts();
     parts.path_and_query = Some(path_and_query.parse().ok()?);
     Uri::from_parts(parts).ok()
+}
+
+/// Enforce the accepted socket's role after API prefix stripping and before
+/// auth, website routing, alternate protocols and static site fallback.
+#[derive(Clone, Copy)]
+pub(crate) struct ListenerBoundaryLayer {
+    role: ListenerRole,
+    legacy_on_s3: Option<bool>,
+    console: bool,
+}
+
+impl ListenerBoundaryLayer {
+    pub(crate) fn new(role: ListenerRole, legacy_on_s3: Option<bool>, console: bool) -> Self {
+        Self {
+            role,
+            legacy_on_s3,
+            console,
+        }
+    }
+
+    fn metric_route<B>(&self, request: &HttpRequest<B>, permitted: bool, v5: bool) -> &'static ListenerRoute {
+        static WRONG_LISTENER: ListenerRoute = ListenerRoute::new("wrong_listener");
+        static V5: ListenerRoute = ListenerRoute::new("admin_v5");
+        static LEGACY: ListenerRoute = ListenerRoute::new("admin_legacy");
+        static LIVE: ListenerRoute = ListenerRoute::new("live");
+        static READY: ListenerRoute = ListenerRoute::new("ready");
+        static CONSOLE: ListenerRoute = ListenerRoute::new("console");
+        static DATA: ListenerRoute = ListenerRoute::new("data");
+
+        if !permitted {
+            return &WRONG_LISTENER;
+        }
+        if v5 {
+            return &V5;
+        }
+        let path = request.uri().path();
+        if has_path_prefix(path, ADMIN_PREFIX)
+            || has_path_prefix(path, MINIO_ADMIN_PREFIX)
+            || (request.method() == Method::GET && matches!(path, PROFILE_CPU_PATH | PROFILE_MEMORY_PATH))
+        {
+            return &LEGACY;
+        }
+        if self.role == ListenerRole::Management {
+            if let Some(probe) = management_probe(path) {
+                if matches!(*request.method(), Method::GET | Method::HEAD)
+                    && is_health_bucket_request(request.method(), request.uri(), request.headers())
+                {
+                    return &WRONG_LISTENER;
+                }
+                return match probe {
+                    ManagementProbe::Live | ManagementProbe::Legacy(HealthProbe::Liveness) => &LIVE,
+                    ManagementProbe::Ready | ManagementProbe::Legacy(_) => &READY,
+                    ManagementProbe::DataOnly => &WRONG_LISTENER,
+                };
+            }
+            return &CONSOLE;
+        }
+        match resolve_public_health_probe(request.method(), path) {
+            Some(probe) if !is_health_bucket_request(request.method(), request.uri(), request.headers()) => match probe {
+                HealthProbe::Liveness => &LIVE,
+                _ => &READY,
+            },
+            _ => &DATA,
+        }
+    }
+
+    fn permits<B>(&self, request: &HttpRequest<B>) -> bool {
+        let path = request.uri().path();
+        let v5 = crate::admin::route_table::is_admin_v5_path(path);
+        // An unconfigured installation keeps its original listener topology
+        // and cannot accidentally advertise a new management endpoint.
+        let Some(legacy) = self.legacy_on_s3 else {
+            return !v5;
+        };
+        let admin = has_path_prefix(path, ADMIN_PREFIX) || has_path_prefix(path, MINIO_ADMIN_PREFIX);
+        let profile = request.method() == Method::GET && matches!(path, PROFILE_CPU_PATH | PROFILE_MEMORY_PATH);
+        if self.role == ListenerRole::Data {
+            if !admin {
+                return !profile || legacy;
+            }
+            let suffix = path
+                .strip_prefix(ADMIN_PREFIX)
+                .or_else(|| path.strip_prefix(MINIO_ADMIN_PREFIX))
+                .unwrap_or_default();
+            return legacy
+                && (has_path_prefix(suffix, "/v3")
+                    || has_path_prefix(suffix, "/v4")
+                    || has_path_prefix(suffix, "/debug")
+                    || matches!(suffix, "/export-bucket-metadata" | "/import-bucket-metadata"));
+        }
+
+        if is_grpc_request(request)
+            || request.headers().contains_key("x-amz-target")
+            || super::vector::claims_scope_service(request, "s3vectors")
+            || super::vector::claims_scope_service(request, "s3tables")
+            || crate::admin::router::is_object_lambda_request(request.method(), request.uri())
+            || crate::admin::handlers::s3_extension::route_key(request.method(), request.uri()).is_some()
+        {
+            return false;
+        }
+        if admin {
+            return !(v5 && has_path_prefix(path, MINIO_ADMIN_PREFIX))
+                && !has_path_prefix(path, "/rustfs/admin/auth")
+                && !has_path_prefix(path, "/minio/admin/auth");
+        }
+        // The embedded Console signs its version request. Keep this exception
+        // on the exact endpoint, separate from static assets and S3 URLs.
+        if self.console && path.strip_prefix(console_prefix()) == Some(VERSION) && request.uri().query().is_none() {
+            return matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+        }
+        profile
+            || management_probe(path).is_some()
+            || (self.console
+                && matches!(*request.method(), Method::GET | Method::HEAD)
+                && !crate::auth::has_s3_signature_markers(request.headers(), request.uri().query())
+                && (is_console_path(path) || is_console_redirect_request(request)))
+    }
+}
+
+impl<S> Layer<S> for ListenerBoundaryLayer {
+    type Service = ListenerBoundaryService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        ListenerBoundaryService { inner, boundary: *self }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ListenerBoundaryService<S> {
+    inner: S,
+    boundary: ListenerBoundaryLayer,
+}
+
+type BoundaryBody = tower_http::body::UnsyncBoxBody<Bytes, tower::BoxError>;
+type BoundaryDispatch<F, E> = Either<F, BoxFuture<'static, Result<Response<BoundaryBody>, E>>>;
+
+pin_project! {
+    pub(crate) struct ListenerBoundaryFuture<F> {
+        #[pin]
+        inner: F,
+        role: ListenerRole,
+        route: &'static ListenerRoute,
+        start: Instant,
+    }
+}
+
+impl<F, E> Future for ListenerBoundaryFuture<F>
+where
+    F: Future<Output = Result<Response<BoundaryBody>, E>>,
+{
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let result = std::task::ready!(this.inner.poll(cx));
+        this.route
+            .observe(*this.role, result.as_ref().ok().map(Response::status), this.start.elapsed());
+        Poll::Ready(result)
+    }
+}
+
+fn boundary_body(bytes: Bytes) -> BoundaryBody {
+    use http_body_util::{BodyExt as _, Full};
+    BoundaryBody::new(Full::new(bytes).map_err(|never| -> tower::BoxError { match never {} }))
+}
+
+impl<S, ReqBody> Service<HttpRequest<ReqBody>> for ListenerBoundaryService<S>
+where
+    S: Service<HttpRequest<ReqBody>, Response = Response<BoundaryBody>>,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = ListenerBoundaryFuture<BoundaryDispatch<S::Future, S::Error>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: HttpRequest<ReqBody>) -> Self::Future {
+        let v5 = crate::admin::route_table::is_admin_v5_path(request.uri().path());
+        let head = request.method() == Method::HEAD;
+        let permitted = self.boundary.permits(&request);
+        let route = self.boundary.metric_route(&request, permitted, v5);
+        let role = self.boundary.role;
+        let start = Instant::now();
+        let observe = |inner: BoundaryDispatch<S::Future, S::Error>| ListenerBoundaryFuture {
+            inner,
+            role,
+            route,
+            start,
+        };
+        let token = request.headers().contains_key("x-auth-token") || request.headers().contains_key("x-storage-token");
+        if !permitted || (v5 && token) {
+            let http1 = request.version() < http::Version::HTTP_2;
+            return observe(Either::Right(Box::pin(async move {
+                let mut response = Response::new(BoundaryBody::default());
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                if v5 {
+                    let status = if permitted {
+                        StatusCode::UNAUTHORIZED
+                    } else {
+                        StatusCode::NOT_FOUND
+                    };
+                    crate::admin::handlers::admin_v5::write_error(&mut response, status, head, boundary_body);
+                }
+                if http1 {
+                    response
+                        .headers_mut()
+                        .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+                }
+                Ok(response)
+            })));
+        }
+        let future = self.inner.call(request);
+        if !v5 {
+            return observe(Either::Left(future));
+        }
+        observe(Either::Right(Box::pin(async move {
+            let mut response = future.await?;
+            let status = response.status();
+            if !status.is_success()
+                && !response
+                    .headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .is_some_and(|v| v == "application/json")
+            {
+                crate::admin::handlers::admin_v5::write_error(&mut response, status, head, boundary_body);
+            }
+            Ok(response)
+        })))
+    }
 }
 
 /// Creates a server-owned context and response ID for S3 requests while
@@ -838,6 +1073,9 @@ impl RequestLogContext {
     fn log_response<ResBody>(&self, response: &Response<ResBody>) {
         let status = response.status();
         let status_code = status.as_u16();
+        if self.has_s3_accounting {
+            rustfs_obs::observations::record_response(self.method.as_str(), status_code, self.duration_ms());
+        }
 
         if status.is_server_error() {
             if !tracing::enabled!(target: HTTP_SERVER_LOG_TARGET, Level::ERROR) {
@@ -1299,14 +1537,30 @@ pub(crate) fn is_sts_query_request(method: &Method, uri: &Uri, headers: &HeaderM
 }
 
 #[derive(Clone)]
+enum HealthListener {
+    Data(Arc<GlobalReadiness>),
+    Management(CancellationToken),
+}
+
+#[derive(Clone)]
 pub struct PublicHealthEndpointLayer {
     server_ctx: Arc<crate::runtime_sources::ServerContextSlot>,
-    readiness: Arc<GlobalReadiness>,
+    listener: HealthListener,
 }
 
 impl PublicHealthEndpointLayer {
     pub fn new(server_ctx: Arc<crate::runtime_sources::ServerContextSlot>, readiness: Arc<GlobalReadiness>) -> Self {
-        Self { server_ctx, readiness }
+        Self {
+            server_ctx,
+            listener: HealthListener::Data(readiness),
+        }
+    }
+
+    pub(super) fn management(server_ctx: Arc<crate::runtime_sources::ServerContextSlot>, shutdown: CancellationToken) -> Self {
+        Self {
+            server_ctx,
+            listener: HealthListener::Management(shutdown),
+        }
     }
 }
 
@@ -1316,8 +1570,7 @@ impl<S> Layer<S> for PublicHealthEndpointLayer {
     fn layer(&self, inner: S) -> Self::Service {
         PublicHealthEndpointService {
             inner,
-            server_ctx: Arc::clone(&self.server_ctx),
-            readiness: Arc::clone(&self.readiness),
+            health: self.clone(),
         }
     }
 }
@@ -1325,8 +1578,7 @@ impl<S> Layer<S> for PublicHealthEndpointLayer {
 #[derive(Clone)]
 pub struct PublicHealthEndpointService<S> {
     inner: S,
-    server_ctx: Arc<crate::runtime_sources::ServerContextSlot>,
-    readiness: Arc<GlobalReadiness>,
+    health: PublicHealthEndpointLayer,
 }
 
 fn health_endpoint_enabled() -> bool {
@@ -1449,6 +1701,12 @@ where
             0.0
         });
     }
+    health_http_response(response_parts)
+}
+
+fn health_http_response<RestBody: From<Bytes>, GrpcBody>(
+    response_parts: HealthResponseParts,
+) -> Response<HybridBody<RestBody, GrpcBody>> {
     let body = response_parts
         .payload
         .map(|payload| Bytes::from(serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec())))
@@ -1461,6 +1719,88 @@ where
             rest_body: RestBody::from(body),
         })
         .expect("failed to build health response")
+}
+
+enum ManagementProbe {
+    Live,
+    Ready,
+    Legacy(HealthProbe),
+    DataOnly,
+}
+
+fn management_probe(path: &str) -> Option<ManagementProbe> {
+    match path {
+        HEALTH_PREFIX => Some(ManagementProbe::Live),
+        HEALTH_READY_PATH => Some(ManagementProbe::Ready),
+        HEALTH_COMPAT_LIVE_PATH
+        | MINIO_HEALTH_LIVE_PATH
+        | MINIO_HEALTH_READY_PATH
+        | MINIO_HEALTH_CLUSTER_PATH
+        | MINIO_HEALTH_CLUSTER_READ_PATH => Some(ManagementProbe::DataOnly),
+        _ => match path.strip_prefix(console_prefix())? {
+            HEALTH_PREFIX | HEALTH_COMPAT_LIVE_PATH => Some(ManagementProbe::Legacy(HealthProbe::Liveness)),
+            HEALTH_READY_PATH => Some(ManagementProbe::Legacy(HealthProbe::Readiness)),
+            _ => None,
+        },
+    }
+}
+
+async fn management_health_response(
+    method: Method,
+    probe: ManagementProbe,
+    server_ctx: &crate::runtime_sources::ServerContextSlot,
+    shutdown: &CancellationToken,
+) -> HealthResponseParts {
+    if !health_endpoint_enabled() || matches!(probe, ManagementProbe::DataOnly) {
+        return HealthResponseParts {
+            status_code: StatusCode::NOT_FOUND,
+            payload: None,
+        };
+    }
+    if method != Method::GET && method != Method::HEAD {
+        return HealthResponseParts {
+            status_code: StatusCode::METHOD_NOT_ALLOWED,
+            payload: None,
+        };
+    }
+    // The original Console probes describe the data service even when the UI is off.
+    if let ManagementProbe::Legacy(probe) = probe {
+        let traffic = server_ctx
+            .installed_app_context()
+            .map(|context| context.object_traffic_health());
+        let report = collect_probe_readiness(probe, traffic.as_deref()).await;
+        let uptime = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        return build_health_response_parts(method, probe, report.as_ref(), "rustfs-console", Some(uptime), None);
+    }
+
+    // Only this listener's published authentication context can admit a signed request.
+    let ready = !shutdown.is_cancelled()
+        && (matches!(probe, ManagementProbe::Live)
+            || server_ctx.installed_app_context().is_some_and(|context| {
+                context.iam().is_ready()
+                    && context
+                        .action_credentials_ref()
+                        .get_shared()
+                        .is_some_and(|credentials| credentials.is_valid())
+            }));
+    let payload = (method == Method::GET).then(|| {
+        if matches!(probe, ManagementProbe::Live) {
+            serde_json::json!({"status": if ready { "ok" } else { "unavailable" }})
+        } else {
+            serde_json::json!({"ready": ready})
+        }
+    });
+    HealthResponseParts {
+        status_code: if ready {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        payload,
+    }
 }
 
 type PublicHealthBoxFuture<R, E> = Pin<Box<dyn Future<Output = Result<R, E>> + Send>>;
@@ -1485,17 +1825,46 @@ where
         let method = req.method();
         let path = req.uri().path();
 
-        if is_public_health_endpoint_request(method, req.uri(), req.headers()) {
-            let method = method.clone();
-            let path = path.to_owned();
-            let object_traffic_health = self
-                .server_ctx
-                .installed_app_context()
-                .map(|context| context.object_traffic_health());
-            let readiness = Arc::clone(&self.readiness);
-            return futures::future::Either::Right(Box::pin(async move {
-                Ok(build_public_health_http_response(method, path, object_traffic_health, readiness.as_ref()).await)
-            }));
+        match &self.health.listener {
+            HealthListener::Management(shutdown) => {
+                if let Some(mut probe) = management_probe(path) {
+                    if is_health_bucket_request(method, req.uri(), req.headers())
+                        && (method == Method::GET || method == Method::HEAD)
+                    {
+                        probe = ManagementProbe::DataOnly;
+                    }
+                    let method = method.clone();
+                    let server_ctx = Arc::clone(&self.health.server_ctx);
+                    let shutdown = shutdown.clone();
+                    return Either::Right(Box::pin(async move {
+                        let parts = management_health_response(method, probe, &server_ctx, &shutdown).await;
+                        let mut response = health_http_response(parts);
+                        response
+                            .headers_mut()
+                            .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                        if response.status() == StatusCode::METHOD_NOT_ALLOWED {
+                            response
+                                .headers_mut()
+                                .insert(http::header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+                        }
+                        Ok(response)
+                    }));
+                }
+            }
+            HealthListener::Data(readiness) if is_public_health_endpoint_request(method, req.uri(), req.headers()) => {
+                let method = method.clone();
+                let path = path.to_owned();
+                let object_traffic_health = self
+                    .health
+                    .server_ctx
+                    .installed_app_context()
+                    .map(|context| context.object_traffic_health());
+                let readiness = Arc::clone(readiness);
+                return Either::Right(Box::pin(async move {
+                    Ok(build_public_health_http_response(method, path, object_traffic_health, readiness.as_ref()).await)
+                }));
+            }
+            HealthListener::Data(_) => {}
         }
 
         futures::future::Either::Left(self.inner.call(req))
@@ -1507,6 +1876,7 @@ where
 #[derive(Clone)]
 pub struct ConditionalCorsLayer {
     cors_origins: Option<String>,
+    management: bool,
     /// Port-stripped `RUSTFS_SERVER_DOMAINS` hosts, used to resolve the bucket
     /// of virtual-hosted-style requests. Empty when virtual hosting is off.
     vh_domain_hosts: Arc<[String]>,
@@ -1514,9 +1884,18 @@ pub struct ConditionalCorsLayer {
 
 impl ConditionalCorsLayer {
     pub fn new() -> Self {
-        let cors_origins = get_env_opt_str(rustfs_config::ENV_CORS_ALLOWED_ORIGINS).filter(|s| !s.is_empty());
+        Self::for_listener(false)
+    }
+
+    pub(crate) fn for_listener(management: bool) -> Self {
+        let variable = if management {
+            rustfs_config::ENV_CONSOLE_CORS_ALLOWED_ORIGINS
+        } else {
+            rustfs_config::ENV_CORS_ALLOWED_ORIGINS
+        };
         Self {
-            cors_origins,
+            cors_origins: get_env_opt_str(variable).filter(|s| !s.is_empty()),
+            management,
             vh_domain_hosts: Arc::default(),
         }
     }
@@ -1556,6 +1935,7 @@ enum GlobalCorsPolicy {
     Disabled,
     Any,
     Origins(Box<[HeaderValue]>),
+    Management(Box<[HeaderValue]>),
 }
 
 impl GlobalCorsPolicy {
@@ -1576,6 +1956,22 @@ impl GlobalCorsPolicy {
         Self::Origins(origins)
     }
 
+    fn management(config: Option<&str>) -> Self {
+        // A data-plane wildcard or the static site's "*" must not publish
+        // signed management APIs to arbitrary browser origins.
+        let origins = config
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|origin| {
+                url::Url::parse(origin)
+                    .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.origin().ascii_serialization() == *origin)
+            })
+            .filter_map(|origin| HeaderValue::from_str(origin).ok())
+            .collect();
+        Self::Management(origins)
+    }
+
     fn apply(&self, origin: Option<&HeaderValue>, response_headers: &mut HeaderMap) {
         let Some(origin) = origin.filter(|origin| origin.to_str().is_ok()) else {
             return;
@@ -1583,15 +1979,20 @@ impl GlobalCorsPolicy {
         let (allow_origin, allow_credentials) = match self {
             Self::Any => (HeaderValue::from_static("*"), false),
             Self::Origins(origins) if origins.contains(origin) => (origin.clone(), true),
-            Self::Disabled | Self::Origins(_) => return,
+            Self::Management(origins) if origins.contains(origin) => (origin.clone(), false),
+            Self::Disabled | Self::Origins(_) | Self::Management(_) => return,
         };
-
+        let (methods, headers) = if matches!(self, Self::Management(_)) {
+            (
+                "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
+                "Authorization, Content-Type, If-Match, X-Amz-Date, X-Amz-Content-Sha256, X-Amz-Security-Token, X-Request-Id",
+            )
+        } else {
+            ("GET, POST, PUT, DELETE, OPTIONS, HEAD", "*")
+        };
         response_headers.insert(cors::response::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin);
-        response_headers.insert(
-            cors::response::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS, HEAD"),
-        );
-        response_headers.insert(cors::response::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("*"));
+        response_headers.insert(cors::response::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static(methods));
+        response_headers.insert(cors::response::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static(headers));
         response_headers.insert(
             cors::response::ACCESS_CONTROL_EXPOSE_HEADERS,
             HeaderValue::from_static(
@@ -1617,7 +2018,11 @@ impl<S> Layer<S> for ConditionalCorsLayer {
     fn layer(&self, inner: S) -> Self::Service {
         ConditionalCorsService {
             inner,
-            global_policy: Arc::new(GlobalCorsPolicy::parse(self.cors_origins.as_deref())),
+            global_policy: Arc::new(if self.management {
+                GlobalCorsPolicy::management(self.cors_origins.as_deref())
+            } else {
+                GlobalCorsPolicy::parse(self.cors_origins.as_deref())
+            }),
             vh_domain_hosts: self.vh_domain_hosts.clone(),
         }
     }
@@ -1758,7 +2163,8 @@ where
         let uri = req.uri().clone();
         let method = req.method().clone();
         let cors_request = cors::CorsRequest::from_headers(req.headers());
-        let is_s3 = ConditionalCorsLayer::is_s3_path(uri.path()) || is_health_bucket_request(&method, &uri, req.headers());
+        let is_s3 = !matches!(global_policy.as_ref(), GlobalCorsPolicy::Management(_))
+            && (ConditionalCorsLayer::is_s3_path(uri.path()) || is_health_bucket_request(&method, &uri, req.headers()));
         // A virtual-hosted-style request carries its bucket in the host, so its
         // path is the object key (or `/` for a bucket-level request).
         let vh_bucket = virtual_host_bucket(&req, &self.vh_domain_hosts).map(str::to_owned);
@@ -2344,6 +2750,150 @@ pub(in crate::server) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use temp_env::{async_with_vars, with_var};
     use tracing_subscriber::{Registry, fmt::MakeWriter, layer::SubscriberExt};
+
+    #[test]
+    #[serial]
+    fn listener_metrics_distinguish_health_admin_and_data_routes() {
+        let data = ListenerBoundaryLayer::new(ListenerRole::Data, Some(false), false);
+        let compat = ListenerBoundaryLayer::new(ListenerRole::Data, Some(true), false);
+        let admin = ListenerBoundaryLayer::new(ListenerRole::Management, Some(false), false);
+        let ui = ListenerBoundaryLayer::new(ListenerRole::Management, Some(false), true);
+        for (layer, path, expected) in [
+            (data, "/health", "live"),
+            (admin, "/health/ready", "ready"),
+            (data, "/bucket/object?value=private", "data"),
+            (data, "/rustfs/admin/v3/info", "wrong_listener"),
+            (compat, "/rustfs/admin/v3/info", "admin_legacy"),
+            (compat, "/rustfs/admin/v5/apiCapabilities", "wrong_listener"),
+            (admin, "/rustfs/admin/media/v5/report", "admin_v5"),
+            (admin, "/minio/admin/v3/info", "admin_legacy"),
+            (admin, "/bucket/object", "wrong_listener"),
+            (ui, "/rustfs/console/index.html", "console"),
+        ] {
+            let request = Request::builder().uri(path).body(()).unwrap();
+            let v5 = crate::admin::route_table::is_admin_v5_path(request.uri().path());
+            assert_eq!(layer.metric_route(&request, layer.permits(&request), v5).label(), expected, "{path}");
+        }
+        let signed = Request::builder()
+            .uri("/health/ready")
+            .header("authorization", "AWS4-HMAC-SHA256 example")
+            .body(())
+            .unwrap();
+        assert_eq!(data.metric_route(&signed, true, false).label(), "data");
+        assert_eq!(admin.metric_route(&signed, true, false).label(), "wrong_listener");
+    }
+
+    #[test]
+    fn listener_boundary_keeps_admin_and_s3_roles_independent_of_hosts() {
+        let data = ListenerBoundaryLayer::new(ListenerRole::Data, Some(false), false);
+        let compat = ListenerBoundaryLayer::new(ListenerRole::Data, Some(true), false);
+        let management = ListenerBoundaryLayer::new(ListenerRole::Management, Some(false), false);
+        let bundled = ListenerBoundaryLayer::new(ListenerRole::Management, Some(true), true);
+        for (method, path, expected) in [
+            ("GET", "/rustfs/admin/v5/apiCapabilities", [false, false, true, true]),
+            ("GET", "/rustfs/admin/v5/account?lambdaArn=x", [false, false, true, true]),
+            ("GET", "/rustfs/admin/media/v5/upload", [false, false, true, true]),
+            ("GET", "/minio/admin/v5/account", [false; 4]),
+            ("OPTIONS", "/minio/admin/media/v5", [false; 4]),
+            ("GET", "/rustfs/admin/auth/login", [false; 4]),
+            ("GET", "/rustfs/admin/v3/info", [false, true, true, true]),
+            ("GET", "/minio/admin/v4/unknown", [false, true, true, true]),
+            ("PUT", "/minio/admin/import-bucket-metadata", [false, true, true, true]),
+            ("GET", "/profile/cpu", [false, true, true, true]),
+            ("GET", "/rustfs/administrator/object", [true, true, false, false]),
+            ("GET", "/minio/admin-files/item", [true, true, false, false]),
+            ("GET", "/iceberg/v1/config", [true, true, false, false]),
+            ("GET", "/_iceberg/v1/config", [true, true, false, false]),
+            ("GET", "/bucket/object", [true, true, false, false]),
+            ("GET", "/?events=", [true, true, false, false]),
+            ("POST", "/", [true, true, false, false]),
+            ("GET", "/health/ready", [true; 4]),
+            ("GET", "/rustfs/admin/v3/info?lambdaArn=x", [false, true, false, false]),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "elsewhere:9000")
+                .header("origin", "https://elsewhere:9001")
+                .header("x-forwarded-host", "elsewhere:9001")
+                .body(())
+                .unwrap();
+            assert_eq!(
+                [data, compat, management, bundled].map(|layer| layer.permits(&request)),
+                expected,
+                "{method} {path}"
+            );
+        }
+        let page = Request::builder()
+            .uri(format!("{}/buckets", console_prefix()))
+            .body(())
+            .unwrap();
+        assert!(bundled.permits(&page));
+        assert!(!management.permits(&page));
+        for (method, suffix, allowed) in [
+            ("GET", "/version", true),
+            ("HEAD", "/version", true),
+            ("OPTIONS", "/version", true),
+            ("POST", "/version", false),
+            ("GET", "/version?key=item", false),
+            ("GET", "/version/other", false),
+            ("GET", "/index.html", false),
+        ] {
+            let signed = Request::builder()
+                .method(method)
+                .uri(format!("{}{suffix}", console_prefix()))
+                .header("authorization", "AWS4-HMAC-SHA256 Credential=key/20261223/us-east-1/s3/aws4_request")
+                .body(())
+                .unwrap();
+            assert_eq!(bundled.permits(&signed), allowed, "{method} {suffix}");
+            assert!(!management.permits(&signed));
+        }
+        let grpc = Request::builder()
+            .uri("/rustfs/admin/v5/account")
+            .version(http::Version::HTTP_2)
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        assert!(!management.permits(&grpc));
+        let alternate = Request::builder()
+            .uri("/rustfs/admin/v3/info")
+            .header(
+                "authorization",
+                "AWS4-HMAC-SHA256 Credential=key/20261223/us-east-1/s3vectors/aws4_request, SignedHeaders=host, Signature=abc",
+            )
+            .body(())
+            .unwrap();
+        assert!(!management.permits(&alternate));
+    }
+
+    #[tokio::test]
+    async fn listener_boundary_refuses_the_wrong_socket_before_any_inner_service() {
+        use tower::ServiceExt as _;
+        let path = "/rustfs/admin/v5/account";
+        for layer in [
+            ListenerBoundaryLayer::new(ListenerRole::Data, None, false),
+            ListenerBoundaryLayer::new(ListenerRole::Data, Some(false), false),
+            ListenerBoundaryLayer::new(ListenerRole::Data, Some(true), false),
+            ListenerBoundaryLayer::new(ListenerRole::Management, None, true),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let handler_calls = Arc::clone(&calls);
+            let inner = tower::service_fn(move |_: Request<()>| {
+                handler_calls.fetch_add(1, Ordering::Relaxed);
+                ready(Ok::<_, Infallible>(Response::new(BoundaryBody::default())))
+            });
+            let request = Request::builder().uri(path).header("accept", "text/html").body(()).unwrap();
+            let response = layer.layer(inner).oneshot(request).await.unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(response.headers()["content-type"], "application/json");
+            assert!(!response.headers().contains_key("location"));
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(error["error"]["status"], "NOT_FOUND");
+        }
+    }
 
     fn strip_under_p(path: &str) -> ApiPathMatch<'_> {
         let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
@@ -3189,6 +3739,91 @@ pub(in crate::server) mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn management_probes_never_fall_back_to_static_or_data_routes() {
+        let shutdown = CancellationToken::new();
+        let inner = CountingHybridService::default();
+        let calls = inner.calls();
+        let mut service =
+            PublicHealthEndpointLayer::management(crate::runtime_sources::ServerContextSlot::new(), shutdown.clone())
+                .layer(inner);
+        let prefix = console_prefix();
+        let paths = [
+            HEALTH_PREFIX.to_owned(),
+            HEALTH_READY_PATH.to_owned(),
+            format!("{prefix}{HEALTH_PREFIX}"),
+            format!("{prefix}{HEALTH_COMPAT_LIVE_PATH}"),
+            format!("{prefix}{HEALTH_READY_PATH}"),
+        ];
+        async_with_vars([(rustfs_config::ENV_HEALTH_ENDPOINT_ENABLE, Some("false"))], async {
+            for path in &paths {
+                for method in [Method::GET, Method::HEAD] {
+                    let request = Request::builder().method(method).uri(path).body(()).expect("probe");
+                    let response = service.call(request).await.expect("disabled probe");
+                    assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+                    assert!(
+                        response
+                            .into_body()
+                            .collect()
+                            .await
+                            .expect("disabled body")
+                            .to_bytes()
+                            .is_empty()
+                    );
+                }
+            }
+        })
+        .await;
+
+        async_with_vars([(rustfs_config::ENV_HEALTH_ENDPOINT_ENABLE, Some("true"))], async {
+            for path in [
+                HEALTH_COMPAT_LIVE_PATH,
+                MINIO_HEALTH_LIVE_PATH,
+                MINIO_HEALTH_READY_PATH,
+                MINIO_HEALTH_CLUSTER_PATH,
+                MINIO_HEALTH_CLUSTER_READ_PATH,
+                "/health?list-type=2",
+                "/health/ready?versionId=1",
+            ] {
+                let response = service
+                    .call(Request::builder().uri(path).body(()).expect("data request"))
+                    .await
+                    .expect("response");
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            }
+            let signed = Request::builder()
+                .uri(HEALTH_READY_PATH)
+                .header(http::header::AUTHORIZATION, "AWS4-HMAC-SHA256 Credential=example")
+                .body(())
+                .expect("signed request");
+            assert_eq!(service.call(signed).await.expect("signed response").status(), StatusCode::NOT_FOUND);
+            for path in &paths {
+                let request = Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .body(())
+                    .expect("POST probe");
+                let response = service.call(request).await.expect("wrong method");
+                assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+                assert_eq!(response.headers()[http::header::ALLOW], "GET, HEAD");
+            }
+            shutdown.cancel();
+            for path in [HEALTH_PREFIX, HEALTH_READY_PATH] {
+                let request = Request::builder().uri(path).body(()).expect("probe");
+                assert_eq!(
+                    service.call(request).await.expect("draining probe").status(),
+                    StatusCode::SERVICE_UNAVAILABLE
+                );
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            let unrelated = Request::builder().uri("/healthcheck").body(()).expect("non-probe");
+            assert_eq!(service.call(unrelated).await.expect("forward").status(), StatusCode::IM_A_TEAPOT);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn public_health_endpoint_layer_handles_health_before_inner_service() {
         async_with_vars(
             [
@@ -3934,6 +4569,7 @@ pub(in crate::server) mod tests {
     #[tokio::test]
     async fn conditional_cors_reuses_policy_captured_when_layered() {
         let mut layer = ConditionalCorsLayer {
+            management: false,
             cors_origins: Some("https://allowed.example".to_owned()),
             vh_domain_hosts: Arc::default(),
         };
@@ -3987,8 +4623,55 @@ pub(in crate::server) mod tests {
     }
 
     #[tokio::test]
+    async fn management_cors_grants_only_explicit_origins_for_signed_requests() {
+        let allowed = "https://console.example";
+        let mut service = ConditionalCorsLayer {
+            cors_origins: Some(format!("*, null, {allowed}, https://other.example:9443")),
+            management: true,
+            vh_domain_hosts: Arc::default(),
+        }
+        .layer(CorsOkService);
+        for (origin, grant) in [
+            (allowed, true),
+            ("https://other.example:9443", true),
+            ("https://other.example", false),
+            ("https://console.example.invalid", false),
+            ("null", false),
+        ] {
+            for method in [Method::OPTIONS, Method::GET] {
+                let request = Request::builder()
+                    .method(method)
+                    .uri("/rustfs/admin/v5/apiCapabilities")
+                    .header("origin", origin)
+                    .header("access-control-request-method", "GET")
+                    .header(
+                        "access-control-request-headers",
+                        "authorization,x-amz-date,x-amz-content-sha256,x-amz-security-token",
+                    )
+                    .body(())
+                    .unwrap();
+                let response = service.call(request).await.unwrap();
+                let headers = response.headers();
+                assert_eq!(
+                    headers.get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+                    grant.then_some(origin)
+                );
+                if grant {
+                    let names = headers["access-control-allow-headers"].to_str().unwrap().to_ascii_lowercase();
+                    for name in ["authorization", "x-amz-date", "x-amz-content-sha256", "x-amz-security-token"] {
+                        assert!(names.split(", ").any(|entry| entry == name));
+                    }
+                    assert!(headers["access-control-allow-methods"].to_str().unwrap().contains("PATCH"));
+                    assert!(!headers.contains_key("access-control-allow-credentials"));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn conditional_cors_passthrough_without_origin() {
         let layer = ConditionalCorsLayer {
+            management: false,
             cors_origins: Some("*".to_string()),
             vh_domain_hosts: Arc::default(),
         };
@@ -4009,6 +4692,7 @@ pub(in crate::server) mod tests {
     #[tokio::test]
     async fn conditional_cors_applies_origin_headers() {
         let layer = ConditionalCorsLayer {
+            management: false,
             cors_origins: Some("*".to_string()),
             vh_domain_hosts: Arc::default(),
         };
@@ -4930,6 +5614,7 @@ pub(in crate::server) mod tests {
     async fn conditional_cors_calls_the_ready_non_clone_service() {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut service = ConditionalCorsLayer {
+            management: false,
             cors_origins: Some("https://allowed.example".to_owned()),
             vh_domain_hosts: Arc::default(),
         }
@@ -4968,6 +5653,7 @@ pub(in crate::server) mod tests {
     async fn conditional_cors_options_preserves_inner_readiness_without_calling_it() {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut service = ConditionalCorsLayer {
+            management: false,
             cors_origins: Some("https://allowed.example".to_owned()),
             vh_domain_hosts: Arc::default(),
         }
@@ -5006,6 +5692,7 @@ pub(in crate::server) mod tests {
                     async move { receiver.await.expect("controlled response") }
                 });
                 let mut service = ConditionalCorsLayer {
+                    management: false,
                     cors_origins: Some("https://allowed.example".to_owned()),
                     vh_domain_hosts: Arc::default(),
                 }
@@ -5066,6 +5753,7 @@ pub(in crate::server) mod tests {
                     async move { Ok::<_, Infallible>(receiver.await.expect("controlled response")) }
                 });
                 let mut service = ConditionalCorsLayer {
+                    management: false,
                     cors_origins: Some("https://allowed.example".to_owned()),
                     vh_domain_hosts: Arc::default(),
                 }
@@ -5148,6 +5836,7 @@ pub(in crate::server) mod tests {
                             )
                         });
                         let mut service = ConditionalCorsLayer {
+                            management: false,
                             cors_origins: config.map(str::to_owned),
                             vh_domain_hosts: Arc::default(),
                         }
@@ -5214,6 +5903,7 @@ pub(in crate::server) mod tests {
                     ready(Ok::<_, Infallible>(response))
                 });
                 let mut service = ConditionalCorsLayer {
+                    management: false,
                     cors_origins: Some("https://allowed.example".to_owned()),
                     vh_domain_hosts: Arc::default(),
                 }
@@ -5279,6 +5969,7 @@ pub(in crate::server) mod tests {
     #[tokio::test]
     async fn malformed_s3_preflights_cannot_use_the_global_cors_fallback() {
         let mut service = ConditionalCorsLayer {
+            management: false,
             cors_origins: Some("*".to_owned()),
             vh_domain_hosts: Arc::default(),
         }
@@ -5328,6 +6019,7 @@ pub(in crate::server) mod tests {
                 ] {
                     for requested_method in [None, Some("GET")] {
                         let mut service = ConditionalCorsLayer {
+                            management: false,
                             cors_origins: config.map(str::to_owned),
                             vh_domain_hosts: Arc::default(),
                         }
@@ -5391,6 +6083,7 @@ pub(in crate::server) mod tests {
         for config in [None, Some("*"), Some("https://allowed.example")] {
             for origin in [None, Some("https://allowed.example"), Some("https://denied.example")] {
                 let mut service = ConditionalCorsLayer {
+                    management: false,
                     cors_origins: config.map(str::to_owned),
                     vh_domain_hosts: Arc::default(),
                 }
@@ -5426,6 +6119,7 @@ pub(in crate::server) mod tests {
                             Ok::<_, Infallible>(response)
                         });
                         let mut service = ConditionalCorsLayer {
+                            management: false,
                             cors_origins: config.map(str::to_owned),
                             vh_domain_hosts: Arc::default(),
                         }
@@ -5531,6 +6225,7 @@ pub(in crate::server) mod tests {
                     .expect("persist cache variant CORS rule");
             }
             let mut service = ConditionalCorsLayer {
+                management: false,
                 cors_origins: Some("*".to_owned()),
                 vh_domain_hosts: Arc::default(),
             }
@@ -5673,6 +6368,7 @@ pub(in crate::server) mod tests {
                     .expect("persist distinct bucket CORS rules");
             }
             let layer = ConditionalCorsLayer {
+                management: false,
                 cors_origins: Some("*".to_owned()),
                 vh_domain_hosts: Arc::from(["s3.example".to_owned(), "website.example".to_owned()]),
             };

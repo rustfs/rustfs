@@ -77,6 +77,21 @@ pub struct SiteRemovalPeerResponse {
     pub committed: bool,
 }
 
+/// Persisted on the coordinator only, never sent to any peer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OrdinaryRemovalReceipt {
+    pub deployment: Uuid,
+    pub owner: [u8; 32],
+    pub request_id: Uuid,
+    pub digest: [u8; 32],
+    #[serde(with = "time::serde::rfc3339")]
+    pub admitted_at: OffsetDateTime,
+    #[serde(default, with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<OffsetDateTime>,
+    pub response: serde_json::Value,
+}
+
 pub fn site_removal_digest(plan: &SiteRemovalPlan) -> S3Result<String> {
     let data = serde_json::to_vec(plan).map_err(|_| s3_error!(InternalError, "cannot encode site removal plan"))?;
     Ok(URL_SAFE_NO_PAD.encode_to_string(Sha256::digest(data)))
@@ -246,6 +261,41 @@ fn validate_removal_request_matches(plan: &SiteRemovalPlan, req: &SRRemoveV2Req)
     Ok(())
 }
 
+// Ordinary removal requires an acknowledgement from every original peer,
+// including the selected departures. The deployed decommission algorithm
+// intentionally excludes those sites and cannot be used as a fallback.
+fn ordinary_id(plan: &SiteRemovalPlan) -> S3Result<String> {
+    let image = serde_json::to_vec(&("rustfs:ordinary-removal:v1", &plan.coordinator, &plan.removed, &plan.base_fingerprint))
+        .map_err(|_| s3_error!(InternalError))?;
+    Ok(Uuid::new_v5(&Uuid::NAMESPACE_OID, &image).to_string())
+}
+
+pub fn plan_ordinary_site_removal(
+    state: &SiteReplicationState,
+    local_id: &str,
+    removed: BTreeSet<String>,
+) -> S3Result<SiteRemovalPlan> {
+    if !state.enabled()
+        || state.removal_pending()
+        || state.pending_rotation.is_some()
+        || pending_endpoint_refresh(state).is_some()
+    {
+        return Err(s3_error!(InvalidRequest, "a stable active site topology is required"));
+    }
+    let mut plan = SiteRemovalPlan {
+        id: String::new(),
+        coordinator: local_id.to_owned(),
+        original_peers: state.peers.clone(),
+        removed,
+        decommissioned: BTreeSet::new(),
+        topology_at: next_site_removal_timestamp(state, OffsetDateTime::now_utc())?,
+        base_fingerprint: removal_base_fingerprint(state)?,
+    };
+    plan.id = ordinary_id(&plan)?;
+    validate_removal_plan(&plan, local_id)?;
+    Ok(plan)
+}
+
 pub fn required_removal_peers(plan: &SiteRemovalPlan) -> BTreeSet<String> {
     plan.original_peers
         .keys()
@@ -261,7 +311,7 @@ pub fn validate_removal_plan(plan: &SiteRemovalPlan, local_id: &str) -> S3Result
         || plan.decommissioned.contains(local_id)
         || plan.decommissioned.contains(&plan.coordinator)
         || plan.removed.is_empty()
-        || plan.decommissioned.is_empty()
+        || (plan.decommissioned.is_empty() && (plan.removed.contains(&plan.coordinator) || plan.id != ordinary_id(plan)?))
         || !plan.decommissioned.is_subset(&plan.removed)
         || plan.removed.iter().any(|id| !plan.original_peers.contains_key(id))
         || plan
@@ -286,6 +336,12 @@ pub fn admit_site_removal(
     }
     if state.pending_rotation.is_some() || state.pending_endpoint_refresh.is_some() {
         return Err(s3_error!(InvalidRequest, "another site replication operation is pending"));
+    }
+    if plan.decommissioned.is_empty() && (state.pending_remove.is_some() || state.peers.keys().ne(plan.original_peers.keys())) {
+        return Err(s3_error!(
+            PreconditionFailed,
+            "ordinary removal requires the complete original membership"
+        ));
     }
     if coordinator {
         if removal_base_fingerprint(state)? != plan.base_fingerprint {
@@ -367,6 +423,13 @@ pub fn finish_site_removal(state: &mut SiteReplicationState, id: &str) -> S3Resu
         digest: site_removal_digest(&pending.plan)?,
         plan: pending.plan.clone(),
     };
+    if pending.coordinator && pending.plan.decommissioned.is_empty() {
+        let operation = state
+            .ordinary_removals
+            .get_mut(id)
+            .ok_or_else(|| s3_error!(PreconditionFailed, "ordinary removal receipt is missing"))?;
+        operation.completed_at = Some(OffsetDateTime::now_utc());
+    }
     state.remove_v2_receipts.insert(id.to_string(), receipt);
     state.pending_remove_v2 = None;
     // The retained topology timestamp fences an evicted operation; old requests fail closed.
@@ -453,6 +516,63 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn ordinary_removal_requires_acknowledged_cleanup_even_from_the_departing_peer() {
+        let (mut state, _, _) = fixture();
+        let plan = plan_ordinary_site_removal(&state, "a", BTreeSet::from(["b".into()])).unwrap();
+        let id = plan.id.clone();
+        assert!(plan.decommissioned.is_empty());
+        assert_eq!(required_removal_peers(&plan), BTreeSet::from(["b".into(), "c".into()]));
+        let mut remote = state.clone();
+        admit_site_removal(&mut remote, plan.clone(), "b", false).unwrap();
+        assert!(remote.peers.is_empty());
+        assert!(finish_site_removal(&mut remote, &id).is_err());
+        let pending = remote.pending_remove_v2.as_mut().unwrap();
+        pending.local_cleanup_complete = true;
+        pending.commit_decided = true;
+        finish_site_removal(&mut remote, &id).unwrap();
+        assert!(remote.remove_v2_receipts.contains_key(&id));
+        let receipt = OrdinaryRemovalReceipt {
+            deployment: Uuid::new_v4(),
+            owner: [1; 32],
+            request_id: Uuid::new_v4(),
+            digest: [2; 32],
+            admitted_at: OffsetDateTime::now_utc(),
+            completed_at: None,
+            response: serde_json::json!({}),
+        };
+        state.ordinary_removals.insert(id.clone(), receipt);
+        admit_site_removal(&mut state, plan, "a", true).unwrap();
+        let pending = state.pending_remove_v2.as_mut().unwrap();
+        pending.local_cleanup_complete = true;
+        pending.commit_decided = true;
+        pending.committed_peers.insert("c".into());
+        assert!(finish_site_removal(&mut state, &id).is_err());
+        assert!(state.ordinary_removals[&id].completed_at.is_none());
+        state.pending_remove_v2.as_mut().unwrap().committed_peers.insert("b".into());
+        finish_site_removal(&mut state, &id).unwrap();
+        assert!(state.ordinary_removals[&id].completed_at.is_some());
+    }
+
+    #[test]
+    fn ordinary_removal_never_infers_decommissioning_or_accepts_a_changed_membership() {
+        let (mut state, local, req) = fixture();
+        for removed in [
+            BTreeSet::new(),
+            BTreeSet::from(["a".into()]),
+            BTreeSet::from(["missing".into()]),
+        ] {
+            assert!(plan_ordinary_site_removal(&state, "a", removed).is_err());
+        }
+        let mut old = plan_site_removal(&state, &local, &req).unwrap();
+        old.decommissioned.clear();
+        assert!(validate_removal_plan(&old, "a").is_err());
+        let ordinary = plan_ordinary_site_removal(&state, "a", BTreeSet::from(["b".into()])).unwrap();
+        state.peers.remove("b");
+        assert!(admit_site_removal(&mut state, ordinary, "c", false).is_err());
+        assert!(state.pending_remove_v2.is_none());
     }
 
     #[test]

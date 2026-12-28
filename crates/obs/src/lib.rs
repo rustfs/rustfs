@@ -65,6 +65,7 @@ mod global;
 mod logging;
 pub mod metrics;
 mod node_identity;
+pub mod observations;
 mod telemetry;
 
 pub use cleaner::*;

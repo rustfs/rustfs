@@ -49,8 +49,8 @@
 
 use super::record::MfaRecord;
 use crate::error::{Error, Result, is_err_config_not_found};
-use crate::storage_api::object_store::HTTPPreconditions;
-use crate::store::object::{decrypt_iam_blob, encrypt_iam_blob};
+use crate::storage_api::object_store::{HTTPPreconditions, read_config_limited_preserve_empty_with_metadata_opts};
+use crate::store::object::{decrypt_iam_blob, decrypt_mfa_summary_blob, encrypt_iam_blob};
 use crate::{
     IAM_CONFIG_ROOT_PREFIX, IamStorageError, IamStore, delete_iam_config, keyring, read_iam_config_with_metadata,
     save_iam_config_with_opts,
@@ -68,7 +68,7 @@ type IamObjectOptions = <IamStore as crate::storage_api::object_store::ObjectOpe
 const MAX_WRITE_ATTEMPTS: usize = 5;
 
 /// Path of the record for `access_key`.
-fn record_path(access_key: &str) -> String {
+pub(crate) fn record_path(access_key: &str) -> String {
     format!("{IAM_CONFIG_ROOT_PREFIX}/mfa/{access_key}/totp.json")
 }
 
@@ -103,6 +103,147 @@ impl LoadedRecord {
     }
 }
 
+fn decode_record(plain: &[u8], invalid: impl FnOnce(serde_json::Error) -> Error) -> Result<MfaRecord> {
+    let record: MfaRecord = serde_json::from_slice(plain).map_err(invalid)?;
+    record.validate_version().map_err(|err| Error::other(err.to_string()))?;
+    Ok(record)
+}
+
+// A TOTP enrollment and its fixed recovery-code batch fit in a few KiB.
+// Bound the entire stored object, including the encryption envelope.
+const MAX_ADMIN_MFA_RECORD_BYTES: usize = 64 * 1024;
+
+/// Physical record version for conditional administrative reset. An absent
+/// record and a pending enrollment both report disabled, but are distinct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnrollmentRevision {
+    Absent,
+    Stored([u8; 16]),
+}
+
+/// A read-only administrative projection, without any factor or recovery data.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AdminEnrollment {
+    pub enabled: bool,
+    pub activated_at: Option<OffsetDateTime>,
+}
+
+/// The authenticated account's own summary. Recovery codes and their hashes
+/// never leave the IAM record.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AccountEnrollment {
+    pub enabled: bool,
+    pub activated_at: Option<OffsetDateTime>,
+    pub last_verified_at: Option<OffsetDateTime>,
+    pub recovery_codes_remaining: u32,
+}
+
+pub(crate) async fn blocks_user_deletion(api: Arc<IamStore>, access_key: &str) -> Result<bool> {
+    Ok(read_enrollment(api, access_key)
+        .await?
+        .is_some_and(|record| record.is_enabled() || record.has_pending_enrollment(OffsetDateTime::now_utc())))
+}
+
+/// Read enrollment from the supplied server's store without lazy writes or repairs.
+///
+/// # Errors
+/// Fails for invalid identity segments, unreadable records and identity mismatches.
+/// Only a missing object is equivalent to an identity that never enrolled.
+pub async fn admin_enrollment(api: Arc<IamStore>, access_key: &str) -> Result<AdminEnrollment> {
+    Ok(admin_enrollment_with_revision(api, access_key).await?.0)
+}
+
+/// Project a record and its physical revision from the same read. A legacy
+/// object without a usable generation is readable but not editable.
+///
+/// # Errors
+/// Returns the same errors as [`admin_enrollment`].
+pub async fn admin_enrollment_with_revision(
+    api: Arc<IamStore>,
+    access_key: &str,
+) -> Result<(AdminEnrollment, Option<EnrollmentRevision>)> {
+    let (record, revision) = read_enrollment_with_opts(api, access_key, &IamObjectOptions::default()).await?;
+    let enrollment = record
+        .map(|record| AdminEnrollment {
+            enabled: record.is_enabled(),
+            activated_at: record.activated_at,
+        })
+        .unwrap_or_default();
+    Ok((enrollment, revision))
+}
+
+/// Read a self-service summary for the authenticated account. Use
+/// [`admin_enrollment`] when inspecting another identity.
+///
+/// # Errors
+/// Returns an error on unreadable or invalid records, including existing
+/// zero-byte objects. Only an absent record yields the default summary.
+pub async fn account_enrollment(api: Arc<IamStore>, access_key: &str) -> Result<AccountEnrollment> {
+    let Some(record) = read_enrollment(api, access_key).await? else {
+        return Ok(AccountEnrollment::default());
+    };
+    Ok(AccountEnrollment {
+        enabled: record.is_enabled(),
+        activated_at: record.activated_at,
+        last_verified_at: record.last_verified_at,
+        recovery_codes_remaining: record.recovery_codes_remaining(),
+    })
+}
+
+async fn read_enrollment(api: Arc<IamStore>, access_key: &str) -> Result<Option<MfaRecord>> {
+    Ok(read_enrollment_with_opts(api, access_key, &IamObjectOptions::default())
+        .await?
+        .0)
+}
+
+pub(crate) async fn read_enrollment_with_opts(
+    api: Arc<IamStore>,
+    access_key: &str,
+    opts: &IamObjectOptions,
+) -> Result<(Option<MfaRecord>, Option<EnrollmentRevision>)> {
+    if matches!(access_key, "" | "." | "..")
+        || access_key.trim() != access_key
+        || access_key.contains(['/', '\\'])
+        || access_key.chars().any(char::is_control)
+    {
+        return Err(Error::InvalidArgument);
+    }
+    let mut opts = opts.clone();
+    opts.suppress_read_repair = true;
+    let (data, info) = match read_config_limited_preserve_empty_with_metadata_opts(
+        api,
+        &record_path(access_key),
+        &opts,
+        MAX_ADMIN_MFA_RECORD_BYTES,
+    )
+    .await
+    {
+        Ok((data, info)) if !data.is_empty() => (data, info),
+        Ok(_) => return Err(Error::other("empty MFA record")),
+        Err(IamStorageError::ConfigNotFound) => return Ok((None, Some(EnrollmentRevision::Absent))),
+        Err(err) => return Err(err.into()),
+    };
+    let plain = decrypt_mfa_summary_blob(&data)?;
+    let record = decode_record(&plain, |_| Error::other("invalid MFA record"))?;
+    if record.access_key != access_key
+        || (!record.is_enabled()
+            && (record.activated_at.is_some() || !record.recovery_codes.is_empty() || record.last_used_step.is_some()))
+        || record.pending_secret_b32.is_some() != record.pending_expires_at.is_some()
+        || record
+            .secret_b32
+            .iter()
+            .chain(&record.pending_secret_b32)
+            .any(|value| super::TotpSecret::from_base32(value).is_err())
+    {
+        return Err(Error::other("inconsistent MFA record"));
+    }
+    let revision = info
+        .data_dir
+        .filter(|id| !id.is_nil())
+        .map(|id| EnrollmentRevision::Stored(id.into_bytes()));
+    Ok((Some(record), revision))
+}
+
 /// Load the record for `access_key`, or a fresh one if none exists.
 ///
 /// An absent record is not an error: it is the state every identity starts in.
@@ -112,7 +253,7 @@ pub async fn load(api: Arc<IamStore>, access_key: &str, now: OffsetDateTime) -> 
     match read_iam_config_with_metadata(api, &path, &IamObjectOptions::default()).await {
         Ok((data, info)) => {
             let plain = decrypt_iam_blob(&data)?;
-            let record: MfaRecord = serde_json::from_slice(&plain).map_err(|err| {
+            let record = decode_record(&plain, |err| {
                 // A record that cannot be parsed must not silently become "no
                 // second factor": that would turn corruption into a bypass.
                 warn!(
@@ -122,7 +263,6 @@ pub async fn load(api: Arc<IamStore>, access_key: &str, now: OffsetDateTime) -> 
                 );
                 Error::other(format!("the stored MFA record for this identity is unreadable: {err}"))
             })?;
-            record.validate_version().map_err(|err| Error::other(err.to_string()))?;
 
             Ok(LoadedRecord { record, etag: info.etag })
         }
@@ -237,6 +377,140 @@ pub async fn delete(api: Arc<IamStore>, access_key: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn admin_enrollment_distinguishes_missing_empty_invalid_and_oversized_records() {
+        let temp = tempfile::tempdir().expect("MFA fixture directory");
+        let env = Box::pin(
+            rustfs_test_utils::TestECStoreEnv::builder()
+                .base_dir(temp.path())
+                .init_bucket_metadata(false)
+                .build(),
+        )
+        .await;
+        let api = env.ecstore;
+        let id = "mfa-fixture";
+        let path = record_path(id);
+        assert_eq!(admin_enrollment(api.clone(), id).await.unwrap(), AdminEnrollment::default());
+        assert!(!blocks_user_deletion(api.clone(), id).await.unwrap());
+        assert_eq!(account_enrollment(api.clone(), id).await.unwrap(), AccountEnrollment::default());
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut record = MfaRecord::new(id, now);
+        record.secret_b32 = Some(crate::mfa::TotpSecret::generate().to_base32());
+        record.activated_at = Some(now);
+        record.last_verified_at = Some(now + time::Duration::seconds(60));
+        record.recovery_codes = crate::mfa::recovery::generate().stored;
+        record.recovery_codes[0].used_at = record.last_verified_at;
+        let mut pending = MfaRecord::new(id, now);
+        for (when, blocked) in [(now, false), (OffsetDateTime::now_utc(), true)] {
+            pending.begin_enrollment(&crate::mfa::TotpSecret::generate(), when);
+            crate::save_iam_config(api.clone(), &path, serde_json::to_vec(&pending).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(blocks_user_deletion(api.clone(), id).await.unwrap(), blocked);
+        }
+        let mut data = serde_json::to_vec(&record).unwrap();
+        crate::save_iam_config(api.clone(), &path, data.clone()).await.unwrap();
+        assert!(blocks_user_deletion(api.clone(), id).await.unwrap());
+        assert_eq!(
+            admin_enrollment(api.clone(), id).await.unwrap(),
+            AdminEnrollment {
+                enabled: true,
+                activated_at: Some(now)
+            }
+        );
+        assert_eq!(
+            account_enrollment(api.clone(), id).await.unwrap(),
+            AccountEnrollment {
+                enabled: true,
+                activated_at: Some(now),
+                last_verified_at: record.last_verified_at,
+                recovery_codes_remaining: u32::try_from(record.recovery_codes.len() - 1).unwrap(),
+            }
+        );
+
+        data.resize(MAX_ADMIN_MFA_RECORD_BYTES + 1, b' ');
+        let other = serde_json::to_vec(&MfaRecord::new("different-user", now)).unwrap();
+        let mut unsupported = MfaRecord::new(id, now);
+        unsupported.version += 1;
+        let unsupported = serde_json::to_vec(&unsupported).unwrap();
+        record.secret_b32 = Some("!".into());
+        let invalid_secret = serde_json::to_vec(&record).unwrap();
+        record.secret_b32 = None;
+        let missing_secret = serde_json::to_vec(&record).unwrap();
+        record.activated_at = None;
+        let orphan_codes = serde_json::to_vec(&record).unwrap();
+        record.disable();
+        record.pending_secret_b32 = Some("!".into());
+        record.pending_expires_at = Some(now);
+        let invalid_pending = serde_json::to_vec(&record).unwrap();
+        for bad in [
+            data,
+            other,
+            unsupported,
+            invalid_secret,
+            missing_secret,
+            orphan_codes,
+            invalid_pending,
+            b"{".to_vec(),
+            Vec::new(),
+        ] {
+            crate::save_iam_config(api.clone(), &path, bad).await.unwrap();
+            assert!(admin_enrollment(api.clone(), id).await.is_err());
+            assert!(account_enrollment(api.clone(), id).await.is_err());
+        }
+        assert!(load(api, id, now).await.unwrap().is_new());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn account_enrollment_accepts_legacy_optional_fields_and_disabled_records() {
+        let temp = tempfile::tempdir().expect("MFA fixture directory");
+        let env = Box::pin(
+            rustfs_test_utils::TestECStoreEnv::builder()
+                .base_dir(temp.path())
+                .init_bucket_metadata(false)
+                .build(),
+        )
+        .await;
+        let api = env.ecstore;
+        let id = "legacy-mfa";
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut record = MfaRecord::new(id, now);
+        record.secret_b32 = Some(crate::mfa::TotpSecret::generate().to_base32());
+        let mut legacy = serde_json::to_value(&record).unwrap();
+        let fields = legacy.as_object_mut().unwrap();
+        fields.remove("recovery_codes");
+        fields.remove("failed_attempts");
+        crate::save_iam_config(api.clone(), &record_path(id), serde_json::to_vec(&legacy).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            account_enrollment(api.clone(), id).await.unwrap(),
+            AccountEnrollment {
+                enabled: true,
+                ..Default::default()
+            }
+        );
+
+        record.last_verified_at = Some(now);
+        record.disable();
+        record.begin_enrollment(&crate::mfa::TotpSecret::generate(), now);
+        crate::save_iam_config(api.clone(), &record_path(id), serde_json::to_vec(&record).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            account_enrollment(api.clone(), id).await.unwrap(),
+            AccountEnrollment {
+                last_verified_at: Some(now),
+                ..Default::default()
+            }
+        );
+        for invalid in ["", ".", "..", "other/user", "other\\user", "leading ", "bad\nkey"] {
+            assert!(matches!(account_enrollment(api.clone(), invalid).await, Err(Error::InvalidArgument)));
+        }
+    }
 
     #[test]
     fn record_paths_sit_beside_the_iam_tree_not_inside_it() {

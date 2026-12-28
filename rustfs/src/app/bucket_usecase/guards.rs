@@ -71,7 +71,7 @@ fn bucket_create_and_delete_use_admitted_fresh_tasks() {
     );
 }
 
-const REPLICATION_MUTATION_CALLS: [(&str, &str); 2] = [
+const METHOD_DELEGATIONS: &[(&str, &str)] = &[
     (
         "execute_delete_bucket_replication",
         "self.delete_bucket_replication(envelope, bucket, site_peers, contract).await",
@@ -80,37 +80,166 @@ const REPLICATION_MUTATION_CALLS: [(&str, &str); 2] = [
         "execute_put_bucket_replication",
         "self.put_bucket_replication(envelope, bucket, replication_configuration, site_peers, contract).await",
     ),
+    (
+        "execute_delete_bucket_policy",
+        "publish_bucket_policy(bucket, None, None, request_context).await",
+    ),
+    (
+        "execute_put_bucket_policy",
+        "publish_bucket_policy(bucket, Some(policy.document), None, request_context).await",
+    ),
+    (
+        "execute_delete_bucket_cors",
+        "publish_bucket_cors(bucket, None, updated, request_context).await",
+    ),
+    (
+        "execute_put_bucket_cors",
+        "publish_bucket_cors(bucket, Some(document), updated, request_context).await",
+    ),
+    (
+        "execute_delete_bucket_tagging",
+        "publish_bucket_tagging(bucket, None, updated, request_context).await",
+    ),
+    (
+        "execute_put_bucket_tagging",
+        "publish_bucket_tagging(bucket, Some(tags), updated, request_context).await",
+    ),
+    (
+        "execute_put_bucket_versioning",
+        "publish_versioning_configuration(bucket, item, request_context, None).await",
+    ),
 ];
 
-fn assert_replication_mutation_delegation(source: &crate::guard_sources::SourceSet) {
-    for (method, call) in REPLICATION_MUTATION_CALLS {
-        let body: String = usecase_method_source(source, method).split_whitespace().collect();
+const FUNCTION_DELEGATIONS: &[(&str, &str)] = &[
+    (
+        "replace_bucket_policy",
+        "publish_bucket_policy(bucket, document, Some(updated), envelope.request_context().cloned()).await",
+    ),
+    (
+        "replace_bucket_cors",
+        "publish_bucket_cors(bucket, document, updated, envelope.request_context().cloned()).await",
+    ),
+    (
+        "replace_bucket_tags",
+        "publish_bucket_tagging(bucket, tags, updated, envelope.request_context().cloned()).await",
+    ),
+    (
+        "replace_bucket_versioning_status",
+        "publish_versioning_configuration(bucket, item, envelope.request_context().cloned(), context).await",
+    ),
+];
+
+fn assert_mutation_delegation(source: &crate::guard_sources::SourceSet) {
+    let methods = METHOD_DELEGATIONS
+        .iter()
+        .map(|&(name, call)| (name, source.method_body(name), call));
+    let functions = FUNCTION_DELEGATIONS
+        .iter()
+        .map(|&(name, call)| (name, source.function_body(name), call));
+    for (name, body, call) in methods.chain(functions) {
+        let body: String = body.split_whitespace().collect();
         let call: String = call.split_whitespace().collect();
-        assert!(body.contains(call.as_str()), "{method} must await its bucket metadata mutation");
+        assert!(body.contains(call.as_str()), "{name} must await its bucket metadata mutation");
     }
+}
+
+fn assert_publication(source: &crate::guard_sources::SourceSet, publisher: &str, expected: &str) {
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = normalize(source.function_body(publisher));
+    assert!(
+        body.contains(&normalize(expected)),
+        "{publisher} must reload peers with the corresponding operation and scanner flag"
+    );
+}
+
+fn assert_document_publication(
+    source: &crate::guard_sources::SourceSet,
+    publisher: &str,
+    kind: &str,
+    value: &str,
+    context: &str,
+) {
+    let expected = format!(
+        r#"let operation = if {value}.is_some() {{
+                "put bucket {kind}"
+            }} else {{
+                "delete bucket {kind}"
+            }};
+            notify_bucket_metadata_reload(bucket.to_owned(), operation, {context}, false).await;"#
+    );
+    assert_publication(source, publisher, &expected);
+}
+
+fn assert_reload_publishers(source: &crate::guard_sources::SourceSet) {
+    for (publisher, kind, value, context) in [
+        ("publish_bucket_policy", "policy", "document", "request_context"),
+        ("publish_bucket_cors", "cors", "document", "request_context"),
+        ("publish_bucket_tagging", "tagging", "tags", "request_context"),
+        (
+            "replace_bucket_encryption",
+            "encryption",
+            "document",
+            "envelope.request_context().cloned()",
+        ),
+    ] {
+        assert_document_publication(source, publisher, kind, value, context);
+    }
+    assert_publication(
+        source,
+        "publish_versioning_configuration",
+        r#"notify_bucket_metadata_reload_with_context(bucket.to_owned(), "put bucket versioning", request_context, false, context).await;"#,
+    );
+    assert_publication(
+        source,
+        "replace_bucket_standard_lifecycle",
+        r#"let operation = if is_clear {
+            "delete bucket lifecycle"
+        } else {
+            "put bucket lifecycle"
+        };
+        notify_bucket_metadata_reload_with_context(
+            bucket.to_owned(), operation, request_context.clone(), true, Some(context.clone()),
+        )
+        .await;"#,
+    );
+    assert_publication(
+        source,
+        "notify_bucket_metadata_reload",
+        "notify_bucket_metadata_reload_with_context(bucket, operation, request_context, scanner_maintenance_change, None)",
+    );
+    let reload = "notify_bucket_metadata_reload_with_context";
+    assert_publication(
+        source,
+        reload,
+        "record_local_scanner_maintenance_reload(&bucket, scanner_maintenance_change);",
+    );
+    assert_publication(
+        source,
+        reload,
+        "if scanner_maintenance_change {
+            notification_sys.load_bucket_metadata_for_scanner_maintenance(&bucket).await
+        } else {
+            notification_sys.load_bucket_metadata(&bucket).await
+        }",
+    );
 }
 
 #[test]
 fn bucket_metadata_config_changes_notify_peer_metadata_reload() {
     let sources = bucket_usecase_sources();
     let source = &sources;
-    assert_replication_mutation_delegation(source);
+    assert_mutation_delegation(source);
+    assert_reload_publishers(source);
     for (method, operation, scanner_maintenance_change) in [
-        ("execute_delete_bucket_policy", "delete bucket policy", false),
-        ("execute_put_bucket_policy", "put bucket policy", false),
         ("execute_delete_public_access_block", "delete public access block", false),
         ("execute_put_public_access_block", "put public access block", false),
         ("execute_delete_bucket_lifecycle", "delete bucket lifecycle", true),
         ("execute_put_bucket_lifecycle_configuration", "put bucket lifecycle", true),
-        ("execute_put_bucket_versioning", "put bucket versioning", false),
-        ("execute_delete_bucket_tagging", "delete bucket tagging", false),
-        ("execute_put_bucket_tagging", "put bucket tagging", false),
         ("delete_bucket_replication", "delete bucket replication", true),
         ("put_bucket_replication", "put bucket replication", true),
-        ("execute_delete_bucket_cors", "delete bucket cors", false),
-        ("execute_put_bucket_cors", "put bucket cors", false),
         ("execute_delete_bucket_encryption", "delete bucket encryption", false),
         ("execute_put_bucket_encryption", "put bucket encryption", false),
+        ("execute_delete_bucket_notification_configuration", "delete bucket notification", false),
         ("execute_put_bucket_notification_configuration", "put bucket notification", false),
     ] {
         let body = usecase_method_source(source, method);
@@ -136,17 +265,21 @@ fn bucket_metadata_config_changes_notify_peer_metadata_reload() {
 
 #[test]
 fn replication_metadata_reload_guard_rejects_disconnected_mutations() {
-    let methods: String = REPLICATION_MUTATION_CALLS
+    let methods: String = METHOD_DELEGATIONS
         .iter()
         .map(|(method, call)| format!("    async fn {method}(&self) {{\n        {call};\n    }}\n"))
         .collect();
-    let production = format!("impl Usecase {{\n{methods}}}\n");
+    let functions: String = FUNCTION_DELEGATIONS
+        .iter()
+        .map(|(name, call)| format!("async fn {name}() {{\n    {call};\n}}\n"))
+        .collect();
+    let production = format!("impl Usecase {{\n{methods}}}\n{functions}");
     let root = crate::guard_sources::fixture_root(&[("src/app/bucket_usecase.rs", &production)]);
     let source =
         crate::guard_sources::SourceSet::production_under(root.path(), "src/app/bucket_usecase.rs", "src/app/bucket_usecase");
-    assert_replication_mutation_delegation(&source);
+    assert_mutation_delegation(&source);
 
-    for (method, call) in REPLICATION_MUTATION_CALLS {
+    for &(method, call) in METHOD_DELEGATIONS.iter().chain(FUNCTION_DELEGATIONS) {
         let broken = production.replacen(call, "self.unrelated().await", 1);
         let broken = format!(
             "{broken}\nimpl Sibling {{\n    async fn unrelated(&self) {{\n        {call};\n    }}\n}}\n#[cfg(test)]\nmod tests {{\n    fn mention() {{ {call}; }}\n}}\n"
@@ -154,7 +287,31 @@ fn replication_metadata_reload_guard_rejects_disconnected_mutations() {
         let root = crate::guard_sources::fixture_root(&[("src/app/bucket_usecase.rs", &broken)]);
         let source =
             crate::guard_sources::SourceSet::production_under(root.path(), "src/app/bucket_usecase.rs", "src/app/bucket_usecase");
-        let message = crate::guard_sources::panic_message(|| assert_replication_mutation_delegation(&source));
+        let message = crate::guard_sources::panic_message(|| assert_mutation_delegation(&source));
         assert!(message.contains(method), "{message}");
+    }
+}
+
+#[test]
+fn metadata_reload_guard_rejects_disconnected_or_mislabeled_publications() {
+    let production = bucket_usecase_sources();
+    let publisher = "publish_bucket_policy";
+    let original = production.function_body(publisher);
+    let sibling = original.replacen(publisher, "unrelated", 1);
+    for (from, to) in [
+        ("notify_bucket_metadata_reload(", "unrelated("),
+        ("document.is_some()", "document.is_none()"),
+        ("delete bucket policy", "put bucket policy"),
+        ("request_context, false", "request_context, true"),
+    ] {
+        let broken = original.replacen(from, to, 1);
+        let text = format!("{broken}\n{sibling}\n");
+        let root = crate::guard_sources::fixture_root(&[("src/app/bucket_usecase.rs", &text)]);
+        let source =
+            crate::guard_sources::SourceSet::production_under(root.path(), "src/app/bucket_usecase.rs", "src/app/bucket_usecase");
+        let message = crate::guard_sources::panic_message(|| {
+            assert_document_publication(&source, publisher, "policy", "document", "request_context");
+        });
+        assert!(message.contains(publisher), "{message}");
     }
 }

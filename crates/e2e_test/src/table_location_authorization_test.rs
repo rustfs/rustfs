@@ -26,14 +26,14 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 async fn set_policy(env: &RustFSTestEnvironment, user: &str, policy: Value) -> TestResult {
     admin_add_canned_policy_via(
         AdminTransport::Signed,
-        &env.url,
+        &env.admin_url(),
         &env.access_key,
         &env.secret_key,
         user,
         &policy.to_string(),
     )
     .await?;
-    admin_attach_user_policy_via(AdminTransport::Signed, &env.url, &env.access_key, &env.secret_key, user, user).await
+    admin_attach_user_policy_via(AdminTransport::Signed, &env.admin_url(), &env.access_key, &env.secret_key, user, user).await
 }
 
 async fn catalog_request(

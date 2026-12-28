@@ -51,7 +51,7 @@ struct DiskBudget {
 }
 
 async fn admin<T: DeserializeOwned>(env: &RustFSTestEnvironment, resource: &str) -> TestResult<T> {
-    let url = format!("{}/rustfs/admin/v3/{resource}", env.url);
+    let url = format!("{}/rustfs/admin/v3/{resource}", env.management_url()?);
     let response = signed_request(http::Method::GET, &url, &env.access_key, &env.secret_key, None, None).await?;
     Ok(response.error_for_status()?.json().await?)
 }

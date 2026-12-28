@@ -139,9 +139,12 @@ config:
     # must match the number of pods (replicaCount) and drives per pod
     # (drivesPerNode). Mismatched values will cause broken volume discovery.
     volumes: ""
-    address: ":9000"
+    # Unset addresses listen on all pod interfaces at the corresponding service port.
+    address: null
     console_enable: "true"
-    console_address: ":9001"
+    console_address: null
+    # Temporary compatibility for needed legacy Admin routes on the S3 listener.
+    admin_legacy_on_s3: false
     region: "us-east-1"
     # Root for notify/audit target queues that keep the default queue_dir; queues use
     # <root>/events and <root>/audit. Empty keeps the image layout (/opt/rustfs -> /data/.rustfs).
@@ -278,7 +281,8 @@ extraVolumeMounts: []
 # Extra containers (sidecars) added to each RustFS pod, after the rustfs container,
 # in both standalone (Deployment) and distributed (StatefulSet) modes. To expose a
 # sidecar port, add it to service.extraPorts and point an ingress path at it with
-# servicePort. Example: an oauth2-proxy in front of the console.
+# servicePort. Example: an oauth2-proxy in front of the console. Match its
+# loopback upstream to service.console.port and leave publishViaProxy off.
 extraContainers: []
 # extraContainers:
 #   - name: oauth2-proxy
@@ -357,7 +361,12 @@ service:
     nodePort: 32000
   console:
     port: 9001
-    nodePort: 32001
+    annotations: {}
+    # Keep the management port on the S3 Service while migrating trusted callers.
+    legacySharedService: false
+    nodePort: 32001 # Used only with legacySharedService and service.type=NodePort.
+    # Enable direct management routes only on a trusted proxy.
+    publishViaProxy: false
   # Extra ports added to the main Service, e.g. for a sidecar from extraContainers.
   # An ingress path selects one by name with servicePort.
   extraPorts: []
@@ -381,6 +390,8 @@ ingress:
   annotations: {}
   customAnnotations: # Deprecated: use ingress.annotations instead
     {}
+  # Select endpoint, console, or a named service.extraPorts entry explicitly.
+  # Publishing management routes requires a host and servicePort.
   hosts:
     - host: console.rustfs.com
       paths:
@@ -426,7 +437,8 @@ gatewayApi:
       enabled: false
       name: tls
       port: 443
-      # Service port that terminates TLS on the backend; defaults to the console port.
+      # Defaults to the private console port. Set service.endpoint.port's value
+      # and gatewayApi.endpointHostname for S3 passthrough.
       backendPort: null
   hostname: example.rustfs.com # Console hostname.
   endpointHostname: "" # Optional separate hostname for the S3 endpoint.
@@ -452,6 +464,8 @@ tls:
   reloadInterval: 30
 
 mtls:
+  # Traefik verifies each backend Service DNS name with ca.crt from the
+  # cert-manager client Secret. The public Ingress uses its own certificate.
   enabled: false
   clientCertPath: "/opt/tls/client_cert.pem"
   clientKeyPath: "/opt/tls/client_key.pem"
@@ -570,6 +584,22 @@ pdb:
   minAvailable: ""
   # Maximum number/percentage of pods that may be made unavailable
   maxUnavailable: 1
+
+networkPolicy:
+  enabled: false
+  # Allow clients from any source to the endpoint, console and service.extraPorts ports.
+  # Set false to allow only the peers in ingressFrom.
+  allowExternal: true
+  # NetworkPolicyPeer list, e.g. the gateway or the namespaces of S3 clients.
+  ingressFrom: []
+  extraIngress: []
+  # Set false to allow only DNS, RustFS peers and extraEgress (OIDC, KMS, replication or OTLP targets).
+  allowExternalEgress: true
+  # DNS ports allowed when allowExternalEgress is false. Rules match the DNS pod port, which is 5353 on some clusters.
+  dnsPorts: [53, 5353]  # Empty blocks DNS.
+  # NetworkPolicyPeer list that limits DNS egress, e.g. the kube-dns pods. Empty allows DNS to any destination.
+  dnsTo: []
+  extraEgress: []
 
 # Whether information about services should be injected into pod's environment variable
 enableServiceLinks: false

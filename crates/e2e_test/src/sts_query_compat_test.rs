@@ -449,7 +449,7 @@ async fn test_sts_session_policy_id_limits_object_access() -> TestResult {
 async fn test_sts_query_responses_are_aws_sdk_compatible() -> TestResult {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     // Exercise the minimum root secret length accepted at startup.
     env.secret_key.truncate(8);
     assert_eq!(env.secret_key.len(), 8);
@@ -589,7 +589,7 @@ async fn test_sts_assume_role_opa_contract() -> TestResult {
     init_logging();
 
     let mut opa = OpaMock::start().await?;
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(
         vec![],
         &[
@@ -660,7 +660,7 @@ async fn test_list_buckets_opa_contract() -> TestResult {
     init_logging();
 
     let mut opa = OpaMock::start().await?;
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(
         vec![],
         &[
@@ -792,7 +792,7 @@ async fn test_bucket_tags_opa_contract() -> TestResult {
 
     init_logging();
     let mut opa = OpaMock::start().await?;
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     let opa_url = opa.url.clone();
     let server_env = [
         ("RUSTFS_POLICY_PLUGIN_URL", opa_url.as_str()),
@@ -1096,7 +1096,7 @@ async fn test_sts_and_list_buckets_fail_closed_while_opa_is_initializing() -> Te
     init_logging();
 
     let mut opa = OpaMock::start_blocked().await?;
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], &[("RUSTFS_POLICY_PLUGIN_URL", opa.url.as_str())])
         .await?;
     opa.wait_for_validation().await?;
@@ -1112,7 +1112,7 @@ async fn test_sts_and_list_buckets_fail_closed_after_opa_validation_failure() ->
     init_logging();
 
     let mut opa = OpaMock::start_with_mode(OpaValidationMode::Unavailable, None).await?;
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], &[("RUSTFS_POLICY_PLUGIN_URL", opa.url.as_str())])
         .await?;
     opa.wait_for_validation().await?;

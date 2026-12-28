@@ -4031,7 +4031,7 @@ impl DurabilityMode {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Strict => "strict",
             Self::FileSync => "file-sync",
@@ -4323,6 +4323,12 @@ fn is_system_critical_volume(volume: &str) -> bool {
 /// The legacy full-off switch keeps its historical semantics: it is never
 /// pinned and per-bucket overrides do not apply under it.
 pub(crate) fn effective_durability(volume: &str) -> DurabilityMode {
+    resolve_volume_durability(volume, || bucket_durability::lookup(volume))
+}
+
+/// A metadata snapshot supplies its own override without consulting another
+/// bucket incarnation in the process-wide fast path.
+pub(crate) fn resolve_volume_durability(volume: &str, configured: impl FnOnce() -> Option<DurabilityMode>) -> DurabilityMode {
     let global = durability_mode();
     if global == DurabilityMode::LegacyOff {
         return global;
@@ -4330,7 +4336,7 @@ pub(crate) fn effective_durability(volume: &str) -> DurabilityMode {
     if is_system_critical_volume(volume) {
         return DurabilityMode::Strict;
     }
-    bucket_durability::lookup(volume).unwrap_or(global)
+    configured().unwrap_or(global)
 }
 
 /// Read the cached process and effective volume modes without overriding either.
@@ -16941,6 +16947,11 @@ impl LocalDisk {
             cached_tail: Option<CachedDirTail>,
             /// Child object metadata that came with this frame's prefetched listing.
             prefetched_children: Vec<PrefetchedChild>,
+            /// The last entry in this frame was a plain directory that descends
+            /// immediately. Read-ahead batches started for such entries would be
+            /// dropped by the descent before they are consumed, so later batches
+            /// in this frame read without read-ahead until an object is seen.
+            read_ahead_paused: bool,
         }
 
         // Explicit directory markers and real directories can resolve to the same logical path.
@@ -17280,6 +17291,7 @@ impl LocalDisk {
                     adaptive_batch_cap: WALK_DIR_BATCH_SIZE,
                     cached_tail,
                     prefetched_children,
+                    read_ahead_paused: false,
                 }
             } else if let Some(mut parent) = ancestors.pop() {
                 parent.prefetched_batch = suspended_batch
@@ -17303,6 +17315,7 @@ impl LocalDisk {
                     adaptive_batch_cap,
                     cached_tail,
                     prefetched_children,
+                    read_ahead_paused,
                 } = &mut frame;
 
                 if *entry_idx >= entries.len()
@@ -17541,10 +17554,10 @@ impl LocalDisk {
                                 );
                                 continue;
                             }
-                            if read_ahead_slot.is_none() && may_read_ahead {
+                            if read_ahead_slot.is_none() && may_read_ahead && !*read_ahead_paused {
                                 read_ahead_slot = ListingReadAhead::try_start(&self.listing_read_ahead);
                             }
-                            let batch_size = if read_ahead_slot.is_some() {
+                            let batch_size = if read_ahead_slot.is_some() && !*read_ahead_paused {
                                 batch_limit.min(LISTING_READ_AHEAD_BATCH_SIZE)
                             } else {
                                 batch_limit
@@ -17572,7 +17585,7 @@ impl LocalDisk {
                                     .await?,
                                 );
                             }
-                            if read_ahead_slot.is_some() {
+                            if read_ahead_slot.is_some() && !*read_ahead_paused {
                                 // Read the next entries ahead, never more than this
                                 // page can still count, as the batch itself.
                                 let mut next = read_ahead.back().map_or_else(
@@ -17650,6 +17663,7 @@ impl LocalDisk {
                 match metadata_read {
                     Ok(read) => {
                         *adaptive_batch_cap = WALK_DIR_BATCH_SIZE;
+                        *read_ahead_paused = false;
                         if is_dir_obj {
                             meta.name = meta.name.trim_end_matches(GLOBAL_DIR_SUFFIX_WITH_SLASH).to_owned();
                             meta.name.push_str(SLASH_SEPARATOR);
@@ -17761,6 +17775,7 @@ impl LocalDisk {
                             // emptiness probe followed by a second, complete listing.
                             // Without one (non-recursive walk, or the fused listing
                             // failed) probe as before.
+                            let was_fused_plain_dir = probed_plain_dir.is_some();
                             let probed = match (probed_plain_dir, plain_dir_prefetch) {
                                 (Some(probed), _) => probed,
                                 (None, Some(prefetch)) => {
@@ -17840,6 +17855,17 @@ impl LocalDisk {
                                 );
                                 if let ProbedPlainDir::Complete(listing) = probed {
                                     pending_plain_dirs.push(meta.name, listing);
+                                }
+                                if was_fused_plain_dir && opts.recursive {
+                                    // This plain directory descends on the next step and
+                                    // drops the frame's read-ahead. Release the disk's
+                                    // read-ahead slot and use full-size batches until an
+                                    // object in this frame shows read-ahead can be used.
+                                    // Empty or unlistable plain directories above do not
+                                    // descend, so they keep the frame's read-ahead.
+                                    *read_ahead_paused = true;
+                                    read_ahead.clear();
+                                    read_ahead_slot = None;
                                 }
                             }
 

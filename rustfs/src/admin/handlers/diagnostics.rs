@@ -20,8 +20,11 @@
 //! host telemetry, `StorageInfo` per-drive throughput) and returns
 //! MinIO-compatible request/response semantics — with an explicit,
 //! honestly-labeled capability note — where RustFS does not yet carry the
-//! backing infrastructure (in-process log ring buffer, cross-node object
+//! backing infrastructure (replayable raw console lines, cross-node object
 //! speedtest harness).
+
+pub(super) mod locks_v5;
+pub(super) mod speed_v5;
 
 use crate::admin::auth::{
     AdminResourceScope, authenticate_envelope_credentials, authorize_admin_envelope, validate_admin_request_with_bucket_object,
@@ -48,7 +51,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
-use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -772,13 +774,9 @@ impl Operation for ConsoleLogHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize(&req, AdminAction::ConsoleLogAdminAction).await?;
 
-        // RustFS routes logs to the tracing pipeline (stdout / OTLP sinks) and
-        // does NOT maintain an in-process ring buffer that could be replayed to
-        // an admin client. Rather than fake historical log lines, this honors
-        // the MinIO streaming contract (chunked NDJSON of `LogInfo`) and emits a
-        // single capability record, then a keep-alive heartbeat, so `mc admin
-        // logs` connects and stays open without being misled into believing it
-        // received real buffered logs.
+        // Only static event identifiers are retained for v5, never the raw
+        // console lines expected by this stream. Keep the existing v3 notice
+        // and heartbeat instead of presenting those identifiers as log text.
         let node_name = sysinfo::System::host_name().unwrap_or_else(|_| "rustfs".to_string());
         let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(8);
 
@@ -818,7 +816,7 @@ impl Operation for ConsoleLogHandler {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(CONTENT_TYPE_NDJSON));
         Ok(AdminResponse::with_headers(
             StatusCode::OK,
-            Body::from_stream(ReceiverStream::new(rx)),
+            Body::from_stream(super::observation_stream::authorized(req, AdminAction::ConsoleLogAdminAction, rx)),
             headers,
         ))
     }
@@ -1246,6 +1244,7 @@ mod tests {
     use super::*;
     use http::{Extensions, Uri};
     use rustfs_s3_types::S3ErrorCode;
+    use tokio_stream::wrappers::ReceiverStream;
 
     fn build_request(method: Method, uri: &'static str) -> AdminRequest {
         crate::admin::operation::test_support::TestRequest::new(method, Uri::from_static(uri))
