@@ -209,8 +209,8 @@ rustfs-gateway-dialect-rustfs-admin = { git = "https://github.com/rustfs/gateway
 async-channel = "2.5.0"
 async_zip = { default-features = false, version = "0.0.19" }
 mysql_async = { default-features = false, version = "0.37.1" }
-async-compression = { version = "0.4.55" }
-async-trait = "0.1.92"
+async-compression = { version = "0.4.56" }
+async-trait = "0.1.95"
 async-nats = { version = "0.53.0", default-features = false }
 axum = "0.8.9"
 futures = "0.3.34"
@@ -233,7 +233,7 @@ reqwest = { version = "0.13.5", default-features = false }
 rustfs-kafka-async = { version = "1.6.1" }
 slab = { version = "0.4.12" }
 socket2 = { version = "0.6.7" }
-tokio = { version = "1.55.0" }
+tokio = { version = "1.55.1" }
 tokio-rustls = { default-features = false, version = "0.26.6" }
 tokio-stream = { version = "0.1.19" }
 tokio-test = "0.4.6"
@@ -343,7 +343,7 @@ crossbeam-utils = "0.8.23"
 datafusion = { default-features = false, version = "=55.3.0" }
 ed25519-dalek = "3.0.0"
 faster-hex = "2.2.0"
-flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+flate2 = { version = "1.2.0", default-features = false, features = ["zlib-rs"] }
 glob = "0.3.4"
 google-cloud-storage = "1.23.0"
 google-cloud-auth = "1.20.0"
@@ -374,7 +374,7 @@ log = "0.4"
 memmap2 = "0.9.12"
 nixl-sys = { git = "https://github.com/houseme/nixl", rev = "cc636c83f13d692e85b67e55aed092413d16fb41" }
 lz4 = "1.28.1"
-lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "frame"] }
+lz4_flex = { version = "1.0.1", default-features = false, features = ["std", "frame"] }
 matchit = "0.9.2"
 md-5 = "0.11.0"
 mime_guess = "2.0.5"
@@ -391,17 +391,17 @@ percent-encoding = "2.3.2"
 # Server-side QR rendering for TOTP enrollment, so neither the console nor the
 # CLI needs its own QR encoder. No default features: the image/render backends
 # pull in an image stack this only needs SVG and text output from.
-qrcode-rs = { version = "2.3.1", default-features = false, features = ["std", "svg"] }
+qrcode-rs = { version = "2.4.0", default-features = false, features = ["std", "svg"] }
 pin-project-lite = "0.2.19"
 pretty_assertions = "1.4.1"
 rand = { version = "0.10.5" }
 ratelimit = "2.0.0"
 rayon = "1.12.0"
-rustfs-erasure-codec = { version = "9.2.1" }
+rustfs-erasure-codec = { version = "9.3.0" }
 reed-solomon-simd = "3.1.0"
 regex = { version = "1.13.2" }
 rumqttc = { package = "rumqttc-next", version = "0.35.0" }
-redis = { version = "1.8.5", default-features = false }
+redis = { version = "1.8.6", default-features = false }
 rustify = { version = "0.7", default-features = false }
 rustix = { version = "1.1.7" }
 rust-embed = { version = "8.14.0" }
@@ -412,14 +412,14 @@ siphasher = "1.0.6"
 smallvec = { version = "2.0.0" }
 compact_str = "0.10.0"
 snap = "1.1.2"
-starshard = { version = "2.5.0" }
+starshard = { version = "3.0.0" }
 strum = { version = "0.28.0" }
 sync_wrapper = "1.0.3"
 sysinfo = { version = "0.40.5", default-features = false }
 temp-env = "0.3.6"
 tempfile = "3.27.0"
 test-case = "3.4.1"
-thiserror = "2.0.24"
+thiserror = "2.0.27"
 tracing = { version = "0.1.45" }
 tracing-appender = "0.2.6"
 tracing-core = "0.1.37"

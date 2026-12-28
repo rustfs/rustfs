@@ -70,7 +70,7 @@ jobs:
       VALIDATION_SOURCE_SHA: ${{ needs.resolve-source.outputs.source_sha }}
     steps:
       - name: Checkout exact source
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ needs.resolve-source.outputs.source_sha }}
@@ -135,7 +135,7 @@ jobs:
           test -s "${package_file}"
 
       - name: Upload opaque validation package
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: validation-package-bytes-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/validation-package/rustfs.deb
@@ -152,7 +152,7 @@ jobs:
       VALIDATION_SOURCE_REF: ${{ needs.resolve-source.outputs.source_ref }}
     steps:
       - name: Download opaque validation package
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: validation-package-bytes-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/validation-package-input
@@ -195,7 +195,7 @@ jobs:
             sudo apt-get install -y -qq python3-venv
             AWS_CLI_DIR="$(mktemp -d "${RUNNER_TEMP}/validation-awscli.XXXXXX")"
             python3 -m venv "${AWS_CLI_DIR}"
-            "${AWS_CLI_DIR}/bin/python" -m pip install --disable-pip-version-check 'awscli==1.44.79'
+            "${AWS_CLI_DIR}/bin/python" -m pip install --disable-pip-version-check 'awscli==1.46.3'
             AWS_CLI="${AWS_CLI_DIR}/bin/aws"
           fi
           "${AWS_CLI}" s3api put-object --generate-cli-skeleton input | jq -e 'has("IfNoneMatch")' >/dev/null
@@ -238,7 +238,7 @@ jobs:
           echo "candidate_file=${manifest}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload validation candidate manifest
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: validation-candidate-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.publish.outputs.candidate_file }}

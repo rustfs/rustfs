@@ -134,7 +134,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Inspect shared runner registration and queue without fleet access
@@ -146,7 +146,7 @@ jobs:
           --output "${RUNNER_TEMP}/validation-runner-inspection/report.json"
       - name: Upload read-only runner inspection including incomplete reports
         if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: validation-runner-inspection-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/validation-runner-inspection/report.json
@@ -160,7 +160,7 @@ jobs:
       group: rustfs-shared-functional-tests-v2
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Verify existing interrupted evidence without changing it
@@ -172,7 +172,7 @@ jobs:
           --report "${RUNNER_TEMP}/validation-evidence-retention/report.json"
       - name: Upload admitted original evidence under collection provenance
         if: ${{ env.VALIDATION_RETAIN_ROOT != '' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustfs-validation-retained-${{ env.VALIDATION_RETAIN_SOURCE_RUN }}-${{ env.VALIDATION_RETAIN_SOURCE_ATTEMPT }}-by-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.VALIDATION_RETAIN_ROOT }}
@@ -180,7 +180,7 @@ jobs:
           include-hidden-files: true
       - name: Upload retention receipt including incomplete reports
         if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: validation-evidence-retention-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/validation-evidence-retention/report.json
@@ -231,7 +231,7 @@ jobs:
       suites: ${{ steps.selection.outputs.suites }}
       optional_suites: ${{ steps.selection.outputs.optional_suites }}
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Select registered suites
@@ -241,7 +241,7 @@ jobs:
           VALIDATION_SUITES: ${{ inputs.suites }}
         run: python3 scripts/validation_registry.py select --output "${RUNNER_TEMP}/suite-plan.json"
       - name: Retain selected responsibilities
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: functional-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/suite-plan.json
@@ -258,7 +258,7 @@ jobs:
           CHAIN_OUTPUT: ${{ runner.temp }}/chain-candidate.json
         run: python3 scripts/resolve_functional_candidate.py
       - name: Retain candidate identity
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: functional-candidate-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/chain-candidate.json
@@ -305,7 +305,7 @@ jobs:
       RUSTFS_SSH_USER: ${{ !inputs.validation_tools_only && (secrets.RUSTFS_SSH_USER || vars.RUSTFS_SSH_USER) || '' }}
     steps:
       - name: Checkout candidate resolver
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -376,7 +376,7 @@ jobs:
           PY
 
       - name: Checkout exact auto-testing revision
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rustfs/auto-testing
           ref: ${{ inputs.auto_testing_sha }}
@@ -386,7 +386,7 @@ jobs:
 
       - name: Prepare validation Python runtime
         if: ${{ !inputs.validation_tools_only && (startsWith(inputs.validation_case, 'ilm.') || startsWith(inputs.validation_case, 'pool.') || startsWith(inputs.validation_case, 'bucket-replication.') || startsWith(inputs.validation_case, 'site-replication.') || startsWith(inputs.validation_case, 'heal.')) }}
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -426,7 +426,7 @@ jobs:
 
       - name: Download pinned Heal metadata inspector
         if: ${{ !inputs.validation_tools_only && startsWith(inputs.validation_case, 'heal.') }}
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.validation_tools_run_id }}
@@ -484,7 +484,7 @@ jobs:
 
       - name: Download pinned native storage evidence
         if: ${{ inputs.validation_case == 'heal.conflicting-subquorum-authority' || inputs.validation_case == 'heal.bucket-incarnation-recreation' || steps.race_native.outputs.required == 'true' || (inputs.validation_case == 'heal.lock-timeout-and-caller-abort' && inputs.i05_diagnostic_branch != 'timeout') || (inputs.validation_case == 'heal.checkpoint-and-mrf-corruption' && steps.candidate.outputs.source_sha == '1aa9be87d18cf941e5020f19e8622c26ba4b10ac') }}
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.validation_tools_run_id }}
@@ -570,7 +570,7 @@ jobs:
 
       - name: Download pinned manager persistence and incarnation evidence
         if: ${{ inputs.validation_case == 'heal.checkpoint-and-mrf-corruption' || inputs.validation_case == 'heal.bucket-incarnation-recreation' || inputs.validation_case == 'heal.outcome-counters-and-error-truth' }}
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.validation_tools_run_id }}
@@ -592,7 +592,7 @@ jobs:
 
       - name: Download pinned C10 shared-reference encoder
         if: ${{ inputs.validation_case == 'heal.dangling-and-orphan-safety' }}
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.validation_tools_run_id }}
@@ -686,7 +686,7 @@ jobs:
 
       - name: Upload validation evidence
         if: ${{ always() && env.VALIDATION_ROOT != '' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustfs-validation-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.VALIDATION_ROOT }}
@@ -806,13 +806,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Download suite evidence
         id: download
         continue-on-error: true
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: functional-chain-*-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/chain-evidence
@@ -830,7 +830,7 @@ jobs:
           --output "${RUNNER_TEMP}/chain-report.json"
       - name: Retain chain report regardless of test verdict
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: functional-chain-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -849,7 +849,7 @@ jobs:
           --directory "${RUNNER_TEMP}/chain-evidence"
           --output "${RUNNER_TEMP}/chain-complete.json"
       - name: Upload complete-chain evidence
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: functional-chain-complete-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/chain-complete.json
