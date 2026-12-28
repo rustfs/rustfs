@@ -55,6 +55,7 @@ hmac = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
 jiff = { workspace = true, features = ["serde"] }
+moka = { workspace = true, features = ["sync"] }
 reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "json"] }
 rustls = { workspace = true, default-features = false, features = ["aws-lc-rs", "logging", "tls12", "prefer-post-quantum", "std"] }
 rustls-pki-types = { workspace = true }

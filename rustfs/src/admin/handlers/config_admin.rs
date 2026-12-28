@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(super) mod reads_v5;
+pub(in crate::admin) mod writes_v5;
+
 use crate::admin::auth::authorize_admin_envelope;
 use crate::admin::handlers::supervise_admin_mutation;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -1822,16 +1825,40 @@ impl Operation for ClearConfigHistoryKVHandler {
             .ok_or_else(|| s3_error!(InvalidRequest, "missing restoreId query parameter"))?;
 
         let store = object_store()?;
-        if restore_id == "all" {
-            for entry in list_server_config_history(false, None).await? {
-                delete_server_config_history(store.clone(), &entry.restore_id)
+        let ids = if restore_id == "all" {
+            list_server_config_history(false, None)
+                .await?
+                .into_iter()
+                .map(|entry| entry.restore_id)
+                .collect()
+        } else {
+            vec![restore_id.clone()]
+        };
+        // The v5 configuration etag covers the history set. Serialize the
+        // legacy deletions with the same transaction where v5 is available.
+        if super::admin_v5::can_write_local_settings(&store) {
+            crate::storage::storage_api::ecstore_config::com::with_server_config_write_lock(
+                store.clone(),
+                move |guard| async move {
+                    for id in ids {
+                        if guard.is_lock_lost() {
+                            return Err(reads_v5::unavailable());
+                        }
+                        delete_server_config_history(store.clone(), &id)
+                            .await
+                            .map_err(ConfigTransactionError::into_s3_error)?;
+                    }
+                    Ok::<_, S3Error>(())
+                },
+            )
+            .await
+            .map_err(ApiError::from)??;
+        } else {
+            for id in ids {
+                delete_server_config_history(store.clone(), &id)
                     .await
                     .map_err(ConfigTransactionError::into_s3_error)?;
             }
-        } else {
-            delete_server_config_history(store, restore_id)
-                .await
-                .map_err(ConfigTransactionError::into_s3_error)?;
         }
 
         success_response(false)

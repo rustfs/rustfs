@@ -106,6 +106,12 @@ fn format_amz_datetime(t: OffsetDateTime) -> SignResult<String> {
         .map_err(|err| SignV4Error::TimeFormat { reason: err.to_string() })
 }
 
+/// Returns the lowercase SHA-256 digest for the SigV4 `x-amz-content-sha256` header.
+/// Pass the exact bytes that will be sent as the request body.
+pub fn payload_sha256(body: &[u8]) -> String {
+    hex_sha256(body, str::to_owned)
+}
+
 pub fn get_signing_key(secret: &str, loc: &str, t: OffsetDateTime, service_type: &str) -> [u8; 32] {
     let date_bytes = format_yyyymmdd_bytes(t);
     let cache_key = (
@@ -769,6 +775,14 @@ mod tests {
     use time::macros::datetime;
 
     use super::*;
+
+    #[test]
+    fn payload_sha256_commits_the_serialized_body() {
+        assert_eq!(
+            payload_sha256(br#"{"validateOnly":true}"#),
+            "3fa757d42a8a571bedab136b17afac7a2ece2ba5541ea5b87f512969c1751cc6"
+        );
+    }
 
     #[test]
     fn example_list_objects() {

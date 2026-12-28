@@ -17683,7 +17683,6 @@ async fn scan_cached_page(disk: &LocalDisk, bucket: &str, forward_to: Option<&st
         .collect()
 }
 
-#[cfg(target_os = "linux")]
 fn put_raw_object(bucket_dir: &std::path::Path, name: &str) {
     let object_dir = bucket_dir.join(name);
     std::fs::create_dir_all(&object_dir).expect("object dir");
@@ -17956,6 +17955,82 @@ async fn scan_dir_read_ahead_stays_bounded_across_nested_directories() {
         LISTING_SUSPENDED_BATCHES_MOST_HELD.with(std::cell::Cell::get),
         0,
         "background walks must drop the parent batch before acquiring a child directory's sole admission"
+    );
+}
+
+/// A directory whose entries are all plain directories is walked one level
+/// deeper for each entry. Read-ahead batches started for those entries are
+/// discarded by the descent before they are consumed, so only the speculative
+/// batches started before the first result arrives may be dropped.
+#[tokio::test]
+async fn scan_dir_does_not_read_ahead_plain_directory_entries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "read-ahead-plain-dirs";
+    let bucket_dir = dir.path().join(bucket);
+    let mut expected = Vec::new();
+    for i in 0..150 {
+        let key = format!("files/f{i:03}/content");
+        put_raw_object(&bucket_dir, &key);
+        expected.push(key);
+    }
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    settle_directory().await;
+
+    LISTING_READ_AHEAD_STARTED.with(|count| count.set(0));
+    let listed = scan_entries_with(&disk, bucket, None, 0, true).await;
+    let started = LISTING_READ_AHEAD_STARTED.with(std::cell::Cell::get);
+    let mut objects: Vec<String> = listed
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| !name.ends_with('/'))
+        .collect();
+    objects.sort();
+    assert_eq!(objects, expected);
+    assert!(
+        started <= LISTING_READ_AHEAD_BATCHES,
+        "every entry in files/ is a plain directory that descends and discards read-ahead; at most the batches speculatively started before the first result ({LISTING_READ_AHEAD_BATCHES}) may be dropped, but {started} were started"
+    );
+}
+
+/// Empty plain directories do not descend and must not discard read-ahead
+/// batches that still serve the remaining objects of the current frame.
+#[tokio::test]
+async fn scan_dir_keeps_read_ahead_across_empty_plain_directories() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bucket = "read-ahead-empty-plain-dirs";
+    let bucket_dir = dir.path().join(bucket);
+    let mut expected = Vec::new();
+    for i in 0..200 {
+        let key = format!("o-{i:04}");
+        put_raw_object(&bucket_dir, &key);
+        expected.push(key);
+    }
+    for i in [8usize, 40, 72, 104, 136] {
+        std::fs::create_dir_all(bucket_dir.join(format!("o-{i:04}-empty"))).expect("empty plain directory");
+    }
+    expected.sort();
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("utf-8")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    settle_directory().await;
+
+    LISTING_READ_AHEAD_STARTED.with(|count| count.set(0));
+    let listed = scan_entries_with(&disk, bucket, None, 0, true).await;
+    let started = LISTING_READ_AHEAD_STARTED.with(std::cell::Cell::get);
+    let mut objects: Vec<String> = listed
+        .into_iter()
+        .filter(|(_, metadata)| !metadata.is_empty())
+        .map(|(name, _)| name)
+        .collect();
+    objects.sort();
+    assert_eq!(objects, expected);
+    let entries: usize = 200 + 5;
+    let batches = entries.div_ceil(LISTING_READ_AHEAD_BATCH_SIZE);
+    assert_eq!(
+        started,
+        batches - 1,
+        "empty plain directories must not drop read-ahead batches and restart them; {entries} entries take {batches} batches, so only {} read-ahead batches are needed",
+        batches - 1
     );
 }
 
@@ -30545,6 +30620,139 @@ async fn std_backend_mount_lease_and_deferred_delete_path_validation_reject_syml
     assert_eq!(read_v2.data.as_deref(), Some(v2_payload.as_ref()));
 }
 
+#[tokio::test]
+async fn fresh_null_undo_is_bound_to_the_published_generation() {
+    let dir = tempfile::tempdir().expect("temporary disk");
+    let endpoint = Endpoint::try_from(dir.path().to_str().expect("path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let bucket = "fresh-undo";
+    ensure_test_volume(&disk, bucket).await;
+    ensure_test_volume(&disk, RUSTFS_META_TMP_BUCKET).await;
+
+    for case in [
+        "original",
+        "newer",
+        "metadata",
+        "parts",
+        "payload",
+        "history",
+        "guard",
+        "guard-newer",
+        "legacy",
+        "metadata-hint",
+        "standard",
+    ] {
+        let mut original = test_file_info(case, Uuid::nil(), None, Some(Bytes::from_static(b"same payload")));
+        original.set_inline_data();
+        if case == "parts" {
+            original = test_file_info(case, Uuid::nil(), Some(Uuid::new_v4()), None);
+        }
+        if case == "standard" {
+            original.metadata.insert("x-amz-storage-class".into(), "STANDARD".into());
+        }
+        let mut newer = original.clone();
+        if case == "metadata-hint" {
+            newer.metadata.insert("x-amz-storage-class".into(), "STANDARD".into());
+        } else if case == "history" {
+            // A suspended bucket can contain a newer explicit version when
+            // rolling back a write to the null slot for the first time.
+            newer.version_id = Some(Uuid::new_v4());
+            newer.mod_time = Some(original.mod_time.expect("mtime") + time::Duration::seconds(1));
+        } else if case == "payload" {
+            newer.data = Some(Bytes::from_static(b"diff payload"));
+        } else if case == "metadata" {
+            newer.metadata.insert("x-amz-meta-generation".into(), "next".into());
+        } else if case == "parts" {
+            newer.data_dir = Some(Uuid::new_v4());
+        } else {
+            newer.mod_time = Some(original.mod_time.expect("mtime") + time::Duration::seconds(1));
+        }
+        let target = dir.path().join(bucket).join(case);
+        let live = target.join(STORAGE_FORMAT_FILE);
+        for (index, fi) in [&original, &newer].into_iter().enumerate() {
+            if index == 1 && matches!(case, "original" | "guard" | "legacy" | "standard") {
+                break;
+            }
+            let tmp = format!("stage-{case}-{index}");
+            let staging = dir.path().join(RUSTFS_META_TMP_BUCKET).join(&tmp);
+            fs::create_dir_all(&staging).await.expect("staging");
+            if let Some(data_dir) = fi.data_dir {
+                let parts = staging.join(data_dir.to_string());
+                fs::create_dir_all(&parts).await.expect("parts");
+                fs::write(parts.join("part.1"), b"x").await.expect("part");
+            }
+            let published = disk
+                .rename_data(RUSTFS_META_TMP_BUCKET, &tmp, fi.clone(), bucket, case)
+                .await
+                .expect("publish");
+            if index == 0 {
+                assert!(published.rollback_data_dir.is_none());
+            }
+        }
+
+        if case == "legacy" {
+            let mut meta = FileMeta::load(&fs::read(&live).await.expect("metadata")).expect("decode");
+            let payload = meta.data.find("null").expect("lookup").expect("payload");
+            assert!(meta.data.remove_key("null").expect("remove"));
+            meta.data.replace(&Uuid::nil().to_string(), payload).expect("legacy key");
+            fs::write(&live, meta.marshal_msg().expect("encode"))
+                .await
+                .expect("legacy metadata");
+        }
+        if case == "guard" {
+            let wrong_mode = DeleteOptions {
+                undo_write: true,
+                original_overwrite: Some(crate::disk::OriginalOverwriteUndo::RecordAbort),
+                ..Default::default()
+            };
+            assert_eq!(
+                disk.undo_write_with_namespace_owner(bucket, case, original.clone(), wrong_mode, None)
+                    .await,
+                Err(DiskError::FileCorrupt)
+            );
+        }
+
+        // Release the first publish's undo only after the second publish.
+        let before = fs::read(&live).await.expect("live metadata");
+        let result = disk
+            .undo_write_with_namespace_owner(
+                bucket,
+                case,
+                original,
+                DeleteOptions {
+                    undo_write: true,
+                    original_overwrite: case
+                        .starts_with("guard")
+                        .then_some(crate::disk::OriginalOverwriteUndo::CheckGeneration),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        if matches!(case, "original" | "guard" | "legacy" | "standard") {
+            assert_eq!(result, Ok(()));
+            assert!(!live.exists());
+        } else if case == "history" {
+            assert_eq!(result, Ok(()));
+            let remaining = fs::read(&live).await.expect("explicit version");
+            let meta = FileMeta::load(&remaining).expect("remaining history");
+            assert_eq!(meta.versions.len(), 1);
+            assert_eq!(meta.versions[0].header.version_id, newer.version_id);
+        } else {
+            assert_eq!(result, Err(DiskError::DiskOngoingReq), "{case}, live={}", live.exists());
+            assert_eq!(fs::read(&live).await.expect("retained metadata"), before);
+            if let Some(data_dir) = newer.data_dir {
+                assert_eq!(
+                    fs::read(target.join(data_dir.to_string()).join("part.1"))
+                        .await
+                        .expect("part"),
+                    b"x"
+                );
+            }
+        }
+    }
+}
+
 // --- Fused plain-directory probe and prefetch (recursive small-object listing) ---
 
 #[test]
@@ -30572,7 +30780,8 @@ fn plain_dir_prefetch_lists_a_tiny_plain_directory_and_its_children() {
     let (progress_tx, progress_rx) = tokio::sync::watch::channel(());
     let listing = probe
         .list("files/f1", &plain, prefetch, || false, || progress_tx.send_replace(()))
-        .expect("listing");
+        .expect("listing probe")
+        .expect("complete listing");
     assert!(listing.is_complete());
     assert_eq!(listing.entries, vec!["content/".to_owned()]);
     assert_eq!(listing.children.len(), 1);
@@ -30611,7 +30820,8 @@ fn plain_dir_prefetch_empty_listing_notifies_walk_progress() {
             || false,
             || progress_tx.send_replace(()),
         )
-        .expect("listing");
+        .expect("listing probe")
+        .expect("complete listing");
     assert!(listing.is_complete());
     assert!(listing.entries.is_empty());
     assert!(listing.children.is_empty());
@@ -30647,7 +30857,10 @@ fn plain_dir_prefetch_skips_children_of_a_truncated_or_large_listing() {
         max_children: 2,
         ..PlainDirPrefetch::RECURSIVE
     };
-    let listing = probe.list("files/f2", &plain, prefetch, || false, || {}).expect("listing");
+    let listing = probe
+        .list("files/f2", &plain, prefetch, || false, || {})
+        .expect("listing probe")
+        .expect("complete listing");
     assert!(listing.is_complete());
     assert_eq!(listing.entries.len(), 3);
     assert!(listing.children.is_empty());
@@ -30657,7 +30870,10 @@ fn plain_dir_prefetch_skips_children_of_a_truncated_or_large_listing() {
         max_children: 4,
         ..PlainDirPrefetch::RECURSIVE
     };
-    let listing = probe.list("files/f2", &plain, prefetch, || false, || {}).expect("listing");
+    let listing = probe
+        .list("files/f2", &plain, prefetch, || false, || {})
+        .expect("listing probe")
+        .expect("complete listing");
     assert!(!listing.is_complete());
     assert!(listing.children.is_empty());
     assert_eq!(reads.get(), 0, "no child metadata may be read for these listings");
@@ -30678,7 +30894,120 @@ fn plain_dir_prefetch_reports_an_unlistable_directory_as_none() {
     assert!(
         probe
             .list("files/absent", &missing, PlainDirPrefetch::RECURSIVE, || false, || {})
+            .expect("listing probe")
             .is_none()
+    );
+}
+
+#[test]
+fn plain_dir_prefetch_skips_directory_marker_children() {
+    let dir = tempfile::tempdir().expect("root");
+    let plain = dir.path().join("bucket").join("files").join("f3");
+    std::fs::create_dir_all(plain.join("a")).expect("regular child directory");
+    std::fs::create_dir_all(plain.join("sub__XLDIR__")).expect("directory marker");
+    let reads = std::cell::RefCell::new(Vec::new());
+    let mut read = |path: &Path| {
+        reads.borrow_mut().push(path.to_path_buf());
+        Ok(listing_batch_fixture(Vec::new(), false))
+    };
+    let validate = |_: &Path, _: &Path| true;
+    let mut probe = PlainDirProbe {
+        io_root: dir.path(),
+        volume: "bucket",
+        read_entry: &mut read,
+        validate_child: &validate,
+    };
+    let listing = probe
+        .list("files/f3", &plain, PlainDirPrefetch::RECURSIVE, || false, || {})
+        .expect("listing probe")
+        .expect("complete listing");
+    let expected = plain.join("a");
+    assert_eq!(&*reads.borrow(), &[expected]);
+    assert!(listing.entries.contains(&"a/".to_owned()));
+    assert!(listing.entries.contains(&"sub__XLDIR__/".to_owned()));
+    assert_eq!(listing.children.len(), 1);
+    assert_eq!(listing.children[0].object_name, "files/f3/a");
+    assert!(
+        listing
+            .children
+            .iter()
+            .all(|child| !child.object_name.ends_with(GLOBAL_DIR_SUFFIX)),
+        "directory markers must be read once by the marker branch, never prefetched as child objects"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_dir_prefetch_refuses_a_directory_swapped_for_a_symlink() {
+    let dir = tempfile::tempdir().expect("root");
+    let plain = dir.path().join("bucket").join("files").join("plain");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&plain).expect("plain directory");
+    std::fs::create_dir_all(outside.join("secret")).expect("outside directory");
+    let hook_path = plain.clone();
+    let _hook = os::prepared_publication_test_hooks::install_at(
+        os::prepared_publication_test_hooks::Stage::ListingReadDir,
+        &plain,
+        move || {
+            std::fs::remove_dir(&hook_path).expect("remove validated directory");
+            std::os::unix::fs::symlink(&outside, &hook_path).expect("replace directory with symlink");
+        },
+    );
+
+    let err = read_plain_directory_listing(&plain, 64, || false, || {})
+        .expect_err("a directory replaced by a symlink must not be followed");
+    assert!(
+        matches!(
+            err.get_ref().and_then(|source| source.downcast_ref::<DiskError>()),
+            Some(DiskError::InvalidPath)
+        ),
+        "O_NOFOLLOW must reject the swapped final component as an invalid path: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn listing_metadata_batch_propagates_plain_directory_open_errors() {
+    let root = tempfile::tempdir().expect("temporary disk");
+    let bucket = "plain-dir-io-error";
+    let plain = root.path().join(bucket).join("files").join("plain");
+    std::fs::create_dir_all(&plain).expect("plain directory");
+    let endpoint = Endpoint::try_from(root.path().to_str().expect("UTF-8 path")).expect("endpoint");
+    let disk = LocalDisk::new(&endpoint, false).await.expect("disk");
+    let path = disk.io_get_object_path(bucket, "files/plain").expect("listing path");
+    let hook_path = path.clone();
+    let _hook = os::prepared_publication_test_hooks::install_at(
+        os::prepared_publication_test_hooks::Stage::ListingReadDir,
+        &path,
+        move || {
+            std::fs::remove_dir_all(&hook_path).expect("remove plain directory");
+            std::os::unix::fs::symlink("plain", &hook_path).expect("replace directory with a symlink loop");
+        },
+    );
+    let mut batch = disk
+        .spawn_listing_metadata_batch(
+            bucket,
+            vec!["files/plain".to_owned()],
+            0,
+            Some(Duration::from_secs(5)),
+            Some(PlainDirPrefetch::RECURSIVE),
+            None,
+        )
+        .await
+        .expect("start metadata batch");
+    let item = tokio::time::timeout(Duration::from_secs(5), batch.rx.recv())
+        .await
+        .expect("worker deadline")
+        .expect("batch item");
+    let ListingMetadataItem::Failed(ReadAllError::Disk(DiskError::InvalidPath)) = item else {
+        panic!("plain-directory symlink swap must be propagated as an invalid path, not missing xl.meta");
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), batch.rx.recv())
+            .await
+            .expect("batch must close promptly")
+            .is_none(),
+        "a hard directory error must end the metadata batch"
     );
 }
 
@@ -30952,7 +31281,8 @@ fn plain_dir_prefetch_notifies_between_child_reads() {
             || false,
             || progress_tx.send_replace(()),
         )
-        .expect("listing");
+        .expect("listing probe")
+        .expect("complete listing");
     assert!(listing.is_complete());
     assert_eq!(reads.get(), 2);
     assert_eq!(listing.children.len(), 2);
@@ -31182,8 +31512,9 @@ fn plain_dir_prefetch_reports_progress_between_entries_and_at_the_limit() {
         std::fs::create_dir(dir.path().join(key)).expect("child directory");
     }
     let progress = std::cell::Cell::new(0);
-    let (entries, complete) =
-        read_plain_directory_listing(dir.path(), 2, || false, || progress.set(progress.get() + 1)).expect("truncated listing");
+    let (entries, complete) = read_plain_directory_listing(dir.path(), 2, || false, || progress.set(progress.get() + 1))
+        .expect("listing probe")
+        .expect("truncated listing");
     assert!(!complete);
     assert_eq!(entries.len(), 2);
     assert_eq!(progress.get(), 5, "one open and two completed entry and type reads");

@@ -343,11 +343,13 @@ pub struct SiteReplicationCredentials {
 pub struct SiteReplicationEndpoint {
     pub alias: String,
     pub deployment_id: String,
+    transport: SiteReplicationTransport,
+    credentials: SiteReplicationCredentials,
+}
+
+struct SiteReplicationTransport {
     endpoint: Url,
     client: Client,
-    access_key: Zeroizing<String>,
-    secret_key: Zeroizing<String>,
-    session_token: Zeroizing<String>,
 }
 
 impl SiteReplicationEndpoint {
@@ -363,6 +365,17 @@ impl SiteReplicationEndpoint {
         if credentials.access_key.is_empty() || credentials.secret_key.is_empty() {
             return Err(SiteReplicationPerformanceError::InvalidCredential);
         }
+        Ok(Self {
+            alias: alias.into(),
+            deployment_id: deployment_id.into(),
+            transport: SiteReplicationTransport::new(endpoint, root_ca_pem, timeout)?,
+            credentials,
+        })
+    }
+}
+
+impl SiteReplicationTransport {
+    fn new(endpoint: Url, root_ca_pem: Option<&[u8]>, timeout: Duration) -> Result<Self, SiteReplicationPerformanceError> {
         let mut builder = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -375,26 +388,39 @@ impl SiteReplicationEndpoint {
         let client = builder
             .build()
             .map_err(|_| SiteReplicationPerformanceError::TransportConfiguration)?;
-        Ok(Self {
-            alias: alias.into(),
-            deployment_id: deployment_id.into(),
-            endpoint,
-            client,
-            access_key: credentials.access_key,
-            secret_key: credentials.secret_key,
-            session_token: credentials.session_token,
-        })
+        Ok(Self { endpoint, client })
     }
 }
 
 pub struct S3SiteReplicationProbe {
     source: SiteReplicationEndpoint,
     destination: SiteReplicationEndpoint,
+    source_admin: Option<SiteReplicationTransport>,
 }
 
 impl S3SiteReplicationProbe {
     pub fn new(source: SiteReplicationEndpoint, destination: SiteReplicationEndpoint) -> Self {
-        Self { source, destination }
+        Self {
+            source,
+            destination,
+            source_admin: None,
+        }
+    }
+
+    /// Use a separately configured source management endpoint for topology checks.
+    /// If omitted, the probe uses the source S3 endpoint for legacy shared listeners.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid endpoint, CA certificate, or HTTP client configuration.
+    pub fn with_source_admin_endpoint(
+        mut self,
+        endpoint: &str,
+        root_ca_pem: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<Self, SiteReplicationPerformanceError> {
+        let endpoint = deployment_endpoint(endpoint)?;
+        self.source_admin = Some(SiteReplicationTransport::new(endpoint, root_ca_pem, timeout)?);
+        Ok(self)
     }
 
     fn execute<'a>(
@@ -442,7 +468,7 @@ impl S3SiteReplicationProbe {
         cancel: &'a CancellationToken,
     ) -> futures::future::BoxFuture<'a, Result<SiteReplicationProbeMeasurement, SiteReplicationProbeError>> {
         Box::pin(async move {
-            let source_url = object_url(&self.source.endpoint, &request.scratch_bucket, key, None)?;
+            let source_url = object_url(&self.source.transport.endpoint, &request.scratch_bucket, key, None)?;
             let replication_started = Instant::now();
             // Do not cancel an in-flight PUT: a cancelled request may still commit at
             // the server. Waiting for its bounded response preserves the version ID;
@@ -470,7 +496,8 @@ impl S3SiteReplicationProbe {
                 if Instant::now() >= deadline {
                     return Err(SiteReplicationProbeError::DestinationUnconfirmed);
                 }
-                let destination_url = object_url(&self.destination.endpoint, &request.scratch_bucket, key, Some(&version_id))?;
+                let destination_url =
+                    object_url(&self.destination.transport.endpoint, &request.scratch_bucket, key, Some(&version_id))?;
                 let response = self
                     .destination
                     .send(Method::GET, destination_url, Bytes::new(), deadline, Some(cancel))
@@ -511,14 +538,13 @@ impl S3SiteReplicationProbe {
         cancel: &'a CancellationToken,
     ) -> futures::future::BoxFuture<'a, Result<(), SiteReplicationProbeError>> {
         Box::pin(async move {
-            let url = self
-                .source
+            let transport = self.source_admin.as_ref().unwrap_or(&self.source.transport);
+            let url = transport
                 .endpoint
                 .join("rustfs/admin/v3/site-replication/info")
                 .map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
-            let response = self
-                .source
-                .send(Method::GET, url, Bytes::new(), deadline, Some(cancel))
+            let response = transport
+                .send(&self.source.credentials, Method::GET, url, Bytes::new(), deadline, Some(cancel))
                 .await?;
             if !response.status().is_success() {
                 return status_error(response.status());
@@ -533,6 +559,18 @@ impl S3SiteReplicationProbe {
                     .all(|id| info.sites.iter().any(|site| &site.deployment_id == *id))
             {
                 return Err(SiteReplicationProbeError::SiteReplicationUnavailable);
+            }
+            if self.source_admin.is_some() {
+                // The membership list may be identical on both sites. The top-level name identifies the responder.
+                let mut local = info.sites.iter().filter(|site| site.name == info.name);
+                if info.name.is_empty()
+                    || local
+                        .next()
+                        .is_none_or(|site| site.deployment_id != request.source_deployment_id)
+                    || local.next().is_some()
+                {
+                    return Err(SiteReplicationProbeError::SiteReplicationUnavailable);
+                }
             }
             Ok(())
         })
@@ -568,7 +606,7 @@ impl S3SiteReplicationProbe {
         deadline: Instant,
     ) -> futures::future::BoxFuture<'a, Result<usize, SiteReplicationProbeError>> {
         Box::pin(async move {
-            let list_url = list_versions_url(&endpoint.endpoint, bucket, key)?;
+            let list_url = list_versions_url(&endpoint.transport.endpoint, bucket, key)?;
             let response = endpoint.send(Method::GET, list_url, Bytes::new(), deadline, None).await?;
             if !response.status().is_success() {
                 return status_error(response.status());
@@ -586,7 +624,7 @@ impl S3SiteReplicationProbe {
                 .filter(|version| version.key == key)
                 .collect::<Vec<_>>();
             for version in &versions {
-                let url = object_url(&endpoint.endpoint, bucket, key, Some(&version.version_id))?;
+                let url = object_url(&endpoint.transport.endpoint, bucket, key, Some(&version.version_id))?;
                 let response = endpoint.send(Method::DELETE, url, Bytes::new(), deadline, None).await?;
                 if !response.status().is_success() && response.status() != StatusCode::NOT_FOUND {
                     return Err(SiteReplicationProbeError::CleanupFailed);
@@ -607,6 +645,20 @@ impl SiteReplicationEndpoint {
         deadline: Instant,
         cancel: Option<&'a CancellationToken>,
     ) -> futures::future::BoxFuture<'a, Result<Response, SiteReplicationProbeError>> {
+        self.transport.send(&self.credentials, method, url, payload, deadline, cancel)
+    }
+}
+
+impl SiteReplicationTransport {
+    fn send<'a>(
+        &'a self,
+        credentials: &'a SiteReplicationCredentials,
+        method: Method,
+        url: Url,
+        payload: Bytes,
+        deadline: Instant,
+        cancel: Option<&'a CancellationToken>,
+    ) -> futures::future::BoxFuture<'a, Result<Response, SiteReplicationProbeError>> {
         Box::pin(async move {
             let payload_hash = hex_lower(&Sha256::digest(&payload));
             let unsigned = http::Request::builder()
@@ -618,9 +670,9 @@ impl SiteReplicationEndpoint {
             let headers = rustfs_signer::try_sign_v4_headers(
                 unsigned.into_parts().0,
                 i64::try_from(payload.len()).map_err(|_| SiteReplicationProbeError::ProtocolFailure)?,
-                &self.access_key,
-                &self.secret_key,
-                &self.session_token,
+                &credentials.access_key,
+                &credentials.secret_key,
+                &credentials.session_token,
                 "us-east-1",
             )
             .map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
@@ -1269,11 +1321,15 @@ fn map_publish_error(error: std::io::Error) -> SiteReplicationPerformanceError {
 struct SiteReplicationInfo {
     enabled: bool,
     #[serde(default)]
+    name: String,
+    #[serde(default)]
     sites: Vec<SiteInfo>,
 }
 
 #[derive(Deserialize)]
 struct SiteInfo {
+    #[serde(default)]
+    name: String,
     #[serde(rename = "deploymentID", alias = "deploymentId")]
     deployment_id: String,
 }
@@ -1544,6 +1600,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(site_replication_collector)]
     async fn destination_confirmation_produces_frozen_aggregate_shape() {
         let request = request();
         let probe = CountingProbe {
@@ -1641,6 +1698,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(site_replication_collector)]
     async fn unconfirmed_and_cancelled_results_never_report_success() {
         for (error, expected) in [
             (SiteReplicationProbeError::DestinationUnconfirmed, SiteReplicationOutcome::Failed),
@@ -1657,6 +1715,189 @@ mod tests {
                 .expect("terminal measurement");
             assert_eq!(measured.result.outcome(), expected);
             assert!(measured.result.data().is_none());
+        }
+    }
+
+    async fn serve_probe_responses(
+        replies: Vec<(&'static str, &'static str, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind probe listener");
+        let address = listener.local_addr().expect("listener address");
+        let task = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, headers, body) in replies {
+                let (stream, _) = listener.accept().await.expect("accept probe request");
+                let mut stream = BufReader::new(stream);
+                let mut request = String::new();
+                let mut content_length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(stream.read_line(&mut line).await.expect("read request header") > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse().expect("request content length");
+                    }
+                    request.push_str(&line);
+                }
+                let mut payload = vec![0; content_length];
+                stream.read_exact(&mut payload).await.expect("read request body");
+                request.push_str(std::str::from_utf8(&payload).expect("probe payload"));
+                requests.push(request);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.expect("write probe response");
+            }
+            requests
+        });
+        (format!("http://{address}"), task)
+    }
+
+    fn test_endpoint(alias: &str, id: &str, url: &str) -> SiteReplicationEndpoint {
+        SiteReplicationEndpoint::new(
+            alias,
+            id,
+            url,
+            None,
+            SiteReplicationCredentials {
+                access_key: Zeroizing::new(alias.to_owned()),
+                secret_key: Zeroizing::new("test-probe-secret".to_owned()),
+                session_token: Zeroizing::new(format!("{alias}-token")),
+            },
+            Duration::from_secs(5),
+        )
+        .expect("probe endpoint")
+    }
+
+    const TOPOLOGY: &str = r#"{"enabled":true,"name":"east","sites":[{"name":"east","deploymentID":"deployment-a"},{"name":"west","deploymentID":"deployment-b"}]}"#;
+    const WRONG_LOCAL_SITE: &str = r#"{"enabled":true,"name":"west","sites":[{"name":"east","deploymentID":"deployment-a"},{"name":"west","deploymentID":"deployment-b"}]}"#;
+    const VERSION_LIST: &str =
+        "<ListVersionsResult><Version><Key>probe-key</Key><VersionId>v1</VersionId></Version></ListVersionsResult>";
+
+    #[tokio::test]
+    async fn split_probe_sends_only_topology_to_admin() {
+        let (admin, admin_requests) = serve_probe_responses(vec![("200 OK", "", TOPOLOGY)]).await;
+        let (source, source_requests) = serve_probe_responses(vec![
+            ("200 OK", "x-amz-version-id: v1\r\n", ""),
+            ("200 OK", "", VERSION_LIST),
+            ("204 No Content", "", ""),
+        ])
+        .await;
+        let (destination, destination_requests) = serve_probe_responses(vec![
+            ("200 OK", "x-amz-version-id: v1\r\n", "probe-body"),
+            ("200 OK", "", VERSION_LIST),
+            ("204 No Content", "", ""),
+        ])
+        .await;
+        let probe = S3SiteReplicationProbe::new(
+            test_endpoint("site-a", "deployment-a", &source),
+            test_endpoint("site-b", "deployment-b", &destination),
+        )
+        .with_source_admin_endpoint(&admin, None, Duration::from_secs(5))
+        .expect("source management transport");
+        let cancel = CancellationToken::new();
+        let request = request();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        probe
+            .confirm_topology(&request, deadline, &cancel)
+            .await
+            .expect("confirmed source site");
+        let measured = probe
+            .measure(&request, "probe-key", Bytes::from_static(b"probe-body"), deadline, &cancel)
+            .await
+            .expect("destination confirmed");
+        assert_eq!(measured.confirmed_objects, 1);
+        for endpoint in [&probe.source, &probe.destination] {
+            assert_eq!(
+                probe
+                    .delete_key_versions(endpoint, &request.scratch_bucket, "probe-key", deadline)
+                    .await
+                    .expect("cleanup"),
+                1
+            );
+        }
+
+        let requests = admin_requests.await.expect("management capture");
+        assert!(requests[0].starts_with("GET /rustfs/admin/v3/site-replication/info "));
+        let management_headers = requests[0].to_ascii_lowercase();
+        assert!(management_headers.contains(&format!("host: {}\r\n", admin.trim_start_matches("http://"))));
+        assert!(management_headers.contains("credential=site-a/"));
+        assert!(management_headers.contains("x-amz-security-token: site-a-token\r\n"));
+        let source = source_requests.await.expect("source capture");
+        let destination = destination_requests.await.expect("destination capture");
+        assert!(source[0].starts_with("PUT /connect-replication-scratch/probe-key "));
+        assert!(source[0].ends_with("probe-body"));
+        assert!(destination[0].starts_with("GET /connect-replication-scratch/probe-key?versionId=v1 "));
+        for requests in [source, destination] {
+            assert!(requests[1].starts_with("GET /connect-replication-scratch/?versions=&prefix=probe-key "));
+            assert!(requests[2].starts_with("DELETE /connect-replication-scratch/probe-key?versionId=v1 "));
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_listener_accepts_legacy_topology_without_names() {
+        let (source, requests) = serve_probe_responses(vec![(
+            "200 OK",
+            "",
+            r#"{"enabled":true,"sites":[{"deploymentID":"deployment-a"},{"deploymentID":"deployment-b"}]}"#,
+        )])
+        .await;
+        let probe = S3SiteReplicationProbe::new(
+            test_endpoint("site-a", "deployment-a", &source),
+            test_endpoint("site-b", "deployment-b", "http://127.0.0.1:1"),
+        );
+        probe
+            .confirm_topology(&request(), Instant::now() + Duration::from_secs(5), &CancellationToken::new())
+            .await
+            .expect("legacy topology");
+        assert!(requests.await.expect("shared listener capture")[0].starts_with("GET /rustfs/admin/v3/site-replication/info "));
+    }
+
+    #[tokio::test]
+    async fn unusable_admin_endpoint_leaves_both_data_listeners_untouched() {
+        for (status, body, expected) in [
+            (Some("200 OK"), WRONG_LOCAL_SITE, SiteReplicationProbeError::SiteReplicationUnavailable),
+            (Some("403 Forbidden"), "", SiteReplicationProbeError::PermissionDenied),
+            (None, "", SiteReplicationProbeError::EndpointUnavailable),
+        ] {
+            let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("source");
+            let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("destination");
+            let (admin, requests) = serve_probe_responses(status.map(|value| (value, "", body)).into_iter().collect()).await;
+            let requests = if status.is_some() {
+                Some(requests)
+            } else {
+                assert!(requests.await.expect("close management listener").is_empty());
+                None
+            };
+            let source_url = format!("http://{}", source.local_addr().expect("source address"));
+            let destination_url = format!("http://{}", destination.local_addr().expect("destination address"));
+            let probe = S3SiteReplicationProbe::new(
+                test_endpoint("site-a", "deployment-a", &source_url),
+                test_endpoint("site-b", "deployment-b", &destination_url),
+            )
+            .with_source_admin_endpoint(&admin, None, Duration::from_secs(5))
+            .expect("source management transport");
+
+            let error = probe
+                .probe(&request(), &CancellationToken::new())
+                .await
+                .expect_err("probe must fail");
+            assert_eq!(error, expected);
+            if let Some(requests) = requests {
+                assert_eq!(requests.await.expect("management capture").len(), 1);
+            }
+            for listener in [source, destination] {
+                assert!(tokio::time::timeout(Duration::ZERO, listener.accept()).await.is_err());
+            }
         }
     }
 

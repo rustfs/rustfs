@@ -73,6 +73,44 @@ render_server_cert() {
     '
 }
 
+# Ingress hostnames are public identities. Each mTLS origin must use its own signed Service DNS name.
+for distributed in false true; do
+  standalone=true
+  if [[ "$distributed" == true ]]; then standalone=false; fi
+  origins=$(render_chart --set "mode.distributed.enabled=$distributed" --set "mode.standalone.enabled=$standalone" \
+    --set fullnameOverride=origin --set clusterDomain=cluster.corp. --set ingress.className=traefik \
+    --set mtls.enabled=true --set service.console.publishViaProxy=true \
+    --set "mtls.existingIssuerRef.enabled=$distributed" --set mtls.existingIssuerRef.name=internal \
+    --set mtls.existingIssuerRef.kind=Issuer --set mtls.existingIssuerRef.group=cert-manager.io)
+  [[ $(grep -c '^  serverName:' <<<"$origins") == 2 ]]
+  for service in origin-svc origin-management; do
+    transport=origin-transport
+    if [[ "$service" == origin-management ]]; then transport=origin-management-transport; fi
+    SERVICE="$service" TRANSPORT="$transport" yq eval -e 'select(.kind == "Service" and .metadata.name == strenv(SERVICE)) |
+      .metadata.annotations."traefik.ingress.kubernetes.io/service.serversscheme" == "https" and
+      .metadata.annotations."traefik.ingress.kubernetes.io/service.serverstransport" == ("rustfs-" + strenv(TRANSPORT) + "@kubernetescrd")' - <<<"$origins" >/dev/null
+    SERVICE="$service" TRANSPORT="$transport" yq eval -e 'select(.kind == "ServersTransport" and .metadata.name == strenv(TRANSPORT)) |
+      .spec.serverName == (strenv(SERVICE) + ".rustfs.svc.cluster.corp") and .spec.insecureSkipVerify == false and
+      (.spec.rootCAs | length) == 1 and .spec.rootCAs[0].secret == "origin-client-tls" and
+      (.spec.certificatesSecrets | length) == 1 and .spec.certificatesSecrets[0] == "origin-client-tls"' - <<<"$origins" >/dev/null
+    SERVICE="$service" yq eval -e 'select(.kind == "Certificate" and .metadata.name == "origin-server-tls") |
+      .spec.dnsNames | contains([strenv(SERVICE) + ".rustfs.svc.cluster.corp"])' - <<<"$origins" >/dev/null
+  done
+done
+
+private_origins=$(render_chart --set mtls.enabled=true --set ingress.className=traefik)
+[[ $(grep -c '^kind: ServersTransport$' <<<"$private_origins") == 1 ]]
+yq eval -e 'select(.kind == "Service" and .metadata.name == "rustfs-management") |
+  .metadata.annotations."traefik.ingress.kubernetes.io/service.serverstransport" == null' - <<<"$private_origins" >/dev/null
+
+for options in ingress.className=traefik mtls.enabled=true; do
+  other_origin=$(render_chart --set "$options" --set service.console.publishViaProxy=true)
+  if grep -Eq '^kind: ServersTransport$|traefik.ingress.kubernetes.io/service.serverstransport:' <<<"$other_origin"; then
+    echo "Unexpected Traefik mTLS transport with only $options" >&2
+    exit 1
+  fi
+done
+
 # Gateway routes must resolve to the rendered Kubernetes Service without Traefik CRDs.
 for gateway_class in traefik contour istio; do
   for distributed in false true; do
@@ -82,7 +120,9 @@ for gateway_class in traefik contour istio; do
       --set "mode.distributed.enabled=$distributed" \
       --set "mode.standalone.enabled=$standalone" \
       --set gatewayApi.enabled=true \
+      --set service.console.publishViaProxy=true \
       --set "gatewayApi.gatewayClass=$gateway_class" \
+      --set clusterDomain=cluster.corp. \
       --set fullnameOverride=gateway-test \
       --set service.console.port=19001 \
       --set service.endpoint.port=19000 \
@@ -93,15 +133,20 @@ for gateway_class in traefik contour istio; do
       --set gatewayApi.listeners.https.name=https)
     yq eval -e 'select(.kind == "Service" and .metadata.name == "gateway-test-svc") |
       .metadata.namespace == "rustfs" and
-      .spec.ports[0].port == 19000 and .spec.ports[1].port == 19001' - <<<"$gateway_output" >/dev/null
+      (.spec.ports | length) == 1 and .spec.ports[0].port == 19000' - <<<"$gateway_output" >/dev/null
+    yq eval -e 'select(.kind == "Service" and .metadata.name == "gateway-test-management") |
+      .spec.type == "ClusterIP" and (.spec.ports | length) == 1 and
+      .spec.ports[0].port == 19001 and .spec.ports[0].targetPort == "console"' - <<<"$gateway_output" >/dev/null
     for route in route endpoint-route; do
       expected_port=19001
       expected_host=console.example.com
+      expected_service=gateway-test-management
       if [[ "$route" == endpoint-route ]]; then
         expected_port=19000
         expected_host=s3.example.com
+        expected_service=gateway-test-svc
       fi
-      ROUTE_NAME="gateway-test-$route" EXPECTED_PORT="$expected_port" EXPECTED_HOST="$expected_host" \
+      ROUTE_NAME="gateway-test-$route" EXPECTED_PORT="$expected_port" EXPECTED_HOST="$expected_host" EXPECTED_SERVICE="$expected_service" \
         yq eval -e 'select(.kind == "HTTPRoute" and .metadata.name == strenv(ROUTE_NAME)) |
           .metadata.namespace == "rustfs" and
           .spec.hostnames[0] == strenv(EXPECTED_HOST) and
@@ -111,11 +156,15 @@ for gateway_class in traefik contour istio; do
           .spec.rules[0].matches[0].path.type == "PathPrefix" and
           .spec.rules[0].matches[0].path.value == "/" and
           (.spec.rules[0].backendRefs | length) == 1 and
-          .spec.rules[0].backendRefs[0].name == "gateway-test-svc" and
+          .spec.rules[0].backendRefs[0].name == strenv(EXPECTED_SERVICE) and
           .spec.rules[0].backendRefs[0].port == env(EXPECTED_PORT) and
           (.spec.rules[0].backendRefs[0].kind // "Service") == "Service" and
           (.spec.rules[0].backendRefs[0].group // "") == ""' - <<<"$gateway_output" >/dev/null
     done
+    if [[ "$gateway_class" == istio ]]; then
+      yq eval -e 'select(.kind == "DestinationRule") |
+        .spec.host == "gateway-test-management.rustfs.svc.cluster.corp"' - <<<"$gateway_output" >/dev/null
+    fi
     if grep -q 'kind: TraefikService' <<<"$gateway_output"; then
       echo "Gateway API must not require a TraefikService CRD" >&2
       exit 1
@@ -123,9 +172,9 @@ for gateway_class in traefik contour istio; do
   done
 done
 
-gateway_default=$(render_chart --set gatewayApi.enabled=true)
+gateway_default=$(render_chart --set gatewayApi.enabled=true --set service.console.publishViaProxy=true)
 yq eval -e 'select(.kind == "HTTPRoute" and .metadata.name == "rustfs-route") |
-  .spec.rules[0].backendRefs[0].name == "rustfs-svc" and
+  .spec.rules[0].backendRefs[0].name == "rustfs-management" and
   .spec.rules[0].backendRefs[0].port == 9001 and
   .spec.parentRefs[0].name == "rustfs-gateway" and
   .spec.parentRefs[0].sectionName == "websecure"' - <<<"$gateway_default" >/dev/null
@@ -135,6 +184,7 @@ if grep -q 'name: rustfs-endpoint-route' <<<"$gateway_default"; then
 fi
 
 gateway_metadata=$(render_chart \
+  --set service.console.publishViaProxy=true \
   --set gatewayApi.enabled=true \
   --set gatewayApi.gatewayClass=contour \
   --set gatewayApi.endpointHostname=s3.example.com \
@@ -177,7 +227,7 @@ if grep -q 'type: RequestRedirect' <<<"$gateway_no_redirect"; then
   exit 1
 fi
 
-if render_chart --set gatewayApi.enabled=true --set gatewayApi.endpointHostname=example.rustfs.com >/dev/null 2>&1; then
+if render_chart --set gatewayApi.enabled=true --set service.console.publishViaProxy=true --set gatewayApi.endpointHostname=example.rustfs.com >/dev/null 2>&1; then
   echo "Console and S3 routes must not share a hostname" >&2
   exit 1
 fi
@@ -850,15 +900,56 @@ if [[ "$mtls_liveness_port" != 9443 ]]; then
   echo "mTLS liveness must check the listener independently of certificate validity" >&2
   exit 1
 fi
+tls_probe_prefix='["/bin/sh","-ec","status=$(curl \"$@\") && [ \"$status\" = 200 ]","--","--disable","--noproxy","*","--fail","--silent","--show-error","--output","/dev/null","--write-out","%{http_code}","--max-time","3"'
+mtls_probe_identity=',"--cacert","/opt/tls/ca.crt","--cert","/opt/tls/client_cert.pem","--key","/opt/tls/client_key.pem"'
 mtls_deployment=$(render_standalone_deployment --set mtls.enabled=true --set-string config.rustfs.console_enable=false \
   --set service.endpoint.port=9443 --set config.rustfs.address=:9443)
 for workload in "$mtls_deployment" "$nondefault_statefulset"; do
-  command=$(yq eval -o=json -I=0 '.spec.template.spec.containers[0].readinessProbe.exec.command' - <<<"$workload")
-  if [[ "$command" != '["curl","-skf","--cert","/opt/tls/client_cert.pem","--key","/opt/tls/client_key.pem","https://127.0.0.1:9443/health/ready"]' ]]; then
-    echo "mTLS readiness must check only the S3 ready endpoint with client credentials: $command" >&2
+  mtls_readiness_command=$(yq eval '.spec.template.spec.containers[0].readinessProbe.exec.command | @json' - <<<"$workload")
+  if [[ "$mtls_readiness_command" != "$tls_probe_prefix$mtls_probe_identity"',"https://127.0.0.1:9443/health/ready"]' ]]; then
+    echo "mTLS readiness must validate TLS on the local data listener: $mtls_readiness_command" >&2
     exit 1
   fi
 done
+yq eval -e 'select(.kind == "Certificate" and .metadata.name == "tenant-rustfs-server-tls") |
+  (.spec.ipAddresses | contains(["127.0.0.1"])) and
+  (.spec.dnsNames | contains(["tenant-rustfs-svc.object-storage.svc.cluster.corp"]))' - <<<"$nondefault_generated" >/dev/null
+
+test_hook='select(.kind == "Pod" and .metadata.annotations."helm.sh/hook" == "test")'
+mtls_hook_command=$(yq eval "$test_hook | .spec.containers[0].command | @json" - <<<"$nondefault_generated")
+tls_hook_retry=',"--retry","3","--retry-connrefused","--retry-max-time","8"'
+if [[ "$mtls_hook_command" != "$tls_probe_prefix$tls_hook_retry$mtls_probe_identity"',"https://tenant-rustfs-svc.object-storage.svc.cluster.corp:9443/health"]' ]]; then
+  echo "mTLS Helm test must validate the data Service certificate and bound retries: $mtls_hook_command" >&2
+  exit 1
+fi
+yq eval -e "$test_hook"' |
+  (.metadata.labels."app.kubernetes.io/name" == null) and
+  ((.spec.volumes[0].projected.sources[0].secret.items | @json) == "[{\"key\":\"ca.crt\",\"path\":\"ca.crt\"}]") and
+  (.spec.volumes[0].projected.sources[1].secret.name == "tenant-rustfs-client-tls")' - <<<"$nondefault_generated" >/dev/null
+
+native_tls_connection=$(render_chart --set tls.enabled=true --set tls.existingSecret=server-tls --set tls.trustSecret=private-ca)
+native_tls_hook_command=$(yq eval "$test_hook | .spec.containers[0].command | @json" - <<<"$native_tls_connection")
+if [[ "$native_tls_hook_command" != "$tls_probe_prefix$tls_hook_retry"',"--cacert","/opt/tls/ca.crt","https://rustfs-svc.rustfs.svc.cluster.local:9000/health"]' ]]; then
+  echo "Native TLS Helm test must use the configured private CA: $native_tls_hook_command" >&2
+  exit 1
+fi
+yq eval -e "$test_hook"' |
+  ((.spec.volumes[0].projected.sources | length) == 1) and
+  (.spec.volumes[0].projected.sources[0].secret.name == "private-ca")' - <<<"$native_tls_connection" >/dev/null
+
+public_tls_connection=$(render_chart --set tls.enabled=true --set tls.existingSecret=server-tls)
+public_tls_hook_command=$(yq eval "$test_hook | .spec.containers[0].command | @json" - <<<"$public_tls_connection")
+if [[ "$public_tls_hook_command" != "$tls_probe_prefix$tls_hook_retry"',"https://rustfs-svc.rustfs.svc.cluster.local:9000/health"]' ]]; then
+  echo "Native TLS Helm test must support system trust roots: $public_tls_hook_command" >&2
+  exit 1
+fi
+yq eval -e "$test_hook | .spec.volumes == null" - <<<"$public_tls_connection" >/dev/null
+
+http_connection=$(render_chart)
+yq eval -e "$test_hook"' |
+  ((.spec.containers[0].command | @json) == "[\"wget\"]") and
+  (.spec.containers[0].args[-1] == "rustfs-svc:9000/health")' - <<<"$http_connection" >/dev/null
+
 if ! grep -Fq 'RUSTFS_VOLUMES: "https://tenant-rustfs-{0...3}.tenant-rustfs-headless.object-storage.svc.cluster.corp:9443/data/rustfs{0...3}"' <<<"$nondefault_generated"; then
   echo "Combined generated topology must use its release fullname, namespace, domain, mTLS scheme, and endpoint port" >&2
   exit 1
@@ -1036,6 +1127,7 @@ if [[ "$volumes_override_names" != "RUSTFS_VOLUMES" || "$volumes_override_value"
 fi
 
 address_override_statefulset=$(render_distributed_statefulset \
+  --set service.endpoint.port=9443 \
   --set 'extraEnv[0].name=RUSTFS_ADDRESS' \
   --set-string 'extraEnv[0].value=:9443')
 address_override_names=$(statefulset_env_names <<<"$address_override_statefulset")
@@ -1126,8 +1218,10 @@ fi
 # extraContainers + service.extraPorts + ingress servicePort put a sidecar (e.g. an
 # oauth2-proxy gatekeeper) in front of the console.
 sidecar_args=(
+  --set service.console.port=9755
   --set 'extraContainers[0].name=gatekeeper'
   --set 'extraContainers[0].image=quay.io/oauth2-proxy/oauth2-proxy:v7.15.6'
+  --set-string 'extraContainers[0].args[0]=--upstream=http://127.0.0.1:9755/'
   --set 'extraContainers[0].ports[0].name=oauth2-proxy'
   --set 'extraContainers[0].ports[0].containerPort=4180'
   --set 'service.extraPorts[0].name=gatekeeper'
@@ -1146,6 +1240,7 @@ assert_sidecar_container() {
     echo "extraContainers must follow the rustfs container in $label, got '$names'" >&2
     exit 1
   fi
+  yq eval -e '.spec.template.spec.containers[1].args[0] == "--upstream=http://127.0.0.1:9755/"' - <<<"$output" >/dev/null
 }
 
 assert_sidecar_container "$(render_standalone_deployment "${sidecar_args[@]}")" "standalone Deployment"
@@ -1153,23 +1248,189 @@ assert_sidecar_container "$(render_distributed_statefulset "${sidecar_args[@]}")
 
 sidecar_output=$(render_chart "${sidecar_args[@]}")
 sidecar_service_ports=$(yq eval 'select(.kind == "Service" and .metadata.name == "rustfs-svc") | [.spec.ports[] | .name + ":" + (.targetPort | tostring)] | join(" ")' - <<<"$sidecar_output" | sed '/^$/d')
-if [[ "$sidecar_service_ports" != "endpoint:9000 console:9001 gatekeeper:oauth2-proxy" ]]; then
+if [[ "$sidecar_service_ports" != "endpoint:endpoint gatekeeper:oauth2-proxy" ]]; then
   echo "service.extraPorts must be appended to rustfs-svc, got '$sidecar_service_ports'" >&2
   exit 1
 fi
-sidecar_ingress_port=$(yq eval 'select(.kind == "Ingress") | .spec.rules[0].http.paths[0].backend.service.port.name' - <<<"$sidecar_output" | sed '/^$/d')
-if [[ "$sidecar_ingress_port" != "gatekeeper" ]]; then
-  echo "ingress servicePort must select the extra Service port, got '$sidecar_ingress_port'" >&2
+yq eval -e 'select(.kind == "Ingress") | .spec.rules[0].http.paths[0].backend.service |
+  (.name == "rustfs-svc" and .port.name == "gatekeeper")' - <<<"$sidecar_output" >/dev/null
+sidecar_contour=$(render_chart "${sidecar_args[@]}" --set ingress.className=contour)
+yq eval -e 'select(.kind == "HTTPProxy") | .spec.routes[0].services[0] |
+  (.name == "rustfs-svc" and .port == 4180)' - <<<"$sidecar_contour" >/dev/null
+if error=$(render_chart "${sidecar_args[@]}" --set 'service.extraPorts[0].name=endpoint' 2>&1) ||
+  [[ "$error" != *"unique port names"* ]]; then
+  echo "Sidecar ports must not shadow the S3 port" >&2
   exit 1
 fi
 
 default_output=$(render_chart)
 default_containers=$(yq eval 'select(.kind == "Deployment") | [.spec.template.spec.containers[].name] | join(" ")' - <<<"$default_output" | sed '/^$/d')
 default_service_ports=$(yq eval 'select(.kind == "Service" and .metadata.name == "rustfs-svc") | [.spec.ports[].name] | join(" ")' - <<<"$default_output" | sed '/^$/d')
-if [[ "$default_containers" != "rustfs" || "$default_service_ports" != "endpoint console" ]]; then
-  echo "Without extraContainers/extraPorts the pod must keep only rustfs and rustfs-svc only endpoint/console" >&2
+if [[ "$default_containers" != "rustfs" || "$default_service_ports" != "endpoint" ]]; then
+  echo "Without extraContainers/extraPorts the pod must keep only rustfs and rustfs-svc only endpoint" >&2
   exit 1
 fi
+
+# Published data Service options must not carry over to management.
+split_services=$(render_chart --set service.type=NodePort --set 'service.externalIPs[0]=203.0.113.1' \
+  --set 'service.annotations.example\.com/data-only=true' --set service.endpoint.port=9105 \
+  --set service.console.port=9755 --set config.rustfs.console_enable=false)
+yq eval -e 'select(.kind == "Service" and .metadata.name == "rustfs-svc") |
+  .spec.type == "NodePort" and .spec.externalIPs[0] == "203.0.113.1" and
+  .spec.publishNotReadyAddresses != true and
+  (.spec.ports | length) == 1 and .spec.ports[0].nodePort == 32000' - <<<"$split_services" >/dev/null
+yq eval -e 'select(.kind == "Service" and .metadata.name == "rustfs-management") |
+  .spec.type == "ClusterIP" and .spec.externalIPs == null and
+  .spec.publishNotReadyAddresses != true and
+  .metadata.annotations == null and (.spec.ports | length) == 1 and
+  .spec.ports[0].nodePort == null and .spec.ports[0].port == 9755' - <<<"$split_services" >/dev/null
+yq eval -e 'select(.kind == "ConfigMap") |
+  .data.RUSTFS_ADDRESS == ":9105" and .data.RUSTFS_CONSOLE_ADDRESS == ":9755" and
+  .data.RUSTFS_CONSOLE_ENABLE == "false" and .data.RUSTFS_ADMIN_LEGACY_ON_S3 == "false"' - <<<"$split_services" >/dev/null
+yq eval -e 'select(.kind == "Ingress") |
+  (.spec.rules | length) == 1 and .spec.rules[0].http.paths[0].backend.service.name == "rustfs-svc"' - <<<"$split_services" >/dev/null
+if render_chart --set service.console.port=9755 --set config.rustfs.console_address=:9001 > /dev/null 2>&1; then
+  echo "A management bind port conflicting with the Service must fail rendering" >&2
+  exit 1
+fi
+if bad_data_address=$(render_chart --set service.endpoint.port=9105 \
+  --set 'extraEnv[0].name=RUSTFS_ADDRESS' --set-string 'extraEnv[0].value=:9000' 2>&1) ||
+  [[ "$bad_data_address" != *"extraEnv RUSTFS_ADDRESS must use port 9105"* ]]; then
+  echo "An extraEnv data address must match the data Service port" >&2
+  exit 1
+fi
+if unknown_management_address=$(render_distributed_statefulset --set service.console.port=9755 \
+  --set 'extraEnv[0].name=RUSTFS_CONSOLE_ADDRESS' \
+  --set 'extraEnv[0].valueFrom.secretKeyRef.name=opaque' \
+  --set 'extraEnv[0].valueFrom.secretKeyRef.key=address' 2>&1) ||
+  [[ "$unknown_management_address" != *"extraEnv RUSTFS_CONSOLE_ADDRESS must use a literal address"* ]]; then
+  echo "An extraEnv management address must declare its port at render time" >&2
+  exit 1
+fi
+if render_chart --set 'service.extraPorts[0].name=unexpected' --set 'service.extraPorts[0].port=9001' > /dev/null 2>&1; then
+  echo "A data extra port targeting the management listener must fail rendering" >&2
+  exit 1
+fi
+
+legacy_service=$(render_chart --set service.type=NodePort --set service.console.legacySharedService=true)
+yq eval -e 'select(.kind == "Service" and .metadata.name == "rustfs-svc") |
+  .spec.ports[1].name == "console" and .spec.ports[1].nodePort == 32001' - <<<"$legacy_service" >/dev/null
+local_gateway=$(render_chart --set gatewayApi.enabled=true --set gatewayApi.listeners.tls.enabled=true \
+  --set gatewayApi.endpointHostname=s3.example.test --set-string service.console.publishViaProxy=false)
+if grep -Eq 'kind: TLSRoute|name: rustfs-route$' <<<"$local_gateway"; then
+  echo "The management Gateway routes must be opt-in even with a TLS listener" >&2
+  exit 1
+fi
+yq eval -e 'select(.kind == "HTTPRoute" and .metadata.name == "rustfs-redirect") |
+  (.spec.hostnames | length) == 1 and .spec.hostnames[0] == "s3.example.test"' - <<<"$local_gateway" >/dev/null
+
+trusted_ingress=$(render_chart --set service.console.publishViaProxy=true --set ingress.className=nginx)
+yq eval -e 'select(.kind == "Ingress") |
+  .spec.rules[0].http.paths[0].backend.service.name == "rustfs-management"' - <<<"$trusted_ingress" >/dev/null
+yq eval-all -e '[select(.kind == "HTTPProxy")] | length == 0' - <<<"$trusted_ingress" >/dev/null
+
+for controller in nginx contour; do
+  legacy_host=(--set "ingress.className=$controller" --set 'ingress.hosts[0].host=unknown.example.test' \
+    --set 'ingress.hosts[0].paths[0].path=/')
+  private_host=$(render_chart "${legacy_host[@]}")
+  yq eval-all -e '[select(.kind == "Ingress" or .kind == "HTTPProxy")] | length == 0' - <<<"$private_host" >/dev/null
+  if error=$(render_chart "${legacy_host[@]}" --set service.console.publishViaProxy=true 2>&1) ||
+    [[ "$error" != *"servicePort explicitly"* ]]; then
+    echo "$controller must not publish an implicit management route" >&2
+    exit 1
+  fi
+  if error=$(render_chart "${legacy_host[@]}" --set 'ingress.hosts[0].paths[0].servicePort=typo' 2>&1) ||
+    [[ "$error" != *"unknown service port typo"* ]]; then
+    echo "$controller must reject undeclared Service ports" >&2
+    exit 1
+  fi
+  if error=$(render_chart "${legacy_host[@]}" --set service.console.publishViaProxy=true \
+    --set 'ingress.hosts[0].host=' --set 'ingress.hosts[0].paths[0].servicePort=console' 2>&1) ||
+    [[ "$error" != *"require a host"* ]]; then
+    echo "$controller must not render a catch-all management route" >&2
+    exit 1
+  fi
+done
+
+trusted_contour=$(render_chart --set service.console.publishViaProxy=true --set ingress.className=contour \
+  --set service.console.port=19001 --set service.endpoint.port=19000 \
+  --set ingress.tls.enabled=true --set ingress.tls.existingSecret.enabled=true \
+  --set ingress.tls.existingSecret.name=rustfs-ingress-cert)
+yq eval-all -e '[select(.kind == "Ingress")] | length == 0' - <<<"$trusted_contour" >/dev/null
+yq eval-all -e '[select(.kind == "HTTPProxy")] | length == 2' - <<<"$trusted_contour" >/dev/null
+yq eval-all -e '[select(.kind == "HTTPProxy") | .metadata.name] | unique | length == 2' - <<<"$trusted_contour" >/dev/null
+yq eval-all -e '[.. | select(tag == "!!map") | keys | select(length != (unique | length))] |
+  length == 0' - <<<"$trusted_contour" >/dev/null
+yq eval -e 'select(.kind == "HTTPProxy" and .spec.virtualhost.fqdn == "console.rustfs.com") |
+  .spec.routes[0].services[0].name == "rustfs-management" and .spec.routes[0].services[0].port == 19001 and
+  .spec.virtualhost.tls.secretName == "rustfs-ingress-cert"' - <<<"$trusted_contour" >/dev/null
+yq eval -e 'select(.kind == "HTTPProxy" and .spec.virtualhost.fqdn == "endpoint.rustfs.com") |
+  .spec.routes[0].services[0].name == "rustfs-svc" and .spec.routes[0].services[0].port == 19000 and
+  .spec.virtualhost.tls.secretName == "rustfs-ingress-cert"' - <<<"$trusted_contour" >/dev/null
+
+private_contour=$(render_chart --set ingress.className=contour)
+yq eval-all -e '[select(.kind == "HTTPProxy")] | length == 1' - <<<"$private_contour" >/dev/null
+yq eval -e 'select(.kind == "HTTPProxy" and .spec.virtualhost.fqdn == "endpoint.rustfs.com") |
+  .spec.routes[0].services[0].name == "rustfs-svc"' - <<<"$private_contour" >/dev/null
+disabled_contour=$(render_chart --set ingress.className=contour --set ingress.enabled=false)
+yq eval-all -e '[select(.kind == "Ingress" or .kind == "HTTPProxy")] | length == 0' - <<<"$disabled_contour" >/dev/null
+if duplicate_contour=$(render_chart --set ingress.className=contour --set service.console.publishViaProxy=true \
+  --set-json 'ingress.hosts=[{"host":"shared.example.test","paths":[{"path":"/s3","servicePort":"endpoint"}]},{"host":"shared.example.test","paths":[{"path":"/console","servicePort":"console"}]}]' 2>&1) ||
+  [[ "$duplicate_contour" != *"Contour host shared.example.test must only be declared once"* ]]; then
+  echo "Contour must reject duplicate host declarations" >&2
+  exit 1
+fi
+
+tls_args=(--set ingress.enabled=false --set gatewayApi.enabled=true --set gatewayApi.gatewayClass=istio \
+  --set gatewayApi.listeners.tls.enabled=true --set service.console.port=9755 --set service.endpoint.port=9105 \
+  --set gatewayApi.hostname=admin.example.test)
+trusted_gateway=$(render_chart "${tls_args[@]}" --set service.console.publishViaProxy=true)
+yq eval -e 'select(.kind == "TLSRoute") |
+  (.spec.hostnames | length) == 1 and .spec.hostnames[0] == "admin.example.test" and
+  .spec.rules[0].backendRefs[0].name == "rustfs-management" and
+  .spec.rules[0].backendRefs[0].port == 9755' - <<<"$trusted_gateway" >/dev/null
+
+s3_gateway=$(render_chart "${tls_args[@]}" --set gatewayApi.endpointHostname=s3.example.test \
+  --set gatewayApi.listeners.tls.backendPort=9105)
+yq eval -e 'select(.kind == "TLSRoute") |
+  (.spec.hostnames | length) == 1 and .spec.hostnames[0] == "s3.example.test" and
+  .spec.rules[0].backendRefs[0].name == "rustfs-svc" and
+  .spec.rules[0].backendRefs[0].port == 9105' - <<<"$s3_gateway" >/dev/null
+yq eval-all -e '[select(.kind == "DestinationRule" or .kind == "ServersTransport" or .kind == "HTTPProxy" or .kind == "Ingress")] |
+  length == 0' - <<<"$s3_gateway" >/dev/null
+yq eval-all -e '[select(.kind == "HTTPRoute" or .kind == "TLSRoute") |
+  .spec.hostnames[] | select(. != "s3.example.test")] | length == 0' - <<<"$s3_gateway" >/dev/null
+yq eval-all -e '[select(.kind == "HTTPRoute" or .kind == "TLSRoute") |
+  .spec.rules[].backendRefs[]? | select(.name != "rustfs-svc" or .port != 9105)] | length == 0' - <<<"$s3_gateway" >/dev/null
+sidecar_gateway=$(render_chart "${tls_args[@]}" "${sidecar_args[@]}" --set gatewayApi.listeners.tls.backendPort=4180)
+yq eval -e 'select(.kind == "TLSRoute") | .spec.hostnames[0] == "admin.example.test" and
+  .spec.rules[0].backendRefs[0].name == "rustfs-svc" and .spec.rules[0].backendRefs[0].port == 4180' - <<<"$sidecar_gateway" >/dev/null
+if error=$(render_chart "${tls_args[@]}" --set service.console.publishViaProxy=true --set gatewayApi.hostname= 2>&1) ||
+  [[ "$error" != *"require"*"gatewayApi.hostname"* ]]; then
+  echo "Management routes must have a hostname" >&2
+  exit 1
+fi
+if error=$(render_chart "${tls_args[@]}" --set gatewayApi.listeners.tls.backendPort=9105 2>&1) ||
+  [[ "$error" != *"requires gatewayApi.endpointHostname"* ]]; then
+  echo "S3 TLS passthrough must not fall back to the management hostname" >&2
+  exit 1
+fi
+for port in 0 3333 invalid; do
+  if error=$(render_chart "${tls_args[@]}" --set service.console.publishViaProxy=true \
+    --set "gatewayApi.listeners.tls.backendPort=$port" 2>&1) || [[ "$error" != *"must match a declared Service port"* ]]; then
+    echo "TLSRoute must reject undeclared backend port $port" >&2
+    exit 1
+  fi
+done
+
+distributed_management=$(helm template rustfs "$CHART_DIR" --set secret.allowInsecureDefaults=true)
+for service in rustfs-svc rustfs-management; do
+  SERVICE_NAME="$service" yq eval -e 'select(.kind == "Service" and .metadata.name == strenv(SERVICE_NAME)) |
+    .spec.publishNotReadyAddresses != true' - <<<"$distributed_management" >/dev/null
+done
+yq eval -e 'select(.kind == "Service" and .metadata.name == "rustfs-headless") |
+  .spec.clusterIP == "None" and .spec.publishNotReadyAddresses and
+  (.spec.ports | length) == 1 and .spec.ports[0].name == "endpoint"' - <<<"$distributed_management" >/dev/null
 
 # Pod Security Standards restricted requires RuntimeDefault seccomp on the pod.
 for renderer in render_standalone_deployment render_distributed_statefulset; do

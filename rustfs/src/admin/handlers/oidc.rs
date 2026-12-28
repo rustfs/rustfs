@@ -449,7 +449,7 @@ impl Operation for OidcAuthorizeHandler {
 
         // Optional: redirect_after query parameter (must be a safe relative path)
         let redirect_after = extract_safe_redirect_after(req.uri())?;
-        let redirect_after_log = redirect_after.clone();
+        let has_redirect_after = redirect_after.is_some();
 
         let auth_url = federation
             .authorize_url(provider_id, &redirect_uri, redirect_after)
@@ -462,7 +462,7 @@ impl Operation for OidcAuthorizeHandler {
                     result = "authorize_url_failed",
                     provider_id = %provider_id,
                     redirect_uri = %redirect_uri,
-                    redirect_after = ?redirect_after_log,
+                    has_redirect_after,
                     error = %e,
                     "admin oidc state"
                 );
@@ -473,11 +473,10 @@ impl Operation for OidcAuthorizeHandler {
             event = EVENT_ADMIN_OIDC_STATE,
             component = LOG_COMPONENT_ADMIN,
             subsystem = LOG_SUBSYSTEM_OIDC,
+            state = "authorize_redirect",
             provider_id = %provider_id,
             redirect_uri = %redirect_uri,
-            redirect_after = ?redirect_after_log,
-            auth_url = %auth_url,
-            state = "authorize_redirect",
+            has_redirect_after,
             "admin oidc state"
         );
 
@@ -2258,6 +2257,19 @@ mod tests {
         assert_ne!(err.message(), Some(OIDC_STATE_COOKIE_MISMATCH));
     }
 
+    #[derive(Clone, Default)]
+    struct OidcEvents(std::sync::Arc<std::sync::Mutex<String>>);
+
+    impl tracing_subscriber::Layer<tracing_subscriber::Registry> for OidcEvents {
+        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>) {
+            use std::fmt::Write as _;
+            let mut captured = self.0.lock().expect("OIDC events");
+            event.record(&mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                writeln!(captured, "{}={value:?}", field.name()).expect("record OIDC event");
+            });
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn authorize_and_callback_handlers_enforce_browser_state_cookie_lifecycle() {
@@ -2269,6 +2281,8 @@ mod tests {
         use rustfs_iam::store::{Store as _, object::IAM_CONFIG_PREFIX};
         use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tracing::instrument::WithSubscriber as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
 
         let signing_key = SigningKey::generate();
         let spki = signing_key
@@ -2457,13 +2471,15 @@ mod tests {
                     .at("/rustfs/admin/v3/oidc/authorize/default")
                     .expect("authorize route should match");
                 let auth_req = build_oidc_request_from_peer(
-                    "http://localhost:9000/rustfs/admin/v3/oidc/authorize/default",
+                    "http://localhost:9000/rustfs/admin/v3/oidc/authorize/default?redirect_after=%2Fprivate-return",
                     "198.51.100.210:40000".parse().expect("valid peer"),
                     None,
                     None,
                 );
+                let captured = OidcEvents::default();
                 let auth_response = OidcAuthorizeHandler {}
                     .call(auth_req, auth_matched.params)
+                    .with_subscriber(tracing_subscriber::registry().with(captured.clone()))
                     .await
                     .expect("authorize should succeed");
                 assert!(auth_response.oidc_state_cookie().is_some());
@@ -2482,6 +2498,17 @@ mod tests {
                     .query_pairs()
                     .find_map(|(k, v)| (k == "nonce").then(|| v.into_owned()))
                     .expect("authorize URL should carry nonce");
+                let challenge = parsed_location
+                    .query_pairs()
+                    .find_map(|(k, v)| (k == "code_challenge").then(|| v.into_owned()))
+                    .expect("authorize URL should carry PKCE challenge");
+                {
+                    let events = captured.0.lock().expect("OIDC events");
+                    assert!(events.contains("authorize_redirect"));
+                    for private in [state.as_str(), nonce.as_str(), challenge.as_str(), "private-return"] {
+                        assert!(!events.contains(private), "browser authorization data reached tracing");
+                    }
+                }
                 nonce_tx.send(nonce).expect("deliver nonce to mock IdP");
 
                 let set_cookie = auth_headers

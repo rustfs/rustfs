@@ -155,6 +155,10 @@ fn require_empty_body(body: &[u8]) -> Result<(), ProtocolError> {
 }
 
 fn query_tag_keys(query: &str) -> Result<Vec<String>, ProtocolError> {
+    // Match Gateway's signed query before strict percent decoding. A %2B
+    // escape and a literal plus in the resource path must stay plus signs.
+    let normalized = query.contains('+').then(|| query.replace('+', " "));
+    let query = normalized.as_deref().unwrap_or(query);
     let mut keys = Vec::new();
     for part in query.split('&').filter(|part| !part.is_empty()) {
         let (key, value) = part.split_once('=').unwrap_or((part, ""));
@@ -184,4 +188,17 @@ fn decode_component(value: &str, path: &str) -> Result<String, ProtocolError> {
         .decode_utf8()
         .map(|value| value.into_owned())
         .map_err(|_| ProtocolError::validation(path, "URI parameter must contain valid UTF-8"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_path_keeps_literal_and_escaped_pluses() {
+        // Test path decoding independently of ARN name validation, which rejects both spellings.
+        let route = Route::recognize(&Method::DELETE, "/tags/arn%3Aaws%3As3vectors%3Aus-east-1%3A%3Abucket%2Fa+b%2Bc")
+            .expect("tags route");
+        assert_eq!(route.resource_arn().expect("resource label"), "arn:aws:s3vectors:us-east-1::bucket/a+b+c");
+    }
 }

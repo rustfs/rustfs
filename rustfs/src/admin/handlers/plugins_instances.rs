@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(super) mod reads_v5;
+pub(super) mod writes_v5;
+
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::{
     auth::authorize_admin_envelope,
@@ -107,6 +110,13 @@ fn notification_target_specs() -> &'static [AdminTargetSpec] {
 
 fn audit_target_specs() -> &'static [AdminTargetSpec] {
     &AUDIT_TARGET_SPECS
+}
+
+pub(super) fn config_target_spec(subsystem: &str) -> Option<&'static AdminTargetSpec> {
+    notification_target_specs()
+        .iter()
+        .chain(audit_target_specs())
+        .find(|spec| spec.subsystem == subsystem)
 }
 
 const REDACTED_SECRET_VALUE: &str = "***redacted***";

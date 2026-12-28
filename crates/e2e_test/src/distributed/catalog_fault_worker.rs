@@ -22,7 +22,7 @@ use owned_linux_block_devices::OwnedLinuxBlockDevices;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -270,9 +270,21 @@ impl DeploymentConfiguration {
         for (key, value) in &cluster.extra_env {
             common.insert(key.into(), value.into());
         }
+        common.insert("RUSTFS_ADMIN_LEGACY_ON_S3".into(), "false".into());
+        let mut ports = BTreeSet::new();
         for (node, nonce) in nonces.iter().enumerate() {
+            let endpoint: http::Uri = cluster.nodes[node].admin_url().parse()?;
+            let address = endpoint.authority().ok_or("missing worker management address")?.as_str();
+            for listener in [cluster.nodes[node].address.as_str(), address] {
+                let socket: std::net::SocketAddr = listener.parse()?;
+                check(
+                    socket.ip().is_loopback() && socket.port() != 0 && ports.insert(socket.port()),
+                    "catalog workers require distinct loopback listeners",
+                )?;
+            }
             let local = BTreeMap::from([
                 (OsString::from("RUSTFS_ADDRESS"), OsString::from(&cluster.nodes[node].address)),
+                (OsString::from("RUSTFS_CONSOLE_ADDRESS"), OsString::from(address)),
                 (
                     OsString::from("RUSTFS_CATALOG_WORKER_SOCKET"),
                     ipc_root.join(format!("{node}.sock")).into_os_string(),
@@ -285,6 +297,9 @@ impl DeploymentConfiguration {
             for (key, value) in cluster.extra_env.iter().chain(&cluster.node_extra_env[node]) {
                 actual.insert(key.into(), value.into());
             }
+            // spawn_node applies the explicit listeners after the environment overrides.
+            actual.insert("RUSTFS_CONSOLE_ADDRESS".into(), address.into());
+            actual.insert("RUSTFS_ADMIN_LEGACY_ON_S3".into(), "false".into());
             Self::verify_node(&common, actual, &local)?;
         }
         Ok(Self { common })
@@ -321,6 +336,7 @@ impl DeploymentConfiguration {
             "RUSTFS_VOLUMES",
             "RUSTFS_REGION",
             "RUSTFS_CONSOLE_ENABLE",
+            "RUSTFS_ADMIN_LEGACY_ON_S3",
             "RUSTFS_STORAGE_CLASS_STANDARD",
             "RUSTFS_TABLE_CATALOG_BACKING",
             "TOKIO_WORKER_THREADS",
@@ -566,6 +582,7 @@ impl CatalogCluster {
         )?);
         evidence.record("receipt", &serde_json::to_value(&receipt)?)?;
         let mut cluster = RustFSTestClusterEnvironment::new(4).await?;
+        cluster.enable_management_listeners().await?;
         cluster.retain_data()?;
         cluster.temp_dir = Path::new(&cluster.temp_dir).canonicalize()?.to_string_lossy().into_owned();
         for node in &mut cluster.nodes {
@@ -729,7 +746,8 @@ impl CatalogCluster {
             "node-deployment",
             &json!({"node":client.identity,"build":self.receipt,
                 "configuration":self.deployment_configuration.evidence()?,
-                "node_local":{"address":self.cluster.nodes[node].address,"data_dirs":self.cluster.nodes[node].data_dirs,
+                "node_local":{"address":self.cluster.nodes[node].address,"management":self.cluster.nodes[node].admin_url(),
+                    "data_dirs":self.cluster.nodes[node].data_dirs,
                     "socket":client.path,"nonce_matches_expected":true},
                 "verification":"receipt-verified launcher execve and owned-child IPC identity"}),
         )?;
@@ -1155,7 +1173,7 @@ impl CatalogCluster {
     }
 
     pub(crate) async fn wait_for_repaired_objects(&self, read: &Value) -> TestResult {
-        let url = format!("{}/rustfs/admin/v3/heal/?forceStart=true", self.cluster.nodes[0].url);
+        let url = format!("{}/rustfs/admin/v3/heal/?forceStart=true", self.cluster.nodes[0].admin_url());
         let response=crate::chaos::start_root_heal_when_control_ready(&url,r#"{"recursive":true,"dryRun":false,"remove":false,"recreate":true,"scanMode":2,"updateParity":false,"nolock":false}"#,&self.cluster.access_key,&self.cluster.secret_key).await?;
         self.evidence.record("root-heal-response", &json!({"response":response}))?;
         let deadline = Instant::now() + Duration::from_secs(120);
@@ -1504,6 +1522,7 @@ mod tests {
         .collect();
         let local = [
             ("RUSTFS_ADDRESS", "127.0.0.1:9000"),
+            ("RUSTFS_CONSOLE_ADDRESS", "127.0.0.1:17003"),
             ("RUSTFS_CATALOG_WORKER_SOCKET", "/private/0.sock"),
             ("RUSTFS_CATALOG_WORKER_NODE_ID", "node-0"),
             ("RUSTFS_CATALOG_WORKER_NONCE", "private-nonce"),
@@ -1600,9 +1619,15 @@ mod tests {
             cluster.set_node_env(node, "RUSTFS_CATALOG_WORKER_NODE_ID", format!("node-{node}"))?;
             cluster.set_node_env(node, "RUSTFS_CATALOG_WORKER_NONCE", nonce)?;
         }
+        assert!(DeploymentConfiguration::capture(&cluster, directory.path(), &nonces).is_err());
+        cluster.enable_management_listeners().await?;
         let configuration = DeploymentConfiguration::capture(&cluster, directory.path(), &nonces)?;
         let current = DeploymentConfiguration::capture(&cluster, directory.path(), &nonces)?;
         configuration.verify_unchanged(&current)?;
+        let other = cluster.nodes[0].admin_url().parse::<http::Uri>()?;
+        let data = std::mem::replace(&mut cluster.nodes[1].address, other.authority().unwrap().to_string());
+        assert!(DeploymentConfiguration::capture(&cluster, directory.path(), &nonces).is_err());
+        cluster.nodes[1].address = data;
         cluster.set_node_env(1, "RUSTFS_STORAGE_CLASS_STANDARD", "EC:3")?;
         assert!(DeploymentConfiguration::capture(&cluster, directory.path(), &nonces).is_err());
         assert_eq!(

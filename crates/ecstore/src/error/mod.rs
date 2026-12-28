@@ -82,6 +82,12 @@ pub struct PoolMetadataError {
     pub source: Option<std::sync::Arc<StorageError>>,
 }
 
+/// Distinguish a confirmed directory dependency from an unreadable pool
+/// without changing the legacy storage error or its public message.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct DirectoryDecommissionConflict(pub String);
+
 /// Keeps high-cardinality diagnostic detail in the error source while making
 /// the rendered `io::Error` stable for quorum aggregation.
 #[derive(Debug)]
@@ -415,6 +421,16 @@ impl StorageError {
     pub fn multipart_completion_part_checksum_message(&self) -> Option<String> {
         self.multipart_completion_part_checksum_missing_error()
             .map(ToString::to_string)
+    }
+
+    pub fn is_directory_decommission_conflict(&self) -> bool {
+        let Self::Io(error) = self else {
+            return false;
+        };
+        error
+            .get_ref()
+            .and_then(|context| context.source())
+            .is_some_and(|source| source.is::<DirectoryDecommissionConflict>())
     }
 
     pub fn pool_metadata_failure(&self) -> Option<&PoolMetadataError> {

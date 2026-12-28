@@ -201,10 +201,14 @@ pub trait BackfillStorage: Send + Sync + 'static {
 
     /// Acquires the bucket's incarnation lifecycle fence, returning a guard
     /// through which checkpoint reads and CAS writes execute until dropped.
+    /// When a config revision is supplied, verify it and hold the metadata
+    /// transaction lock for the lifetime of the fence. A stale revision
+    /// returns `PreconditionFailed`.
     fn acquire_bucket_incarnation_fence<'a>(
         &'a self,
         bucket: &'a str,
         incarnation_id: Uuid,
+        config_revision: Option<OffsetDateTime>,
     ) -> BoxFuture<'a, Result<Box<dyn FencedCheckpointAccess>, OdmStorageError>>;
 
     /// Shutdown cancellation token for the recovery background loop.

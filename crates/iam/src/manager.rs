@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod policy_snapshot;
+
+pub use policy_snapshot::UserPolicySnapshot;
+
 use crate::error::{Error, Result, is_err_config_not_found};
 use crate::is_iam_first_cluster_node_local;
 use crate::sys::{
@@ -19,10 +23,10 @@ use crate::sys::{
     get_claims_from_token_with_secret_allow_missing_exp,
 };
 use crate::{
-    cache::{Cache, CacheEntity, LockedCache},
+    cache::{Cache, CacheEntity, LockedCache, MutationLockState},
     error::{Error as IamError, is_err_no_such_group, is_err_no_such_policy, is_err_no_such_user},
     store::{
-        GroupEdit, GroupInfo, MappedPolicy, Store, UserType,
+        GroupChange, GroupEdit, GroupInfo, MappedPolicy, Store, UserType,
         object::{IAM_CONFIG_PREFIX, validate_iam_policy_name},
     },
     sys::{
@@ -44,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU8, AtomicU64};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicI64, Ordering},
@@ -55,7 +59,7 @@ use time::OffsetDateTime;
 use tokio::{
     select,
     sync::{
-        mpsc,
+        OwnedMutexGuard, mpsc,
         mpsc::{Receiver, Sender},
     },
 };
@@ -104,6 +108,11 @@ pub enum IamState {
     Error = 3,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static GROUP_REFRESH_BARRIER: Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
+}
+
 pub struct IamCache<T> {
     pub cache: Cache,
     pub api: T,
@@ -123,6 +132,14 @@ pub struct IamSyncMetricsSnapshot {
     pub since_last_sync_millis: u64,
     pub sync_failures: u64,
     pub sync_successes: u64,
+}
+
+// A virtual OIDC parent has no durable regular identity to collide with.
+pub(crate) fn is_virtual_parent_id(name: &str) -> bool {
+    name.len() == 43
+        && base64_simd::URL_SAFE_NO_PAD
+            .decode_to_vec(name.as_bytes())
+            .is_ok_and(|bytes| bytes.len() == 32)
 }
 
 impl<T> IamCache<T>
@@ -314,6 +331,7 @@ where
     pub async fn load_user(&self, access_key: &str) -> Result<()> {
         let sts_mutation_lock = self.cache.sts_account_mutation_lock(access_key);
         let _sts_mutation_guard = sts_mutation_lock.lock().await;
+        let _policies = self.cache.policy_edit.read().await;
         let mut users_map: HashMap<String, UserIdentity> = HashMap::new();
         let mut user_policy_map = HashMap::new();
         let mut sts_users_map = HashMap::new();
@@ -553,6 +571,7 @@ where
 
     pub async fn delete_policy(&self, name: &str, is_from_notify: bool) -> Result<()> {
         validate_iam_policy_name(name)?;
+        let _policies = self.cache.policy_edit.read().await;
 
         if is_from_notify {
             let cache = self.cache.snapshot();
@@ -625,6 +644,7 @@ where
     /// later (backlog#2291). The returned stamp is the one persisted.
     pub async fn set_policy_at(&self, name: &str, policy: Policy, updated_at: OffsetDateTime) -> Result<OffsetDateTime> {
         validate_iam_policy_name(name)?;
+        let _policies = self.cache.policy_edit.read().await;
         if policy.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -756,6 +776,7 @@ where
         }
 
         if !miss_policies.is_empty() {
+            let _policies = self.cache.policy_edit.read().await;
             let mut m = HashMap::new();
             for policy in miss_policies {
                 let _ = self.api.load_policy_doc(policy, &mut m).await;
@@ -884,17 +905,74 @@ where
         Ok(ret)
     }
 
+    /// Callers must fence this local-only operation against topology and site changes.
+    pub(crate) async fn revoke_local_oidc_sessions(
+        &self,
+        provider: &str,
+        parent: &str,
+        mut revoked: Option<&mut Vec<String>>,
+    ) -> Result<()> {
+        if provider.is_empty() || parent.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        // Retain the original immutable session set, not a list of reusable access keys.
+        let sessions = Arc::clone(&self.cache.snapshot().sts_accounts);
+        for (key, session) in sessions.iter() {
+            let original = &session.credentials;
+            if original.parent_user != parent
+                || !original.is_temp()
+                || original.is_service_account()
+                || !crate::sys::oidc_provider_matches(original, provider)
+            {
+                continue;
+            }
+            let lock = self.cache.sts_account_mutation_lock(key);
+            let _guard = lock.lock().await;
+            // A successor with the same access key is never a member of the original batch.
+            let current = match self.api.load_user_identity(key, UserType::Sts).await {
+                Ok(user) => user,
+                Err(error) if is_err_no_such_user(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            use subtle::ConstantTimeEq as _;
+            if !bool::from(
+                current
+                    .credentials
+                    .session_token
+                    .as_bytes()
+                    .ct_eq(original.session_token.as_bytes()),
+            ) || !bool::from(
+                current
+                    .credentials
+                    .secret_key
+                    .as_bytes()
+                    .ct_eq(original.secret_key.as_bytes()),
+            ) || current.sts_generation != session.sts_generation
+                || current.credentials.parent_user != parent
+                || current.credentials.access_key != *key
+                || current.credentials.is_service_account()
+            {
+                continue;
+            }
+            let (_, deleted) = self.remove_identity_locked(key, UserType::Sts).await?;
+            if deleted && let Some(keys) = &mut revoked {
+                keys.push(key.clone());
+            }
+        }
+        Ok(())
+    }
+
     pub async fn list_sts_accounts(&self, access_key: &str) -> Result<Vec<Credentials>> {
+        Ok(self.list_sts_accounts_matching(|parent| !access_key.is_empty() && parent == access_key))
+    }
+
+    pub(crate) fn list_sts_accounts_matching(&self, matches_parent: impl Fn(&str) -> bool) -> Vec<Credentials> {
         let cache = self.cache.snapshot();
         let sts_accounts = Arc::clone(&cache.sts_accounts);
-        Ok(sts_accounts
+        sts_accounts
             .values()
             .filter_map(|x| {
-                if !access_key.is_empty()
-                    && x.credentials.parent_user.as_str() == access_key
-                    && x.credentials.is_temp()
-                    && !x.credentials.is_service_account()
-                {
+                if matches_parent(&x.credentials.parent_user) && x.credentials.is_temp() && !x.credentials.is_service_account() {
                     let mut c = x.credentials.clone();
                     c.secret_key = String::new();
                     c.session_token = String::new();
@@ -903,19 +981,20 @@ where
 
                 None
             })
-            .collect())
+            .collect()
     }
 
     pub async fn list_service_accounts(&self, access_key: &str) -> Result<Vec<Credentials>> {
+        Ok(self.list_service_accounts_matching(|parent| !access_key.is_empty() && parent == access_key))
+    }
+
+    pub(crate) fn list_service_accounts_matching(&self, matches_parent: impl Fn(&str) -> bool) -> Vec<Credentials> {
         let cache = self.cache.snapshot();
         let users = Arc::clone(&cache.users);
-        Ok(users
+        users
             .values()
             .filter_map(|x| {
-                if !access_key.is_empty()
-                    && x.credentials.parent_user.as_str() == access_key
-                    && x.credentials.is_service_account()
-                {
+                if matches_parent(&x.credentials.parent_user) && x.credentials.is_service_account() {
                     let mut c = x.credentials.clone();
                     c.secret_key = String::new();
                     c.session_token = String::new();
@@ -924,7 +1003,7 @@ where
 
                 None
             })
-            .collect())
+            .collect()
     }
 
     /// create a service account and update cache
@@ -1073,7 +1152,22 @@ where
         }
         drop(cache);
 
-        let mut cr = ui.credentials.clone();
+        let u = Self::updated_service_account(name, ui.credentials, opts, updated_at, allow_past_expiration)?;
+        self.api
+            .save_user_identity(&u.credentials.access_key, UserType::Svc, u.clone(), None)
+            .await?;
+        self.update_user_with_claims(&u.credentials.access_key, u.clone(), true)?;
+
+        Ok(updated_at)
+    }
+
+    pub(crate) fn updated_service_account(
+        name: &str,
+        mut cr: Credentials,
+        opts: UpdateServiceAccountOpts,
+        updated_at: OffsetDateTime,
+        allow_past_expiration: bool,
+    ) -> Result<UserIdentity> {
         let current_secret_key = cr.secret_key.clone();
 
         if let Some(secret) = opts.secret_key {
@@ -1188,12 +1282,7 @@ where
 
         let mut u = UserIdentity::new(cr);
         u.update_at = Some(updated_at);
-        self.api
-            .save_user_identity(&u.credentials.access_key, UserType::Svc, u.clone(), None)
-            .await?;
-        self.update_user_with_claims(&u.credentials.access_key, u.clone(), true)?;
-
-        Ok(updated_at)
+        Ok(u)
     }
 
     pub async fn policy_db_get(&self, name: &str, groups: &Option<Vec<String>>) -> Result<Vec<String>> {
@@ -1446,12 +1535,18 @@ where
         policy: &str,
         updated_at: OffsetDateTime,
     ) -> Result<OffsetDateTime> {
+        let _policies = self.cache.policy_edit.read().await;
         if name.is_empty() {
             return Err(Error::InvalidArgument);
         }
 
         if policy.is_empty() {
-            if let Err(err) = self.api.delete_mapped_policy(name, user_type, is_group).await
+            let result = if user_type == UserType::Reg {
+                self.api.clear_regular_binding(name, is_group, updated_at).await
+            } else {
+                self.api.delete_mapped_policy(name, user_type, is_group).await
+            };
+            if let Err(err) = result
                 && !is_err_no_such_policy(&err)
             {
                 return Err(err);
@@ -1519,6 +1614,7 @@ where
 
         let mutation_lock = self.cache.sts_account_mutation_lock(access_key);
         let _mutation_guard = mutation_lock.lock().await;
+        let _policies = self.cache.policy_edit.read().await;
 
         let sts_policy_update = if let Some(policy) = policy_name {
             let mp = MappedPolicy::new(policy);
@@ -1558,40 +1654,7 @@ where
     }
 
     pub async fn get_user_info(&self, name: &str) -> Result<rustfs_madmin::UserInfo> {
-        let cache = self.cache.snapshot();
-        let users = Arc::clone(&cache.users);
-        let policies = Arc::clone(&cache.user_policies);
-        let group_members = Arc::clone(&cache.user_group_memberships);
-
-        let u = match users.get(name) {
-            Some(u) => u,
-            None => return Err(Error::NoSuchUser(name.to_string())),
-        };
-
-        if u.credentials.is_temp() || u.credentials.is_service_account() {
-            return Err(Error::IAMActionNotAllowed);
-        }
-
-        let mut uinfo = rustfs_madmin::UserInfo {
-            status: if u.credentials.is_valid() {
-                AccountStatus::Enabled
-            } else {
-                AccountStatus::Disabled
-            },
-            updated_at: u.update_at,
-            ..Default::default()
-        };
-
-        if let Some(p) = policies.get(name) {
-            uinfo.policy_name = Some(p.policies.clone());
-            uinfo.updated_at = Some(p.update_at);
-        }
-
-        if let Some(members) = group_members.get(name) {
-            uinfo.member_of = Some(members.iter().cloned().collect());
-        }
-
-        Ok(uinfo)
+        policy_snapshot::user_info(&self.cache.snapshot(), name)
     }
 
     // returns all users (not STS or service accounts)
@@ -1729,13 +1792,7 @@ where
         updated_at: OffsetDateTime,
         allow_status_change: bool,
     ) -> Result<(OffsetDateTime, bool, tokio::sync::OwnedMutexGuard<crate::cache::MutationLockState>)> {
-        // A virtual OIDC parent is a canonical base64url-encoded SHA-256 digest.
-        // It has no stored user record to collide with in the checks below.
-        if access_key.len() == 43
-            && base64_simd::URL_SAFE_NO_PAD
-                .decode_to_vec(access_key.as_bytes())
-                .is_ok_and(|bytes| bytes.len() == 32)
-        {
+        if is_virtual_parent_id(access_key) {
             return Err(Error::AccessKeyAlreadyExists);
         }
         // The access key is a single durable IAM path component. Reject
@@ -1832,6 +1889,11 @@ where
             .await?;
 
         let deleted_at = OffsetDateTime::now_utc();
+        self.forget_service_account(access_key, expected_parent, deleted_at);
+        Ok(deleted_at)
+    }
+
+    pub(crate) fn forget_service_account(&self, access_key: &str, expected_parent: &str, deleted_at: OffsetDateTime) {
         self.cache.with_write_lock(|cache| {
             if cache
                 .state()
@@ -1843,8 +1905,6 @@ where
                 cache.delete_user(access_key, deleted_at);
             }
         });
-
-        Ok(deleted_at)
     }
 
     pub async fn delete_service_account_with_revision(&self, access_key: &str) -> Result<OffsetDateTime> {
@@ -1934,11 +1994,18 @@ where
             self.cache.delete_user_policy(access_key, OffsetDateTime::now_utc());
         }
 
-        if let Err(err) = self.api.delete_user_identity(access_key, utype).await
-            && !is_err_no_such_user(&err)
-        {
-            return Err(err);
-        }
+        self.remove_identity_locked(access_key, utype)
+            .await
+            .map(|(deleted_at, _)| deleted_at)
+    }
+
+    async fn remove_identity_locked(&self, access_key: &str, utype: UserType) -> Result<(OffsetDateTime, bool)> {
+        // An already absent identity still needs cache cleanup, but this call did not delete it.
+        let deleted = match self.api.delete_user_identity(access_key, utype).await {
+            Ok(()) => true,
+            Err(err) if is_err_no_such_user(&err) => false,
+            Err(err) => return Err(err),
+        };
 
         let deleted_at = OffsetDateTime::now_utc();
         self.cache.with_write_lock(|cache| {
@@ -1957,7 +2024,7 @@ where
             }
         });
 
-        Ok(deleted_at)
+        Ok((deleted_at, deleted))
     }
 
     pub async fn update_user_secret_key(&self, access_key: &str, secret_key: &str) -> Result<(OffsetDateTime, AccountStatus)> {
@@ -2145,7 +2212,7 @@ where
         Ok(updated_at)
     }
 
-    fn update_user_with_claims(&self, k: &str, u: UserIdentity, is_service_account: bool) -> Result<()> {
+    pub(crate) fn update_user_with_claims(&self, k: &str, u: UserIdentity, is_service_account: bool) -> Result<()> {
         let mut u = u;
         if is_service_account {
             if !u.credentials.session_token.is_empty() {
@@ -2186,6 +2253,105 @@ where
         }
     }
 
+    fn unique_group_members(members: &mut Vec<String>) -> BTreeSet<String> {
+        let mut parents = BTreeSet::new();
+        members.retain(|member| parents.insert(member.clone()));
+        parents
+    }
+
+    async fn lock_group_parents(&self, parents: BTreeSet<String>) -> Vec<OwnedMutexGuard<MutationLockState>> {
+        // Deletion reads the membership index while holding the parent lock, then edits groups.
+        // Lock unique parents in the same name order as delegated issuance and keep them through publication.
+        let mut parent_guards = Vec::with_capacity(parents.len());
+        for parent in parents {
+            parent_guards.push(self.cache.parent_mutation_lock(&parent).lock_owned().await);
+        }
+        parent_guards
+    }
+
+    async fn validate_group_members(&self, members: &[String]) -> Result<()> {
+        // A peer may have created or deleted a user since the last cache refresh.
+        for member in members {
+            let Some((user, _)) = self.api.regular_user_revision(member).await? else {
+                return Err(Error::NoSuchUser(member.clone()));
+            };
+            if !user.credentials.session_token.is_empty() || !user.credentials.parent_user.is_empty() {
+                return Err(Error::IAMActionNotAllowed);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn create_group(&self, group: &str, mut members: Vec<String>) -> Result<GroupInfo> {
+        let _parents = self.lock_group_parents(Self::unique_group_members(&mut members)).await;
+        let (edit, current) = self.api.begin_group_edit(group).await?;
+        if current.is_some() {
+            return Err(Error::GroupAlreadyExists);
+        }
+        self.validate_group_members(&members).await?;
+        self.save_group_and_publish(group, &*edit, GroupInfo::new(members)).await
+    }
+
+    pub(crate) async fn update_group_if_revision(
+        &self,
+        group: &str,
+        matches: impl FnOnce([u8; 16]) -> bool + Send,
+        mut change: GroupChange,
+    ) -> Result<GroupInfo> {
+        let parents = match &mut change {
+            GroupChange::AddMembers(members) | GroupChange::RemoveMembers(members) => {
+                if members.is_empty() {
+                    return Err(Error::InvalidArgument);
+                }
+                Self::unique_group_members(members)
+            }
+            GroupChange::ModifyMembers { add, remove } => {
+                let count = add.len().checked_add(remove.len()).ok_or(Error::InvalidArgument)?;
+                if !(1..=100).contains(&count) {
+                    return Err(Error::InvalidArgument);
+                }
+                let parents: BTreeSet<_> = add.iter().chain(remove.iter()).cloned().collect();
+                if parents.len() != count {
+                    return Err(Error::InvalidArgument);
+                }
+                parents
+            }
+            GroupChange::SetEnabled(_) => BTreeSet::new(),
+        };
+        let _parents = self.lock_group_parents(parents).await;
+        let (edit, record) = self.api.begin_group_update(group).await?;
+        let revision = record.revision.ok_or(Error::GroupRevisionUnavailable)?;
+        if !matches(revision) {
+            return Err(Error::GroupRevisionMismatch);
+        }
+
+        let mut current = record.group;
+        match change {
+            GroupChange::AddMembers(members) => self.modify_group_members(&mut current, members, Vec::new()).await?,
+            GroupChange::RemoveMembers(members) => self.modify_group_members(&mut current, Vec::new(), members).await?,
+            GroupChange::ModifyMembers { add, remove } => self.modify_group_members(&mut current, add, remove).await?,
+            GroupChange::SetEnabled(enable) => {
+                current.status = if enable { STATUS_ENABLED } else { STATUS_DISABLED }.to_owned();
+            }
+        }
+        current.update_at = Some(OffsetDateTime::now_utc());
+        self.save_group_and_publish(group, &*edit, current).await
+    }
+
+    async fn modify_group_members(&self, group: &mut GroupInfo, add: Vec<String>, remove: Vec<String>) -> Result<()> {
+        self.validate_group_members(&add).await?;
+        self.validate_group_members(&remove).await?;
+        if !remove.is_empty() {
+            let removed: HashSet<_> = remove.into_iter().collect();
+            group.members.retain(|member| !removed.contains(member));
+        }
+        if !add.is_empty() {
+            let existing: HashSet<_> = group.members.iter().cloned().collect();
+            group.members.extend(add.into_iter().filter(|m| !existing.contains(m)));
+        }
+        Ok(())
+    }
+
     pub async fn add_users_to_group(&self, group: &str, members: Vec<String>) -> Result<OffsetDateTime> {
         self.add_users_to_group_at(group, members, OffsetDateTime::now_utc()).await
     }
@@ -2202,6 +2368,10 @@ where
             return Err(Error::InvalidArgument);
         }
 
+        // Validate after acquiring the same ordered parent locks as conditional
+        // group additions. A concurrent deletion must see the membership or
+        // finish before we check the published user and edit the group.
+        let _parents = self.lock_group_parents(members.iter().cloned().collect()).await;
         let cache = self.cache.snapshot();
         let users_cache = Arc::clone(&cache.users);
 
@@ -2282,7 +2452,17 @@ where
 
         let cached_mapped_policy = cache.group_policies.get(name).cloned();
         drop(cache);
+        self.describe_group(name, gi, cached_mapped_policy).await
+    }
 
+    pub(crate) async fn get_group_description_with_revision(&self, name: &str) -> Result<(GroupDesc, Option<[u8; 16]>)> {
+        let record = self.api.group_record(name).await?;
+        let cached_policy = self.cache.snapshot().group_policies.get(name).cloned();
+        let desc = self.describe_group(name, record.group, cached_policy).await?;
+        Ok((desc, record.revision))
+    }
+
+    async fn describe_group(&self, name: &str, gi: GroupInfo, cached_mapped_policy: Option<MappedPolicy>) -> Result<GroupDesc> {
         let mapped_policy = if let Some(policy) = cached_mapped_policy {
             Some(policy)
         } else {
@@ -2310,9 +2490,15 @@ where
     }
 
     pub async fn update_groups(&self) -> Result<Vec<String>> {
+        let epoch = self.cache.snapshot().activation_epoch;
         let mut groups_set = HashSet::new();
         let mut groups = HashMap::new();
         self.api.load_groups(&mut groups).await?;
+        #[cfg(test)]
+        if let Ok(barrier) = GROUP_REFRESH_BARRIER.try_with(Arc::clone) {
+            barrier.0.notify_one();
+            barrier.1.notified().await;
+        }
 
         let mut group_policies = HashMap::new();
 
@@ -2320,6 +2506,13 @@ where
             .load_mapped_policies(UserType::Reg, true, &mut group_policies)
             .await?;
         self.cache.with_write_lock(|cache| {
+            if epoch != cache.state().activation_epoch {
+                // Do not overwrite the newly published memberships with data
+                // fetched before the creation. The list only needs names.
+                groups_set.extend(cache.state().groups.keys().cloned());
+                groups_set.extend(cache.state().group_policies.keys().cloned());
+                return;
+            }
             let now = OffsetDateTime::now_utc();
             for (group, gi) in groups.iter() {
                 cache.add_or_update_group(group, gi, now);
@@ -2397,6 +2590,10 @@ where
             return Err(Error::InvalidArgument);
         }
 
+        // Like additions and conditional membership changes, serialize a
+        // legacy removal with this user's direct-access transaction. The
+        // deletion path already owns its parent and calls the inner helper.
+        let _parents = self.lock_group_parents(members.iter().cloned().collect()).await;
         let cache = self.cache.snapshot();
         let users_cache = Arc::clone(&cache.users);
         drop(cache);
@@ -2420,23 +2617,42 @@ where
             return Err(Error::GroupNotEmpty);
         }
 
-        edit.delete_empty().await?;
+        self.delete_group_and_publish(group, &*edit).await?;
+        Ok(updated_at)
+    }
 
+    pub(crate) async fn prepare_group_deletion(
+        &self,
+        group: &str,
+        matches: impl FnOnce([u8; 16]) -> bool + Send,
+    ) -> Result<Box<dyn GroupEdit>> {
+        let (edit, record) = self.api.begin_group_update(group).await?;
+        let revision = record.revision.ok_or(Error::GroupRevisionUnavailable)?;
+        if !matches(revision) {
+            return Err(Error::GroupRevisionMismatch);
+        }
+        if !record.group.members.is_empty() {
+            return Err(Error::GroupNotEmpty);
+        }
+        Ok(edit)
+    }
+
+    pub(crate) async fn delete_group_and_publish(&self, group: &str, edit: &dyn GroupEdit) -> Result<()> {
+        edit.delete_empty().await?;
         self.cache.with_write_lock(|cache| {
             let now = OffsetDateTime::now_utc();
             Self::replace_cached_group_members(cache, group, &[], now);
             cache.delete_group(group, now);
             cache.delete_group_policy(group, now);
         });
-
-        Ok(updated_at)
+        Ok(())
     }
 
-    async fn save_group_and_publish(&self, group: &str, edit: &dyn GroupEdit, gi: GroupInfo) -> Result<()> {
+    async fn save_group_and_publish(&self, group: &str, edit: &dyn GroupEdit, gi: GroupInfo) -> Result<GroupInfo> {
         edit.save(&gi).await?;
         self.cache
             .with_write_lock(|cache| self.publish_group_unlocked(cache, group, &gi));
-        Ok(())
+        Ok(gi)
     }
 
     fn publish_group_unlocked(&self, cache: &mut LockedCache, group: &str, gi: &GroupInfo) {
@@ -2481,6 +2697,7 @@ where
     }
 
     pub async fn group_notification_handler(&self, group: &str) -> Result<()> {
+        let _projection = self.cache.initial_access_projection().await?;
         let mut m = HashMap::new();
         if let Err(err) = self.api.load_group_no_lock(group, &mut m).await {
             if !is_err_no_such_group(&err) {
@@ -2507,6 +2724,7 @@ where
 
     pub async fn policy_notification_handler(&self, policy: &str) -> Result<()> {
         validate_iam_policy_name(policy)?;
+        let _policies = self.cache.policy_edit.read().await;
         let mut m = HashMap::new();
         let started = tracing::enabled!(target: "rustfs_diag_iam_policy", tracing::Level::DEBUG).then(Instant::now);
         debug!(target: "rustfs_diag_iam_policy", policy, "Policy metadata read started");
@@ -2570,6 +2788,7 @@ where
     }
 
     pub async fn policy_mapping_notification_handler(&self, name: &str, user_type: UserType, is_group: bool) -> Result<()> {
+        let _projection = self.cache.initial_access_projection().await?;
         let mut m = HashMap::new();
         if let Err(err) = self.api.load_mapped_policy_no_lock(name, user_type, is_group, &mut m).await {
             if !is_err_no_such_policy(&err) {
@@ -2621,6 +2840,7 @@ where
         } else {
             None
         };
+        let _projection = self.cache.initial_access_projection().await?;
         let mut m = HashMap::new();
         if let Err(err) = self.api.load_user_no_lock(name, user_type, &mut m).await {
             if !is_err_no_such_user(&err) {
@@ -3161,6 +3381,7 @@ mod tests {
     #[derive(Clone)]
     struct DelayedTempUserVisibilityStore {
         saved_user: Arc<Mutex<Option<UserIdentity>>>,
+        missing_on_delete: bool,
         load_attempts: Arc<AtomicUsize>,
         visible_after_attempt: usize,
         block_account_save: Arc<AtomicBool>,
@@ -3175,6 +3396,7 @@ mod tests {
         fn new(visible_after_attempt: usize) -> Self {
             Self {
                 saved_user: Arc::new(Mutex::new(None)),
+                missing_on_delete: false,
                 load_attempts: Arc::new(AtomicUsize::new(0)),
                 visible_after_attempt,
                 block_account_save: Arc::new(AtomicBool::new(false)),
@@ -3220,8 +3442,11 @@ mod tests {
             Ok(())
         }
 
-        async fn delete_user_identity(&self, _name: &str, _user_type: UserType) -> Result<()> {
+        async fn delete_user_identity(&self, name: &str, _user_type: UserType) -> Result<()> {
             *self.saved_user.lock().expect("saved_user mutex poisoned") = None;
+            if self.missing_on_delete {
+                return Err(Error::NoSuchUser(name.into()));
+            }
             Ok(())
         }
 
@@ -3443,6 +3668,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn user_policy_snapshot_keeps_one_publication() {
+        let iam = build_test_iam_cache(FailingInitialLoadStore);
+        let user = UserIdentity::new(Credentials {
+            access_key: "alice".to_owned(),
+            secret_key: "alice-fixture-secret".to_owned(),
+            status: STATUS_ENABLED.to_owned(),
+            ..Default::default()
+        });
+        let now = OffsetDateTime::now_utc();
+        let mut group = GroupInfo::new(vec!["alice".to_owned()]);
+        let policy = PolicyDoc::new(Policy {
+            version: "old".into(),
+            ..Policy::default()
+        });
+        iam.cache.with_write_lock(|cache| {
+            cache.add_or_update_user("alice", &user, now);
+            cache.add_or_update_user_policy("alice", &MappedPolicy::new("direct"), now);
+            cache.add_or_update_user_group_membership("alice", &HashSet::from(["team".to_owned()]), now);
+            cache.add_or_update_group("team", &group, now);
+            cache.add_or_update_group_policy("team", &MappedPolicy::new("shared"), now);
+            cache.add_or_update_policy_doc("shared", &policy, now);
+        });
+
+        let before = iam.user_policy_snapshot("alice").expect("initial publication");
+        group.status = STATUS_DISABLED.to_owned();
+        let updated = PolicyDoc::new(Policy {
+            version: "new".into(),
+            ..Policy::default()
+        });
+        iam.cache.with_write_lock(|cache| {
+            cache.add_or_update_user_policy("alice", &MappedPolicy::new("updated"), now);
+            cache.add_or_update_group("team", &group, now);
+            cache.add_or_update_policy_doc("shared", &updated, now);
+        });
+        let after = iam.user_policy_snapshot("alice").expect("new publication");
+
+        assert_eq!(before.info.policy_name.as_deref(), Some("direct"));
+        assert_eq!(before.active_group_policies("team").expect("enabled group"), ["shared"]);
+        assert_eq!(before.policy_doc("shared").expect("original document").policy.version, "old");
+        assert_eq!(after.info.policy_name.as_deref(), Some("updated"));
+        assert!(after.active_group_policies("team").expect("disabled group").is_empty());
+        assert_eq!(after.policy_doc("shared").expect("updated document").policy.version, "new");
+    }
+
+    #[tokio::test]
     async fn disabled_group_preserves_direct_and_other_group_policies() {
         for credential_groups in [false, true] {
             let iam = build_test_iam_cache(FailingInitialLoadStore);
@@ -3519,6 +3789,69 @@ mod tests {
             iam.sts_policy_db_get(parent, &None).await.expect("STS lookup should succeed"),
             vec!["oidc-policy"]
         );
+    }
+
+    #[tokio::test]
+    async fn oidc_revocation_requires_the_same_provider_parent_and_stored_session() {
+        let store = DelayedTempUserVisibilityStore::new(0);
+        let cache = Arc::new(build_test_iam_cache(store.clone()));
+        let iam = crate::sys::IamSys::new(cache.clone());
+        let mut credential = build_test_temp_credentials();
+        credential.claims = Some(HashMap::from([
+            ("iss".into(), json!("rustfs-oidc")),
+            ("sub".into(), json!("external-subject")),
+            ("oidc_provider".into(), json!("corp")),
+        ]));
+        let user = UserIdentity::from(credential.clone());
+        let parent = &credential.parent_user;
+        cache
+            .cache
+            .add_or_update_sts_account(&credential.access_key, &user, OffsetDateTime::now_utc());
+        *store.saved_user.lock().unwrap() = Some(user.clone());
+        assert!(iam.has_oidc_provider_references("corp"));
+        assert!(!iam.has_oidc_provider_references("corp-second"));
+        let mut revoked = vec!["previous-call".to_owned()];
+        for (provider, subject) in [("corp-second", parent.as_str()), ("corp", "another-principal")] {
+            iam.revoke_local_oidc_sessions_tracked(provider, subject, &mut revoked)
+                .await
+                .expect("unmatched selector");
+            assert!(revoked.is_empty());
+        }
+        assert_eq!(store.load_attempts.load(Ordering::SeqCst), 0);
+        let mut successor = user.clone();
+        successor.credentials.session_token = "successor-session".into();
+        *store.saved_user.lock().unwrap() = Some(successor);
+        iam.revoke_local_oidc_sessions_tracked("corp", parent, &mut revoked)
+            .await
+            .expect("skip replacement");
+        assert!(revoked.is_empty());
+        assert!(store.saved_user.lock().unwrap().is_some());
+        assert!(iam.has_oidc_provider_references("corp"));
+        *store.saved_user.lock().unwrap() = Some(user.clone());
+        iam.revoke_local_oidc_sessions_tracked("corp", parent, &mut revoked)
+            .await
+            .expect("revoke original session");
+        assert_eq!(revoked, [credential.access_key.as_str()]);
+        assert!(store.saved_user.lock().unwrap().is_none());
+        assert!(!iam.has_oidc_provider_references("corp"));
+        assert!(iam.list_sts_accounts(parent).await.unwrap().is_empty());
+        iam.revoke_local_oidc_sessions("corp", parent)
+            .await
+            .expect("idempotent legacy call");
+
+        let mut missing = DelayedTempUserVisibilityStore::new(0);
+        missing.missing_on_delete = true;
+        *missing.saved_user.lock().expect("seed session") = Some(user.clone());
+        let cache = Arc::new(build_test_iam_cache(missing));
+        cache
+            .cache
+            .add_or_update_sts_account(&credential.access_key, &user, OffsetDateTime::now_utc());
+        let iam = crate::sys::IamSys::new(cache);
+        iam.revoke_local_oidc_sessions_tracked("corp", parent, &mut revoked)
+            .await
+            .expect("session already gone at delete");
+        assert!(revoked.is_empty());
+        assert!(!iam.has_oidc_provider_references("corp"));
     }
 
     #[tokio::test]

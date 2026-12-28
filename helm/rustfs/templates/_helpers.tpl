@@ -206,12 +206,9 @@ Merges (in order of increasing precedence):
 {{- $annotations = merge $annotations (default (dict) .Values.ingress.traefikAnnotations) }}
 {{- end }}
 {{- $annotations = merge $annotations (default (dict) .Values.service.annotations) }}
-{{- if and .Values.mode.distributed.enabled .Values.mtls.enabled (eq .Values.ingress.className "traefik") }}
-{{- $mtls := dict
-  "traefik.ingress.kubernetes.io/service.serversscheme" "https"
-  "traefik.ingress.kubernetes.io/service.serverstransport" (printf "%s-%s-transport@kubernetescrd" .Release.Namespace (include "rustfs.fullname" .))
-}}
-{{- $annotations = merge $annotations $mtls }}
+{{- if and .Values.mtls.enabled (eq .Values.ingress.className "traefik") }}
+{{- $_ := set $annotations "traefik.ingress.kubernetes.io/service.serversscheme" "https" }}
+{{- $_ := set $annotations "traefik.ingress.kubernetes.io/service.serverstransport" (printf "%s-%s-transport@kubernetescrd" .Release.Namespace (include "rustfs.fullname" .)) }}
 {{- end }}
 {{- $tls := .Values.tls | default dict -}}
 {{- if and ($tls.enabled | default false) (eq .Values.ingress.className "traefik") -}}
@@ -413,6 +410,48 @@ Render RUSTFS_SERVER_DOMAINS
 {{- join "," $domains -}}
 {{- end -}}
 
+{{/* Probe a data listener using the configured server CA and client identity. */}}
+{{- define "rustfs.tlsHealthCommand" -}}
+{{- $root := .root -}}
+{{- $tls := $root.Values.tls | default dict -}}
+- /bin/sh
+- -ec
+- 'status=$(curl "$@") && [ "$status" = 200 ]'
+- --
+- --disable
+- --noproxy
+- "*"
+- --fail
+- --silent
+- --show-error
+- --output
+- /dev/null
+- --write-out
+- "%{http_code}"
+- --max-time
+- {{ $root.Values.readinessProbe.timeoutSeconds | default 3 | quote }}
+{{- if .retryServiceConnection }}
+- --retry
+- "3"
+- --retry-connrefused
+- --retry-max-time
+- "8"
+{{- end }}
+{{- if $root.Values.mtls.enabled }}
+- --cacert
+- /opt/tls/ca.crt
+- --cert
+- {{ .clientCert | default $root.Values.mtls.clientCertPath | quote }}
+- --key
+- {{ .clientKey | default $root.Values.mtls.clientKeyPath | quote }}
+{{- else if $tls.trustSecret }}
+- --cacert
+- /opt/tls/ca.crt
+{{- end -}}
+{{- $port := $root.Values.service.endpoint.port | default 9000 }}
+- {{ printf "https://%s:%v%s" .host $port .endpointPath | quote }}
+{{- end -}}
+
 {{/*
 Render liveness and readiness probe for http and https
 */}}
@@ -442,13 +481,7 @@ readinessProbe:
   {{- if .Values.mtls.enabled }}
   exec:
     command:
-      - curl
-      - -skf
-      - --cert
-      - {{ .Values.mtls.clientCertPath | quote }}
-      - --key
-      - {{ .Values.mtls.clientKeyPath | quote }}
-      - https://127.0.0.1:{{ .Values.service.endpoint.port | default 9000 }}/health/ready
+{{ include "rustfs.tlsHealthCommand" (dict "root" . "host" "127.0.0.1" "endpointPath" "/health/ready") | nindent 6 }}
   {{- else }}
   httpGet:
     path: /health/ready
@@ -461,4 +494,103 @@ readinessProbe:
   successThreshold: {{ .Values.readinessProbe.successThreshold | default 1 }}
   failureThreshold: {{ .Values.readinessProbe.failureThreshold | default 3 }}
 {{- end }}
+{{- end -}}
+
+{{- define "rustfs.listenAddress" -}}
+{{- if kindIs "invalid" .address -}}
+{{- printf ":%d" (int .port) -}}
+{{- else -}}
+{{- if not (hasSuffix (printf ":%d" (int .port)) .address) -}}
+{{- fail (printf "%s must use port %d or be unset" .key (int .port)) -}}
+{{- end -}}
+{{- .address -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "rustfs.validateListenerOverrides" -}}
+{{- $ports := dict "RUSTFS_ADDRESS" .Values.service.endpoint.port "RUSTFS_CONSOLE_ADDRESS" .Values.service.console.port -}}
+{{- $explicit := dict -}}
+{{- range .Values.extraEnv -}}
+  {{- if hasKey $ports .name -}}
+    {{- $key := printf "extraEnv %s" .name -}}
+    {{- if or (hasKey . "valueFrom") (not (kindIs "string" .value)) -}}
+      {{- fail (printf "%s must use a literal address" $key) -}}
+    {{- end -}}
+    {{- $_ := include "rustfs.listenAddress" (dict "address" .value "port" (get $ports .name) "key" $key) -}}
+    {{- $_ := set $explicit .name true -}}
+  {{- end -}}
+{{- end -}}
+{{- if .Values.secret.existingSecret -}}
+  {{- $secret := lookup "v1" "Secret" .Release.Namespace .Values.secret.existingSecret | default dict -}}
+  {{- $data := get $secret "data" | default dict -}}
+  {{- range $name, $port := $ports -}}
+    {{- if and (not (hasKey $explicit $name)) (hasKey $data $name) -}}
+      {{- $_ := include "rustfs.listenAddress" (dict "address" (get $data $name | b64dec) "port" $port "key" (printf "existingSecret %s" $name)) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "rustfs.proxyServicePorts" -}}
+{{- $ports := dict "endpoint" .Values.service.endpoint.port "console" .Values.service.console.port -}}
+{{- range .Values.service.extraPorts -}}
+  {{- if hasKey $ports .name -}}
+    {{- fail (printf "service.extraPorts must use unique port names, got %s" .name) -}}
+  {{- end -}}
+  {{- $_ := set $ports .name .port -}}
+{{- end -}}
+{{- toJson $ports -}}
+{{- end -}}
+
+{{- define "rustfs.ingressHosts" -}}
+{{- $hosts := list -}}
+{{- if .Values.ingress.enabled -}}
+{{- $published := eq (toString .Values.service.console.publishViaProxy) "true" -}}
+{{- $ports := include "rustfs.proxyServicePorts" . | fromJson -}}
+{{- range $host := .Values.ingress.hosts -}}
+  {{- $paths := list -}}
+  {{- range .paths -}}
+    {{- /* Legacy paths without a servicePort selected the console. Keep them private. */ -}}
+    {{- if or $published (and .servicePort (ne .servicePort "console")) -}}
+      {{- $name := required "Set ingress path servicePort explicitly before publishing management routes" .servicePort -}}
+      {{- $port := get $ports $name -}}
+      {{- if not $port -}}
+        {{- fail (printf "Ingress route for %s refers to unknown service port %s" $host.host $name) -}}
+      {{- end -}}
+      {{- if and (eq $name "console") (not $host.host) -}}
+        {{- fail "Management ingress routes require a host" -}}
+      {{- end -}}
+      {{- $paths = append $paths (dict "path" .path "pathType" .pathType "servicePort" $name "port" $port) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if $paths -}}
+    {{- $hosts = append $hosts (dict "host" .host "paths" $paths) -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $hosts -}}
+{{- end -}}
+
+{{- define "rustfs.managementServiceName" -}}
+{{- $name := include "rustfs.fullname" . -}}
+{{- if gt (len $name) 52 -}}
+  {{- printf "%s-%s-management" (trimSuffix "-" (trunc 43 $name)) (trunc 8 (sha256sum $name)) -}}
+{{- else -}}
+  {{- printf "%s-management" $name -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "rustfs.managementServiceAnnotations" -}}
+{{- $annotations := deepCopy (.Values.service.console.annotations | default dict) -}}
+{{- if and (eq (toString .Values.service.console.publishViaProxy) "true") (eq .Values.ingress.className "traefik") -}}
+  {{- if .Values.mtls.enabled -}}
+    {{- $_ := set $annotations "traefik.ingress.kubernetes.io/service.serversscheme" "https" -}}
+    {{- $_ := set $annotations "traefik.ingress.kubernetes.io/service.serverstransport" (printf "%s-%s-transport@kubernetescrd" .Release.Namespace (include "rustfs.managementServiceName" .)) -}}
+  {{- else if .Values.tls.enabled -}}
+    {{- $_ := set $annotations "traefik.ingress.kubernetes.io/service.serversscheme" "https" -}}
+  {{- end -}}
+{{- end -}}
+{{- if $annotations -}}
+  {{- toYaml $annotations -}}
+{{- end -}}
 {{- end -}}

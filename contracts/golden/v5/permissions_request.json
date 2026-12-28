@@ -1,0 +1,12 @@
+{
+  "checks": [
+    {
+      "action": "admin:ServerInfo",
+      "id": "info"
+    },
+    {
+      "action": "admin:Heal",
+      "id": "heal"
+    }
+  ]
+}

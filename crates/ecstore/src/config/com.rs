@@ -425,7 +425,18 @@ fn audit_target_descriptors() -> [TargetConfigDescriptor; 9] {
     ]
 }
 
-#[instrument(level = "trace", skip(api))]
+// STS identity and mapping filenames contain the temporary access key.
+fn config_trace_file(file: &str) -> &str {
+    if file.starts_with("config/iam/sts/") {
+        "config/iam/sts/[redacted]"
+    } else if file.starts_with("config/iam/policydb/sts-users/") {
+        "config/iam/policydb/sts-users/[redacted]"
+    } else {
+        file
+    }
+}
+
+#[instrument(level = "trace", skip(api, file), fields(file = %config_trace_file(file)))]
 pub async fn read_config<S>(api: Arc<S>, file: &str) -> Result<Vec<u8>>
 where
     S: ObjectIO<
@@ -643,7 +654,7 @@ where
     Ok((data, rd.object_info))
 }
 
-#[instrument(skip(api, data))]
+#[instrument(skip(api, file, data), fields(file = %config_trace_file(file)))]
 pub async fn save_config<S>(api: Arc<S>, file: &str, data: Vec<u8>) -> Result<()>
 where
     S: ObjectIO<
@@ -732,7 +743,7 @@ where
     }
 }
 
-#[instrument(skip(api))]
+#[instrument(skip(api, file), fields(file = %config_trace_file(file)))]
 pub async fn delete_config<S>(api: Arc<S>, file: &str) -> Result<()>
 where
     S: ObjectOperations<
@@ -1019,6 +1030,9 @@ fn apply_external_oidc_map(cfg: &mut Config, root: &Map<String, Value>) -> bool 
 }
 
 fn parse_target_scalar_value(key: &str, value: &Value) -> Option<String> {
+    if key == COMMENT_KEY {
+        return value.as_str().map(str::to_owned);
+    }
     match value {
         Value::String(v) => Some(v.trim().to_string()),
         Value::Bool(v) if key == ENABLE_KEY || key == rustfs_config::WEBHOOK_SKIP_TLS_VERIFY => Some(if *v {
@@ -1153,7 +1167,7 @@ fn decode_target_instance_object(instance: &Map<String, Value>, valid_keys: &[&s
     let mut kvs = KVS::new();
 
     for (key, value) in instance {
-        if !valid_keys.contains(&key.as_str()) || key == COMMENT_KEY {
+        if !valid_keys.contains(&key.as_str()) {
             continue;
         }
 
@@ -1162,6 +1176,10 @@ fn decode_target_instance_object(instance: &Map<String, Value>, valid_keys: &[&s
         }
     }
 
+    // A legacy note alone must not create a target inheriting enabled defaults.
+    if matches!(kvs.0.as_slice(), [field] if field.key == COMMENT_KEY) {
+        return KVS::new();
+    }
     kvs
 }
 
@@ -1803,10 +1821,6 @@ fn build_target_instance_diff_object(kvs: &KVS, baseline: &KVS, valid_keys: &[&s
     let mut instance = Map::new();
 
     for key in valid_keys {
-        if *key == COMMENT_KEY {
-            continue;
-        }
-
         let baseline_value = baseline.lookup(key).unwrap_or_default();
         let effective_value = kvs.lookup(key).unwrap_or_else(|| baseline_value.clone());
 
@@ -1814,7 +1828,7 @@ fn build_target_instance_diff_object(kvs: &KVS, baseline: &KVS, valid_keys: &[&s
             continue;
         }
 
-        if effective_value.trim().is_empty() && baseline_value.trim().is_empty() {
+        if *key != COMMENT_KEY && effective_value.trim().is_empty() && baseline_value.trim().is_empty() {
             continue;
         }
 
@@ -1825,6 +1839,13 @@ fn build_target_instance_diff_object(kvs: &KVS, baseline: &KVS, valid_keys: &[&s
         instance.insert((*key).to_string(), encode_target_scalar_value(key, &effective_value));
     }
 
+    // Retain an explicit switch when only the note differs from the defaults.
+    if instance.len() == 1
+        && instance.contains_key(COMMENT_KEY)
+        && let Some(enabled) = kvs.lookup(ENABLE_KEY).or_else(|| baseline.lookup(ENABLE_KEY))
+    {
+        instance.insert(ENABLE_KEY.to_owned(), encode_target_scalar_value(ENABLE_KEY, &enabled));
+    }
     instance
 }
 
@@ -2745,8 +2766,37 @@ where
             PutObjectReader = PutObjReader,
         >,
 {
+    Ok(read_optional_server_config_with_generation(api)
+        .await?
+        .map(|read| read.config))
+}
+
+/// Persisted configuration and the generation observed in the same read.
+#[derive(Debug)]
+pub struct PersistedServerConfig {
+    pub config: Config,
+    pub generation: Option<Uuid>,
+}
+
+/// Read the config and its object generation together without initializing a missing config.
+/// An existing object without a usable generation is distinct from an absent object.
+pub async fn read_optional_server_config_with_generation<S>(api: Arc<S>) -> Result<Option<PersistedServerConfig>>
+where
+    S: ObjectIO<
+            Error = Error,
+            RangeSpec = HTTPRangeSpec,
+            HeaderMap = HeaderMap,
+            ObjectOptions = ObjectOptions,
+            ObjectInfo = ObjectInfo,
+            GetObjectReader = GetObjectReader,
+            PutObjectReader = PutObjReader,
+        >,
+{
     match read_config_with_metadata_inner(api, &server_config_path(), &ObjectOptions::default(), true, None).await {
-        Ok((raw, _)) => Ok(Some(decode_persisted_server_config(&raw)?.merge())),
+        Ok((raw, info)) => Ok(Some(PersistedServerConfig {
+            config: decode_persisted_server_config(&raw)?.merge(),
+            generation: info.data_dir.filter(|id| !id.is_nil()),
+        })),
         Err(Error::ConfigNotFound) => Ok(None),
         Err(error) => Err(error),
     }
@@ -2786,6 +2836,85 @@ impl ServerConfigSnapshot {
     pub fn generation(&self) -> Option<Uuid> {
         self.generation
     }
+
+    /// Prepare a change to the console's display mode without rendering any
+    /// other section through the server configuration compatibility codec.
+    ///
+    /// # Errors
+    /// Rejects unknown modes, ambiguous legacy settings, lost locks, or a
+    /// legacy encrypted document that cannot be rewritten in its original form.
+    pub fn prepare_storage_unit_mode(&self, mode: &str) -> Result<StorageUnitModePatch<'_>> {
+        self.ensure_lock_held()?;
+        if self.raw != self.seed {
+            return Err(Error::other("storage units cannot rewrite an encrypted server configuration"));
+        }
+        let data = patch_storage_unit_mode(self.seed.as_deref(), mode)?;
+        Ok(StorageUnitModePatch { snapshot: self, data })
+    }
+}
+
+/// Validated configuration bytes bound to their original transaction.
+pub struct StorageUnitModePatch<'a> {
+    snapshot: &'a ServerConfigSnapshot,
+    data: Vec<u8>,
+}
+
+impl StorageUnitModePatch<'_> {
+    /// Persist the validated mode under the same conditional write as v3.
+    ///
+    /// # Errors
+    /// Returns storage failures, including lost locks and concurrent writes.
+    pub async fn save<S>(self, api: Arc<S>) -> Result<ServerConfigSaveResult>
+    where
+        S: ObjectIO<
+                Error = Error,
+                RangeSpec = HTTPRangeSpec,
+                HeaderMap = HeaderMap,
+                ObjectOptions = ObjectOptions,
+                ObjectInfo = ObjectInfo,
+                GetObjectReader = GetObjectReader,
+                PutObjectReader = PutObjReader,
+            >,
+    {
+        save_server_config_snapshot_bytes(api, self.data, self.snapshot).await
+    }
+}
+
+fn patch_storage_unit_mode(seed: Option<&[u8]>, mode: &str) -> Result<Vec<u8>> {
+    use rustfs_config::{CONSOLE_STORAGE_UNITS_MODE as KEY, CONSOLE_STORAGE_UNITS_SUB_SYS as SECTION};
+    if !matches!(mode, "binary" | "decimal") {
+        return Err(Error::other("invalid storage unit mode"));
+    }
+    let mut root = match seed {
+        Some(bytes) => serde_json::from_slice::<Map<String, Value>>(bytes)?,
+        None => Map::from_iter([("version".to_owned(), Value::String("33".to_owned()))]),
+    };
+    let section = root
+        .entry(SECTION)
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| Error::other("invalid storage unit section"))?;
+    if seed.is_some_and(|bytes| Config::unmarshal(bytes).is_ok()) {
+        // The older KVS document must stay in KVS form. Converting just one
+        // section to object form would make the other sections unreadable.
+        let entries = section
+            .entry(DEFAULT_DELIMITER)
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(|| Error::other("invalid storage unit target"))?;
+        let mut matches = entries.iter_mut().filter(|entry| entry["key"] == KEY);
+        if let Some(entry) = matches.next() {
+            if matches.next().is_some() {
+                return Err(Error::other("ambiguous storage unit mode"));
+            }
+            entry["value"] = Value::String(mode.to_owned());
+        } else {
+            entries.push(serde_json::json!({"key":KEY,"value":mode}));
+        }
+    } else {
+        section.insert(KEY.to_owned(), Value::String(mode.to_owned()));
+    }
+    Ok(serde_json::to_vec(&root)?)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2894,7 +3023,6 @@ where
         > + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
 {
     snapshot.ensure_lock_held()?;
-    let config_file = server_config_path();
     if let Some(seed) = snapshot.seed.as_deref()
         && is_standard_object_server_config(seed)
         && configs_semantically_equal(&snapshot.config, cfg)
@@ -2907,6 +3035,27 @@ where
     }
 
     let data = encode_server_config_blob(cfg, snapshot.seed.as_deref())?;
+    save_server_config_snapshot_bytes(api, data, snapshot).await
+}
+
+async fn save_server_config_snapshot_bytes<S>(
+    api: Arc<S>,
+    data: Vec<u8>,
+    snapshot: &ServerConfigSnapshot,
+) -> Result<ServerConfigSaveResult>
+where
+    S: ObjectIO<
+            Error = Error,
+            RangeSpec = HTTPRangeSpec,
+            HeaderMap = HeaderMap,
+            ObjectOptions = ObjectOptions,
+            ObjectInfo = ObjectInfo,
+            GetObjectReader = GetObjectReader,
+            PutObjectReader = PutObjReader,
+        >,
+{
+    snapshot.ensure_lock_held()?;
+    let config_file = server_config_path();
     if snapshot.raw.as_deref().is_some_and(|current| current == data.as_slice()) {
         debug!("server config bytes unchanged after encode, skip write");
         return Ok(ServerConfigSaveResult {
@@ -2933,17 +3082,13 @@ where
     };
 
     snapshot.ensure_lock_held()?;
-    let object_info = save_config_with_opts_and_metadata(
-        api,
-        &config_file,
-        data,
-        &ObjectOptions {
-            max_parity: true,
-            http_preconditions: Some(http_preconditions),
-            ..Default::default()
-        },
-    )
-    .await?;
+    let mut options = ObjectOptions {
+        max_parity: true,
+        http_preconditions: Some(http_preconditions),
+        ..Default::default()
+    };
+    options.add_namespace_lock_guard(&snapshot._guard);
+    let object_info = save_config_with_opts_and_metadata(api, &config_file, data, &options).await?;
     Ok(ServerConfigSaveResult {
         persisted: true,
         generation: object_info.data_dir.filter(|generation| !generation.is_nil()),
@@ -3095,6 +3240,21 @@ mod tests {
         MYSQL_MAX_OPEN_CONNECTIONS, MYSQL_QUEUE_DIR, MYSQL_TABLE, SCANNER_CYCLE, SCANNER_IDLE_MODE, SCANNER_KEYS, SCANNER_SPEED,
         SCANNER_SUB_SYS, SCANNER_WALKERS_PER_DISK,
     };
+
+    #[test]
+    fn config_trace_file_hides_sts_identity_and_mapping_names_only() {
+        for (file, expected) in [
+            ("config/iam/sts/session-id/identity.json", "config/iam/sts/[redacted]"),
+            (
+                "config/iam/policydb/sts-users/session-id.json",
+                "config/iam/policydb/sts-users/[redacted]",
+            ),
+            ("config/iam/policydb/groups/operators.json", "config/iam/policydb/groups/operators.json"),
+            ("config/config.json", "config/config.json"),
+        ] {
+            assert_eq!(super::config_trace_file(file), expected);
+        }
+    }
 
     #[test]
     fn vector_maintenance_config_roundtrips_without_losing_account() {
@@ -3702,6 +3862,7 @@ mod tests {
                 restore_ongoing: false,
                 restore_expires: None,
                 user_tags: Arc::new(String::new()),
+                explicit_tag_clear: false,
                 parts: Arc::new(Vec::new()),
                 is_latest: true,
                 content_type: Some("application/json".to_string()),
@@ -4571,6 +4732,58 @@ mod tests {
     }
 
     #[test]
+    fn target_comments_roundtrip_and_clear_without_changing_delivery_settings() {
+        let seed = br#"{
+          "version":"33",
+          "notify":{"webhook":{"primary":{"enable":true,"endpoint":"https://example.test/hook","auth_token":"sample"}}},
+          "audit":{"webhook":{"primary":{"enable":true,"endpoint":"https://example.test/hook","auth_token":"sample","comment":""}}}
+        }"#;
+        let initial = decode_server_config_blob(seed).unwrap();
+        for subsystem in [NOTIFY_WEBHOOK_SUB_SYS, AUDIT_WEBHOOK_SUB_SYS] {
+            let mut changed = initial.clone();
+            changed
+                .0
+                .get_mut(subsystem)
+                .unwrap()
+                .get_mut("primary")
+                .unwrap()
+                .insert(rustfs_config::COMMENT_KEY.into(), "  routing update  ".into());
+            assert!(!configs_semantically_equal(&initial, &changed));
+            let encoded = encode_server_config_blob(&changed, Some(seed)).unwrap();
+            let mut restored = decode_server_config_blob(&encoded).unwrap();
+            assert!(configs_semantically_equal(&changed, &restored));
+            let instance = restored.0.get_mut(subsystem).unwrap().get_mut("primary").unwrap();
+            assert_eq!(instance.get(rustfs_config::COMMENT_KEY), "  routing update  ");
+            assert_eq!(instance.get(rustfs_config::WEBHOOK_ENDPOINT), "https://example.test/hook");
+            assert_eq!(instance.get(rustfs_config::WEBHOOK_AUTH_TOKEN), "sample");
+            instance.insert(rustfs_config::COMMENT_KEY.into(), String::new());
+            let cleared = encode_server_config_blob(&restored, Some(&encoded)).unwrap();
+            assert!(configs_semantically_equal(&initial, &decode_server_config_blob(&cleared).unwrap()));
+        }
+    }
+
+    #[test]
+    fn target_comments_cannot_materialize_an_instance_from_enabled_defaults() {
+        let seed = br#"{
+          "version":"33",
+          "notify":{"webhook":{
+            "default":{"enable":true,"endpoint":"https://example.test/hook"},
+            "ignored":{"comment":"legacy note"},
+            "primary":{"enable":true,"comment":"explicit instance"}
+          }}
+        }"#;
+        let initial = decode_server_config_blob(seed).unwrap();
+        let encoded = encode_server_config_blob(&initial, Some(seed)).unwrap();
+        let restored = decode_server_config_blob(&encoded).unwrap();
+        for cfg in [&initial, &restored] {
+            assert!(cfg.get_value(NOTIFY_WEBHOOK_SUB_SYS, "ignored").is_none());
+            let primary = cfg.get_value(NOTIFY_WEBHOOK_SUB_SYS, "primary").unwrap();
+            assert_eq!(primary.get(ENABLE_KEY), EnableState::On.to_string());
+            assert_eq!(primary.get(rustfs_config::COMMENT_KEY), "explicit instance");
+        }
+    }
+
+    #[test]
     fn target_kvs_update_preserves_unknown_entries_and_attributes() {
         let seed = br#"{
           "version":"33",
@@ -4578,21 +4791,31 @@ mod tests {
           "notify":{"webhook":{"primary":[
             {"key":"enable","value":"on","hidden_if_empty":false},
             {"key":"endpoint","value":"https://notify.example/old","future_attribute":"keep-endpoint"},
+            {"key":"comment","value":"old","future_attribute":"keep-note"},
             {"key":"future_control","value":"keep","future_attribute":"keep-control"}
           ]}}
         }"#;
         let mut cfg = decode_server_config_blob(seed).expect("target KVS seed should decode");
-        cfg.0
+        let target = cfg
+            .0
             .get_mut(NOTIFY_WEBHOOK_SUB_SYS)
             .and_then(|targets| targets.get_mut("primary"))
-            .expect("primary webhook target should exist")
-            .insert(rustfs_config::WEBHOOK_ENDPOINT.to_string(), "https://notify.example/new".to_string());
+            .expect("primary webhook target should exist");
+        assert_eq!(target.get(rustfs_config::COMMENT_KEY), "old");
+        target.insert(rustfs_config::COMMENT_KEY.to_string(), " new note ".to_string());
+        target.insert(rustfs_config::WEBHOOK_ENDPOINT.to_string(), "https://notify.example/new".to_string());
 
         let encoded = encode_server_config_blob(&cfg, Some(seed)).expect("target KVS update should encode");
         let value: Value = serde_json::from_slice(&encoded).expect("encoded config should be valid json");
         let entries = value["notify"]["webhook"]["primary"]
             .as_array()
             .expect("target KVS shape should be preserved");
+        let note = entries
+            .iter()
+            .find(|entry| entry["key"] == rustfs_config::COMMENT_KEY)
+            .unwrap();
+        assert_eq!(note["value"], " new note ");
+        assert_eq!(note["future_attribute"], "keep-note");
         let endpoint = entries
             .iter()
             .find(|entry| entry["key"].as_str() == Some(rustfs_config::WEBHOOK_ENDPOINT))
@@ -5881,6 +6104,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn console_storage_units_patch_preserves_aliases_unknown_sections_and_conditional_generation() {
+        use serde_json::json;
+        let original = json!({
+            "version":"33",
+            "scanner":{"default":{"cycle":"61","extra":"preferred"},"_":{"cycle":"59","extra":"alternate"}},
+            "storage_class":{"standard":"EC:4", "rrs":"EC:2"},
+            "unknown":{"opaque":[1,true,null]},
+            "console_storage_units":{"mode":"binary","extension":true}
+        });
+        let seed = serde_json::to_vec(&original).expect("encode seed");
+        let store = Arc::new(RecoveryMockStore::new(RecoveryReadState::Blob(seed), None));
+        let snapshot = read_server_config_snapshot(store.clone()).await.expect("read settings");
+        let prepared = snapshot.prepare_storage_unit_mode("decimal").expect("prepare narrow patch");
+        let saved = prepared.save(store.clone()).await.expect("commit narrow patch");
+        assert!(saved.persisted());
+        assert_eq!(saved.generation(), Some(uuid::Uuid::from_u128(2)));
+        assert_eq!(
+            store
+                .last_put_preconditions
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .if_match_value(),
+            Some("config-1")
+        );
+        let mut expected = original;
+        expected["console_storage_units"]["mode"] = json!("decimal");
+        {
+            let state = store.state.lock().expect("read storage");
+            let RecoveryReadState::Blob(bytes) = &*state else { panic!("expected persisted config") };
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(bytes).expect("decode saved document"),
+                expected
+            );
+        }
+        let stale = snapshot.prepare_storage_unit_mode("decimal").expect("prepare stale patch");
+        assert!(matches!(stale.save(store.clone()).await, Err(Error::PreconditionFailed)));
+        assert_eq!(store.write_calls.load(Ordering::SeqCst), 1);
+        drop(snapshot);
+        let observed = read_server_config_snapshot(store).await.expect("read committed generation");
+        assert_eq!(observed.generation(), saved.generation());
+    }
+
+    #[tokio::test]
+    async fn console_storage_units_patch_initializes_conditionally_and_keeps_legacy_kvs() {
+        let store = Arc::new(RecoveryMockStore::new(RecoveryReadState::Missing, None));
+        let snapshot = read_server_config_snapshot(store.clone()).await.expect("read absence");
+        assert!(!snapshot.object_exists());
+        snapshot
+            .prepare_storage_unit_mode("decimal")
+            .expect("valid setting")
+            .save(store.clone())
+            .await
+            .expect("first save");
+        assert_eq!(
+            store
+                .last_put_preconditions
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .if_none_match_value(),
+            Some("*")
+        );
+        let stale = snapshot.prepare_storage_unit_mode("binary").expect("stale copy");
+        assert!(matches!(stale.save(store.clone()).await, Err(Error::PreconditionFailed)));
+        drop(snapshot);
+        let reloaded = read_server_config_snapshot(store).await.expect("reload setting");
+        assert_eq!(
+            reloaded
+                .config
+                .get_value(rustfs_config::CONSOLE_STORAGE_UNITS_SUB_SYS, DEFAULT_DELIMITER)
+                .expect("storage units")
+                .get(rustfs_config::CONSOLE_STORAGE_UNITS_MODE),
+            "decimal"
+        );
+
+        let input = br#"{"scanner":{"_":[{"key":"cycle","value":"61"}]},"console_storage_units":{"_":[{"key":"mode","value":"binary","future":true}]}}"#;
+        let patched = super::patch_storage_unit_mode(Some(input), "decimal").expect("preserve legacy layout");
+        let mut expected: serde_json::Value = serde_json::from_slice(input).expect("decode KVS");
+        expected["console_storage_units"]["_"][0]["value"] = serde_json::json!("decimal");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&patched).expect("decode patched KVS"),
+            expected
+        );
+        let config = Config::unmarshal(&patched).expect("old KVS reader");
+        assert_eq!(
+            config
+                .get_value(SCANNER_SUB_SYS, DEFAULT_DELIMITER)
+                .expect("scanner")
+                .get(SCANNER_CYCLE),
+            "61"
+        );
+        let duplicate = br#"{"console_storage_units":{"_":[{"key":"mode","value":"binary"},{"key":"mode","value":"decimal"}]}}"#;
+        assert!(super::patch_storage_unit_mode(Some(duplicate), "decimal").is_err());
+        assert!(super::patch_storage_unit_mode(None, "bogus").is_err());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn console_storage_units_patch_never_downgrades_an_encrypted_config() {
+        let store = Arc::new(RecoveryMockStore::new(
+            RecoveryReadState::Blob(encrypted_current_server_config_blob()),
+            None,
+        ));
+        let decrypt_fn: crate::bucket::migration::LegacyBlobDecryptFn =
+            Arc::new(|data: &[u8]| rustfs_crypto::decrypt_data(b"root-secret-key", data).ok());
+        let _hook = ServerConfigDecryptHookGuard::replace(decrypt_fn);
+        let snapshot = read_server_config_snapshot(store.clone())
+            .await
+            .expect("read encrypted configuration");
+        assert!(snapshot.prepare_storage_unit_mode("decimal").is_err());
+        assert_eq!(store.write_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn console_storage_units_snapshot_persists_and_preserves_other_settings() {
         let baseline =
             encode_server_config_blob(&config_with_scanner_cycle("61"), None).expect("baseline scanner config should encode");
@@ -5921,6 +6261,19 @@ mod tests {
                 .expect("scanner config preserved")
                 .get(SCANNER_CYCLE),
             "61"
+        );
+        let read = super::read_optional_server_config_with_generation(store.clone())
+            .await
+            .expect("read without acquiring the transaction lock")
+            .expect("saved config exists");
+        assert_eq!(read.generation, reloaded.generation());
+        assert!(read.generation.is_some());
+        assert_eq!(
+            read.config
+                .get_value(rustfs_config::CONSOLE_STORAGE_UNITS_SUB_SYS, DEFAULT_DELIMITER)
+                .expect("preference")
+                .get(rustfs_config::CONSOLE_STORAGE_UNITS_MODE),
+            "decimal"
         );
         assert!(
             !save_server_config_snapshot(store, &reloaded.config, &reloaded)

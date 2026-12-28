@@ -92,15 +92,20 @@ pub(crate) fn store_update_check_result(result: UpdateCheckResult) {
 
 /// Return the current cached version check snapshot.
 pub(crate) fn current_version_check_snapshot() -> VersionCheckSnapshot {
+    current_version_check_snapshot_with_time().0
+}
+
+/// Read the running version and its last successful check under the same cache lock.
+pub(crate) fn current_version_check_snapshot_with_time() -> (VersionCheckSnapshot, Option<jiff::Timestamp>) {
     let guard = update_check_cache().read().unwrap_or_else(|poisoned| poisoned.into_inner());
     version_check_snapshot_from_result(guard.as_ref(), &get_current_version())
 }
 
-pub(crate) fn version_check_snapshot_from_result(
+fn version_check_snapshot_from_result(
     result: Option<&UpdateCheckResult>,
     fallback_current_version: &str,
-) -> VersionCheckSnapshot {
-    match result {
+) -> (VersionCheckSnapshot, Option<jiff::Timestamp>) {
+    let snapshot = match result {
         Some(res) => VersionCheckSnapshot {
             current_version: normalize_display_version(&res.current_version),
             latest_version: res
@@ -115,7 +120,8 @@ pub(crate) fn version_check_snapshot_from_result(
             latest_version: None,
             update_available: false,
         },
-    }
+    };
+    (snapshot, result.map(|res| res.check_time.timestamp()))
 }
 
 /// Version checker
@@ -405,7 +411,8 @@ mod tests {
 
     #[test]
     fn test_version_check_snapshot_without_cached_result() {
-        let snapshot = version_check_snapshot_from_result(None, "refs/tags/1.0.6");
+        let (snapshot, checked_at) = version_check_snapshot_from_result(None, "refs/tags/1.0.6");
+        assert_eq!(checked_at, None);
         assert_eq!(
             snapshot,
             VersionCheckSnapshot {
@@ -415,7 +422,7 @@ mod tests {
             }
         );
 
-        let commit_snapshot = version_check_snapshot_from_result(None, "@a1b2c3d");
+        let (commit_snapshot, _) = version_check_snapshot_from_result(None, "@a1b2c3d");
         assert_eq!(commit_snapshot.current_version, "@a1b2c3d");
         assert_eq!(commit_snapshot.latest_version, None);
         assert!(!commit_snapshot.update_available);
@@ -435,7 +442,8 @@ mod tests {
             check_time: jiff::ZonedDateTime::now(),
         };
 
-        let snapshot = version_check_snapshot_from_result(Some(&update_result), "fallback");
+        let (snapshot, checked_at) = version_check_snapshot_from_result(Some(&update_result), "fallback");
+        assert_eq!(checked_at, Some(update_result.check_time.timestamp()));
         assert_eq!(
             snapshot,
             VersionCheckSnapshot {
@@ -457,7 +465,8 @@ mod tests {
             check_time: jiff::ZonedDateTime::now(),
         };
 
-        let latest_snapshot = version_check_snapshot_from_result(Some(&up_to_date), "fallback");
+        let (latest_snapshot, checked_at) = version_check_snapshot_from_result(Some(&up_to_date), "fallback");
+        assert_eq!(checked_at, Some(up_to_date.check_time.timestamp()));
         assert_eq!(
             latest_snapshot,
             VersionCheckSnapshot {

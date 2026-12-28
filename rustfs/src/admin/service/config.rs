@@ -586,6 +586,20 @@ async fn apply_audit_dynamic_config(config: &ServerConfig) -> S3Result<()> {
     }
 }
 
+fn record_applied_config(context: Option<&AppContext>, config: &ServerConfig, subsystem: &str) {
+    let Some(instance) = context.and_then(|app| app.object_store().weak_instance_ctx().upgrade()) else {
+        return;
+    };
+    // These workers reload the entire family together. In particular a
+    // scanner control change applies the persisted heal controls too.
+    match subsystem {
+        SCANNER_SUB_SYS | HEAL_SUB_SYS => instance.record_applied_config(config, &[SCANNER_SUB_SYS, HEAL_SUB_SYS]),
+        name if AUDIT_SUB_SYSTEMS.contains(&name) => instance.record_applied_config(config, AUDIT_SUB_SYSTEMS),
+        name if NOTIFY_SUB_SYSTEMS.contains(&name) => instance.record_applied_config(config, NOTIFY_SUB_SYSTEMS),
+        name => instance.record_applied_config(config, &[name]),
+    }
+}
+
 pub fn apply_dynamic_config_for_subsystem_for_context<'a>(
     context: Option<&'a AppContext>,
     config: &'a ServerConfig,
@@ -618,6 +632,7 @@ pub fn apply_dynamic_config_for_subsystem_for_context<'a>(
             _ => return Ok(false),
         }
 
+        record_applied_config(context, config, sub_system);
         Ok(true)
     }
     .boxed()
@@ -688,6 +703,7 @@ async fn reload_dynamic_config_runtime_state_under_reload_lock_for_context(
 
         if publication_sub_system == STORAGE_CLASS_SUB_SYS {
             prepared.publish_storage_class_for_context(publication_context.as_ref())?;
+            record_applied_config(publication_context.as_ref(), &config, STORAGE_CLASS_SUB_SYS);
             return Ok::<Option<ServerConfig>, S3Error>(None);
         }
         if NOTIFY_SUB_SYSTEMS.contains(&publication_sub_system.as_str()) {
@@ -802,6 +818,7 @@ where
                     .is_none_or(|sub_system| sub_system == STORAGE_CLASS_SUB_SYS)
                 {
                     prepared.publish_storage_class_for_context(publication_context.as_ref())?;
+                    record_applied_config(publication_context.as_ref(), &config, STORAGE_CLASS_SUB_SYS);
                 }
                 publish_server_config_for_context(publication_context.as_ref(), config.clone());
                 Ok(config)

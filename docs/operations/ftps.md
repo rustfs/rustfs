@@ -26,6 +26,12 @@ initiation is in flight. Before completion, received parts do not replace an exi
 A lost or failed completion response may have an ambiguous outcome; clients
 should verify the destination before retrying.
 
+## Directory listings
+
+FTP and FTPS `LIST` and `NLST` return direct children of a bucket or directory. Each page requires authorization. The server skips `.` and `..` entries and fails the entire listing if a page request fails or a continuation token is missing, empty or repeated on a truncated page.
+
+The server buffers the listing before transfer. A request can return up to 10,000 entries and read up to 1,000 S3 pages. More than 16 consecutive truncated pages without a visible child also fail the request. If a directory exceeds these limits, use S3 ListObjectsV2 to retrieve its contents in pages.
+
 ## Rename
 
 `RNFR`/`RNTO` copies an individual object to the destination and then deletes the source. The rename requires `s3:GetObject` on the source, `s3:PutObject` on the destination, and `s3:DeleteObject` on the source; all three are authorized before the copy starts. Directory renames and sources larger than the 5 GiB single-`CopyObject` limit are refused.

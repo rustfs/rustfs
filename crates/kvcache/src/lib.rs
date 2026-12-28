@@ -19,7 +19,8 @@
 //! file written by a single writer and sealed with a footer that lists its
 //! entries; the in-memory index is rebuilt from footers (and a scan of open
 //! segments) at startup, so there is no metadata store and no write-ahead
-//! log. Values are checksummed with CRC32C and a mismatch is a miss.
+//! log. A CRC32C mismatch is a miss for normal cache reads. Explicit
+//! verification reports the error and leaves the index untouched.
 //!
 //! This crate is synchronous and free of the object layer and the async
 //! runtime; the engine in the server drives it. See
@@ -37,4 +38,6 @@ pub use capacity::{CapacityPolicy, DiskUsage, FsStats, StatvfsFs, Watermarks};
 pub use error::{KvError, KvResult};
 pub use format::{EntryMeta, MAX_KEY_LEN, entry_footprint};
 pub use segment::{ScannedSegment, SegmentFile, SegmentId, SegmentWriter, WriterOptions, scan_segment, segment_file_name};
-pub use store::{EntryInfo, EvictionReport, KvStore, ListItem, PutOutcome, RecoveryReport, SegmentStat, StoreOptions, Value};
+pub use store::{
+    DeleteSelection, EntryInfo, EvictionReport, KvStore, ListItem, PutOutcome, RecoveryReport, SegmentStat, StoreOptions, Value,
+};

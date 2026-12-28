@@ -20,12 +20,14 @@ services:
     environment:
       - RUSTFS_VOLUMES=http://node{0...3}:9000/data/rustfs{0...3}
       - RUSTFS_ADDRESS=0.0.0.0:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
       - RUSTFS_CONSOLE_ENABLE=true
       - RUSTFS_ACCESS_KEY=${RUSTFS_ACCESS_KEY:-rustfsadmin-local}
       - RUSTFS_SECRET_KEY=${RUSTFS_SECRET_KEY:-rustfssecret-local}
     platform: linux/amd64
     ports:
-      - "9000:9000" # Map port 9001 of the host to port 9000 of the container
+      - "9000:9000"
+      - "127.0.0.1:${RUSTFS_NODE0_MANAGEMENT_PORT:-19000}:9001"
     volumes:
       - ../../target/x86_64-unknown-linux-gnu/release/rustfs:/app/rustfs
     command: "/app/rustfs"
@@ -37,12 +39,14 @@ services:
     environment:
       - RUSTFS_VOLUMES=http://node{0...3}:9000/data/rustfs{0...3}
       - RUSTFS_ADDRESS=0.0.0.0:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
       - RUSTFS_CONSOLE_ENABLE=true
       - RUSTFS_ACCESS_KEY=${RUSTFS_ACCESS_KEY:-rustfsadmin-local}
       - RUSTFS_SECRET_KEY=${RUSTFS_SECRET_KEY:-rustfssecret-local}
     platform: linux/amd64
     ports:
-      - "9001:9000" # Map port 9002 of the host to port 9000 of the container
+      - "9001:9000"
+      - "127.0.0.1:${RUSTFS_NODE1_MANAGEMENT_PORT:-19001}:9001"
     volumes:
       - ../../target/x86_64-unknown-linux-gnu/release/rustfs:/app/rustfs
     command: "/app/rustfs"
@@ -54,12 +58,14 @@ services:
     environment:
       - RUSTFS_VOLUMES=http://node{0...3}:9000/data/rustfs{0...3}
       - RUSTFS_ADDRESS=0.0.0.0:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
       - RUSTFS_CONSOLE_ENABLE=true
       - RUSTFS_ACCESS_KEY=${RUSTFS_ACCESS_KEY:-rustfsadmin-local}
       - RUSTFS_SECRET_KEY=${RUSTFS_SECRET_KEY:-rustfssecret-local}
     platform: linux/amd64
     ports:
-      - "9002:9000" # Map port 9003 of the host to port 9000 of the container
+      - "9002:9000"
+      - "127.0.0.1:${RUSTFS_NODE2_MANAGEMENT_PORT:-19002}:9001"
     volumes:
       - ../../target/x86_64-unknown-linux-gnu/release/rustfs:/app/rustfs
     command: "/app/rustfs"
@@ -71,12 +77,14 @@ services:
     environment:
       - RUSTFS_VOLUMES=http://node{0...3}:9000/data/rustfs{0...3}
       - RUSTFS_ADDRESS=0.0.0.0:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
       - RUSTFS_CONSOLE_ENABLE=true
       - RUSTFS_ACCESS_KEY=${RUSTFS_ACCESS_KEY:-rustfsadmin-local}
       - RUSTFS_SECRET_KEY=${RUSTFS_SECRET_KEY:-rustfssecret-local}
     platform: linux/amd64
     ports:
-      - "9003:9000" # Map port 9004 of the host to port 9000 of the container
+      - "9003:9000"
+      - "127.0.0.1:${RUSTFS_NODE3_MANAGEMENT_PORT:-19003}:9001"
     volumes:
       - ../../target/x86_64-unknown-linux-gnu/release/rustfs:/app/rustfs
     command: "/app/rustfs"
