@@ -34,7 +34,6 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
-use uuid::Uuid;
 
 /// Background walks skip the total timeout, so the per-read stall budget is what
 /// catches a drive that stops answering. Keep it generous: a heal walk is not
@@ -144,10 +143,12 @@ impl HealWalkCollector {
         })
     }
 
+    /// An unreadable whole-index entry has no exact version selector; keep it
+    /// unversioned instead of posing as the nil version slot.
     fn corrupt_version(name: &str) -> HealWalkVersion {
         HealWalkVersion {
             name: name.to_string(),
-            version_id: Some(Uuid::nil().to_string()),
+            version_id: None,
             mod_time_unix_nanos: None,
             lifecycle_object_info: None,
             is_delete_marker: false,
@@ -225,6 +226,7 @@ impl HealWalkCollector {
     fn ingest_merged(&self, entries: &MetaCacheEntries) {
         let mut name = String::new();
         let mut corrupt_name = None;
+        let mut decode_error = None;
         let mut seen = HashSet::new();
         let mut versions = Vec::new();
 
@@ -242,6 +244,9 @@ impl HealWalkCollector {
                         corrupt_name = Some(entry.name.clone());
                     }
                     debug!(entry = %entry.name, error = ?err, "heal disk-walk merged skipped entry with unreadable versions");
+                    if decode_error.is_none() {
+                        decode_error = Some(err);
+                    }
                     continue;
                 }
             };
@@ -266,6 +271,12 @@ impl HealWalkCollector {
         }
 
         if versions.is_empty() {
+            if let Some(err) = decode_error
+                && !self.emit_corrupt_entries
+            {
+                self.record_decode_error(err);
+                return;
+            }
             let Some(unreadable_name) = corrupt_name else {
                 return;
             };
@@ -444,7 +455,7 @@ impl SetDisks {
             batch_objects,
             version_budget: version_budget.max(1),
             include_lifecycle_object_info,
-            emit_corrupt_entries,
+            emit_corrupt_entries: emit_corrupt_entries && self.set_drive_count == 1,
             objects: Mutex::new(Vec::new()),
             decode_error: Mutex::new(None),
             version_total: AtomicUsize::new(0),
@@ -931,6 +942,61 @@ mod tests {
             .await
             .expect_err("semantic metadata corruption must fail the heal disk walk");
 
+        assert_eq!(error, DiskError::FileCorrupt);
+    }
+
+    #[tokio::test]
+    async fn heal_walk_single_drive_emits_unreadable_entry_without_selector_for_explicit_remove() {
+        let bucket = "bucket";
+        let object = "corrupt-object";
+        let (temp_dirs, disks, set_disks) = hermetic_set_disks_isolated(1).await;
+        disks[0].make_volume(bucket).await.expect("test bucket should be created");
+        let object_dir = temp_dirs[0].path().join(bucket).join(object);
+        tokio::fs::create_dir_all(&object_dir)
+            .await
+            .expect("test object directory should be created");
+        tokio::fs::write(
+            object_dir.join(crate::disk::STORAGE_FORMAT_FILE),
+            crc_valid_semantically_corrupt_entry(object).metadata,
+        )
+        .await
+        .expect("corrupt test metadata should be written");
+
+        let page = set_disks
+            .heal_walk_versions_page(bucket, "", None, 2, 2, false, true)
+            .await
+            .expect("explicit-remove walk should surface the unreadable whole-index entry");
+        assert_eq!(page.0.len(), 1, "one corrupt object should be surfaced");
+        assert_eq!(page.0[0].name, object);
+        assert_eq!(
+            page.0[0].version_id, None,
+            "whole-index corruption must not masquerade as the nil version slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn heal_walk_multi_drive_does_not_emit_unreadable_entry_for_explicit_remove() {
+        let bucket = "bucket";
+        let object = "corrupt-object";
+        let (temp_dirs, disks, set_disks) = hermetic_set_disks_isolated(2).await;
+        for (index, disk) in disks.iter().enumerate() {
+            disk.make_volume(bucket).await.expect("test bucket should be created");
+            let object_dir = temp_dirs[index].path().join(bucket).join(object);
+            tokio::fs::create_dir_all(&object_dir)
+                .await
+                .expect("test object directory should be created");
+            tokio::fs::write(
+                object_dir.join(crate::disk::STORAGE_FORMAT_FILE),
+                crc_valid_semantically_corrupt_entry(object).metadata,
+            )
+            .await
+            .expect("corrupt test metadata should be written");
+        }
+
+        let error = set_disks
+            .heal_walk_versions_page(bucket, "", None, 2, 2, false, true)
+            .await
+            .expect_err("multi-drive explicit remove must not emit unreadable entries as nil/absent versions");
         assert_eq!(error, DiskError::FileCorrupt);
     }
 

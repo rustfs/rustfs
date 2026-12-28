@@ -14550,6 +14550,68 @@ mod dangling_read_tests {
     }
 
     #[tokio::test]
+    async fn issue_10820_explicit_heal_remove_preserves_healthy_version_in_crc_valid_multi_version_index() {
+        use rustfs_filemeta::FileMeta;
+        use rustfs_heal_contracts::heal_channel::HealOpts;
+
+        let bucket = "preserve-healthy-version-in-corrupt-index";
+        let key = "multi/version.bin";
+        let (dirs, set) = dangling_test_set_with(bucket, 1, 0).await;
+        let old = put(&set, bucket, key, b"healthy-older-version", true).await;
+        let latest = put(&set, bucket, key, b"corrupt-latest-version", true).await;
+        let path = object_dir(&dirs, 0, bucket, key).join(STORAGE_FORMAT_FILE);
+        let raw = tokio::fs::read(&path).await.unwrap();
+        let mut meta = FileMeta::load(&raw).expect("fixture xl.meta should decode");
+        let latest_id = latest.version_id.expect("versioned PUT must return a UUID");
+        let latest_index = meta
+            .versions
+            .iter()
+            .position(|version| version.header.version_id == Some(latest_id))
+            .expect("latest version header should exist");
+        assert!(meta.versions.len() >= 2, "fixture needs a healthy sibling version");
+        meta.versions[latest_index].meta = vec![0xff, 0x00];
+        let damaged = meta.marshal_msg().expect("CRC-valid corrupt-version wrapper should marshal");
+        assert!(FileMeta::load(&damaged).is_ok(), "container envelope must remain CRC-valid");
+        tokio::fs::write(&path, &damaged).await.unwrap();
+
+        let mut absence = None;
+        let outcome = set
+            .heal_object_with_absence(
+                bucket,
+                key,
+                "",
+                &HealOpts {
+                    remove: true,
+                    ..Default::default()
+                },
+                &mut absence,
+                crate::set_disk::AbsenceProofRequest {
+                    retirement: None,
+                    allow_unversioned: false,
+                },
+            )
+            .await;
+        assert!(
+            matches!(&outcome, Ok((_, Some(_))) | Err(_)),
+            "healthy sibling version must prevent whole-index discard: {outcome:?}"
+        );
+        assert_eq!(
+            tokio::fs::read(&path).await.unwrap(),
+            damaged,
+            "CRC-valid index with a healthy version must not be deleted"
+        );
+        let preserved = FileMeta::load(&damaged).expect("preserved index should still decode");
+        let old_id = old.version_id.expect("versioned PUT must return a UUID");
+        assert!(
+            preserved
+                .versions
+                .iter()
+                .any(|version| { version.header.version_id == Some(old_id) && version.into_fileinfo(bucket, key, true).is_ok() }),
+            "healthy older version must remain present and decodable"
+        );
+    }
+
+    #[tokio::test]
     async fn versioned_put_decisive_absence_survives_two_stalled_drives() {
         use crate::set_disk::rename_fanout_barrier::{PHASE_READ_VERSION, arm};
 
