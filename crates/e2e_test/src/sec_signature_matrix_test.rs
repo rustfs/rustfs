@@ -1138,7 +1138,7 @@ async fn sec_signature_matrix_sigv4_presigned() -> TestResult {
     .await?;
     assert_gateway_hardening_delta(&pair, scheme, "duplicate_authorization", &leg, &gw, (200, None), (400, "InvalidRequest"));
 
-    // (7) wrong_service_scope: `ec2` / `kms` refused with 501 NotImplemented (#2684 GW-SIG items 1-2)
+    // (7) 1.0.5 returned NotImplemented. The gateway rejects the non-S3 scope in the presigned query.
     for bad_service in ["ec2", "kms"] {
         let (leg, gw) = send_pair(&pair, |env| {
             let mut p = SigV4Params::get_probe(env);
@@ -1146,14 +1146,14 @@ async fn sec_signature_matrix_sigv4_presigned() -> TestResult {
             p.build_presigned(300, false, true)
         })
         .await?;
-        assert_dual_stack_rejection(
+        assert_gateway_hardening_delta(
+            &pair,
             scheme,
             &format!("wrong_service_scope_{bad_service}"),
-            pair.legacy_label,
             &leg,
             &gw,
-            &[501],
-            Some(&["NotImplemented"]),
+            (501, Some("NotImplemented")),
+            (400, "AuthorizationQueryParametersError"),
         );
     }
 
