@@ -428,7 +428,7 @@ pub(crate) async fn publish_embedded_startup_ready(
     iam_bootstrap: IamBootstrapDisposition,
     readiness: &GlobalReadiness,
 ) -> Result<()> {
-    rustfs_scanner::runtime_config::record_scanner_env_managed_config();
+    record_startup_scanner_observation(false);
     publish_ready_for_iam_bootstrap(iam_bootstrap, readiness, None).await?;
     startup_runtime_sources::publish_init_time_now().await;
     Ok(())

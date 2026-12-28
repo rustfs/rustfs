@@ -95,9 +95,10 @@ pub struct BucketScanProgress {
     /// Oldest scanner cycle among the contributing sources.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub scanner_cycle: u64,
-    /// Newest scanner cycle among the contributing sources, used to tell live work from deferred prior-cycle checkpoints.
+    /// Newest scanner cycle among active (`Scanning | Enumerating`) sources only,
+    /// used to tell live work from completed sources and deferred prior-cycle checkpoints.
     #[serde(default, skip_serializing)]
-    pub scanner_cycle_max: u64,
+    pub active_scanner_cycle_max: Option<u64>,
     /// The dominant incomplete stage, or `unknown` when no writer reported one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocker: Option<String>,
@@ -182,14 +183,15 @@ pub fn aggregate_bucket_scan_progress(
         .values()
         .map(|sample| (sample.scanner_epoch, sample.scanner_cycle))
         .min()?;
-    let scanner_cycle_max = selected.values().map(|sample| sample.scanner_cycle).max()?;
-    let observed_active = selected
+    let active_scanner_cycle_max = selected
         .values()
-        .any(|sample| matches!(sample.stage, BucketScanStage::Scanning | BucketScanStage::Enumerating));
+        .filter(|sample| matches!(sample.stage, BucketScanStage::Scanning | BucketScanStage::Enumerating))
+        .map(|sample| sample.scanner_cycle)
+        .max();
     Some(BucketScanProgress {
         stage: if complete {
             BucketScanStage::Completed
-        } else if selected.len() < expected.len() && !observed_active {
+        } else if selected.len() < expected.len() {
             BucketScanStage::AwaitingSources
         } else if objects.is_some() {
             BucketScanStage::Scanning
@@ -205,7 +207,7 @@ pub fn aggregate_bucket_scan_progress(
         converged: complete,
         scanner_epoch,
         scanner_cycle,
-        scanner_cycle_max,
+        active_scanner_cycle_max,
         blocker,
     })
 }
@@ -240,30 +242,45 @@ mod tests {
         let progress = aggregate_bucket_scan_progress([one.clone(), one], &[(0, 0), (0, 1)]).expect("partial progress");
         assert_eq!(progress.objects, Some(7));
         assert_eq!(progress.size, Some(77));
-        assert_eq!(progress.stage, BucketScanStage::Scanning);
+        assert_eq!(progress.stage, BucketScanStage::AwaitingSources);
         assert_eq!(progress.sources_observed, 1);
-        assert_eq!(progress.scanner_cycle_max, 4);
+        assert_eq!(progress.active_scanner_cycle_max, Some(4));
     }
 
     #[test]
-    fn partial_sources_report_observed_stage_instead_of_awaiting_sources() {
+    fn partial_sources_await_missing_sources_while_recording_active_cycles() {
         let scanning = sample(0);
         let active = aggregate_bucket_scan_progress([scanning], &[(0, 0), (0, 1)]).expect("partial active");
-        assert_eq!(active.stage, BucketScanStage::Scanning);
+        assert_eq!(active.stage, BucketScanStage::AwaitingSources);
         assert_eq!(active.sources_observed, 1);
-        assert_eq!(active.scanner_cycle_max, 4);
+        assert_eq!(active.active_scanner_cycle_max, Some(4));
 
         let mut enumerating = sample(0);
         enumerating.stage = BucketScanStage::Enumerating;
         enumerating.objects = None;
         enumerating.size = None;
         let enumerating = aggregate_bucket_scan_progress([enumerating], &[(0, 0), (0, 1)]).expect("partial enumerating");
-        assert_eq!(enumerating.stage, BucketScanStage::Enumerating);
+        assert_eq!(enumerating.stage, BucketScanStage::AwaitingSources);
+        assert_eq!(enumerating.active_scanner_cycle_max, Some(4));
 
         let mut completed = sample(0);
         completed.stage = BucketScanStage::Completed;
         let waiting = aggregate_bucket_scan_progress([completed], &[(0, 0), (0, 1)]).expect("completed source only");
         assert_eq!(waiting.stage, BucketScanStage::AwaitingSources);
+        assert_eq!(waiting.active_scanner_cycle_max, None);
+    }
+
+    #[test]
+    fn active_cycle_max_excludes_completed_sources() {
+        let mut deferred = sample(0);
+        deferred.scanner_cycle = 6;
+        let mut completed = sample(1);
+        completed.stage = BucketScanStage::Completed;
+        completed.scanner_cycle = 7;
+        let mixed = aggregate_bucket_scan_progress([deferred, completed], &[(0, 0), (0, 1)]).expect("mixed sources");
+        assert_eq!(mixed.stage, BucketScanStage::Scanning);
+        assert_eq!((mixed.scanner_epoch, mixed.scanner_cycle), (3, 6));
+        assert_eq!(mixed.active_scanner_cycle_max, Some(6));
     }
 
     #[test]
@@ -315,7 +332,8 @@ mod tests {
             .expect("current set")
         };
         let active = aggregate(window);
-        assert_eq!((active.stage, active.objects), (BucketScanStage::Scanning, Some(7)));
+        assert_eq!((active.stage, active.objects), (BucketScanStage::AwaitingSources, Some(7)));
+        assert_eq!(active.active_scanner_cycle_max, Some(4));
         let resumed = aggregate(BucketScanWindow {
             resumed_after_ms: Some(800),
             ..window
@@ -332,7 +350,7 @@ mod tests {
         let current = sample(1);
         let mixed = aggregate_bucket_scan_progress([old, current], &[(0, 0), (0, 1)]).expect("mixed progress");
         assert_eq!((mixed.scanner_epoch, mixed.scanner_cycle), (3, 3));
-        assert_eq!(mixed.scanner_cycle_max, 4);
+        assert_eq!(mixed.active_scanner_cycle_max, Some(4));
         assert_eq!(mixed.stage, BucketScanStage::Scanning);
     }
 
@@ -383,6 +401,7 @@ mod tests {
         assert!(!decoded.converged);
         assert_eq!(decoded.blocker, None);
         assert_eq!((decoded.scanner_epoch, decoded.scanner_cycle), (0, 0));
+        assert_eq!(decoded.active_scanner_cycle_max, None);
     }
 
     #[test]

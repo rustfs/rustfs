@@ -405,7 +405,7 @@ impl ScannerProgressScope {
             .as_ref()
             .is_some_and(|checkpoint| !checkpoint.resume_after.is_empty());
         let scanning = summary.state == cluster_scanner::State::Scanning;
-        let partial_idle = summary.state == cluster_scanner::State::Idle && (unfinished || resume_active);
+        let partial_idle = summary.state == cluster_scanner::State::Idle && unfinished;
         let unknown = summary.state == cluster_scanner::State::Unknown;
         let generation = if scanning {
             summary.current.as_ref().map(|current| (current.epoch, current.cycle))
@@ -455,14 +455,13 @@ impl ScannerProgressScope {
     }
 
     fn matches_active(&self, sample: &BucketScanProgress) -> bool {
-        // A completed resume sweep can still carry prior-cycle deferred
-        // checkpoints. Only a contributing source from the current cycle
-        // proves live work, including when clock-skewed sets lower the
-        // aggregate's oldest cycle.
+        // Only a Scanning/Enumerating source from the current cycle proves live
+        // work. Completed sources never contribute, including on AwaitingSources
+        // samples, and clock-skewed sets cannot hide a live active source.
         self.matches(sample)
             && self
                 .window
-                .is_some_and(|window| sample.scanner_cycle == window.cycle || sample.scanner_cycle_max >= window.cycle)
+                .is_some_and(|window| sample.active_scanner_cycle_max.is_some_and(|cycle| cycle >= window.cycle))
     }
 
     fn certified_objects(&self, usage: &DataUsageInfo, bucket: &str) -> Option<u64> {
@@ -549,7 +548,6 @@ fn scanner_bucket_progress(
             if let Some(sample) = sample.filter(|sample| scope.matches(sample)) {
                 match sample.stage {
                     BucketScanStage::Completed => completed += 1,
-                    BucketScanStage::AwaitingSources => {}
                     _ if scope.matches_active(sample) => active += 1,
                     _ => {}
                 }
@@ -2461,6 +2459,16 @@ mod tests {
         let buckets =
             scanner_bucket_progress(&names, &progress, &HashSet::new(), scanning_scope(9, 7), &DataUsageInfo::default());
         assert_eq!((buckets.total, buckets.completed, buckets.active, buckets.remaining), (2, 0, 1, 1));
+
+        let mut active_waiting = bucket_progress(BucketScanStage::AwaitingSources, None);
+        active_waiting.active_scanner_cycle_max = Some(7);
+        let progress = HashMap::from([
+            ("waiting".to_owned(), active_waiting),
+            ("working".to_owned(), bucket_progress(BucketScanStage::Scanning, Some(4))),
+        ]);
+        let buckets =
+            scanner_bucket_progress(&names, &progress, &HashSet::new(), scanning_scope(9, 7), &DataUsageInfo::default());
+        assert_eq!((buckets.total, buckets.completed, buckets.active, buckets.remaining), (2, 0, 2, 0));
     }
 
     #[test]
@@ -2561,7 +2569,7 @@ mod tests {
                     converged: false,
                     scanner_epoch: 9,
                     scanner_cycle: 7,
-                    scanner_cycle_max: 7,
+                    active_scanner_cycle_max: Some(7),
                     blocker: None,
                 },
             ),
@@ -2578,7 +2586,7 @@ mod tests {
                     converged: true,
                     scanner_epoch: 9,
                     scanner_cycle: 7,
-                    scanner_cycle_max: 7,
+                    active_scanner_cycle_max: None,
                     blocker: None,
                 },
             ),
@@ -2613,7 +2621,7 @@ mod tests {
                     converged: true,
                     scanner_epoch: 9,
                     scanner_cycle: 6,
-                    scanner_cycle_max: 6,
+                    active_scanner_cycle_max: None,
                     blocker: None,
                 },
             ),
@@ -2630,7 +2638,7 @@ mod tests {
                     converged: true,
                     scanner_epoch: 9,
                     scanner_cycle: 7,
-                    scanner_cycle_max: 7,
+                    active_scanner_cycle_max: None,
                     blocker: None,
                 },
             ),
@@ -2647,7 +2655,7 @@ mod tests {
                     converged: false,
                     scanner_epoch: 9,
                     scanner_cycle: 7,
-                    scanner_cycle_max: 7,
+                    active_scanner_cycle_max: Some(7),
                     blocker: None,
                 },
             ),
@@ -2764,7 +2772,7 @@ mod tests {
         let names = vec!["deferred".to_owned()];
         let mut deferred = bucket_progress(BucketScanStage::Scanning, Some(14));
         deferred.scanner_cycle = 6;
-        deferred.scanner_cycle_max = 6;
+        deferred.active_scanner_cycle_max = Some(6);
         deferred.updated_at = 12_000;
         let progress = HashMap::from([("deferred".to_owned(), deferred)]);
         let buckets = scanner_bucket_progress(&names, &progress, &HashSet::new(), scope, &DataUsageInfo::default());
@@ -2772,6 +2780,59 @@ mod tests {
             (buckets.total, buckets.completed, buckets.active, buckets.remaining),
             (1, 0, 0, 1),
             "a deferred prior-cycle checkpoint is pending, not live activity"
+        );
+    }
+
+    #[test]
+    fn scanner_progress_completed_current_source_does_not_make_deferred_checkpoint_active() {
+        use rustfs_data_usage::{BUCKET_SCAN_PROGRESS_VERSION, BucketScanProgressSource, aggregate_bucket_scan_progress};
+
+        let scope = ScannerProgressScope {
+            scanning: true,
+            partial_idle: false,
+            unknown: false,
+            resumed_sweep: true,
+            window: Some(BucketScanWindow {
+                epoch: 9,
+                cycle: 7,
+                resumed_after_ms: Some(10_000),
+            }),
+        };
+        let source = |set_index, stage, scanner_cycle| BucketScanProgressSource {
+            version: BUCKET_SCAN_PROGRESS_VERSION,
+            bucket: "bucket".to_owned(),
+            bucket_incarnation: "identity".to_owned(),
+            pool_index: 0,
+            set_index,
+            set_layout: [1; 32],
+            publication_epoch: 0,
+            movement_generation: Some(0),
+            scanner_epoch: 9,
+            scanner_cycle,
+            updated_at: 12_000,
+            stage,
+            objects: Some(7),
+            size: Some(77),
+            blocker: None,
+        };
+        let mixed = aggregate_bucket_scan_progress(
+            [
+                source(0, BucketScanStage::Scanning, 6),
+                source(1, BucketScanStage::Completed, 7),
+            ],
+            &[(0, 0), (0, 1)],
+        )
+        .expect("mixed resumed sweep progress");
+        assert_eq!(mixed.stage, BucketScanStage::Scanning);
+        assert_eq!(mixed.scanner_cycle, 6);
+        assert_eq!(mixed.active_scanner_cycle_max, Some(6));
+        let names = vec!["mixed".to_owned()];
+        let progress = HashMap::from([("mixed".to_owned(), mixed)]);
+        let buckets = scanner_bucket_progress(&names, &progress, &HashSet::new(), scope, &DataUsageInfo::default());
+        assert_eq!(
+            (buckets.total, buckets.completed, buckets.active, buckets.remaining),
+            (1, 0, 0, 1),
+            "a completed source in the current cycle must not promote a deferred prior-cycle checkpoint to active"
         );
     }
 
@@ -2846,7 +2907,7 @@ mod tests {
                     converged: true,
                     scanner_epoch: 9,
                     scanner_cycle: 7,
-                    scanner_cycle_max: 7,
+                    active_scanner_cycle_max: None,
                     blocker: None,
                 },
             ),
@@ -2863,7 +2924,7 @@ mod tests {
                     converged: true,
                     scanner_epoch: 8,
                     scanner_cycle: 6,
-                    scanner_cycle_max: 6,
+                    active_scanner_cycle_max: None,
                     blocker: None,
                 },
             ),
@@ -2888,6 +2949,32 @@ mod tests {
         assert_eq!(response.objects.estimated_remaining, Some(60));
         let buckets = response.buckets.expect("buckets");
         assert_eq!((buckets.completed, buckets.remaining), (1, 2));
+    }
+
+    #[test]
+    fn scanner_progress_idle_checkpoint_without_unfinished_attempt_is_not_partial() {
+        let mut idle = progress_summary(cluster_scanner::State::Idle, None, jiff::Timestamp::constant(1_700_000_100, 0));
+        idle.last_attempt = Some(cluster_scanner::LastAttempt {
+            epoch: 9,
+            cycle: 7,
+            result: "success".to_owned(),
+            partial_reason: None,
+            duration_seconds: 1.0,
+        });
+        idle.checkpoint = Some(rustfs_madmin::metrics::ScannerCheckpointSample {
+            resume_after: "bucket/prefix".to_owned(),
+            reason: "runtime".to_owned(),
+            last_event: "saved".to_owned(),
+            ..Default::default()
+        });
+        let scope = ScannerProgressScope::from_summary(&idle);
+        assert!(!scope.partial_idle);
+        assert!(scope.window.is_none());
+        let names = vec!["done".to_owned()];
+        let progress = HashMap::from([("done".to_owned(), bucket_progress(BucketScanStage::Completed, Some(40)))]);
+        let buckets = scanner_bucket_progress(&names, &progress, &HashSet::new(), scope, &DataUsageInfo::default());
+        assert_eq!((buckets.completed, buckets.active, buckets.remaining), (1, 0, 0));
+        assert_eq!(scanned_scanner_objects(&names, &progress, scope, &DataUsageInfo::default()), Some(40));
     }
 
     #[test]
@@ -2983,7 +3070,7 @@ mod tests {
             converged: stage == BucketScanStage::Completed,
             scanner_epoch: 9,
             scanner_cycle: 7,
-            scanner_cycle_max: 7,
+            active_scanner_cycle_max: matches!(stage, BucketScanStage::Scanning | BucketScanStage::Enumerating).then_some(7),
             blocker: None,
         }
     }
