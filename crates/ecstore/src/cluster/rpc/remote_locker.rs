@@ -5049,13 +5049,18 @@ mod tests {
             }),
             Some(vec![0]),
         );
-        timeout(Duration::from_secs(2), async {
+        // A bound, non-listening socket can silently drop SYNs. Drive the actual
+        // connect timeout in virtual time without spending the breaker backoff.
+        tokio::time::pause();
+        let probe_timeout = crate::disk::disk_store::get_drive_active_check_timeout();
+        timeout(probe_timeout + Duration::from_secs(2), async {
             while !peer.is_faulty_for_test() {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
         .expect("active peer monitor must observe the partition");
+        tokio::time::resume();
         assert!(lock.admit_lock_request("lock").is_none(), "an outage cannot open the probe slot");
         assert!(!probes.has_changed().expect("drive recovery watch is live"));
 
