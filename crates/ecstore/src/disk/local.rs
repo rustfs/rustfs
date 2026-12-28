@@ -16941,6 +16941,11 @@ impl LocalDisk {
             cached_tail: Option<CachedDirTail>,
             /// Child object metadata that came with this frame's prefetched listing.
             prefetched_children: Vec<PrefetchedChild>,
+            /// The last entry in this frame was a plain directory that descends
+            /// immediately. Read-ahead batches started for such entries would be
+            /// dropped by the descent before they are consumed, so later batches
+            /// in this frame read without read-ahead until an object is seen.
+            read_ahead_paused: bool,
         }
 
         // Explicit directory markers and real directories can resolve to the same logical path.
@@ -17280,6 +17285,7 @@ impl LocalDisk {
                     adaptive_batch_cap: WALK_DIR_BATCH_SIZE,
                     cached_tail,
                     prefetched_children,
+                    read_ahead_paused: false,
                 }
             } else if let Some(mut parent) = ancestors.pop() {
                 parent.prefetched_batch = suspended_batch
@@ -17303,6 +17309,7 @@ impl LocalDisk {
                     adaptive_batch_cap,
                     cached_tail,
                     prefetched_children,
+                    read_ahead_paused,
                 } = &mut frame;
 
                 if *entry_idx >= entries.len()
@@ -17541,10 +17548,10 @@ impl LocalDisk {
                                 );
                                 continue;
                             }
-                            if read_ahead_slot.is_none() && may_read_ahead {
+                            if read_ahead_slot.is_none() && may_read_ahead && !*read_ahead_paused {
                                 read_ahead_slot = ListingReadAhead::try_start(&self.listing_read_ahead);
                             }
-                            let batch_size = if read_ahead_slot.is_some() {
+                            let batch_size = if read_ahead_slot.is_some() && !*read_ahead_paused {
                                 batch_limit.min(LISTING_READ_AHEAD_BATCH_SIZE)
                             } else {
                                 batch_limit
@@ -17572,7 +17579,7 @@ impl LocalDisk {
                                     .await?,
                                 );
                             }
-                            if read_ahead_slot.is_some() {
+                            if read_ahead_slot.is_some() && !*read_ahead_paused {
                                 // Read the next entries ahead, never more than this
                                 // page can still count, as the batch itself.
                                 let mut next = read_ahead.back().map_or_else(
@@ -17650,6 +17657,7 @@ impl LocalDisk {
                 match metadata_read {
                     Ok(read) => {
                         *adaptive_batch_cap = WALK_DIR_BATCH_SIZE;
+                        *read_ahead_paused = false;
                         if is_dir_obj {
                             meta.name = meta.name.trim_end_matches(GLOBAL_DIR_SUFFIX_WITH_SLASH).to_owned();
                             meta.name.push_str(SLASH_SEPARATOR);
@@ -17743,6 +17751,15 @@ impl LocalDisk {
                         if err == Error::FileNotFound || err == Error::IsNotRegular {
                             if opts.identifier_tree_leaf.is_some() {
                                 continue;
+                            }
+                            if probed_plain_dir.is_some() {
+                                // Fused plain-directory entries descend and drop any
+                                // read-ahead for this frame. Release the disk's
+                                // read-ahead slot and use full-size batches until an
+                                // object in this frame shows read-ahead can be used.
+                                *read_ahead_paused = true;
+                                read_ahead.clear();
+                                read_ahead_slot = None;
                             }
                             // A directory marker without metadata is not a physical prefix.
                             if is_dir_obj {
