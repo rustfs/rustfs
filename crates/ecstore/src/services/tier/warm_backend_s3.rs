@@ -89,13 +89,23 @@ fn bounded_get_range(opts: &WarmBackendGetOpts) -> Result<Option<(i64, i64)>, st
 
 impl WarmBackendS3 {
     pub async fn new(conf: &TierS3, _tier: &str) -> Result<Self, std::io::Error> {
-        Self::new_with_bucket_lookup(conf, BucketLookupType::BucketLookupAuto, "s3").await
+        Self::new_with_bucket_lookup_and_policy(conf, BucketLookupType::BucketLookupAuto, "s3", None).await
     }
 
     pub(crate) async fn new_with_bucket_lookup(
         conf: &TierS3,
         bucket_lookup: BucketLookupType,
         tier_type: &str,
+    ) -> Result<Self, std::io::Error> {
+        let default_policy = OutboundPolicy::default();
+        Self::new_with_bucket_lookup_and_policy(conf, bucket_lookup, tier_type, Some(&default_policy)).await
+    }
+
+    async fn new_with_bucket_lookup_and_policy(
+        conf: &TierS3,
+        bucket_lookup: BucketLookupType,
+        tier_type: &str,
+        policy: Option<&OutboundPolicy>,
     ) -> Result<Self, std::io::Error> {
         let u = match Url::parse(&conf.endpoint) {
             Ok(u) => u,
@@ -104,9 +114,12 @@ impl WarmBackendS3 {
             }
         };
         let allow_peer_loopback = crate::bucket::remote_s3_client::url_matches_configured_cluster_peer(&u);
-        let dns_resolver = OutboundPolicy::default()
-            .resolver_for_storage_endpoint(&u, true, allow_peer_loopback)
-            .map_err(|err| std::io::Error::other(format!("tier endpoint is not allowed: {err}")))?;
+        let dns_resolver = match policy {
+            Some(policy) => policy.resolver_for_storage_endpoint(&u, true, allow_peer_loopback),
+            None => OutboundPolicy::from_env_cached()
+                .and_then(|policy| policy.resolver_for_storage_endpoint(&u, true, allow_peer_loopback)),
+        }
+        .map_err(|err| std::io::Error::other(format!("tier endpoint is not allowed: {err}")))?;
 
         let has_web_identity_token_file = !conf.aws_role_web_identity_token_file.is_empty();
         let has_role_arn = !conf.aws_role_arn.is_empty();
@@ -506,6 +519,85 @@ mod tests {
             assert_eq!(backend.client.endpoint_url.as_str().trim_end_matches('/'), endpoint);
             assert_eq!(backend.bucket, "tier-bucket");
         }
+    }
+
+    #[tokio::test]
+    async fn allowlisted_shared_origin_initializes_while_loopback_and_metadata_stay_blocked() {
+        let shared_conf = TierS3 {
+            endpoint: "http://100.64.0.40:9000".to_string(),
+            bucket: "tier-bucket".to_string(),
+            access_key: "access".to_string(),
+            secret_key: "secret".to_string(),
+            region: "us-east-1".to_string(),
+            ..Default::default()
+        };
+        let default_policy = OutboundPolicy::default();
+        assert!(
+            WarmBackendS3::new_with_bucket_lookup_and_policy(
+                &shared_conf,
+                BucketLookupType::BucketLookupAuto,
+                "s3",
+                Some(&default_policy),
+            )
+            .await
+            .is_err(),
+            "a shared literal needs an exact allowlisted origin"
+        );
+        let allowed_shared = OutboundPolicy::from_allowed_origins("http://100.64.0.40:9000").expect("allowed shared origin");
+        let backend = WarmBackendS3::new_with_bucket_lookup_and_policy(
+            &shared_conf,
+            BucketLookupType::BucketLookupAuto,
+            "s3",
+            Some(&allowed_shared),
+        )
+        .await
+        .expect("allowlisted shared S3 tier should initialize offline");
+        assert_eq!(backend.bucket, "tier-bucket");
+
+        let allowed_loopback =
+            OutboundPolicy::from_allowed_origins("https://127.0.0.1:9000").expect("allowlisted loopback origin");
+        let loopback_conf = TierS3 {
+            endpoint: "https://127.0.0.1:9000".to_string(),
+            bucket: "tier-bucket".to_string(),
+            access_key: "access".to_string(),
+            secret_key: "secret".to_string(),
+            region: "us-east-1".to_string(),
+            ..Default::default()
+        };
+        let err = match WarmBackendS3::new_with_bucket_lookup_and_policy(
+            &loopback_conf,
+            BucketLookupType::BucketLookupAuto,
+            "s3",
+            Some(&allowed_loopback),
+        )
+        .await
+        {
+            Ok(_) => panic!("tier allowlist must not override the S3 tier loopback rule"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("not allowed"), "unexpected error: {err}");
+
+        let allowed_metadata =
+            OutboundPolicy::from_allowed_origins("http://169.254.169.254:9000").expect("allowlisted metadata origin");
+        let metadata_conf = TierS3 {
+            endpoint: "http://169.254.169.254:9000".to_string(),
+            bucket: "tier-bucket".to_string(),
+            access_key: "access".to_string(),
+            secret_key: "secret".to_string(),
+            region: "us-east-1".to_string(),
+            ..Default::default()
+        };
+        assert!(
+            WarmBackendS3::new_with_bucket_lookup_and_policy(
+                &metadata_conf,
+                BucketLookupType::BucketLookupAuto,
+                "s3",
+                Some(&allowed_metadata),
+            )
+            .await
+            .is_err(),
+            "metadata literals stay forbidden even when allowlisted"
+        );
     }
 
     #[tokio::test]

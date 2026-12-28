@@ -318,9 +318,13 @@ pub(crate) enum TierEndpointPolicy {
     /// `RUSTFS_OUTBOUND_ALLOW_ORIGINS`.
     PublicOnly,
     /// Self-hosted S3-compatible tiers (MinIO, S3): public and non-metadata RFC1918/ULA
-    /// private destinations allowed; loopback, link-local, metadata, and special-use blocked.
+    /// private destinations allowed; exact origins in `RUSTFS_OUTBOUND_ALLOW_ORIGINS` may also
+    /// admit shared or reserved answers. Loopback, link-local, metadata, and special-use stay
+    /// blocked; the allowlist does not override loopback.
     AllowPrivate,
     /// RustFS tier: private destinations allowed plus debug-only env-gated loopback for tests.
+    /// Exact origins in `RUSTFS_OUTBOUND_ALLOW_ORIGINS` may also admit shared or reserved answers,
+    /// but the allowlist does not override the loopback rule.
     AllowPrivateAndDebugLoopback { allow_loopback: bool },
 }
 
@@ -330,17 +334,23 @@ impl TierEndpointPolicy {
         url: &url::Url,
         virtual_bucket: Option<&str>,
     ) -> Result<rustfs_utils::egress::OutboundDnsResolver, rustfs_utils::egress::OutboundPolicyError> {
+        self.build_resolver_with_policy(OutboundPolicy::from_env_cached()?, url, virtual_bucket)
+    }
+
+    fn build_resolver_with_policy(
+        self,
+        policy: &OutboundPolicy,
+        url: &url::Url,
+        virtual_bucket: Option<&str>,
+    ) -> Result<rustfs_utils::egress::OutboundDnsResolver, rustfs_utils::egress::OutboundPolicyError> {
         match self {
-            Self::PublicOnly => {
-                let policy = OutboundPolicy::from_env_cached()?;
-                match virtual_bucket {
-                    Some(bucket) => policy.resolver_for_virtual_bucket(url, bucket),
-                    None => policy.resolver_for(url),
-                }
-            }
-            Self::AllowPrivate => OutboundPolicy::default().resolver_for_allow_private(url),
+            Self::PublicOnly => match virtual_bucket {
+                Some(bucket) => policy.resolver_for_virtual_bucket(url, bucket),
+                None => policy.resolver_for(url),
+            },
+            Self::AllowPrivate => policy.resolver_for_storage_endpoint(url, true, false),
             Self::AllowPrivateAndDebugLoopback { allow_loopback } => {
-                OutboundPolicy::default().resolver_for_storage_endpoint(url, true, allow_loopback)
+                policy.resolver_for_storage_endpoint(url, true, allow_loopback)
             }
         }
     }
@@ -2125,6 +2135,142 @@ mod tests {
         let err = init_error(s3_compatible_params("https://127.0.0.1:9000"), "a loopback endpoint must be rejected").await;
 
         assert!(err.to_string().contains("not allowed"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn allowlisted_tier_origins_admit_shared_addresses_while_keeping_forbidden_ranges_blocked() {
+        use rustfs_utils::egress::find_outbound_dns_policy_rejection;
+
+        let url = url::Url::parse("http://cold.example.internal").expect("tier endpoint URL should parse");
+        let literal = url::Url::parse("http://100.64.0.40").expect("shared literal URL should parse");
+        let metadata_url = url::Url::parse("http://169.254.169.254").expect("metadata URL should parse");
+        let loopback_url = url::Url::parse("http://127.0.0.1:9000").expect("loopback URL should parse");
+        let localhost_url = url::Url::parse("http://localhost:9000").expect("localhost URL should parse");
+        let allowed = OutboundPolicy::from_allowed_origins("http://cold.example.internal").expect("allowed origin should parse");
+        let allowed_literal = OutboundPolicy::from_allowed_origins("http://100.64.0.40").expect("allowed literal should parse");
+        let allowed_metadata =
+            OutboundPolicy::from_allowed_origins("http://169.254.169.254").expect("metadata origin should parse");
+        let allowed_loopback =
+            OutboundPolicy::from_allowed_origins("http://127.0.0.1:9000,http://localhost:9000").expect("loopback origins");
+        let wrong_port = OutboundPolicy::from_allowed_origins("http://cold.example.internal:81").expect("wrong-port origin");
+        let wrong_host = OutboundPolicy::from_allowed_origins("http://other.example.internal").expect("wrong-host origin");
+        let shared: std::net::SocketAddr = "100.64.0.40:80".parse().expect("shared socket address should parse");
+        let loopback: std::net::SocketAddr = "127.0.0.1:80".parse().expect("loopback socket address should parse");
+        let metadata: std::net::SocketAddr = "169.254.169.254:80".parse().expect("metadata socket address should parse");
+        let metadata_v6: std::net::SocketAddr = "[fd00:ec2::254]:80"
+            .parse()
+            .expect("IPv6 metadata socket address should parse");
+        let link_local: std::net::SocketAddr = "[fe80::1]:80".parse().expect("link-local socket address should parse");
+        let unspecified: std::net::SocketAddr = "0.0.0.0:80".parse().expect("unspecified socket address should parse");
+        let default_policy = OutboundPolicy::default();
+        let policies = [
+            TierEndpointPolicy::PublicOnly,
+            TierEndpointPolicy::AllowPrivate,
+            TierEndpointPolicy::AllowPrivateAndDebugLoopback { allow_loopback: false },
+        ];
+
+        for endpoint_policy in policies {
+            let resolver = endpoint_policy
+                .build_resolver_with_policy(&allowed, &url, None)
+                .expect("allowlisted hostname should construct a resolver");
+            assert_eq!(
+                resolver
+                    .filter_resolved_addresses("cold.example.internal", vec![shared])
+                    .expect("allowlisted origin must admit shared answers"),
+                vec![shared],
+                "{endpoint_policy:?}"
+            );
+            for forbidden in [metadata, metadata_v6, link_local, unspecified] {
+                let err = resolver
+                    .filter_resolved_addresses("cold.example.internal", vec![forbidden])
+                    .expect_err("forbidden DNS answers must remain blocked");
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{endpoint_policy:?}");
+                let rejection = find_outbound_dns_policy_rejection(&err).expect("typed DNS rejection");
+                assert!(
+                    !rejection.allow_origin_can_recover(),
+                    "forbidden address must not claim an origin can recover: {endpoint_policy:?}"
+                );
+            }
+            for policy in [&default_policy, &wrong_port, &wrong_host] {
+                let resolver = endpoint_policy
+                    .build_resolver_with_policy(policy, &url, None)
+                    .expect("hostname URL shape should remain valid");
+                let err = resolver
+                    .filter_resolved_addresses("cold.example.internal", vec![shared])
+                    .expect_err("shared answers require an exact allowlisted origin");
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{endpoint_policy:?}");
+                let rejection = find_outbound_dns_policy_rejection(&err).expect("typed DNS rejection");
+                assert!(
+                    rejection.allow_origin_can_recover(),
+                    "adding the exact origin can admit shared answers: {endpoint_policy:?}"
+                );
+            }
+            assert!(
+                endpoint_policy
+                    .build_resolver_with_policy(&allowed_literal, &literal, None)
+                    .is_ok(),
+                "allowlisted shared literal must be admitted: {endpoint_policy:?}"
+            );
+            let metadata_err = endpoint_policy
+                .build_resolver_with_policy(&allowed_metadata, &metadata_url, None)
+                .expect_err("metadata literals must remain forbidden even when allowlisted");
+            assert!(
+                !metadata_err.allow_origin_can_recover(),
+                "metadata literal must not claim an origin can recover: {endpoint_policy:?}"
+            );
+        }
+
+        // Self-hosted tiers keep their own loopback rules independently of the origin allowlist.
+        for endpoint_policy in [
+            TierEndpointPolicy::AllowPrivate,
+            TierEndpointPolicy::AllowPrivateAndDebugLoopback { allow_loopback: false },
+        ] {
+            let resolver = endpoint_policy
+                .build_resolver_with_policy(&allowed_loopback, &url, None)
+                .expect("allowlisted hostname should construct a resolver");
+            let err = resolver
+                .filter_resolved_addresses("cold.example.internal", vec![loopback])
+                .expect_err("the allowlist must not override the tier loopback rule");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{endpoint_policy:?}");
+            let rejection = find_outbound_dns_policy_rejection(&err).expect("typed DNS rejection");
+            assert!(
+                !rejection.allow_origin_can_recover(),
+                "tier loopback rejection must not claim an origin can recover: {endpoint_policy:?}"
+            );
+            for blocked_url in [&loopback_url, &localhost_url] {
+                let err = endpoint_policy
+                    .build_resolver_with_policy(&allowed_loopback, blocked_url, None)
+                    .expect_err("allowlisted loopback literals stay blocked for self-hosted tiers");
+                assert!(
+                    !err.allow_origin_can_recover(),
+                    "tier loopback URL error must not claim an origin can recover: {endpoint_policy:?}"
+                );
+            }
+        }
+
+        // The RustFS debug loopback opt-in still works, without weakening forbidden ranges.
+        let debug_loopback = TierEndpointPolicy::AllowPrivateAndDebugLoopback { allow_loopback: true };
+        let resolver = debug_loopback
+            .build_resolver_with_policy(&default_policy, &url, None)
+            .expect("hostname URL shape should remain valid");
+        assert_eq!(
+            resolver
+                .filter_resolved_addresses("cold.example.internal", vec![loopback])
+                .expect("debug loopback opt-in must admit loopback answers"),
+            vec![loopback]
+        );
+        assert!(
+            resolver
+                .filter_resolved_addresses("cold.example.internal", vec![metadata])
+                .is_err(),
+            "debug loopback opt-in must not admit metadata"
+        );
+        assert!(
+            debug_loopback
+                .build_resolver_with_policy(&allowed_loopback, &loopback_url, None)
+                .is_ok(),
+            "debug loopback opt-in must admit loopback literals"
+        );
     }
 
     #[tokio::test]
