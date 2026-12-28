@@ -5262,6 +5262,8 @@ fn ghsa_3qr4_f4w8_2vvj_preserves_both_legacy_copies_without_picking_a_winner() {
         let opts = ObjectOptions {
             versioned: true,
             version_id: Some(version.to_string()),
+            // The fixture reads the original bytes from every disk immediately after PUT.
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
             ..Default::default()
         };
         let payloads = [b"old left".as_slice(), b"old right".as_slice()];
