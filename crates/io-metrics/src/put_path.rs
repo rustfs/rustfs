@@ -418,6 +418,7 @@ impl Path {
             return;
         }
         self.mark(Step::Response);
+        admission::response(&self);
         if let Ok(mut batch) = ROWS.lock()
             && batch.len() < 16384
         {
