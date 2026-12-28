@@ -187,7 +187,7 @@ jobs:
 
       - name: Verify Python tools
         run: |
-          test "$(python3 -c 'import importlib.metadata as m; print(m.version("awscurl"))')" = "0.44"
+          test "$(python3 -c 'import importlib.metadata as m; print(m.version("awscurl"))')" = "0.45"
           test "$(python3 -c 'import importlib.metadata as m; print(m.version("tox"))')" = "4.71.1"
 
       - name: Enable buildx

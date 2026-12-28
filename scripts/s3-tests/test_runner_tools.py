@@ -132,9 +132,9 @@ if [[ "$1" == -c ]]; then
     printf '3.12\n'
 elif [[ "$*" == '-m pip --version' ]]; then
     printf 'pip 25.0\n'
-elif [[ "$*" == *'tox==4.60.0'* ]]; then
+elif [[ "$*" == *'tox==4.71.1'* ]]; then
     mkdir -p "$TOOL_TEST_HOME/.local/bin"
-    printf '#!/bin/sh\nprintf "4.60.0 from user-site\\n"\n' > "$TOOL_TEST_HOME/.local/bin/tox"
+    printf '#!/bin/sh\nprintf "4.71.1 from user-site\\n"\n' > "$TOOL_TEST_HOME/.local/bin/tox"
     chmod +x "$TOOL_TEST_HOME/.local/bin/tox"
 else
     exit 99
@@ -168,13 +168,13 @@ install_python_package() {
     printf 'INSTALL %s\n' "$1"
     [[ "$TOOL_TEST_INSTALL" != fail ]] || return 1
     if [[ "$TOOL_TEST_INSTALL" != shadowed ]]; then
-        TOOL_TEST_VERSION=4.60.0
+        TOOL_TEST_VERSION=4.71.1
     fi
 }
 log_error() { printf '%s\n' "$*" >&2; }
 '''
         for version, install, expected, installs in (
-            ("4.60.0", "ok", 0, 0),
+            ("4.71.1", "ok", 0, 0),
             ("4.59.0", "ok", 0, 1),
             ("missing", "ok", 0, 1),
             ("4.59.0", "fail", 1, 1),
@@ -188,10 +188,10 @@ log_error() { printf '%s\n' "$*" >&2; }
                     text=True,
                 )
                 self.assertEqual(result.returncode, expected, result.stderr)
-                self.assertEqual(result.stdout.count("INSTALL tox==4.60.0"), installs)
+                self.assertEqual(result.stdout.count("INSTALL tox==4.71.1"), installs)
                 self.assertEqual("COLLECT" in result.stdout, expected == 0)
                 if install == "shadowed":
-                    self.assertIn("Expected tox 4.60.0", result.stderr)
+                    self.assertIn("Expected tox 4.71.1", result.stderr)
 
     def test_plugin_pins_preserve_serial_and_parallel_selection(self) -> None:
         for workers in ("0", "2"):
@@ -210,7 +210,7 @@ log_error() { printf '%s\n' "$*" >&2; }
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 dependencies = requirements.read_text().splitlines()
-                self.assertEqual(dependencies.count("tox==4.60.0"), 1)
+                self.assertEqual(dependencies.count("tox==4.71.1"), 1)
                 self.assertEqual(dependencies.count("pytest-timeout==2.4.0"), 1)
                 self.assertEqual(dependencies.count("pytest-xdist==3.8.0"), int(workers != "0"))
                 expected = "" if workers == "0" else (
