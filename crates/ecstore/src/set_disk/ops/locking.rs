@@ -649,7 +649,7 @@ impl SetDisks {
         let _ = new_disk.set_disk_id(Some(fm.erasure.this)).await;
 
         if !new_disk.is_local() {
-            let displaced = {
+            let (published, displaced) = {
                 let mut disks = self.disks.write().await;
                 let slot = &mut disks[disk_idx];
                 let unchanged = match (slot.as_ref(), previous_disk.as_ref()) {
@@ -662,19 +662,27 @@ impl SetDisks {
                 // displaced monitor; a failed or superseded probe must retain it.
                 if unchanged {
                     new_disk.enable_health_check();
-                    slot.replace(new_disk)
+                    (true, slot.replace(new_disk))
                 } else {
-                    None
+                    (false, None)
                 }
             };
+            // Filling a vacant slot publishes a drive without displacing one.
+            if published {
+                crate::runtime::directory_recovery::HINTS.signal();
+            }
             if let Some(disk) = displaced {
                 let _ = disk.close().await;
             }
             return false;
         }
 
-        self.publish_local_reconnect(disk_idx, previous_disk.as_ref(), new_disk, true)
-            .await;
+        if self
+            .publish_local_reconnect(disk_idx, previous_disk.as_ref(), new_disk, true)
+            .await
+        {
+            crate::runtime::directory_recovery::HINTS.signal();
+        }
         false
     }
 
@@ -1301,6 +1309,31 @@ mod tests {
         );
 
         drop(temp_dirs);
+    }
+
+    #[tokio::test]
+    async fn directory_recovery_wakes_after_a_formatted_slot_is_published() {
+        let format = FormatV3::new(1, 1);
+        let (_root, endpoint, _disk) = make_formatted_local_disk(0, &format).await;
+        let set = SetDisks::new(
+            "directory-recovery".to_owned(),
+            Arc::new(RwLock::new(vec![None])),
+            1,
+            0,
+            0,
+            0,
+            vec![endpoint.clone()],
+            format,
+            Vec::new(),
+        )
+        .await;
+        let mut hints = crate::runtime::directory_recovery::HINTS.subscribe();
+        set.renew_disk(&endpoint).await;
+        assert!(set.get_disks_internal().await[0].is_some());
+        assert!(matches!(
+            hints.try_recv(),
+            Ok(()) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+        ));
     }
 
     #[tokio::test]

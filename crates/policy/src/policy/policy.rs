@@ -703,6 +703,15 @@ pub mod default {
                         Statement {
                             sid: "".into(),
                             effect: Effect::Allow,
+                            actions: ActionSet(vec![Action::S3ExpressAction(crate::policy::action::S3ExpressAction::AllActions)]),
+                            not_actions: ActionSet(Default::default()),
+                            resources: ResourceSet(vec![Resource::All]),
+                            conditions: Functions::default(),
+                            ..Default::default()
+                        },
+                        Statement {
+                            sid: "".into(),
+                            effect: Effect::Allow,
                             actions: ActionSet(vec![Action::StsAction(StsAction::AssumeRoleAction)]),
                             not_actions: ActionSet(Default::default()),
                             resources: ResourceSet(Vec::new()),
@@ -1030,6 +1039,40 @@ mod test {
                 deny_only: false,
             })
             .await
+    }
+
+    #[tokio::test]
+    async fn kms_list_preflight_defers_partial_denies_only_to_the_per_key_gate() {
+        let list = KmsAction::ListKeysAction;
+        for (scope, preflight, a, b) in [
+            (r#""Resource":"arn:aws:kms:::key/b""#, true, true, false),
+            (r#""NotResource":"arn:aws:kms:::key/a""#, true, true, false),
+            (r#""Resource":"arn:aws:kms:::key/*""#, false, false, false),
+            (r#""Resource":"*""#, false, false, false),
+            (r#""Resource":"arn:aws:s3:::legacy""#, false, false, false),
+        ] {
+            let policy = Policy::parse_config(
+                format!(
+                    r#"{{
+                "Version":"2012-10-17","Statement":[
+                    {{"Effect":"Allow","Action":"kms:*","Resource":"*"}},
+                    {{"Effect":"Deny","Action":"kms:*",{scope}}}
+                ]}}"#
+                )
+                .as_bytes(),
+            )
+            .expect("valid KMS policy");
+            for (key, expected) in [("", preflight), ("a", a), ("b", b)] {
+                assert_eq!(kms_allows(&policy, "reader", list, key).await, expected, "{scope}, {key}");
+            }
+            for action in [
+                KmsAction::BackupAction,
+                KmsAction::RestoreAction,
+                KmsAction::DescribeKeyAction,
+            ] {
+                assert!(!kms_allows(&policy, "reader", action, "").await, "{scope}, {action:?}");
+            }
+        }
     }
 
     const KMS_LIFECYCLE_ACTIONS: [KmsAction; 4] = [
@@ -2841,6 +2884,54 @@ mod test {
     }
 
     #[tokio::test]
+    async fn bucket_metadata_actions_distinguish_global_and_bucket_grants() -> Result<()> {
+        use crate::policy::action::{Action, AdminAction};
+
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let groups = None;
+        for action in [
+            AdminAction::ImportBucketMetadataAction,
+            AdminAction::ExportBucketMetadataAction,
+            AdminAction::RecoverOrphanedBucketAction,
+        ] {
+            let action_name = <&str>::from(action);
+            let parse = |statements: serde_json::Value| {
+                Policy::parse_config(
+                    serde_json::json!({"Version":"2012-10-17","Statement": statements})
+                        .to_string()
+                        .as_bytes(),
+                )
+            };
+            let scoped = parse(serde_json::json!([{
+                "Effect":"Allow","Action":[action_name],"Resource":["arn:aws:s3:::allowed-bucket"]
+            }]))?;
+            let global = parse(serde_json::json!([{"Effect":"Allow","Action":[action_name]}]))?;
+            let denied = parse(serde_json::json!([
+                {"Effect":"Allow","Action":[action_name],"Resource":["*"]},
+                {"Effect":"Deny","Action":[action_name],"Resource":["arn:aws:s3:::other-bucket"]}
+            ]))?;
+            for bucket in ["allowed-bucket", "other-bucket", ""] {
+                let args = Args {
+                    account: "testuser",
+                    groups: &groups,
+                    action: Action::AdminAction(action),
+                    bucket,
+                    conditions: &conditions,
+                    is_owner: false,
+                    object: "",
+                    claims: &claims,
+                    deny_only: false,
+                };
+                assert!(global.is_allowed(&args).await);
+                assert_eq!(scoped.is_allowed(&args).await, bucket == "allowed-bucket", "{action_name} allow {bucket}");
+                assert_eq!(denied.is_allowed(&args).await, bucket != "other-bucket", "{action_name} deny {bucket}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ghsa_cq6h_bucket_scoped_admin_actions_enforce_resource_bounds() -> Result<()> {
         use crate::policy::action::{Action, AdminAction};
 
@@ -3374,7 +3465,39 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_kms_bundle_actions_require_an_unscoped_statement() -> Result<()> {
+    async fn kms_cache_clear_distinguishes_global_single_key_and_legacy_requests() -> Result<()> {
+        use crate::policy::{
+            action::{Action, KmsAction},
+            statement::KMS_ALL_KEYS_SCOPE,
+        };
+
+        let scoped = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["kms:ClearCache"],"Resource":["arn:aws:kms:::key/key-a"]}]}"#,
+        )?;
+        let global = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["kms:ClearCache"],"Resource":["*"]}]}"#,
+        )?;
+        let except = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["kms:ClearCache"],"NotResource":["arn:aws:kms:::key/key-b"]}]}"#,
+        )?;
+        let denied = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["kms:ClearCache"]},{"Effect":"Deny","Action":["kms:ClearCache"],"Resource":["arn:aws:kms:::key/key-b"]}]}"#,
+        )?;
+        let conditions = HashMap::new();
+        let claims = HashMap::new();
+        let args = |key| kms_args(Action::KmsAction(KmsAction::ClearCacheAction), key, &conditions, &claims);
+        assert!(global.is_allowed(&args(KMS_ALL_KEYS_SCOPE)).await);
+        assert!(scoped.is_allowed(&args("")).await, "legacy unscoped request");
+        for policy in [scoped, except, denied] {
+            assert!(policy.is_allowed(&args("key-a")).await);
+            assert!(!policy.is_allowed(&args("key-b")).await);
+            assert!(!policy.is_allowed(&args(KMS_ALL_KEYS_SCOPE)).await);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_kms_cluster_actions_require_an_unscoped_statement() -> Result<()> {
         use crate::policy::action::{Action, KmsAction};
 
         let scoped = Policy::parse_config(
@@ -3395,7 +3518,7 @@ mod test {
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": ["kms:Backup", "kms:Restore"]
+      "Action": ["kms:Backup", "kms:Restore", "kms:Rekey"]
     }
   ]
 }"#,
@@ -3406,7 +3529,7 @@ mod test {
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": ["kms:Backup", "kms:Restore"],
+      "Action": ["kms:Backup", "kms:Restore", "kms:Rekey"],
       "NotResource": ["arn:aws:kms:::key/protected"]
     }
   ]
@@ -3418,11 +3541,11 @@ mod test {
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": ["kms:Backup", "kms:Restore"]
+      "Action": ["kms:Backup", "kms:Restore", "kms:Rekey"]
     },
     {
       "Effect": "Deny",
-      "Action": ["kms:Backup", "kms:Restore"],
+      "Action": ["kms:Backup", "kms:Restore", "kms:Rekey"],
       "Resource": ["arn:aws:kms:::key/protected"]
     }
   ]
@@ -3431,7 +3554,7 @@ mod test {
         let conditions = HashMap::new();
         let claims = HashMap::new();
 
-        for action in [KmsAction::BackupAction, KmsAction::RestoreAction] {
+        for action in [KmsAction::BackupAction, KmsAction::RestoreAction, KmsAction::RekeyAction] {
             let args = kms_args(Action::KmsAction(action), "", &conditions, &claims);
             assert!(
                 !scoped.is_allowed(&args).await,

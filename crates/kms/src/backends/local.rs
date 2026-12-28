@@ -797,6 +797,56 @@ impl<'de> Deserialize<'de> for StoredMasterKey {
     }
 }
 
+/// Shared by the original and conditional deletion paths. Both callers
+/// hold the per-key write lock from disk read through publication.
+fn schedule_local_deletion(key: &mut MasterKeyInfo, days: u32) -> Result<ZonedDateTime> {
+    ensure_key_status_permits(&key.key_id, &key.status, StateGatedOperation::ScheduleDeletion)?;
+    // Defend callers holding a backend directly in addition to the manager's
+    // policy check. A refused window must never alter the key.
+    if !(MIN_PENDING_DELETION_WINDOW_DAYS..=MAX_PENDING_DELETION_WINDOW_DAYS).contains(&days) {
+        return Err(KmsError::invalid_parameter(format!(
+            "pending_window_in_days must be between {MIN_PENDING_DELETION_WINDOW_DAYS} and {MAX_PENDING_DELETION_WINDOW_DAYS}"
+        )));
+    }
+    let deadline = ZonedDateTime::now() + Duration::from_secs(u64::from(days) * 86400);
+    key.status = KeyStatus::PendingDeletion;
+    key.deletion_date = Some(deadline.clone());
+    Ok(deadline)
+}
+
+fn cancel_local_deletion(key: &mut MasterKeyInfo) -> Result<()> {
+    if key.status != KeyStatus::PendingDeletion {
+        return Err(KmsError::invalid_key_state(format!("Key {} is not pending deletion", key.key_id)));
+    }
+    key.status = KeyStatus::Active;
+    key.deletion_date = None;
+    Ok(())
+}
+
+fn local_key_metadata(mut key_info: MasterKeyInfo) -> KeyMetadata {
+    let deletion_date = if key_info.status == KeyStatus::PendingDeletion {
+        key_info.deletion_date.take()
+    } else {
+        None
+    };
+    KeyMetadata {
+        key_id: key_info.key_id,
+        key_state: match key_info.status {
+            KeyStatus::Active => KeyState::Enabled,
+            KeyStatus::Disabled => KeyState::Disabled,
+            KeyStatus::PendingDeletion => KeyState::PendingDeletion,
+            KeyStatus::Deleted => KeyState::Unavailable,
+        },
+        key_usage: key_info.usage,
+        description: key_info.description,
+        creation_date: key_info.created_at,
+        deletion_date,
+        origin: "KMS".to_string(),
+        key_manager: "CUSTOMER".to_string(),
+        tags: key_info.metadata,
+    }
+}
+
 impl LocalKmsClient {
     /// Create a new local KMS client
     pub async fn new(config: LocalConfig) -> Result<Self> {
@@ -1335,7 +1385,11 @@ impl LocalKmsClient {
     async fn load_master_key(&self, key_id: &str) -> Result<MasterKeyInfo> {
         let (stored_key, _key_material) = self.decode_stored_key(key_id).await?;
 
-        Ok(MasterKeyInfo {
+        Ok(Self::master_info(stored_key))
+    }
+
+    fn master_info(stored_key: StoredMasterKey) -> MasterKeyInfo {
+        MasterKeyInfo {
             key_id: stored_key.key_id,
             version: stored_key.version,
             algorithm: stored_key.algorithm,
@@ -1347,7 +1401,7 @@ impl LocalKmsClient {
             rotated_at: stored_key.rotated_at,
             created_by: stored_key.created_by,
             deletion_date: stored_key.deletion_date,
-        })
+        }
     }
 
     /// Save a master key to disk, durably replacing any existing file
@@ -1732,11 +1786,12 @@ impl LocalKmsClient {
     pub(crate) async fn list_keys(
         &self,
         request: &ListKeysRequest,
-        _context: Option<&OperationContext>,
+        access: Option<&dyn super::KeyListAccess>,
     ) -> Result<ListKeysResponse> {
         debug!("Listing keys");
 
         let key_ids = self.sorted_key_ids().await?;
+        let key_ids = super::visible_key_ids(key_ids, request, access).await?;
         let page = paginate_keys(&key_ids, request, String::as_str);
 
         // Only the page is read from disk, so the cost of a list stays bounded
@@ -1788,16 +1843,7 @@ impl LocalKmsClient {
     pub(crate) async fn enable_key(&self, key_id: &str, _context: Option<&OperationContext>) -> Result<()> {
         debug!("Enabling key: {}", key_id);
 
-        let _write_guard = self.lock_key_for_write(key_id).await;
-        let mut master_key = self.load_master_key(key_id).await?;
-        ensure_key_status_permits(key_id, &master_key.status, StateGatedOperation::Enable)?;
-        master_key.status = KeyStatus::Active;
-
-        // Preserve the existing key material. Regenerating it on a pure status change would
-        // destroy the original master key and make every DEK ever wrapped by it permanently
-        // undecryptable (silent data loss).
-        let key_material = self.get_key_material(key_id).await?;
-        self.save_master_key(&master_key, &key_material).await?;
+        self.update_key_state(key_id, None, KeyStateEdit::Enable).await?;
 
         debug!(key_id, "Local KMS key enabled");
         Ok(())
@@ -1806,44 +1852,133 @@ impl LocalKmsClient {
     pub(crate) async fn disable_key(&self, key_id: &str, _context: Option<&OperationContext>) -> Result<()> {
         debug!("Disabling key: {}", key_id);
 
-        let _write_guard = self.lock_key_for_write(key_id).await;
-        let mut master_key = self.load_master_key(key_id).await?;
-        ensure_key_status_permits(key_id, &master_key.status, StateGatedOperation::Disable)?;
-        master_key.status = KeyStatus::Disabled;
-
-        // Preserve the existing key material (see enable_key): a status change must never
-        // regenerate the master key, or every DEK wrapped by it becomes undecryptable.
-        let key_material = self.get_key_material(key_id).await?;
-        self.save_master_key(&master_key, &key_material).await?;
+        self.update_key_state(key_id, None, KeyStateEdit::Disable).await?;
 
         debug!(key_id, "Local KMS key disabled");
         Ok(())
     }
 
-    /// Read-modify-write of a key's mutable metadata under the per-key write
-    /// lock, carrying the existing key material over untouched.
-    ///
-    /// `mutate` reports whether it changed anything; an unchanged record is
-    /// never rewritten, so a repeated no-op update neither rewrites the key
-    /// file nor risks a failed commit on an unrelated call.
-    async fn update_key_metadata<F>(&self, key_id: &str, mutate: F) -> Result<()>
-    where
-        F: FnOnce(&mut MasterKeyInfo) -> Result<bool>,
-    {
+    /// Compare against the exact pending record and check live dependencies
+    /// before touching it. Legacy schedule/cancel use this same write lock.
+    pub(crate) async fn destroy_if_current(
+        &self,
+        key_id: &str,
+        expected: &[u8; 32],
+        check_references: impl Future<Output = Result<()>>,
+    ) -> Result<Option<()>> {
+        let _write_guard = self.lock_key_for_write(key_id).await;
+        let (stored, material) = self.decode_stored_key(key_id).await?;
+        let material = Zeroizing::new(material);
+        let key = Self::master_info(stored);
+        if local_key_metadata(key.clone()).revision()? != *expected {
+            return Ok(None);
+        }
+        if key.status != KeyStatus::PendingDeletion || key.deletion_date.is_none() {
+            return Err(destruction_requires_pending_deletion(key_id));
+        }
+        check_references.await?;
+        self.tombstone_and_remove(&key, Some(&material)).await?;
+        Ok(Some(()))
+    }
+
+    /// A crash after the durable tombstone must never leave a usable key.
+    /// Only legacy removal permits an already undecodable record.
+    async fn tombstone_and_remove(&self, key: &MasterKeyInfo, material: Option<&[u8]>) -> Result<()> {
+        if let Some(material) = material {
+            let mut tombstone = key.clone();
+            tombstone.status = KeyStatus::Deleted;
+            tombstone.deletion_date = Some(ZonedDateTime::now());
+            self.save_master_key(&tombstone, material).await?;
+        }
+        durable_file::remove_durably(self.master_key_path(&key.key_id)?)
+            .await
+            .map_err(|e| KmsError::internal_error(format!("Failed to delete key file: {e}")))
+    }
+
+    /// Compare and apply a state change under the same lock used by legacy
+    /// writers. A stale revision cannot even authorize an idempotent change.
+    pub(crate) async fn update_key_state(
+        &self,
+        key_id: &str,
+        expected: Option<&[u8; 32]>,
+        edit: KeyStateEdit,
+    ) -> Result<Option<KeyMetadata>> {
         let _write_guard = self.lock_key_for_write(key_id).await;
         let mut master_key = self.load_master_key(key_id).await?;
-        if !mutate(&mut master_key)? {
-            return Ok(());
+        if let Some(expected) = expected
+            && local_key_metadata(master_key.clone()).revision()? != *expected
+        {
+            return Ok(None);
         }
+        let previous = master_key.status.clone();
+        match edit {
+            KeyStateEdit::Enable => {
+                ensure_key_status_permits(key_id, &master_key.status, StateGatedOperation::Enable)?;
+                master_key.status = KeyStatus::Active;
+            }
+            KeyStateEdit::Disable => {
+                ensure_key_status_permits(key_id, &master_key.status, StateGatedOperation::Disable)?;
+                master_key.status = KeyStatus::Disabled;
+            }
+            KeyStateEdit::ScheduleDeletion(days) => {
+                schedule_local_deletion(&mut master_key, days)?;
+            }
+            KeyStateEdit::CancelDeletion => cancel_local_deletion(&mut master_key)?,
+        }
+        if previous != master_key.status || expected.is_none() {
+            // Changing status must never regenerate the master key: existing
+            // DEKs and object versions still depend on its original material.
+            let key_material = self.get_key_material(key_id).await?;
+            self.save_master_key(&master_key, &key_material).await?;
+        }
+        Ok(Some(local_key_metadata(master_key)))
+    }
 
-        // Preserve the existing key material (see enable_key): a metadata edit
-        // must never regenerate the master key, or every DEK wrapped by it
-        // becomes undecryptable.
-        let key_material = self.get_key_material(key_id).await?;
-        self.save_master_key(&master_key, &key_material).await?;
-
-        debug!(key_id, "Local KMS key metadata updated");
-        Ok(())
+    /// Legacy and conditional writes use the same lock and the same on-disk
+    /// record. A revision mismatch precedes even a no-op edit.
+    pub(crate) async fn update_key_metadata(
+        &self,
+        key_id: &str,
+        expected: Option<&[u8; 32]>,
+        edit: KeyMetadataEdit<'_>,
+    ) -> Result<Option<KeyMetadata>> {
+        match &edit {
+            KeyMetadataEdit::AddTags(tags) => ensure_tag_keys_are_mutable(tags.keys().map(String::as_str))?,
+            KeyMetadataEdit::RemoveTags(keys) => ensure_tag_keys_are_mutable(keys.iter().map(String::as_str))?,
+            KeyMetadataEdit::Description(_) => {}
+        }
+        let _write_guard = self.lock_key_for_write(key_id).await;
+        let mut master_key = self.load_master_key(key_id).await?;
+        if let Some(expected) = expected
+            && local_key_metadata(master_key.clone()).revision()? != *expected
+        {
+            return Ok(None);
+        }
+        let mut changed = false;
+        match edit {
+            KeyMetadataEdit::Description(description) => {
+                if master_key.description.as_deref() != description {
+                    master_key.description = description.map(str::to_string);
+                    changed = true;
+                }
+            }
+            KeyMetadataEdit::AddTags(tags) => {
+                for (tag_key, value) in tags {
+                    changed |= master_key.metadata.insert(tag_key.clone(), value.clone()).as_ref() != Some(value);
+                }
+            }
+            KeyMetadataEdit::RemoveTags(keys) => {
+                for tag_key in keys {
+                    changed |= master_key.metadata.remove(tag_key).is_some();
+                }
+            }
+        }
+        if changed {
+            // A metadata edit must preserve every previously wrapped data key.
+            let key_material = self.get_key_material(key_id).await?;
+            self.save_master_key(&master_key, &key_material).await?;
+        }
+        Ok(Some(local_key_metadata(master_key)))
     }
 
     /// Test-only lifecycle driver: the product path goes through [`KmsBackend`].
@@ -1959,7 +2094,7 @@ impl KmsBackend for LocalKmsBackend {
         }
 
         // Create master key with description directly
-        let _master_key = {
+        let master_key = {
             let algorithm = "AES_256";
             // Generate key material
             let key_material = generate_key_material(algorithm)?;
@@ -1968,11 +2103,11 @@ impl KmsBackend for LocalKmsBackend {
                 key_id.clone(),
                 algorithm.to_string(),
                 Some("local-kms".to_string()),
-                request.description.clone(),
+                request.description,
             );
-            // Persist the caller's tags: the response below reports them, and
-            // describe_key reads them back out of this record.
-            master_key.metadata = request.tags.clone();
+            // Describe reads the persisted usage and tags after a cache miss or restart.
+            master_key.usage = request.key_usage;
+            master_key.metadata = request.tags;
 
             // Save to disk
             self.client.save_new_master_key(&master_key, &key_material).await?;
@@ -1980,17 +2115,9 @@ impl KmsBackend for LocalKmsBackend {
             master_key
         };
 
-        let metadata = KeyMetadata {
-            key_id: key_id.clone(),
-            key_state: KeyState::Enabled,
-            key_usage: request.key_usage,
-            description: request.description,
-            creation_date: ZonedDateTime::now(),
-            deletion_date: None,
-            origin: "KMS".to_string(),
-            key_manager: "CUSTOMER".to_string(),
-            tags: request.tags,
-        };
+        // The cached create response and a subsequent disk read must describe
+        // the same key generation, including its exact creation timestamp.
+        let metadata = local_key_metadata(master_key);
 
         Ok(CreateKeyResponse {
             key_id,
@@ -2052,36 +2179,23 @@ impl KmsBackend for LocalKmsBackend {
     }
 
     async fn describe_key(&self, request: DescribeKeyRequest) -> Result<DescribeKeyResponse> {
-        let key_info = self.client.describe_key(&request.key_id, None).await?;
-        let deletion_date = if key_info.status == KeyStatus::PendingDeletion {
-            self.client.load_master_key(&request.key_id).await?.deletion_date
-        } else {
-            None
-        };
-
-        let metadata = KeyMetadata {
-            key_id: key_info.key_id,
-            key_state: match key_info.status {
-                KeyStatus::Active => KeyState::Enabled,
-                KeyStatus::Disabled => KeyState::Disabled,
-                KeyStatus::PendingDeletion => KeyState::PendingDeletion,
-                KeyStatus::Deleted => KeyState::Unavailable,
-            },
-            key_usage: key_info.usage,
-            description: key_info.description,
-            creation_date: key_info.created_at,
-            deletion_date,
-            origin: "KMS".to_string(),
-            key_manager: "CUSTOMER".to_string(),
-            tags: key_info.tags,
-        };
-
-        Ok(DescribeKeyResponse { key_metadata: metadata })
+        let key = self.client.load_master_key(&request.key_id).await?;
+        Ok(DescribeKeyResponse {
+            key_metadata: local_key_metadata(key),
+        })
     }
 
     async fn list_keys(&self, request: ListKeysRequest) -> Result<ListKeysResponse> {
         let response = self.client.list_keys(&request, None).await?;
         Ok(response)
+    }
+
+    async fn list_keys_with_access(
+        &self,
+        request: ListKeysRequest,
+        access: Option<&dyn super::KeyListAccess>,
+    ) -> Result<ListKeysResponse> {
+        self.client.list_keys(&request, access).await
     }
 
     async fn delete_key(&self, request: DeleteKeyRequest) -> Result<DeleteKeyResponse> {
@@ -2106,26 +2220,18 @@ impl KmsBackend for LocalKmsBackend {
                 return Err(destruction_requires_pending_deletion(key_id));
             }
 
-            // Tombstone first: mark the record Deleted before removing the
-            // file, so a crash between the two steps leaves a key that is
-            // already unusable and whose removal can simply be re-run.
-            match self.client.decode_stored_key(key_id).await {
-                Ok((_stored, key_material)) => {
-                    let mut tombstone = master_key.clone();
-                    tombstone.status = KeyStatus::Deleted;
-                    tombstone.deletion_date = Some(ZonedDateTime::now());
-                    self.client.save_master_key(&tombstone, &key_material).await?;
-                }
+            let material = match self.client.decode_stored_key(key_id).await {
+                Ok((_stored, key_material)) => Some(Zeroizing::new(key_material)),
                 Err(error) => {
                     // A record whose material can no longer be decoded cannot be
                     // re-encrypted into a tombstone; proceed with the removal.
                     warn!(key_id, %error, "skipping tombstone for undecodable key record");
+                    None
                 }
-            }
-            let key_path = self.client.master_key_path(key_id)?;
-            durable_file::remove_durably(key_path)
-                .await
-                .map_err(|e| KmsError::internal_error(format!("Failed to delete key file: {e}")))?;
+            };
+            self.client
+                .tombstone_and_remove(&master_key, material.as_ref().map(|value| value.as_slice()))
+                .await?;
 
             debug!(key_id, "Local KMS key deleted immediately");
 
@@ -2148,24 +2254,8 @@ impl KmsBackend for LocalKmsBackend {
                 key_metadata,
             });
         } else {
-            // Schedule for deletion (default 30 days)
-            ensure_key_status_permits(key_id, &master_key.status, StateGatedOperation::ScheduleDeletion)?;
-
-            // Defensive: KmsManager::delete_key is the enforcement point for the
-            // waiting window and rejects out-of-range requests before any
-            // backend runs. This repeats the bound for callers holding a backend
-            // handle directly (tests, maintenance tasks).
             let days = request.pending_window_in_days.unwrap_or(DEFAULT_PENDING_DELETION_WINDOW_DAYS);
-            if !(MIN_PENDING_DELETION_WINDOW_DAYS..=MAX_PENDING_DELETION_WINDOW_DAYS).contains(&days) {
-                return Err(KmsError::invalid_parameter(format!(
-                    "pending_window_in_days must be between {MIN_PENDING_DELETION_WINDOW_DAYS} and {MAX_PENDING_DELETION_WINDOW_DAYS}"
-                )));
-            }
-
-            let deletion_date = ZonedDateTime::now() + Duration::from_secs(days as u64 * 86400);
-            master_key.status = KeyStatus::PendingDeletion;
-            master_key.deletion_date = Some(deletion_date.clone());
-
+            let deletion_date = schedule_local_deletion(&mut master_key, days)?;
             (Some(deletion_date.to_string()), Some(deletion_date))
         };
 
@@ -2212,13 +2302,7 @@ impl KmsBackend for LocalKmsBackend {
             .await
             .map_err(|_| KmsError::key_not_found(format!("Key {key_id} not found")))?;
 
-        if master_key.status != KeyStatus::PendingDeletion {
-            return Err(KmsError::invalid_key_state(format!("Key {key_id} is not pending deletion")));
-        }
-
-        // Cancel the deletion by resetting the state
-        master_key.status = KeyStatus::Active;
-        master_key.deletion_date = None;
+        cancel_local_deletion(&mut master_key)?;
 
         // Save the updated key to disk - this is the missing critical step!
         // Preserve existing key material instead of generating new one
@@ -2259,40 +2343,23 @@ impl KmsBackend for LocalKmsBackend {
 
     async fn update_key_description(&self, key_id: &str, description: Option<&str>) -> Result<()> {
         self.client
-            .update_key_metadata(key_id, |master_key| {
-                if master_key.description.as_deref() == description {
-                    return Ok(false);
-                }
-                master_key.description = description.map(str::to_string);
-                Ok(true)
-            })
+            .update_key_metadata(key_id, None, KeyMetadataEdit::Description(description))
             .await
+            .map(|_| ())
     }
 
     async fn tag_key(&self, key_id: &str, tags: &HashMap<String, String>) -> Result<()> {
-        ensure_tag_keys_are_mutable(tags.keys().map(String::as_str))?;
         self.client
-            .update_key_metadata(key_id, |master_key| {
-                let mut changed = false;
-                for (tag_key, value) in tags {
-                    changed |= master_key.metadata.insert(tag_key.clone(), value.clone()).as_ref() != Some(value);
-                }
-                Ok(changed)
-            })
+            .update_key_metadata(key_id, None, KeyMetadataEdit::AddTags(tags))
             .await
+            .map(|_| ())
     }
 
     async fn untag_key(&self, key_id: &str, tag_keys: &[String]) -> Result<()> {
-        ensure_tag_keys_are_mutable(tag_keys.iter().map(String::as_str))?;
         self.client
-            .update_key_metadata(key_id, |master_key| {
-                let mut changed = false;
-                for tag_key in tag_keys {
-                    changed |= master_key.metadata.remove(tag_key).is_some();
-                }
-                Ok(changed)
-            })
+            .update_key_metadata(key_id, None, KeyMetadataEdit::RemoveTags(tag_keys))
             .await
+            .map(|_| ())
     }
 
     async fn health_check(&self) -> Result<bool> {
@@ -4001,6 +4068,27 @@ mod tests {
             vec!["beta".to_string()],
             "a key this build cannot read must be named, not quietly omitted"
         );
+
+        struct AlphaOnly;
+        #[async_trait::async_trait]
+        impl crate::backends::KeyListAccess for AlphaOnly {
+            async fn allows(&self, key_id: &str) -> crate::Result<bool> {
+                Ok(key_id == "alpha")
+            }
+        }
+        let visible = client
+            .list_keys(
+                &ListKeysRequest {
+                    limit: Some(1),
+                    ..Default::default()
+                },
+                Some(&AlphaOnly),
+            )
+            .await
+            .expect("the excluded record cannot affect a scoped listing");
+        assert_eq!(visible.keys.len(), 1);
+        assert_eq!(visible.keys[0].key_id, "alpha");
+        assert!(visible.unreadable_key_ids.is_empty() && !visible.truncated && visible.next_marker.is_none());
 
         // Describing it directly still fails closed with the typed error, and
         // the raw marker value stays out of the message.

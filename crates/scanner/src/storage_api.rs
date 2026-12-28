@@ -283,8 +283,32 @@ pub(crate) mod owner {
     };
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ScannerReplicationConfig(EcstoreReplicationConfig);
+
+impl Serialize for ScannerReplicationConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable()
+            || self
+                .0
+                .remotes
+                .as_ref()
+                .is_none_or(|remotes| remotes.targets.iter().all(|target| target.replica_repair_endpoint.is_none()))
+        {
+            return self.0.serialize(serializer);
+        }
+
+        // Older scanners require exactly 27 fields in each compact target tuple.
+        // Repair bindings come from current bucket metadata on each scan.
+        let mut checkpoint = self.0.clone();
+        if let Some(remotes) = &mut checkpoint.remotes {
+            for target in &mut remotes.targets {
+                target.replica_repair_endpoint = None;
+            }
+        }
+        checkpoint.serialize(serializer)
+    }
+}
 
 impl ScannerReplicationConfig {
     pub(crate) fn new(
@@ -702,6 +726,33 @@ impl ScannerStorage for EcstoreStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scanner_target_checkpoint_keeps_the_legacy_tuple_with_or_without_repair_binding() {
+        let mut targets: EcstoreBucketTargets = serde_json::from_value(serde_json::json!({
+            "targets": [{
+                "arn": "arn:test", "deployment_id": "site", "edge": true,
+                "edgeSyncBeforeExpiry": false, "offlineCount": 9,
+                "replicaRepairEndpoint": {"origin": "https://management.example.com"}
+            }]
+        }))
+        .unwrap();
+        let live = ScannerReplicationConfig::new(None, Some(targets.clone()));
+        targets.targets[0].replica_repair_endpoint = None;
+        let legacy = ScannerReplicationConfig::new(None, Some(targets));
+        let bytes = rmp_serde::to_vec(&legacy).unwrap();
+        let wire: serde_json::Value = rmp_serde::from_slice(&bytes).unwrap();
+        let target = wire[1][0][0].as_array().expect("compact target");
+        assert_eq!(target.len(), 27);
+        assert_eq!(target[23], "site");
+        assert_eq!(target[24], true);
+        assert_eq!(target[25], false);
+        assert_eq!(target[26], 9);
+        assert_eq!(rmp_serde::to_vec(&live).unwrap(), bytes);
+        let restored: ScannerReplicationConfig = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(rmp_serde::to_vec(&restored).unwrap(), bytes);
+        assert!(live.0.remotes.unwrap().targets[0].replica_repair_endpoint.is_some());
+    }
 
     #[derive(Debug, Default)]
     struct FakeScannerStorage;

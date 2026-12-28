@@ -1,0 +1,12 @@
+{
+  "results": [
+    {
+      "decision": "ALLOWED",
+      "id": "info"
+    },
+    {
+      "decision": "DENIED",
+      "id": "heal"
+    }
+  ]
+}

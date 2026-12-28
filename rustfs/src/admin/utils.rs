@@ -53,7 +53,7 @@ pub(crate) async fn read_compatible_admin_body(
     decode_compatible_admin_body(body, path, secret_key).await
 }
 
-async fn read_admin_body(input: impl Into<rustfs_s3_types::Body>, max_len: usize) -> S3Result<bytes::Bytes> {
+pub(super) async fn read_admin_body(input: impl Into<rustfs_s3_types::Body>, max_len: usize) -> S3Result<bytes::Bytes> {
     // Callers pass an owned body. One length limit applies to every read.
     let mut input: rustfs_s3_types::Body = input.into();
     input.store_all_limited(max_len).await.map_err(|e| {

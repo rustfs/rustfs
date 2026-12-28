@@ -284,14 +284,15 @@ mod tests {
         let policy = serde_json::json!({"Version":"2012-10-17", "Statement":statements});
         admin_add_canned_policy_via(
             AdminTransport::Signed,
-            &env.url,
+            &env.admin_url(),
             &env.access_key,
             &env.secret_key,
             user,
             &policy.to_string(),
         )
         .await?;
-        admin_attach_user_policy_via(AdminTransport::Signed, &env.url, &env.access_key, &env.secret_key, user, user).await?;
+        admin_attach_user_policy_via(AdminTransport::Signed, &env.admin_url(), &env.access_key, &env.secret_key, user, user)
+            .await?;
         Ok(Client::from_conf(
             build_test_s3_config(&env.url, user, secret, None, "location-policy")
                 .to_builder()
@@ -600,7 +601,7 @@ mod tests {
         admin_create_user(&env, "duplicate-iam", "duplicate-iam-secret").await?;
         admin_attach_user_policy_via(
             AdminTransport::Signed,
-            &env.url,
+            &env.admin_url(),
             &env.access_key,
             &env.secret_key,
             "readwrite",
@@ -666,7 +667,7 @@ mod tests {
         admin_create_user(&env, "duplicate-eu-iam", "duplicate-eu-iam-secret").await?;
         admin_attach_user_policy_via(
             AdminTransport::Signed,
-            &env.url,
+            &env.admin_url(),
             &env.access_key,
             &env.secret_key,
             "readwrite",
@@ -683,7 +684,7 @@ mod tests {
         admin_create_user(&env, "duplicate-eu-readonly", "duplicate-eu-readonly-secret").await?;
         admin_attach_user_policy_via(
             AdminTransport::Signed,
-            &env.url,
+            &env.admin_url(),
             &env.access_key,
             &env.secret_key,
             "readonly",

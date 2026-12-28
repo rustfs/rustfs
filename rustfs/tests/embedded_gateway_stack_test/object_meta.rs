@@ -648,11 +648,8 @@ async fn put_object_tagging_authorization(server: rustfs::embedded::RustFSServer
             .send()
             .await;
         if allowed {
-            assert_eq!(
-                result.unwrap_or_else(|error| panic!("{label}: {error:?}")).version_id(),
-                named_version,
-                "{label}"
-            );
+            let output = result.unwrap_or_else(|error| panic!("{label}: {error:?}"));
+            assert_eq!(output.version_id(), None, "{label}");
         } else {
             assert_eq!(
                 refusal(&result.expect_err(label)),
@@ -791,7 +788,7 @@ fn put_object_tagging_survives_restart(stack: Option<&'static str>) {
                 assert_eq!(seen_payload, payload);
             }
             let cleared = put_tags(&root, BUCKET, KEY, None, &[]).send().await.unwrap();
-            assert!(cleared.version_id().is_none());
+            assert_eq!(cleared.version_id(), Some(second.as_str()));
             assert!(read_tags(&root, BUCKET, KEY, None).await.is_empty());
             assert_eq!(read_tags(&root, BUCKET, KEY, Some(&first)).await, first_tags);
             server.shutdown().await;

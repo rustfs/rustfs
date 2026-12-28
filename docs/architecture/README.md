@@ -32,6 +32,7 @@ Required headings and strings in these files are asserted by `scripts/check_arch
 
 | Document | Use this when |
 |---|---|
+| [s3-express-persistence.md](s3-express-persistence.md) | reviewing directory checkpoint compatibility, segment storage, revocation state, recovery or upgrades |
 | [s3-vectors-pagination.md](s3-vectors-pagination.md) | changing Vector pagination tokens, session storage, snapshot retention, or expired-result collection |
 | [local-descriptor-cache.md](local-descriptor-cache.md) | changing descriptor cache keys/open modes or invalidation after local mutations |
 | [durability-barriers.md](durability-barriers.md) | you change delete, multipart completion, or shard-integrity code, reorder an `fdatasync`/`fsync` barrier, or explain the cost of strict durability |

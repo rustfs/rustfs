@@ -221,8 +221,8 @@ async fn untag_resource_sigv4_query_plus_aligns_signature_route_conditions_and_h
         let (service, recorded) = tag_keys_policy_service(&["a+b", "a b"]);
         let (request, canonical) = signed_double_encoded_tags_delete(location, WIRE_PATH, QUERY);
         assert!(
-            canonical.contains("tagKeys=a%20b&tagKeys=a%2Bb&tagKeys=a%2Bb"),
-            "SigV4 canonical query must treat '+' and '%2B' identically and keep '%20' distinct: {canonical}"
+            canonical.contains("tagKeys=a%20b&tagKeys=a%20b&tagKeys=a%2Bb"),
+            "SigV4 must canonicalize '+' as a space and preserve a percent-encoded plus"
         );
         let response = service.call(request).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -236,60 +236,43 @@ async fn untag_resource_sigv4_query_plus_aligns_signature_route_conditions_and_h
                 .to_bytes()
                 .is_empty()
         );
-        assert_eq!(
-            *recorded.condition_tag_keys.lock().expect("condition log"),
-            vec![vec!["a+b".to_owned(), "a+b".to_owned(), "a b".to_owned()]]
-        );
-        assert_eq!(
-            *recorded.executed_tag_keys.lock().expect("execution log"),
-            vec![vec!["a+b".to_owned(), "a+b".to_owned(), "a b".to_owned()]]
-        );
+        let expected = vec![vec!["a b".to_owned(), "a+b".to_owned(), "a b".to_owned()]];
+        assert_eq!(*recorded.condition_tag_keys.lock().expect("condition log"), expected);
+        assert_eq!(*recorded.executed_tag_keys.lock().expect("execution log"), expected);
+
+        // A policy for one spelling must not authorize the other decoded key.
+        for (wire, allowed, denied) in [("tagKeys=a+b", "a+b", "a b"), ("tagKeys=a%2Bb", "a b", "a+b")] {
+            let (service, recorded) = tag_keys_policy_service(&[allowed]);
+            let (request, _) = signed_double_encoded_tags_delete(location, WIRE_PATH, wire);
+            assert_protocol_error(service.call(request).await, ErrorCode::AccessDenied).await;
+            assert_eq!(*recorded.condition_tag_keys.lock().expect("condition log"), vec![vec![denied.to_owned()]]);
+            assert!(recorded.executed_tag_keys.lock().expect("execution log").is_empty());
+        }
+
+        // Preserve the signed query fields when checking presigned requests.
+        let respell = |replacement: &str| {
+            let (mut request, _) = signed_double_encoded_tags_delete(location, WIRE_PATH, "tagKeys=a+b");
+            let query = request
+                .uri()
+                .query()
+                .expect("signed query")
+                .replace("tagKeys=a+b", replacement);
+            *request.uri_mut() = format!("{WIRE_PATH}?{query}").parse().expect("URI");
+            request
+        };
+        let (service, recorded) = tag_keys_policy_service(&["a b", "a+b"]);
+        let refused = service.call(respell("tagKeys=a%2Bb")).await;
+        assert!(!refused.status().is_success());
+        assert!(refused.extensions().get::<rustfs_gateway::S3Error>().is_some());
+        assert!(recorded.condition_tag_keys.lock().expect("condition log").is_empty());
+        assert!(recorded.executed_tag_keys.lock().expect("execution log").is_empty());
+
+        let accepted = service.call(respell("tagKeys=a%20b")).await;
+        assert_eq!(accepted.status(), StatusCode::OK);
+        let expected = vec![vec!["a b".to_owned()]];
+        assert_eq!(*recorded.condition_tag_keys.lock().expect("condition log"), expected);
+        assert_eq!(*recorded.executed_tag_keys.lock().expect("execution log"), expected);
     }
-
-    // Regression guard: a policy permitting only "a b" must deny `tagKeys=a+b`.
-    let (space_only_service, space_only_recorded) = tag_keys_policy_service(&["a b"]);
-    let (plus_request, _) = signed_double_encoded_tags_delete(SigLocation::Header, WIRE_PATH, "tagKeys=a+b");
-    assert_protocol_error(space_only_service.call(plus_request).await, ErrorCode::AccessDenied).await;
-    assert_eq!(
-        *space_only_recorded.condition_tag_keys.lock().expect("condition log"),
-        vec![vec!["a+b".to_owned()]]
-    );
-    assert!(
-        space_only_recorded
-            .executed_tag_keys
-            .lock()
-            .expect("execution log")
-            .is_empty()
-    );
-
-    // Wire-spelling parity: a signature over `tagKeys=a+b` is rejected if rewritten to `a%20b`,
-    // and accepted with identical condition/handler semantics if rewritten to `a%2Bb`.
-    let (plus_only_service, plus_only_recorded) = tag_keys_policy_service(&["a+b"]);
-    let (mut tampered_to_space, _) = signed_double_encoded_tags_delete(SigLocation::Header, WIRE_PATH, "tagKeys=a+b");
-    *tampered_to_space.uri_mut() = format!("{WIRE_PATH}?tagKeys=a%20b").parse().expect("URI");
-    let refused = plus_only_service.call(tampered_to_space).await;
-    assert!(!refused.status().is_success());
-    assert!(refused.extensions().get::<rustfs_gateway::S3Error>().is_some());
-    assert!(
-        plus_only_recorded
-            .condition_tag_keys
-            .lock()
-            .expect("condition log")
-            .is_empty()
-    );
-
-    let (mut respelled_percent_plus, _) = signed_double_encoded_tags_delete(SigLocation::Header, WIRE_PATH, "tagKeys=a+b");
-    *respelled_percent_plus.uri_mut() = format!("{WIRE_PATH}?tagKeys=a%2Bb").parse().expect("URI");
-    let accepted = plus_only_service.call(respelled_percent_plus).await;
-    assert_eq!(accepted.status(), StatusCode::OK);
-    assert_eq!(
-        *plus_only_recorded.condition_tag_keys.lock().expect("condition log"),
-        vec![vec!["a+b".to_owned()]]
-    );
-    assert_eq!(
-        *plus_only_recorded.executed_tag_keys.lock().expect("execution log"),
-        vec![vec!["a+b".to_owned()]]
-    );
 }
 
 #[test]

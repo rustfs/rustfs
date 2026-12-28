@@ -213,7 +213,11 @@ fn terminal_with_outcome(heal_type: &HealType, status: HealTaskStatus) -> Comple
         outcome.record(failure);
         outcome.attempt_failed();
     }
-    outcome.finish((status == HealTaskStatus::Cancelled).then_some(HealAbortReason::Cancelled));
+    outcome.finish(match status {
+        HealTaskStatus::Cancelled => Some(HealAbortReason::Cancelled),
+        HealTaskStatus::Timeout => Some(HealAbortReason::Deadline),
+        _ => None,
+    });
     completed.outcome = Some(Arc::new(outcome));
     completed.status = status;
     completed.seqed_items = vec![(
@@ -234,6 +238,7 @@ async fn root_recovery_terminal_report_preserves_states_windows_and_legacy_marke
     for status in [
         HealTaskStatus::Completed,
         HealTaskStatus::Cancelled,
+        HealTaskStatus::Timeout,
         HealTaskStatus::Failed {
             error: "permanent failure".to_string(),
         },
@@ -291,6 +296,29 @@ async fn root_recovery_terminal_report_preserves_states_windows_and_legacy_marke
                 serde_json::to_value(report.progress).expect("progress"),
                 serde_json::to_value(&completed.progress).expect("expected progress")
             );
+            let processor = crate::HealChannelProcessor::new(Arc::new(restarted));
+            let response = processor
+                .execute_query_request_since(String::new(), request.id.clone(), Some(8))
+                .await
+                .expect("coordinator query after restart");
+            let payload: serde_json::Value =
+                serde_json::from_slice(&response.data.expect("retained result")).expect("task payload");
+            assert_eq!(
+                payload["summary"],
+                if status == HealTaskStatus::Completed {
+                    "finished"
+                } else {
+                    "stopped"
+                }
+            );
+            assert_eq!(
+                payload
+                    .get("cancelled")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or_default(),
+                status == HealTaskStatus::Cancelled
+            );
+            assert_eq!(payload["items"][0]["object"], "retained-object");
         }
         assert_eq!(
             disk.read_all(RUSTFS_META_BUCKET, &format!("terminal-root-heal-{}.json", request.id))
@@ -319,6 +347,13 @@ async fn root_recovery_legacy_terminal_does_not_invent_outcome() {
     assert_eq!(report.status, HealTaskStatus::Cancelled);
     assert!(report.outcome.is_none(), "historical counters are unavailable");
     assert!(report.result_items_truncated, "missing historical detail must be explicit");
+    let response = crate::HealChannelProcessor::new(Arc::new(manager))
+        .execute_query_request(String::new(), task_id.into())
+        .await
+        .expect("old marker query");
+    let payload: serde_json::Value = serde_json::from_slice(&response.data.expect("legacy report data")).expect("JSON status");
+    assert_eq!(payload["cancelled"], true);
+    assert_eq!(payload["summary"], "stopped");
 }
 
 #[cfg(unix)]
@@ -1141,6 +1176,101 @@ async fn root_recovery_path_cancel_covers_durable_only_non_root_record() {
             .expect("durable cancellation report")
             .options,
         Some(request.options)
+    );
+}
+
+#[tokio::test]
+async fn expired_admin_token_is_missing_by_id_even_while_the_path_is_active_again() {
+    let (_temp, disk) = recovery_disk().await;
+    let manager = recovery_manager(vec![disk.clone()]);
+    let target = HealType::Bucket {
+        bucket: "same-bucket".into(),
+    };
+    let previous = admin_request(target.clone());
+    manager.root_recovery.persist(&previous).await.expect("initial admission");
+    let expired = SystemTime::now() - KEEP_HEAL_TASK_STATUS_DURATION - Duration::from_secs(1);
+    let completed = completed_admin_status(&target, expired);
+    assert!(
+        manager
+            .publish_admin_terminal(&previous.id, &target, previous.source, &completed)
+            .await
+            .expect("expired terminal")
+    );
+    drop(manager);
+
+    let manager = Arc::new(recovery_manager(vec![disk]));
+    manager.replay_root_heals().await.expect("recover terminal history");
+    let next = manager
+        .submit_heal_request_with_receipt(admin_request(target))
+        .await
+        .expect("replacement admission");
+    assert!(next.result.is_admitted());
+    assert_ne!(previous.id, next.task_id);
+    let processor = crate::HealChannelProcessor::new(manager.clone());
+    let by_path = processor
+        .execute_query_request_since("same-bucket".into(), previous.id.clone(), Some(u64::MAX))
+        .await
+        .expect("path query");
+    assert!(!by_path.success);
+    assert_eq!(by_path.error.as_deref(), Some(crate::heal::channel::INVALID_HEAL_CLIENT_TOKEN));
+    let by_id = processor
+        .execute_query_request_since(String::new(), previous.id, Some(u64::MAX))
+        .await
+        .expect("exact query");
+    assert!(by_id.success);
+    let payload: serde_json::Value = serde_json::from_slice(by_id.data.as_deref().expect("missing status")).expect("status");
+    assert_eq!(payload["summary"], "notFound");
+    assert_eq!(
+        manager.get_task_status(&next.task_id).await.expect("replacement"),
+        HealTaskStatus::Pending
+    );
+}
+
+#[tokio::test]
+async fn delayed_exact_heal_cancellation_after_restart_never_stops_the_next_run() {
+    let (_temp, disk) = recovery_disk().await;
+    let manager = recovery_manager(vec![disk.clone()]);
+    let target = HealType::Bucket {
+        bucket: "same-bucket".into(),
+    };
+    let previous = admin_request(target.clone());
+    let successor = admin_request(target);
+    assert_ne!(previous.id, successor.id);
+    let first = manager
+        .submit_heal_request_with_receipt(previous.clone())
+        .await
+        .expect("initial admission");
+    assert!(first.result.is_admitted());
+    manager.cancel_task(&first.task_id).await.expect("cancel initial run");
+    let second = manager
+        .submit_heal_request_with_receipt(successor.clone())
+        .await
+        .expect("successor admission");
+    assert!(second.result.is_admitted());
+    assert_ne!(first.task_id, second.task_id);
+    drop(manager);
+    let restarted = Arc::new(recovery_manager(vec![disk]));
+    restarted.replay_root_heals().await.expect("resume successor");
+    let processor = crate::HealChannelProcessor::new(restarted.clone());
+    let _ = processor
+        .execute_cancel_request("same-bucket".into(), first.task_id.clone())
+        .await
+        .expect("late cancel response");
+    let queued = restarted
+        .heal_queue
+        .lock()
+        .await
+        .requests()
+        .map(|r| r.id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(queued, vec![second.task_id.clone()]);
+    assert_eq!(
+        restarted.get_task_status(&first.task_id).await.expect("old outcome"),
+        HealTaskStatus::Cancelled
+    );
+    assert_eq!(
+        restarted.get_task_status(&second.task_id).await.expect("new outcome"),
+        HealTaskStatus::Pending
     );
 }
 

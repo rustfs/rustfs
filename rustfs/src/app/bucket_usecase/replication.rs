@@ -18,7 +18,10 @@ use super::*;
 use rustfs_gateway_types::persistence::parse_replication_dto;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 
-fn validate_replication_config_targets(targets: &BucketTargets, config: &PersistedReplicationConfiguration) -> S3Result<()> {
+pub(crate) fn validate_replication_config_targets(
+    targets: &BucketTargets,
+    config: &PersistedReplicationConfiguration,
+) -> S3Result<()> {
     let configured_arns = targets
         .targets
         .iter()
@@ -447,9 +450,14 @@ impl DefaultBucketUsecase {
             let replication_configuration =
                 merge_user_replication_config_update(replication_configuration, existing_config, &site_peers, contract);
             let data = serialize_config(&replication_configuration)?;
-            update_bucket_config_for_incarnation(bucket, BUCKET_REPLICATION_CONFIG, data, expected_incarnation_id)
+            metadata_sys::update_versioned_bucket_replication(bucket, data, expected_incarnation_id)
                 .await
-                .map_err(ApiError::from)?;
+                .map_err(|err| match err {
+                    StorageError::ConfigNotFound => {
+                        s3_error!(InvalidRequest, "bucket versioning must be enabled before replication can be configured")
+                    }
+                    other => ApiError::from(other).into(),
+                })?;
             drop(targets_guard);
 
             notify_bucket_metadata_reload(bucket.to_owned(), "put bucket replication", request_context, true).await;

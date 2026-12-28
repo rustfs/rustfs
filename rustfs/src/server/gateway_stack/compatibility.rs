@@ -131,7 +131,7 @@ fn uses_base64(headers: HeaderView<'_>, query: &str, location: SigLocation) -> b
     if let Some(hash) = headers.get_str(&http::HeaderName::from_static(NAME)) {
         return base64(hash);
     }
-    // Skip unrelated values. RawQuery preserves '+' in the digest and rejects duplicate fields.
+    // Match the Gateway query decoder. A literal plus is encoded as %2B.
     location == SigLocation::Query
         && query
             .split('&')
@@ -172,12 +172,15 @@ mod tests {
         let mut headers = http::HeaderMap::new();
         let value = "+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         let name = "X-Amz-Content-Sha256";
-        let encoded = format!("other=a%2Bb&%58-Amz-Content-Sha256={value}");
+        let escaped = value.replace('+', "%2B");
+        let encoded = format!("other=a%2Bb&%58-Amz-Content-Sha256={escaped}");
         let query = |raw: &str| uses_base64(HeaderView::new(&headers), raw, SigLocation::Query);
         assert!(query(&encoded));
-        assert!(!query(&format!("other={name}={value}")));
-        assert!(!query(&format!("%2558-Amz-Content-Sha256={value}")));
-        assert!(!query(&format!("{encoded}&{name}={value}")));
+        assert!(!query(&format!("{name}={value}")));
+        assert!(!query(&format!("{name}={}", value.replace('+', "%20"))));
+        assert!(!query(&format!("other={name}={escaped}")));
+        assert!(!query(&format!("%2558-Amz-Content-Sha256={escaped}")));
+        assert!(!query(&format!("{encoded}&{name}={escaped}")));
         assert!(!query(&format!("{name}&{encoded}")));
         headers.insert("x-amz-content-sha256", "UNSIGNED-PAYLOAD".parse().unwrap());
         assert!(!uses_base64(HeaderView::new(&headers), &encoded, SigLocation::Query));
@@ -187,7 +190,7 @@ mod tests {
     fn only_concrete_legacy_payloads_are_counted() {
         let mut headers = http::HeaderMap::new();
         let value = "+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-        let query = format!("X-Amz-Content-Sha256={value}");
+        let query = format!("X-Amz-Content-Sha256={}", value.replace('+', "%2B"));
         assert!(uses_base64(HeaderView::new(&headers), &query, SigLocation::Query));
         assert!(!uses_base64(HeaderView::new(&headers), &query, SigLocation::Header));
         headers.insert("x-amz-checksum-sha256", value.parse().unwrap());

@@ -58,14 +58,22 @@ async fn admin_add_and_attach_policy(
 ) -> TestResult {
     admin_add_canned_policy_via(
         AdminTransport::Signed,
-        &env.url,
+        &env.admin_url(),
         &env.access_key,
         &env.secret_key,
         policy_name,
         policy_json,
     )
     .await?;
-    admin_attach_user_policy_via(AdminTransport::Signed, &env.url, &env.access_key, &env.secret_key, policy_name, username).await
+    admin_attach_user_policy_via(
+        AdminTransport::Signed,
+        &env.admin_url(),
+        &env.access_key,
+        &env.secret_key,
+        policy_name,
+        username,
+    )
+    .await
 }
 
 /// Starts a one-part multipart upload as the admin so that only the complete step
@@ -314,7 +322,7 @@ async fn iam_policy_requires_if_match(env: &RustFSTestEnvironment, admin: &Clien
         }));
     admin_add_canned_policy_via(
         AdminTransport::Signed,
-        &env.url,
+        &env.admin_url(),
         &env.access_key,
         &env.secret_key,
         &policy_name,

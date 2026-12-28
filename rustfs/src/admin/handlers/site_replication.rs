@@ -93,6 +93,7 @@ use std::sync::{LazyLock, Mutex as StdMutex};
 use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use url::Url;
 use url::form_urlencoded;
@@ -104,10 +105,26 @@ use uuid::Uuid;
 // paths keep resolving while this file keeps only the HTTP handlers.
 pub(crate) use crate::site_replication::*;
 
+pub(super) mod add_v5;
+mod admin_endpoint;
+mod health_v5;
+pub(super) mod network_v5;
+mod reads_v5;
 mod removal;
 #[cfg(test)]
 mod removal_tests;
+pub(super) mod removal_v5;
+pub(super) mod repair_v5;
+pub(super) mod resync_v5;
+pub(super) mod rotation_v5;
+mod update_v5;
+pub(super) use health_v5::{GetSiteReplicationStatusV5Handler, GetSiteReplicationV5Handler};
+pub(super) use network_v5::TestSiteNetworkV5Handler;
+pub(super) use reads_v5::{
+    GetSiteRemovalCapabilitiesV5Handler, GetSiteRepairStatusV5Handler, GetSiteReplicationMetadataV5Handler, repair_operation,
+};
 use removal::{SiteRemovalV2CapabilitiesHandler, SiteRemovalV2Handler, SiteRemovalV2PeerHandler, resume_site_removal_v2};
+pub(super) use update_v5::{EditSiteReplicationStateV5Handler, UpdateSiteReplicationV5Handler, member as member_v5};
 
 // Serializes peer-join admission (staleness check -> IAM upsert -> state
 // commit) across every node of this site; see admit_peer_join. Never an
@@ -291,7 +308,7 @@ struct SiteReplicationAddInProgressGuard {
     _lifecycle: SiteReplicationLifecycleGuard,
 }
 
-struct SiteReplicationLifecycleGuard {
+pub(super) struct SiteReplicationLifecycleGuard {
     _guard: tokio::sync::MutexGuard<'static, ()>,
 }
 
@@ -300,7 +317,7 @@ impl SiteReplicationLifecycleGuard {
     /// costs up to [`SITE_REPLICATION_PEER_REQUEST_TIMEOUT`]) must not hang
     /// every other lifecycle operation indefinitely, so waiters get a
     /// retryable 503 after [`SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT`].
-    fn acquire() -> BoxFuture<'static, S3Result<Self>> {
+    pub(super) fn acquire() -> BoxFuture<'static, S3Result<Self>> {
         async move {
             match tokio::time::timeout(SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT, SITE_REPLICATION_LIFECYCLE_LOCK.lock()).await {
                 Ok(guard) => Ok(Self { _guard: guard }),
@@ -526,6 +543,16 @@ pub fn register_site_replication_route(r: &mut S3Router<AdminOperation>) -> std:
 
     for (method, path, operation) in [
         (Method::PUT, "/v3/site-replication/add", AdminOperation(&SiteReplicationAddHandler {})),
+        (
+            Method::GET,
+            "/v3/site-replication/admin-endpoint",
+            AdminOperation(&admin_endpoint::GetSiteAdminEndpointHandler),
+        ),
+        (
+            Method::PUT,
+            "/v3/site-replication/admin-endpoint",
+            AdminOperation(&admin_endpoint::SiteAdminEndpointHandler),
+        ),
         (
             Method::PUT,
             "/v3/site-replication/remove",
@@ -1400,9 +1427,23 @@ fn local_add_preflight_info<'a>(
     )
 }
 
-fn remote_add_preflight_info(site: &PeerSite) -> BoxFuture<'_, S3Result<SiteReplicationAddPreflightInfo>> {
+async fn add_management_connection(
+    site: &PeerSite,
+    admission: Option<&add_v5::Admission>,
+    probe_data: bool,
+) -> S3Result<(PeerConnection, Option<Uuid>)> {
+    match admission {
+        Some(add) => add.connection(site, probe_data).await,
+        None => admin_endpoint::site_add_management_connection(site).await,
+    }
+}
+
+fn remote_add_preflight_info<'a>(
+    site: &'a PeerSite,
+    admission: Option<&'a add_v5::Admission>,
+) -> BoxFuture<'a, S3Result<SiteReplicationAddPreflightInfo>> {
     Box::pin(async move {
-        let connection = PeerConnection::try_from(site)?;
+        let (connection, registered_deployment) = add_management_connection(site, admission, true).await?;
         let client = site_replication_client_for(&connection).await?;
         let info_body = PeerAdminRequest::get(&connection, "/rustfs/admin/v3/site-replication/metainfo", &site.access_key)
             .with_client(&client)
@@ -1414,6 +1455,13 @@ fn remote_add_preflight_info(site: &PeerSite) -> BoxFuture<'_, S3Result<SiteRepl
                 format!("invalid site replication metainfo from `{}`: {e}", site.endpoint),
             )
         })?;
+        if let Some(deployment_id) = registered_deployment {
+            admin_endpoint::require_same_deployment(deployment_id, &info.deployment_id)?;
+        } else if let Some(binding) = admin_endpoint::registered_peer(&info.deployment_id).await? {
+            let mut peer = normalize_peer_site(site.clone(), false);
+            peer.deployment_id = info.deployment_id.clone();
+            binding.admin_connection(&peer)?;
+        }
         if info.deployment_id.is_empty() {
             // The peer will be tracked under a locally derived fallback ID
             // (deployment_id_for_endpoint) instead of its real deployment ID.
@@ -1451,13 +1499,14 @@ fn add_preflight_infos<'a>(
     sites: &'a [PeerSite],
     current_state: &'a SiteReplicationState,
     local_peer: &'a PeerInfo,
+    admission: Option<&'a add_v5::Admission>,
 ) -> BoxFuture<'a, S3Result<Vec<SiteReplicationAddPreflightInfo>>> {
     async move {
         futures::future::join_all(sites.iter().map(|site| async move {
             if same_identity_endpoint(&site.endpoint, &local_peer.endpoint) {
                 local_add_preflight_info(current_state, local_peer, site).await
             } else {
-                remote_add_preflight_info(site).await
+                remote_add_preflight_info(site, admission).await
             }
         }))
         .await
@@ -2304,6 +2353,19 @@ fn site_replication_reconcile_prerequisites_ready() -> BoxFuture<'static, bool> 
         if current_iam_handle().is_none() || current_object_store_handle().is_none() {
             return false;
         }
+        if rustfs_site_replication::admin_endpoint::migrate_site_admin_revisions(&crate::site_replication::HOST)
+            .await
+            .is_err()
+        {
+            warn!(
+                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                result = "management_revision_migration_failed",
+                "admin site replication state"
+            );
+            return false;
+        }
         if let Err(err) = migrate_collapsed_retry_queue_paths().await {
             warn!(
                 event = EVENT_ADMIN_SITE_REPLICATION_STATE,
@@ -2319,7 +2381,7 @@ fn site_replication_reconcile_prerequisites_ready() -> BoxFuture<'static, bool> 
     })
 }
 
-fn reconcile_site_replication_retry_drain() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+fn reconcile_site_replication_retry_drain(_shutdown: CancellationToken) -> BoxFuture<'static, ()> {
     Box::pin(async {
         let Some(lifecycle) = SiteReplicationLifecycleGuard::try_acquire() else {
             return;
@@ -2345,16 +2407,23 @@ fn reconcile_site_replication_retry_drain() -> std::pin::Pin<Box<dyn std::future
     })
 }
 
-fn reconcile_site_replication_wiring() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-    Box::pin(async {
-        // The scheduler starts before IAM and the object store are guaranteed ready (IAM
-        // bootstrap may still be recovering), so an early tick returns quietly instead of
-        // logging a failure for every reconciler. An operation that outlasts the bounded wait
-        // still costs this round only.
-        let Ok(lifecycle) = SiteReplicationLifecycleGuard::acquire().await else {
+fn reconcile_site_replication_wiring(shutdown: CancellationToken) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        // The lightweight drain can take the same lock on this tick. Wait for
+        // brief contention so it cannot delay snapshot replay by another interval.
+        // Observe shutdown during lock admission, before any repair writes.
+        let acquired = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            acquired = SiteReplicationLifecycleGuard::acquire() => acquired,
+        };
+        let Ok(lifecycle) = acquired else {
             return;
         };
 
+        // The scheduler starts before IAM and the object store are guaranteed ready (IAM
+        // bootstrap may still be recovering), so an early tick returns quietly instead of
+        // logging a failure for every reconciler.
         if !site_replication_reconcile_prerequisites_ready().await {
             return;
         }
@@ -2832,10 +2901,10 @@ fn fetch_peer_sr_info<'a>(
             return Err(s3_error!(InvalidRequest, "site replication service account is not configured"));
         }
 
-        let body =
-            PeerAdminRequest::get(&runtime_peer_connection(peer)?, &sr_metainfo_path(uri), &state.service_account_access_key)
-                .send_get(service_account_secret_key)
-                .await?;
+        let connection = runtime_peer_admin_connection(peer).await?;
+        let body = PeerAdminRequest::get(&connection, &sr_metainfo_path(uri), &state.service_account_access_key)
+            .send_get(service_account_secret_key)
+            .await?;
 
         serde_json::from_slice(&body).map_err(|e| {
             S3Error::with_message(
@@ -3727,7 +3796,11 @@ fn endpoint_refresh_capability_supported(peer: &PeerInfo, status: StatusCode, bo
     peer_capability_response_supported(peer, status, body)
 }
 
-fn require_add_peer_tls_capability<'a>(sites: &'a [PeerSite], local_peer: &'a PeerInfo) -> BoxFuture<'a, S3Result<()>> {
+fn require_add_peer_tls_capability<'a>(
+    sites: &'a [PeerSite],
+    local_peer: &'a PeerInfo,
+    admission: Option<&'a add_v5::Admission>,
+) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
         if !add_peer_tls_capability_required(sites) {
             return Ok(());
@@ -3738,7 +3811,7 @@ fn require_add_peer_tls_capability<'a>(sites: &'a [PeerSite], local_peer: &'a Pe
             .filter(|site| !same_identity_endpoint(&site.endpoint, &local_peer.endpoint))
             .collect::<Vec<_>>();
         let probes = futures::future::join_all(remote_sites.iter().map(|site| async move {
-            let connection = PeerConnection::try_from(*site)?;
+            let (connection, _) = add_management_connection(site, admission, false).await?;
             let client = site_replication_client_for(&connection).await?;
             PeerAdminRequest::put(&connection, SITE_REPLICATION_PEER_TLS_CAPABILITY_PATH, &site.access_key)
                 .with_client(&client)
@@ -3820,7 +3893,7 @@ fn probe_proposed_peer_tls_transport<'a>(
     secret_key: &'a str,
 ) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
-        let connection = PeerConnection::try_from(peer)?;
+        let connection = runtime_peer_admin_connection(peer).await?;
         let client = site_replication_client_for(&connection).await?;
         let (status, body) = PeerAdminRequest::put(&connection, SITE_REPLICATION_PEER_TLS_CAPABILITY_PATH, access_key)
             .with_client(&client)
@@ -3871,7 +3944,17 @@ fn endpoint_refresh_route_transports<'a>(
     async move {
         let mut transports = Vec::new();
         let mut first_error = None;
-        for connection in endpoint_refresh_route_endpoints(target, pending)? {
+        let connections = if let Some(binding) = admin_endpoint::registered_peer(&target.deployment_id).await? {
+            let routing_peer = if target.deployment_id == pending.peer.deployment_id {
+                &pending.peer
+            } else {
+                target
+            };
+            vec![binding.admin_connection(routing_peer)?]
+        } else {
+            endpoint_refresh_route_endpoints(target, pending)?
+        };
+        for connection in connections {
             match site_replication_client_for(&connection).await {
                 Ok(client) => transports.push(PeerTransport { connection, client }),
                 Err(err) if first_error.is_none() => {
@@ -4161,8 +4244,7 @@ fn remove_sites(mut state: SiteReplicationState, req: SRRemoveReq) -> SiteReplic
         return state;
     }
 
-    let names: HashSet<String> = req.site_names.into_iter().collect();
-    if names.contains(&state.name) {
+    if req.site_names.contains(&state.name) {
         state.peers.clear();
         state.resync_status.clear();
         state.retry_queue.clear();
@@ -4173,26 +4255,17 @@ fn remove_sites(mut state: SiteReplicationState, req: SRRemoveReq) -> SiteReplic
         return state;
     }
 
-    let removed_peers: Vec<(String, String)> = state
-        .peers
-        .iter()
-        .filter(|(_, peer)| names.contains(&peer.name))
-        .map(|(deployment_id, peer)| (deployment_id.clone(), peer.endpoint.clone()))
-        .collect();
-    for (deployment_id, _) in &removed_peers {
+    let removed_peers = removed_deployment_ids_for_remove_req(&state, &req);
+    for deployment_id in &removed_peers {
         state.peers.remove(deployment_id);
         state.resync_status.remove(deployment_id);
     }
-    state.retry_queue.retain(|event| {
-        !removed_peers
-            .iter()
-            .any(|(deployment_id, endpoint)| &event.peer_deployment_id == deployment_id || &event.peer_endpoint == endpoint)
-    });
-    state.iam_deletion_replays.retain(|record| {
-        !removed_peers
-            .iter()
-            .any(|(deployment_id, endpoint)| &record.peer_deployment_id == deployment_id || &record.peer_endpoint == endpoint)
-    });
+    state
+        .retry_queue
+        .retain(|event| !removed_peers.contains(&event.peer_deployment_id));
+    state
+        .iam_deletion_replays
+        .retain(|record| !removed_peers.contains(&record.peer_deployment_id));
     state
         .resync_status
         .retain(|deployment_id, _| state.peers.contains_key(deployment_id));
@@ -4611,7 +4684,7 @@ fn record_pending_remove_secret_candidate(remove_id: &str, secret: String) -> Bo
             return Ok(());
         }
 
-        update_site_replication_state_when_changed(move |state| {
+        update_site_replication_topology_when_changed(move |state| {
             let Some(pending) = state.pending_remove.as_mut().filter(|pending| pending.id == remove_id) else {
                 return Ok(StateCommit::Unchanged(()));
             };
@@ -4641,7 +4714,7 @@ fn mark_pending_remove_peer_acked(remove_id: &str, deployment_id: &str) -> BoxFu
     let remove_id = remove_id.to_string();
     let deployment_id = deployment_id.to_string();
     Box::pin(async move {
-        update_site_replication_state_when_changed(move |state| {
+        update_site_replication_topology_when_changed(move |state| {
             let Some(pending) = state.pending_remove.as_mut().filter(|pending| pending.id == remove_id) else {
                 return Ok(StateCommit::Unchanged(()));
             };
@@ -4652,26 +4725,28 @@ fn mark_pending_remove_peer_acked(remove_id: &str, deployment_id: &str) -> BoxFu
     })
 }
 
+fn finish_rotation(state: &mut SiteReplicationState, rotation_id: &str, local_peer: &PeerInfo) -> StateCommit<bool> {
+    let Some(pending) = state.pending_rotation.as_ref() else {
+        return StateCommit::Unchanged(true);
+    };
+    if pending.id != rotation_id {
+        return StateCommit::Unchanged(false);
+    }
+    if !pending_all_remote_peers_acked(&pending.peers, local_peer, &pending.acked_deployment_ids) {
+        return StateCommit::Unchanged(false);
+    }
+
+    if let Some(receipt) = state.rotation_receipts.get_mut(rotation_id) {
+        receipt.completed_at = Some(OffsetDateTime::now_utc().max(receipt.admitted_at));
+    }
+    state.pending_rotation = None;
+    StateCommit::Changed(true)
+}
+
 fn finalize_pending_rotation_if_complete(rotation_id: &str, local_peer: &PeerInfo) -> BoxFuture<'static, S3Result<bool>> {
     let rotation_id = rotation_id.to_string();
     let local_peer = local_peer.clone();
-    Box::pin(async move {
-        update_site_replication_state_when_changed(move |state| {
-            let Some(pending) = state.pending_rotation.as_ref() else {
-                return Ok(StateCommit::Unchanged(true));
-            };
-            if pending.id != rotation_id {
-                return Ok(StateCommit::Unchanged(false));
-            }
-            if !pending_all_remote_peers_acked(&pending.peers, &local_peer, &pending.acked_deployment_ids) {
-                return Ok(StateCommit::Unchanged(false));
-            }
-
-            state.pending_rotation = None;
-            Ok(StateCommit::Changed(true))
-        })
-        .await
-    })
+    update_site_replication_state_when_changed(move |state| Ok(finish_rotation(state, &rotation_id, &local_peer)))
 }
 
 /// The candidate secrets a rotation push may sign with, in trial order: the
@@ -4703,6 +4778,7 @@ fn rotation_secret_candidates(pending: &PendingRotation, current_secret: Option<
 fn drive_pending_rotation<'a>(
     pending: &'a PendingRotation,
     local_peer: &'a PeerInfo,
+    require_confirmation: bool,
 ) -> BoxFuture<'a, S3Result<(Vec<String>, bool)>> {
     Box::pin(async move {
         // Capture the still-installed secret BEFORE the overwrite below: on the
@@ -4733,7 +4809,7 @@ fn drive_pending_rotation<'a>(
             // finalize a rotation half the mesh cannot authenticate against
             // (rustfs/rustfs#5963).
             let rotation_error = match PeerAdminRequest::put(
-                &runtime_peer_connection(peer)?,
+                &runtime_peer_admin_connection(peer).await?,
                 SITE_REPLICATION_PEER_JOIN_PATH,
                 &pending.access_key,
             )
@@ -4747,9 +4823,11 @@ fn drive_pending_rotation<'a>(
                      was sent); the new service account secret was not installed",
                         peer.endpoint
                     ))),
-                    // Unparseable bodies keep the pre-existing behaviour: the
-                    // transport succeeded, and MinIO peers answer with an empty
-                    // body this helper already tolerates.
+                    Ok(response) if require_confirmation && !rotation_v5::confirmed(&response, peer) => {
+                        Some("peer did not confirm the requested rotation".to_owned())
+                    }
+                    Err(_) if require_confirmation => Some("peer returned an invalid rotation acknowledgement".to_owned()),
+                    // Preserve legacy rotation's handling of empty MinIO replies.
                     Ok(_) | Err(_) => None,
                 },
             };
@@ -4781,7 +4859,7 @@ fn drive_pending_rotation<'a>(
 fn resume_pending_rotation<'a>(state: &'a SiteReplicationState, pending: &'a PendingRotation) -> BoxFuture<'a, ()> {
     Box::pin(async move {
         let local_peer = current_local_runtime_peer(state);
-        match drive_pending_rotation(pending, &local_peer).await {
+        match drive_pending_rotation(pending, &local_peer, state.rotation_receipts.contains_key(&pending.id)).await {
             Ok((peer_errors, complete)) => {
                 if complete && peer_errors.is_empty() {
                     info!(
@@ -4820,7 +4898,7 @@ fn mark_pending_endpoint_refresh_peer_acked(refresh_id: &str, deployment_id: &st
     let refresh_id = refresh_id.to_string();
     let deployment_id = deployment_id.to_string();
     Box::pin(async move {
-        update_site_replication_state_when_changed(move |state| {
+        update_site_replication_topology_when_changed(move |state| {
             let Some(pending) = state
                 .pending_endpoint_refresh
                 .as_mut()
@@ -4852,7 +4930,7 @@ fn finalize_pending_endpoint_refresh_if_complete<'a>(
         refresh_bucket_targets_after_endpoint_edit(refresh_id, service_account_secret_key).await?;
 
         let refresh_id = refresh_id.to_string();
-        update_site_replication_state_when_changed(move |state| {
+        update_site_replication_topology_when_changed(move |state| {
             let Some(pending) = pending_endpoint_refresh(state).filter(|pending| pending.id == refresh_id) else {
                 return Ok(StateCommit::Unchanged(true));
             };
@@ -4873,6 +4951,7 @@ fn drive_pending_endpoint_refresh<'a>(
     pending: &'a PendingEndpointRefresh,
 ) -> BoxFuture<'a, S3Result<(Vec<String>, bool)>> {
     Box::pin(async move {
+        admin_endpoint::registered_peers().await?;
         if state.service_account_access_key.is_empty() {
             return Err(s3_error!(InvalidRequest, "site replication service account is not configured"));
         }
@@ -5018,7 +5097,7 @@ fn pending_remove_ready_to_finalize<'a>(
 fn clear_pending_remove(remove_id: &str) -> BoxFuture<'static, S3Result<()>> {
     let remove_id = remove_id.to_string();
     Box::pin(async move {
-        update_site_replication_state_when_changed(move |state| {
+        update_site_replication_topology_when_changed(move |state| {
             if state.pending_remove.as_ref().is_none_or(|pending| pending.id != remove_id) {
                 return Ok(StateCommit::Unchanged(()));
             }
@@ -5047,6 +5126,7 @@ fn drive_pending_remove<'a>(
     local_peer: &'a PeerInfo,
 ) -> BoxFuture<'a, S3Result<(Vec<String>, bool)>> {
     Box::pin(async move {
+        admin_endpoint::registered_peers().await?;
         let mut peer_errors = Vec::new();
         let mut secret_candidates = pending_remove.secret_candidates.clone();
         if pending_remove.service_account_access_key.is_empty() {
@@ -5075,7 +5155,7 @@ fn drive_pending_remove<'a>(
                         .unwrap_or_default()
                 );
                 if let Err(err) = PeerAdminRequest::put(
-                    &runtime_peer_connection(peer)?,
+                    &runtime_peer_admin_connection(peer).await?,
                     &remove_path,
                     &pending_remove.service_account_access_key,
                 )
@@ -5243,6 +5323,11 @@ fn apply_site_resync_target_status(bucket: &mut ResyncBucketStatus, target: &rep
 }
 
 fn summarize_site_resync_status(status: &mut SRResyncOpStatus, now: OffsetDateTime) {
+    status.updated_at = Some(now);
+    summarize_site_resync_progress(status);
+}
+
+fn summarize_site_resync_progress(status: &mut SRResyncOpStatus) {
     status.total_buckets = status.buckets.len() as u64;
     status.pending_buckets = 0;
     status.running_buckets = 0;
@@ -5268,7 +5353,6 @@ fn summarize_site_resync_status(status: &mut SRResyncOpStatus, now: OffsetDateTi
         status.failed_bytes = status.failed_bytes.saturating_add(bucket.failed_bytes);
     }
 
-    status.updated_at = Some(now);
     status.status = if status.failed_buckets > 0 { "failed" } else { "success" }.to_string();
     let has_active_buckets = status.pending_buckets > 0
         || status.running_buckets > 0
@@ -5290,7 +5374,7 @@ fn summarize_site_resync_status(status: &mut SRResyncOpStatus, now: OffsetDateTi
     }
     .to_string();
     if matches!(status.state.as_str(), "completed" | "canceled" | "failed") && status.completed_at.is_none() {
-        status.completed_at = Some(now);
+        status.completed_at = status.updated_at;
     }
     status.err_detail = if status.failed_buckets > 0 {
         format!("{} of {} buckets failed", status.failed_buckets, status.total_buckets)
@@ -5825,6 +5909,7 @@ fn cleanup_removed_site_replication_buckets<'a>(removed_deployment_ids: &'a Hash
             return Ok(0);
         }
 
+        admin_endpoint::registered_peers().await?;
         let store = current_object_store_handle()
             .ok_or_else(|| s3_error!(InternalError, "object store is unavailable during cleanup"))?;
         let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
@@ -5903,7 +5988,7 @@ fn probe_reverse_peer_reachability<'a>(
             if peer.deployment_id == local_peer.deployment_id || same_identity_endpoint(&peer.endpoint, &local_peer.endpoint) {
                 continue;
             }
-            let connection = match runtime_peer_connection(peer) {
+            let connection = match runtime_peer_admin_connection(peer).await {
                 Ok(connection) => connection,
                 Err(err) => {
                     errors.push(format!("{} is not reachable from this site: {err}", peer.endpoint));
@@ -6142,6 +6227,7 @@ fn refresh_bucket_targets_after_endpoint_edit<'a>(
     service_account_secret_key: &'a str,
 ) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
+        admin_endpoint::registered_peers().await?;
         let store = current_object_store_handle()
             .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "object store is not initialized".to_string()))?;
         let buckets = store.list_bucket(&BucketOptions::default()).await.map_err(ApiError::from)?;
@@ -6489,6 +6575,99 @@ fn cancel_site_bucket_resync<'a>(bucket: &'a str, target_arn: &'a str, resync_id
 
         bucket_status
     })
+}
+
+fn recorded_site_resync_status(
+    state: SiteReplicationState,
+    local_id: &str,
+    resync_id: &str,
+) -> S3Result<(String, SRResyncOpStatus)> {
+    let mut matches = state
+        .resync_status
+        .into_iter()
+        .filter(|(_, status)| !resync_id.is_empty() && status.resync_id == resync_id);
+    let (peer_id, status) = matches.next().ok_or_else(|| s3_error!(NoSuchKey, "site resync not found"))?;
+    if matches.next().is_some()
+        || local_id.is_empty()
+        || !state.peers.contains_key(local_id)
+        || peer_id.is_empty()
+        || peer_id == local_id
+        || state.peers.get(&peer_id).is_none_or(|peer| peer.deployment_id != peer_id)
+        || status.truncated
+        || !status.next_continuation_token.is_empty()
+    {
+        return Err(s3_error!(ServiceUnavailable, "site resync identity is unavailable"));
+    }
+    for bucket in &status.buckets {
+        // A v3 manifest can contain unstarted or failed buckets before a
+        // generation has been assigned to their individual target.
+        if (bucket.generation != 0 && bucket.generation != status.generation)
+            || replication_target_arn_deployment_id(&bucket.target_arn).is_some_and(|id| id != peer_id)
+        {
+            return Err(s3_error!(ServiceUnavailable, "site resync target is inconsistent"));
+        }
+    }
+    Ok((peer_id, status))
+}
+
+fn observe_site_resync_bucket(
+    bucket: &mut ResyncBucketStatus,
+    resync_id: &str,
+    live: &replication::BucketReplicationResyncStatus,
+) -> bool {
+    let Some(target) = live.targets_map.get(&bucket.target_arn) else {
+        return false;
+    };
+    if target.resync_id != resync_id
+        || (!target.bucket.is_empty() && target.bucket != bucket.bucket)
+        || target.resync_status == replication::ResyncStatusType::NoResync
+        || (site_bucket_resync_is_active(target.resync_status) && target.last_update < bucket.updated_at)
+    {
+        return false;
+    }
+    let (started, updated) = (bucket.started_at, bucket.updated_at);
+    apply_site_resync_target_status(bucket, target);
+    bucket.started_at = bucket.started_at.or(started);
+    bucket.updated_at = bucket.updated_at.max(updated);
+    true
+}
+
+/// Read one site run without admitting, recovering or persisting bucket work.
+/// Only recorded progress timestamps contribute to the returned snapshot.
+pub(super) async fn read_site_resync_status(resync_id: &str) -> S3Result<(String, SRResyncOpStatus)> {
+    let local_id = current_deployment_id().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    let (peer_id, mut status) = recorded_site_resync_status(load_site_replication_state().await?, &local_id, resync_id)?;
+    let Some(pool) = current_replication_pool_handle() else {
+        return Ok((peer_id, status));
+    };
+    let recorded_update = status.updated_at;
+    let mut read_progress = false;
+    let mut changed = false;
+    for bucket in &mut status.buckets {
+        if bucket.target_arn.is_empty() || !matches!(bucket.status.as_str(), "pending" | "running" | "started" | "conflict") {
+            continue;
+        }
+        read_progress = true;
+        let live = pool
+            .get_bucket_resync_status(&bucket.bucket)
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable, "site resync progress is unavailable"))?;
+        if observe_site_resync_bucket(bucket, resync_id, &live) {
+            status.updated_at = status.updated_at.max(bucket.updated_at);
+            changed = true;
+        }
+    }
+    if read_progress {
+        // A cancel or replacement can race the independent per-bucket reads.
+        let (current_peer, current) = recorded_site_resync_status(load_site_replication_state().await?, &local_id, resync_id)?;
+        if current_peer != peer_id || current.generation != status.generation || current.updated_at != recorded_update {
+            return Err(s3_error!(ServiceUnavailable, "site resync changed during the read"));
+        }
+    }
+    if changed {
+        summarize_site_resync_progress(&mut status);
+    }
+    Ok((peer_id, status))
 }
 
 fn refresh_site_resync_status<'a>(mut status: SRResyncOpStatus, peer: &'a PeerInfo) -> BoxFuture<'a, SRResyncOpStatus> {
@@ -6882,7 +7061,7 @@ fn apply_bucket_meta_item(item: SRBucketMeta) -> BoxFuture<'static, S3Result<()>
                             "unsupported bucket quota reservation protocol".to_string(),
                         ));
                     }
-                    if quota.uses_durable_reservations() {
+                    if quota.reservation_protocol.is_some() {
                         let proof = crate::admin::storage_api::acquire_or_probe_cross_pool_fence_fleet_proof()
                             .await
                             .ok_or_else(|| {
@@ -7350,10 +7529,22 @@ fn apply_iam_sts_account_item<'a>(
             claims: Some(claims),
             ..Default::default()
         };
-        iam_sys
-            .set_temp_user(&sts_credential.access_key, &cred, compatibility_policy)
-            .await
-            .map_err(ApiError::from)?;
+        if let Some(stamp) = sts_credential.parent_updated_at {
+            if compatibility_policy.is_some()
+                || cred
+                    .claims
+                    .as_ref()
+                    .is_some_and(|c| c.contains_key(OIDC_VIRTUAL_PARENT_CLAIM))
+            {
+                return Err(s3_error!(InvalidRequest, "Unexpected regular parent revision"));
+            }
+            iam_sys.replicate_parent_session(&cred, stamp).await.map_err(ApiError::from)?;
+        } else {
+            iam_sys
+                .set_temp_user(&sts_credential.access_key, &cred, compatibility_policy)
+                .await
+                .map_err(ApiError::from)?;
+        }
         Ok(())
     })
 }
@@ -7606,6 +7797,9 @@ fn adopt_add_commit_state(state: &mut SiteReplicationState, next_state: SiteRepl
         updated_at,
         resync_status: _,
         pending_rotation: _,
+        rotation_receipts: _,
+        ordinary_removals: _,
+        additions: _,
         pending_remove: _,
         pending_remove_v2: _,
         remove_v2_receipts: _,
@@ -7681,13 +7875,53 @@ impl Operation for SiteReplicationAddHandler {
         let replicate_ilm_expiry = sr_add_replicate_ilm_expiry(req.uri());
         let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
         let lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
-        let mut sites: Vec<PeerSite> = read_site_replication_json(req, &cred.secret_key, true).await?;
+        let local_registration = match current_deployment_id() {
+            Some(id) => admin_endpoint::registered_peer(&id).await?,
+            None => None,
+        };
+        let require_registered = local_registration.is_some();
+        let local_endpoint = local_registration.map_or(local_endpoint, |binding| binding.data_origin().to_owned());
+        let sites: Vec<PeerSite> = read_site_replication_json(req, &cred.secret_key, true).await?;
         let admin_access_key = cred.access_key.clone();
-        let admission_store = current_object_store_handle()
-            .ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()))?;
-        let list_store = admission_store.clone();
-        let lifecycle_store = admission_store.clone();
-        let (state, edit_generation, local_peer, service_account_secret_key, mut initial_sync_errors, _add_guard) =
+        let initial_sync_errors = execute_site_add(
+            sites,
+            admin_access_key,
+            local_endpoint,
+            require_registered,
+            replicate_ilm_expiry,
+            lifecycle_guard,
+            None,
+        )
+        .await?;
+        owned_json_response(
+            StatusCode::OK,
+            &ReplicateAddStatus {
+                success: true,
+                status: SITE_REPL_ADD_SUCCESS.to_string(),
+                initial_sync_error_message: initial_sync_errors.render(),
+                api_version: Some(SITE_REPL_API_VERSION.to_string()),
+                ..Default::default()
+            },
+        )
+    }
+}
+
+// Both protocols use the same bucket barrier, two-phase join and bootstrap.
+// V5 additionally pins the registered transports and journals its progress.
+async fn execute_site_add(
+    mut sites: Vec<PeerSite>,
+    admin_access_key: String,
+    local_endpoint: String,
+    require_registered: bool,
+    replicate_ilm_expiry: bool,
+    lifecycle_guard: SiteReplicationLifecycleGuard,
+    admission: Option<std::sync::Arc<add_v5::Admission>>,
+) -> S3Result<SiteReplicationErrorSummary> {
+    let admission_store =
+        current_object_store_handle().ok_or_else(|| S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()))?;
+    let list_store = admission_store.clone();
+    let lifecycle_store = admission_store.clone();
+    let (state, edit_generation, local_peer, service_account_secret_key, mut initial_sync_errors, _add_guard) =
             with_config_object_write_lock(lifecycle_store, SITE_REMOVE_V2_ADMISSION_LOCK.to_string(), move |_guard| async move {
             with_site_replication_bucket_mutation_admission_lock(admission_store, move || async move {
                 // The writer starts before the local bucket snapshot and stays
@@ -7705,10 +7939,18 @@ impl Operation for SiteReplicationAddHandler {
                 }
                 let local_peer = local_peer_for_add(local_endpoint, &current_state, &mut sites);
                 validate_add_sites(&current_state, &sites, &local_peer)?;
-                let preflight_infos = add_preflight_infos(&sites, &current_state, &local_peer).await?;
+                let preflight_infos = add_preflight_infos(&sites, &current_state, &local_peer, admission.as_deref()).await?;
                 validate_add_preflight_topology(&preflight_infos, &local_peer)?;
                 let expected_updated_at = current_state.updated_at;
-                require_add_peer_tls_capability(&sites, &local_peer).await?;
+                require_add_peer_tls_capability(&sites, &local_peer, admission.as_deref()).await?;
+                if require_registered {
+                    let registrations = admin_endpoint::registered_peers().await?;
+                    if preflight_infos.iter().any(|site| {
+                        !Uuid::parse_str(&site.deployment_id).is_ok_and(|id| registrations.contains_key(&id))
+                    }) {
+                        return Err(s3_error!(PreconditionFailed, "register all site replication peers before adding"));
+                    }
+                }
                 // Early exit on a state that moved under the preflight probes, BEFORE
                 // the IAM write and the join fan-out change anything remote. Advisory
                 // only — the binding check is the CAS inside the commit — but it fences
@@ -7717,8 +7959,14 @@ impl Operation for SiteReplicationAddHandler {
                 let latest_state = load_site_replication_state().await?;
                 ensure_edit_precondition(&latest_state, expected_updated_at, None, "add preflight")?;
                 let current_state = latest_state;
+                if let Some(add) = &admission {
+                    add.begin(expected_updated_at, &preflight_infos).await?;
+                }
                 let (service_account_access_key, service_account_secret_key) =
                     ensure_site_replicator_service_account(&admin_access_key, false).await?;
+                if let Some(add) = &admission {
+                    add.service_account_ready().await?;
+                }
                 let expected_buckets: HashSet<String> =
                     preflight_infos.iter().flat_map(|info| info.buckets.keys().cloned()).collect();
                 let bootstrap_buckets: HashSet<String> = preflight_infos
@@ -7749,10 +7997,13 @@ impl Operation for SiteReplicationAddHandler {
                     defer_sync_state_enable: true,
                     defer_initial_sync: true,
                 };
-                let peer_join_path = with_site_replication_bootstrap_token(
+                let mut peer_join_path = with_site_replication_bootstrap_token(
                     SITE_REPLICATION_PEER_JOIN_PATH,
                     &add_in_progress_guard.token.to_string(),
                 );
+                if require_registered {
+                    peer_join_path.push_str("&require-registered-admin=true");
+                }
 
                 // Install every site's service account before any receiver probes or
                 // backfills to a peer that may not have joined yet. Reuse the join
@@ -7775,7 +8026,18 @@ impl Operation for SiteReplicationAddHandler {
                         let mut peer_join_req = join_req.clone();
                         peer_join_req.defer_initial_sync = defer_initial_sync;
                         peer_join_req.request.svc_acct_parent = site.access_key.clone();
-                        let connection = PeerConnection::try_from(site)?;
+                        let (connection, registered_deployment) = add_management_connection(site, admission.as_deref(), false).await?;
+                        if let Some(deployment_id) = registered_deployment {
+                            admin_endpoint::require_same_deployment(deployment_id, &preflight.deployment_id)?;
+                        }
+                        let pinned_path;
+                        let path = if admission.is_some() {
+                            let expected = registered_deployment.ok_or_else(|| s3_error!(PreconditionFailed))?;
+                            pinned_path = format!("{path}&expectedDeploymentId={expected}");
+                            &pinned_path
+                        } else {
+                            path
+                        };
                         let body = PeerAdminRequest::put(&connection, path, &site.access_key)
                             .send(&site.secret_key, &peer_join_req)
                             .await?;
@@ -7789,6 +8051,12 @@ impl Operation for SiteReplicationAddHandler {
                                 format!("parse peer join response from {} failed: {e}", site.endpoint),
                             )
                         })?;
+                        if let Some(deployment_id) = registered_deployment {
+                            admin_endpoint::require_same_deployment(deployment_id, &join_response.peer.deployment_id)?;
+                        }
+                        if let Some(add) = &admission {
+                            add.acknowledge(&join_response, defer_initial_sync).await?;
+                        }
                         if join_response.initial_sync_deferred {
                             if defer_initial_sync {
                                 deferred_endpoints.insert(site_identity_key(&site.endpoint));
@@ -7847,7 +8115,7 @@ impl Operation for SiteReplicationAddHandler {
                     })
                     .collect::<HashSet<_>>();
                 ensure_add_bucket_set_matches_preflight(&expected_buckets, &present)?;
-                let (state, edit_generation) = update_site_replication_state(move |state| {
+                let commit = move |state: &mut SiteReplicationState| {
                     if state.updated_at != expected_updated_at || pending_endpoint_refresh(state).is_some() || state.pending_remove_v2.is_some() {
                         return Err(s3_error!(
                             InvalidRequest,
@@ -7855,10 +8123,16 @@ impl Operation for SiteReplicationAddHandler {
                         ));
                     }
                     adopt_add_commit_state(state, next_state);
-                    let edit_generation = next_peer_edit_generation(state);
-                    Ok((state.clone(), edit_generation))
-                })
-                .await?;
+                    Ok(next_peer_edit_generation(state))
+                };
+                let (state, edit_generation) = if let Some(add) = admission {
+                    add.commit(commit).await?
+                } else {
+                    update_site_replication_topology(move |state| {
+                        let edit_generation = commit(state)?;
+                        Ok((state.clone(), edit_generation))
+                    }).await?
+                };
                 Ok((
                     state,
                     edit_generation,
@@ -7871,57 +8145,44 @@ impl Operation for SiteReplicationAddHandler {
             .await
             }).await.map_err(|err| S3Error::from(ApiError::from(err)))??;
 
-        // The finalize fan-out delivers peer-edit payloads, so it carries the
-        // generation allocated in the commit above: the receiving site orders
-        // it against any edit that follows instead of applying whichever
-        // delivery happens to arrive last. It runs outside the transaction —
-        // holding the state-object lock across peer traffic would block every
-        // node of this site, including this add's own retry bookkeeping.
-        let local_deployment_id = current_deployment_id();
-        let finalize_edit_path = peer_edit_path_with_fence(local_deployment_id.as_deref(), edit_generation);
-        for target in state.peers.values() {
-            if target.deployment_id == local_peer.deployment_id || same_identity_endpoint(&target.endpoint, &local_peer.endpoint)
-            {
+    // The finalize fan-out delivers peer-edit payloads, so it carries the
+    // generation allocated in the commit above: the receiving site orders
+    // it against any edit that follows instead of applying whichever
+    // delivery happens to arrive last. It runs outside the transaction —
+    // holding the state-object lock across peer traffic would block every
+    // node of this site, including this add's own retry bookkeeping.
+    let local_deployment_id = current_deployment_id();
+    let finalize_edit_path = peer_edit_path_with_fence(local_deployment_id.as_deref(), edit_generation);
+    for target in state.peers.values() {
+        if target.deployment_id == local_peer.deployment_id || same_identity_endpoint(&target.endpoint, &local_peer.endpoint) {
+            continue;
+        }
+        let transport = match PeerTransport::for_runtime_peer(target).await {
+            Ok(transport) => transport,
+            Err(err) => {
+                initial_sync_errors.push(format!("{}: finalize peer sync state failed: {err}", target.endpoint));
                 continue;
             }
-            let transport = match PeerTransport::for_runtime_peer(target).await {
-                Ok(transport) => transport,
-                Err(err) => {
-                    initial_sync_errors.push(format!("{}: finalize peer sync state failed: {err}", target.endpoint));
-                    continue;
-                }
-            };
-            for peer in state.peers.values() {
-                if let Err(err) =
-                    PeerAdminRequest::put(&transport.connection, &finalize_edit_path, &state.service_account_access_key)
-                        .with_client(&transport.client)
-                        .send(&service_account_secret_key, peer)
-                        .await
-                {
-                    initial_sync_errors
-                        .push(format!("{}: finalize sync state for {} failed: {err}", target.endpoint, peer.endpoint));
-                }
+        };
+        for peer in state.peers.values() {
+            if let Err(err) = PeerAdminRequest::put(&transport.connection, &finalize_edit_path, &state.service_account_access_key)
+                .with_client(&transport.client)
+                .send(&service_account_secret_key, peer)
+                .await
+            {
+                initial_sync_errors.push(format!("{}: finalize sync state for {} failed: {err}", target.endpoint, peer.endpoint));
             }
         }
-
-        initial_sync_errors.extend(bootstrap_existing_metadata_after_add(&state, &local_peer, &service_account_secret_key).await);
-
-        // Fix 1: back-fill pre-existing buckets so objects created before `replicate add`
-        // are not silently left out of replication. Per-bucket failures are surfaced in the add
-        // response below (BUG2) rather than swallowed; they do not abort the overall add.
-        initial_sync_errors.extend(backfill_existing_buckets_after_add(&state, &local_peer, None).await);
-
-        owned_json_response(
-            StatusCode::OK,
-            &ReplicateAddStatus {
-                success: true,
-                status: SITE_REPL_ADD_SUCCESS.to_string(),
-                initial_sync_error_message: initial_sync_errors.render(),
-                api_version: Some(SITE_REPL_API_VERSION.to_string()),
-                ..Default::default()
-            },
-        )
     }
+
+    initial_sync_errors.extend(bootstrap_existing_metadata_after_add(&state, &local_peer, &service_account_secret_key).await);
+
+    // Fix 1: back-fill pre-existing buckets so objects created before `replicate add`
+    // are not silently left out of replication. Per-bucket failures are surfaced in the add
+    // response below (BUG2) rather than swallowed; they do not abort the overall add.
+    initial_sync_errors.extend(backfill_existing_buckets_after_add(&state, &local_peer, None).await);
+
+    Ok(initial_sync_errors)
 }
 
 pub struct SiteReplicationRemoveHandler {}
@@ -7943,7 +8204,7 @@ impl Operation for SiteReplicationRemoveHandler {
         let (pending_remove, local_peer) =
             with_config_object_write_lock(admission_store, SITE_REMOVE_V2_ADMISSION_LOCK.to_string(), move |_guard| async move {
                 let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
-                update_site_replication_state_when_changed(move |state| {
+                update_site_replication_topology_when_changed(move |state| {
                     let local_peer = local_peer_at_endpoint(local_endpoint, state);
                     if let Some(pending) = pending_endpoint_refresh(state)
                         && !pending_endpoint_refresh_allows_remove(state, &pending, &local_peer, &remove_req)
@@ -8039,6 +8300,11 @@ impl Operation for SiteReplicationInfoHandler {
     }
 }
 
+fn peer_state_metainfo(uri: &Uri, state: &SiteReplicationState, local_peer: &PeerInfo) -> Option<SRInfo> {
+    // Only the standalone identity probe can skip both inventories. Keep mixed queries on the full filter path.
+    (uri.query() == Some("peer-state=true")).then(|| rustfs_site_replication::build_sr_peer_state_info(state, local_peer))
+}
+
 pub struct SiteReplicationMetaInfoHandler {}
 
 #[async_trait::async_trait]
@@ -8047,8 +8313,13 @@ impl Operation for SiteReplicationMetaInfoHandler {
         validate_site_replication_admin_request(&req, AdminAction::SiteReplicationInfoAction).await?;
         let state = load_site_replication_state().await?;
         let local_peer = current_local_peer(&req, &state);
-        let opts = sr_status_options(req.uri());
-        let info = filter_sr_info(build_sr_info(&state, &local_peer).await?, &opts);
+        let info = match peer_state_metainfo(req.uri(), &state, &local_peer) {
+            Some(info) => info,
+            None => {
+                let opts = sr_status_options(req.uri());
+                filter_sr_info(build_sr_info(&state, &local_peer).await?, &opts)
+            }
+        };
         owned_json_response(StatusCode::OK, &info)
     }
 }
@@ -8230,7 +8501,7 @@ where
                 apply_iam(join_req.clone(), fresh.clone()).await?;
 
                 let incoming_updated_at = join_req.updated_at;
-                update_site_replication_state_when_changed(move |state| {
+                update_site_replication_topology_when_changed(move |state| {
                     if state.pending_remove_v2.is_some() {
                         return Err(s3_error!(InvalidRequest, "durable decommission is pending"));
                     }
@@ -8364,9 +8635,10 @@ impl Operation for SRPeerJoinHandler {
             authorize_peer_join_caller(&caller, &preflight_state)?;
         }
         let bootstrap_token = site_replication_bootstrap_token(req.uri());
-        let initial_sync_only = query_pairs(req.uri())
-            .get("initial-sync")
-            .is_some_and(|value| value == "true");
+        add_v5::verify_join_destination(req.uri().query().unwrap_or_default(), current_deployment_id().as_deref())?;
+        let query = query_pairs(req.uri());
+        let initial_sync_only = query.get("initial-sync").is_some_and(|value| value == "true");
+        let require_registered = query.get("require-registered-admin").is_some_and(|value| value == "true");
         let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
         // The body is fully read before the admission takes the lifecycle
         // guard: a sender that stalls mid-body must not block this node's
@@ -8381,6 +8653,8 @@ impl Operation for SRPeerJoinHandler {
             join_req.svc_acct_parent.clear();
         }
         validate_join_peer_snapshot(&join_req.peers)?;
+        let local_endpoint = admin_endpoint::registered_local_data_origin(local_endpoint).await?;
+        admin_endpoint::validate_registered_join_peers(&join_req.peers, require_registered).await?;
 
         let _initial_sync_guard = if initial_sync_only {
             Some(SiteReplicationLifecycleGuard::acquire().await?)
@@ -8664,6 +8938,10 @@ impl Operation for SiteReplicationEditHandler {
         }
         let persisted_pending = pending_endpoint_refresh(&current_state);
         let endpoint_refresh_requested = peer_endpoint_refresh_requested(&current_state, &incoming);
+        let registrations = admin_endpoint::registered_peers().await?;
+        if endpoint_refresh_requested {
+            admin_endpoint::validate_registered_peer(&registrations, &incoming)?;
+        }
         if persisted_pending.is_some() && !endpoint_refresh_requested {
             return Err(s3_error!(InvalidRequest, "an endpoint target refresh is already pending"));
         }
@@ -8726,7 +9004,7 @@ impl Operation for SiteReplicationEditHandler {
             // No peers to notify: the edit is the whole operation, so it is
             // computed and committed in one transaction.
             let incoming = incoming.clone();
-            update_site_replication_state(move |state| {
+            update_site_replication_topology(move |state| {
                 ensure_edit_precondition(state, expected_updated_at, expected_pending_id.as_ref(), "the edit")?;
                 *state = edit_state(std::mem::take(state), incoming, ilm_expiry_override);
                 Ok(())
@@ -8784,7 +9062,7 @@ impl Operation for SiteReplicationEditHandler {
                 // that landed during the capability probes above cannot be
                 // overwritten by this snapshot.
                 let expected_pending_id = expected_pending_id.clone();
-                let pending = update_site_replication_state(move |state| {
+                let pending = update_site_replication_topology(move |state| {
                     ensure_edit_precondition(state, expected_updated_at, expected_pending_id.as_ref(), "capability probe")?;
                     let pending = merge_pending_endpoint_refresh(state, &pending, std::iter::empty::<String>())?;
                     set_pending_endpoint_refresh(state, pending.clone())?;
@@ -8827,7 +9105,7 @@ impl Operation for SiteReplicationEditHandler {
                 }
 
                 let acked_pending_id = pending_id.clone();
-                let service_account_access_key = update_site_replication_state(move |state| {
+                let service_account_access_key = update_site_replication_topology(move |state| {
                     let Some(pending) = pending_endpoint_refresh(state).filter(|pending| pending.id == acked_pending_id) else {
                         return Err(endpoint_refresh_state_changed());
                     };
@@ -8841,7 +9119,7 @@ impl Operation for SiteReplicationEditHandler {
                 }
                 let service_account_secret_key = site_replicator_service_account_secret(&service_account_access_key).await?;
                 refresh_bucket_targets_after_endpoint_edit(&pending_id, &service_account_secret_key).await?;
-                update_site_replication_state(move |state| {
+                update_site_replication_topology(move |state| {
                     let Some(pending) = pending_endpoint_refresh(state).filter(|pending| pending.id == pending_id) else {
                         return Err(endpoint_refresh_state_changed());
                     };
@@ -8863,7 +9141,7 @@ impl Operation for SiteReplicationEditHandler {
                 // state-object lock, so it orders this edit against one
                 // another node of this site accepts concurrently.
                 let incoming = incoming.clone();
-                let (edit_generation, peers_to_send) = update_site_replication_state(move |state| {
+                let (edit_generation, peers_to_send) = update_site_replication_topology(move |state| {
                     ensure_edit_precondition(state, expected_updated_at, expected_pending_id.as_ref(), "the edit")?;
                     *state = edit_state(std::mem::take(state), incoming.clone(), ilm_expiry_override);
                     let peers_to_send: Vec<PeerInfo> = if ilm_expiry_override.is_some() {
@@ -8979,12 +9257,15 @@ impl Operation for SRPeerEditHandler {
         let endpoint_refresh_requested = queries.get("refresh-targets").is_some_and(|value| value == "true");
         let commit_fence = peer_edit_fence(&queries);
         let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
-        let (refresh_id, incoming) = if endpoint_refresh_requested {
+        let local_endpoint = admin_endpoint::registered_local_data_origin(local_endpoint).await?;
+        let (refresh_id, incoming): (Option<String>, PeerInfo) = if endpoint_refresh_requested {
             let refresh: EndpointRefreshRequest = read_site_replication_json(req, "", false).await?;
             (Some(refresh.id), refresh.peer)
         } else {
             (None, read_site_replication_json(req, "", false).await?)
         };
+
+        let registered_peers = admin_endpoint::registered_peers().await?;
 
         // Everything the delivery is checked against — the fence, the pending
         // operations, the peer it names — is read inside the transaction that
@@ -8992,7 +9273,7 @@ impl Operation for SRPeerEditHandler {
         // let the check pass on one snapshot and the write land on another.
         let commit_endpoint = local_endpoint.clone();
         let commit_refresh_id = refresh_id.clone();
-        let outcome = update_site_replication_state_when_changed(move |state| {
+        let outcome = update_site_replication_topology_when_changed(move |state| {
             require_site_replicator_on_peer_route(&cred, state)?;
             let mut incoming = incoming;
             let local_peer = local_peer_at_endpoint(commit_endpoint, state);
@@ -9038,6 +9319,7 @@ impl Operation for SRPeerEditHandler {
                 }
             }
             align_peer_edit_deployment_id(state, &mut incoming);
+            admin_endpoint::validate_registered_peer(&registered_peers, &incoming)?;
             if endpoint_refresh_requested
                 && pending_endpoint_refresh(state).is_some_and(|pending| commit_refresh_id.as_deref() != Some(&pending.id))
             {
@@ -9121,7 +9403,7 @@ impl Operation for SRPeerEditHandler {
             // The bucket-target rewrite talks to the store for every bucket;
             // it runs between the two transactions, never inside one.
             refresh_bucket_targets_after_endpoint_edit(&pending_id, &service_account_secret_key).await?;
-            let committed = update_site_replication_state_when_changed(move |state| {
+            let committed = update_site_replication_topology_when_changed(move |state| {
                 let local_peer = local_peer_at_endpoint(local_endpoint, state);
                 let Some(pending) = pending_endpoint_refresh(state).filter(|pending| pending.id == pending_id) else {
                     return Ok(StateCommit::Unchanged(false));
@@ -9171,7 +9453,7 @@ impl Operation for SRPeerRemoveHandler {
         let remove_req: SRRemoveReq = read_site_replication_json(req, "", false).await?;
         let _lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
         let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.write().await;
-        let removed_deployment_ids = update_site_replication_state(move |state| {
+        let removed_deployment_ids = update_site_replication_topology(move |state| {
             if state.pending_remove_v2.is_some() {
                 return Err(s3_error!(InvalidRequest, "legacy peer removal cannot cross a durable decommission"));
             }
@@ -9390,7 +9672,7 @@ impl Operation for SRStateEditHandler {
         let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationOperationAction).await?;
         reject_site_replicator_on_public_admin(&cred)?;
         let body: SRStateEditReq = read_site_replication_json(req, "", false).await?;
-        update_site_replication_state(move |state| {
+        update_site_replication_topology(move |state| {
             if state.pending_remove_v2.is_some() {
                 return Err(s3_error!(InvalidRequest, "durable decommission is pending"));
             }
@@ -9533,45 +9815,48 @@ impl Operation for SRRotateServiceAccountHandler {
         let _lifecycle_guard = SiteReplicationLifecycleGuard::acquire().await?;
         let local_endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
         let rotation_parent = cred.access_key.clone();
-        let (pending_rotation, local_peer, previous_access_key) = update_site_replication_state_when_changed(move |state| {
-            if !state.enabled() {
-                return Err(s3_error!(InvalidRequest, "site replication is not configured"));
-            }
-            if pending_endpoint_refresh(state).is_some() {
-                return Err(s3_error!(InvalidRequest, "endpoint target refresh is pending"));
-            }
-            if state.removal_pending() {
-                return Err(s3_error!(InvalidRequest, "site replication remove is pending"));
-            }
-            let local_peer = local_peer_at_endpoint(local_endpoint, state);
-            let previous_access_key = state.service_account_access_key.clone();
+        let (pending_rotation, local_peer, previous_access_key, require_confirmation) =
+            update_site_replication_state_when_changed(move |state| {
+                if !state.enabled() {
+                    return Err(s3_error!(InvalidRequest, "site replication is not configured"));
+                }
+                if pending_endpoint_refresh(state).is_some() {
+                    return Err(s3_error!(InvalidRequest, "endpoint target refresh is pending"));
+                }
+                if state.removal_pending() {
+                    return Err(s3_error!(InvalidRequest, "site replication remove is pending"));
+                }
+                let local_peer = local_peer_at_endpoint(local_endpoint, state);
+                let previous_access_key = state.service_account_access_key.clone();
 
-            // Resuming a rotation another attempt already recorded must
-            // not rewrite the state: the pending record is the contract
-            // the peers were told about.
-            if let Some(pending) = state.pending_rotation.clone() {
-                return Ok(StateCommit::Unchanged((pending, local_peer, previous_access_key)));
-            }
+                // Resuming a rotation another attempt already recorded must
+                // not rewrite the state: the pending record is the contract
+                // the peers were told about.
+                if let Some(pending) = state.pending_rotation.clone() {
+                    let strict = state.rotation_receipts.contains_key(&pending.id);
+                    return Ok(StateCommit::Unchanged((pending, local_peer, previous_access_key, strict)));
+                }
 
-            let new_secret_key = rustfs_credentials::gen_secret_key(40)
-                .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("generate secret key failed: {e}")))?;
-            state.service_account_access_key = SITE_REPLICATOR_SERVICE_ACCOUNT.to_string();
-            state.service_account_parent = rotation_parent.clone();
-            state.updated_at = Some(OffsetDateTime::now_utc());
-            let pending = PendingRotation {
-                id: Uuid::new_v4().to_string(),
-                access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
-                parent: rotation_parent,
-                new_secret_key,
-                secret_candidates: legacy_site_replicator_state_secret(state).into_iter().collect(),
-                peers: state.peers.clone(),
-                acked_deployment_ids: BTreeSet::new(),
-                updated_at: state.updated_at,
-            };
-            state.pending_rotation = Some(pending.clone());
-            Ok(StateCommit::Changed((pending, local_peer, previous_access_key)))
-        })
-        .await?;
+                let new_secret_key = rustfs_credentials::gen_secret_key(40)
+                    .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("generate secret key failed: {e}")))?;
+                state.service_account_access_key = SITE_REPLICATOR_SERVICE_ACCOUNT.to_string();
+                state.service_account_parent = rotation_parent.clone();
+                state.updated_at = Some(OffsetDateTime::now_utc());
+                let pending = PendingRotation {
+                    id: Uuid::new_v4().to_string(),
+                    access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+                    parent: rotation_parent,
+                    new_secret_key,
+                    secret_candidates: legacy_site_replicator_state_secret(state).into_iter().collect(),
+                    peers: state.peers.clone(),
+                    acked_deployment_ids: BTreeSet::new(),
+                    updated_at: state.updated_at,
+                };
+                state.pending_rotation = Some(pending.clone());
+                next_peer_edit_generation(state);
+                Ok(StateCommit::Changed((pending, local_peer, previous_access_key, false)))
+            })
+            .await?;
 
         // Record the pre-rotation secret before drive_pending_rotation
         // overwrites the local one: the join push must still be able to sign
@@ -9587,7 +9872,7 @@ impl Operation for SRRotateServiceAccountHandler {
             push_unique_secret_candidate(&mut pending_rotation.secret_candidates, previous_iam_secret);
         }
 
-        let (mut peer_errors, complete) = drive_pending_rotation(&pending_rotation, &local_peer).await?;
+        let (mut peer_errors, complete) = drive_pending_rotation(&pending_rotation, &local_peer, require_confirmation).await?;
         if !complete && peer_errors.is_empty() {
             peer_errors.push("service account rotation is still pending".to_string());
         }

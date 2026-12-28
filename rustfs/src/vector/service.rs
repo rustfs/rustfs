@@ -39,6 +39,7 @@ use super::{
     protocol::{ErrorCode, MAX_TEXT_SEARCH_CONFIGURATIONS, Operation, ProtocolError, Request, Response, dto},
 };
 
+pub(crate) mod by_key;
 mod pages;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +113,7 @@ pub(crate) trait VectorRequestAccess: Send + Sync {
     }
 
     /// Check the main and additional actions against this guarded current definition.
-    /// QueryVectors with queryTexts, a filter, or returnMetadata also requires GetVectors.
+    /// A key query, queryTexts, a filter, or returnMetadata also requires GetVectors.
     /// Finish these checks before granting Managed dataset access.
     async fn authorize_index(
         &self,

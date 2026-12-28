@@ -414,6 +414,7 @@ async fn build_test_scanner() -> (FolderScanner, std::path::PathBuf) {
         coverage_gap: false,
         raw_enumeration_progress: Vec::new(),
         directory_checkpoints: HashMap::new(),
+        directory_turn_mutated: Arc::default(),
         pending_size_reconciliation_keys: HashSet::new(),
         pending_size_reconciliation_scopes: HashSet::new(),
         pending_size_reconciliation_truncated: false,
