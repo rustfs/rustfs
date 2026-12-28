@@ -1440,3 +1440,119 @@ for renderer in render_standalone_deployment render_distributed_statefulset; do
     exit 1
   fi
 done
+
+if [[ -n "$(render_chart | yq eval 'select(.kind == "NetworkPolicy") | .metadata.name' - | sed '/^$/d')" ]]; then
+  echo "NetworkPolicy must not render unless networkPolicy.enabled=true" >&2
+  exit 1
+fi
+
+render_distributed_network_policy() {
+  helm template rustfs "$CHART_DIR" \
+    --namespace rustfs \
+    --set secret.rustfs.access_key=test-access-key \
+    --set secret.rustfs.secret_key=test-secret-key \
+    --set networkPolicy.enabled=true \
+    --show-only templates/networkpolicy.yaml \
+    "$@"
+}
+
+netpol_open=$(render_distributed_network_policy)
+netpol_open_ingress=$(yq eval '[.spec.ingress[] | ([.ports[].port] | join(",")) + ":" + ((.from // []) | length | tostring)] | join(" ")' - <<<"$netpol_open")
+netpol_open_egress=$(yq eval -o=json -I=0 '.spec.egress' - <<<"$netpol_open")
+if [[ "$netpol_open_ingress" != "9000:1 9000,9001:0" || "$netpol_open_egress" != '[{}]' ]]; then
+  echo "Default NetworkPolicy must allow peers and any client on endpoint/console and all egress, got '$netpol_open_ingress' '$netpol_open_egress'" >&2
+  exit 1
+fi
+
+netpol_restricted=$(render_distributed_network_policy \
+  --set networkPolicy.allowExternal=false \
+  --set networkPolicy.allowExternalEgress=false \
+  --set 'networkPolicy.ingressFrom[0].namespaceSelector.matchLabels.name=gateway' \
+  --set 'networkPolicy.extraIngress[0].ports[0].port=9000' \
+  --set 'networkPolicy.extraEgress[0].ports[0].port=443' \
+  --set 'service.extraPorts[0].name=oauth2-proxy' \
+  --set 'service.extraPorts[0].port=4180' \
+  --set 'service.extraPorts[0].targetPort=oauth2-proxy')
+netpol_selector=$(yq eval '.spec.podSelector.matchLabels | to_entries | map(.key + "=" + .value) | join(",")' - <<<"$netpol_restricted")
+netpol_client_ports=$(yq eval '[.spec.ingress[1].ports[].port] | join(",")' - <<<"$netpol_restricted")
+netpol_client_from=$(yq eval '.spec.ingress[1].from[0].namespaceSelector.matchLabels.name' - <<<"$netpol_restricted")
+netpol_egress=$(yq eval '[.spec.egress[] | ([.ports[].port] | join(","))] | join(" ")' - <<<"$netpol_restricted")
+netpol_peer_to=$(yq eval '.spec.egress[1].to[0].podSelector.matchLabels["app.kubernetes.io/name"]' - <<<"$netpol_restricted")
+if [[ "$netpol_selector" != "app.kubernetes.io/name=rustfs,app.kubernetes.io/instance=rustfs" ]]; then
+  echo "NetworkPolicy must select the rustfs pods, got '$netpol_selector'" >&2
+  exit 1
+fi
+if [[ "$netpol_client_ports" != "9000,9001,oauth2-proxy" || "$netpol_client_from" != "gateway" ]]; then
+  echo "allowExternal=false must limit endpoint, console and extra ports to ingressFrom, got '$netpol_client_ports' from '$netpol_client_from'" >&2
+  exit 1
+fi
+if [[ "$(yq eval '.spec.ingress | length' - <<<"$netpol_restricted")" != "3" ]]; then
+  echo "networkPolicy.extraIngress must be appended to the ingress rules" >&2
+  exit 1
+fi
+if [[ "$netpol_egress" != "53,53,5353,5353 9000 443" || "$netpol_peer_to" != "rustfs" ]]; then
+  echo "allowExternalEgress=false must allow only DNS, rustfs peers and extraEgress, got '$netpol_egress'" >&2
+  exit 1
+fi
+
+netpol_peers_only=$(render_chart \
+  --set networkPolicy.enabled=true \
+  --set networkPolicy.allowExternal=false \
+  --show-only templates/networkpolicy.yaml)
+if [[ "$(yq eval '[.spec.ingress[] | [.ports[].port] | join(",")] | join(" ")' - <<<"$netpol_peers_only")" != "9000" ]]; then
+  echo "allowExternal=false without ingressFrom must allow only rustfs pods (incl. helm test pod) in standalone mode" >&2
+  exit 1
+fi
+
+if netpol_fail_open=$(render_distributed_network_policy \
+  --set 'networkPolicy.ingressFrom[0].namespaceSelector.matchLabels.name=gateway' 2>&1); then
+  echo "networkPolicy.ingressFrom with allowExternal=true must fail rendering" >&2
+  exit 1
+fi
+if ! grep -q "networkPolicy.ingressFrom requires networkPolicy.allowExternal=false" <<<"$netpol_fail_open"; then
+  echo "networkPolicy.ingressFrom with allowExternal=true must explain the failure, got '$netpol_fail_open'" >&2
+  exit 1
+fi
+
+netpol_dns=$(render_distributed_network_policy \
+  --set networkPolicy.allowExternalEgress=false \
+  --set 'networkPolicy.dnsPorts={53}' \
+  --set 'networkPolicy.dnsTo[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name=kube-system')
+netpol_dns_rule=$(yq eval '.spec.egress[0] | ([.ports[] | .protocol + "/" + (.port | tostring)] | join(",")) + ":" + .to[0].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]' - <<<"$netpol_dns")
+if [[ "$netpol_dns_rule" != "UDP/53,TCP/53:kube-system" ]]; then
+  echo "networkPolicy.dnsPorts and dnsTo must shape the DNS egress rule, got '$netpol_dns_rule'" >&2
+  exit 1
+fi
+
+netpol_no_dns=$(render_distributed_network_policy \
+  --set networkPolicy.allowExternalEgress=false \
+  --set 'networkPolicy.dnsPorts=null')
+if [[ "$(yq eval '[.spec.egress[] | select((.ports // []) | length == 0)] | length' - <<<"$netpol_no_dns")" != "0" || "$(yq eval '[.spec.egress[].ports[].port] | join(",")' - <<<"$netpol_no_dns")" != "9000" ]]; then
+  echo "Empty networkPolicy.dnsPorts must not render an allow-all egress rule" >&2
+  exit 1
+fi
+
+netpol_labels=$(render_distributed_network_policy --set 'commonLabels.app\.kubernetes\.io/managed-by=argocd')
+if [[ "$(grep -c 'app.kubernetes.io/managed-by:' <<<"$netpol_labels")" != "1" || "$(yq eval '.metadata.labels["app.kubernetes.io/managed-by"]' - <<<"$netpol_labels")" != "argocd" ]]; then
+  echo "commonLabels must override the chart labels on the NetworkPolicy without duplicate keys" >&2
+  exit 1
+fi
+
+render_network_policy_notes() {
+  helm install rustfs "$CHART_DIR" --dry-run=client \
+    --namespace rustfs \
+    --set secret.rustfs.access_key=test-access-key \
+    --set secret.rustfs.secret_key=test-secret-key \
+    --set networkPolicy.enabled=true \
+    --set networkPolicy.allowExternalEgress=false \
+    --set config.rustfs.kms.enabled=true \
+    "$@" | sed -n '/^NOTES:/,$p'
+}
+if ! grep -q "cannot reach the configured KMS or OTLP endpoint" <<<"$(render_network_policy_notes)"; then
+  echo "NOTES must warn when KMS is enabled and egress is restricted without extraEgress" >&2
+  exit 1
+fi
+if grep -q "cannot reach the configured KMS or OTLP endpoint" <<<"$(render_network_policy_notes --set 'networkPolicy.extraEgress[0].ports[0].port=8200')"; then
+  echo "NOTES must not warn when extraEgress is set" >&2
+  exit 1
+fi

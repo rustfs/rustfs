@@ -585,6 +585,22 @@ pdb:
   # Maximum number/percentage of pods that may be made unavailable
   maxUnavailable: 1
 
+networkPolicy:
+  enabled: false
+  # Allow clients from any source to the endpoint, console and service.extraPorts ports.
+  # Set false to allow only the peers in ingressFrom.
+  allowExternal: true
+  # NetworkPolicyPeer list, e.g. the gateway or the namespaces of S3 clients.
+  ingressFrom: []
+  extraIngress: []
+  # Set false to allow only DNS, RustFS peers and extraEgress (OIDC, KMS, replication or OTLP targets).
+  allowExternalEgress: true
+  # DNS ports allowed when allowExternalEgress is false. Rules match the DNS pod port, which is 5353 on some clusters.
+  dnsPorts: [53, 5353]  # Empty blocks DNS.
+  # NetworkPolicyPeer list that limits DNS egress, e.g. the kube-dns pods. Empty allows DNS to any destination.
+  dnsTo: []
+  extraEgress: []
+
 # Whether information about services should be injected into pod's environment variable
 enableServiceLinks: false
 

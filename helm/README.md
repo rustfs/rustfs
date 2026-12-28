@@ -311,6 +311,14 @@ behavior.
 uer. `ClusterIssuer` or `Issuer`. |
 | mtls.existingIssuerRef.group | string | `""` | The group of external/existing certificate issuer. |
 | nameOverride | string | `""` |  |
+| networkPolicy.enabled | bool | `false` | Create a NetworkPolicy for the RustFS pods. Traffic between RustFS pods on the endpoint port is always allowed. |
+| networkPolicy.allowExternal | bool | `true` | Allow any source to reach the endpoint, console and `service.extraPorts` ports. Set `false` to allow only `networkPolicy.ingressFrom`. |
+| networkPolicy.ingressFrom | list | `[]` | NetworkPolicy peers allowed to reach the endpoint, console and `service.extraPorts` ports when `allowExternal` is `false`. |
+| networkPolicy.extraIngress | list | `[]` | Extra ingress rules, e.g. S3-only access from one namespace. |
+| networkPolicy.allowExternalEgress | bool | `true` | Allow all egress. Set `false` to allow only DNS, RustFS pods and `networkPolicy.extraEgress`. |
+| networkPolicy.dnsPorts | list | `[53, 5353]` | DNS ports (UDP and TCP) allowed when `allowExternalEgress` is `false`. Rules match the DNS pod port, which is `5353` on OpenShift and some CoreDNS setups. Empty blocks DNS. |
+| networkPolicy.dnsTo | list | `[]` | NetworkPolicy peers that limit DNS egress, e.g. the `kube-system` DNS pods. Empty allows DNS to any destination, which NodeLocal DNSCache needs. |
+| networkPolicy.extraEgress | list | `[]` | Extra egress rules, e.g. the OIDC provider, KMS, replication or OTLP targets. |
 | nodeSelector | object | `{}` |  |
 | pdb.create | bool | `false` | Enable/disable a Pod Disruption Budget creation |
 | pdb.maxUnavailable | string | `1` |  |
@@ -468,6 +476,29 @@ Notes:
   `pdb.maxUnavailable: 1`, at most one pod of the whole cluster may be
   evicted at a time. This is deliberately conservative — quorum safety
   matters across the union of all pools.
+
+## Network policy notes
+
+* `networkPolicy.ingressFrom` only applies with `networkPolicy.allowExternal: false`;
+  rendering fails if it is set while `allowExternal` is `true`.
+* To limit DNS to the cluster DNS pods (not with NodeLocal DNSCache):
+
+  ```yaml
+  networkPolicy:
+    dnsTo:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: kube-system
+        podSelector:
+          matchLabels:
+            k8s-app: kube-dns
+  ```
+
+* With `allowExternalEgress: false`, add `extraEgress` rules for KMS (Vault),
+  OTLP, OIDC and replication targets.
+* Protocols enabled through `extraEnv` need their own `extraIngress` rules:
+  SFTP or FTP ports, a passive FTP range with `port` and `endPort`, or UDP.
+  For dual-stack clusters, add an `ipBlock` for both the IPv4 and IPv6 ranges.
 
 # Installation
 
