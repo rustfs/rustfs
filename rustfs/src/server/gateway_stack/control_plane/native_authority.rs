@@ -157,6 +157,8 @@ pub(super) async fn authorize(
             | ops::get_v5_replication_metrics::NAME
             | ops::get_v5_runtime_capabilities::NAME
             | ops::get_v5_scanner::NAME
+            | ops::get_v5_scanner_config::NAME
+            | ops::get_v5_scanner_progress::NAME
             | ops::get_v5_service_accounts::NAME
             | ops::get_v5_service_accounts_by_service_account::NAME
             | ops::get_v5_site_replication::NAME
@@ -373,6 +375,7 @@ pub(super) async fn authorize(
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::NAME
             | ops::put_media_v5_uploads_by_upload::NAME
             | ops::put_v5_configuration_directives::NAME
+            | ops::put_v5_scanner_config::NAME
             | ops::put_v5_site_replication_admin_endpoint::NAME
     ) {
         // The edge pins the operation and target. The serving instance checks
@@ -744,6 +747,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::get_v5_runtime_capabilities::AUTH, Some(AdminAction::ServerInfoAdminAction)))
         }
         ops::get_v5_scanner::NAME => Some((ops::get_v5_scanner::AUTH, Some(AdminAction::ServerInfoAdminAction))),
+        ops::get_v5_scanner_config::NAME => Some((ops::get_v5_scanner_config::AUTH, Some(AdminAction::ServerInfoAdminAction))),
+        ops::get_v5_scanner_progress::NAME => {
+            Some((ops::get_v5_scanner_progress::AUTH, Some(AdminAction::ServerInfoAdminAction)))
+        }
         ops::get_v5_service_accounts::NAME => {
             Some((ops::get_v5_service_accounts::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
         }
@@ -1182,6 +1189,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::put_v5_configuration_directives::NAME => {
             Some((ops::put_v5_configuration_directives::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
         }
+        ops::put_v5_scanner_config::NAME => Some((ops::put_v5_scanner_config::AUTH, Some(AdminAction::ConfigUpdateAdminAction))),
         ops::put_v5_site_replication_admin_endpoint::NAME => Some((
             ops::put_v5_site_replication_admin_endpoint::AUTH,
             Some(AdminAction::SiteReplicationAddAction),
@@ -1376,7 +1384,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         | ops::get_v4_heal_mrf_cluster_responsibilities::NAME
         | ops::get_v4_heal_mrf_cluster_responsibilities_by_node_id_by_id::NAME
         | ops::post_v4_heal_mrf_cluster_responsibilities_actions::NAME => (AdminAction::HealAdminAction, ResourceShape::Service),
-        ops::get_v3_version_check::NAME => (AdminAction::ServerInfoAdminAction, ResourceShape::Service),
+        ops::get_v3_version_check::NAME | ops::get_v3_scanner_config::NAME | ops::get_v3_scanner_progress::NAME => {
+            (AdminAction::ServerInfoAdminAction, ResourceShape::Service)
+        }
+        ops::put_v3_scanner_config::NAME => (AdminAction::ConfigUpdateAdminAction, ResourceShape::Service),
         ops::get_v3_pools_maintenance_status::NAME => match request.action {
             "admin:ServerInfo" => (AdminAction::ServerInfoAdminAction, ResourceShape::Service),
             "admin:Decommission" => (AdminAction::DecommissionAdminAction, ResourceShape::Service),
@@ -2271,6 +2282,9 @@ mod tests {
         assert_eq!(recovery::AUTH.actions(), &["admin:Heal"]);
         assert_eq!(tls::AUTH.actions(), &["admin:Profiling"]);
         assert_eq!(scanner::AUTH.actions(), &["admin:ServerInfo"]);
+        assert_eq!(ops::get_v5_scanner_config::AUTH.actions(), &["admin:ServerInfo"]);
+        assert_eq!(ops::get_v5_scanner_progress::AUTH.actions(), &["admin:ServerInfo"]);
+        assert_eq!(ops::put_v5_scanner_config::AUTH.actions(), &["admin:ConfigUpdate"]);
         assert_eq!(expiry::AUTH.actions(), &["admin:ServerInfo"]);
         assert_eq!(intent::AUTH.actions(), &["admin:ConfigUpdate"]);
         assert_eq!(resync::AUTH.actions(), &["admin:SiteReplicationResync"]);
@@ -2779,6 +2793,21 @@ mod tests {
             (profiling::NAME, profiling::AUTH, Some(AdminAction::ProfilingAdminAction)),
             (recovery::NAME, recovery::AUTH, Some(AdminAction::HealAdminAction)),
             (tls::NAME, tls::AUTH, Some(AdminAction::ProfilingAdminAction)),
+            (
+                ops::get_v5_scanner_config::NAME,
+                ops::get_v5_scanner_config::AUTH,
+                Some(AdminAction::ServerInfoAdminAction),
+            ),
+            (
+                ops::get_v5_scanner_progress::NAME,
+                ops::get_v5_scanner_progress::AUTH,
+                Some(AdminAction::ServerInfoAdminAction),
+            ),
+            (
+                ops::put_v5_scanner_config::NAME,
+                ops::put_v5_scanner_config::AUTH,
+                Some(AdminAction::ConfigUpdateAdminAction),
+            ),
             (scanner::NAME, scanner::AUTH, Some(AdminAction::ServerInfoAdminAction)),
             (expiry::NAME, expiry::AUTH, Some(AdminAction::ServerInfoAdminAction)),
             (intent::NAME, intent::AUTH, Some(AdminAction::ConfigUpdateAdminAction)),
@@ -3156,6 +3185,21 @@ mod tests {
                 ops::get_v3_version_check::NAME,
                 ops::get_v3_version_check::AUTH,
                 AdminAction::ServerInfoAdminAction,
+            ),
+            (
+                ops::get_v3_scanner_config::NAME,
+                ops::get_v3_scanner_config::AUTH,
+                AdminAction::ServerInfoAdminAction,
+            ),
+            (
+                ops::get_v3_scanner_progress::NAME,
+                ops::get_v3_scanner_progress::AUTH,
+                AdminAction::ServerInfoAdminAction,
+            ),
+            (
+                ops::put_v3_scanner_config::NAME,
+                ops::put_v3_scanner_config::AUTH,
+                AdminAction::ConfigUpdateAdminAction,
             ),
             (
                 ops::get_v4_heal_delete_residue::NAME,

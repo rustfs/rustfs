@@ -5,26 +5,28 @@ use super::*;
 use crate::set_disk::SetDisks;
 use futures::{StreamExt, stream::BoxStream};
 use rustfs_data_usage::{
-    BUCKET_SCAN_PROGRESS_MAX_BYTES, BucketScanProgress, BucketScanProgressSource, aggregate_bucket_scan_progress,
-    bucket_scan_progress_path,
+    BUCKET_SCAN_PROGRESS_MAX_BYTES, BucketScanProgress, BucketScanProgressSource, BucketScanWindow,
+    aggregate_bucket_scan_progress, bucket_scan_progress_path,
 };
 use sha2::{Digest, Sha256};
 
 type ProgressEvent = (String, BucketScanProgressSource);
 
-async fn collect_progress_until<S: futures::Stream + Unpin>(deadline: tokio::time::Instant, mut stream: S) -> Vec<S::Item> {
+async fn collect_progress_until<S: futures::Stream + Unpin>(
+    deadline: tokio::time::Instant,
+    mut stream: S,
+) -> (Vec<S::Item>, bool) {
     let mut collected = Vec::new();
     loop {
         tokio::select! {
             biased;
-            _ = tokio::time::sleep_until(deadline) => break,
+            _ = tokio::time::sleep_until(deadline) => return (collected, false),
             item = stream.next() => match item {
                 Some(item) => collected.push(item),
-                None => break,
+                None => return (collected, true),
             },
         }
     }
-    collected
 }
 
 /// Read compact checkpoint companions only for the caller's authorized buckets.
@@ -38,11 +40,38 @@ pub async fn load_bucket_scan_progress_for_admin(
     buckets: &[String],
     baseline: &DataUsageInfo,
 ) -> HashMap<String, BucketScanProgress> {
-    let deadline = tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT;
-    let read_deadline = deadline - ADMIN_USAGE_INCARNATION_TIMEOUT / 4;
-    tokio::time::timeout_at(deadline, load_progress(store, buckets, baseline, read_deadline, false, None))
+    load_admin_progress(store, buckets, baseline, false, None)
         .await
         .unwrap_or_default()
+}
+
+/// Same bounded admin read, but distinguishes a complete snapshot from a
+/// timeout, missing publication scope, or generation change.
+pub async fn load_bucket_scan_progress_for_admin_checked(
+    store: Arc<ECStore>,
+    buckets: &[String],
+    baseline: &DataUsageInfo,
+    window: Option<BucketScanWindow>,
+) -> Option<HashMap<String, BucketScanProgress>> {
+    load_admin_progress(store, buckets, baseline, true, window).await
+}
+
+async fn load_admin_progress(
+    store: Arc<ECStore>,
+    buckets: &[String],
+    baseline: &DataUsageInfo,
+    require_complete: bool,
+    window: Option<BucketScanWindow>,
+) -> Option<HashMap<String, BucketScanProgress>> {
+    let deadline = tokio::time::Instant::now() + ADMIN_USAGE_INCARNATION_TIMEOUT;
+    let read_deadline = deadline - ADMIN_USAGE_INCARNATION_TIMEOUT / 4;
+    tokio::time::timeout_at(
+        deadline,
+        load_progress(store, buckets, baseline, read_deadline, None, require_complete, window),
+    )
+    .await
+    .ok()
+    .flatten()
 }
 
 pub(super) async fn load_initial_bucket_scan_progress(
@@ -55,9 +84,11 @@ pub(super) async fn load_initial_bucket_scan_progress(
     let read_deadline = deadline - ADMIN_USAGE_INCARNATION_TIMEOUT / 4;
     tokio::time::timeout_at(
         deadline,
-        load_progress(store, buckets, baseline, read_deadline, true, Some(known_incarnations)),
+        load_progress(store, buckets, baseline, read_deadline, Some(known_incarnations), false, None),
     )
     .await
+    .ok()
+    .flatten()
     .unwrap_or_default()
 }
 
@@ -153,35 +184,45 @@ fn project_progress_samples(
         .collect()
 }
 
+fn project_progress_if_complete(
+    samples: Vec<ProgressEvent>,
+    complete: bool,
+    require_complete: bool,
+    expected: &[(u64, u64)],
+    baseline: &DataUsageInfo,
+) -> Option<HashMap<String, BucketScanProgress>> {
+    if require_complete && !complete {
+        return None;
+    }
+    Some(project_progress_samples(samples, expected, baseline))
+}
+
 async fn load_progress(
     store: Arc<ECStore>,
     buckets: &[String],
     baseline: &DataUsageInfo,
     read_deadline: tokio::time::Instant,
-    initial_only: bool,
     known_incarnations: Option<&HashMap<String, String>>,
-) -> HashMap<String, BucketScanProgress> {
-    let Some(epoch) = store.scanner_data_usage_publication_epoch().await else {
-        return HashMap::new();
-    };
-    let Some(movement_generation) = store.scanner_durable_data_movement_generation().await else {
-        return HashMap::new();
-    };
+    require_complete: bool,
+    window: Option<BucketScanWindow>,
+) -> Option<HashMap<String, BucketScanProgress>> {
+    let epoch = store.scanner_data_usage_publication_epoch().await?;
+    let movement_generation = store.scanner_durable_data_movement_generation().await?;
     let sets = Arc::new(store.all_set_disks());
     let mut expected = Vec::with_capacity(sets.len());
     for set in sets.iter() {
         let (Ok(pool), Ok(index)) = (u64::try_from(set.pool_index), u64::try_from(set.set_index)) else {
-            return HashMap::new();
+            return None;
         };
         expected.push((pool, index));
     }
     expected.sort_unstable();
     if expected.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return HashMap::new();
+        return None;
     }
     // Emit each validated source immediately. A bucket waiting for another
     // source must not hide its healthy sample behind a whole-bucket future.
-    let initial_baseline = initial_only.then_some(baseline);
+    let initial_baseline = known_incarnations.map(|_| baseline);
     let work = futures::stream::iter(buckets.iter().cloned())
         .map(|bucket| {
             let known_incarnation = known_incarnations
@@ -198,14 +239,19 @@ async fn load_progress(
         })
         .buffer_unordered(4)
         .flatten_unordered(4);
-    let samples = collect_progress_until(read_deadline, work).await;
-    let progress = project_progress_samples(samples, &expected, baseline);
+    let (mut samples, complete) = collect_progress_until(read_deadline, work).await;
+    // Filter each set before aggregating. An unvisited set from a previous
+    // sweep must neither hide the active set nor contribute old object counts.
+    if let Some(window) = window {
+        samples.retain(|(_, sample)| window.contains(sample.scanner_epoch, sample.scanner_cycle, sample.updated_at));
+    }
+    let progress = project_progress_if_complete(samples, complete, require_complete, &expected, baseline)?;
     if store.scanner_data_usage_publication_epoch().await != Some(epoch)
         || store.scanner_durable_data_movement_generation().await != Some(movement_generation)
     {
-        return HashMap::new();
+        return None;
     }
-    progress
+    Some(progress)
 }
 
 #[cfg(test)]
@@ -226,11 +272,51 @@ mod tests {
         ])
         .buffer_unordered(3);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        let collected = collect_progress_until(deadline, stream).await;
+        let (collected, complete) = collect_progress_until(deadline, stream).await;
         assert_eq!(collected.len(), 2, "a slow source must not erase completed samples or buckets");
         assert!(collected.contains(&("partial", 7)));
         assert!(collected.contains(&("healthy", 9)));
+        assert!(!complete, "a deadline break leaves the snapshot truncated");
         assert_eq!(tokio::time::Instant::now(), deadline);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checked_progress_rejects_a_snapshot_truncated_at_the_read_deadline() {
+        let sample = |bucket: &str, objects| BucketScanProgressSource {
+            version: BUCKET_SCAN_PROGRESS_VERSION,
+            bucket: bucket.into(),
+            bucket_incarnation: uuid::Uuid::from_u128(1).to_string(),
+            pool_index: 0,
+            set_index: 0,
+            set_layout: [1; 32],
+            publication_epoch: 0,
+            movement_generation: Some(0),
+            scanner_epoch: 9,
+            scanner_cycle: 11,
+            updated_at: 1000,
+            stage: BucketScanStage::Scanning,
+            objects: Some(objects),
+            size: Some(objects * 11),
+            blocker: None,
+        };
+        let truncated = vec![("done".into(), sample("done", 7))];
+        let expected = [(0, 0)];
+        let baseline = DataUsageInfo::default();
+        assert!(
+            project_progress_if_complete(truncated.clone(), false, true, &expected, &baseline).is_none(),
+            "the checked admin reader must not publish a truncated snapshot as complete"
+        );
+        let partial = project_progress_if_complete(truncated, false, false, &expected, &baseline)
+            .expect("legacy display callers retain completed samples beside a stalled source");
+        assert_eq!(partial["done"].objects, Some(7));
+
+        let finished = futures::stream::iter(vec![("done".to_string(), sample("done", 7))]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let (samples, complete) = collect_progress_until(deadline, finished).await;
+        assert!(complete);
+        let complete = project_progress_if_complete(samples, complete, true, &expected, &baseline)
+            .expect("a finished stream may publish its snapshot");
+        assert_eq!(complete["done"].objects, Some(7));
     }
 
     #[tokio::test(start_paused = true)]
@@ -279,7 +365,9 @@ mod tests {
         .flatten_unordered(3);
         let baseline = DataUsageInfo::default();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        let progress = project_progress_samples(collect_progress_until(deadline, events).await, &[(0, 0), (0, 1)], &baseline);
+        let (samples, complete) = collect_progress_until(deadline, events).await;
+        assert!(!complete);
+        let progress = project_progress_samples(samples, &[(0, 0), (0, 1)], &baseline);
         assert_eq!(progress.len(), 2);
         assert_eq!(progress["partial"].stage, BucketScanStage::AwaitingSources);
         assert_eq!((progress["partial"].objects, progress["partial"].size), (Some(7), Some(77)));

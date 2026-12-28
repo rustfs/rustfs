@@ -75,6 +75,8 @@ native_routes!(
     get_v3_bucket_etag_by_bucket::GetV3BucketEtagByBucket,
     get_v3_pools_maintenance_status::GetV3PoolsMaintenanceStatus,
     get_v3_replication_legacy_metadata::GetV3ReplicationLegacyMetadata,
+    get_v3_scanner_config::GetV3ScannerConfig,
+    get_v3_scanner_progress::GetV3ScannerProgress,
     get_v3_site_replication_remove_v2_capabilities::GetV3SiteReplicationRemoveV2Capabilities,
     get_v3_storage_units::GetV3StorageUnits,
     get_v3_version_check::GetV3VersionCheck,
@@ -184,6 +186,8 @@ native_routes!(
     get_v5_replication_metrics::GetV5ReplicationMetrics,
     get_v5_runtime_capabilities::GetV5RuntimeCapabilities,
     get_v5_scanner::GetV5Scanner,
+    get_v5_scanner_config::GetV5ScannerConfig,
+    get_v5_scanner_progress::GetV5ScannerProgress,
     get_v5_service_accounts::GetV5ServiceAccounts,
     get_v5_service_accounts_by_service_account::GetV5ServiceAccountsByServiceAccount,
     get_v5_site_replication::GetV5SiteReplication,
@@ -415,11 +419,13 @@ native_routes!(
     post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::PostV5VectorBucketsByVectorBucketIndexesByIndexVectorsQueryByKey,
     put_media_v5_uploads_by_upload::PutMediaV5UploadsByUpload,
     put_v3_bucket_etag_by_bucket::PutV3BucketEtagByBucket,
+    put_v3_scanner_config::PutV3ScannerConfig,
     put_v3_site_replication_peer_remove_v2::PutV3SiteReplicationPeerRemoveV2,
     put_v3_site_replication_remove_v2::PutV3SiteReplicationRemoveV2,
     put_v3_storage_units::PutV3StorageUnits,
     put_v4_buckets_by_bucket_lifecycle_hourly::PutV4BucketsByBucketLifecycleHourly,
     put_v5_configuration_directives::PutV5ConfigurationDirectives,
+    put_v5_scanner_config::PutV5ScannerConfig,
     put_v5_site_replication_admin_endpoint::PutV5SiteReplicationAdminEndpoint,
 );
 
@@ -466,8 +472,6 @@ mod tests {
                     "/rustfs/admin/v3/tier/{tier}/mutations/{mutation_id}",
                     "rustfs:DeleteV3TierByTierMutationsByMutationId"
                 ),
-                ("GET", "/rustfs/admin/v3/scanner/config", "rustfs:GetV3ScannerConfig"),
-                ("GET", "/rustfs/admin/v3/scanner/progress", "rustfs:GetV3ScannerProgress"),
                 ("GET", "/rustfs/admin/v3/tier/{tier}/mutation", "rustfs:GetV3TierByTierMutation"),
                 (
                     "GET",
@@ -479,7 +483,6 @@ mod tests {
                     "/rustfs/admin/v3/oidc/backchannel-logout/{provider_id}",
                     "rustfs:PostV3OidcBackchannelLogoutByProviderId"
                 ),
-                ("PUT", "/rustfs/admin/v3/scanner/config", "rustfs:PutV3ScannerConfig"),
                 ("PUT", "/rustfs/admin/v3/set-group-status", "rustfs:PutV3SetGroupStatusDisabled"),
                 ("PUT", "/rustfs/admin/v3/set-group-status", "rustfs:PutV3SetGroupStatusEnabled"),
                 ("PUT", "/rustfs/admin/v3/set-user-status", "rustfs:PutV3SetUserStatusDisabled"),
