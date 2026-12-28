@@ -875,47 +875,34 @@ async fn test_s3_express_full_lifecycle_e2e() -> Result<(), Box<dyn std::error::
     // ------------------------------------------------------------------
     // E2E-10: Unsupported Operations Matrix (501 NotImplemented with zero side effects)
     // ------------------------------------------------------------------
-    let unsup_ver = client
-        .signed_request(
-            Method::GET,
-            &regional_host,
-            &format!("/{dir_bucket}"),
-            &[("versioning", "")],
-            &[],
-            b"",
-            "s3express",
-            &client.access_key,
-            &client.secret_key,
-            None,
-        )
-        .await;
-    assert_eq!(
-        unsup_ver.status,
-        501,
-        "GetBucketVersioning on directory bucket must be 501: {}",
-        unsup_ver.text()
-    );
-
-    let unsup_acl = client
-        .signed_request(
-            Method::GET,
-            &regional_host,
-            &format!("/{dir_bucket}"),
-            &[("acl", "")],
-            &[],
-            b"",
-            "s3express",
-            &client.access_key,
-            &client.secret_key,
-            None,
-        )
-        .await;
-    assert_eq!(
-        unsup_acl.status,
-        501,
-        "GetBucketAcl on directory bucket must be 501: {}",
-        unsup_acl.text()
-    );
+    for subresource in ["versioning", "acl"] {
+        // Both operations use the S3 signing service, even at the Express control endpoint.
+        for (service, status, code) in [
+            ("s3express", 400, "AuthorizationHeaderMalformed"),
+            ("s3", 501, "NotImplemented"),
+        ] {
+            let response = client
+                .signed_request(
+                    Method::GET,
+                    &regional_host,
+                    &format!("/{dir_bucket}"),
+                    &[(subresource, "")],
+                    &[],
+                    b"",
+                    service,
+                    &client.access_key,
+                    &client.secret_key,
+                    None,
+                )
+                .await;
+            assert_eq!(response.status, status, "{subresource} signed with {service}: {}", response.text());
+            assert_eq!(
+                xml_extract(&response.text(), "Code").as_deref(),
+                Some(code),
+                "{subresource} signed with {service}"
+            );
+        }
+    }
 
     // ------------------------------------------------------------------
     // E2E-08: Conditional DeleteObject (wrong size -> 412, right size -> 204) & Cleanup
@@ -1822,36 +1809,47 @@ async fn test_s3_express_paged_append_rename_restart_e2e() -> TestResult {
     let mut env = RustFSTestEnvironment::new().await?;
     let master_key = base64_simd::STANDARD.encode_to_string(rand::random::<[u8; 32]>());
     let custom_account_id = "987654321098";
+    let data_origin = "http://127.0.0.1:9001";
+    let management_origin = "http://127.0.0.1:9002";
     let settings = [
         ("RUSTFS_ZONE_ID", AZ_ID),
         ("RUSTFS_ACCOUNT_ID", custom_account_id),
         ("RUSTFS_SSE_S3_MASTER_KEY", master_key.as_str()),
-        ("RUSTFS_CORS_ALLOWED_ORIGINS", "http://127.0.0.1:9001"),
+        ("RUSTFS_CORS_ALLOWED_ORIGINS", data_origin),
+        ("RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS", management_origin),
     ];
     env.start_rustfs_server_with_env(vec![], &settings).await?;
     let management = ExpressHttpClient {
         base_url: env.management_url()?,
         ..ExpressHttpClient::new(&env)
     };
-    let caps_resp = management
-        .signed_request(
-            Method::GET,
-            env.admin_address(),
-            "/rustfs/admin/v4/runtime/capabilities",
-            &[],
-            &[("origin", "http://127.0.0.1:9001")],
-            b"",
-            "s3",
-            &env.access_key,
-            &env.secret_key,
-            None,
-        )
-        .await;
+    let capabilities = async |origin: &str| {
+        management
+            .signed_request(
+                Method::GET,
+                env.admin_address(),
+                "/rustfs/admin/v4/runtime/capabilities",
+                &[],
+                &[("origin", origin)],
+                b"",
+                "s3",
+                &env.access_key,
+                &env.secret_key,
+                None,
+            )
+            .await
+    };
+    let data_only = capabilities(data_origin).await;
+    assert_eq!(data_only.status, 200);
+    assert!(data_only.header("access-control-allow-origin").is_none());
+    assert!(data_only.header("access-control-allow-credentials").is_none());
+    let caps_resp = capabilities(management_origin).await;
     assert_eq!(caps_resp.status, 200, "runtime capabilities: {}", caps_resp.text());
     let caps_json: serde_json::Value = serde_json::from_slice(&caps_resp.body)?;
     assert_eq!(caps_json["s3_express"]["contract_version"], 1);
     assert_eq!(caps_json["s3_express"]["account_id"], custom_account_id);
-    assert_eq!(caps_resp.header("access-control-allow-origin"), Some("http://127.0.0.1:9001"));
+    assert_eq!(caps_resp.header("access-control-allow-origin"), Some(management_origin));
+    assert!(caps_resp.header("access-control-allow-credentials").is_none());
     let exposed_cors = caps_resp.header("access-control-expose-headers").unwrap_or_default();
     assert!(exposed_cors.contains("x-amz-bucket-location-name"), "{exposed_cors}");
     assert!(exposed_cors.contains("x-amz-object-size"), "{exposed_cors}");
@@ -1864,7 +1862,7 @@ async fn test_s3_express_paged_append_rename_restart_e2e() -> TestResult {
             &env.address,
             "/v20180820/accesspointfordirectory",
             &[],
-            &[("x-amz-account-id", custom_account_id), ("origin", "http://127.0.0.1:9001")],
+            &[("x-amz-account-id", custom_account_id), ("origin", data_origin)],
             b"",
             "s3control",
             &env.access_key,
@@ -1873,7 +1871,7 @@ async fn test_s3_express_paged_append_rename_restart_e2e() -> TestResult {
         )
         .await;
     assert_eq!(ctrl_list.status, 200, "S3 Control with custom account_id: {}", ctrl_list.text());
-    assert_eq!(ctrl_list.header("access-control-allow-origin"), Some("http://127.0.0.1:9001"));
+    assert_eq!(ctrl_list.header("access-control-allow-origin"), Some(data_origin));
     let regional = format!("s3express-control.{REGION}.amazonaws.com");
     let bucket = format!("e2e-paged--{AZ_ID}--x-s3");
     let host = format!("{bucket}.s3express-{AZ_ID}.{REGION}.amazonaws.com");

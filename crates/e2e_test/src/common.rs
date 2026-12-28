@@ -480,11 +480,15 @@ async fn signed_s3_request_with_session_token(
 ) -> Result<reqwest::Response, Box<dyn std::error::Error + Send + Sync>> {
     let uri = url.parse::<http::Uri>()?;
     let authority = uri.authority().ok_or("S3 URL missing authority")?.to_string();
+    let payload_hash = body
+        .as_deref()
+        .filter(|_| uri.path().starts_with("/rustfs/admin/v5/"))
+        .map(|value| rustfs_signer::request_signature_v4::payload_sha256(value.as_bytes()));
     let mut request = http::Request::builder()
         .method(method.clone())
         .uri(uri)
         .header(HOST, authority)
-        .header("x-amz-content-sha256", UNSIGNED_PAYLOAD);
+        .header("x-amz-content-sha256", payload_hash.as_deref().unwrap_or(UNSIGNED_PAYLOAD));
     if let Some(content_type) = content_type {
         request = request.header(CONTENT_TYPE, content_type);
     }
