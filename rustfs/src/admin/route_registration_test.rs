@@ -608,6 +608,9 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         ),
         admin_route(Method::GET, "/v5/tlsDiagnostics"),
         admin_route(Method::GET, "/v5/scanner"),
+        admin_route(Method::GET, "/v5/scanner/progress"),
+        admin_route(Method::GET, "/v5/scanner/config"),
+        admin_route(Method::PUT, "/v5/scanner/config"),
         admin_route(Method::GET, "/v5/expiryStatus"),
         admin_route_sample(
             Method::GET,

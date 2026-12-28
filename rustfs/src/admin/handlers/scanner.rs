@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(super) mod control_v5;
 pub(super) mod reset_v5;
 
 use crate::admin::auth::{
@@ -1484,18 +1485,21 @@ pub struct ScannerProgressHandler {}
 impl Operation for ScannerProgressHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let _cred = validate_scanner_status_request(&req).await?;
-        let context = app_context_from_envelope(req.envelope());
-        let store = object_store_from_envelope(req.envelope());
-        let summary = cluster_scanner::read(context).await;
-        let scope = ScannerProgressScope::from_summary(&summary);
-        let loaded = load_scanner_bucket_progress(store, scope).await;
-        let enabled = scanner_progress_enabled(&summary, scanner_enabled_from_env());
-        let response = scanner_progress_response(enabled, &summary, loaded);
-        let body = serde_json::to_vec(&response).map_err(|err| {
-            S3Error::with_message(S3ErrorCode::InternalError, format!("failed to encode scanner progress: {err}"))
-        })?;
-        json_response(body)
+        read_scanner_progress(&req).await
     }
+}
+
+async fn read_scanner_progress(req: &AdminRequest) -> S3Result<AdminResponse> {
+    let context = app_context_from_envelope(req.envelope());
+    let store = object_store_from_envelope(req.envelope());
+    let summary = cluster_scanner::read(context).await;
+    let scope = ScannerProgressScope::from_summary(&summary);
+    let loaded = load_scanner_bucket_progress(store, scope).await;
+    let enabled = scanner_progress_enabled(&summary, scanner_enabled_from_env());
+    let response = scanner_progress_response(enabled, &summary, loaded);
+    let body = serde_json::to_vec(&response)
+        .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("failed to encode scanner progress: {err}")))?;
+    json_response(body)
 }
 
 async fn scanner_config_can_update(req: &AdminRequest) -> S3Result<bool> {
@@ -1532,12 +1536,15 @@ pub struct ScannerConfigHandler {}
 impl Operation for ScannerConfigHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let can_update = scanner_config_can_update(&req).await?;
-        let summary = cluster_scanner::read(app_context_from_envelope(req.envelope())).await;
-        let body = serde_json::to_vec(&scanner_config_response(can_update, &summary)).map_err(|err| {
-            S3Error::with_message(S3ErrorCode::InternalError, format!("failed to encode scanner config: {err}"))
-        })?;
-        json_response(body)
+        read_scanner_config(&req, can_update).await
     }
+}
+
+async fn read_scanner_config(req: &AdminRequest, can_update: bool) -> S3Result<AdminResponse> {
+    let summary = cluster_scanner::read(app_context_from_envelope(req.envelope())).await;
+    let body = serde_json::to_vec(&scanner_config_response(can_update, &summary))
+        .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("failed to encode scanner config: {err}")))?;
+    json_response(body)
 }
 
 fn active_scanner_context(
@@ -1573,53 +1580,55 @@ impl Operation for ScannerConfigUpdateHandler {
         let request: ScannerConfigUpdateRequest = serde_json::from_slice(&body).map_err(|err| {
             S3Error::with_message(S3ErrorCode::InvalidRequest, format!("invalid scanner config request body: {err}"))
         })?;
-        let entries = parse_scanner_config_update(request)?;
-        let status = rustfs_scanner::scanner_runtime_config_status();
-        ensure_scanner_config_writable_with_status(&status, &entries, &[])?;
-        let context =
-            app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(InternalError, "storage layer not initialized"))?;
-        let summary = cluster_scanner::read(Some(context.clone())).await;
-        if !summary.config_coverage_complete {
-            return Err(s3_error!(
-                ServiceUnavailable,
-                "scanner config update requires responses from every node to verify environment-managed settings"
-            ));
-        }
-        ensure_scanner_config_writable_with_status(&status, &entries, &summary.env_managed_config)?;
-        let slot = req.envelope().server_context().cloned();
-        supervise_admin_mutation("scanner config update", async move {
-            crate::pool_reload::wait_or_fence_s3_write_during_cutover(slot.as_ref())
-                .await
-                .map_err(|_| s3_error!(ServiceUnavailable, "storage topology update is in progress; retry the request"))?;
-            let active = active_scanner_context(&context, slot.as_ref())?;
-            let client = ServerConfigTransactionClient::new(active.object_store(), Some(active));
-            let snapshot = client
-                .begin_server_config_mutation(Some(SCANNER_SUB_SYS))
-                .await
-                .map_err(ConfigTransactionError::into_s3_error)?;
-            let mut config = snapshot.config.clone();
-            set_scanner_config_entries(&mut config, &entries);
-            client
-                .prepare_mutation(
-                    &config,
-                    Some(SCANNER_SUB_SYS),
-                    StorageClassMutationCheck::new(&snapshot.config, false, false),
-                )
-                .await
-                .map_err(ConfigTransactionError::into_s3_error)?;
-            active_scanner_context(&context, slot.as_ref())?;
-            client
-                .commit_mutation(config, snapshot, Some(SCANNER_SUB_SYS.to_owned()), ConfigConvergence::Converge)
-                .await
-                .map_err(ConfigTransactionError::into_s3_error)?;
-            Ok::<_, S3Error>(())
-        })
-        .await?;
-        let body = serde_json::to_vec(&scanner_config_response(true, &summary)).map_err(|err| {
-            S3Error::with_message(S3ErrorCode::InternalError, format!("failed to encode scanner config: {err}"))
-        })?;
-        json_response(body)
+        update_scanner_config(&req, parse_scanner_config_update(request)?).await
     }
+}
+
+async fn update_scanner_config(req: &AdminRequest, entries: Vec<ScannerConfigEntry>) -> S3Result<AdminResponse> {
+    let status = rustfs_scanner::scanner_runtime_config_status();
+    ensure_scanner_config_writable_with_status(&status, &entries, &[])?;
+    let context =
+        app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(InternalError, "storage layer not initialized"))?;
+    let summary = cluster_scanner::read(Some(context.clone())).await;
+    if !summary.config_coverage_complete {
+        return Err(s3_error!(
+            ServiceUnavailable,
+            "scanner config update requires responses from every node to verify environment-managed settings"
+        ));
+    }
+    ensure_scanner_config_writable_with_status(&status, &entries, &summary.env_managed_config)?;
+    let slot = req.envelope().server_context().cloned();
+    supervise_admin_mutation("scanner config update", async move {
+        crate::pool_reload::wait_or_fence_s3_write_during_cutover(slot.as_ref())
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable, "storage topology update is in progress; retry the request"))?;
+        let active = active_scanner_context(&context, slot.as_ref())?;
+        let client = ServerConfigTransactionClient::new(active.object_store(), Some(active));
+        let snapshot = client
+            .begin_server_config_mutation(Some(SCANNER_SUB_SYS))
+            .await
+            .map_err(ConfigTransactionError::into_s3_error)?;
+        let mut config = snapshot.config.clone();
+        set_scanner_config_entries(&mut config, &entries);
+        client
+            .prepare_mutation(
+                &config,
+                Some(SCANNER_SUB_SYS),
+                StorageClassMutationCheck::new(&snapshot.config, false, false),
+            )
+            .await
+            .map_err(ConfigTransactionError::into_s3_error)?;
+        active_scanner_context(&context, slot.as_ref())?;
+        client
+            .commit_mutation(config, snapshot, Some(SCANNER_SUB_SYS.to_owned()), ConfigConvergence::Converge)
+            .await
+            .map_err(ConfigTransactionError::into_s3_error)?;
+        Ok::<_, S3Error>(())
+    })
+    .await?;
+    let body = serde_json::to_vec(&scanner_config_response(true, &summary))
+        .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("failed to encode scanner config: {err}")))?;
+    json_response(body)
 }
 
 #[cfg(test)]
@@ -3347,6 +3356,53 @@ mod tests {
         );
         assert_eq!(overflow.eta.reason, Some("estimate_unavailable"));
         assert_eq!(overflow.eta.seconds, None);
+    }
+
+    #[test]
+    fn scanner_v5_schemas_match_serialized_control_responses() {
+        use serde_json::Value;
+
+        fn assert_fields(schema: &Value, value: &Value) {
+            if let Some(fields) = value.as_object() {
+                assert_eq!(schema["additionalProperties"], false);
+                assert_eq!(schema["properties"].as_object().unwrap().len(), fields.len());
+                let required = schema["required"].as_array().unwrap();
+                assert_eq!(required.len(), fields.len());
+                for (key, field) in fields {
+                    assert!(required.iter().any(|name| name == key.as_str()), "{key}");
+                    assert_fields(&schema["properties"][key.as_str()], field);
+                }
+            } else if value.is_null() {
+                assert!(schema["type"].as_array().unwrap().iter().any(|kind| kind == "null"));
+            } else if let Some(choices) = schema["enum"].as_array() {
+                assert!(choices.contains(value), "{value}");
+            }
+        }
+
+        let doc: Value = serde_json::from_str(include_str!("../openapi.v5.json")).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        let mut summary = scanning_summary(10, 10);
+        let mut progress = scanner_progress_response(true, &summary, ScannerBucketProgressLoad::default());
+        assert_fields(&schemas["ScannerProgress"], &serde_json::to_value(&progress).unwrap());
+        progress.last_attempt = Some(ScannerProgressAttempt {
+            cycle: 6,
+            result: "partial".to_owned(),
+            partial_reason: None,
+            duration_seconds: 1.0,
+        });
+        progress.buckets = Some(ScannerBucketProgress {
+            total: 1,
+            completed: 0,
+            active: 1,
+            remaining: 0,
+        });
+        progress.checkpoint = Some(Default::default());
+        assert_fields(&schemas["ScannerProgress"], &serde_json::to_value(progress).unwrap());
+        summary.config_coverage_complete = false;
+        let config = serde_json::to_value(scanner_config_response(false, &summary)).unwrap();
+        assert_fields(&schemas["ScannerConfig"], &config);
+        assert_eq!(config["can_update"], false);
+        assert_eq!(config["config_coverage_complete"], false);
     }
 
     #[test]

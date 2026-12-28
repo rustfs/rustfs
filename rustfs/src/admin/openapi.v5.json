@@ -5773,6 +5773,47 @@
           }
         }
       },
+      "/scanner/progress": {
+        "get": {
+          "operationId": "GetScannerProgress",
+          "description": "Read cluster scanner progress and ETA. Requires admin:ServerInfo. Missing observations are null.",
+          "responses": {
+            "200": {
+              "description": "Current scanner progress",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ScannerProgress"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/scanner/config": {
+        "get": {
+          "operationId": "GetScannerConfig",
+          "description": "Read effective scanner settings and cluster environment overrides. Requires admin:ServerInfo. can_update reports admin:ConfigUpdate permission.",
+          "responses": {
+            "200": {
+              "description": "Current scanner configuration",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ScannerConfig"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        },
+        "put": {
+          "operationId": "UpdateScannerConfig",
+          "description": "Change only the supplied scanner settings. Requires admin:ConfigUpdate, full cluster coverage and no environment override for the changed settings. Maximum request size is 16384 bytes.",
+          "requestBody": {
+            "required": true,
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateScannerConfigRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Current scanner configuration",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ScannerConfig"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/expiryStatus": {
         "get": {
           "operationId": "GetExpiryStatus",
@@ -17619,6 +17660,195 @@
             "name": {"type": "string", "const": "tlsDiagnostics"},
             "state": {"type": "string", "enum": ["TLS", "PLAINTEXT", "UNKNOWN"]},
             "findings": {"type": "array", "items": {"$ref": "#/components/schemas/Finding"}}
+          }
+        },
+        "ScannerProgress": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "disabled_reason", "state", "cycle", "started_at", "sampled_at", "nodes_total", "nodes_responded", "leader", "last_attempt", "last_success_at", "buckets", "objects", "eta", "checkpoint"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "disabled_reason": {"type": ["string", "null"]},
+            "state": {"type": "string", "enum": ["scanning", "idle", "unknown"]},
+            "cycle": {"type": ["integer", "null"], "minimum": 0},
+            "started_at": {"type": ["string", "null"], "format": "date-time"},
+            "sampled_at": {"type": "string", "format": "date-time"},
+            "nodes_total": {"type": "integer", "minimum": 0},
+            "nodes_responded": {"type": "integer", "minimum": 0},
+            "leader": {"type": ["string", "null"]},
+            "last_attempt": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "required": ["cycle", "result", "partial_reason", "duration_seconds"],
+              "properties": {
+                "cycle": {"type": "integer", "minimum": 0},
+                "result": {"type": "string"},
+                "partial_reason": {"type": ["string", "null"]},
+                "duration_seconds": {"type": "number"}
+              }
+            },
+            "last_success_at": {"type": ["string", "null"], "format": "date-time"},
+            "buckets": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "required": ["total", "completed", "active", "remaining"],
+              "properties": {
+                "total": {"type": "integer", "minimum": 0},
+                "completed": {"type": "integer", "minimum": 0},
+                "active": {"type": "integer", "minimum": 0},
+                "remaining": {"type": "integer", "minimum": 0}
+              }
+            },
+            "objects": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["scanned", "estimated_total", "estimated_remaining", "observed_rate_per_second"],
+              "properties": {
+                "scanned": {"type": ["integer", "null"], "minimum": 0},
+                "estimated_total": {"type": ["integer", "null"], "minimum": 0},
+                "estimated_remaining": {"type": ["integer", "null"], "minimum": 0},
+                "observed_rate_per_second": {"type": ["number", "null"]}
+              }
+            },
+            "eta": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["state", "seconds", "reason"],
+              "properties": {
+                "state": {"type": "string", "enum": ["available", "insufficient_information"]},
+                "seconds": {"type": ["integer", "null"], "minimum": 0},
+                "reason": {"type": ["string", "null"]}
+              }
+            },
+            "checkpoint": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "required": ["resume_after", "reason", "last_event", "persisted_sets", "used", "ignored", "stale", "cleared", "save_failures"],
+              "properties": {
+                "resume_after": {"type": "string"},
+                "reason": {"type": "string"},
+                "last_event": {"type": "string"},
+                "persisted_sets": {"type": "integer", "minimum": 0},
+                "used": {"type": "integer", "minimum": 0},
+                "ignored": {"type": "integer", "minimum": 0},
+                "stale": {"type": "integer", "minimum": 0},
+                "cleared": {"type": "integer", "minimum": 0},
+                "save_failures": {"type": "integer", "minimum": 0}
+              }
+            }
+          }
+        },
+        "ScannerConfig": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["speed", "max_concurrent_set_scans", "max_concurrent_disk_scans", "walkers_per_disk", "disk_io_budget_iops", "disk_io_budget_bytes_per_sec", "delay", "max_wait_seconds", "start_delay_seconds", "cycle_interval_seconds", "can_update", "env_managed_config", "config_coverage_complete"],
+          "properties": {
+            "speed": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "string", "enum": ["fastest", "fast", "default", "slow", "slowest"]},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "max_concurrent_set_scans": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "integer", "minimum": 0},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "max_concurrent_disk_scans": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "integer", "minimum": 0},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "walkers_per_disk": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "integer", "minimum": 1, "maximum": 16},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "disk_io_budget_iops": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "string", "pattern": "^(auto|off|[0-9]+)$"},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "disk_io_budget_bytes_per_sec": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "string", "pattern": "^(auto|off|[0-9]+)$"},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "delay": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "number"},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "max_wait_seconds": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "number"},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "start_delay_seconds": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": ["integer", "null"], "minimum": 0},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "cycle_interval_seconds": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "integer", "minimum": 0},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "can_update": {"type": "boolean"},
+            "env_managed_config": {"type": "array", "items": {"type": "string"}},
+            "config_coverage_complete": {"type": "boolean"}
+          }
+        },
+        "UpdateScannerConfigRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "speed": {"type": "string", "enum": ["fastest", "fast", "default", "slow", "slowest"]},
+            "max_concurrent_set_scans": {"type": "integer", "minimum": 0},
+            "max_concurrent_disk_scans": {"type": "integer", "minimum": 0},
+            "walkers_per_disk": {"type": "integer", "minimum": 1, "maximum": 16},
+            "disk_io_budget_iops": {"type": "string", "pattern": "^(auto|off|[0-9]+)$"},
+            "disk_io_budget_bytes_per_sec": {"type": "string", "pattern": "^(auto|off|[0-9]+)$"}
           }
         },
         "Scanner": {

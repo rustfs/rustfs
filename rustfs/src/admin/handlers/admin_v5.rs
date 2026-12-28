@@ -146,6 +146,7 @@ use super::{
         RepairReplicaTagsV5Handler,
     },
     runtime_v5::{GetReleaseInfoV5Handler, GetRuntimeCapabilitiesV5Handler},
+    scanner::control_v5::{GetScannerConfigV5Handler, GetScannerProgressV5Handler, UpdateScannerConfigV5Handler},
     scanner::reset_v5::{ResetScannerCycleV5Handler, ResetScannerUsageV5Handler},
     scanner_v5::{GetExpiryStatusV5Handler, GetScannerV5Handler, GetUsageRecoveryIntentV5Handler},
     service_account::ServiceAccountWriteV5Handler,
@@ -1417,6 +1418,17 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         AdminOperation(&GetTlsDiagnosticsV5Handler),
     )?;
     router.insert(Method::GET, "/rustfs/admin/v5/scanner", AdminOperation(&GetScannerV5Handler))?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/scanner/progress",
+        AdminOperation(&GetScannerProgressV5Handler),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/scanner/config", AdminOperation(&GetScannerConfigV5Handler))?;
+    router.insert(
+        Method::PUT,
+        "/rustfs/admin/v5/scanner/config",
+        AdminOperation(&UpdateScannerConfigV5Handler),
+    )?;
     router.insert(Method::GET, "/rustfs/admin/v5/expiryStatus", AdminOperation(&GetExpiryStatusV5Handler))?;
     router.insert(
         Method::GET,
@@ -2204,6 +2216,9 @@ fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
         "StopProfile",
         "GetTlsDiagnostics",
         "GetScanner",
+        "GetScannerProgress",
+        "GetScannerConfig",
+        "UpdateScannerConfig",
         "GetExpiryStatus",
         "GetUsageRecoveryIntent",
         "GetSiteReplication",
@@ -2617,6 +2632,9 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "GetProfilingStatus"
                     | "GetTlsDiagnostics"
                     | "GetScanner"
+                    | "GetScannerProgress"
+                    | "GetScannerConfig"
+                    | "UpdateScannerConfig"
                     | "GetExpiryStatus"
                     | "GetUsageRecoveryIntent"
                     | "GetBucketReplication"
@@ -3639,6 +3657,9 @@ mod tests {
             ("GetProfilingStatus", "GetTlsDiagnostics"),
             ("GetTlsDiagnostics", "GetHealSummary"),
             ("GetSiteResync", "GetBackgroundHeal"),
+            ("GetScannerProgress", "GetScannerConfig"),
+            ("GetScannerConfig", "UpdateScannerConfig"),
+            ("UpdateScannerConfig", "GetScannerProgress"),
             ("GetScanner", "GetExpiryStatus"),
             ("GetExpiryStatus", "GetUsageRecoveryIntent"),
             ("GetUsageRecoveryIntent", "GetScanner"),
