@@ -64,7 +64,8 @@ use std::net::IpAddr;
 use std::sync::{LazyLock, Mutex, Once, OnceLock};
 use std::thread;
 #[cfg(test)]
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use std::time::Instant;
 use time::OffsetDateTime;
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -190,7 +191,7 @@ const HTTP_PUT_FILE_CAPABILITY_AUTH_DOMAIN: &[u8] = b"rustfs-http-put-file-capab
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 const UNSIGNED_PAYLOAD_NONCE: &str = "unsigned";
 const SIGNATURE_VALID_DURATION: i64 = 300; // 5 minutes
-// Keep old monotonic test fixtures independent of signed-time expiration.
+// Advance test clocks past the inclusive validity window.
 #[cfg(test)]
 const REPLAY_CACHE_RETENTION: Duration = Duration::from_secs(301);
 // Preserve capacity for the full validity window at maximum accepted clock skew.
@@ -450,7 +451,46 @@ struct RpcNonceBucket {
     peer_counts: HashMap<IpAddr, usize>,
 }
 
+#[cfg(feature = "fuzzing")]
+pub mod clock_fuzz;
+
+#[derive(Default)]
+struct ReplayClock {
+    anchor: Option<(Instant, i64)>,
+    pending: Option<(Instant, i64)>,
+}
+
+impl ReplayClock {
+    // Wall time validates signatures. Only advance irreversible eviction at
+    // monotonic speed until a forward step survives a full signature window.
+    fn eviction_time(&mut self, now: Instant, wall: i64) -> i64 {
+        let (start, base) = *self.anchor.get_or_insert((now, wall));
+        let elapsed = now.saturating_duration_since(start).as_secs();
+        // Unix timestamps discard fractional seconds.
+        let ceiling = base.saturating_add_unsigned(elapsed).saturating_add(1);
+        if wall <= ceiling {
+            self.pending = None;
+            if ceiling.saturating_sub(wall) > 2 {
+                self.anchor = Some((now, wall));
+            }
+            return wall;
+        }
+        let (since, candidate) = self.pending.get_or_insert((now, wall));
+        let age = now.saturating_duration_since(*since).as_secs();
+        // Confirm only the smallest offset sustained across all samples.
+        *candidate = (*candidate).min(wall.saturating_sub_unsigned(age));
+        if age < SIGNATURE_VALID_DURATION.unsigned_abs() {
+            return ceiling;
+        }
+        let confirmed = candidate.saturating_add_unsigned(age);
+        self.anchor = Some((now, confirmed));
+        self.pending = None;
+        confirmed
+    }
+}
+
 struct RpcNonceCache {
+    clock: ReplayClock,
     signed_times: BTreeMap<i64, RpcNonceBucket>,
     entries: usize,
     table_bytes: u64,
@@ -461,6 +501,7 @@ struct RpcNonceCache {
 impl Default for RpcNonceCache {
     fn default() -> Self {
         Self {
+            clock: ReplayClock::default(),
             signed_times: BTreeMap::new(),
             entries: 0,
             table_bytes: 0,
@@ -483,6 +524,7 @@ struct RpcNonceRecord<'a> {
     compatibility_nonce: Option<Uuid>,
     signed_at: i64,
     wall_time: i64,
+    now: Instant,
     capacity: usize,
     memory_budget_bytes: Option<u64>,
     peer: Option<IpAddr>,
@@ -666,14 +708,14 @@ impl RpcNonceCache {
     }
 
     fn check_and_record<'a>(&mut self, record: RpcNonceRecord<'a>) -> (std::io::Result<()>, Option<RpcNonceCacheMetrics<'a>>) {
-        self.max_wall_time = self.max_wall_time.max(record.wall_time);
+        if record.signed_at.abs_diff(record.wall_time) > SIGNATURE_VALID_DURATION.unsigned_abs() {
+            return (Err(std::io::Error::other("Request timestamp expired")), None);
+        }
+        let eviction_time = self.clock.eviction_time(record.now, record.wall_time);
         if self.max_wall_time.saturating_sub(record.signed_at) > SIGNATURE_VALID_DURATION {
             return (Err(std::io::Error::other("RPC request timestamp expired after clock regression")), None);
         }
-        if record.signed_at.saturating_sub(self.max_wall_time) > SIGNATURE_VALID_DURATION {
-            return (Err(std::io::Error::other("Request timestamp expired")), None);
-        }
-        let expired = self.remove_expired(self.max_wall_time);
+        let expired = self.remove_expired(eviction_time);
         let metrics = RpcNonceCacheMetrics {
             expired,
             recorded: 0,
@@ -695,6 +737,8 @@ impl RpcNonceCache {
             .entries
             .checked_add(additional)
             .is_none_or(|entries| entries > record.capacity)
+            // A transient jump can leave disjoint signed-time ranges live.
+            || (self.signed_times.len() >= REPLAY_CACHE_CAPACITY_WINDOW_SECS && !self.signed_times.contains_key(&record.signed_at))
         {
             return (
                 Err(std::io::Error::new(
@@ -3416,7 +3460,6 @@ fn check_and_record_nonce_with_scope(
     backend: &'static str,
     peer: Option<IpAddr>,
 ) -> std::io::Result<()> {
-    let wall_time = OffsetDateTime::now_utc().unix_timestamp();
     let (result, metrics) = {
         let mut cache = LOCAL_RPC_NONCE_CACHE
             .lock()
@@ -3425,7 +3468,8 @@ fn check_and_record_nonce_with_scope(
             nonce,
             compatibility_nonce,
             signed_at,
-            wall_time,
+            now: Instant::now(),
+            wall_time: OffsetDateTime::now_utc().unix_timestamp(),
             capacity: REPLAY_CACHE_CAPACITY.capacity,
             memory_budget_bytes: REPLAY_CACHE_CAPACITY.memory_budget_bytes,
             peer,
@@ -5855,7 +5899,7 @@ mod tests {
     fn test_nonce_record(
         nonce: Uuid,
         signed_at: i64,
-        _now: Instant,
+        now: Instant,
         wall_time: i64,
         _expires_at: Instant,
         capacity: usize,
@@ -5865,6 +5909,7 @@ mod tests {
             compatibility_nonce: None,
             signed_at,
             wall_time,
+            now,
             capacity,
             memory_budget_bytes: None,
             peer: None,
@@ -5896,6 +5941,7 @@ mod tests {
         assert_eq!(metrics.expect("rejection metrics").recorded, 0);
         pair.signed_at = 1301;
         pair.wall_time = 1301;
+        pair.now += REPLAY_CACHE_RETENTION;
         let (result, metrics) = cache.check_and_record(pair);
         result.expect("expired history releases both required slots");
         assert_eq!(cache.entries, 2);
@@ -6231,10 +6277,16 @@ mod tests {
         let start = Instant::now();
         let budget = REPLAY_CACHE_METADATA_BYTES + 600_000;
         let mut cache = RpcNonceCache::default();
-        for n in 0..32_768 {
+        for n in 0_u32..32_768 {
             let signed = 1000 + i64::from(n / 13);
-            let mut record =
-                test_nonce_record(Uuid::from_u128(u128::try_from(n + 1).expect("nonce")), signed, start, signed, start, 4096);
+            let mut record = test_nonce_record(
+                Uuid::from_u128(u128::from(n + 1)),
+                signed,
+                start + Duration::from_secs(u64::from(n / 13)),
+                signed,
+                start,
+                4096,
+            );
             record.memory_budget_bytes = Some(budget);
             cache.check_and_record(record).0.expect("bounded live window should fit");
             assert!(cache.table_bytes + REPLAY_CACHE_METADATA_BYTES <= budget);
@@ -6311,6 +6363,7 @@ mod tests {
         );
         fourth.signed_at = 1301;
         fourth.wall_time = 1301;
+        fourth.now += REPLAY_CACHE_RETENTION;
         cache
             .check_and_record(fourth)
             .0
@@ -6408,6 +6461,31 @@ mod tests {
                 "RPC request replay detected"
             );
         }
+    }
+
+    #[test]
+    fn disjoint_clock_windows_share_the_bucket_limit() {
+        let now = Instant::now();
+        let mut cache = RpcNonceCache::default();
+        for signed in 701..=1300 {
+            let nonce = Uuid::from_u128(u128::try_from(signed).expect("positive timestamp"));
+            cache
+                .check_and_record(test_nonce_record(nonce, signed, now, 1000, now, 1000))
+                .0
+                .expect("initial window");
+        }
+        let peak = test_nonce_record(Uuid::from_u128(1), 4600, now, 4600, now, 1000);
+        cache.check_and_record(peak).0.expect("last bucket");
+        let overflow = test_nonce_record(Uuid::from_u128(2), 4601, now, 4601, now, 1000);
+        assert!(rpc_auth_is_resource_exhausted(
+            &cache.check_and_record(overflow).0.expect_err("bucket limit")
+        ));
+        assert_eq!(cache.entries, 601);
+        cache
+            .check_and_record(test_nonce_record(overflow.nonce, 1000, now, 1000, now, 1000))
+            .0
+            .expect("existing bucket");
+        assert_eq!(cache.signed_times.len(), 601);
     }
 
     #[test]
@@ -6745,6 +6823,54 @@ mod tests {
     }
 
     #[test]
+    fn transient_clock_step_preserves_replay_history_and_fresh_traffic() {
+        let now = Instant::now();
+        for delta in [240, 300, 301, 360, 3600, 86400] {
+            let mut cache = RpcNonceCache::default();
+            let mut admit = |id, wall| {
+                cache
+                    .check_and_record(test_nonce_record(Uuid::from_u128(id), wall, now, wall, now, 10))
+                    .0
+            };
+            admit(1, 1000).expect("before step");
+            admit(2, 1000 + delta).expect("during step");
+            admit(3, 1000).expect("fresh after correction");
+            for (id, wall) in [(1, 1000), (2, 1000 + delta)] {
+                assert_eq!(admit(id, wall).expect_err("duplicate").to_string(), "RPC request replay detected");
+            }
+        }
+    }
+
+    #[test]
+    fn separate_spikes_do_not_confirm_each_other_after_partial_correction() {
+        let start = Instant::now();
+        let mut cache = RpcNonceCache::default();
+        for (elapsed, wall) in [(0, 1000), (1, 87401), (2, 1004), (300, 1302), (301, 87701), (302, 1304)] {
+            let now = start + Duration::from_secs(elapsed);
+            let nonce = Uuid::from_u128(u128::from(elapsed) + 1);
+            cache
+                .check_and_record(test_nonce_record(nonce, wall, now, wall, now, 10))
+                .0
+                .expect("fresh request");
+        }
+    }
+
+    #[test]
+    fn sustained_clock_step_releases_capacity_after_confirmation() {
+        let start = Instant::now();
+        let mut cache = RpcNonceCache::default();
+        for (id, wall, elapsed) in [(1, 1000, 0), (2, 4600, 1), (3, 4900, 301)] {
+            let now = start + Duration::from_secs(elapsed);
+            cache
+                .check_and_record(test_nonce_record(Uuid::from_u128(id), wall, now, wall, now, 2))
+                .0
+                .expect("bounded admission");
+        }
+        assert_eq!(cache.entries, 2);
+        assert!(!cache.contains_nonce(&Uuid::from_u128(1)));
+    }
+
+    #[test]
     fn nonce_cache_rejects_replay_after_wall_clock_regression() {
         let now = Instant::now();
         let expiry = now.checked_add(REPLAY_CACHE_RETENTION).expect("test expiry should fit");
@@ -6807,7 +6933,7 @@ mod tests {
         }
 
         // After expiration, peer A's tracked entry count is reclaimed so it can send again.
-        let mut after_expiry = test_nonce_record(Uuid::from_u128(200), 1_400, now, 1_400, now, 10);
+        let mut after_expiry = test_nonce_record(Uuid::from_u128(200), 1_400, now + Duration::from_secs(400), 1_400, now, 10);
         after_expiry.peer = Some(peer_a);
         cache
             .check_and_record(after_expiry)
