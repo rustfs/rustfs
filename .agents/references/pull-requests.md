@@ -14,8 +14,8 @@ Before creating or updating a PR, reuse completed review and verification:
 ## Pull Request Lifecycle
 
 - Creating or updating a PR includes one immediate snapshot of checks, mergeability, reviews, and unresolved threads.
-- Unless the user explicitly requests monitoring, a release workflow requires it, or an automation already owns it, hand off after the PR is open with the current state and next event to watch. Do not delay ordinary handoff with fixed quiet-period sleeps.
-- For requested monitoring, use event-driven or bounded waits. Report only state changes, actionable failures, or a meaningful prolonged delay.
+- Apply the user's standing review window only to PRs created or updated by this task. Restart it after pushing a fix. Stop when the window passes without new feedback or the PR closes or merges. A review, comment, or status check alone does not start a wait.
+- Beyond that window, continue monitoring only on request or as required by a release workflow. Avoid duplicating existing automation. Use event-driven or bounded waits and report only meaningful changes or delays. Hand off with the current state and next event to watch.
 - Investigate failures/comments before changing code. Monitoring alone authorizes observation and diagnosis; fixes, pushes, replies, and thread resolution require their own existing task authority. When authorized, fix task-attributable issues, rerun affected verification, and resume the requested monitor. Otherwise report the concrete failure and next action without expanding scope.
 - Merge only with existing user authorization and satisfied applicable reviewer, check, and branch-protection requirements. Reviewer approval does not grant merge authority; user authorization does not bypass repository protections.
 - After an observed merge, verify the commit reached the base, then clean the task worktree/branch when safe. Preserve unmerged work for closed PRs unless deletion was explicitly authorized.
