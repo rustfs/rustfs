@@ -246,7 +246,7 @@ pub(crate) async fn run_startup_runtime_lifecycle(
             iam_bootstrap = ?iam_bootstrap,
             "RustFS server ready"
         );
-        rustfs_scanner::runtime_config::record_scanner_env_managed_config();
+        record_startup_scanner_observation(enable_scanner);
         let ready_result = publish_ready_for_iam_bootstrap(iam_bootstrap, readiness.as_ref(), Some(state_manager.as_ref())).await;
         #[cfg(feature = "swift")]
         if ready_result.is_err()
@@ -419,6 +419,11 @@ pub(crate) async fn wait_for_scanner_cleanup(cleanup: tokio::task::JoinHandle<()
     }
 }
 
+fn record_startup_scanner_observation(enable_scanner: bool) {
+    rustfs_scanner::runtime_config::record_scanner_env_managed_config();
+    rustfs_scanner_metrics::metrics::global_metrics().record_scanner_enabled(enable_scanner);
+}
+
 pub(crate) async fn publish_embedded_startup_ready(
     iam_bootstrap: IamBootstrapDisposition,
     readiness: &GlobalReadiness,
@@ -454,11 +459,29 @@ pub(crate) fn log_embedded_server_ready(endpoint_address: SocketAddr) {
 
 #[cfg(test)]
 mod tests {
-    use super::{StartupShutdownFailure, embedded_endpoint_address, mark_embedded_global_init_started, wait_for_scanner_cleanup};
+    use super::{
+        StartupShutdownFailure, embedded_endpoint_address, mark_embedded_global_init_started, record_startup_scanner_observation,
+        wait_for_scanner_cleanup,
+    };
     use std::{
         net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
         sync::atomic::{AtomicBool, Ordering},
     };
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn startup_records_scanner_enablement_before_readiness() {
+        record_startup_scanner_observation(false);
+        let observation = rustfs_scanner_metrics::metrics::global_metrics()
+            .scanner_node_observation()
+            .await;
+        assert_eq!(observation.scanner_enabled, Some(false));
+        record_startup_scanner_observation(true);
+        let observation = rustfs_scanner_metrics::metrics::global_metrics()
+            .scanner_node_observation()
+            .await;
+        assert_eq!(observation.scanner_enabled, Some(true));
+    }
 
     #[test]
     fn startup_shutdown_result_accepts_no_failures() {

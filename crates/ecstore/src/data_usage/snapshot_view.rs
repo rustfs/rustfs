@@ -40,6 +40,7 @@ impl ObservedBucketUsage {
             converged: true,
             scanner_epoch: 0,
             scanner_cycle: 0,
+            scanner_cycle_max: 0,
             blocker: None,
         })
     }

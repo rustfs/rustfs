@@ -1164,8 +1164,9 @@ fn set_startup_runtime_config_resolve_hook(
 fn pause_startup_runtime_config_resolve_for_test() {
     let hook = STARTUP_RUNTIME_CONFIG_RESOLVE_HOOK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((reached, release)) = hook.as_ref() {
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some((reached, release)) = hook {
         let _ = reached.send(());
         let release = release.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = release.recv();
