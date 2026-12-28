@@ -1,0 +1,13 @@
+[package]
+name="ramp"
+version="0.1.0"
+edition="2024"
+publish=false
+[dependencies]
+reqwest={version="=0.13.5",default-features=false,features=["rustls"]}
+aws-sigv4="=1.7.2"
+aws-credential-types="=1.4.0"
+tokio={version="=1.55.0",features=["macros","rt-multi-thread","time","sync"]}
+bytes="1"
+
+[workspace]

@@ -1,0 +1,10 @@
+[package]
+name = "putspan"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+ruzstd = "=0.9.1"
+
+[workspace]
