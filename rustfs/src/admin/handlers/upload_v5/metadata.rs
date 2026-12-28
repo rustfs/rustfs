@@ -42,6 +42,23 @@ pub(in crate::admin::handlers) fn parse_inspection_name(name: &str) -> S3Result<
         .ok_or_else(|| s3_error!(InvalidArgument, "expected an inspection public key upload"))
 }
 
+fn validate_archive_read(
+    sealed: &[u8],
+    expires: OffsetDateTime,
+    now: OffsetDateTime,
+    expected_etag: &str,
+    actual_etag: Option<&str>,
+) -> S3Result<()> {
+    // Retirement between the metadata and payload reads also changes the storage ETag.
+    if sealed.len() <= 1 || expires <= now {
+        return Err(not_found());
+    }
+    if actual_etag != Some(expected_etag) {
+        return Err(conflict());
+    }
+    Ok(())
+}
+
 impl ArchiveUploads {
     pub(in crate::admin::handlers) async fn inspection(req: &mut AdminRequest) -> S3Result<Self> {
         Caller::authenticate(req, Purpose::InspectionPublicKey).await.map(Self)
@@ -101,12 +118,7 @@ impl ArchiveUploads {
         )
         .await
         .map_err(|_| unavailable())?;
-        if info.etag.as_ref() != Some(&storage_etag) {
-            return Err(conflict());
-        }
-        if sealed.len() <= 1 || upload.expires <= OffsetDateTime::now_utc() {
-            return Err(not_found());
-        }
+        validate_archive_read(&sealed, upload.expires, OffsetDateTime::now_utc(), &storage_etag, info.etag.as_deref())?;
         let app = app_context_from_envelope(req.envelope())
             .filter(|app| Arc::ptr_eq(&app.object_store(), self.store()))
             .ok_or_else(unavailable)?;
@@ -159,6 +171,20 @@ impl ArchiveUploads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_read_distinguishes_retirement_from_a_live_revision_conflict() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let expires = now + UPLOAD_LIFETIME;
+        for (payload, deadline) in [(&[0][..], expires), (&b"sealed"[..], now)] {
+            let error = validate_archive_read(payload, deadline, now, "ready", Some("changed")).unwrap_err();
+            assert_eq!(error.status_code(), Some(StatusCode::NOT_FOUND));
+        }
+        let conflict = validate_archive_read(b"sealed", expires, now, "ready", Some("changed")).unwrap_err();
+        assert_eq!(conflict.status_code(), Some(StatusCode::CONFLICT));
+        assert_eq!(conflict.code().as_str(), UPLOAD_STATE_CHANGED);
+        validate_archive_read(b"sealed", expires, now, "ready", Some("ready")).unwrap();
+    }
 
     #[test]
     fn metadata_import_never_accepts_an_iam_upload_name_or_url() {
