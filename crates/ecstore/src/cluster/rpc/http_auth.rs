@@ -651,14 +651,17 @@ impl RpcNonceCache {
         Ok(())
     }
 
-    fn reserve_nonces(&mut self, record: &RpcNonceRecord<'_>) -> std::io::Result<()> {
-        let bucket = self.signed_times.get(&record.signed_at);
-        let (len, capacity) = bucket.map_or((0, 0), |bucket| (bucket.nonces.len(), bucket.nonces.capacity()));
-        let additional = 1 + usize::from(record.compatibility_nonce.is_some());
+    fn reserve_nonces(
+        &mut self,
+        record: &RpcNonceRecord<'_>,
+        additional: usize,
+        (len, capacity): (usize, usize),
+    ) -> std::io::Result<()> {
         let needed = len
             .checked_add(additional)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::OutOfMemory, hashbrown::TryReserveError::CapacityOverflow))?;
-        let growth = if needed > capacity {
+        let grows = needed > capacity;
+        let growth = if grows {
             replay_cache_table_growth_bytes(needed).ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::OutOfMemory, hashbrown::TryReserveError::CapacityOverflow)
             })?
@@ -666,7 +669,7 @@ impl RpcNonceCache {
             0
         };
         self.check_peer_quota(record, additional, growth)?;
-        if needed > capacity {
+        if grows {
             // The old table stays live until growth completes. Do not subtract
             // it here, even though it will be replaced immediately afterwards.
             let peak = self
@@ -684,16 +687,20 @@ impl RpcNonceCache {
             }
         }
         let bucket = self.signed_times.entry(record.signed_at).or_default();
-        bucket
-            .nonces
-            .try_reserve(additional)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))?;
-        let after = u64::try_from(bucket.nonces.allocation_size())
-            .ok()
-            .and_then(replay_cache_table_charge)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::OutOfMemory, hashbrown::TryReserveError::CapacityOverflow))?;
-        self.table_bytes = self.table_bytes - bucket.charged_bytes + after;
-        bucket.charged_bytes = after;
+        if grows {
+            bucket
+                .nonces
+                .try_reserve(additional)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))?;
+            let after = u64::try_from(bucket.nonces.allocation_size())
+                .ok()
+                .and_then(replay_cache_table_charge)
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::OutOfMemory, hashbrown::TryReserveError::CapacityOverflow)
+                })?;
+            self.table_bytes = self.table_bytes - bucket.charged_bytes + after;
+            bucket.charged_bytes = after;
+        }
         bucket.nonces.insert(record.nonce);
         if let Some(nonce) = record.compatibility_nonce {
             bucket.nonces.insert(nonce);
@@ -715,7 +722,12 @@ impl RpcNonceCache {
         if self.max_wall_time.saturating_sub(record.signed_at) > SIGNATURE_VALID_DURATION {
             return (Err(std::io::Error::other("RPC request timestamp expired after clock regression")), None);
         }
-        let expired = self.remove_expired(eviction_time);
+        // Only an advancing eviction floor can invalidate a signed-time bucket.
+        let expired = if eviction_time > self.max_wall_time {
+            self.remove_expired(eviction_time)
+        } else {
+            0
+        };
         let metrics = RpcNonceCacheMetrics {
             expired,
             recorded: 0,
@@ -724,8 +736,9 @@ impl RpcNonceCache {
             record_scope: None,
             overflow_scope: None,
         };
+        let bucket = self.signed_times.get(&record.signed_at);
         if record.compatibility_nonce == Some(record.nonce)
-            || self.signed_times.get(&record.signed_at).is_some_and(|bucket| {
+            || bucket.is_some_and(|bucket| {
                 bucket.nonces.contains(&record.nonce)
                     || record.compatibility_nonce.is_some_and(|nonce| bucket.nonces.contains(&nonce))
             })
@@ -738,7 +751,7 @@ impl RpcNonceCache {
             .checked_add(additional)
             .is_none_or(|entries| entries > record.capacity)
             // A transient jump can leave disjoint signed-time ranges live.
-            || (self.signed_times.len() >= REPLAY_CACHE_CAPACITY_WINDOW_SECS && !self.signed_times.contains_key(&record.signed_at))
+            || (self.signed_times.len() >= REPLAY_CACHE_CAPACITY_WINDOW_SECS && bucket.is_none())
         {
             return (
                 Err(std::io::Error::new(
@@ -751,7 +764,8 @@ impl RpcNonceCache {
                 }),
             );
         }
-        if let Err(error) = self.reserve_nonces(&record) {
+        let occupancy = bucket.map_or((0, 0), |bucket| (bucket.nonces.len(), bucket.nonces.capacity()));
+        if let Err(error) = self.reserve_nonces(&record, additional, occupancy) {
             let overflow_scope = (error.kind() == std::io::ErrorKind::WouldBlock).then_some(record.metric_scope);
             return (
                 Err(error),
@@ -6853,6 +6867,43 @@ mod tests {
                 .0
                 .expect("fresh request");
         }
+    }
+
+    #[test]
+    fn stalled_wall_second_reanchors_before_a_transient_jump() {
+        let mut cache = RpcNonceCache::default();
+        let start = Instant::now();
+        for (id, wall, elapsed) in [(1, 1000, 0), (2, 1000, 300), (3, 4600, 300), (4, 1000, 300)] {
+            let now = start + Duration::from_secs(elapsed);
+            let record = test_nonce_record(Uuid::from_u128(id), wall, now, wall, now, 10);
+            cache
+                .check_and_record(record)
+                .0
+                .expect("fresh request despite a stalled wall clock");
+        }
+        assert_eq!(cache.max_wall_time, 1001);
+    }
+
+    #[test]
+    fn rejected_timestamp_still_observes_clock_correction() {
+        let mut cache = RpcNonceCache::default();
+        let start = Instant::now();
+        for (id, wall, elapsed) in [(1, 1000, 0), (2, 4600, 0), (3, 1000, 0), (4, 4900, 300), (5, 1300, 300)] {
+            let now = start + Duration::from_secs(elapsed);
+            let signed = if id == 3 { 700 } else { wall };
+            let record = test_nonce_record(Uuid::from_u128(id), signed, now, wall, now, 10);
+            let result = cache.check_and_record(record).0;
+            if id == 3 {
+                // This signature is behind the eviction floor, but its wall sample still cancels the pending jump.
+                assert_eq!(
+                    result.expect_err("rollback fence").to_string(),
+                    "RPC request timestamp expired after clock regression"
+                );
+            } else {
+                result.expect("fresh request after correction");
+            }
+        }
+        assert_eq!(cache.max_wall_time, 1301);
     }
 
     #[test]
