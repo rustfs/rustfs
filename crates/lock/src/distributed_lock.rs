@@ -2752,7 +2752,15 @@ impl DistributedLock {
         quorum_deadline: LockInstant,
         dispatched_vote_rpcs: &mut u32,
     ) {
-        let _ = self.start_vote(pending, request, idx, quorum_deadline, dispatched_vote_rpcs, false);
+        static REMOTE: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| rustfs_utils::get_env_bool("RUSTFS_LAB_PRIME_REMOTE", false));
+        let remote = *REMOTE && request.lock_type == LockType::Exclusive && self.clients.len() == 2;
+        if let Some(result) =
+            self.start_vote(pending, request, idx, quorum_deadline, dispatched_vote_rpcs, remote.then_some(false))
+        {
+            // Preserve round ownership and deferred cleanup even for a ready RPC.
+            pending.spawn(async move { result });
+        }
     }
 
     fn start_vote(
@@ -2762,7 +2770,7 @@ impl DistributedLock {
         idx: usize,
         quorum_deadline: LockInstant,
         dispatched_vote_rpcs: &mut u32,
-        prime: bool,
+        prime_local: Option<bool>,
     ) -> Option<LockAcquireTaskResult> {
         use futures::FutureExt;
         let client = self.clients.get(idx).cloned()?;
@@ -2809,8 +2817,11 @@ impl DistributedLock {
             Some((idx, response))
         };
         let vote = rustfs_io_metrics::put_path::vote_scope(vote);
-        if prime && local {
-            // Poll the local anchor at most once. If it suspends, the exact
+        if prime_local == Some(local) && probe.is_some() {
+            if !local && let Some(p) = &probe {
+                p.remote_poll();
+            }
+            // Poll the selected vote at most once. If it suspends, the exact
             // same future remains owned by the round and its late cleanup.
             let mut vote = Box::pin(vote);
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vote.as_mut().now_or_never())) {
@@ -4101,7 +4112,7 @@ impl DistributedLock {
 
         if prime {
             next_client_index = 1;
-            immediate = self.start_vote(&mut round.pending, request, 0, quorum_deadline, &mut dispatched_vote_rpcs, true);
+            immediate = self.start_vote(&mut round.pending, request, 0, quorum_deadline, &mut dispatched_vote_rpcs, Some(true));
         }
         while immediate.is_some() || !round.pending.is_empty() {
             let next_retry = retries.iter().filter_map(|retry| retry.deadline).min();
@@ -4316,7 +4327,8 @@ impl DistributedLock {
             let needed = required_quorum.saturating_sub(round.grants.len());
             if prime && next_client_index == 1 && needed == 1 && round.pending.is_empty() {
                 next_client_index = 2;
-                immediate = self.start_vote(&mut round.pending, request, 1, quorum_deadline, &mut dispatched_vote_rpcs, true);
+                immediate =
+                    self.start_vote(&mut round.pending, request, 1, quorum_deadline, &mut dispatched_vote_rpcs, Some(true));
                 continue;
             }
             self.spawn_lock_requests_until(
@@ -5749,7 +5761,14 @@ mod tests {
         let test = guard.in_scope(|| {
             put_path::carry(async {
                 put_path::detail(Detail::LockStart);
-                for (local, delay) in [(true, 0), (true, 5), (false, 0)] {
+                for (local, delay, selected) in [
+                    (true, 0, true),
+                    (true, 5, true),
+                    (false, 0, true),
+                    (false, 0, false),
+                    (false, 5, false),
+                    (true, 0, false),
+                ] {
                     let mut client = ResponseClient::new(LockResponse::failure("no grant", Duration::ZERO))
                         .with_delay(Duration::from_millis(delay));
                     client.local = local;
@@ -5768,10 +5787,10 @@ mod tests {
                             .checked_add(Duration::from_secs(1))
                             .expect("deadline"),
                         &mut dispatched,
-                        true,
+                        Some(selected),
                     );
-                    assert_eq!(immediate.is_some(), local && delay == 0);
-                    assert_eq!(calls.load(Ordering::SeqCst), usize::from(local));
+                    assert_eq!(immediate.is_some(), local == selected && delay == 0);
+                    assert_eq!(calls.load(Ordering::SeqCst), usize::from(local == selected));
                     let result = if let Some(value) = immediate {
                         value
                     } else {
