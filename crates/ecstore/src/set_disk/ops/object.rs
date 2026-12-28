@@ -13418,13 +13418,6 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 value.to_owned(),
             );
         }
-        rustfs_utils::http::metadata_compat::remove_str(&mut replacement_metadata, crate::object_api::TAG_REVISION_SUFFIX);
-        if !src_info.version_only
-            && let Some(value) = rustfs_utils::http::get_consistent_str(&fi.metadata, crate::object_api::TAG_REVISION_SUFFIX)
-                .filter(|val| Uuid::parse_str(val.trim()).ok().is_some_and(|id| !id.is_nil()))
-        {
-            rustfs_utils::http::insert_str(&mut replacement_metadata, crate::object_api::TAG_REVISION_SUFFIX, value.to_owned());
-        }
         if src_info.version_only {
             // Shared shard files retain the selected version's persisted framing.
             let suffix = crate::object_api::EC_READ_QUANTUM_INFO_INTERNAL_SUFFIX;
@@ -13477,12 +13470,21 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // both the version and the data directory. It must not revive an older
         // tag revision, and `TaggingDirective=REPLACE` always rotates the revision
         // even when the resulting tag string is unchanged.
-        let explicit_tag_replace = dst_opts.replace_object_tags && !dst_opts.replication_request;
-        if !src_info.version_only
-            && !matches!(replication_update, Some(ReplicationCopyUpdate::Locked(_)))
-            && (explicit_tag_replace || fi.metadata.get(AMZ_OBJECT_TAGGING) != replacement_metadata.get(AMZ_OBJECT_TAGGING))
-        {
-            rotate_tag_revision(&mut replacement_metadata);
+        let tag_suffix = crate::object_api::TAG_REVISION_SUFFIX;
+        rustfs_utils::http::remove_str(&mut replacement_metadata, tag_suffix);
+        if !src_info.version_only && !matches!(replication_update, Some(ReplicationCopyUpdate::Locked(_))) {
+            let explicit_tag_replace = dst_opts.replace_object_tags && !dst_opts.replication_request;
+            if explicit_tag_replace || fi.metadata.get(AMZ_OBJECT_TAGGING) != replacement_metadata.get(AMZ_OBJECT_TAGGING) {
+                rotate_tag_revision(&mut replacement_metadata);
+            } else if let Some(value) =
+                rustfs_utils::http::try_get_consistent_str(&fi.metadata, tag_suffix).map_err(|_| Error::FileCorrupt)?
+            {
+                // Only an absent marker denotes a legacy version. Match ObjectInfo::tag_revision exactly.
+                if Uuid::parse_str(value).map_err(|_| Error::FileCorrupt)?.is_nil() {
+                    return Err(Error::FileCorrupt);
+                }
+                rustfs_utils::http::insert_str(&mut replacement_metadata, tag_suffix, value.to_owned());
+            }
         }
         fi.metadata = replacement_metadata.clone();
 
@@ -23890,6 +23892,95 @@ mod metadata_mutation_generation_tests {
         let cleared = set.get_object_info(bucket, "object", &opts).await.expect("cleared metadata");
         assert!(cleared.user_tags.is_empty());
         assert!(cleared.expires.is_none());
+    }
+
+    #[tokio::test]
+    async fn metadata_only_copy_rejects_invalid_preserved_tag_revisions_without_mutation() {
+        let (_dirs, disks, set) = hermetic_set_disks(4).await;
+        let bucket = "copy-stored-tag-revision";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create bucket on each disk");
+        }
+        let plain = ObjectOptions::default();
+        let dst_opts = ObjectOptions {
+            object_lock_config_snapshot: Some(Arc::new(ObjectLockConfigSnapshot::new(ObjectLockConfigState::ConfirmedAbsent))),
+            ..Default::default()
+        };
+        let replace_opts = ObjectOptions {
+            replace_object_tags: true,
+            ..dst_opts.clone()
+        };
+        let suffix = crate::object_api::TAG_REVISION_SUFFIX;
+        let incarnation = Uuid::new_v4();
+        let padded = format!(" {} ", Uuid::new_v4());
+        for (key, current, legacy) in [
+            ("conflict", Some(Uuid::new_v4().to_string()), Uuid::new_v4().to_string()),
+            ("empty", Some(String::new()), String::new()),
+            ("nil", Some(Uuid::nil().to_string()), Uuid::nil().to_string()),
+            ("invalid", Some("not-a-uuid".to_owned()), "not-a-uuid".to_owned()),
+            ("padded", Some(padded.clone()), padded),
+            ("legacy", None, Uuid::new_v4().to_string()),
+        ] {
+            put_and_prime(&set, bucket, key, b"tagged body").await;
+            let (mut fi, _, online) = set
+                .get_object_fileinfo_for_metadata_update(bucket, key, &plain)
+                .await
+                .expect("read all disks before seeding the revision")
+                .into_owned();
+            fi.metadata.insert(AMZ_OBJECT_TAGGING.to_owned(), "a=1".to_owned());
+            if let Some(value) = &current {
+                fi.metadata.insert(format!("x-rustfs-internal-{suffix}"), value.clone());
+            }
+            fi.metadata.insert(format!("x-minio-internal-{suffix}"), legacy.clone());
+            set.update_object_meta(bucket, key, &fi, &online)
+                .await
+                .expect("persist tag revision");
+            set.invalidate_get_object_metadata_cache(bucket, key).await;
+            let mut source = set.get_object_info(bucket, key, &plain).await.expect("read tagged source");
+            assert_eq!(source.user_tags.as_str(), "a=1");
+            let previous = source.tag_revision(incarnation);
+            let path = format!("{key}/xl.meta");
+            let mut before = Vec::with_capacity(disks.len());
+            for disk in &disks {
+                before.push(disk.read_all(bucket, &path).await.expect("snapshot xl.meta"));
+            }
+
+            // MetadataDirective=REPLACE supplies no internal fields. TaggingDirective=COPY
+            // must validate the persisted revision before replacing any metadata.
+            source.metadata_only = true;
+            source.user_defined = Arc::new(HashMap::from([("x-amz-meta-copy".to_owned(), "changed".to_owned())]));
+            let result = set
+                .copy_object(bucket, key, bucket, key, &mut source, &plain, &dst_opts)
+                .await;
+            if current.is_none() {
+                let revision = previous.expect("the legacy alias alone is valid");
+                let copied = result.expect("preserve legacy revision");
+                let stored = set.get_object_info(bucket, key, &plain).await.expect("read copied tags");
+                for info in [&copied, &stored] {
+                    assert_eq!(info.tag_revision(incarnation), Some(revision));
+                    assert_dual_alias_value(&info.user_defined, suffix, &legacy);
+                }
+                continue;
+            }
+            assert_eq!(previous, None, "{key}");
+            assert!(matches!(result, Err(Error::FileCorrupt)), "invalid revision accepted for {key}");
+            for (disk, original) in disks.iter().zip(before) {
+                let after = disk.read_all(bucket, &path).await.expect("reread xl.meta after rejection");
+                assert_eq!(after, original, "rejected COPY changed {key}");
+            }
+
+            // Explicit REPLACE owns a fresh revision even when the tag string is unchanged.
+            let replaced = set
+                .copy_object(bucket, key, bucket, key, &mut source, &plain, &replace_opts)
+                .await
+                .expect("replace invalid revision with identical tags");
+            let generation = rustfs_utils::http::get_consistent_str(&replaced.user_defined, suffix).expect("fresh generation");
+            let revision = replaced.tag_revision(incarnation).expect("valid replacement revision");
+            let stored = set.get_object_info(bucket, key, &plain).await.expect("read replaced tags");
+            assert_eq!(stored.user_tags.as_str(), "a=1");
+            assert_eq!(stored.tag_revision(incarnation), Some(revision));
+            assert_dual_alias_value(&stored.user_defined, suffix, generation);
+        }
     }
 
     #[tokio::test]
