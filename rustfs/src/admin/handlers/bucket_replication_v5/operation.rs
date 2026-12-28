@@ -79,19 +79,41 @@ struct ListCursor {
     #[serde(default)]
     groups: bool,
     #[serde(default, alias = "setup")]
-    family: Option<Family>,
+    family: Option<CursorFamily>,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+// Only these three positions have different successors in name order. Use new
+// wire names so an older node rejects them instead of silently skipping receipts.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+enum CursorFamily {
+    ImportByName,
+    DiagnosticByName,
+    IamImportByName,
+    #[serde(untagged)]
+    Plain(Family),
+}
+
+impl CursorFamily {
+    fn family(self) -> Family {
+        match self {
+            Self::ImportByName => Family::Import,
+            Self::DiagnosticByName => Family::Diagnostic,
+            Self::IamImportByName => Family::IamImport,
+            Self::Plain(family) => family,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 enum Family {
     SiteAdd,
     DeleteServiceAccounts,
     DeleteUsers,
     Groups,
     ReplaceBindings,
-    IamImport,
     Import,
     Diagnostic,
+    IamImport,
     CacheFlush,
     Quota,
     Deletion,
@@ -160,8 +182,61 @@ impl ListCursor {
     fn family(&self) -> Family {
         // Earlier tokens carried a group flag and optionally a setup kind.
         self.family
+            .map(CursorFamily::family)
             .unwrap_or(if self.groups { Family::Groups } else { Family::Replication })
     }
+}
+
+fn receipt_families(cursor: Option<&ListCursor>, target: Option<&str>) -> impl Iterator<Item = CursorFamily> {
+    use CursorFamily::{DiagnosticByName, IamImportByName, ImportByName, Plain};
+
+    // A target can select at most one create family. Preserve the original
+    // wire format there, and finish any in-flight traversal in its own order.
+    let creates = match (target, cursor.and_then(|c| c.family)) {
+        (Some(_), _) | (_, Some(Plain(Family::IamImport | Family::Import | Family::Diagnostic))) => {
+            [Family::IamImport, Family::Import, Family::Diagnostic].map(Plain)
+        }
+        _ => [ImportByName, DiagnosticByName, IamImportByName],
+    };
+    let start = cursor.map(ListCursor::family);
+    [
+        Family::SiteAdd,
+        Family::DeleteServiceAccounts,
+        Family::DeleteUsers,
+        Family::Groups,
+        Family::ReplaceBindings,
+    ]
+    .map(Plain)
+    .into_iter()
+    .chain(creates)
+    .chain(
+        [
+            Family::CacheFlush,
+            Family::Quota,
+            Family::Deletion,
+            Family::Transfer,
+            Family::Provision,
+            Family::Rebalance,
+            Family::TransitionState,
+            Family::Transaction,
+            Family::PoolReload,
+            Family::SiteRemove,
+            Family::LegacyRepair,
+            Family::SiteRepair,
+            Family::Resume,
+            Family::Retry,
+            Family::Rotation,
+            Family::Replication,
+            Family::ScannerReset,
+            Family::SpeedTest,
+            Family::Backfill,
+            Family::Profile,
+            Family::Network,
+            Family::Tier,
+        ]
+        .map(Plain),
+    )
+    .skip_while(move |kind| start.is_some_and(|first| kind.family() != first))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -638,45 +713,14 @@ impl Operation for ListOperationsV5Handler {
         let mut operations = Vec::with_capacity(size);
         let mut last = None;
         let mut more = false;
-        'kinds: for family in [
-            Family::SiteAdd,
-            Family::DeleteServiceAccounts,
-            Family::DeleteUsers,
-            Family::Groups,
-            Family::ReplaceBindings,
-            Family::IamImport,
-            Family::Import,
-            Family::Diagnostic,
-            Family::CacheFlush,
-            Family::Quota,
-            Family::Deletion,
-            Family::Transfer,
-            Family::Provision,
-            Family::Rebalance,
-            Family::TransitionState,
-            Family::Transaction,
-            Family::PoolReload,
-            Family::SiteRemove,
-            Family::LegacyRepair,
-            Family::SiteRepair,
-            Family::Resume,
-            Family::Retry,
-            Family::Rotation,
-            Family::Replication,
-            Family::ScannerReset,
-            Family::SpeedTest,
-            Family::Backfill,
-            Family::Profile,
-            Family::Network,
-            Family::Tier,
-        ] {
+        'kinds: for position in receipt_families(cursor.as_ref(), query.target.as_deref()) {
+            let family = position.family();
             let groups = family == Family::Groups;
             if (replication_only && family != Family::Replication)
                 || (backfill_only && family != Family::Backfill)
                 || (bucket.is_some() && (groups || family.standalone_target().is_some()))
                 || standalone.is_some() && standalone != family.standalone_target()
                 || (groups_only && !groups)
-                || cursor.as_ref().is_some_and(|c| c.family() > family)
             {
                 continue;
             }
@@ -746,7 +790,7 @@ impl Operation for ListOperationsV5Handler {
                         after: id,
                         admitted_by,
                         groups,
-                        family: Some(family),
+                        family: Some(position),
                     };
                     let visible = match family {
                         Family::Groups | Family::DeleteServiceAccounts | Family::DeleteUsers | Family::ReplaceBindings => {
@@ -861,6 +905,55 @@ mod tests {
         assert!(cursor("Backfill") < profile);
         assert!(profile < cursor("Network"));
         assert!(profile < cursor("Tier"));
+    }
+
+    #[test]
+    fn list_operations_resumes_each_create_cursor_in_its_issued_order() {
+        use CursorFamily::{DiagnosticByName, IamImportByName, ImportByName, Plain};
+
+        let by_name = [ImportByName, DiagnosticByName, IamImportByName];
+        let legacy = [Family::IamImport, Family::Import, Family::Diagnostic].map(Plain);
+        let fresh: Vec<_> = receipt_families(None, None).collect();
+        assert!(fresh.windows(2).all(|pair| pair[0].family() < pair[1].family()));
+        assert!(fresh.windows(3).any(|window| window == by_name));
+
+        // Each position can be the last returned receipt or the last one scanned
+        // on an empty page. Re-enter that family after its UUID, then visit each successor once.
+        for (order, old_reader_accepts) in [(by_name, false), (legacy, true)] {
+            for (index, position) in order.into_iter().enumerate() {
+                let after = Uuid::new_v4();
+                let wire = json!({"after":after, "admitted_by":OffsetDateTime::UNIX_EPOCH, "family":position});
+                assert_eq!(serde_json::from_value::<Family>(wire["family"].clone()).is_ok(), old_reader_accepts);
+                let cursor: ListCursor = serde_json::from_value(wire).unwrap();
+                assert_eq!(cursor.after, after);
+                let resumed: Vec<_> = receipt_families(Some(&cursor), None)
+                    .take_while(|kind| kind.family() != Family::CacheFlush)
+                    .collect();
+                assert_eq!(resumed, order[index..]);
+            }
+        }
+    }
+
+    #[test]
+    fn list_operations_preserves_scoped_and_legacy_cursor_formats() {
+        for family in [Family::Import, Family::Diagnostic, Family::IamImport] {
+            let target = family.standalone_target().unwrap();
+            let selected: Vec<_> = receipt_families(None, Some(target))
+                .filter(|kind| kind.family().standalone_target() == Some(target))
+                .collect();
+            assert_eq!(selected, [CursorFamily::Plain(family)]);
+        }
+        for (field, value, expected) in [
+            ("groups", json!(false), Family::Replication),
+            ("groups", json!(true), Family::Groups),
+            ("setup", json!("Provision"), Family::Provision),
+            ("setup", json!("IamImport"), Family::IamImport),
+        ] {
+            let mut wire = json!({"after":Uuid::new_v4(), "admitted_by":OffsetDateTime::UNIX_EPOCH});
+            wire[field] = value;
+            let cursor: ListCursor = serde_json::from_value(wire).unwrap();
+            assert_eq!(receipt_families(Some(&cursor), None).next().unwrap().family(), expected);
+        }
     }
 
     #[test]
@@ -1268,6 +1361,14 @@ mod tests {
 
     proptest! {
         #[test]
+        fn list_operation_cursor_requires_exact_create_names(suffix in any::<String>()) {
+            for name in ["ImportByName", "DiagnosticByName", "IamImportByName"] {
+                let wire = json!(format!("{name}{suffix}"));
+                prop_assert_eq!(serde_json::from_value::<CursorFamily>(wire).is_ok(), suffix.is_empty());
+            }
+        }
+
+        #[test]
         fn list_operation_filter_only_accepts_known_states(state in any::<String>()) {
             let expression = format!("state = {}", serde_json::to_string(&state).unwrap());
             prop_assert_eq!(filter_state(&expression).is_ok(), matches!(state.as_str(), "PENDING" | "RUNNING" | "STOPPING" | "SUCCEEDED" | "PARTIAL" | "FAILED" | "CANCELLED" | "UNKNOWN"));
@@ -1348,8 +1449,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn list_operations_stops_at_scan_budget_and_resumes_without_skipping() {
-        use crate::admin::runtime_sources::AppContext;
-        use crate::app::context::ServerContextSlot;
+        use crate::admin::runtime_sources::{AppContext, ServerContextSlot};
         use crate::storage::storage_api::{
             contract::bucket::{BucketOperations as _, MakeBucketOptions},
             ecstore_bucket::metadata_sys::init_bucket_metadata_sys,
