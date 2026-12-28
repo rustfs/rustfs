@@ -11132,6 +11132,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_recovery_deferred_backup_preserves_successor_put() {
+        let bucket = "deferred-backup-successor";
+        let (dirs, store, disks) = fixture(bucket).await;
+        put(&store, bucket, &vec![31; 1024 * 1024], false).await;
+        let root = dirs[0].path().join(bucket).join("object");
+        let raw = std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("first generation");
+        let meta = rustfs_filemeta::FileMeta::load(&raw).expect("decode original");
+        let dir = meta.versions[0]
+            .into_fileinfo(bucket, "object", true)
+            .expect("source")
+            .data_dir
+            .expect("external shards");
+        let data = root.join(dir.to_string());
+        let path = format!("object/{dir}");
+        let shard = std::fs::read(data.join("part.1")).expect("original shard");
+        std::fs::write(data.join("xl.meta.bkp"), &raw).expect("write backup");
+        let lease = disks[0].acquire_snapshot_lease(bucket, &path).await.expect("reader");
+        let tx = applied(&store, &disks, bucket, None, disks.len()).await;
+        for disk in &disks {
+            publish(disk, bucket, tx).await;
+        }
+        let disk = &disks[0];
+        let state = disk.inspect_delete_transaction(bucket, "object", tx).await.expect("receipt");
+        let result = disk
+            .settle_delete_transaction(bucket, "object", tx, state.fingerprint, DeleteRecoveryAction::FinishCommit)
+            .await;
+        assert_eq!(result.expect_err("snapshot defers cleanup"), DiskError::DiskOngoingReq);
+        let marker = data.join(format!("recovery-delete-data.{tx}"));
+        assert!(marker.is_file());
+        let successor = vec![42; 1024 * 1024];
+        put(&store, bucket, &successor, false).await;
+        let live = std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("successor metadata");
+        assert_ne!(live, raw);
+        disk.release_snapshot_lease(bucket, &path, lease)
+            .await
+            .expect("release beside successor");
+        assert!(!marker.exists());
+        assert_eq!(std::fs::read(data.join("xl.meta.bkp")).expect("retained backup"), raw);
+        assert_eq!(std::fs::read(data.join("part.1")).expect("retained shard"), shard);
+        let state = disk.inspect_delete_transaction(bucket, "object", tx).await.expect("refresh");
+        let finished = disk
+            .settle_delete_transaction(bucket, "object", tx, state.fingerprint, DeleteRecoveryAction::FinishCommit)
+            .await
+            .expect("resume cleanup");
+        assert_eq!(finished.state, DeleteRecoveryState::CommitFinished);
+        assert_eq!(std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("live metadata"), live);
+        assert_eq!(body(&store, bucket, None).await, successor);
+    }
+
+    #[tokio::test]
     async fn delete_recovery_committed_backup_on_last_drive() {
         let bucket = "committed-backup";
         let (dirs, store, disks) = fixture_with_drive_count(bucket, 8).await;

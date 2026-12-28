@@ -827,7 +827,7 @@ pub(super) fn remove_old_data_dir_std(
     data_path: &Path,
     publication_root: &os::PublicationRoot,
     transaction: Uuid,
-    live: Option<bool>,
+    retired: bool,
     keep_rollback_witnesses: bool,
     sync: bool,
     budget: Option<&crate::object_api::DeleteRecoveryWorkBudget>,
@@ -868,13 +868,13 @@ pub(super) fn remove_old_data_dir_std(
             name,
             kind == FileType::RegularFile,
             kind == FileType::Directory,
-            live.is_some(),
+            retired,
             keep_rollback_witnesses,
             || CString::from(raw_name),
         )?;
     }
     drop(entries);
-    for files in cleanup.finish(data_path, (live == Some(false)).then_some(publication_root))? {
+    for files in cleanup.finish(data_path, retired.then_some(publication_root))? {
         for entry in files {
             #[cfg(any(test, feature = "test-util"))]
             os::prepared_publication_test_hooks::run(

@@ -1517,7 +1517,7 @@ impl<T> RetiredDataCleanup<T> {
     pub(super) fn finish(
         mut self,
         data: &Path,
-        absent: Option<&os::PublicationRoot>,
+        retired_root: Option<&os::PublicationRoot>,
     ) -> std::io::Result<[smallvec::SmallVec<T, 1>; 2]> {
         if (self.has_legacy && self.has_children) || (!self.parts.is_empty() && !self.has_commit) {
             return Err(ErrorKind::InvalidData.into());
@@ -1526,7 +1526,7 @@ impl<T> RetiredDataCleanup<T> {
             // The backup can belong to a different generation. Retire only
             // this receipt's private marker. Set-wide recovery must re-inspect
             // the backup and its parts together before discarding either.
-            let root = absent.ok_or(ErrorKind::InvalidData)?;
+            let root = retired_root.ok_or(ErrorKind::InvalidData)?;
             if !self.has_recovery
                 || self.markers.len() != 1
                 || self.has_legacy
@@ -6923,7 +6923,7 @@ impl LocalDisk {
                 .await;
         let reserve = self.delete_reserve.clone();
         let publication_root = self.publication_root.clone();
-        let res = os::run_blocking_namespace_operation_with_sync(lease, sync, move || -> std::io::Result<()> {
+        let res = os::run_blocking_namespace_operation_with_sync(lease, sync, move || -> std::io::Result<bool> {
             #[cfg(not(target_os = "macos"))]
             let _publication_root = publication_root;
             #[cfg(target_os = "macos")]
@@ -6990,6 +6990,8 @@ impl LocalDisk {
                 let committed = format!("{DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
                 let recovery_committed = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
                 let reserved = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
+                // A backup may appear after publication. Defer before unlinking
+                // anything in that directory so recovery can verify the payload.
                 let bases: &[(&Path, bool)] = if fast_cleanup {
                     &[(&root, true)]
                 } else {
@@ -7031,6 +7033,9 @@ impl LocalDisk {
                                     preserve_dir = true;
                                     continue;
                                 };
+                                if name == STORAGE_FORMAT_FILE_BACKUP {
+                                    return Ok(false);
+                                }
                                 let kind = match entry.file_type() {
                                     FileType::Unknown => match statat(&data_dir_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
                                         Ok(st) => FileType::from_raw_mode(st.st_mode),
@@ -7095,6 +7100,9 @@ impl LocalDisk {
                                         preserve_dir = true;
                                         continue;
                                     };
+                                    if name == STORAGE_FORMAT_FILE_BACKUP {
+                                        return Ok(false);
+                                    }
                                     if entry.file_type()?.is_file()
                                         && (delete_recovery_part_file(name)
                                             || name == committed
@@ -7264,11 +7272,11 @@ impl LocalDisk {
             if let Some((log, relative)) = logged {
                 log.finish(transaction, &relative);
             }
-            Ok(())
+            Ok(true)
         })
         .await;
 
-        let ok = res.is_ok();
+        let ok = matches!(res, Ok(true));
         for claim in claims {
             claim.finish(ok);
         }
@@ -7277,7 +7285,7 @@ impl LocalDisk {
             let lease = os::acquire_namespace_mutation_lease_with_owner(self.io_root(), None).await;
             let _ = os::run_blocking_namespace_operation_with_sync(lease, true, move || reserve.replenish()).await;
         }
-        res.map(|()| true).map_err(|err| to_file_error(err).into())
+        res.map_err(|err| to_file_error(err).into())
     }
 
     pub(crate) async fn try_publish_prepared_delete_batch_local_with_budget(
@@ -10773,6 +10781,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_fast_cleanup_defers_late_backup() {
+        let (_temp, disk, _, _) = fixture().await;
+        let root = disk.io_get_object_path("recovery", "object").expect("object path");
+        let transaction = Uuid::new_v4();
+        let dir = Uuid::new_v4();
+        let data = root.join(dir.to_string());
+        fs::create_dir(&data).await.expect("external payload directory");
+        fs::write(data.join("part.1"), b"x").await.expect("shard");
+        let raw = test_meta(test_file_info("object", Uuid::nil(), Some(dir), None));
+        fs::write(root.join(STORAGE_FORMAT_FILE), &raw).await.expect("original");
+        let options = DeleteOptions {
+            old_data_dir: Some(transaction),
+            recoverable_delete: true,
+            ..Default::default()
+        };
+        disk.try_fused_recoverable_delete_version("recovery", "object", &request(), &options, transaction, None)
+            .await
+            .expect("prepare")
+            .expect("fused preparation");
+        let (journal, sole, satisfied) = disk
+            .try_publish_prepared_delete_local("recovery", "object", transaction, None)
+            .await
+            .expect("publish")
+            .expect("prepared");
+        assert!(sole && satisfied);
+        fs::write(data.join(STORAGE_FORMAT_FILE_BACKUP), &raw)
+            .await
+            .expect("late backup");
+        let before = disk
+            .inspect_delete_transaction("recovery", "object", transaction)
+            .await
+            .expect("before cleanup");
+        assert!(
+            !disk
+                .try_finish_and_finalize_prepared_delete_local("recovery", "object", transaction, &journal, None)
+                .await
+                .expect("defer")
+        );
+        let after = disk
+            .inspect_delete_transaction("recovery", "object", transaction)
+            .await
+            .expect("retained decision");
+        assert_eq!(after.state, DeleteRecoveryState::QuorumCommitted);
+        assert_eq!(after.fingerprint, before.fingerprint);
+        assert_eq!(fs::read(data.join(STORAGE_FORMAT_FILE_BACKUP)).await.expect("backup"), raw);
+        assert_eq!(fs::read(data.join("part.1")).await.expect("shard"), b"x");
     }
 
     #[tokio::test]

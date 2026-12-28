@@ -14602,12 +14602,11 @@ impl LocalDisk {
                 if let Some(check) = &multipart_check_for_old {
                     check.callback()()?;
                 }
-                let live = if let Some((root, data_dir)) = &user_data_dir {
-                    Some(check_retired_generation(
-                        root,
-                        data_path.parent().ok_or(ErrorKind::InvalidInput)?,
-                        *data_dir,
-                    )?)
+                // The live metadata may describe a successor. Only a reference to
+                // this retired directory prevents its marker from being released.
+                let retired_root = if let Some((root, data_dir)) = &user_data_dir {
+                    check_retired_generation(root, data_path.parent().ok_or(ErrorKind::InvalidInput)?, *data_dir)?;
+                    Some(root)
                 } else {
                     None
                 };
@@ -14617,7 +14616,7 @@ impl LocalDisk {
                         &data_path,
                         &publication_root,
                         transaction,
-                        live,
+                        retired_root.is_some(),
                         keep_rollback_witnesses,
                         sync,
                         recovery_scope.as_ref().map(|scope| scope.budget.as_ref()),
@@ -14639,13 +14638,12 @@ impl LocalDisk {
                         name.to_str().ok_or(ErrorKind::InvalidData)?,
                         kind.is_file(),
                         kind.is_dir(),
-                        live.is_some(),
+                        retired_root.is_some(),
                         keep_rollback_witnesses,
                         || entry.path(),
                     )?;
                 }
-                let absent = user_data_dir.as_ref().filter(|_| live == Some(false)).map(|(root, _)| root);
-                for files in cleanup.finish(&data_path, absent)? {
+                for files in cleanup.finish(&data_path, retired_root)? {
                     for entry in files {
                         #[cfg(any(all(test, not(windows)), feature = "test-util"))]
                         os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &entry);
