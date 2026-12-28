@@ -4288,6 +4288,7 @@ dependencies = [
  "minlz",
  "opentelemetry-proto",
  "prost 0.14.6",
+ "quick-xml 0.43.0",
  "rand 0.10.5",
  "rcgen",
  "reqwest",

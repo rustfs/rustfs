@@ -870,6 +870,7 @@ pub async fn test_webdav_core_operations() -> Result<()> {
         );
         info!("PASS: WebDAV authentication failure (GHSA-3p3x) test successful");
 
+        propfind_lists_all_s3_pages(&client, &base_url, &admin_base_url).await?;
         info!("WebDAV core tests passed");
         Ok(())
     }
@@ -885,6 +886,92 @@ pub async fn test_webdav_core_operations() -> Result<()> {
 #[tokio::test]
 async fn test_webdav_core_operations_direct() -> Result<()> {
     test_webdav_core_operations().await
+}
+
+async fn propfind_lists_all_s3_pages(client: &Client, base_url: &str, s3_url: &str) -> Result<()> {
+    use crate::common::build_test_s3_config;
+    use aws_sdk_s3::primitives::ByteStream;
+    use futures::{StreamExt, TryStreamExt, stream};
+    use quick_xml::{Reader, events::Event};
+
+    let config = build_test_s3_config(s3_url, DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY, None, "webdav");
+    let s3 = aws_sdk_s3::Client::from_conf(config);
+    let bucket = "webdav-pages";
+    s3.create_bucket().bucket(bucket).send().await?;
+    let put = |key: String| {
+        s3.put_object()
+            .bucket(bucket)
+            .key(key)
+            .body(ByteStream::from_static(b"x"))
+            .send()
+    };
+    stream::iter((0..999).map(|i| put(format!("logs/rec{i:04}"))))
+        .buffer_unordered(16)
+        .try_for_each(|_| async { Ok(()) })
+        .await?;
+    put("logs/sub/one".into()).await?;
+    let list = || s3.list_objects_v2().bucket(bucket).prefix("logs/").delimiter("/");
+    assert_eq!(list().send().await?.key_count(), Some(1000));
+    put("logs/zz-new/leaf".into()).await?;
+    put("logs/zzz".into()).await?;
+
+    let first = list().send().await?;
+    let second = list()
+        .set_continuation_token(first.next_continuation_token().map(str::to_owned))
+        .send()
+        .await?;
+    assert_eq!((first.key_count(), second.key_count()), (Some(1000), Some(2)));
+    let path = format!("/{bucket}/logs/");
+    let mut expected = vec![(path.clone(), true)];
+    for page in [first, second] {
+        for object in page.contents() {
+            expected.push((format!("/{bucket}/{}", object.key().expect("S3 key")), false));
+        }
+        for dir in page.common_prefixes() {
+            expected.push((format!("/{bucket}/{}", dir.prefix().expect("S3 prefix")), true));
+        }
+    }
+    assert_eq!(expected.iter().filter(|(_, dir)| !dir).count(), 1000);
+    expected.sort();
+    expected.dedup();
+    assert_eq!(expected.len(), 1003);
+
+    for depth in ["0", "1"] {
+        let response = client
+            .request(Method::from_bytes(b"PROPFIND")?, format!("{base_url}{path}"))
+            .header("Authorization", basic_auth_header())
+            .header("Depth", depth)
+            .send()
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::MULTI_STATUS);
+        let body = response.text().await?;
+        let mut reader = Reader::from_str(&body);
+        let mut actual = Vec::new();
+        let mut href = None;
+        let mut collection = false;
+        loop {
+            match reader.read_event()? {
+                Event::Start(tag) if tag.local_name().as_ref() == "href" => {
+                    href = Some(reader.read_text(tag.name())?.to_string())
+                }
+                Event::Start(tag) | Event::Empty(tag) if tag.local_name().as_ref() == "collection" => collection = true,
+                Event::End(tag) if tag.local_name().as_ref() == "response" => {
+                    actual.push((href.take().expect("DAV response href"), collection));
+                    collection = false;
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        actual.sort();
+        if depth == "0" {
+            assert_eq!(actual, [(path.clone(), true)]);
+        } else {
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!(actual, expected);
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
