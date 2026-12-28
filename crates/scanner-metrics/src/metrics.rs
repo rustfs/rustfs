@@ -1123,6 +1123,7 @@ pub struct Metrics {
     scanner_bitrot_cycle_enabled: AtomicBool,
     scanner_bitrot_cycle_millis: AtomicU64,
     scanner_env_managed_config: Mutex<Option<Vec<String>>>,
+    scanner_node_enabled: Mutex<Option<bool>>,
     scanner_checkpoint: Mutex<Option<ScannerCheckpointReport>>,
     scanner_checkpoints_persisted: Mutex<BTreeMap<(usize, usize), ScannerPersistedCheckpointReport>>,
     scanner_checkpoint_save_failures: AtomicU64,
@@ -1277,6 +1278,8 @@ pub struct ScannerNodeObservation {
     pub checkpoint_save_failures: u64,
     /// Scanner config keys whose effective source on this node is an environment variable.
     pub env_managed_config: Option<Vec<String>>,
+    /// Whether the scanner module was started on this node.
+    pub scanner_enabled: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -2387,6 +2390,7 @@ impl Metrics {
             scanner_bitrot_cycle_enabled: AtomicBool::new(false),
             scanner_bitrot_cycle_millis: AtomicU64::new(0),
             scanner_env_managed_config: Mutex::new(None),
+            scanner_node_enabled: Mutex::new(None),
             scanner_checkpoint: Mutex::new(None),
             scanner_checkpoints_persisted: Mutex::new(BTreeMap::new()),
             scanner_checkpoint_save_failures: AtomicU64::new(0),
@@ -2718,6 +2722,13 @@ impl Metrics {
             .scanner_env_managed_config
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(keys);
+    }
+
+    pub fn record_scanner_enabled(&self, enabled: bool) {
+        *self
+            .scanner_node_enabled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(enabled);
     }
 
     pub fn record_scanner_checkpoint_set(&self, version: u16, resume_after: impl Into<String>, reason: impl Into<String>) {
@@ -3340,6 +3351,10 @@ impl Metrics {
             .lock()
             .map(|keys| keys.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+        let scanner_enabled = *self
+            .scanner_node_enabled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let checkpoint = self
             .scanner_checkpoint
             .lock()
@@ -3366,6 +3381,7 @@ impl Metrics {
             checkpoint_cleared: self.scanner_checkpoint_cleared.load(Ordering::Relaxed),
             checkpoint_save_failures: self.scanner_checkpoint_save_failures.load(Ordering::Relaxed),
             env_managed_config,
+            scanner_enabled,
         }
     }
 
@@ -6208,9 +6224,11 @@ mod tests {
         metrics.record_scanner_checkpoint_stale();
         metrics.record_scanner_checkpoint_save_failed();
         metrics.record_scanner_env_managed_config(vec!["speed".to_string(), "walkers_per_disk".to_string()]);
+        metrics.record_scanner_enabled(true);
 
         let active = metrics.scanner_node_observation().await;
         assert_eq!(active.env_managed_config.expect("reported overrides"), ["speed", "walkers_per_disk"]);
+        assert_eq!(active.scanner_enabled, Some(true));
         let checkpoint = active.checkpoint.expect("current checkpoint observation");
         assert_eq!((checkpoint.version, checkpoint.resume_after.as_str()), (1, "bucket/second"));
         assert_eq!((checkpoint.reason.as_str(), checkpoint.last_event.as_str()), ("directories", "stale"));
@@ -6223,9 +6241,11 @@ mod tests {
 
         metrics.record_scanner_checkpoint_cleared();
         metrics.record_scanner_env_managed_config(Vec::new());
+        metrics.record_scanner_enabled(false);
         let cleared = metrics.scanner_node_observation().await;
         assert!(cleared.checkpoint.is_none());
         assert_eq!(cleared.env_managed_config, Some(Vec::new()));
+        assert_eq!(cleared.scanner_enabled, Some(false));
         assert_eq!(cleared.checkpoint_cleared, 1);
     }
 

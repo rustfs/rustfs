@@ -389,6 +389,8 @@ struct ScannerBucketProgressLoad {
 struct ScannerProgressScope {
     scanning: bool,
     partial_idle: bool,
+    unknown: bool,
+    resumed_sweep: bool,
     window: Option<BucketScanWindow>,
 }
 
@@ -402,6 +404,7 @@ impl ScannerProgressScope {
             .is_some_and(|checkpoint| !checkpoint.resume_after.is_empty());
         let scanning = summary.state == cluster_scanner::State::Scanning;
         let partial_idle = summary.state == cluster_scanner::State::Idle && (unfinished || resume_active);
+        let unknown = summary.state == cluster_scanner::State::Unknown;
         let generation = if scanning {
             summary.current.as_ref().map(|current| (current.epoch, current.cycle))
         } else {
@@ -409,28 +412,32 @@ impl ScannerProgressScope {
                 .filter(|_| partial_idle && unfinished)
                 .map(|attempt| (attempt.epoch, attempt.cycle))
         };
-        let window = generation.map(|(epoch, cycle)| {
-            let fresh_post_success_scan = attempt.is_some_and(|attempt| {
+        let fresh_post_success_scan = generation.is_some_and(|(epoch, cycle)| {
+            attempt.is_some_and(|attempt| {
                 attempt.result == "success" && attempt.epoch == epoch && attempt.cycle.saturating_add(1) == cycle
-            });
-            BucketScanWindow {
-                epoch,
-                cycle,
-                resumed_after_ms: if fresh_post_success_scan {
-                    None
-                } else {
-                    Some(
-                        summary
-                            .last_success_at
-                            .and_then(|timestamp| u64::try_from(timestamp.as_millisecond()).ok())
-                            .unwrap_or(0),
-                    )
-                },
-            }
+            })
+        });
+        let resumed_sweep =
+            scanning && (unfinished || resume_active || (summary.last_success_at.is_some() && !fresh_post_success_scan));
+        let window = generation.map(|(epoch, cycle)| BucketScanWindow {
+            epoch,
+            cycle,
+            resumed_after_ms: if fresh_post_success_scan {
+                None
+            } else {
+                Some(
+                    summary
+                        .last_success_at
+                        .and_then(|timestamp| u64::try_from(timestamp.as_millisecond()).ok())
+                        .unwrap_or(0),
+                )
+            },
         });
         Self {
             scanning,
             partial_idle,
+            unknown,
+            resumed_sweep,
             window,
         }
     }
@@ -509,6 +516,14 @@ fn scanner_bucket_progress(
     scope: ScannerProgressScope,
     usage: &DataUsageInfo,
 ) -> ScannerBucketProgress {
+    if scope.unknown {
+        return ScannerBucketProgress {
+            total: names.len(),
+            completed: 0,
+            active: 0,
+            remaining: names.len(),
+        };
+    }
     let mut completed: usize = 0;
     let mut active: usize = 0;
     for name in names {
@@ -519,10 +534,10 @@ fn scanner_bucket_progress(
         }
         if scope.scanning {
             if let Some(sample) = sample.filter(|sample| scope.matches(sample)) {
-                if sample.stage == BucketScanStage::Completed {
-                    completed += 1;
-                } else {
-                    active += 1;
+                match sample.stage {
+                    BucketScanStage::Completed => completed += 1,
+                    BucketScanStage::AwaitingSources => {}
+                    _ => active += 1,
                 }
             }
             continue;
@@ -554,6 +569,9 @@ fn scanned_scanner_objects(
     scope: ScannerProgressScope,
     usage: &DataUsageInfo,
 ) -> Option<u64> {
+    if scope.unknown {
+        return None;
+    }
     let mut total = Some(0_u64);
     for name in names {
         let count = match progress.get(name) {
@@ -628,6 +646,13 @@ async fn load_scanner_bucket_progress_inner(
         .map(String::as_str)
         .collect();
     let estimated_total_objects = estimated_scanner_total_objects(&names, &usage, &measured);
+    if scope.unknown {
+        return ScannerBucketProgressLoad {
+            buckets: None,
+            scanned_objects: None,
+            estimated_total_objects,
+        };
+    }
     let Some(progress) = load_bucket_scan_progress_for_admin_checked(store, &names, &usage, scope.window).await else {
         return ScannerBucketProgressLoad {
             buckets: None,
@@ -685,7 +710,10 @@ fn scanner_progress_eta(
         cluster_scanner::State::Idle => return unavailable("not_scanning"),
         cluster_scanner::State::Scanning => {}
     }
-    if scanned.is_none() || estimated_total.is_none() {
+    if scanned.is_none() {
+        return unavailable("resumed_progress_unavailable");
+    }
+    if estimated_total.is_none() {
         return unavailable("no_object_baseline");
     }
     if estimated_remaining == Some(0) {
@@ -708,27 +736,37 @@ fn scanner_progress_eta(
     }
 }
 
+fn scanner_progress_enabled(summary: &cluster_scanner::Summary, local_enabled: bool) -> bool {
+    summary.scanner_enabled.unwrap_or(local_enabled)
+}
+
 fn scanner_progress_response(
     enabled: bool,
     summary: &cluster_scanner::Summary,
     loaded: ScannerBucketProgressLoad,
 ) -> ScannerProgressResponse {
     let scope = ScannerProgressScope::from_summary(summary);
+    let unknown = summary.state == cluster_scanner::State::Unknown;
+    let loaded_buckets = if unknown { None } else { loaded.buckets };
+    let loaded_scanned = if unknown { None } else { loaded.scanned_objects };
     let current = summary.current.as_ref();
     let leader_scanned = current.map(|current| current.objects_scanned).unwrap_or(0);
+    let resumed_progress_unavailable =
+        scope.resumed_sweep && summary.state == cluster_scanner::State::Scanning && loaded_scanned.is_none();
     let scanned = match summary.state {
-        cluster_scanner::State::Scanning => Some(loaded.scanned_objects.unwrap_or(0).max(leader_scanned)),
+        cluster_scanner::State::Scanning if resumed_progress_unavailable => None,
+        cluster_scanner::State::Scanning => Some(loaded_scanned.unwrap_or(0).max(leader_scanned)),
         cluster_scanner::State::Idle
-            if !scope.partial_idle && loaded.buckets.is_some() && loaded.estimated_total_objects.is_some() =>
+            if !scope.partial_idle && loaded_buckets.is_some() && loaded.estimated_total_objects.is_some() =>
         {
             loaded.estimated_total_objects
         }
-        _ => loaded
-            .scanned_objects
-            .or_else(|| current.map(|current| current.objects_scanned)),
+        _ => loaded_scanned.or_else(|| current.map(|current| current.objects_scanned)),
     };
     let (rate, rate_reason) = scanner_progress_rate(summary);
-    let estimated_remaining = if matches!(summary.state, cluster_scanner::State::Scanning | cluster_scanner::State::Idle) {
+    let estimated_remaining = if matches!(summary.state, cluster_scanner::State::Scanning | cluster_scanner::State::Idle)
+        && !resumed_progress_unavailable
+    {
         loaded
             .estimated_total_objects
             .zip(scanned)
@@ -762,7 +800,7 @@ fn scanner_progress_response(
             duration_seconds: attempt.duration_seconds,
         }),
         last_success_at: summary.last_success_at,
-        buckets: loaded.buckets,
+        buckets: loaded_buckets,
         objects: ScannerObjectProgress {
             scanned,
             estimated_total: loaded.estimated_total_objects,
@@ -1436,7 +1474,8 @@ impl Operation for ScannerProgressHandler {
         let summary = cluster_scanner::read(context).await;
         let scope = ScannerProgressScope::from_summary(&summary);
         let loaded = load_scanner_bucket_progress(store, scope).await;
-        let response = scanner_progress_response(scanner_enabled_from_env(), &summary, loaded);
+        let enabled = scanner_progress_enabled(&summary, scanner_enabled_from_env());
+        let response = scanner_progress_response(enabled, &summary, loaded);
         let body = serde_json::to_vec(&response).map_err(|err| {
             S3Error::with_message(S3ErrorCode::InternalError, format!("failed to encode scanner progress: {err}"))
         })?;
@@ -2364,6 +2403,7 @@ mod tests {
             checkpoint: None,
             env_managed_config: Vec::new(),
             config_coverage_complete: true,
+            scanner_enabled: None,
         }
     }
 
@@ -2387,12 +2427,101 @@ mod tests {
         ScannerProgressScope {
             scanning: true,
             partial_idle: false,
+            unknown: false,
+            resumed_sweep: false,
             window: Some(BucketScanWindow {
                 epoch,
                 cycle,
                 resumed_after_ms: None,
             }),
         }
+    }
+
+    #[test]
+    fn scanner_progress_awaiting_sources_is_remaining_not_active() {
+        let names = vec!["waiting".to_owned(), "working".to_owned()];
+        let progress = HashMap::from([
+            ("waiting".to_owned(), bucket_progress(BucketScanStage::AwaitingSources, None)),
+            ("working".to_owned(), bucket_progress(BucketScanStage::Scanning, Some(4))),
+        ]);
+        let buckets =
+            scanner_bucket_progress(&names, &progress, &HashSet::new(), scanning_scope(9, 7), &DataUsageInfo::default());
+        assert_eq!((buckets.total, buckets.completed, buckets.active, buckets.remaining), (2, 0, 1, 1));
+    }
+
+    #[test]
+    fn scanner_progress_unknown_state_hides_a_stale_baseline() {
+        let summary = cluster_scanner::summarize(
+            2,
+            &[("node-b".to_owned(), rustfs_madmin::metrics::ScannerNodeSample::default())],
+            Some(cluster_scanner::DurableCycle {
+                epoch: 9,
+                cycle: 7,
+                last_success_at: None,
+            }),
+        );
+        assert_eq!(summary.state, cluster_scanner::State::Unknown);
+        let names = vec!["one".to_owned(), "two".to_owned()];
+        let mut usage = DataUsageInfo::default();
+        for name in &names {
+            usage.buckets_usage.insert(
+                name.clone(),
+                rustfs_data_usage::BucketUsageInfo {
+                    objects_count: 10,
+                    ..Default::default()
+                },
+            );
+        }
+        let measured: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let progress = HashMap::from([
+            ("one".to_owned(), bucket_progress(BucketScanStage::Completed, Some(10))),
+            ("two".to_owned(), bucket_progress(BucketScanStage::Completed, Some(10))),
+        ]);
+        let scope = ScannerProgressScope::from_summary(&summary);
+        assert!(scope.unknown);
+        let buckets = scanner_bucket_progress(&names, &progress, &measured, scope, &usage);
+        assert_eq!((buckets.total, buckets.completed, buckets.active, buckets.remaining), (2, 0, 0, 2));
+        assert_eq!(scanned_scanner_objects(&names, &progress, scope, &usage), None);
+        let response = scanner_progress_response(
+            true,
+            &summary,
+            ScannerBucketProgressLoad {
+                buckets: Some(buckets),
+                scanned_objects: Some(20),
+                estimated_total_objects: Some(20),
+            },
+        );
+        assert!(response.buckets.is_none());
+        assert_eq!(response.objects.scanned, None);
+        assert_eq!(response.objects.estimated_total, Some(20));
+        assert_eq!(response.objects.estimated_remaining, None);
+        assert_eq!(response.eta.reason, Some("scanner_state_unknown"));
+    }
+
+    #[test]
+    fn scanner_progress_reports_cluster_enablement_consistently_from_either_node() {
+        let mut summary = scanning_summary(20, 10);
+        summary.scanner_enabled = Some(true);
+        let loaded = || ScannerBucketProgressLoad {
+            buckets: None,
+            scanned_objects: Some(20),
+            estimated_total_objects: Some(100),
+        };
+        let from_disabled = scanner_progress_response(scanner_progress_enabled(&summary, false), &summary, loaded());
+        let from_enabled = scanner_progress_response(scanner_progress_enabled(&summary, true), &summary, loaded());
+        assert!(from_disabled.enabled && from_enabled.enabled);
+        assert_eq!(from_disabled.disabled_reason, None);
+        assert_eq!(from_disabled.eta.state, "available");
+        assert_eq!(
+            serde_json::to_value(&from_disabled).expect("disabled-node progress json"),
+            serde_json::to_value(&from_enabled).expect("enabled-node progress json")
+        );
+
+        summary.scanner_enabled = Some(false);
+        let disabled = scanner_progress_response(scanner_progress_enabled(&summary, true), &summary, loaded());
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.disabled_reason, Some(format!("disabled by {ENV_SCANNER_ENABLED}")));
+        assert_eq!(disabled.eta.reason, Some("scanner_disabled"));
     }
 
     #[test]
@@ -2866,6 +2995,44 @@ mod tests {
         assert_eq!(unavailable.objects.scanned, Some(20));
         assert_eq!(unavailable.objects.estimated_remaining, Some(80));
         assert_eq!(unavailable.eta.seconds, Some(40));
+
+        let mut resumed = scanning_summary(20, 10);
+        resumed.last_attempt = Some(cluster_scanner::LastAttempt {
+            epoch: 9,
+            cycle: 6,
+            result: "partial".into(),
+            partial_reason: Some("runtime".into()),
+            duration_seconds: 10.0,
+        });
+        let resumed_unavailable = scanner_progress_response(
+            true,
+            &resumed,
+            ScannerBucketProgressLoad {
+                buckets: None,
+                scanned_objects: None,
+                estimated_total_objects: Some(1_000),
+            },
+        );
+        assert_eq!(resumed_unavailable.objects.scanned, None);
+        assert_eq!(resumed_unavailable.objects.estimated_total, Some(1_000));
+        assert_eq!(resumed_unavailable.objects.estimated_remaining, None);
+        assert_eq!(resumed_unavailable.objects.observed_rate_per_second, Some(2.0));
+        assert_eq!(resumed_unavailable.eta.state, "insufficient_information");
+        assert_eq!(resumed_unavailable.eta.seconds, None);
+        assert_eq!(resumed_unavailable.eta.reason, Some("resumed_progress_unavailable"));
+
+        let resumed_loaded = scanner_progress_response(
+            true,
+            &resumed,
+            ScannerBucketProgressLoad {
+                buckets: None,
+                scanned_objects: Some(820),
+                estimated_total_objects: Some(1_000),
+            },
+        );
+        assert_eq!(resumed_loaded.objects.scanned, Some(820));
+        assert_eq!(resumed_loaded.objects.estimated_remaining, Some(180));
+        assert_eq!(resumed_loaded.eta.seconds, Some(90));
     }
 
     #[test]

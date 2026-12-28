@@ -28,8 +28,9 @@ use crate::data_usage_define::{
     LEGACY_DATA_USAGE_OBJ_NAME_PATH, read_config_revision, read_config_with_revision,
 };
 use crate::runtime_config::{
-    ScannerRuntimeConfig, ScannerRuntimeConfigSource, refresh_scanner_runtime_config_from_global, scanner_bitrot_cycle,
-    scanner_cycle_interval, scanner_runtime_config_changed, scanner_runtime_config_generation, set_scanner_default_cycle_secs,
+    ScannerRuntimeConfig, ScannerRuntimeConfigSource, refresh_scanner_runtime_config_at_startup,
+    refresh_scanner_runtime_config_from_global, scanner_bitrot_cycle, scanner_cycle_interval, scanner_runtime_config_changed,
+    scanner_runtime_config_generation, set_scanner_default_cycle_secs,
 };
 use crate::scanner_budget::{ScannerCycleBudget, ScannerCycleBudgetConfig, ScannerCycleBudgetReason};
 use crate::scanner_folder::{data_usage_update_dir_cycles, heal_object_select_prob};
@@ -1541,10 +1542,11 @@ pub async fn init_scanner_with_recovery(
     storeapi: Arc<ECStore>,
     enabled: bool,
 ) -> Option<tokio::task::JoinHandle<()>> {
+    global_metrics().record_scanner_enabled(enabled);
     #[cfg(feature = "hotpath-alloc")]
     drop(hotpath::MeasurementGuardSync::new("cache_model.owned_copy", false, false));
 
-    if let Err(err) = refresh_scanner_runtime_config_from_global() {
+    if let Err(err) = refresh_scanner_runtime_config_at_startup() {
         warn!(
             target: "rustfs::scanner",
             event = EVENT_SCANNER_RUNTIME_CONFIG,
@@ -1618,6 +1620,7 @@ async fn init_data_scanner_with_storage<S>(ctx: CancellationToken, storeapi: Arc
 where
     S: ScannerStorage,
 {
+    global_metrics().record_scanner_enabled(true);
     // Preserve the existing detached-start contract for legacy callers.
     drop(init_data_scanner_task_with_storage(ctx, storeapi, runtime_guard).await);
 }
@@ -1648,7 +1651,7 @@ where
     // Force init global sleeper so config is read once at startup.
     let _ = &*SCANNER_SLEEPER;
     register_scanner_recovery_wake();
-    if let Err(err) = refresh_scanner_runtime_config_from_global() {
+    if let Err(err) = refresh_scanner_runtime_config_at_startup() {
         warn!(
             target: "rustfs::scanner",
             event = EVENT_SCANNER_RUNTIME_CONFIG,

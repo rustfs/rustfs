@@ -448,6 +448,7 @@ pub async fn collect_local_metrics(types: MetricType, opts: &CollectMetricsOpts)
                 }),
             checkpoint: Some(scanner_checkpoint_sample(&sample)),
             env_managed_config: sample.env_managed_config.clone(),
+            scanner_enabled: sample.scanner_enabled,
         });
         return real_time_metrics;
     }
@@ -1244,6 +1245,7 @@ mod test {
             checkpoint_cleared: 5,
             checkpoint_save_failures: 6,
             env_managed_config: Some(vec!["speed".to_owned()]),
+            scanner_enabled: Some(true),
         }
     }
 

@@ -1096,17 +1096,79 @@ pub(crate) async fn scanner_runtime_config_changed() {
     SCANNER_RUNTIME_CONFIG_NOTIFY.notified().await;
 }
 
-pub(crate) fn refresh_scanner_runtime_config_from_global() -> Result<(), ScannerRuntimeConfigError> {
+fn refresh_scanner_runtime_config_from_global_with(only_if_unapplied: bool) -> Result<(), ScannerRuntimeConfigError> {
     let config = current_server_config();
-    match lookup_scanner_runtime_config(config.as_ref()) {
+    let resolved = lookup_scanner_runtime_config(config.as_ref());
+    #[cfg(test)]
+    if only_if_unapplied {
+        pause_startup_runtime_config_resolve_for_test();
+    }
+    let apply = if only_if_unapplied {
+        apply_resolved_runtime_config_if_unapplied
+    } else {
+        apply_resolved_runtime_config
+    };
+    match resolved {
         Ok(resolved) => {
-            apply_resolved_runtime_config(Some(resolved));
+            apply(Some(resolved));
             Ok(())
         }
         Err(error) => {
-            apply_resolved_runtime_config(None);
+            apply(None);
             Err(error)
         }
+    }
+}
+
+pub(crate) fn refresh_scanner_runtime_config_from_global() -> Result<(), ScannerRuntimeConfigError> {
+    refresh_scanner_runtime_config_from_global_with(false)
+}
+
+/// Initialize the runtime configuration during startup without replacing a
+/// configuration an admin update applied while the startup snapshot resolved.
+pub(crate) fn refresh_scanner_runtime_config_at_startup() -> Result<(), ScannerRuntimeConfigError> {
+    refresh_scanner_runtime_config_from_global_with(true)
+}
+
+#[cfg(test)]
+type StartupRuntimeConfigResolveHook = (std::sync::mpsc::Sender<()>, std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+
+#[cfg(test)]
+static STARTUP_RUNTIME_CONFIG_RESOLVE_HOOK: std::sync::Mutex<Option<StartupRuntimeConfigResolveHook>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+struct StartupRuntimeConfigResolveHookGuard;
+
+#[cfg(test)]
+impl Drop for StartupRuntimeConfigResolveHookGuard {
+    fn drop(&mut self) {
+        *STARTUP_RUNTIME_CONFIG_RESOLVE_HOOK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+fn set_startup_runtime_config_resolve_hook(
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+) -> StartupRuntimeConfigResolveHookGuard {
+    *STARTUP_RUNTIME_CONFIG_RESOLVE_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((reached, std::sync::Mutex::new(release)));
+    StartupRuntimeConfigResolveHookGuard
+}
+
+#[cfg(test)]
+fn pause_startup_runtime_config_resolve_for_test() {
+    let hook = STARTUP_RUNTIME_CONFIG_RESOLVE_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((reached, release)) = hook.as_ref() {
+        let _ = reached.send(());
+        let release = release.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = release.recv();
     }
 }
 
@@ -1515,6 +1577,35 @@ mod tests {
         }
         assert!(!super::apply_resolved_runtime_config_if_unapplied(Some(refresh)));
         assert_eq!(super::current_scanner_runtime_config().cycle_interval, Duration::from_secs(90));
+        super::refresh_scanner_runtime_config_for_tests();
+    }
+
+    #[test]
+    #[serial]
+    fn startup_refresh_does_not_overwrite_a_config_applied_while_the_snapshot_resolved() {
+        let old = lookup_scanner_runtime_config(None).expect("initial startup snapshot");
+        let newer = super::ScannerRuntimeConfig {
+            cycle_interval: Duration::from_secs(90),
+            ..old
+        };
+        {
+            let mut state = super::SCANNER_RUNTIME_CONFIG.write().expect("runtime config state");
+            state.config = old;
+            state.applied = false;
+        }
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let hook = super::set_startup_runtime_config_resolve_hook(reached_tx, release_rx);
+        let startup = std::thread::spawn(super::refresh_scanner_runtime_config_at_startup);
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("startup resolves the old snapshot before applying it");
+        assert!(super::apply_resolved_runtime_config(Some(newer.clone())));
+        release_tx.send(()).expect("startup resumes");
+        startup.join().expect("startup thread").expect("startup refresh");
+        assert_eq!(super::current_scanner_runtime_config(), newer);
+        assert!(super::SCANNER_RUNTIME_CONFIG.read().expect("runtime config state").applied);
+        drop(hook);
         super::refresh_scanner_runtime_config_for_tests();
     }
 

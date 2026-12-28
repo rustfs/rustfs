@@ -68,6 +68,9 @@ pub(crate) struct Summary {
     pub(crate) env_managed_config: Vec<String>,
     #[serde(skip)]
     pub(crate) config_coverage_complete: bool,
+    /// Cluster scanner enablement derived from the responding nodes, when known.
+    #[serde(skip)]
+    pub(crate) scanner_enabled: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -141,6 +144,13 @@ pub(crate) fn summarize(total: usize, samples: &[(String, ScannerNodeSample)], d
     } else {
         State::Unknown
     };
+    let scanner_enabled = if state != State::Unknown || samples.iter().any(|(_, node)| node.scanner_enabled == Some(true)) {
+        Some(true)
+    } else if covered && samples.iter().all(|(_, node)| node.scanner_enabled == Some(false)) {
+        Some(false)
+    } else {
+        None
+    };
     let last_attempt = latest
         .filter(|a| covered && !tied && fence.is_some_and(|head| (a.epoch, a.cycle) <= head))
         .or_else(|| {
@@ -187,6 +197,7 @@ pub(crate) fn summarize(total: usize, samples: &[(String, ScannerNodeSample)], d
         checkpoint,
         env_managed_config,
         config_coverage_complete: covered && samples.iter().all(|(_, node)| node.env_managed_config.is_some()),
+        scanner_enabled,
     }
 }
 
@@ -578,6 +589,49 @@ mod tests {
         assert!(summarize(1, &[("a".into(), ready)], None).config_coverage_complete);
         let json = serde_json::to_value(&status).expect("summary json");
         assert!(json.get("env_managed_config").is_none());
+    }
+
+    #[test]
+    fn cluster_scanner_reports_cluster_enablement_from_node_samples() {
+        let enabled_leader = ScannerNodeSample {
+            scanner_enabled: Some(true),
+            ..leader(40)
+        };
+        let disabled_peer = ScannerNodeSample {
+            scanner_enabled: Some(false),
+            ..Default::default()
+        };
+        let scanning = with_fence(2, &[node("leader", enabled_leader), node("disabled-peer", disabled_peer.clone())]);
+        assert_eq!(scanning.state, State::Scanning);
+        assert_eq!(scanning.scanner_enabled, Some(true));
+
+        let all_disabled = with_fence(
+            2,
+            &[
+                node(
+                    "first",
+                    ScannerNodeSample {
+                        scanner_enabled: Some(false),
+                        ..Default::default()
+                    },
+                ),
+                node("second", disabled_peer),
+            ],
+        );
+        assert_eq!(all_disabled.state, State::Unknown);
+        assert_eq!(all_disabled.scanner_enabled, Some(false));
+
+        let partial = with_fence(
+            3,
+            &[node(
+                "first",
+                ScannerNodeSample {
+                    scanner_enabled: Some(false),
+                    ..Default::default()
+                },
+            )],
+        );
+        assert_eq!(partial.scanner_enabled, None);
     }
 
     #[test]
