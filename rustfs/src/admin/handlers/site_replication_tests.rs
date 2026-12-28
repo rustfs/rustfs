@@ -957,6 +957,14 @@ async fn durable_iam_state_oidc_logout_blocks_late_console_grants() {
             parent_user: parent.to_owned(),
             ..Default::default()
         });
+        let mut stamped = item.clone();
+        stamped.sts_credential.as_mut().unwrap().parent_updated_at = Some(now);
+        let err = apply_iam_item(stamped)
+            .await
+            .expect_err("a Console grant cannot carry a regular parent revision");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidRequest);
+        assert!(!iam.check_key(&cred.access_key).await.unwrap().1);
+
         apply_iam_item(item).await.unwrap();
         assert_eq!(iam.check_key(&cred.access_key).await.unwrap().1, delta > 0);
     }
