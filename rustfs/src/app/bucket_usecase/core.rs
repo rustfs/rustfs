@@ -484,6 +484,10 @@ impl DefaultBucketUsecase {
                     .map_err(ApiError::from)?;
 
                 Ok(gateway_dto::HeadBucketOutput {
+                    access_point_alias: None,
+                    bucket_arn: None,
+                    bucket_location_name: None,
+                    bucket_location_type: None,
                     bucket_region: head_bucket_region(self.global_region()),
                     ..Default::default()
                 })

@@ -351,6 +351,9 @@ pub const REPLACEMENT_RECOVERY_STATUS_PROTOCOL_VERSION: u32 = 2;
 pub const HEAL_CONTROL_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-heal-control-capability-v4\0";
 pub const REMOTE_VERSION_STATE_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-tier-remote-version-state-capability-v1\0";
 pub const RESTORE_COPYBACK_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-restore-copyback-capability-v1\0";
+/// Independent challenge for the directory writer. The cross-pool probe's
+/// version does not grant permission to publish v8 directory checkpoints.
+pub const DIRECTORY_WRITER_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-directory-writer-capability-v2\0";
 pub const CROSS_POOL_FENCE_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-cross-pool-fence-capability-v1\0";
 pub const MRF_LIFECYCLE_READER_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-mrf-lifecycle-reader-capability-v1\0";
 pub const ILM_RECOVERY_EXPORT_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-ilm-recovery-export-capability-v1\0";
@@ -406,6 +409,11 @@ pub fn restore_copyback_capability_probe(nonce: &[u8; 16]) -> Vec<u8> {
 pub fn is_restore_copyback_capability_probe(command: &[u8]) -> bool {
     command.len() == RESTORE_COPYBACK_CAPABILITY_PROBE_PREFIX.len() + 16
         && command.starts_with(RESTORE_COPYBACK_CAPABILITY_PROBE_PREFIX)
+}
+
+pub fn is_directory_writer_capability_probe(command: &[u8]) -> bool {
+    command.len() == DIRECTORY_WRITER_CAPABILITY_PROBE_PREFIX.len() + 32 + 16
+        && command.starts_with(DIRECTORY_WRITER_CAPABILITY_PROBE_PREFIX)
 }
 
 pub fn is_cross_pool_fence_capability_probe(command: &[u8]) -> bool {

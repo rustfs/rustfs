@@ -28,7 +28,7 @@ const CONDITION_SUFFIX: &str = "pool-meta-native-cas";
 const MAX_CONDITION_BYTES: usize = 4096;
 const MAX_BACKUPS: usize = 4096;
 const MAX_INVENTORY_ENTRIES: usize = MAX_BACKUPS * 2 + 8;
-const MAX_INVENTORY_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_INVENTORY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Exact identity of a physical pool metadata write.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -252,7 +252,7 @@ fn decode(bytes: &[u8]) -> Result<FileInfo> {
     Ok(fi)
 }
 
-async fn read_optional(path: &Path, root: &os::PublicationRoot) -> Result<Option<Bytes>> {
+pub(super) async fn read_optional(path: &Path, root: &os::PublicationRoot) -> Result<Option<Bytes>> {
     read_optional_limited(path, root, MAX_INVENTORY_BYTES).await
 }
 
@@ -266,26 +266,30 @@ async fn read_optional_limited(path: &Path, root: &os::PublicationRoot, limit: u
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(to_file_error(err).into()),
         };
-        let metadata = file.metadata().map_err(to_file_error)?;
-        let length = usize::try_from(metadata.len()).map_err(|_| DiskError::FileCorrupt)?;
-        if !metadata.is_file() || length > limit {
-            return Err(DiskError::FileCorrupt);
-        }
-        // Check the opened descriptor before allocating. Also cap the read in
-        // case another writer grows the inode after its metadata was sampled.
-        let read_limit = u64::try_from(limit)
-            .map_err(|_| DiskError::FileCorrupt)?
-            .checked_add(1)
-            .ok_or(DiskError::FileCorrupt)?;
-        let mut data = Vec::with_capacity(length);
-        std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, read_limit), &mut data).map_err(to_file_error)?;
-        if data.len() > limit {
-            return Err(DiskError::FileCorrupt);
-        }
-        Ok(Some(Bytes::from(data)))
+        read_opened_limited(&mut file, limit).map(Some)
     })
     .await
     .map_err(DiskError::from)?
+}
+
+pub(super) fn read_opened_limited(file: &mut std::fs::File, limit: usize) -> Result<Bytes> {
+    let metadata = file.metadata().map_err(to_file_error)?;
+    let length = usize::try_from(metadata.len()).map_err(|_| DiskError::FileCorrupt)?;
+    if !metadata.is_file() || length > limit {
+        return Err(DiskError::FileCorrupt);
+    }
+    // Check the opened descriptor before allocating. Also cap the read in
+    // case another writer grows the inode after its metadata was sampled.
+    let read_limit = u64::try_from(limit)
+        .map_err(|_| DiskError::FileCorrupt)?
+        .checked_add(1)
+        .ok_or(DiskError::FileCorrupt)?;
+    let mut data = Vec::with_capacity(length);
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, read_limit), &mut data).map_err(to_file_error)?;
+    if data.len() > limit {
+        return Err(DiskError::FileCorrupt);
+    }
+    Ok(Bytes::from(data))
 }
 
 fn check_repair_request(

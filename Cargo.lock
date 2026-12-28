@@ -10726,6 +10726,7 @@ dependencies = [
  "rustfs-s3-client",
  "rustfs-s3-ops",
  "rustfs-s3-types",
+ "rustfs-s3express",
  "rustfs-s3select-api",
  "rustfs-s3select-query",
  "rustfs-s3tables-protocol",
@@ -11271,6 +11272,7 @@ dependencies = [
  "rustfs-iam",
  "rustfs-keystone",
  "rustfs-policy",
+ "rustfs-s3express",
  "serde_json",
  "time",
  "tokio",
@@ -12292,6 +12294,32 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "rustfs-s3express"
+version = "1.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64-simd",
+ "bytes",
+ "crc-fast",
+ "faster-hex",
+ "http",
+ "parking_lot 0.13.0",
+ "percent-encoding",
+ "quick-xml 0.43.0",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

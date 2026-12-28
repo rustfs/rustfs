@@ -7115,6 +7115,7 @@ dependencies = [
  "rustfs-rio-v2",
  "rustfs-s3-ops",
  "rustfs-s3-types",
+ "rustfs-s3express",
  "rustfs-s3select-api",
  "rustfs-s3select-query",
  "rustfs-s3tables-protocol",
@@ -7937,6 +7938,30 @@ dependencies = [
  "quick-xml",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "rustfs-s3express"
+version = "1.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64-simd",
+ "bytes",
+ "crc-fast",
+ "faster-hex",
+ "http",
+ "parking_lot 0.13.0",
+ "percent-encoding",
+ "quick-xml",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
+ "thiserror 2.0.24",
+ "tracing",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
