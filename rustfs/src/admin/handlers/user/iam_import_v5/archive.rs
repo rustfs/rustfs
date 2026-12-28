@@ -137,8 +137,15 @@ fn valid_name(name: &str) -> bool {
     name.len() <= 250 && valid_id(name) && !name.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX)
 }
 
-fn is_builtin_policy(name: &str) -> bool {
-    DEFAULT_POLICIES.iter().any(|(reserved, _)| *reserved == name)
+// Full IAM exports include built-ins. Only accept an unchanged definition that
+// is already effective on this deployment. A custom name follows the normal write path.
+async fn builtin_policy_matches(iam: &Iam, name: &str, policy: &Policy) -> Option<bool> {
+    let (_, builtin) = DEFAULT_POLICIES.iter().find(|(reserved, _)| *reserved == name)?;
+    let Ok(expected) = builtin.to_export_value() else {
+        return Some(false);
+    };
+    let matches = |doc: &Policy| doc.to_export_value().is_ok_and(|value| value == expected);
+    Some(!policy.is_empty() && matches(policy) && iam.get_policy_doc(name).await.is_ok_and(|current| matches(&current.policy)))
 }
 
 fn regular_name(name: &str, root: &str) -> bool {
@@ -223,7 +230,10 @@ impl Catalog {
         }
         match &change.asset {
             Asset::Policy(doc) => {
-                if name.contains(',') || is_builtin_policy(name) || (!doc.is_empty() && doc.validate().is_err()) {
+                if name.contains(',')
+                    || (!doc.is_empty() && doc.validate().is_err())
+                    || builtin_policy_matches(iam, name, doc).await == Some(false)
+                {
                     return false;
                 }
                 self.policies.insert(name.clone(), !doc.is_empty());
@@ -325,9 +335,16 @@ impl Change {
         let mut restored = None;
         let name = self.name.as_str();
         let result = match self.asset {
-            Asset::Policy(_) if is_builtin_policy(name) => return (Outcome::Failed, false),
-            Asset::Policy(policy) if policy.is_empty() => iam.delete_policy(name, true).await,
-            Asset::Policy(policy) => iam.set_policy(name, *policy).await.map(|_| ()),
+            Asset::Policy(policy) => {
+                if let Some(unchanged) = builtin_policy_matches(iam, name, &policy).await {
+                    return (if unchanged { Outcome::Applied } else { Outcome::Failed }, false);
+                }
+                if policy.is_empty() {
+                    iam.delete_policy(name, true).await
+                } else {
+                    iam.set_policy(name, *policy).await.map(|_| ())
+                }
+            }
             Asset::User(user) => iam.create_user(name, &user).await.map(|_| ()),
             Asset::Group(group) => {
                 let added = iam.add_users_to_group(name, group.members).await;
@@ -373,13 +390,12 @@ impl Change {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
-    #[tokio::test]
-    async fn iam_import_v5_rejects_builtin_policy_mutations_and_deletions() {
+    async fn import_fixture() -> (tempfile::TempDir, Arc<Iam>, Credentials) {
         use rustfs_iam::store::{Store as _, object::IAM_CONFIG_PREFIX, object::ObjectStore};
-        use std::sync::Arc;
 
-        let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
+        let (dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
         ObjectStore::new(Arc::clone(&store))
             .save_iam_config(serde_json::json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
             .await
@@ -390,6 +406,53 @@ mod tests {
             secret_key: "import-root-secret".to_owned(),
             ..Default::default()
         };
+        (dir, iam, caller)
+    }
+
+    #[tokio::test]
+    async fn iam_import_v5_round_trips_exported_builtin_policies_without_rewriting_them() {
+        let (_dir, iam, caller) = import_fixture().await;
+        let user = "exported-reader";
+        iam.create_user(
+            user,
+            &AddOrUpdateUserReq {
+                secret_key: caller.secret_key.clone(),
+                policy: None,
+                status: rustfs_madmin::AccountStatus::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+        iam.policy_db_set(user, UserType::Reg, false, "readonly").await.unwrap();
+        let zip = crate::admin::handlers::user::build_iam_export_archive(&iam, IAM_EXPORT_FILES)
+            .await
+            .unwrap();
+        let mut changes = parse(&zip).unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|row| row.name == user && row.category == Category::UserPolicyBindings)
+        );
+        let mut catalog = Catalog::default();
+        for change in &mut changes {
+            assert!(
+                catalog.check(change, &iam, &caller.access_key, &caller, true).await,
+                "preview rejected an exported row for {}",
+                change.name
+            );
+        }
+        for (name, _) in DEFAULT_POLICIES.iter() {
+            assert_eq!(catalog.policies.get(*name), Some(&true));
+        }
+        for change in changes {
+            let builtin = change.category == Category::Policies;
+            assert!(change.apply(&iam, &caller).await == (Outcome::Applied, !builtin));
+        }
+    }
+
+    #[tokio::test]
+    async fn iam_import_v5_rejects_builtin_policy_mutations_and_deletions() {
+        let (_dir, iam, caller) = import_fixture().await;
         let replacement = Policy::parse_config(
             br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*"],"Resource":["arn:aws:s3:::*"]}]}"#,
         )
