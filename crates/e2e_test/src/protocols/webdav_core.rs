@@ -767,7 +767,7 @@ pub async fn test_webdav_core_operations() -> Result<()> {
         );
         info!("PASS: File in renamed nested directory has correct content");
 
-        check_move_overwrite(&client, &admin_base_url).await?;
+        check_move_overwrite(&client, &s3_base_url).await?;
 
         // Test directory MOVE authz failure does not create partial destination writes
         info!("Testing WebDAV: directory MOVE denied by missing DeleteObject must not create partial writes");
