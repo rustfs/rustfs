@@ -167,7 +167,8 @@ fn oidc_revoke_tokens_publishes_only_removed_sessions_once() {
 async fn check_oidc_revocation() {
     use super::super::GetIdentityProviderV5Handler;
     use crate::admin::runtime_sources::ServerContextSlot;
-    use crate::admin::storage_api::{config::save_admin_server_config, runtime::ECStore};
+    use crate::admin::storage_api::config::save_admin_server_config;
+    use crate::admin::storage_api::runtime::ECStore;
     use crate::app::express_usecase::{get_or_init_express_engine, publish_revocation_watermark, sync_from_ecstore};
     use crate::storage::storage_api::ecstore_config::com;
     use rustfs_iam::store::{

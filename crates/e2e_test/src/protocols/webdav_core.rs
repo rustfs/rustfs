@@ -245,8 +245,9 @@ pub async fn test_webdav_core_operations() -> Result<()> {
         let client = create_client();
         let auth_header = basic_auth_header();
         let base_url = format!("http://{}", WEBDAV_ADDRESS);
+        let s3_base_url = format!("http://{S3_TEST_ADDRESS}");
 
-        check_unsupported_copy(&client, &base_url, &format!("http://{S3_TEST_ADDRESS}")).await?;
+        check_unsupported_copy(&client, &base_url, &s3_base_url).await?;
 
         // Test PROPFIND at root (list buckets)
         info!("Testing WebDAV: PROPFIND at root (list buckets)");
@@ -870,7 +871,7 @@ pub async fn test_webdav_core_operations() -> Result<()> {
         );
         info!("PASS: WebDAV authentication failure (GHSA-3p3x) test successful");
 
-        propfind_lists_all_s3_pages(&client, &base_url, &admin_base_url).await?;
+        propfind_lists_all_s3_pages(&client, &base_url, &s3_base_url).await?;
         info!("WebDAV core tests passed");
         Ok(())
     }
