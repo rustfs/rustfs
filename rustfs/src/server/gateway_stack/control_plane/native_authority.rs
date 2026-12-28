@@ -113,7 +113,6 @@ pub(super) async fn authorize(
             | ops::get_v5_health_report::NAME
             | ops::get_v5_identity_providers::NAME
             | ops::get_v5_identity_providers_by_provider::NAME
-            | ops::get_v5_oidc_runtime::NAME
             | ops::get_v5_integrity_readiness::NAME
             | ops::get_v5_kms::NAME
             | ops::get_v5_kms_backup_status::NAME
@@ -132,6 +131,7 @@ pub(super) async fn authorize(
             | ops::get_v5_notification_targets::NAME
             | ops::get_v5_notification_targets_by_target_subscriptions::NAME
             | ops::get_v5_object_data_cache::NAME
+            | ops::get_v5_oidc_runtime::NAME
             | ops::get_v5_operations::NAME
             | ops::get_v5_operations_by_operation::NAME
             | ops::get_v5_operations_by_operation_results::NAME
@@ -627,10 +627,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         }
         ops::get_v5_data_usage::NAME => Some((ops::get_v5_data_usage::AUTH, None)),
         ops::get_v5_decommissions::NAME => Some((ops::get_v5_decommissions::AUTH, None)),
-        ops::get_v5_delete_residues::NAME => Some((ops::get_v5_delete_residues::AUTH, Some(AdminAction::HealAdminAction))),
         ops::get_v5_delete_residue_inspection::NAME => {
             Some((ops::get_v5_delete_residue_inspection::AUTH, Some(AdminAction::HealAdminAction)))
         }
+        ops::get_v5_delete_residues::NAME => Some((ops::get_v5_delete_residues::AUTH, Some(AdminAction::HealAdminAction))),
         ops::get_v5_delete_residues_by_residue::NAME => {
             Some((ops::get_v5_delete_residues_by_residue::AUTH, Some(AdminAction::HealAdminAction)))
         }
@@ -653,7 +653,6 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_identity_providers::NAME => {
             Some((ops::get_v5_identity_providers::AUTH, Some(AdminAction::ServerInfoAdminAction)))
         }
-        ops::get_v5_oidc_runtime::NAME => Some((ops::get_v5_oidc_runtime::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_identity_providers_by_provider::NAME => {
             Some((ops::get_v5_identity_providers_by_provider::AUTH, Some(AdminAction::ServerInfoAdminAction)))
         }
@@ -691,6 +690,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_object_data_cache::NAME => {
             Some((ops::get_v5_object_data_cache::AUTH, Some(AdminAction::ServerInfoAdminAction)))
         }
+        ops::get_v5_oidc_runtime::NAME => Some((ops::get_v5_oidc_runtime::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_operations::NAME => Some((ops::get_v5_operations::AUTH, None)),
         ops::get_v5_operations_by_operation::NAME => Some((ops::get_v5_operations_by_operation::AUTH, None)),
         ops::get_v5_operations_by_operation_results::NAME => Some((ops::get_v5_operations_by_operation_results::AUTH, None)),
@@ -754,6 +754,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_site_replication::NAME => {
             Some((ops::get_v5_site_replication::AUTH, Some(AdminAction::SiteReplicationInfoAction)))
         }
+        ops::get_v5_site_replication_admin_endpoint::NAME => Some((
+            ops::get_v5_site_replication_admin_endpoint::AUTH,
+            Some(AdminAction::SiteReplicationAddAction),
+        )),
         ops::get_v5_site_replication_metadata::NAME => {
             Some((ops::get_v5_site_replication_metadata::AUTH, Some(AdminAction::SiteReplicationInfoAction)))
         }
@@ -816,9 +820,6 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         }
         ops::patch_v5_configuration::NAME => {
             Some((ops::patch_v5_configuration::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
-        }
-        ops::put_v5_configuration_directives::NAME => {
-            Some((ops::put_v5_configuration_directives::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
         }
         ops::patch_v5_identity_providers_by_provider::NAME => Some((
             ops::patch_v5_identity_providers_by_provider::AUTH,
@@ -946,6 +947,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         }
         ops::post_v5_kms_backups::NAME => Some((ops::post_v5_kms_backups::AUTH, None)),
         ops::post_v5_kms_clear_cache::NAME => Some((ops::post_v5_kms_clear_cache::AUTH, None)),
+        ops::post_v5_kms_configure::NAME => Some((ops::post_v5_kms_configure::AUTH, None)),
         ops::post_v5_kms_keys::NAME => Some((ops::post_v5_kms_keys::AUTH, None)),
         ops::post_v5_kms_keys_by_key_add_tags::NAME => Some((ops::post_v5_kms_keys_by_key_add_tags::AUTH, None)),
         ops::post_v5_kms_keys_by_key_cancel_deletion::NAME => Some((ops::post_v5_kms_keys_by_key_cancel_deletion::AUTH, None)),
@@ -960,14 +962,13 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_kms_keys_by_key_schedule_deletion::NAME => {
             Some((ops::post_v5_kms_keys_by_key_schedule_deletion::AUTH, None))
         }
+        ops::post_v5_kms_reconfigure::NAME => Some((ops::post_v5_kms_reconfigure::AUTH, None)),
         ops::post_v5_kms_rekey::NAME => Some((ops::post_v5_kms_rekey::AUTH, None)),
         ops::post_v5_kms_reload::NAME => Some((ops::post_v5_kms_reload::AUTH, None)),
         ops::post_v5_kms_restores::NAME => Some((ops::post_v5_kms_restores::AUTH, None)),
         ops::post_v5_kms_restores_by_restore_abort::NAME => Some((ops::post_v5_kms_restores_by_restore_abort::AUTH, None)),
         ops::post_v5_kms_restores_validate::NAME => Some((ops::post_v5_kms_restores_validate::AUTH, None)),
         ops::post_v5_kms_start::NAME => Some((ops::post_v5_kms_start::AUTH, None)),
-        ops::post_v5_kms_reconfigure::NAME => Some((ops::post_v5_kms_reconfigure::AUTH, None)),
-        ops::post_v5_kms_configure::NAME => Some((ops::post_v5_kms_configure::AUTH, None)),
         ops::post_v5_kms_stop::NAME => Some((ops::post_v5_kms_stop::AUTH, None)),
         ops::post_v5_legacy_replica_metadata_repair::NAME => Some((ops::post_v5_legacy_replica_metadata_repair::AUTH, None)),
         ops::post_v5_locks_by_lock_force_unlock::NAME => {
@@ -1096,14 +1097,6 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_site_replication_add_sites::NAME => {
             Some((ops::post_v5_site_replication_add_sites::AUTH, Some(AdminAction::SiteReplicationAddAction)))
         }
-        ops::put_v5_site_replication_admin_endpoint::NAME => Some((
-            ops::put_v5_site_replication_admin_endpoint::AUTH,
-            Some(AdminAction::SiteReplicationAddAction),
-        )),
-        ops::get_v5_site_replication_admin_endpoint::NAME => Some((
-            ops::get_v5_site_replication_admin_endpoint::AUTH,
-            Some(AdminAction::SiteReplicationAddAction),
-        )),
         ops::post_v5_site_replication_edit_state::NAME => Some((
             ops::post_v5_site_replication_edit_state::AUTH,
             Some(AdminAction::SiteReplicationOperationAction),
@@ -1186,6 +1179,13 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             None,
         )),
         ops::put_media_v5_uploads_by_upload::NAME => Some((ops::put_media_v5_uploads_by_upload::AUTH, None)),
+        ops::put_v5_configuration_directives::NAME => {
+            Some((ops::put_v5_configuration_directives::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
+        }
+        ops::put_v5_site_replication_admin_endpoint::NAME => Some((
+            ops::put_v5_site_replication_admin_endpoint::AUTH,
+            Some(AdminAction::SiteReplicationAddAction),
+        )),
         _ => None,
     };
     if let Some((auth, required)) = v5_service {
@@ -1251,9 +1251,6 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_buckets_by_bucket_durability_reset::NAME => Some(ops::post_v5_buckets_by_bucket_durability_reset::AUTH),
         ops::post_v5_buckets_by_bucket_etag_config_reset::NAME => Some(ops::post_v5_buckets_by_bucket_etag_config_reset::AUTH),
         ops::post_v5_buckets_by_bucket_integrity_jobs::NAME => Some(ops::post_v5_buckets_by_bucket_integrity_jobs::AUTH),
-        ops::post_v5_buckets_by_bucket_integrity_jobs_create_from_manifest::NAME => {
-            Some(ops::post_v5_buckets_by_bucket_integrity_jobs_create_from_manifest::AUTH)
-        }
         ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_cancel::NAME => {
             Some(ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_cancel::AUTH)
         }
@@ -1262,6 +1259,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         }
         ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_resume::NAME => {
             Some(ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_resume::AUTH)
+        }
+        ops::post_v5_buckets_by_bucket_integrity_jobs_create_from_manifest::NAME => {
+            Some(ops::post_v5_buckets_by_bucket_integrity_jobs_create_from_manifest::AUTH)
         }
         ops::post_v5_buckets_by_bucket_kv_entries_verify_read::NAME => {
             Some(ops::post_v5_buckets_by_bucket_kv_entries_verify_read::AUTH)
