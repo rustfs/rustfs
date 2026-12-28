@@ -49,6 +49,7 @@ use tracing::{Instrument, error, info, warn};
 const KMS_CONFIG_PATH: &str = "config/kms_config.json";
 
 pub(super) mod default_key;
+pub(crate) mod reload_v5;
 const STATIC_KMS_LOCAL_CONFIG_REQUIRED: &str =
     "Static KMS must be configured through RUSTFS_KMS_STATIC_SECRET_KEY or RUSTFS_KMS_STATIC_SECRET_KEY_FILE";
 const LOG_COMPONENT_ADMIN: &str = "admin";

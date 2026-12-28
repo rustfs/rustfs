@@ -1,7 +1,7 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! Single-node KMS controls. A service revision identifies a publication, not
+//! KMS service controls. A service revision identifies a publication, not
 //! its underlying configuration. No control returns configuration contents.
 
 use super::{
@@ -11,9 +11,9 @@ use super::{
     write::reply,
 };
 use crate::admin::handlers::{
-    admin_v5::{deployment_methods, etag_mismatch, read_limited_json_body},
+    admin_v5::{deployment_methods, etag_mismatch, read_limited_json_body, single_node_deployment},
     bucket_settings_v5::{present_request_id, present_value},
-    kms_dynamic::{kms_config_is_unchanged, load_kms_config_from_store},
+    kms_dynamic::{kms_config_is_unchanged, load_kms_config_from_store, reload_v5::Coordinator},
     mutation_receipt_v5::{Admission, Request},
     recovery_identity,
     upload_v5::canonical_id,
@@ -162,11 +162,30 @@ impl KmsServiceV5Handler {
         if !Arc::ptr_eq(&app.object_store(), &store) {
             return Err(unavailable());
         }
+        // A completed receipt belongs to the original caller and input, even
+        // when a retry reaches another member or the service has restarted.
+        if self == Self::Reload
+            && let Some(saved) = request.lookup(&store).await?
+        {
+            return Ok(saved);
+        }
+        let _topology = if self == Self::Reload {
+            Some(store.try_pin_topology().ok_or_else(unavailable)?)
+        } else {
+            None
+        };
+        let coordinator = if self == Self::Reload && !single_node_deployment(&store) {
+            Some(Coordinator::acquire(&store).await.ok_or_else(unavailable)?)
+        } else {
+            None
+        };
         let service = app.kms().handle();
         let mut guard = service.admin_write().await;
         let audit = self.authorize(&req, input.key.as_deref()).await?;
         let (name, operation) = self.details();
-        if !deployment_methods(&req, &store).await.contains(&name) {
+        if !deployment_methods(&req, &store).await.contains(&name)
+            || coordinator.as_ref().is_some_and(|owner| !owner.current(&store))
+        {
             audit.finish_with_class(operation, Some("service_unavailable"));
             return Err(s3_error!(PreconditionFailed));
         }
@@ -180,18 +199,34 @@ impl KmsServiceV5Handler {
             Admission::Replay(saved) => return Ok(saved),
             Admission::Fresh(permit) => permit,
         };
+        let mut revision = None;
         let result = match self {
             Self::Start if input.force == Some(true) => guard.restart().await,
             Self::Start => guard.start().await,
             Self::Stop => guard.stop().await,
-            Self::Reload => reload(&mut guard, &service, &snapshot, store).await,
+            Self::Reload => match &coordinator {
+                Some(owner) => owner
+                    .reload(&store, &mut guard, &service)
+                    .await
+                    .map(|applied| revision = applied),
+                None => reload(&mut guard, &service, &snapshot, store.clone()).await,
+            },
             Self::ClearCache => guard.clear_cache(input.key.as_deref()).await,
         };
         let published = guard.admin_snapshot(false);
         drop(guard);
-        audit.finish(operation, input.key.as_deref(), result.as_ref().err());
+        let confirmed = match (&coordinator, revision) {
+            (Some(owner), Some(revision)) => owner.confirm(&app, &store, revision, published.revision).await,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        if result.is_ok() && !confirmed {
+            audit.finish_with_class(operation, Some("publication_unconfirmed"));
+        } else {
+            audit.finish(operation, input.key.as_deref(), result.as_ref().err());
+        }
         let value = match self {
-            Self::Reload => reload_operation(&input, &published, result)?,
+            Self::Reload => reload_operation(&input, &published, result, confirmed)?,
             _ => match result {
                 Ok(()) if self == Self::ClearCache => json!({"accepted":true,"state":"CLEARED"}),
                 Ok(()) => publication(&published),
@@ -230,11 +265,21 @@ async fn reload(
     guard.reload(config).await
 }
 
-fn reload_operation(input: &Input, snapshot: &KmsAdminSnapshot, result: Result<(), KmsError>) -> S3Result<Value> {
+fn reload_operation(
+    input: &Input,
+    snapshot: &KmsAdminSnapshot,
+    result: Result<(), KmsError>,
+    confirmed: bool,
+) -> S3Result<Value> {
+    let state = match (&result, confirmed) {
+        (Err(_), _) => "FAILED",
+        (Ok(()), true) => "SUCCEEDED",
+        (Ok(()), false) => "PARTIAL",
+    };
     let mut value = json!({
         "name":input.reload_name()?,
         "done":true,
-        "metadata":{"target":"kms","state":if result.is_ok() {"SUCCEEDED"} else {"FAILED"},
+        "metadata":{"target":"kms","state":state,
           "resultsAvailable":false,"cancelable":false}
     });
     match result {

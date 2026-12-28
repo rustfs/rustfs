@@ -47,6 +47,7 @@ pub(super) struct GetKmsV5Handler;
 pub(super) struct GetKmsStatusV5Handler;
 pub(super) struct GetKmsConfigV5Handler;
 pub(super) struct GetKmsBackupStatusV5Handler;
+pub(super) struct GetKmsLocalBackupStatusV5Handler;
 
 enum Access {
     Overview,
@@ -332,6 +333,16 @@ impl Operation for GetKmsConfigV5Handler {
         let summary = snapshot.configuration.as_ref().ok_or_else(|| s3_error!(InternalError))?;
         let value = config_view(summary, snapshot.config_revision, service.get_default_key_id().map(String::as_str));
         owned_json_response(StatusCode::OK, &value)
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for GetKmsLocalBackupStatusV5Handler {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let (app, _, audit) = authorize(&mut req, Access::BackupStatus).await?;
+        let view = super::kms_backup::v5::local_status(&req, &app).await;
+        audit.finish_with_class(KmsAdminOperation::BackupStatus, view.as_ref().err().map(|_| "operation_failed"));
+        owned_json_response(StatusCode::OK, &view?)
     }
 }
 

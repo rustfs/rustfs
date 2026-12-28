@@ -349,6 +349,10 @@ impl GatewayStack {
         })?;
         let checks = compatibility::checks()?;
         let hosts = compatibility::hosts(&assembly.server_domains, &checks)?;
+        let strict_paths = checks.contains(&rustfs_gateway::RustfsStrictCheck::Paths);
+        if *assembly.server_ctx.admin_v5_strict_paths.get_or_init(|| strict_paths) != strict_paths {
+            return Err(GatewayAssemblyError::StrictChecks);
+        }
         // Every legacy RustFS reading of a request, a credential scope and an answer, in the
         // gateway's one reviewable preset; its other half is on the authenticator.
         let credentials = Arc::new(IamCredentials::new(iam, root));

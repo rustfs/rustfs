@@ -87,9 +87,10 @@ use super::{
     },
     kms_backup::v5::KmsBackupV5Handler,
     kms_v5::{
-        CreateKmsKeyV5Handler, GetKmsBackupStatusV5Handler, GetKmsConfigV5Handler, GetKmsKeyV5Handler, GetKmsStatusV5Handler,
-        GetKmsV5Handler, KeyLifecycleV5Handler, KmsConfigurationV5Handler, KmsMetadataV5Handler, KmsServiceV5Handler,
-        ListKmsKeysV5Handler, OneShotKmsV5Handler, RekeyKmsV5Handler, RotateKmsKeyV5Handler, UpdateKmsConfigV5Handler,
+        CreateKmsKeyV5Handler, GetKmsBackupStatusV5Handler, GetKmsConfigV5Handler, GetKmsKeyV5Handler,
+        GetKmsLocalBackupStatusV5Handler, GetKmsStatusV5Handler, GetKmsV5Handler, KeyLifecycleV5Handler,
+        KmsConfigurationV5Handler, KmsMetadataV5Handler, KmsServiceV5Handler, ListKmsKeysV5Handler, OneShotKmsV5Handler,
+        RekeyKmsV5Handler, RotateKmsKeyV5Handler, UpdateKmsConfigV5Handler,
     },
     kv_overview::GetKvOverviewV5Handler,
     kv_verify_v5::VerifyKvEntryReadV5Handler,
@@ -1364,6 +1365,31 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/kms/rekeyStatus",
         AdminOperation(&GetKmsRekeyStatusV5Handler),
     )?;
+    router.insert(
+        Method::GET,
+        "/rustfs/admin/v5/kms/localBackupStatus",
+        AdminOperation(&GetKmsLocalBackupStatusV5Handler),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kmsLocalBackups",
+        AdminOperation(&KmsBackupV5Handler::LocalBackup),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kmsLocalRestores:validate",
+        AdminOperation(&KmsBackupV5Handler::LocalValidate),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kmsLocalRestores",
+        AdminOperation(&KmsBackupV5Handler::LocalRestore),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/kmsLocalRestores:abort",
+        AdminOperation(&KmsBackupV5Handler::LocalAbort),
+    )?;
     router.insert(Method::POST, "/rustfs/admin/v5/kmsBackups", AdminOperation(&KmsBackupV5Handler::Backup))?;
     router.insert(
         Method::POST,
@@ -2182,6 +2208,11 @@ fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
         "RotateKmsKey",
         "DestroyKmsKey",
         "GenerateDataKey",
+        "GetKmsLocalBackupStatus",
+        "CreateKmsLocalBackup",
+        "ValidateKmsLocalRestore",
+        "CreateKmsLocalRestore",
+        "AbortKmsLocalRestore",
         "CreateKmsBackup",
         "ValidateKmsRestore",
         "CreateKmsRestore",
@@ -2557,6 +2588,8 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                 *method,
                 "GetApiCapabilities"
                     | "BeginMfaChallenge"
+                    | "GetKms"
+                    | "ReloadKms"
                     | "GetAccount"
                     | "GetAccountAdminStatus"
                     | "CheckAccountPermissions"
@@ -2804,17 +2837,14 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
             !is_iam_write(method)
                 && !matches!(
                     *method,
-                    "CreateDecommission" | "CancelDecommission" | "ClearDecommission" | "CreateTier" | "UpdateTier"
+                    "CreateDecommission" | "CancelDecommission" | "ClearDecommission" | "CreateTier" | "UpdateTier" | "ReloadKms"
                 )
         });
     }
     methods
 }
 
-fn render_capabilities(enabled: Vec<&str>, single_node: bool) -> Value {
-    if enabled.is_empty() {
-        return json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []});
-    }
+fn render_capabilities(enabled: Vec<&str>, single_node: bool, strict_paths: bool) -> Value {
     let mut views = Vec::new();
     if enabled.contains(&"GetBucketQuota") {
         views.push(json!({"method": "GetBucketQuota", "views": ["FULL", "CONFIG"]}));
@@ -2899,6 +2929,9 @@ fn render_capabilities(enabled: Vec<&str>, single_node: bool) -> Value {
         views.push(json!({"method":"GetNodeHealResponsibility","views":["DETAIL","DIAGNOSTICS","RECEIPT"]}));
     }
     let mut features = Vec::new();
+    if strict_paths {
+        features.push("STRICT_PATH_SEGMENTS");
+    }
     if enabled.contains(&"GetClusterSnapshot") {
         features.push("CLUSTER_SECTIONS");
     }
@@ -2956,9 +2989,11 @@ fn render_capabilities(enabled: Vec<&str>, single_node: bool) -> Value {
     let mut result = json!({
         "name": "apiCapabilities",
         "apiVersion": "v5",
-        "methods": enabled,
-        "supportedViews": views
+        "methods": enabled
     });
+    if !enabled.is_empty() {
+        result["supportedViews"] = json!(views);
+    }
     if !features.is_empty() {
         result["features"] = json!(features);
     }
@@ -3021,9 +3056,15 @@ impl Operation for GetApiCapabilitiesHandler {
         {
             methods.retain(|method| !requires_inactive_site_replication(method));
         }
+        let strict_paths = req
+            .envelope()
+            .server_context()
+            .and_then(|slot| slot.admin_v5_strict_paths.get())
+            .copied()
+            .unwrap_or(false);
         Ok(AdminResponse::new(
             StatusCode::OK,
-            Body::from(render_capabilities(methods, single_node).to_string()),
+            Body::from(render_capabilities(methods, single_node, strict_paths).to_string()),
         ))
     }
 }
@@ -3035,7 +3076,20 @@ mod tests {
 
     fn capabilities(single_node: bool, disabled: &[String]) -> Value {
         let methods = if single_node { local_methods(disabled) } else { Vec::new() };
-        render_capabilities(methods, single_node)
+        render_capabilities(methods, single_node, false)
+    }
+
+    #[test]
+    fn path_signing_mode_is_specific_to_the_listener_and_independent_of_method_availability() {
+        for single in [true, false] {
+            let baseline = render_capabilities(Vec::new(), single, false);
+            let strict = render_capabilities(Vec::new(), single, true);
+            assert_eq!(baseline, json!({"name":"apiCapabilities","apiVersion":"v5","methods":[]}));
+            assert!(baseline.get("features").is_none());
+            assert_eq!(strict["features"], json!(["STRICT_PATH_SEGMENTS"]));
+            assert_eq!(strict["methods"], baseline["methods"]);
+            assert_eq!(strict["supportedViews"], baseline["supportedViews"]);
+        }
     }
 
     #[test]
@@ -3123,7 +3177,21 @@ mod tests {
     }
 
     #[test]
-    fn kms_service_controls_are_single_node_and_keep_their_read_dependencies() {
+    fn kms_reload_requires_overview_and_receipt_support_on_every_member() {
+        let methods = cluster_methods(&[]);
+        assert!(methods.contains(&"GetKms"));
+        assert!(methods.contains(&"ReloadKms"));
+        let ready = peer_capabilities(&methods);
+        assert!(intersect_peer_methods(methods.clone(), std::slice::from_ref(&ready)).contains(&"ReloadKms"));
+        for disabled in ["GetKms", "GetOperation", "ReloadKms"] {
+            let peer = cluster_methods(&[disabled.into()]);
+            assert!(!peer.contains(&"ReloadKms"));
+            assert!(!intersect_peer_methods(methods.clone(), &[ready.clone(), peer_capabilities(&peer)]).contains(&"ReloadKms"));
+        }
+    }
+
+    #[test]
+    fn kms_service_controls_keep_their_scope_and_read_dependencies() {
         for method in [
             "StartKms",
             "StopKms",
@@ -3133,7 +3201,7 @@ mod tests {
             "ReconfigureKms",
         ] {
             assert!(local_methods(&[]).contains(&method));
-            assert!(!cluster_methods(&[]).contains(&method));
+            assert_eq!(cluster_methods(&[]).contains(&method), method == "ReloadKms");
             assert!(!local_methods(&[method.into()]).contains(&method));
             assert_eq!(
                 local_methods(&["GetKms".into()]).contains(&method),
@@ -3144,6 +3212,27 @@ mod tests {
                 local_methods(&["GetKmsConfig".into()]).contains(&method),
                 !matches!(method, "ConfigureKms" | "ReconfigureKms")
             );
+        }
+    }
+
+    #[test]
+    fn local_bundles_have_independent_recovery_dependencies() {
+        for name in [
+            "GetKmsLocalBackupStatus",
+            "CreateKmsLocalBackup",
+            "ValidateKmsLocalRestore",
+            "CreateKmsLocalRestore",
+            "AbortKmsLocalRestore",
+        ] {
+            assert!(local_methods(&[]).contains(&name));
+            assert!(!cluster_methods(&[]).contains(&name));
+            assert!(!local_methods(&[name.into()]).contains(&name));
+            for media in ["CreateUpload", "GetArtifact", "DownloadArtifact", "GetOperation"] {
+                assert!(local_methods(&[media.into()]).contains(&name));
+            }
+        }
+        for dependency in ["ValidateKmsLocalRestore", "AbortKmsLocalRestore"] {
+            assert!(!local_methods(&[dependency.into()]).contains(&"CreateKmsLocalRestore"));
         }
     }
 
@@ -3538,7 +3627,7 @@ mod tests {
         }
         assert!(!methods.contains(&"ResetUserMfa"));
         assert!(!methods.contains(&"ChangeAccountPassword"));
-        let offer = render_capabilities(methods, false);
+        let offer = render_capabilities(methods, false, false);
         assert!(offer["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "GetAccount",
             "views": ["BASIC", "SESSION"]
@@ -3775,11 +3864,18 @@ mod tests {
     fn distributed_assignments_advertise_only_the_supported_shape() {
         let methods = vec!["CreateUser", "SetUserAccess"];
         assert_eq!(
-            render_capabilities(methods.clone(), true)["features"],
+            render_capabilities(methods.clone(), true, false)["features"],
             json!(["CREATE_USER_INITIAL_ACCESS"])
         );
-        assert_eq!(render_capabilities(methods, false)["features"], json!(["USER_ACCESS_POLICIES_ONLY"]));
-        assert!(render_capabilities(vec!["CreateUser"], false).get("features").is_none());
+        assert_eq!(
+            render_capabilities(methods, false, false)["features"],
+            json!(["USER_ACCESS_POLICIES_ONLY"])
+        );
+        assert!(
+            render_capabilities(vec!["CreateUser"], false, false)
+                .get("features")
+                .is_none()
+        );
     }
 
     #[test]
@@ -3790,7 +3886,7 @@ mod tests {
             ("GetSiteReplicationStatus", "SITE_DRIFT_PAGING"),
             ("CreateObjectZipDownload", "ZIP_PREFIX_SELECTION"),
         ] {
-            assert_eq!(render_capabilities(vec![method], true)["features"], json!([feature]));
+            assert_eq!(render_capabilities(vec![method], true, false)["features"], json!([feature]));
             let disabled = capabilities(true, &[method.to_owned()]);
             assert!(!disabled["features"].as_array().unwrap().contains(&json!(feature)));
         }
@@ -3801,13 +3897,13 @@ mod tests {
             ("SaveBucketReplicationRule", "GetOperation", "SHARED_TARGET_CONFIRMATION"),
             ("GetModuleSwitches", "UpdateModuleSwitches", "MODULE_CONVERGENCE"),
         ] {
-            assert_eq!(render_capabilities(vec![read, list], true)["features"], json!([feature]));
+            assert_eq!(render_capabilities(vec![read, list], true, false)["features"], json!([feature]));
             for method in [read, list] {
-                assert!(render_capabilities(vec![method], true).get("features").is_none());
+                assert!(render_capabilities(vec![method], true, false).get("features").is_none());
             }
         }
         let peer = peer_capabilities(&cluster_methods(&["GetSiteReplicationStatus".to_owned()]));
-        let negotiated = render_capabilities(intersect_peer_methods(cluster_methods(&[]), &[peer]), false);
+        let negotiated = render_capabilities(intersect_peer_methods(cluster_methods(&[]), &[peer]), false, false);
         assert!(
             !negotiated["methods"]
                 .as_array()

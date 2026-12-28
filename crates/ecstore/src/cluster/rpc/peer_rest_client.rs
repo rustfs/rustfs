@@ -240,6 +240,7 @@ fn validate_signal_service_protocol(sig: u64, sub_sys: &str, protocol_version: u
             SCANNER_SUB_SYS
                 | HEAL_SUB_SYS
                 | KMS_SIGNAL_SUBSYSTEM
+                | rustfs_protos::KMS_RELOAD_V5
                 | POOL_RELOAD_SIGNAL_SUBSYSTEM
                 | SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM
         )
@@ -2851,6 +2852,25 @@ impl PeerRestClient {
         })
     }
 
+    /// The caller verifies the returned acknowledgement against the original
+    /// member, topology, persisted revision and one-time challenge.
+    pub fn reload_kms_v5(&self, challenge: Uuid, proof: String) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async move {
+            let vars = HashMap::from([
+                (rustfs_protos::KMS_RELOAD_CHALLENGE.to_owned(), challenge.to_string()),
+                (rustfs_protos::KMS_RELOAD_PROOF.to_owned(), proof),
+            ]);
+            super::http_auth::with_v2_only_rpc_signing(self.signal_service_checked_with_vars(
+                SERVICE_SIGNAL_RELOAD_DYNAMIC,
+                rustfs_protos::KMS_RELOAD_V5,
+                false,
+                vars,
+            ))
+            .await
+            .map(|response| response.config_fingerprint)
+        })
+    }
+
     /// Send an authenticated, body-bound pool topology maintenance / hot-reload
     /// coordination signal (`probe`, `sync_maintenance`, `prepare`, `commit`, `abort`)
     /// to this peer and return its optional JSON response payload.
@@ -4962,7 +4982,11 @@ mod tests {
 
     #[test]
     fn dynamic_kms_config_requires_versioned_peer_acknowledgement() {
-        for sub_system in [KMS_SIGNAL_SUBSYSTEM, SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM] {
+        for sub_system in [
+            KMS_SIGNAL_SUBSYSTEM,
+            rustfs_protos::KMS_RELOAD_V5,
+            SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM,
+        ] {
             let err = validate_signal_service_protocol(SERVICE_SIGNAL_RELOAD_DYNAMIC, sub_system, 0)
                 .expect_err("an unversioned peer must not claim convergence");
             assert!(err.to_string().contains("does not support dynamic"));

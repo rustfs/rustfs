@@ -89,6 +89,12 @@ expression: kms_route_contract()
   },
   {
     "method": "GET",
+    "path": "/rustfs/admin/v5/kms/localBackupStatus",
+    "action": "kms:Backup",
+    "risk": "Sensitive"
+  },
+  {
+    "method": "GET",
     "path": "/rustfs/admin/v5/kms/rekeyStatus",
     "action": "kms:Rekey",
     "risk": "Sensitive"
@@ -374,6 +380,30 @@ expression: kms_route_contract()
     "path": "/rustfs/admin/v5/kmsKeys/{key}:scheduleDeletion",
     "action": "kms:DeleteKey",
     "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsLocalBackups",
+    "action": "kms:Backup",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsLocalRestores",
+    "action": "kms:Restore",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsLocalRestores:abort",
+    "action": "kms:Restore",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsLocalRestores:validate",
+    "action": "kms:Restore",
+    "risk": "Sensitive"
   },
   {
     "method": "POST",

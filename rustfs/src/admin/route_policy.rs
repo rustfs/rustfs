@@ -918,6 +918,26 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::High,
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/kms/rekeyStatus", KMS_REKEY, RouteRiskLevel::Sensitive),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/kms/localBackupStatus",
+        KMS_BACKUP,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalBackups", KMS_BACKUP, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/kmsLocalRestores:validate",
+        KMS_RESTORE,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalRestores", KMS_RESTORE, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/kmsLocalRestores:abort",
+        KMS_RESTORE,
+        RouteRiskLevel::High,
+    ),
     admin(HttpMethod::Post, "/rustfs/admin/v5/kmsBackups", KMS_BACKUP, RouteRiskLevel::High),
     admin(
         HttpMethod::Post,
@@ -4262,6 +4282,16 @@ mod tests {
         assert_action(HttpMethod::Get, "/rustfs/admin/v3/kms/keys/{key_id}", KMS_DESCRIBE_KEY);
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/kms/backup", KMS_BACKUP);
         assert_action(HttpMethod::Get, "/rustfs/admin/v3/kms/backup", KMS_BACKUP);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/kms/localBackupStatus", KMS_BACKUP);
+        assert_not_action(HttpMethod::Get, "/rustfs/admin/v5/kms/localBackupStatus", KMS_RESTORE);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalBackups", KMS_BACKUP);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalBackups", KMS_RESTORE);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalRestores:validate", KMS_RESTORE);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalRestores:validate", KMS_BACKUP);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalRestores", KMS_RESTORE);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalRestores", KMS_BACKUP);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalRestores:abort", KMS_RESTORE);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalRestores:abort", KMS_BACKUP);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsBackups", KMS_BACKUP);
         assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsBackups", KMS_RESTORE);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsRestores:validate", KMS_RESTORE);

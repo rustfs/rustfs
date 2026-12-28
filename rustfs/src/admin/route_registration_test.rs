@@ -534,6 +534,11 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::POST, "/v5/kmsKeys/{key}:rotate"),
         admin_route(Method::POST, "/v5/kmsKeys/{key}:destroy"),
         admin_route(Method::POST, "/v5/kmsKeys/{key}:generateDataKey"),
+        admin_route(Method::GET, "/v5/kms/localBackupStatus"),
+        admin_route(Method::POST, "/v5/kmsLocalBackups"),
+        admin_route(Method::POST, "/v5/kmsLocalRestores:validate"),
+        admin_route(Method::POST, "/v5/kmsLocalRestores"),
+        admin_route(Method::POST, "/v5/kmsLocalRestores:abort"),
         admin_route(Method::POST, "/v5/kmsBackups"),
         admin_route(Method::POST, "/v5/kmsRestores:validate"),
         admin_route(Method::POST, "/v5/kmsRestores"),
@@ -1823,6 +1828,18 @@ fn kms_service_control_stops_do_not_affect_independent_or_legacy_routes() {
             );
             assert!(router.contains_compatible_route(Method::POST, &format!("/rustfs/admin/v3/kms/{legacy}")));
         }
+    }
+}
+
+#[test]
+#[serial]
+fn disabling_local_kms_restore_prerequisites_keeps_archive_recovery() {
+    for disabled in ["ValidateKmsLocalRestore", "AbortKmsLocalRestore"] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).expect("disable one method");
+        assert!(!router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/kmsLocalRestores"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/kmsRestores"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/kmsLocalBackups"));
     }
 }
 

@@ -2880,6 +2880,17 @@ impl Node for NodeService {
     }
 
     async fn signal_service(&self, request: Request<SignalServiceRequest>) -> Result<Response<SignalServiceResponse>, Status> {
+        // This signal has no legacy/digestless form. The common verifier
+        // checks the complete canonical body whenever a digest is present.
+        if request
+            .get_ref()
+            .vars
+            .as_ref()
+            .and_then(|vars| vars.value.get(PEER_RESTSUB_SYS))
+            .is_some_and(|subsystem| subsystem == rustfs_protos::KMS_RELOAD_V5)
+        {
+            require_incarnation_body_digest(&request)?;
+        }
         verify_node_signal_body(&request, "signal service")?;
         let request = request.into_inner();
         let vars = match request.vars {
@@ -2908,6 +2919,24 @@ impl Node for NodeService {
                 // KMS configuration is persisted outside the server config
                 // document, so it converges through its own reload rather than
                 // through the server config publication fence.
+                if sub_system == rustfs_protos::KMS_RELOAD_V5 {
+                    let ack = match (
+                        self.server_ctx.as_deref(),
+                        vars.get(rustfs_protos::KMS_RELOAD_CHALLENGE),
+                        vars.get(rustfs_protos::KMS_RELOAD_PROOF),
+                    ) {
+                        (Some(slot), Some(challenge), Some(proof)) if !dry_run && vars.len() == 5 => {
+                            match slot.kms_reload_handler() {
+                                Some(reload) => reload(slot, challenge, proof).await,
+                                None => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let mut response = signal_service_response(ack.is_some(), None);
+                    response.get_mut().config_fingerprint = ack;
+                    return Ok(response);
+                }
                 if sub_system == KMS_SIGNAL_SUBSYSTEM {
                     return Ok(kms_dynamic_config_signal_response(dry_run).await);
                 }
@@ -14116,6 +14145,42 @@ mod tests {
         // KMS configuration is not a server config subsystem: it converges
         // through its own branch, so it must stay out of this allow-list.
         assert!(!super::supports_dynamic_config_rpc(KMS_SIGNAL_SUBSYSTEM));
+    }
+
+    #[tokio::test]
+    async fn kms_reload_v5_requires_a_bound_signal_and_an_installed_server() {
+        let service = create_test_node_service();
+        let signal = || {
+            Request::new(SignalServiceRequest {
+                vars: Some(Mss {
+                    value: HashMap::from([
+                        (PEER_RESTSIGNAL.to_string(), SERVICE_SIGNAL_RELOAD_DYNAMIC.to_string()),
+                        (PEER_RESTSUB_SYS.to_string(), rustfs_protos::KMS_RELOAD_V5.to_owned()),
+                        (PEER_RESTDRY_RUN.to_string(), "false".to_owned()),
+                        (rustfs_protos::KMS_RELOAD_CHALLENGE.to_owned(), uuid::Uuid::new_v4().to_string()),
+                        (rustfs_protos::KMS_RELOAD_PROOF.to_owned(), "0".repeat(64)),
+                    ]),
+                }),
+            })
+        };
+        let error = service.signal_service(signal()).await.expect_err("unsigned reload");
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        let mut bound = signal();
+        let body = bound.get_ref().canonical_body().expect("canonical signal");
+        set_tonic_canonical_body_digest(&mut bound, &body).expect("bind signal");
+        mark_v2_authenticated(&mut bound);
+        let response = service
+            .signal_service(bound)
+            .await
+            .expect("uninstalled response")
+            .into_inner();
+        assert!(!response.success);
+        assert!(response.error_info.is_none() && response.config_fingerprint.is_none());
+        let mut changed = signal();
+        set_tonic_canonical_body_digest(&mut changed, &body).expect("old digest");
+        mark_v2_authenticated(&mut changed);
+        let error = service.signal_service(changed).await.expect_err("wrong challenge");
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
     }
 
     #[tokio::test]

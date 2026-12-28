@@ -6085,7 +6085,7 @@
       "/kms:reload": {
         "post": {
           "operationId": "ReloadKms",
-          "description": "Apply persisted configuration to the observed service revision using kms:ServiceControl. Single node only. Requires GetKms and GetOperation support. A stale etag returns ABORTED. Keep the published service on candidate failure. A running service with identical configuration is unchanged.",
+          "description": "Apply persisted configuration using kms:ServiceControl. Submit the etag to the node that served GetKms. A stale etag returns ABORTED. Requires GetKms, ReloadKms and GetOperation on every member. Local failure preserves the running service and skips peer reload. Local success requests confirmation of the same persisted revision from all members, even when the local configuration is unchanged.",
           "requestBody": {
             "required": true,
             "description": "Signed JSON up to 16 KiB.",
@@ -6093,7 +6093,7 @@
           },
           "responses": {
             "200": {
-              "description": "The original caller can read operations/reload-kms-{requestId}-{service revision digest} with kms:ServiceControl. A completed operation has a minimal Kms response or an error. An unconfirmed receipt returns UNAVAILABLE and is never re-executed.",
+              "description": "The original caller can read operations/reload-kms-{requestId}-{service revision digest} with kms:ServiceControl. SUCCEEDED and PARTIAL return the same minimal local Kms response. PARTIAL means cluster convergence was not confirmed. FAILED returns an error. Replay the original input and requestId to recover the receipt. A new attempt needs a fresh GetKms and requestId. An unconfirmed receipt returns UNAVAILABLE and is never re-executed.",
               "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}
             },
             "default": {"$ref": "#/components/responses/Error"}
@@ -6343,7 +6343,8 @@
           "parameters": [
             {"name": "filter", "in": "query", "description": "Equality on state (ENABLED, DISABLED, PENDING_DELETION or DELETED) or keyUsage (ENCRYPT_DECRYPT or SIGN_VERIFY), using quoted values. Combine the two fields with AND.", "schema": {"type": "string"}},
             {"name": "pageSize", "in": "query", "schema": {"type": "integer", "minimum": 0}},
-            {"name": "pageToken", "in": "query", "schema": {"type": "string"}}
+            {"name": "pageToken", "in": "query", "schema": {"type": "string"}},
+            {"name": "deleteRevisionFor", "in": "query", "description": "Read just name, state, keyUsage and etag for one key before a conditional deletion. Requires kms:ListKeys and kms:DeleteKey on this key. Cannot be combined with pagination or filters.", "schema": {"type": "string", "minLength": 1, "maxLength": 2048}}
           ],
           "responses": {
             "200": {
@@ -7096,6 +7097,127 @@
             "default": {
               "$ref": "#/components/responses/Error"
             }
+          }
+        }
+      },
+      "/kms/localBackupStatus": {
+        "get": {
+          "operationId": "GetKmsLocalBackupStatus",
+          "description": "Requires global kms:Backup. Read local backup coordinates and readiness. Includes configured locations and KEK identifiers, never key material or provider errors.",
+          "responses": {
+            "200": {
+              "description": "Local KMS recovery result.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GetKmsLocalBackupStatusResponse"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kmsLocalBackups": {
+        "post": {
+          "operationId": "CreateKmsLocalBackup",
+          "description": "Requires global kms:Backup. Export to a new named directory below the server backup root. The sealed bundle stays on the server.",
+          "parameters": [
+            {
+              "name": "requestId",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              },
+              "required": true
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateKmsLocalBackupRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Local KMS recovery result.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateKmsLocalBackupResponse"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kmsLocalRestores:validate": {
+        "post": {
+          "operationId": "ValidateKmsLocalRestore",
+          "description": "Requires global kms:Restore. Check an existing local bundle against the current target, including while the service is running. Only a clean report yields a planId.",
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ValidateKmsLocalRestoreRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Local KMS recovery result.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ValidateKmsLocalRestoreResponse"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kmsLocalRestores": {
+        "post": {
+          "operationId": "CreateKmsLocalRestore",
+          "description": "Requires global kms:Restore. Stop the local KMS service first. Supply both confirmations and the planId from validation. The server checks the caller, manifest, target and generation again under the lifecycle lock.",
+          "parameters": [
+            {
+              "name": "requestId",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              },
+              "required": true
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateKmsLocalRestoreRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Local KMS recovery result.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateKmsLocalRestoreResponse"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kmsLocalRestores:abort": {
+        "post": {
+          "operationId": "AbortKmsLocalRestore",
+          "description": "Requires global kms:Restore. Explicitly confirm the configured key directory to abort an interrupted local restore while the service is stopped. Uploaded restore operations keep their own abort protocol.",
+          "parameters": [
+            {
+              "name": "requestId",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              },
+              "required": true
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AbortKmsLocalRestoreRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Local KMS recovery result.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AbortKmsLocalRestoreResponse"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
           }
         }
       },
@@ -12366,7 +12488,7 @@
               }
             }
           },
-          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "CREATE_USER_INITIAL_ACCESS enables atomic assignment of local groups and policies during CreateUser. USER_ACCESS_POLICIES_ONLY limits SetUserAccess to direct policies. BUCKET_QUOTA_REQUEST_ID identifies durable request IDs on quota update and clear. BUCKET_SETTINGS_NAVIGATION identifies the NAVIGATION view of GetBucketSettings. BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify conditional replace and clear support. BUCKET_SETTINGS_OBJECT_LOCK_WRITE identifies conditional default-retention updates on Object Lock enabled buckets. BUCKET_SETTINGS_VERSIONING_WRITE identifies conditional versioning status updates. CANDIDATE_PAGING requires the corresponding read and continuation methods: GetBucketLifecycle and ListTiers (BASIC), GetBucketReplication and ListReplicationTargets, or GetBucketNotifications and ListNotificationTargets (ARN). OBJECT_DELETED_VIEW enables deletedView on ListObjectEntries. SHARED_TARGET_CONFIRMATION enables confirmSharedChange on SaveBucketReplicationRule with GetOperation. SITE_DRIFT_PAGING enables drift filters and pagination on GetSiteReplicationStatus. ZIP_PREFIX_SELECTION enables prefixes on CreateObjectZipDownload. MODULE_CONVERGENCE enables UpdateModuleSwitches with a committed revision and explicit reload state alongside GetModuleSwitches. Check the corresponding methods and views before sending optional parameters. The caller still needs the operation-specific S3 permission." }
+          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "STRICT_PATH_SEGMENTS means the listener signs each URL path segment independently, preserving an escaped slash as %2F in the canonical URI. Without this feature, a slash decoded once remains a slash in the canonical URI. The wire path always keeps the segment escaped. CREATE_USER_INITIAL_ACCESS enables atomic assignment of local groups and policies during CreateUser. USER_ACCESS_POLICIES_ONLY limits SetUserAccess to direct policies. BUCKET_QUOTA_REQUEST_ID identifies durable request IDs on quota update and clear. BUCKET_SETTINGS_NAVIGATION identifies the NAVIGATION view of GetBucketSettings. BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify conditional replace and clear support. BUCKET_SETTINGS_OBJECT_LOCK_WRITE identifies conditional default-retention updates on Object Lock enabled buckets. BUCKET_SETTINGS_VERSIONING_WRITE identifies conditional versioning status updates. CANDIDATE_PAGING requires the corresponding read and continuation methods: GetBucketLifecycle and ListTiers (BASIC), GetBucketReplication and ListReplicationTargets, or GetBucketNotifications and ListNotificationTargets (ARN). OBJECT_DELETED_VIEW enables deletedView on ListObjectEntries. SHARED_TARGET_CONFIRMATION enables confirmSharedChange on SaveBucketReplicationRule with GetOperation. SITE_DRIFT_PAGING enables drift filters and pagination on GetSiteReplicationStatus. ZIP_PREFIX_SELECTION enables prefixes on CreateObjectZipDownload. MODULE_CONVERGENCE enables UpdateModuleSwitches with a committed revision and explicit reload state alongside GetModuleSwitches. Check the corresponding methods and views before sending optional parameters. The caller still needs the operation-specific S3 permission." }
         }
       },
       "Etag": { "type": "string", "pattern": "^\"[^\"]+\"$" },
@@ -18595,6 +18717,9 @@
             },
             "description": {"type": "string"},
             "tags": {"type": "array", "items": {"$ref": "#/components/schemas/Tag"}},
+            "createTime": {"type": "string", "format": "date-time"},
+            "origin": {"type": "string"},
+            "keyManager": {"type": "string"},
             "deleteTime": {"type": "string", "format": "date-time"},
             "impact": {"$ref": "#/components/schemas/KmsKeyImpact"},
             "etag": {"type": "string", "pattern": "^\"[0-9a-f]{64}\"$"},
@@ -18829,6 +18954,220 @@
             "etag": {"$ref": "#/components/schemas/Etag"},
             "defaultKey": {"type": "string"}
           }
+        },
+        "KmsLocalConfigSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "formatVersion",
+            "backend",
+            "defaultKeyId",
+            "allowInsecureDevDefaults",
+            "timeoutSecs",
+            "retryAttempts",
+            "enableCache",
+            "backendReference"
+          ],
+          "properties": {
+            "formatVersion": {"type": "integer", "minimum": 0},
+            "backend": {"type": "string"},
+            "defaultKeyId": {"type": ["string", "null"]},
+            "allowInsecureDevDefaults": {"type": "boolean"},
+            "timeoutSecs": {"type": "integer", "minimum": 0},
+            "retryAttempts": {"type": "integer", "minimum": 0},
+            "enableCache": {"type": "boolean"},
+            "backendReference": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "keyDir", "filePermissions", "masterKeyConfigured"],
+              "properties": {
+                "kind": {"type": "string", "const": "local"},
+                "keyDir": {"type": "string"},
+                "filePermissions": {"type": ["integer", "null"], "minimum": 0},
+                "masterKeyConfigured": {"type": "boolean"}
+              }
+            }
+          }
+        },
+        "GetKmsLocalBackupStatusResponse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "serviceStatus",
+            "backend",
+            "responsibility",
+            "exportSupported",
+            "deploymentIdentity",
+            "backupRoot",
+            "backupKekConfigured",
+            "backupKekId",
+            "backupKekVersion",
+            "targetKeyDir"
+          ],
+          "properties": {
+            "serviceStatus": {"type": "string", "enum": ["Running", "Configured", "NotConfigured", "Error"]},
+            "backend": {"type": ["string", "null"]},
+            "responsibility": {"enum": ["full-material", "reference-only", "metadata-plus-external-root", null]},
+            "exportSupported": {"type": "boolean"},
+            "deploymentIdentity": {"type": ["string", "null"]},
+            "backupRoot": {"type": ["string", "null"]},
+            "backupKekConfigured": {"type": "boolean"},
+            "backupKekId": {"type": ["string", "null"]},
+            "backupKekVersion": {"type": ["integer", "null"], "minimum": 0},
+            "targetKeyDir": {"type": ["string", "null"]},
+            "unavailableReason": {"type": "string"}
+          }
+        },
+        "CreateKmsLocalBackupRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"backupId": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"}}
+        },
+        "CreateKmsLocalBackupResponse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "backupId",
+            "snapshotGeneration",
+            "deploymentIdentity",
+            "artifactCount",
+            "manifestDigest",
+            "backupKekId",
+            "backupKekVersion",
+            "sanitizedConfigIncluded"
+          ],
+          "properties": {
+            "backupId": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"},
+            "snapshotGeneration": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "deploymentIdentity": {"type": "string"},
+            "artifactCount": {"type": "integer", "minimum": 0},
+            "manifestDigest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "backupKekId": {"type": "string"},
+            "backupKekVersion": {"type": "integer", "minimum": 0},
+            "sanitizedConfigIncluded": {"type": "boolean"}
+          }
+        },
+        "ValidateKmsLocalRestoreRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["bundle"],
+          "properties": {
+            "bundle": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"},
+            "observedGeneration": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}
+          }
+        },
+        "ValidateKmsLocalRestoreResponse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["report"],
+          "properties": {
+            "report": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["backupId", "targetDeploymentIdentity", "blockers", "conflicts", "externalMismatches"],
+              "properties": {
+                "backupId": {"type": "string"},
+                "targetDeploymentIdentity": {"type": "string"},
+                "blockers": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["code", "detail"],
+                    "properties": {
+                      "code": {
+                        "type": "string",
+                        "enum": [
+                          "bundle-corrupted",
+                          "bundle-truncated",
+                          "unknown-format-version",
+                          "wrong-backup-kek",
+                          "missing-artifact",
+                          "incomplete-bundle",
+                          "unsupported-backend",
+                          "deployment-mismatch",
+                          "external-dependency-unavailable"
+                        ]
+                      },
+                      "detail": {"type": "string"}
+                    }
+                  }
+                },
+                "conflicts": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["keyId", "kind", "detail"],
+                    "properties": {
+                      "keyId": {"type": "string"},
+                      "kind": {
+                        "type": "string",
+                        "enum": ["key-already-exists", "version-regression", "generation-regression", "state-regression"]
+                      },
+                      "detail": {"type": "string"}
+                    }
+                  }
+                },
+                "externalMismatches": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["dependency", "expected", "observed"],
+                    "properties": {"dependency": {"type": "string"}, "expected": {"type": "string"}, "observed": {"type": "string"}}
+                  }
+                }
+              }
+            },
+            "configComparison": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["bundle", "current", "identical"],
+              "properties": {
+                "bundle": {"$ref": "#/components/schemas/KmsLocalConfigSummary"},
+                "current": {"$ref": "#/components/schemas/KmsLocalConfigSummary"},
+                "identical": {"type": "boolean"}
+              }
+            },
+            "planId": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+          }
+        },
+        "CreateKmsLocalRestoreRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["bundle", "confirmBackupId", "confirmConflictPolicy", "planId"],
+          "properties": {
+            "bundle": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"},
+            "observedGeneration": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "confirmBackupId": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"},
+            "confirmConflictPolicy": {"type": "string", "const": "restore-into-empty-target"},
+            "planId": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+          }
+        },
+        "CreateKmsLocalRestoreResponse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["backupId", "snapshotGeneration", "restoredKeyIds", "saltRestored", "resumed"],
+          "properties": {
+            "backupId": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"},
+            "snapshotGeneration": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "restoredKeyIds": {"type": "array", "items": {"type": "string"}},
+            "saltRestored": {"type": "boolean"},
+            "resumed": {"type": "boolean"}
+          }
+        },
+        "AbortKmsLocalRestoreRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["confirmTargetKeyDir"],
+          "properties": {"confirmTargetKeyDir": {"type": "string", "minLength": 1}}
+        },
+        "AbortKmsLocalRestoreResponse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["targetKeyDir", "aborted"],
+          "properties": {"targetKeyDir": {"type": "string"}, "aborted": {"type": "boolean", "const": true}}
         },
         "BackupStatus": {
           "type": "object",
