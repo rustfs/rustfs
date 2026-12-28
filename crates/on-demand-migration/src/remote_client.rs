@@ -221,7 +221,7 @@ pub(crate) fn standalone_build_remote_endpoint_dns_resolver(url: &Url) -> Result
         .resolver_for_storage_endpoint(url, true, loopback_replication_targets_allowed())
         .map_err(|err| match err {
             OutboundPolicyError::MissingHost => RemoteS3ClientError::EndpointNotAllowed(OutboundUrlError::MissingHost),
-            OutboundPolicyError::ForbiddenHost { host, reason } => {
+            OutboundPolicyError::ForbiddenHost { host, reason, .. } => {
                 RemoteS3ClientError::EndpointNotAllowed(OutboundUrlError::ForbiddenHost { host, reason })
             }
             other => RemoteS3ClientError::InvalidEndpoint(other.to_string()),
