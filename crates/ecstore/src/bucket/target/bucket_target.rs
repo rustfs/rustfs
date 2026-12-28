@@ -295,15 +295,16 @@ pub struct BucketTarget {
     #[serde(alias = "deploymentID", default)]
     pub deployment_id: String,
 
-    #[serde(rename = "replicaRepairEndpoint", default, skip_serializing_if = "Option::is_none")]
-    pub replica_repair_endpoint: Option<ReplicaRepairEndpoint>,
-
     #[serde(default)]
     pub edge: bool,
     #[serde(rename = "edgeSyncBeforeExpiry", default)]
     pub edge_sync_before_expiry: bool,
     #[serde(rename = "offlineCount", default)]
     pub offline_count: u64,
+
+    // Compact MessagePack uses field positions. Only trailing fields may be omitted.
+    #[serde(rename = "replicaRepairEndpoint", default, skip_serializing_if = "Option::is_none")]
+    pub replica_repair_endpoint: Option<ReplicaRepairEndpoint>,
 }
 
 impl BucketTarget {
@@ -702,6 +703,11 @@ mod tests {
         // Deserialize from JSON
         let deserialized: BucketTarget = serde_json::from_str(&json).expect("Failed to deserialize from JSON");
         assert_eq!(original.replica_repair_endpoint, deserialized.replica_repair_endpoint);
+        let targets = BucketTargets {
+            targets: vec![original.clone()],
+        };
+        let restored = BucketTargets::unmarshal(&targets.marshal_msg().unwrap()).unwrap();
+        assert_eq!(original.replica_repair_endpoint, restored.targets[0].replica_repair_endpoint);
 
         // Verify key fields are equal
         assert_eq!(original.source_bucket, deserialized.source_bucket);
