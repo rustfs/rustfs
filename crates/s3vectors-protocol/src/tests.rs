@@ -105,7 +105,16 @@ fn malformed_and_double_encoded_tags_are_rejected() {
         "/tags/arn%3Aaws%3As3vectors%3Aus-east-1%3A%3Abucket%2Ftest-bucket%2Findex%2Findex.one",
     )
     .unwrap();
-    assert!(route.parse(Some("tagKeys=%GG"), b"", REGION).is_err());
+    for query in [
+        "tagKeys=%GG",
+        "tagKeys=a+%",
+        "tagKeys=a+%FF",
+        "tagKeys=a%252Bb",
+        "tag%FFKeys=a&tagKeys=b",
+    ] {
+        let error = route.parse(Some(query), b"", REGION).expect_err("invalid tag query");
+        assert_eq!(error.code(), ErrorCode::Validation);
+    }
     assert!(route.parse(None, b"", REGION).is_err());
 }
 
@@ -773,7 +782,7 @@ fn query_plus_and_percent_plus_match_the_signature_query_interpretation() {
     let route = Route::recognize(&Method::DELETE, "/tags/arn%3Aaws%3As3vectors%3Aus-east-1%3A%3Abucket%2Ftest-bucket").unwrap();
     let Request::UntagResource(input) = route
         .parse(
-            Some("tag+Keys=ignored&tagKeys=a+b&tagKeys=a%2Bb&tagKeys=a%20b&tag%4Beys=encoded"),
+            Some("tag+Keys=ignored&tagKeys=a+b&tagKeys=a%2Bb&tagKeys=a%20b&tag%4Beys=encoded&tagKeys=a+%2bb"),
             b"",
             REGION,
         )
@@ -781,7 +790,7 @@ fn query_plus_and_percent_plus_match_the_signature_query_interpretation() {
     else {
         panic!("UntagResource DTO");
     };
-    assert_eq!(input.tag_keys, ["a+b", "a+b", "a b", "encoded"]);
+    assert_eq!(input.tag_keys, ["a b", "a+b", "a b", "encoded", "a +b"]);
 }
 
 #[test]
