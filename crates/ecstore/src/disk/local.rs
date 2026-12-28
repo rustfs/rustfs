@@ -17752,15 +17752,6 @@ impl LocalDisk {
                             if opts.identifier_tree_leaf.is_some() {
                                 continue;
                             }
-                            if probed_plain_dir.is_some() {
-                                // Fused plain-directory entries descend and drop any
-                                // read-ahead for this frame. Release the disk's
-                                // read-ahead slot and use full-size batches until an
-                                // object in this frame shows read-ahead can be used.
-                                *read_ahead_paused = true;
-                                read_ahead.clear();
-                                read_ahead_slot = None;
-                            }
                             // A directory marker without metadata is not a physical prefix.
                             if is_dir_obj {
                                 *adaptive_batch_cap = 1;
@@ -17778,6 +17769,7 @@ impl LocalDisk {
                             // emptiness probe followed by a second, complete listing.
                             // Without one (non-recursive walk, or the fused listing
                             // failed) probe as before.
+                            let was_fused_plain_dir = probed_plain_dir.is_some();
                             let probed = match (probed_plain_dir, plain_dir_prefetch) {
                                 (Some(probed), _) => probed,
                                 (None, Some(prefetch)) => {
@@ -17857,6 +17849,17 @@ impl LocalDisk {
                                 );
                                 if let ProbedPlainDir::Complete(listing) = probed {
                                     pending_plain_dirs.push(meta.name, listing);
+                                }
+                                if was_fused_plain_dir && opts.recursive {
+                                    // This plain directory descends on the next step and
+                                    // drops the frame's read-ahead. Release the disk's
+                                    // read-ahead slot and use full-size batches until an
+                                    // object in this frame shows read-ahead can be used.
+                                    // Empty or unlistable plain directories above do not
+                                    // descend, so they keep the frame's read-ahead.
+                                    *read_ahead_paused = true;
+                                    read_ahead.clear();
+                                    read_ahead_slot = None;
                                 }
                             }
 
