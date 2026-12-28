@@ -47,10 +47,31 @@ fn legacy_constraints_resolve_only_to_the_fixed_registry_implementation() {
 
     let lock: toml::Value = toml::from_str(&std::fs::read_to_string(root.join("Cargo.lock")).expect("read workspace lockfile"))
         .expect("parse workspace lockfile");
+    let packages = lock["package"].as_array().expect("locked packages");
+    // Multiple versions qualify edges with a version in Cargo.lock. The codec
+    // tests must exercise the same Arrow and Parquet consumers as the workspace.
+    for consumer in ["arrow-ipc", "parquet", "rustfs-s3select-api"] {
+        let mut matching = packages.iter().filter(|p| p["name"].as_str() == Some(consumer));
+        let package = matching.next().expect("locked consumer");
+        assert!(matching.next().is_none(), "duplicate {consumer} breaks consumer parity");
+        let edges = package["dependencies"].as_array().expect("consumer dependencies");
+        if consumer != "rustfs-s3select-api" {
+            assert!(
+                edges.iter().any(|v| v.as_str() == Some("zstd 0.13.4")),
+                "{consumer} must use the workspace adapter"
+            );
+        }
+        if consumer != "arrow-ipc" {
+            assert!(
+                edges.iter().any(|v| v.as_str() == Some("lz4_flex")),
+                "{consumer} must share the same LZ4 decoder"
+            );
+        }
+    }
     let mut adapters = 0;
     let mut implementations = 0;
     let mut safe_bindings = 0;
-    for package in lock["package"].as_array().expect("locked packages") {
+    for package in packages {
         let name = package["name"].as_str().expect("package name");
         if !matches!(name, "zstd" | "zstd-safe") {
             continue;
