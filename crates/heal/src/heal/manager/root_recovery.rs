@@ -563,6 +563,7 @@ fn encode_root_record(value: &impl Serialize, limit: usize) -> Result<EcstoreDis
 #[derive(Default)]
 pub(crate) struct RootHealRecovery {
     mutation: Mutex<()>,
+    retired_ids: std::sync::Mutex<HashSet<String>>,
     #[cfg(any(test, feature = "test-util", feature = "dst"))]
     disabled_for_tests: bool,
     #[cfg(test)]
@@ -833,6 +834,7 @@ impl RootHealRecovery {
     pub(super) fn with_disks(disks: Vec<DiskStore>) -> Self {
         Self {
             mutation: Mutex::new(()),
+            retired_ids: Default::default(),
             disabled_for_tests: false,
             disks: Some(disks),
             fail_after_terminal_write: Default::default(),
@@ -843,12 +845,27 @@ impl RootHealRecovery {
     pub(super) fn disabled_for_tests() -> Self {
         Self {
             mutation: Mutex::new(()),
+            retired_ids: Default::default(),
             disabled_for_tests: true,
             #[cfg(test)]
             disks: None,
             #[cfg(test)]
             fail_after_terminal_write: Default::default(),
         }
+    }
+
+    fn mark_retired(&self, task_id: &str) {
+        self.retired_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(task_id.to_string());
+    }
+
+    pub(super) fn is_retired(&self, task_id: &str) -> bool {
+        self.retired_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(task_id)
     }
 
     async fn disks(&self) -> Result<Vec<DiskStore>> {
@@ -1203,6 +1220,10 @@ impl RootHealRecovery {
             return Ok(());
         }
         let _guard = self.mutation.lock().await;
+        self.retired_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&request.id);
         let disks = self.disks().await?;
         let existing = Self::find(&disks, &request.id).await?;
         if request.options.no_lock {
@@ -1320,7 +1341,10 @@ impl RootHealRecovery {
             return Ok(false);
         };
         match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &intent_path(task_id)?, Some(bytes), None).await? {
-            EcstoreConditionalFileUpdate::Updated => Ok(true),
+            EcstoreConditionalFileUpdate::Updated => {
+                self.mark_retired(task_id);
+                Ok(true)
+            }
             _ => Err(Error::Other(format!("Root heal recovery record changed while retiring {task_id}"))),
         }
     }
@@ -1376,6 +1400,7 @@ impl RootHealRecovery {
                     _ => return Err(Error::Other(format!("Root heal recovery record changed while cancelling {task_id}"))),
                 }
             }
+            self.mark_retired(task_id);
             return Ok(true);
         }
         let Some((disk, bytes)) = Self::find(&disks, task_id).await? else {
@@ -1387,7 +1412,10 @@ impl RootHealRecovery {
         let completed = terminal.clone().into_completed();
         let _ = Self::persist_terminal_locked(&disks, task_id, terminal, &completed).await?;
         match compare_and_update_with_lock_retry(&disk, RUSTFS_META_BUCKET, &intent_path(task_id)?, Some(bytes), None).await? {
-            EcstoreConditionalFileUpdate::Updated => Ok(true),
+            EcstoreConditionalFileUpdate::Updated => {
+                self.mark_retired(task_id);
+                Ok(true)
+            }
             _ => Err(Error::Other(format!("Root heal recovery record changed while cancelling {task_id}"))),
         }
     }
@@ -1440,6 +1468,7 @@ impl RootHealRecovery {
                 }
             }
         }
+        self.mark_retired(task_id);
         Ok(true)
     }
 
@@ -1700,14 +1729,113 @@ pub(super) fn is_permanent_root_recovery_error(error: &Error) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RootReplayOutcome {
+    pub(super) restored: usize,
+    pub(super) deferred: usize,
+}
+
+fn scan_mode_rank(mode: rustfs_heal_contracts::heal_channel::HealScanMode) -> u8 {
+    use rustfs_heal_contracts::heal_channel::HealScanMode;
+    match mode {
+        HealScanMode::Unknown => 0,
+        HealScanMode::Normal => 1,
+        HealScanMode::Deep => 2,
+    }
+}
+
+fn live_admin_covers_root_request(
+    live_type: &HealType,
+    live_opts: &HealOptions,
+    req_type: &HealType,
+    req_opts: &HealOptions,
+) -> bool {
+    if live_opts.dry_run && !req_opts.dry_run {
+        return false;
+    }
+    if scan_mode_rank(live_opts.scan_mode) < scan_mode_rank(req_opts.scan_mode)
+        || (req_opts.remove_corrupted && !live_opts.remove_corrupted)
+        || (req_opts.recreate_missing && !live_opts.recreate_missing)
+        || (req_opts.update_parity && !live_opts.update_parity)
+    {
+        return false;
+    }
+    let live_scope = heal_scope_indices(live_type, live_opts);
+    let req_scope = heal_scope_indices(req_type, req_opts);
+    if (live_scope.0.is_some() && live_scope.0 != req_scope.0) || (live_scope.1.is_some() && live_scope.1 != req_scope.1) {
+        return false;
+    }
+    match (live_type, req_type) {
+        (HealType::Cluster, _) => true,
+        (
+            HealType::ErasureSet {
+                buckets: live_bkts,
+                set_disk_id: live_set,
+            },
+            HealType::ErasureSet {
+                buckets: req_bkts,
+                set_disk_id: req_set,
+            },
+        ) => {
+            live_set == req_set
+                && (live_bkts.is_empty() || (!req_bkts.is_empty() && req_bkts.iter().all(|b| live_bkts.contains(b))))
+        }
+        (HealType::Bucket { bucket: lb }, HealType::Bucket { bucket: rb }) => lb == rb,
+        (
+            HealType::Bucket { bucket: lb },
+            HealType::Prefix { bucket: rb, .. }
+            | HealType::Object { bucket: rb, .. }
+            | HealType::Metadata { bucket: rb, .. }
+            | HealType::ECDecode { bucket: rb, .. },
+        ) => lb == rb,
+        (HealType::Prefix { bucket: lb, prefix: lp }, HealType::Prefix { bucket: rb, prefix: rp }) => {
+            lb == rb
+                && if live_opts.recursive {
+                    rp.starts_with(lp.as_str())
+                } else {
+                    !req_opts.recursive && lp == rp
+                }
+        }
+        (
+            HealType::Prefix { bucket: lb, prefix: lp },
+            HealType::Object {
+                bucket: rb, object: ro, ..
+            }
+            | HealType::Metadata { bucket: rb, object: ro }
+            | HealType::ECDecode {
+                bucket: rb, object: ro, ..
+            },
+        ) => {
+            lb == rb
+                && ro
+                    .strip_prefix(lp.as_str())
+                    .is_some_and(|rest| live_opts.recursive || !rest.contains('/'))
+        }
+        (
+            HealType::Object {
+                bucket: lb,
+                object: lo,
+                version_id: lv,
+            },
+            HealType::Object {
+                bucket: rb,
+                object: ro,
+                version_id: rv,
+            },
+        ) => lb == rb && lo == ro && (lv.is_none() || lv == rv),
+        _ => live_type == req_type && live_scope == req_scope && (!req_opts.recursive || live_opts.recursive),
+    }
+}
+
 pub(super) async fn replay_root_heals_with_handles(
     root_recovery: &RootHealRecovery,
     storage: &Arc<dyn HealStorageAPI>,
     active_heals: &Mutex<HashMap<String, Arc<HealTask>>>,
     heal_queue: &Mutex<PriorityHealQueue>,
     retrying_heals: &Mutex<HashMap<String, RetryingHeal>>,
+    completed_heals: &Mutex<HashMap<String, Arc<CompletedHealStatus>>>,
     admin_gate: Option<(&Mutex<()>, &CancellationToken)>,
-) -> Result<usize> {
+) -> Result<RootReplayOutcome> {
     // Phase 1 (lock-free I/O): decode durable records and validate bucket
     // incarnations WITHOUT holding `admin_start_shutdown` or runtime state locks,
     // so concurrent admin heals and `HealManager::stop()` never block on disk I/O.
@@ -1755,91 +1883,125 @@ pub(super) async fn replay_root_heals_with_handles(
 
     // Phase 2 (microsecond in-memory commit): acquire `admin_start_shutdown`
     // only across the in-memory duplicate/overlap checks and queue insertion.
-    let _admin_guard = match admin_gate {
-        Some((gate, cancel)) => {
-            let guard = gate.lock().await;
-            if cancel.is_cancelled() {
-                return Ok(0);
+    let mut superseded_ids = Vec::new();
+    let outcome = {
+        let _admin_guard = match admin_gate {
+            Some((gate, cancel)) => {
+                let guard = gate.lock().await;
+                if cancel.is_cancelled() {
+                    return Ok(RootReplayOutcome::default());
+                }
+                Some(guard)
             }
-            Some(guard)
-        }
-        None => None,
-    };
-    let active = active_heals.lock().await;
-    let mut queue = heal_queue.lock().await;
-    let retrying = retrying_heals.lock().await;
-    let mut restored = 0usize;
-    for mut request in requests {
-        request.force_start = true;
-        let existing = active
-            .get(&request.id)
-            .map(|task| request_matches_task(&request, task))
-            .or_else(|| {
-                queue
-                    .requests()
-                    .find(|queued| queued.id == request.id)
-                    .map(|queued| request_matches_request(&request, queued))
-            })
-            .or_else(|| {
-                retrying
-                    .get(&request.id)
-                    .map(|retrying| request_matches_request(&request, &retrying.request))
-            });
-        match existing {
-            Some(true) => continue,
-            Some(false) => {
-                if admin_gate.is_some() {
-                    warn!(
+            None => None,
+        };
+        let active = active_heals.lock().await;
+        let mut queue = heal_queue.lock().await;
+        let retrying = retrying_heals.lock().await;
+        let completed = completed_heals.lock().await;
+
+        // Snapshot pre-existing live Admin heals BEFORE admitting recovered pre-boot
+        // records so pre-boot tasks never self-suppress each other (`@overtrue` P1 #5b).
+        let live_admin_heals: Vec<(HealType, HealOptions)> = if admin_gate.is_some() {
+            active
+                .values()
+                .filter(|task| task.source == HealRequestSource::Admin)
+                .map(|task| (task.heal_type.clone(), task.options.clone()))
+                .chain(
+                    queue
+                        .requests()
+                        .chain(retrying.values().map(|r| &r.request))
+                        .filter(|req| req.source == HealRequestSource::Admin)
+                        .map(|req| (req.heal_type.clone(), req.options.clone())),
+                )
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut restored = 0usize;
+        let mut deferred = 0usize;
+        for mut request in requests {
+            request.force_start = true;
+            // Reject any pre-boot task that completed or was cancelled during unlocked Phase 1.
+            if root_recovery.is_retired(&request.id) || completed.contains_key(&request.id) {
+                continue;
+            }
+            let existing = active
+                .get(&request.id)
+                .map(|task| request_matches_task(&request, task))
+                .or_else(|| {
+                    queue
+                        .requests()
+                        .find(|queued| queued.id == request.id)
+                        .map(|queued| request_matches_request(&request, queued))
+                })
+                .or_else(|| {
+                    retrying
+                        .get(&request.id)
+                        .map(|retrying| request_matches_request(&request, &retrying.request))
+                });
+            match existing {
+                Some(true) => continue,
+                Some(false) => {
+                    if admin_gate.is_some() {
+                        warn!(
+                            target: "rustfs::heal::manager",
+                            event = EVENT_HEAL_MANAGER_STATE,
+                            component = LOG_COMPONENT_HEAL,
+                            subsystem = LOG_SUBSYSTEM_MANAGER,
+                            task_id = %request.id,
+                            result = "conflicting_live_task_skipped",
+                            "Skipping delayed root heal recovery task due to conflicting live task id"
+                        );
+                        continue;
+                    }
+                    return Err(Error::Other(format!("Conflicting root heal recovery task {}", request.id)));
+                }
+                None => {}
+            }
+
+            if admin_gate.is_some() {
+                let covered_by_live_admin = live_admin_heals.iter().any(|(live_type, live_opts)| {
+                    live_admin_covers_root_request(live_type, live_opts, &request.heal_type, &request.options)
+                });
+                if covered_by_live_admin {
+                    info!(
                         target: "rustfs::heal::manager",
                         event = EVENT_HEAL_MANAGER_STATE,
                         component = LOG_COMPONENT_HEAL,
                         subsystem = LOG_SUBSYSTEM_MANAGER,
                         task_id = %request.id,
-                        result = "conflicting_live_task_skipped",
-                        "Skipping delayed root heal recovery task due to conflicting live task id"
+                        result = "superseded_by_live_admin_heal",
+                        "Delayed root heal recovery task superseded by covering live admin heal"
                     );
+                    superseded_ids.push(request.id);
                     continue;
                 }
-                return Err(Error::Other(format!("Conflicting root heal recovery task {}", request.id)));
-            }
-            None => {}
-        }
-        // During delayed background retry, a newer admin heal may have already
-        // been admitted for an overlapping scope. Yield to the newer live admin
-        // heal instead of admitting an overlapping stale pre-boot task.
-        if admin_gate.is_some() {
-            let overlapped_by_live_admin = active
-                .values()
-                .map(|task| (&task.heal_type, &task.options, task.source))
-                .chain(
-                    queue
-                        .requests()
-                        .chain(retrying.values().map(|r| &r.request))
-                        .map(|req| (&req.heal_type, &req.options, req.source)),
-                )
-                .any(|(live_type, live_opts, live_source)| {
-                    live_source == HealRequestSource::Admin
-                        && heal_scopes_overlap(&request.heal_type, &request.options, live_type, live_opts)
-                            != OverlapVerdict::Disjoint
+                let partially_overlapped = live_admin_heals.iter().any(|(live_type, live_opts)| {
+                    heal_scopes_overlap(&request.heal_type, &request.options, live_type, live_opts) != OverlapVerdict::Disjoint
                 });
-            if overlapped_by_live_admin {
-                info!(
-                    target: "rustfs::heal::manager",
-                    event = EVENT_HEAL_MANAGER_STATE,
-                    component = LOG_COMPONENT_HEAL,
-                    subsystem = LOG_SUBSYSTEM_MANAGER,
-                    task_id = %request.id,
-                    result = "superseded_by_live_admin_heal",
-                    "Delayed root heal recovery task yielded to overlapping live admin heal"
-                );
-                continue;
+                if partially_overlapped {
+                    // A narrow (`Object`) or `dry_run` live Admin heal overlaps this
+                    // broader durable root heal without covering it. Retain the on-disk
+                    // record and defer admission until the narrow live task finishes.
+                    deferred += 1;
+                    continue;
+                }
             }
+            queue.push(request);
+            restored += 1;
         }
-        queue.push(request);
-        restored += 1;
+        publish_heal_queue_length(&queue);
+        RootReplayOutcome { restored, deferred }
+    };
+
+    // Retire superseded on-disk pending records outside `admin_start_shutdown`.
+    for task_id in superseded_ids {
+        root_recovery.cancel_pending(&task_id).await?;
     }
-    publish_heal_queue_length(&queue);
-    Ok(restored)
+
+    Ok(outcome)
 }
 
 impl HealManager {
@@ -1850,6 +2012,7 @@ impl HealManager {
             &self.active_heals,
             &self.heal_queue,
             &self.retrying_heals,
+            &self.completed_heals,
             None,
         )
         .await

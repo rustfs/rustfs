@@ -288,12 +288,17 @@ fn check_bugs_4_5_replication_resync_and_force_delete(bucket_mask: u8, ops: &[Re
         };
 
         // Bug 4B leader lock error classification:
-        // Only AlreadyLocked | Timeout represent benign leader contention.
+        // Only AlreadyLocked represents benign leader contention; Timeout retries as transient.
         match lock_fault {
-            Some(LockFaultKind::AlreadyLocked | LockFaultKind::Timeout) => {
+            Some(LockFaultKind::AlreadyLocked) => {
                 follower_skipped_cleanly = true;
             }
-            Some(LockFaultKind::QuorumNotReached | LockFaultKind::NetworkError | LockFaultKind::NewNsLockError) => {
+            Some(
+                LockFaultKind::Timeout
+                | LockFaultKind::QuorumNotReached
+                | LockFaultKind::NetworkError
+                | LockFaultKind::NewNsLockError,
+            ) => {
                 // Transient cluster/lock fault: keep pending_buckets intact for retry.
             }
             None => {
@@ -557,11 +562,31 @@ fn map_fuzz_producer(idx: u8) -> rustfs_scanner::SegmentInvalidationProducerIden
 }
 
 #[cfg(feature = "core")]
+fn raw_replay_has_extreme_generation(raw: &[u8]) -> bool {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return false;
+    };
+    val.get("entries")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry
+                    .get("generation")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|g| g >= 1_000_000)
+            })
+        })
+}
+
+#[cfg(feature = "core")]
 fn check_production_scanner_dirty_replay_monotonicity(raw: &[u8], persisted_dirty_mask: u8, ops: &[DirtyJournalOp]) {
     let _serial = PROD_FUZZ_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    // 1. Raw byte decoder resilience against production `replay_durable_dirty_usage_producer_record`.
-    let _ = rustfs_scanner::replay_durable_dirty_usage_producer_record(raw);
+    // 1. Raw byte decoder resilience against production `replay_durable_dirty_usage_producer_record`
+    // (skipping near-u64::MAX valid generations that would permanently saturate the process-global counter).
+    if !raw_replay_has_extreme_generation(raw) {
+        let _ = rustfs_scanner::replay_durable_dirty_usage_producer_record(raw);
+    }
 
     // Clear any prior dirty-usage state before exercising deterministic merge semantics.
     let initial = rustfs_scanner::scanner_dirty_usage_state();
@@ -809,5 +834,21 @@ pub fn fuzz_startup_latch_recovery(data: &[u8]) {
     for &ms in schedule.values() {
         assert!(ms >= prev_ms && ms <= MAX_BACKOFF_MS);
         prev_ms = ms;
+    }
+}
+
+#[cfg(all(test, feature = "core"))]
+mod tests {
+    use super::fuzz_startup_latch_recovery;
+
+    #[test]
+    fn fuzz_harness_skips_extreme_raw_json_generation_without_saturating_global_counter() {
+        let extreme_payload = br#"{"version":1,"entries":[{"bucket":"b","generation":18446744073709551614,"scope":{"kind":"whole_bucket"},"producers":["put_object"]}]}"#;
+        fuzz_startup_latch_recovery(extreme_payload);
+        let after = rustfs_scanner::scanner_dirty_usage_state().generation;
+        assert!(
+            after < 1_000_000,
+            "raw fuzz payload with near-u64::MAX generation must not poison global DIRTY_USAGE_BUCKET_GENERATION: {after}"
+        );
     }
 }

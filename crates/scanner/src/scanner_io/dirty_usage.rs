@@ -257,6 +257,12 @@ pub enum ScannerDurableDirtyUsageReplayScope {
     TopLevelEntries { entries: BTreeSet<String> },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScannerDurableDirtyUsageReplayOutcome {
+    pub state: ScannerDirtyUsageState,
+    pub bucket_generations: BTreeMap<String, u64>,
+}
+
 impl ScannerDurableDirtyUsageReplayRecord {
     /// Replays decoded producer hints with the canonical byte limit and semantic checks.
     ///
@@ -265,7 +271,22 @@ impl ScannerDurableDirtyUsageReplayRecord {
     /// establish storage-verified source authority.
     pub fn replay(self) -> std::result::Result<ScannerDirtyUsageState, ScannerDurableDirtyUsageReplayError> {
         check_durable_dirty_usage_replay_bytes(&self)?;
-        replay_decoded_dirty_usage_record(&self)
+        replay_decoded_dirty_usage_record(&self, false).map(|outcome| outcome.state)
+    }
+
+    /// Replays decoded producer hints and returns the effective per-bucket
+    /// generations installed in memory. When `deferred` is `true` (background
+    /// recovery after a transient startup read error), replayed bucket
+    /// generations always advance strictly past `DIRTY_USAGE_BUCKET_GENERATION`
+    /// even if prior live buckets were already scanned and cleared, and
+    /// pre-existing un-flushed in-memory live producer entries are never marked
+    /// `durable_replayed`.
+    pub fn replay_with_generations(
+        self,
+        deferred: bool,
+    ) -> std::result::Result<ScannerDurableDirtyUsageReplayOutcome, ScannerDurableDirtyUsageReplayError> {
+        check_durable_dirty_usage_replay_bytes(&self)?;
+        replay_decoded_dirty_usage_record(&self, deferred)
     }
 }
 
@@ -347,7 +368,7 @@ pub fn replay_durable_dirty_usage_producer_record(
     }
     let record: ScannerDurableDirtyUsageReplayRecord =
         serde_json::from_slice(bytes).map_err(|_| ScannerDurableDirtyUsageReplayError::InvalidJson)?;
-    replay_decoded_dirty_usage_record(&record)
+    replay_decoded_dirty_usage_record(&record, false).map(|outcome| outcome.state)
 }
 
 fn merge_replayed_dirty_usage_scope(target: &mut DirtyUsageBucketScope, incoming: DirtyUsageBucketScope) {
@@ -369,35 +390,38 @@ fn merge_replayed_dirty_usage_scope(target: &mut DirtyUsageBucketScope, incoming
 
 fn replay_decoded_dirty_usage_record(
     record: &ScannerDurableDirtyUsageReplayRecord,
-) -> std::result::Result<ScannerDirtyUsageState, ScannerDurableDirtyUsageReplayError> {
+    deferred: bool,
+) -> std::result::Result<ScannerDurableDirtyUsageReplayOutcome, ScannerDurableDirtyUsageReplayError> {
     let replay = validate_durable_dirty_usage_replay_record(record)?;
     let max_generation = replay.iter().map(|entry| entry.generation).max().unwrap_or(0);
-    let prior_global_generation = DIRTY_USAGE_BUCKET_GENERATION.load(Ordering::Acquire);
-    set_dirty_usage_generation_floor(max_generation)?;
+    let mut bucket_generations = BTreeMap::new();
     let pending = {
         let mut dirty_buckets = dirty_usage_buckets();
         let mut dirty_scopes = dirty_usage_bucket_scopes();
         let mut producer_identities = dirty_usage_producer_identities();
+        // Sample `prior_global_generation` and raise the generation floor under
+        // `DIRTY_USAGE_BUCKETS` so no concurrent live mutation can interleave
+        // between sampling the cutoff and inserting replayed entries.
+        let prior_global_generation = DIRTY_USAGE_BUCKET_GENERATION.load(Ordering::Acquire);
+        set_dirty_usage_generation_floor(max_generation)?;
         let mut coverage = 0_u64;
-        // When deferred startup replay runs while live mutations are already
-        // buffered in `dirty_buckets`, keep per-bucket generations strictly
-        // monotonic above `prior_global_generation` and merge scopes/identities
-        // instead of clobbering live state. When `dirty_buckets` is empty (cold
-        // startup), preserve exact persisted generations (`DIRTY_USAGE_REMOVAL_GENERATION`
-        // below fences any concurrent listing window).
-        let deferred_with_live_buckets = !dirty_buckets.is_empty();
+        let has_live_buckets = !dirty_buckets.is_empty();
         for entry in replay {
-            let effective_generation = if deferred_with_live_buckets
-                && (dirty_buckets.contains_key(&entry.bucket) || entry.generation <= prior_global_generation)
-            {
+            let needs_monotonic_bump = if deferred {
+                dirty_buckets.contains_key(&entry.bucket) || entry.generation <= prior_global_generation
+            } else {
+                has_live_buckets && entry.generation < prior_global_generation
+            };
+            let effective_generation = if needs_monotonic_bump {
                 advance_generation(&DIRTY_USAGE_BUCKET_GENERATION)
             } else {
                 entry.generation
             };
-            dirty_buckets
+            let final_generation = *dirty_buckets
                 .entry(entry.bucket.clone())
                 .and_modify(|current_gen| *current_gen = (*current_gen).max(effective_generation))
                 .or_insert(effective_generation);
+            bucket_generations.insert(entry.bucket.clone(), final_generation);
             match dirty_scopes.get_mut(&entry.bucket) {
                 Some(existing_scope) => merge_replayed_dirty_usage_scope(existing_scope, entry.scope),
                 None => {
@@ -407,16 +431,17 @@ fn replay_decoded_dirty_usage_record(
             coverage |= entry.coverage;
             match producer_identities.get_mut(&entry.bucket) {
                 Some(existing_id) => {
+                    let record_covers_existing = !deferred && entry.generation >= existing_id.last_generation;
                     existing_id.first_generation = existing_id.first_generation.min(entry.generation);
-                    existing_id.last_generation = existing_id.last_generation.max(effective_generation);
-                    existing_id.durable_replayed = existing_id.fully_identified;
+                    existing_id.last_generation = existing_id.last_generation.max(final_generation);
+                    existing_id.durable_replayed = existing_id.fully_identified && record_covers_existing;
                 }
                 None => {
                     producer_identities.insert(
                         entry.bucket,
                         DirtyUsageProducerIdentityState {
                             first_generation: entry.generation,
-                            last_generation: effective_generation,
+                            last_generation: final_generation,
                             fully_identified: true,
                             durable_replayed: true,
                         },
@@ -430,7 +455,10 @@ fn replay_decoded_dirty_usage_record(
     };
     global_metrics().record_scanner_dirty_usage_pending(usize_to_u64_saturated(pending));
     DIRTY_USAGE_BUCKET_NOTIFY.notify_one();
-    Ok(scanner_dirty_usage_state())
+    Ok(ScannerDurableDirtyUsageReplayOutcome {
+        state: scanner_dirty_usage_state(),
+        bucket_generations,
+    })
 }
 
 #[derive(Debug)]
@@ -980,7 +1008,10 @@ mod scoped_dirty_usage_tests {
         let snapshot = snapshot_dirty_usage_buckets(&[bucket("shared"), bucket("persisted-only")], dirty_usage_generation());
         let evidence = dirty_usage_producer_evidence(&snapshot);
         assert!(evidence.producer_identity_coverage_complete);
-        assert!(evidence.durable_dirty_producer_journal);
+        assert!(
+            !evidence.durable_dirty_producer_journal,
+            "un-flushed live mutations in `shared` must not be mislabeled as durable_replayed"
+        );
 
         // Fail-closed: an Unknown live mutation before replay must never regain durable authority.
         clear_dirty_usage_buckets_for_tests();

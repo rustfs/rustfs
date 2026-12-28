@@ -330,7 +330,7 @@ pub(crate) async fn start_durable_dirty_usage_journal(store: Arc<ECStore>) -> Du
         );
         return DurableDirtyUsageJournal { shared: None };
     };
-    let (state, replay_pending) = match try_replay_durable_dirty_usage_journal(store.clone(), &owner).await {
+    let (state, replay_pending) = match try_replay_durable_dirty_usage_journal(store.clone(), &owner, false).await {
         StartupReplayOutcome::Ready(state) => (state, false),
         StartupReplayOutcome::TransientReadError => (JournalState::default(), true),
     };
@@ -366,7 +366,7 @@ enum StartupReplayOutcome {
 
 #[cfg(test)]
 async fn replay_durable_dirty_usage_journal(store: Arc<ECStore>, owner: &str) -> JournalState {
-    match try_replay_durable_dirty_usage_journal(store, owner).await {
+    match try_replay_durable_dirty_usage_journal(store, owner, false).await {
         StartupReplayOutcome::Ready(state) => state,
         StartupReplayOutcome::TransientReadError => JournalState {
             invalidated: true,
@@ -375,7 +375,7 @@ async fn replay_durable_dirty_usage_journal(store: Arc<ECStore>, owner: &str) ->
     }
 }
 
-async fn try_replay_durable_dirty_usage_journal(store: Arc<ECStore>, owner: &str) -> StartupReplayOutcome {
+async fn try_replay_durable_dirty_usage_journal(store: Arc<ECStore>, owner: &str, deferred: bool) -> StartupReplayOutcome {
     let path = durable_dirty_usage_replay_object(owner);
     let bytes = match super::read_config(store.clone(), &path).await {
         Ok(bytes) if !bytes.is_empty() => bytes,
@@ -393,7 +393,7 @@ async fn try_replay_durable_dirty_usage_journal(store: Arc<ECStore>, owner: &str
             return StartupReplayOutcome::TransientReadError;
         }
     };
-    let Some((state, replay)) = decode_owned_replay_record(owner, &bytes) else {
+    let Some((mut state, replay)) = decode_owned_replay_record(owner, &bytes) else {
         warn!(
             event = EVENT_SCANNER_DIRTY_USAGE_JOURNAL,
             component = LOG_COMPONENT_STORAGE,
@@ -409,17 +409,22 @@ async fn try_replay_durable_dirty_usage_journal(store: Arc<ECStore>, owner: &str
     // Journal generations never become same-session watch revisions. Revoke
     // tokens on both sides so a concurrent install cannot bridge the replay.
     store.invalidate_scanner_usage_watches();
-    let replayed = replay.replay();
+    let replayed = replay.replay_with_generations(deferred);
     store.invalidate_scanner_usage_watches();
     match replayed {
-        Ok(replayed) => {
+        Ok(outcome) => {
+            for (bucket, effective_gen) in outcome.bucket_generations {
+                if let Some(entry) = state.buckets.get_mut(&bucket) {
+                    entry.generation = entry.generation.max(effective_gen);
+                }
+            }
             debug!(
                 event = EVENT_SCANNER_DIRTY_USAGE_JOURNAL,
                 component = LOG_COMPONENT_STORAGE,
                 subsystem = LOG_SUBSYSTEM_SCANNER,
                 state = "replayed",
-                generation = replayed.generation,
-                pending = replayed.pending,
+                generation = outcome.state.generation,
+                pending = outcome.state.pending,
                 "Scanner dirty journal replayed"
             );
             StartupReplayOutcome::Ready(state)
@@ -502,7 +507,7 @@ where
         };
         if replay_pending {
             drop(current);
-            match try_replay_durable_dirty_usage_journal(store_provider(), &owner).await {
+            match try_replay_durable_dirty_usage_journal(store_provider(), &owner, true).await {
                 StartupReplayOutcome::Ready(replayed_state) => {
                     let Some(current) = shared.upgrade() else { break };
                     let should_flush = {
@@ -1362,7 +1367,7 @@ mod tests {
 
         // Initial startup replay must classify the storage error as TransientReadError (not permanent invalidation).
         assert!(matches!(
-            super::try_replay_durable_dirty_usage_journal(env.ecstore.clone(), &owner).await,
+            super::try_replay_durable_dirty_usage_journal(env.ecstore.clone(), &owner, false).await,
             super::StartupReplayOutcome::TransientReadError
         ));
 
@@ -1499,6 +1504,119 @@ mod tests {
         if dirty.generation > 0 {
             rustfs_scanner::acknowledge_dirty_usage_generation(rustfs_scanner::scanner_activity_epoch(), dirty.generation)
                 .expect("cleanup dirty state");
+        }
+        assert!(flush_durable_dirty_usage_journal(env.ecstore.clone(), &owner, &JournalState::default()).await);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn durable_dirty_journal_deferred_replay_after_live_buckets_cleared_survives_inflight_generation_ack() {
+        let env = journal_test_env().await;
+        let owner = durable_dirty_usage_owner("node-deferred-empty-ack:9000").expect("owner");
+        let dirty = rustfs_scanner::scanner_dirty_usage_state();
+        if dirty.generation > 0 {
+            rustfs_scanner::acknowledge_dirty_usage_generation(rustfs_scanner::scanner_activity_epoch(), dirty.generation)
+                .expect("reset initial dirty state");
+        }
+
+        // Persist a pre-crash dirty bucket at generation 1 on disk.
+        let mut persisted_state = JournalState::default();
+        persisted_state.record_mutation(
+            "persisted-pre-crash".to_string(),
+            "old/obj",
+            1,
+            SegmentInvalidationProducerIdentity::PutObject,
+        );
+        assert!(flush_durable_dirty_usage_journal(env.ecstore.clone(), &owner, &persisted_state).await);
+
+        // Simulate startup read failure (`replay_pending = true`), then live mutations on
+        // `other-bucket` that are scanned and acknowledged (leaving `dirty_buckets` empty
+        // while `DIRTY_USAGE_BUCKET_GENERATION` has advanced to `cutoff_gen > 1`).
+        rustfs_scanner::record_dirty_usage_object_from_producer(
+            "other-bucket",
+            "live/obj-1",
+            SegmentInvalidationProducerIdentity::PutObject,
+        );
+        rustfs_scanner::record_dirty_usage_object_from_producer(
+            "other-bucket",
+            "live/obj-2",
+            SegmentInvalidationProducerIdentity::DeleteObject,
+        );
+        let cutoff_gen = rustfs_scanner::scanner_dirty_usage_state().generation;
+        assert!(cutoff_gen >= 2);
+        rustfs_scanner::acknowledge_dirty_usage_generation(rustfs_scanner::scanner_activity_epoch(), cutoff_gen)
+            .expect("clear live other-bucket before deferred replay");
+        assert!(!rustfs_scanner::scanner_dirty_usage_state().pending);
+
+        let changed = Arc::new(Notify::new());
+        let shared = Arc::new(SharedJournal {
+            pending: Mutex::new(PendingJournal {
+                state: JournalState::default(),
+                replay_pending: true,
+                ..Default::default()
+            }),
+            changed: changed.clone(),
+            failed_attempts: std::sync::atomic::AtomicU64::new(0),
+        });
+        let store = env.ecstore.clone();
+        let owner_for_worker = owner.clone();
+        let weak_shared = Arc::downgrade(&shared);
+        let worker_changed = changed.clone();
+        let worker = tokio::spawn(async move {
+            run_durable_dirty_usage_journal(move || store.clone(), owner_for_worker, weak_shared, worker_changed).await;
+        });
+        changed.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let replayed = !shared.pending.lock().expect("pending lock").replay_pending;
+                if replayed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("deferred replay recovers");
+
+        let replayed_gen = rustfs_scanner::scanner_dirty_usage_bucket_generation("persisted-pre-crash")
+            .expect("persisted-pre-crash must be restored into dirty_buckets");
+        assert!(
+            replayed_gen > cutoff_gen,
+            "deferred replay when dirty_buckets is empty must still advance generation past cutoff ({replayed_gen} <= {cutoff_gen})"
+        );
+
+        // Neither an in-flight scanner cycle ACK at `cutoff_gen` nor a delayed clear callback
+        // from the prior `other-bucket` scan may drop `persisted-pre-crash`!
+        let _ = rustfs_scanner::acknowledge_dirty_usage_generation(rustfs_scanner::scanner_activity_epoch(), cutoff_gen);
+        assert_eq!(
+            rustfs_scanner::scanner_dirty_usage_bucket_generation("persisted-pre-crash"),
+            Some(replayed_gen),
+            "in-flight generation ACK at prior cutoff must not erase unscanned deferred-replay bucket"
+        );
+        {
+            let mut pending = shared.pending.lock().expect("pending lock");
+            pending.state.clear_buckets(&[ScannerDirtyUsageBucket {
+                bucket: "persisted-pre-crash".to_string(),
+                generation: cutoff_gen,
+            }]);
+            assert!(
+                pending.state.buckets.contains_key("persisted-pre-crash"),
+                "PendingJournal must track bumped effective generation so delayed clear<=cutoff_gen never drops it"
+            );
+        }
+
+        drop(shared);
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("worker stops")
+            .expect("worker joins");
+        let final_dirty = rustfs_scanner::scanner_dirty_usage_state();
+        if final_dirty.generation > 0 {
+            let _ = rustfs_scanner::acknowledge_dirty_usage_generation(
+                rustfs_scanner::scanner_activity_epoch(),
+                final_dirty.generation,
+            );
         }
         assert!(flush_durable_dirty_usage_journal(env.ecstore.clone(), &owner, &JournalState::default()).await);
     }

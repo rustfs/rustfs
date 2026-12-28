@@ -2082,6 +2082,7 @@ impl HealManager {
         let active_heals = self.active_heals.clone();
         let heal_queue = self.heal_queue.clone();
         let retrying_heals = self.retrying_heals.clone();
+        let completed_heals = self.completed_heals.clone();
         let admin_start_shutdown = self.admin_start_shutdown.clone();
         let notify = self.notify.clone();
         let runtime = self.runtime.clone();
@@ -2106,13 +2107,18 @@ impl HealManager {
                     &active_heals,
                     &heal_queue,
                     &retrying_heals,
+                    &completed_heals,
                     Some((&admin_start_shutdown, &cancel)),
                 )
                 .await;
                 match result {
-                    Ok(restored) => {
-                        if restored > 0 {
+                    Ok(outcome) => {
+                        if outcome.restored > 0 {
                             notify.notify_one();
+                        }
+                        if outcome.deferred > 0 {
+                            backoff = backoff.saturating_mul(2).min(ROOT_RECOVERY_RETRY_MAX_BACKOFF);
+                            continue;
                         }
                         counter!("rustfs_heal_root_recovery_retry_total", "result" => "recovered").increment(1);
                         info!(
@@ -2122,7 +2128,7 @@ impl HealManager {
                             subsystem = LOG_SUBSYSTEM_MANAGER,
                             state = "root_recovery_recovered",
                             attempts,
-                            restored,
+                            restored = outcome.restored,
                             "Root heal restart recovery succeeded after retry"
                         );
                         break;

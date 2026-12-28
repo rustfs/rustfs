@@ -1573,6 +1573,10 @@ pub struct ReplicationPool<S: ReplicationStorage> {
 
     // Replication resyncer for handling bucket resync operations
     resyncer: Arc<ReplicationResyncer>,
+    pending_resync_buckets: std::sync::Mutex<Vec<String>>,
+    resync_routine_active: std::sync::atomic::AtomicBool,
+    resync_wake: tokio::sync::Notify,
+    local_resync_load_gate: Mutex<()>,
 }
 
 impl<S: ReplicationStorage> Drop for ReplicationPool<S> {
@@ -1594,6 +1598,16 @@ impl<S: ReplicationStorage> std::fmt::Debug for ReplicationPool<S> {
 impl<S: ReplicationStorage> ReplicationPool<S> {
     /// Creates a new replication pool with specified options
     pub fn new(opts: ReplicationPoolOpts, stats: Arc<ReplicationStats>, storage: Arc<S>) -> BoxFuture<'static, Arc<Self>> {
+        let parent_cancel = crate::runtime::global::current_ctx().background_cancel_token();
+        Self::new_with_cancel(opts, stats, storage, parent_cancel)
+    }
+
+    pub(crate) fn new_with_cancel(
+        opts: ReplicationPoolOpts,
+        stats: Arc<ReplicationStats>,
+        storage: Arc<S>,
+        parent_cancel: Option<CancellationToken>,
+    ) -> BoxFuture<'static, Arc<Self>> {
         Box::pin(async move {
             let worker_counts = initial_worker_counts(&opts);
             let max_workers = opts.max_workers.unwrap_or(WORKER_MAX_LIMIT);
@@ -1639,8 +1653,12 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                 mrf_worker_size: AtomicI32::new(0),
                 upload_lanes,
                 task_handles: Mutex::new(Vec::new()),
-                shutdown_token: CancellationToken::new(),
+                shutdown_token: parent_cancel.map_or_else(CancellationToken::new, |token| token.child_token()),
                 resyncer: Arc::new(ReplicationResyncer::new().await),
+                pending_resync_buckets: std::sync::Mutex::new(Vec::new()),
+                resync_routine_active: std::sync::atomic::AtomicBool::new(false),
+                resync_wake: tokio::sync::Notify::new(),
+                local_resync_load_gate: Mutex::new(()),
             });
 
             // Initialize workers
@@ -2495,12 +2513,34 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
         buckets: Vec<String>,
     ) -> BoxFuture<'static, Result<(), EcstoreError>> {
         Box::pin(async move {
-            // Load bucket metadata system in background
-            let pool_clone = self;
-
-            tokio::spawn(async move {
-                pool_clone.start_resync_routine(buckets, cancellation_token).await;
-            });
+            if buckets.is_empty() {
+                return Ok(());
+            }
+            let mut added = false;
+            {
+                let mut queued = self
+                    .pending_resync_buckets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for bucket in buckets {
+                    if !queued.contains(&bucket) {
+                        queued.push(bucket);
+                        added = true;
+                    }
+                }
+            }
+            if self
+                .resync_routine_active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let pool_clone = self;
+                tokio::spawn(async move {
+                    pool_clone.start_resync_routine(cancellation_token).await;
+                });
+            } else if added {
+                self.resync_wake.notify_one();
+            }
 
             Ok(())
         })
@@ -2781,13 +2821,18 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
         })
     }
 
-    /// Start the resync routine that runs in a loop
-    fn start_resync_routine(
-        self: Arc<Self>,
-        buckets: Vec<String>,
-        cancellation_token: CancellationToken,
-    ) -> BoxFuture<'static, ()> {
+    /// Start the resync routine that runs in a loop, coalescing split/late
+    /// `init_resync` batches onto one per-pool worker so same-node batches never
+    /// self-contend on `"replication/resync/load-resync.lock"`.
+    fn start_resync_routine(self: Arc<Self>, cancellation_token: CancellationToken) -> BoxFuture<'static, ()> {
         Box::pin(async move {
+            struct ActiveGuard<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for ActiveGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+
             // Retry-poll sleep upper bound: `RUSTFS_REPL_RESYNC_POLL_MAX_MS`
             // (default 60000ms, clamped to >=10ms), read once when this routine
             // starts. The anti-busy-spin floor is min(1s, max) so the default
@@ -2796,37 +2841,85 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
             let max_sleep = super::replication_timing::resync_poll_max_sleep();
             let max_sleep_ms = u64::try_from(max_sleep.as_millis()).unwrap_or(u64::MAX).max(1);
             let floor_sleep = Duration::from_secs(1).min(max_sleep);
-            let mut pending_buckets = buckets;
-            // Run the replication resync in a loop
+            let mut pending_buckets: Vec<String> = Vec::new();
+            let shutdown = self.shutdown_token.clone();
+
             loop {
-                let self_clone = self.clone();
-                let ctx = cancellation_token.clone();
-                tokio::select! {
-                    _ = cancellation_token.cancelled() => {
-                        return;
-                    }
-                    result = self_clone.load_resync_buckets(&pending_buckets, ctx) => {
-                        match result {
-                            Ok(remaining) if remaining.is_empty() => return,
-                            Ok(remaining) => pending_buckets = remaining,
-                            Err(_) => {}
+                let active_guard = ActiveGuard(&self.resync_routine_active);
+                loop {
+                    {
+                        let mut queued = self
+                            .pending_resync_buckets
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        for bucket in queued.drain(..) {
+                            if !pending_buckets.contains(&bucket) {
+                                pending_buckets.push(bucket);
+                            }
                         }
                     }
+                    if pending_buckets.is_empty() {
+                        break;
+                    }
+
+                    let self_clone = self.clone();
+                    let ctx = cancellation_token.clone();
+                    tokio::select! {
+                        biased;
+                        _ = cancellation_token.cancelled() => return,
+                        _ = shutdown.cancelled() => return,
+                        result = self_clone.load_resync_buckets(&pending_buckets, ctx) => {
+                            if let Ok(remaining) = result {
+                                pending_buckets = remaining;
+                                if pending_buckets.is_empty() {
+                                    let has_more_queued = !self
+                                        .pending_resync_buckets
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .is_empty();
+                                    if has_more_queued {
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // Generate a random duration between 0 and `max_sleep` (default 1 minute)
+                    use rand::RngExt;
+                    let duration_millis = rand::rng().random_range(0..max_sleep_ms);
+                    let mut duration = Duration::from_millis(duration_millis);
+
+                    // Make sure to sleep at least `floor_sleep` to avoid high CPU ticks
+                    if duration < floor_sleep {
+                        duration = floor_sleep;
+                    }
+
+                    tokio::select! {
+                        biased;
+                        _ = cancellation_token.cancelled() => return,
+                        _ = shutdown.cancelled() => return,
+                        _ = self.resync_wake.notified() => {}
+                        _ = tokio::time::sleep(duration) => {}
+                    }
                 }
+                drop(active_guard);
 
-                // Generate a random duration between 0 and `max_sleep` (default 1 minute)
-                use rand::RngExt;
-                let duration_millis = rand::rng().random_range(0..max_sleep_ms);
-                let mut duration = Duration::from_millis(duration_millis);
-
-                // Make sure to sleep at least `floor_sleep` to avoid high CPU ticks
-                if duration < floor_sleep {
-                    duration = floor_sleep;
-                }
-
-                tokio::select! {
-                    _ = cancellation_token.cancelled() => return,
-                    _ = tokio::time::sleep(duration) => {}
+                // Double-check after clearing `resync_routine_active` so a batch
+                // enqueued right as the inner loop exited is never stranded.
+                let still_queued = !self
+                    .pending_resync_buckets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty();
+                if !still_queued
+                    || self
+                        .resync_routine_active
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                {
+                    return;
                 }
             }
         })
@@ -2842,6 +2935,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
         let span = tracing::info_span!("load_resync", bucket_count = buckets.len());
         Box::pin(
             async move {
+                let _local_gate = self.local_resync_load_gate.lock().await;
                 let load_resync_lock = match self
                     .storage
                     .new_ns_lock(ReplicationMetadataStore::rustfs_meta_bucket(), "replication/resync/load-resync.lock")
@@ -5475,6 +5569,10 @@ mod tests {
             task_handles: Mutex::new(Vec::new()),
             shutdown_token: CancellationToken::new(),
             resyncer: Arc::new(ReplicationResyncer::new().await),
+            pending_resync_buckets: std::sync::Mutex::new(Vec::new()),
+            resync_routine_active: std::sync::atomic::AtomicBool::new(false),
+            resync_wake: tokio::sync::Notify::new(),
+            local_resync_load_gate: Mutex::new(()),
         })
     }
 
@@ -8352,6 +8450,7 @@ mod tests {
         inner: Arc<LoadResyncNodeStore>,
         remaining_lock_failures: AtomicUsize,
         remaining_read_failures: StdMutex<HashMap<String, usize>>,
+        only_resync_metadata: bool,
     }
 
     #[async_trait::async_trait]
@@ -8372,6 +8471,9 @@ mod tests {
             h: Self::HeaderMap,
             opts: &Self::ObjectOptions,
         ) -> Result<Self::GetObjectReader, Self::Error> {
+            if self.only_resync_metadata && !object.ends_with("/.replication/resync.bin") {
+                return Err(EcstoreError::FileNotFound);
+            }
             {
                 let mut failures = self
                     .remaining_read_failures
@@ -8616,6 +8718,7 @@ mod tests {
             inner: Arc::new(LoadResyncNodeStore::new("node-retry", shared.clone())),
             remaining_lock_failures: AtomicUsize::new(1),
             remaining_read_failures: StdMutex::new(HashMap::from([("transient-bucket".to_string(), 1)])),
+            only_resync_metadata: true,
         });
         let pool = ReplicationPool::new(ReplicationPoolOpts::default(), Arc::new(ReplicationStats::new()), store).await;
 
@@ -8679,6 +8782,7 @@ mod tests {
             inner: Arc::new(LoadResyncNodeStore::new("node-force-del", shared.clone())),
             remaining_lock_failures: AtomicUsize::new(0),
             remaining_read_failures: StdMutex::new(HashMap::from([("force-delete.bin".to_string(), 2)])),
+            only_resync_metadata: false,
         });
 
         let scheduled = Arc::new(StdMutex::new(Vec::<DeletedObjectReplicationInfo>::new()));
@@ -8715,6 +8819,7 @@ mod tests {
             inner: Arc::new(LoadResyncNodeStore::new("node-lock-timeout", shared.clone())),
             remaining_lock_failures: AtomicUsize::new(0),
             remaining_read_failures: StdMutex::new(HashMap::new()),
+            only_resync_metadata: true,
         });
         let pool = ReplicationPool::new(ReplicationPoolOpts::default(), Arc::new(ReplicationStats::new()), timeout_store).await;
         // Corrupt the on-disk resync payload and verify permanent CorruptedFormat is skipped (not retried endlessly).
@@ -8727,6 +8832,72 @@ mod tests {
         assert!(
             remaining.is_empty(),
             "permanently corrupt bucket resync metadata must not stay in retry_buckets"
+        );
+    }
+
+    #[tokio::test]
+    async fn split_init_resync_batches_coalesce_without_self_contention_and_respect_ctx_shutdown() {
+        let shared = empty_resync_shared_state();
+        *shared.data.lock().expect("data lock") = load_resync_test_metadata();
+        shared.delay_first_read.store(true, Ordering::SeqCst);
+        shared.hold_first_read.store(true, Ordering::SeqCst);
+        let store = Arc::new(TransientFaultReplicationStore {
+            inner: Arc::new(LoadResyncNodeStore::new("node-split-batches", shared.clone())),
+            remaining_lock_failures: AtomicUsize::new(0),
+            remaining_read_failures: StdMutex::new(HashMap::new()),
+            only_resync_metadata: true,
+        });
+
+        let instance_ctx = crate::runtime::instance::InstanceContext::new();
+        let instance_shutdown = CancellationToken::new();
+        instance_ctx.bind_background_cancel_token(instance_shutdown.clone());
+
+        let pool = ReplicationPool::new_with_cancel(
+            ReplicationPoolOpts::default(),
+            Arc::new(ReplicationStats::new()),
+            store,
+            instance_ctx.background_cancel_token(),
+        )
+        .await;
+
+        // Fire batch 1 and hold it while holding `"replication/resync/load-resync.lock"`,
+        // then fire batch 2 on the SAME node: batch 2 must coalesce onto the running worker
+        // instead of hitting `AlreadyLocked` and permanently dropping its bucket (`@overtrue` P1 #6).
+        let cancel = CancellationToken::new();
+        pool.clone()
+            .init_resync_internal(cancel.clone(), vec!["split-batch-bucket-1".to_string()])
+            .await
+            .expect("batch 1 init_resync");
+        tokio::time::timeout(Duration::from_secs(2), shared.first_read_started.notified())
+            .await
+            .expect("batch 1 should enter load_resync_buckets while holding load-resync.lock");
+
+        pool.clone()
+            .init_resync_internal(cancel, vec!["split-batch-bucket-2".to_string()])
+            .await
+            .expect("batch 2 init_resync while batch 1 holds load-resync.lock");
+        shared.allow_first_read.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let map = pool.resyncer.status_map.read().await;
+                if map.contains_key("split-batch-bucket-1") && map.contains_key("split-batch-bucket-2") {
+                    break;
+                }
+                drop(map);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both split init_resync batches must recover without self-contention drop");
+
+        // Cancelling `InstanceContext::background_cancel_token()` cancels `pool.shutdown_token`
+        // even while `pool` `Arc` remains alive (`A1-10990-03`).
+        assert!(!pool.shutdown_token.is_cancelled());
+        instance_shutdown.cancel();
+        assert!(
+            pool.shutdown_token.is_cancelled(),
+            "ReplicationPool::shutdown_token must link to InstanceContext::background_cancel_token"
         );
     }
 

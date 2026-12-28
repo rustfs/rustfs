@@ -1745,6 +1745,7 @@ struct LockAcquireQuorumFailure {
     kind: LockAcquireFailureKind,
     quorum_impossible: bool,
     attempt_timed_out: bool,
+    had_voter_contention: bool,
     dispatched_vote_rpcs: u32,
 }
 
@@ -2221,19 +2222,13 @@ impl DistributedLock {
                 let lower_err = failure.error.to_ascii_lowercase();
                 if failure.attempt_timed_out || lower_err.contains(REMOTE_LOCK_RPC_TIMED_OUT_PREFIX) {
                     Err(LockError::timeout(resource.to_string(), effective_rpc_timeout))
-                } else if failure.quorum_impossible
-                    || lower_err.contains(REMOTE_LOCK_RPC_FAILED_PREFIX)
-                    || matches!(
-                        failure.kind,
-                        LockAcquireFailureKind::UnrecoverableQuorum | LockAcquireFailureKind::NonRetryable
-                    )
-                {
+                } else if failure.had_voter_contention && !failure.quorum_impossible {
+                    Err(LockError::already_locked(resource.to_string(), "active-leader"))
+                } else {
                     Err(LockError::QuorumNotReached {
                         required: required_quorum,
                         achieved: failure.achieved,
                     })
-                } else {
-                    Err(LockError::already_locked(resource.to_string(), "active-leader"))
                 }
             }
         }
@@ -3564,6 +3559,7 @@ impl DistributedLock {
                     kind: LockAcquireFailureKind::UnrecoverableQuorum,
                     quorum_impossible: true,
                     attempt_timed_out: false,
+                    had_voter_contention: false,
                     dispatched_vote_rpcs,
                 }));
             }
@@ -3699,6 +3695,7 @@ impl DistributedLock {
                         kind: failure_kind,
                         quorum_impossible: matches!(failure_kind, LockAcquireFailureKind::UnrecoverableQuorum),
                         attempt_timed_out: false,
+                        had_voter_contention: false,
                         dispatched_vote_rpcs,
                     }));
                 }
@@ -3892,6 +3889,7 @@ impl DistributedLock {
                 kind: LockAcquireFailureKind::UnrecoverableQuorum,
                 quorum_impossible: true,
                 attempt_timed_out: false,
+                had_voter_contention: false,
                 dispatched_vote_rpcs,
             }));
         }
@@ -4030,6 +4028,7 @@ impl DistributedLock {
             kind,
             quorum_impossible: matches!(kind, LockAcquireFailureKind::UnrecoverableQuorum),
             attempt_timed_out: true,
+            had_voter_contention: false,
             dispatched_vote_rpcs: 0,
         }
     }
@@ -4205,6 +4204,7 @@ impl DistributedLock {
                                     },
                                     quorum_impossible: false,
                                     attempt_timed_out: false,
+                                    had_voter_contention: true,
                                     dispatched_vote_rpcs,
                                 }));
                             }
@@ -4270,6 +4270,7 @@ impl DistributedLock {
                     kind: last_hard_failure_kind.unwrap_or(LockAcquireFailureKind::UnrecoverableQuorum),
                     quorum_impossible: true,
                     attempt_timed_out: false,
+                    had_voter_contention,
                     dispatched_vote_rpcs,
                 }));
             }
@@ -4287,6 +4288,7 @@ impl DistributedLock {
                         kind: LockAcquireFailureKind::RetryableContention,
                         quorum_impossible: false,
                         attempt_timed_out: false,
+                        had_voter_contention: false,
                         dispatched_vote_rpcs,
                     }));
                 }
@@ -4354,6 +4356,7 @@ impl DistributedLock {
             kind: LockAcquireFailureKind::RetryableContention,
             quorum_impossible: false,
             attempt_timed_out: false,
+            had_voter_contention,
             dispatched_vote_rpcs,
         }))
     }
@@ -8852,5 +8855,82 @@ mod tests {
         );
 
         let _ = local.release(&holder_lock_id).await;
+    }
+
+    #[tokio::test]
+    async fn try_lock_guard_leader_quiet_returns_already_locked_only_on_real_voter_contention() {
+        #[derive(Debug)]
+        struct NonContentionFailClient;
+
+        #[async_trait::async_trait]
+        impl LockClient for NonContentionFailClient {
+            async fn acquire_lock(&self, _req: &LockRequest) -> crate::Result<LockResponse> {
+                Ok(LockResponse::failure("storage quorum temporarily unavailable", Duration::ZERO))
+            }
+            async fn release(&self, _lock_id: &LockId) -> crate::Result<bool> {
+                Ok(true)
+            }
+            async fn refresh(&self, _lock_id: &LockId) -> crate::Result<bool> {
+                Ok(true)
+            }
+            async fn force_release(&self, _lock_id: &LockId) -> crate::Result<bool> {
+                Ok(true)
+            }
+            async fn check_status(&self, _lock_id: &LockId) -> crate::Result<Option<crate::types::LockInfo>> {
+                Ok(None)
+            }
+            async fn get_stats(&self) -> crate::Result<crate::types::LockStats> {
+                Ok(crate::types::LockStats::default())
+            }
+            async fn close(&self) -> crate::Result<()> {
+                Ok(())
+            }
+            async fn is_online(&self) -> bool {
+                true
+            }
+            async fn is_local(&self) -> bool {
+                false
+            }
+        }
+
+        let key = ObjectKey::new(".rustfs.sys", "replication/resync/load-resync.lock");
+
+        // 1. Non-contention failure (`had_voter_contention == false`) must return `QuorumNotReached`,
+        // NEVER `AlreadyLocked` (`@overtrue` P1 #7).
+        let non_contention_lock = DistributedLock::new(
+            "resync-leader-ns".to_string(),
+            vec![Arc::new(NonContentionFailClient), Arc::new(NonContentionFailClient)],
+            2,
+        );
+        let err = non_contention_lock
+            .try_lock_guard_leader_quiet(key.clone(), "node-a", Duration::from_millis(200), Duration::from_secs(30))
+            .await
+            .expect_err("non-contention voter failure must fail");
+        assert!(
+            matches!(err, LockError::QuorumNotReached { .. }),
+            "expected QuorumNotReached when had_voter_contention is false, got {err:?}"
+        );
+
+        // 2. Definitive active-holder contention (`had_voter_contention == true`, quorum healthy)
+        // returns `LockError::AlreadyLocked` immediately.
+        let manager = Arc::new(crate::GlobalLockManager::Enabled(Arc::new(crate::FastObjectLockManager::new())));
+        let local = Arc::new(crate::client::local::LocalClient::with_manager(manager));
+        let holder_req = LockRequest::new(key.clone(), LockType::Exclusive, "leader-node")
+            .with_acquire_timeout(Duration::from_secs(1))
+            .with_ttl(Duration::from_secs(30));
+        let holder_resp = local.acquire_lock(&holder_req).await.expect("holder acquire");
+        assert!(holder_resp.success);
+        let holder_id = holder_resp.lock_info.expect("holder info").id;
+
+        let contended_lock = DistributedLock::new("resync-leader-ns".to_string(), vec![local.clone()], 1);
+        let contended_err = contended_lock
+            .try_lock_guard_leader_quiet(key, "follower-node", Duration::from_millis(500), Duration::from_secs(30))
+            .await
+            .expect_err("active holder must reject follower probe");
+        assert!(
+            matches!(contended_err, LockError::AlreadyLocked { .. }),
+            "expected AlreadyLocked on real active-holder contention, got {contended_err:?}"
+        );
+        let _ = local.release(&holder_id).await;
     }
 }

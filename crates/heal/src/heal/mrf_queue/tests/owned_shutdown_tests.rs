@@ -1081,13 +1081,25 @@ async fn owned_mrf_empty_replay_still_fences_deferred_cas_without_live_duplicati
     }
     assert!(!initial_deferred.is_empty());
 
-    // Remove on-disk committed MRF checkpoint directories while fenced so the next
-    // replay sees an EMPTY replay source (`source == None`), and push one live best-effort
-    // intent while keeping `fault_armed == true` across at least one failed fencing retry!
+    // Remove actual on-disk committed MRF checkpoint artifacts across all slots
+    // and legacy mirrors while fenced so the next replay truly exercises `source == None`,
+    // and push one live best-effort intent while keeping `fault_armed == true` across
+    // at least one failed fencing retry!
     for disk_path in &env.disk_paths {
-        let mrf_dir = disk_path.join(".rustfs.sys/heal-mrf-checkpoint");
-        if mrf_dir.exists() {
-            let _ = std::fs::remove_dir_all(&mrf_dir);
+        let meta_dir = disk_path.join(RUSTFS_META_BUCKET);
+        for rel in [
+            ".heal-mrf-commit.0.bin",
+            ".heal-mrf-commit.1.bin",
+            ".heal-mrf-snapshot.0.bin",
+            ".heal-mrf-snapshot.1.bin",
+            ".heal-mrf-lifecycle.0.bin",
+            ".heal-mrf-lifecycle.1.bin",
+            ".heal-mrf-history.0.bin",
+            ".heal-mrf-history.1.bin",
+            MRF_SCOPED_JOURNAL_PATH,
+            MRF_JOURNAL_PATH,
+        ] {
+            let _ = std::fs::remove_file(meta_dir.join(rel));
         }
     }
     incoming
@@ -1133,6 +1145,192 @@ async fn owned_mrf_empty_replay_still_fences_deferred_cas_without_live_duplicati
         assert!(
             !matches!(outcome, EcstoreConditionalFileUpdate::Updated),
             "empty replay recovery must still write a fencing manifest on disk, got {outcome:?}"
+        );
+    }
+
+    stop.cancel();
+    tokio::time::timeout(StdDuration::from_secs(10), consumer)
+        .await
+        .expect("consumer stops cleanly")
+        .expect("consumer joins cleanly");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn owned_mrf_cleanable_slot0_replay_fences_deferred_slot1_cas_across_failed_flush() {
+    use crate::heal::storage_api::owner::EcstoreConditionalFileUpdate;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const BUCKET: &str = "mrf-slot0-fences-slot1";
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .prefix("mrf_slot0_fences_slot1")
+        .build()
+        .await;
+    env.make_bucket(BUCKET, false).await;
+    let storage = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
+    let incarnation = storage
+        .mrf_bucket_incarnation_id(BUCKET)
+        .await
+        .expect("read bucket incarnation")
+        .expect("persisted bucket incarnation");
+
+    // Seed Slot 0 at sequence=1 with a durable responsibility so the consumer starts at Slot 0 (seq=1)
+    // and its first guarded action targets inactive Slot 1 (`expected = None -> seq = 2`).
+    let mut seed_runtime = empty_runtime(8);
+    let mut prior = intent(BUCKET, "slot0-guarded-obj", 0);
+    prior.kind = MrfKind::PartialWrite;
+    prior.version_id = None;
+    prior.scope = Some(MrfScope {
+        pool_index: 0,
+        set_index: 0,
+    });
+    seed_runtime
+        .admit_partial_write(prior, Some(incarnation))
+        .expect("seed durable responsibility");
+    assert!(seed_runtime.flush().await, "persist Slot-0 seq=1 MRF checkpoint");
+    for item in seed_runtime.partial_writes.intents() {
+        rustfs_common::mrf_channel::release_mrf_intent(item);
+    }
+    drop(seed_runtime);
+
+    let recorder = StartupRetryMetricsRecorder::default();
+    let consumer_recorder = recorder.clone();
+    let fault_armed = Arc::new(AtomicBool::new(false));
+    let (deferred_tx, mut deferred_rx) = mpsc::unbounded_channel();
+    let consumer_fault = snapshot::PublicationFault::DeferWhen(Arc::clone(&fault_armed), deferred_tx);
+
+    let manager = Arc::new(HealManager::new_without_root_recovery_for_test(storage, None));
+    let (_incoming, receiver) = mpsc::channel(16);
+    let (_durable, durable_receiver) = mpsc::channel(16);
+    let (lifecycle, lifecycle_receiver) = mpsc::channel(16);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let consumer_stop = stop.clone();
+    let consumer = tokio::spawn(async move {
+        let mut inner = Box::pin(snapshot::TEST_PUBLICATION_FAULT.scope(
+            consumer_fault,
+            run_mrf_consumer_with_stop(manager, receiver, durable_receiver, lifecycle_receiver, Some(consumer_stop)),
+        ));
+        futures::future::poll_fn(|cx| metrics::with_local_recorder(&consumer_recorder, || inner.as_mut().poll(cx))).await;
+    });
+
+    let (responsibility_id, expected_revision, initial_owner) = tokio::time::timeout(StdDuration::from_secs(10), async {
+        loop {
+            if let Ok(snapshot) = query_active_responsibilities(&lifecycle).await
+                && let Some(row) = snapshot.responsibilities.first()
+            {
+                let (get_tx, get_rx) = tokio::sync::oneshot::channel();
+                lifecycle
+                    .send(MrfLifecycleCommand::Get {
+                        id: row.responsibility_id,
+                        response: get_tx,
+                        _permit: crate::heal::mrf_queue::management::read_permit().expect("read permit"),
+                    })
+                    .await
+                    .expect("send Get");
+                if let Ok(obs) = get_rx.await.expect("Get reply")
+                    && let Some(revision) = obs.revision
+                {
+                    return (row.responsibility_id, revision, snapshot.checkpoint_owner.expect("initial owner"));
+                }
+            }
+            tokio::time::sleep(StdDuration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("initial responsibility readable");
+
+    // Defer O1's guarded CAS targeting Slot 1 (`expected = None -> (O1, seq = 2)`).
+    fault_armed.store(true, Ordering::Release);
+    let (act_tx, act_rx) = tokio::sync::oneshot::channel();
+    lifecycle
+        .send(MrfLifecycleCommand::GuardedAction {
+            request: Box::new(MrfManagementActionRequest {
+                responsibility_id,
+                request_id: Uuid::new_v4(),
+                expected_revision,
+                actor: "operator".into(),
+                action: MrfManagementAction::Recheck {
+                    expected_bucket_incarnation_id: incarnation,
+                },
+            }),
+            response: act_tx,
+            _permit: crate::heal::mrf_queue::management::read_permit().expect("read permit"),
+        })
+        .await
+        .expect("send GuardedAction");
+    assert!(matches!(
+        tokio::time::timeout(StdDuration::from_secs(10), act_rx)
+            .await
+            .expect("GuardedAction responds")
+            .expect("GuardedAction reply"),
+        Err(MrfLifecycleControlError::Persistence)
+    ));
+    let mut deferred_slot1_cases = Vec::new();
+    while let Ok(cas) = deferred_rx.try_recv() {
+        deferred_slot1_cases.push(cas);
+    }
+    assert!(!deferred_slot1_cases.is_empty());
+
+    // Replace Slot 0 on disk with a CLEANABLE empty committed snapshot at sequence = 1
+    // (`authoritative = []`, no lifecycle/history companions) while Slot 1 remains absent (`None`),
+    // AND let one fencing flush fail (`fault_armed == true`) before disarming!
+    let empty_owner = Uuid::new_v4();
+    let disks = journal_disks().await;
+    for disk_path in &env.disk_paths {
+        let meta_dir = disk_path.join(RUSTFS_META_BUCKET);
+        for rel in [
+            ".heal-mrf-commit.0.bin",
+            ".heal-mrf-commit.1.bin",
+            ".heal-mrf-snapshot.0.bin",
+            ".heal-mrf-snapshot.1.bin",
+            ".heal-mrf-lifecycle.0.bin",
+            ".heal-mrf-lifecycle.1.bin",
+            ".heal-mrf-history.0.bin",
+            ".heal-mrf-history.1.bin",
+        ] {
+            let _ = std::fs::remove_file(meta_dir.join(rel));
+        }
+    }
+    snapshot::publish_committed_snapshot(&disks, empty_owner, 1, &[], 1024 * 1024)
+        .await
+        .expect("install cleanable empty Slot-0 snapshot at seq=1");
+
+    // Let at least one fencing retry fail while `fault_armed == true`: Slot 0 MUST NOT be deleted!
+    tokio::time::timeout(StdDuration::from_secs(10), async {
+        while recorder.retry_failed.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(StdDuration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("first fencing flush fails while fault_armed == true");
+    for disk_path in &env.disk_paths {
+        assert!(
+            disk_path.join(RUSTFS_META_BUCKET).join(".heal-mrf-commit.0.bin").exists(),
+            "cleanable Slot-0 snapshot must never be deleted before flush_fencing_checkpoint commits"
+        );
+    }
+    while deferred_rx.try_recv().is_ok() {}
+
+    // Disarm fault -> recovery must write rotated fencing manifest into Slot 1 (seq >= 2)!
+    fault_armed.store(false, Ordering::Release);
+    let recovered_owner = tokio::time::timeout(StdDuration::from_secs(10), async {
+        loop {
+            if let Ok(snapshot) = query_active_responsibilities(&lifecycle).await {
+                return snapshot.checkpoint_owner.expect("rotated fencing owner");
+            }
+            tokio::time::sleep(StdDuration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("recovery commits fencing manifest into Slot 1");
+    assert_ne!(recovered_owner, initial_owner);
+
+    // Delayed Slot-1 CAS (`expected = None -> (O1, seq = 2)`) MUST now be rejected!
+    for cas in deferred_slot1_cases {
+        let outcome = cas.complete().await;
+        assert!(
+            !matches!(outcome, EcstoreConditionalFileUpdate::Updated),
+            "deferred Slot-1 CAS must be fenced on disk by Slot-1 fencing commit, got {outcome:?}"
         );
     }
 
