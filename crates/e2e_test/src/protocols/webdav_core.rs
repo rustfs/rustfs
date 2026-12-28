@@ -35,7 +35,7 @@ use crate::common::rustfs_binary_path_with_features;
 use crate::common::{
     AdminTransport, admin_add_canned_policy_via, admin_attach_user_policy_via, admin_create_user_via, signed_s3_request,
 };
-use crate::common::{FAST_DATA_USAGE_SCANNER_ENV, admin_request};
+use crate::common::{FAST_DATA_USAGE_SCANNER_ENV, admin_request, build_test_s3_config};
 use crate::protocols::test_env::{DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY, ProtocolTestEnvironment};
 use anyhow::Result;
 use http::Method;
@@ -106,6 +106,72 @@ async fn admin_attach_policy_to_user(base_url: &str, policy_name: &str, username
     )
     .await
     .map_err(|e| anyhow::anyhow!(e))
+}
+
+async fn check_unsupported_copy(client: &Client, base_url: &str, s3_url: &str) -> Result<()> {
+    let s3 = aws_sdk_s3::Client::from_conf(build_test_s3_config(s3_url, DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY, None, "webdav"));
+    let bucket = "dav-test";
+    s3.create_bucket().bucket(bucket).send().await?;
+    let objects = [("dst", "old"), ("folder/x", "x"), ("src", "new"), ("z/y", "y")];
+    for (key, value) in objects {
+        s3.put_object()
+            .bucket(bucket)
+            .key(key)
+            .metadata("label", key)
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(value.as_bytes()))
+            .send()
+            .await?;
+    }
+
+    let url = format!("{base_url}/{bucket}");
+    let options = client
+        .request(Method::OPTIONS, format!("{url}/src"))
+        .header("Authorization", basic_auth_header())
+        .send()
+        .await?
+        .error_for_status()?;
+    let allow = options.headers()["allow"]
+        .to_str()?
+        .split(',')
+        .map(str::trim)
+        .collect::<Vec<_>>();
+    assert!(allow.contains(&"MOVE"));
+    assert!(!allow.contains(&"COPY"));
+
+    for (source, destination, overwrite) in [
+        ("src", "dst", None),
+        ("src", "dst", Some("T")),
+        ("src", "dst", Some("F")),
+        ("folder/", "z/", Some("T")),
+        ("folder/", "fresh/", Some("T")),
+    ] {
+        let mut request = client
+            .request(Method::from_bytes(b"COPY")?, format!("{url}/{source}"))
+            .header("Authorization", basic_auth_header())
+            .header("Destination", format!("/{bucket}/{destination}"));
+        if let Some(value) = overwrite {
+            request = request.header("Overwrite", value);
+        }
+        let response = request.send().await?;
+        assert_eq!(
+            response.status(),
+            http::StatusCode::NOT_IMPLEMENTED,
+            "COPY {source} to {destination}, overwrite={overwrite:?}"
+        );
+    }
+
+    let listed = s3.list_objects_v2().bucket(bucket).send().await?;
+    assert_eq!(
+        listed.contents().len(),
+        objects.len(),
+        "COPY must not create directory markers or extra objects"
+    );
+    for (key, value) in objects {
+        let object = s3.get_object().bucket(bucket).key(key).send().await?;
+        assert_eq!(object.metadata().and_then(|m| m.get("label")).map(String::as_str), Some(key));
+        assert_eq!(object.body.collect().await?.into_bytes(), value, "{key}");
+    }
+    Ok(())
 }
 
 async fn check_move_overwrite(client: &Client, s3_url: &str) -> Result<()> {
@@ -194,6 +260,8 @@ pub async fn test_webdav_core_operations() -> Result<()> {
         let client = create_client();
         let auth_header = basic_auth_header();
         let base_url = format!("http://{}", WEBDAV_ADDRESS);
+
+        check_unsupported_copy(&client, &base_url, &admin_base_url).await?;
 
         // Test PROPFIND at root (list buckets)
         info!("Testing WebDAV: PROPFIND at root (list buckets)");

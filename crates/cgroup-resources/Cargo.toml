@@ -22,6 +22,9 @@ rust-version.workspace = true
 homepage.workspace = true
 description = "Cgroup-aware container resource detection and live cgroup v2 sampling for RustFS"
 
+[features]
+fuzzing = []
+
 [dependencies]
 sysinfo = { workspace = true, features = ["system"] }
 tracing.workspace = true

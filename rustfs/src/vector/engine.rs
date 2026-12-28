@@ -27,9 +27,9 @@ pub(crate) use super::lance::{
     LanceNumericProofCache as VectorEngineCache, LanceOperationContext as VectorOperationContext, ListVectorsMemoryBudget,
     ListVectorsPagePermit, ManagedManifestObjects as ManagedVectorObjects, ManagedObjectIoSnapshot as VectorIoSnapshot,
     ManifestIoLimits as VectorIoLimits, ManifestPrepareRequest as VectorPrepareRequest, MeteredVectorBatch, ProjectedVector,
-    SearchConfiguration, VectorIndexManifestSpec as VectorIndexSpec, VectorIndexMode, VectorProjection, VectorRecord,
-    decode_initialization_payload, encode_initialization_payload, estimate_decoded_vector_bytes, plan_initial_manifest,
-    validate_record_keys,
+    SearchConfiguration, TextQueryPermit, VectorIndexManifestSpec as VectorIndexSpec, VectorIndexMode, VectorProjection,
+    VectorRecord, decode_initialization_payload, encode_initialization_payload, estimate_decoded_vector_bytes,
+    plan_initial_manifest, validate_record_keys,
 };
 #[cfg(test)]
 pub(crate) use super::lance::{LIST_VECTORS_DEFAULT_MEMORY_BUDGET_BYTES, LIST_VECTORS_MAX_DECODED_BYTES};
@@ -43,6 +43,7 @@ pub(crate) struct QueryExecutionObservation {
     pub index_used: bool,
     pub fallback_reason: crate::table_catalog::VectorQueryFallbackReason,
     pub rows_read: u64,
+    pub text: crate::table_catalog::VectorTextQueryStats,
 }
 
 /// Opaque snapshot-scoped row locator used by pagination and metadata hydration.
@@ -101,6 +102,7 @@ pub(crate) trait VectorSnapshotOps: Send + Sync {
         fields: &[(&str, &str)],
         top_k: NonZeroUsize,
         filter: Option<ValidatedFilter>,
+        text_permit: Option<TextQueryPermit>,
     ) -> Result<(Vec<QueryMatch>, QueryExecutionObservation), VectorDatasetError>;
 
     async fn hydrate_rows(
@@ -287,14 +289,21 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
         fields: &[(&str, &str)],
         top_k: NonZeroUsize,
         filter: Option<ValidatedFilter>,
+        text_permit: Option<TextQueryPermit>,
     ) -> Result<(Vec<QueryMatch>, QueryExecutionObservation), VectorDatasetError> {
-        use crate::table_catalog::{VectorIndexKind, VectorQueryFallbackReason, VectorQueryIndexState, VectorQueryMode};
+        use crate::table_catalog::{
+            VectorIndexKind, VectorQueryFallbackReason, VectorQueryIndexState, VectorQueryMode, VectorTextQueryStats,
+        };
 
+        // Finish sizing the text reservation before starting potentially expensive
+        // vector work. A saturated hybrid request must not run either search.
+        let text_search = if fields.is_empty() {
+            None
+        } else {
+            Some(self.inner.prepare_text_search(fields, top_k, filter.clone(), text_permit)?)
+        };
         let (vector_matches, vector_obs) = if let Some(query) = query {
-            let (rows, obs) = self
-                .inner
-                .query_matches_with_observation(query, top_k, filter.clone())
-                .await?;
+            let (rows, obs) = self.inner.query_matches_with_observation(query, top_k, filter).await?;
             (rows, Some(obs))
         } else {
             (Vec::new(), None)
@@ -309,7 +318,7 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
                 fused: None,
             })
             .collect();
-        if fields.is_empty() {
+        let Some(text_search) = text_search else {
             let obs = vector_obs.map_or(
                 QueryExecutionObservation {
                     mode: VectorQueryMode::ExactScan,
@@ -319,6 +328,7 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
                     index_used: false,
                     fallback_reason: VectorQueryFallbackReason::None,
                     rows_read: 0,
+                    text: VectorTextQueryStats::default(),
                 },
                 |obs| QueryExecutionObservation {
                     mode: if obs.index_used {
@@ -332,11 +342,17 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
                     index_used: obs.index_used,
                     fallback_reason: obs.fallback_reason,
                     rows_read: obs.rows_read,
+                    text: VectorTextQueryStats::default(),
                 },
             );
             return Ok((vectors, obs));
-        }
-        let (text_matches, text_rows_read) = self.inner.text_matches_with_observation(fields, top_k, filter).await?;
+        };
+        let (text_matches, text_obs) = text_search.await?;
+        let text = VectorTextQueryStats {
+            text_rows_scanned: text_obs.text_rows_scanned,
+            indexed_fragments: text_obs.indexed_fragments,
+            scanned_fragments: text_obs.scanned_fragments,
+        };
         let texts = text_matches.into_iter().map(|row| QueryMatch {
             key: row.key,
             locator: EngineRowLocator::from_raw(row.row_id),
@@ -345,16 +361,22 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
             fused: None,
         });
         let Some(vector_obs) = vector_obs else {
+            let index_used = text.indexed_fragments > 0;
             return Ok((
                 texts.collect(),
                 QueryExecutionObservation {
                     mode: VectorQueryMode::FullText,
-                    index_state: VectorQueryIndexState::QueryUsedIndex,
+                    index_state: if index_used {
+                        VectorQueryIndexState::QueryUsedIndex
+                    } else {
+                        VectorQueryIndexState::NotEligible
+                    },
                     ann_index_kind: Some(VectorIndexKind::FullText),
-                    index_built: true,
-                    index_used: true,
+                    index_built: index_used,
+                    index_used,
                     fallback_reason: VectorQueryFallbackReason::None,
-                    rows_read: text_rows_read,
+                    rows_read: text_obs.rows_read,
+                    text,
                 },
             ));
         };
@@ -400,7 +422,8 @@ impl<B: TableCatalogObjectBackend> VectorSnapshotOps for VectorSnapshot<B> {
                 index_built: vector_obs.index_built,
                 index_used: vector_obs.index_used,
                 fallback_reason: vector_obs.fallback_reason,
-                rows_read: vector_obs.rows_read.saturating_add(text_rows_read),
+                rows_read: vector_obs.rows_read.saturating_add(text_obs.rows_read),
+                text,
             },
         ))
     }

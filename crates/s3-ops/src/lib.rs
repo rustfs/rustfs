@@ -94,6 +94,17 @@ pub enum S3Operation {
     DeleteBucketNotificationConfiguration,
     DeleteBucketLogging,
     GetPart,
+    CreateSession,
+    ListDirectoryBuckets,
+    RenameObject,
+    PutBucketInventoryConfiguration,
+    GetBucketInventoryConfiguration,
+    ListBucketInventoryConfigurations,
+    DeleteBucketInventoryConfiguration,
+    PutBucketMetricsConfiguration,
+    GetBucketMetricsConfiguration,
+    ListBucketMetricsConfigurations,
+    DeleteBucketMetricsConfiguration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,7 +148,7 @@ impl EventMapping {
 }
 
 impl S3Operation {
-    pub const ALL: [Self; 77] = [
+    pub const ALL: [Self; 88] = [
         Self::AbortMultipartUpload,
         Self::CompleteMultipartUpload,
         Self::CopyObject,
@@ -215,6 +226,17 @@ impl S3Operation {
         Self::DeleteBucketNotificationConfiguration,
         Self::DeleteBucketLogging,
         Self::GetPart,
+        Self::CreateSession,
+        Self::ListDirectoryBuckets,
+        Self::RenameObject,
+        Self::PutBucketInventoryConfiguration,
+        Self::GetBucketInventoryConfiguration,
+        Self::ListBucketInventoryConfigurations,
+        Self::DeleteBucketInventoryConfiguration,
+        Self::PutBucketMetricsConfiguration,
+        Self::GetBucketMetricsConfiguration,
+        Self::ListBucketMetricsConfigurations,
+        Self::DeleteBucketMetricsConfiguration,
     ];
 
     #[inline]
@@ -301,6 +323,17 @@ impl S3Operation {
             Self::UploadPart => "s3:UploadPart",
             Self::UploadPartCopy => "s3:UploadPartCopy",
             Self::GetPart => "s3:GetPart",
+            Self::CreateSession => "s3express:CreateSession",
+            Self::ListDirectoryBuckets => "s3express:ListAllMyDirectoryBuckets",
+            Self::RenameObject => "s3express:RenameObject",
+            Self::PutBucketInventoryConfiguration => "s3:PutInventoryConfiguration",
+            Self::GetBucketInventoryConfiguration => "s3:GetInventoryConfiguration",
+            Self::ListBucketInventoryConfigurations => "s3:ListInventoryConfiguration",
+            Self::DeleteBucketInventoryConfiguration => "s3:DeleteInventoryConfiguration",
+            Self::PutBucketMetricsConfiguration => "s3:PutMetricsConfiguration",
+            Self::GetBucketMetricsConfiguration => "s3:GetMetricsConfiguration",
+            Self::ListBucketMetricsConfigurations => "s3:ListMetricsConfiguration",
+            Self::DeleteBucketMetricsConfiguration => "s3:DeleteMetricsConfiguration",
         }
     }
 
@@ -382,7 +415,18 @@ impl S3Operation {
             | Self::PutBucketWebsite
             | Self::PutObjectLockConfiguration
             | Self::PutPublicAccessBlock
-            | Self::UploadPartCopy => EventMapping::None,
+            | Self::UploadPartCopy
+            | Self::CreateSession
+            | Self::ListDirectoryBuckets
+            | Self::RenameObject
+            | Self::PutBucketInventoryConfiguration
+            | Self::GetBucketInventoryConfiguration
+            | Self::ListBucketInventoryConfigurations
+            | Self::DeleteBucketInventoryConfiguration
+            | Self::PutBucketMetricsConfiguration
+            | Self::GetBucketMetricsConfiguration
+            | Self::ListBucketMetricsConfigurations
+            | Self::DeleteBucketMetricsConfiguration => EventMapping::None,
             Self::UploadPart => EventMapping::Single(EventName::MultipartUploadPartUploaded),
         }
     }

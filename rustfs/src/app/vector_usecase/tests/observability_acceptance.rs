@@ -10,7 +10,8 @@ use crate::table_catalog::{
     METRIC_VECTOR_MAINTENANCE_MEMORY_PEAK_BYTES, METRIC_VECTOR_MAINTENANCE_MEMORY_REJECTIONS_TOTAL,
     METRIC_VECTOR_MAINTENANCE_QUEUE_EVENTS_TOTAL, METRIC_VECTOR_MAINTENANCE_RETRIES_TOTAL, METRIC_VECTOR_MAINTENANCE_TASKS_TOTAL,
     METRIC_VECTOR_QUERIES_TOTAL, METRIC_VECTOR_QUERY_BYTES_READ_TOTAL, METRIC_VECTOR_QUERY_FALLBACKS_TOTAL,
-    METRIC_VECTOR_QUERY_ROWS_READ_TOTAL, VectorIndexBuildEligibility, VectorIndexKind, VectorMaintenanceExecutionContext,
+    METRIC_VECTOR_QUERY_ROWS_READ_TOTAL, METRIC_VECTOR_QUERY_TEXT_FRAGMENTS_TOTAL, METRIC_VECTOR_QUERY_TEXT_ROWS_SCANNED_TOTAL,
+    METRIC_VECTOR_QUERY_TEXT_TOTAL, VectorIndexBuildEligibility, VectorIndexKind, VectorMaintenanceExecutionContext,
     VectorMaintenanceFailureCode, VectorMaintenanceInputV1, VectorMaintenanceJobState, VectorMaintenanceKind,
     VectorMaintenanceOrigin, VectorMaintenancePreparationAction, VectorMaintenanceResourceV1, VectorMaintenanceRuntimeConfig,
     VectorMaintenanceScheduler, VectorMaintenanceSemanticSpec, VectorMaintenanceSourceKind, VectorMaintenanceSourceV1,
@@ -149,7 +150,7 @@ async fn maintenance_execution_env(
 #[test]
 #[serial_test::serial]
 fn vector_query_modes_index_states_and_maintenance_lifecycle_emit_exact_telemetry() {
-    run_large_stack_test("vector-observability-query-and-maintenance-lifecycle", || async {
+    let run = || async {
         let recorder = DebuggingRecorder::new();
         let snapshotter = MetricsAccumulator::new(recorder.snapshotter());
         let _guard = metrics::set_default_local_recorder(&recorder);
@@ -980,11 +981,26 @@ fn vector_query_modes_index_states_and_maintenance_lifecycle_emit_exact_telemetr
         let q_ft = diagnostics.snapshot().queries.last().cloned().unwrap();
         assert_eq!(q_ft.mode, VectorQueryMode::FullText);
         assert_eq!(q_ft.outcome, VectorQueryOutcome::Success);
-        assert_eq!(q_ft.index_state, VectorQueryIndexState::QueryUsedIndex);
+        assert_eq!(q_ft.index_state, VectorQueryIndexState::NotEligible);
         assert_eq!(q_ft.ann_index_kind, Some(VectorIndexKind::FullText));
-        assert!(q_ft.index_built && q_ft.index_used);
+        assert!(!q_ft.index_built && !q_ft.index_used);
         assert_eq!(q_ft.returned_count, 100);
-        assert!(q_ft.rows_read >= 1040, "BM25 stats + candidate scan rows recorded");
+        assert_eq!(q_ft.text.path(), "scan");
+        assert_eq!(q_ft.text.text_rows_scanned, 2 * 1040);
+        assert_eq!(q_ft.rows_read, q_ft.text.text_rows_scanned);
+        let scan_labels = &[("mode", "full_text"), ("text_path", "scan")];
+        assert_eq!(
+            counter_value(&snapshotter, METRIC_VECTOR_QUERY_TEXT_ROWS_SCANNED_TOTAL, scan_labels),
+            q_ft.text.text_rows_scanned
+        );
+        assert_eq!(
+            counter_value(
+                &snapshotter,
+                METRIC_VECTOR_QUERY_TEXT_FRAGMENTS_TOTAL,
+                &[("mode", "full_text"), ("text_path", "scan"), ("source", "scanned")],
+            ),
+            q_ft.text.scanned_fragments
+        );
         assert!(q_ft.bytes_read > 0);
 
         // Pagination continuation query.
@@ -1008,6 +1024,8 @@ fn vector_query_modes_index_states_and_maintenance_lifecycle_emit_exact_telemetr
         let q_page = diagnostics.snapshot().queries.last().cloned().unwrap();
         assert_eq!(q_page.mode, VectorQueryMode::Pagination);
         assert_eq!(q_page.outcome, VectorQueryOutcome::Success);
+        assert_eq!(q_page.text, Default::default());
+        assert_eq!(counter_value(&snapshotter, METRIC_VECTOR_QUERY_TEXT_TOTAL, scan_labels), 1);
         assert_eq!(
             q_page.rows_read, 0,
             "pagination resume without returnMetadata deserializes .session candidates without reading dataset rows"
@@ -1036,7 +1054,8 @@ fn vector_query_modes_index_states_and_maintenance_lifecycle_emit_exact_telemetr
         assert_eq!(q_hybrid_hit.index_state, VectorQueryIndexState::QueryUsedIndex);
         assert!(q_hybrid_hit.index_built && q_hybrid_hit.index_used);
         assert_eq!(q_hybrid_hit.fallback_reason, VectorQueryFallbackReason::None);
-        assert!(q_hybrid_hit.rows_read > 1040);
+        assert_eq!(q_hybrid_hit.text, q_ft.text);
+        assert!(q_hybrid_hit.rows_read > q_hybrid_hit.text.text_rows_scanned);
 
         // Hybrid query falling back on vector leg (subnormal queryVector)!
         fixture
@@ -1056,6 +1075,12 @@ fn vector_query_modes_index_states_and_maintenance_lifecycle_emit_exact_telemetr
         assert_eq!(q_hybrid_fb.mode, VectorQueryMode::Hybrid);
         assert_eq!(q_hybrid_fb.index_state, VectorQueryIndexState::BuildCompletedUnused);
         assert_eq!(q_hybrid_fb.fallback_reason, VectorQueryFallbackReason::QueryNumericIneligible);
+        assert_eq!(q_hybrid_fb.text, q_ft.text);
+        assert_eq!(q_hybrid_fb.rows_read, 1040 + q_hybrid_fb.text.text_rows_scanned);
+        assert_eq!(
+            counter_value(&snapshotter, METRIC_VECTOR_QUERY_TEXT_TOTAL, &[("mode", "hybrid"), ("text_path", "scan")]),
+            2
+        );
         assert_eq!(
             counter_value(
                 &snapshotter,
@@ -1112,6 +1137,9 @@ fn vector_query_modes_index_states_and_maintenance_lifecycle_emit_exact_telemetr
             )
             .is_empty()
         );
+    };
+    temp_env::with_var(rustfs_config::ENV_S3VECTORS_INVERTED_INDEX_WRITE, Some("false"), || {
+        run_large_stack_test("vector-observability-query-and-maintenance-lifecycle", run)
     });
 }
 
@@ -1829,6 +1857,8 @@ fn vector_metrics_cardinality_stays_constant_and_never_leaks_sensitive_values() 
         // Verify every label key on every rustfs_vector_* metric belongs strictly to the closed enum schema.
         let allowed_label_keys: BTreeSet<&str> = BTreeSet::from([
             "mode",
+            "text_path",
+            "source",
             "outcome",
             "index_state",
             "index_used",

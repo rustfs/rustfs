@@ -116,8 +116,12 @@ impl Served for dto::DeleteBucketPolicy {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            let bucket = request.input().bucket.as_str();
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), bucket).await? {
+                return super::s3_express::execute_delete_bucket_policy(context.as_deref(), &target).await;
+            }
             DefaultBucketUsecase::with_context(context)
-                .execute_delete_bucket_policy(envelope, request.input().bucket.as_str())
+                .execute_delete_bucket_policy(envelope, bucket)
                 .await?;
             Ok(Resp::new(dto::DeleteBucketPolicyOutput::default()))
         })
@@ -141,6 +145,9 @@ impl Served for dto::PutBucketPolicy {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             let input = request.into_input();
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+                return super::s3_express::execute_put_bucket_policy(context.as_deref(), &target, &input.policy).await;
+            }
             DefaultBucketUsecase::with_context(context)
                 .execute_put_bucket_policy(envelope, input.bucket.as_str(), &input.policy)
                 .await?;
@@ -165,8 +172,12 @@ impl Served for dto::GetBucketPolicy {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            let input = request.into_input();
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+                return super::s3_express::execute_get_bucket_policy(context.as_deref(), &target).await;
+            }
             let output = DefaultBucketUsecase::with_context(context)
-                .execute_get_bucket_policy(request.into_input())
+                .execute_get_bucket_policy(input)
                 .await?;
             Ok(Resp::new(output))
         })

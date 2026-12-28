@@ -51,12 +51,14 @@ mod object_write;
 #[cfg(test)]
 mod post_archive_diagnostic_tests;
 mod post_object;
+mod s3_express;
 
 #[cfg(test)]
 pub(crate) mod test_support;
 
 pub(super) use self::access::{require_sigv2_content_md5, verified_signature};
 pub(crate) use self::error::handler_error;
+use crate::app::express_usecase::{DirectoryTarget, ExpressUsecase, express_err_to_s3_error};
 use crate::app::{Answered, RequestEnvelope};
 use crate::runtime_sources::{AppContext, ServerContextSlot};
 use futures::future::BoxFuture;
@@ -66,6 +68,18 @@ use rustfs_s3_ops::S3Operation;
 use rustfs_s3_types::S3Result;
 use std::future::Future;
 use std::sync::Arc;
+
+fn resolve_directory_target<'a>(
+    context: Option<&'a AppContext>,
+    bucket: &'a str,
+) -> BoxFuture<'a, S3Result<Option<DirectoryTarget>>> {
+    Box::pin(async move {
+        ExpressUsecase::resolve_directory_target(context, bucket)
+            .await
+            .transpose()
+            .map_err(express_err_to_s3_error)
+    })
+}
 
 /// The backend every gateway operation is served by: the server whose use cases answer.
 pub(crate) struct GatewayBackend {
@@ -84,12 +98,43 @@ impl GatewayBackend {
         Box::pin(async move {
             // The standard deadline class also includes streaming writes. Bound only work
             // that can be cancelled before it starts a mutation or consumes an upload.
-            let (request, envelope, authorized) = before_dispatch(async move {
+            let (request, app_context, envelope, authorized) = before_dispatch(async move {
                 let mut envelope = access::admit(&self.server_ctx, request.context())
                     .await
                     .map_err(handler_error)?;
-                let authorized = O::authorize(&mut envelope, &request).await;
-                Ok((request, envelope, authorized))
+                let app_context = self.server_ctx.app_context();
+                let dir_target = match request.context().bucket().map(|b| b.as_str()) {
+                    Some(bucket) => resolve_directory_target(app_context.as_deref(), bucket)
+                        .await
+                        .map_err(handler_error)?,
+                    None => None,
+                };
+                let authorized = if let Some(ref target) = dir_target {
+                    Box::pin(s3_express::authorize_directory_operation(
+                        app_context.as_deref(),
+                        &mut envelope,
+                        target,
+                        O::NAME,
+                        request.context().key().map(|k| k.as_str()),
+                        request.context().express_endpoint(),
+                    ))
+                    .await
+                } else if request.context().express_endpoint().is_some()
+                    && !matches!(O::NAME, "CreateBucket" | "ListDirectoryBuckets")
+                {
+                    let b = request.context().bucket().map(|b| b.as_str()).unwrap_or("");
+                    if rustfs_s3express::naming::has_reserved_directory_suffix(b) {
+                        Err(rustfs_s3_types::s3_error!(NoSuchBucket, "The specified directory bucket does not exist"))
+                    } else {
+                        Err(rustfs_s3_types::s3_error!(
+                            InvalidRequest,
+                            "General-purpose buckets and operations cannot be served over an S3 Express One Zone endpoint"
+                        ))
+                    }
+                } else {
+                    O::authorize(&mut envelope, &request).await
+                };
+                Ok((request, app_context, envelope, authorized))
             })
             .await?;
             let deferred = request.sse().deferred_refusal().map(|refusal| refusal.error().clone());
@@ -99,7 +144,6 @@ impl GatewayBackend {
                 record_s3_op(O::METRIC);
                 // An engine-bound bucket never reaches a use case of the object layer it does not serve.
                 let admitted = bucket_engine::admit(O::NAME, request.context().bucket().map(|bucket| bucket.as_str()));
-                let app_context = self.server_ctx.app_context();
                 async move {
                     admitted?;
                     let execution = O::execute(app_context, envelope, request);
@@ -238,6 +282,7 @@ pub(crate) static OPERATIONS: OperationTable = &[
     object_write::ROWS,
     object_commit::ROWS,
     object_misc::ROWS,
+    s3_express::ROWS,
 ];
 
 /// The rows of `table`.
@@ -300,6 +345,20 @@ mod tests {
             known.iter().any(|operation| !serves(OPERATIONS, operation)),
             "the probe needs an unserved operation"
         );
+    }
+
+    #[test]
+    fn directory_lookup_failure_and_absence_have_distinct_wire_errors() {
+        use rustfs_gateway_types::ErrorCode;
+        use rustfs_s3express::ExpressError;
+
+        let unavailable = ExpressError::ServiceUnavailable("Directory topology unavailable".into());
+        let missing = ExpressError::NoSuchBucket("logs--use1-az1--x-s3".into());
+        assert_eq!(
+            handler_error(express_err_to_s3_error(unavailable)).code(),
+            &ErrorCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(handler_error(express_err_to_s3_error(missing)).code(), &ErrorCode::NO_SUCH_BUCKET);
     }
 
     #[tokio::test(start_paused = true)]
@@ -478,6 +537,7 @@ mod tests {
         let encoded = rustfs_gateway::dto::HeadBucket::encode(
             rustfs_gateway::dto::HeadBucketOutput {
                 bucket_region: "eu-west-1".to_owned(),
+                ..Default::default()
             },
             &view,
             200,

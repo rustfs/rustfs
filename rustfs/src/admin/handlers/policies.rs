@@ -265,6 +265,8 @@ impl Operation for AddCannedPolicy {
             );
             S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
         })?;
+        let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+        let revocation = crate::app::express_usecase::revoke_express_iam_policy_cluster_wide(revocation_context.as_deref()).await;
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "policy".to_string(),
@@ -289,6 +291,7 @@ impl Operation for AddCannedPolicy {
                 "admin policy state"
             );
         }
+        revocation?;
 
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
@@ -388,6 +391,8 @@ impl Operation for RemoveCannedPolicy {
             );
             S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
         })?;
+        let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+        let revocation = crate::app::express_usecase::revoke_express_iam_policy_cluster_wide(revocation_context.as_deref()).await;
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "policy".to_string(),
@@ -409,6 +414,7 @@ impl Operation for RemoveCannedPolicy {
                 "admin policy state"
             );
         }
+        revocation?;
 
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
@@ -549,6 +555,22 @@ impl Operation for SetPolicyForUserOrGroup {
                 );
                 S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
             })?;
+        let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+        let revocation = if !query.is_group {
+            crate::app::express_usecase::revoke_express_principal_cluster_wide(
+                revocation_context.as_deref(),
+                [query.user_or_group.as_str()],
+            )
+            .await
+        } else if let Ok(desc) = iam_store.get_group_description(&query.user_or_group).await {
+            crate::app::express_usecase::revoke_express_principal_cluster_wide(
+                revocation_context.as_deref(),
+                desc.members.iter().map(String::as_str),
+            )
+            .await
+        } else {
+            crate::app::express_usecase::revoke_express_iam_policy_cluster_wide(revocation_context.as_deref()).await
+        };
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "policy-mapping".to_string(),
@@ -578,6 +600,7 @@ impl Operation for SetPolicyForUserOrGroup {
                 "admin policy state"
             );
         }
+        revocation?;
 
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
@@ -1045,6 +1068,22 @@ pub(crate) fn handle_builtin_policy_association(
                 );
                 S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
             })?;
+        let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+        let revocation = if !is_group {
+            crate::app::express_usecase::revoke_express_principal_cluster_wide(
+                revocation_context.as_deref(),
+                [target_name.as_str()],
+            )
+            .await
+        } else if let Ok(desc) = iam_store.get_group_description(&target_name).await {
+            crate::app::express_usecase::revoke_express_principal_cluster_wide(
+                revocation_context.as_deref(),
+                desc.members.iter().map(String::as_str),
+            )
+            .await
+        } else {
+            crate::app::express_usecase::revoke_express_iam_policy_cluster_wide(revocation_context.as_deref()).await
+        };
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "policy-mapping".to_string(),
@@ -1074,6 +1113,7 @@ pub(crate) fn handle_builtin_policy_association(
                 "admin policy state"
             );
         }
+        revocation?;
 
         let policies_attached = if is_attach { changed_policies.clone() } else { Vec::new() };
         let policies_detached = if is_attach { Vec::new() } else { changed_policies };

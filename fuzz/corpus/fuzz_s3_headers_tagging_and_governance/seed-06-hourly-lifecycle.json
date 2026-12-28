@@ -1,0 +1,1 @@
+{"rules":[{"id":"hourly-tmp","status":"Enabled","filter":{"prefix":"tmp/"},"expiration":{"hours":24}}]}

@@ -104,9 +104,8 @@ impl LiveEventFilter {
         if event_mask != 0 && event.event_name.mask() & event_mask == 0 {
             return false;
         }
-        let object_key = urlencoding::decode(&event.s3.object.key)
-            .map(|decoded| decoded.into_owned())
-            .unwrap_or_else(|_| event.s3.object.key.clone());
+        let object_key =
+            rustfs_targets::target::decode_object_name(&event.s3.object.key).unwrap_or_else(|_| event.s3.object.key.clone());
         if let Some(prefix) = prefix
             && !object_key.starts_with(prefix)
         {
