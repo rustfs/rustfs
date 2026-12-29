@@ -1697,7 +1697,22 @@ fn error_details(code: StatusCode, status: &str, reason: &str, message: &str) ->
     )
 }
 
-pub(crate) const UPLOAD_PERMISSION_DENIED: &str = "AdminV5UploadPermissionDenied";
+pub(crate) const PRE_BODY_PERMISSION_DENIED: &str = "AdminV5PermissionDenied";
+
+/// Preserve an authenticated policy denial through the gateway's S3 error writer.
+/// A rejected signature or session must still produce an unauthenticated response.
+pub(crate) fn pre_body_permission_error(error: S3Error) -> S3Error {
+    if error.code() != &S3ErrorCode::AccessDenied {
+        return error;
+    }
+    let mut denied = S3Error::with_message(
+        S3ErrorCode::Custom(PRE_BODY_PERMISSION_DENIED.into()),
+        "The caller does not have permission.",
+    );
+    denied.set_status_code(StatusCode::FORBIDDEN);
+    denied
+}
+
 pub(super) const UPLOAD_STATE_CHANGED: &str = "UploadStateChanged";
 
 fn upload_state_changed_body() -> Bytes {

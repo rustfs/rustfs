@@ -15,8 +15,8 @@
 pub(crate) mod access_key_identity;
 mod auth;
 pub(crate) use auth::{
-    AdminResourceScope, authenticate_envelope_credentials, authorize_admin_envelope_with_context_and_scope,
-    validate_admin_request, validate_admin_request_with_bucket,
+    AdminResourceScope, authenticate_envelope_credentials, authenticate_envelope_credentials_with_context,
+    authorize_authenticated_admin_envelope_with_context_and_scope, validate_admin_request, validate_admin_request_with_bucket,
 };
 pub mod console;
 pub mod handlers;

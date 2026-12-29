@@ -18,8 +18,8 @@ use super::ClaimedHead;
 use crate::admin::handlers::site_replication::reject_site_replicator_on_public_admin;
 use crate::admin::handlers::storage_units::AuthorizedStorageUnitsUpdate;
 use crate::admin::{
-    AdminResourceScope, authenticate_envelope_credentials, authorize_admin_envelope_with_context_and_scope,
-    validate_admin_request, validate_admin_request_with_bucket,
+    AdminResourceScope, authenticate_envelope_credentials, authenticate_envelope_credentials_with_context,
+    authorize_authenticated_admin_envelope_with_context_and_scope, validate_admin_request, validate_admin_request_with_bucket,
 };
 use crate::app::{RequestCredentials, RequestEnvelope, RequestHead};
 use crate::auth::get_session_token;
@@ -437,8 +437,17 @@ pub(super) async fn authorize(
             let Permission::Admin { action, bucket: None } = required else {
                 return Err(s3_error!(AccessDenied));
             };
-            authorize_admin_envelope_with_context_and_scope(&envelope, vec![action], AdminResourceScope::bucket_object("", ""))
-                .await?;
+            let input = envelope.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
+            let (credential, owner) = authenticate_envelope_credentials_with_context(input, &envelope).await?;
+            authorize_authenticated_admin_envelope_with_context_and_scope(
+                &envelope,
+                &credential,
+                owner,
+                vec![action],
+                AdminResourceScope::bucket_object("", ""),
+            )
+            .await
+            .map_err(crate::admin::handlers::admin_v5::pre_body_permission_error)?;
             return Ok(());
         }
         let permit = AuthorizedStorageUnitsUpdate::authorize(&envelope).await?;

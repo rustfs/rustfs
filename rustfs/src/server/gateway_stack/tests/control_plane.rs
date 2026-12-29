@@ -857,7 +857,21 @@ async fn assert_server_license_admin_routes(stack: &GatewayStack, deployment: uu
     assert_eq!(Box::pin(answer_request(stack, query)).await.0, StatusCode::BAD_REQUEST);
     // A caller permitted to import still needs ServerInfo for inspection.
     let read = signed_request(Signed::Header, Method::GET, SERVER_LICENSE, "", TYPED_ADMIN_USER, TYPED_ADMIN_SECRET);
-    assert_eq!(Box::pin(answer_request(stack, read)).await.0, StatusCode::FORBIDDEN);
+    let (status, _, body) = Box::pin(answer_request(stack, read)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"]["status"],
+        "PERMISSION_DENIED"
+    );
+
+    let unsigned = anonymous(Method::GET, SERVER_LICENSE);
+    let (status, _, body) = Box::pin(answer_request(stack, unsigned)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"]["status"],
+        "UNAUTHENTICATED"
+    );
+
     let denied = signed_body_request(
         Method::POST,
         IMPORT_SERVER_LICENSE,
@@ -870,12 +884,17 @@ async fn assert_server_license_admin_routes(stack: &GatewayStack, deployment: uu
     let response = Box::pin(stack.call(denied.map(|_| body))).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(reads.load(Ordering::SeqCst), 0, "unauthorized import read a body");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["status"],
+        "PERMISSION_DENIED"
+    );
 
     for malformed in [
         Bytes::from_static(br#"{"license":"private","url":"private"}"#),
         Bytes::from_static(br#"{"license":"private","license":"private"}"#),
         Bytes::from_static(br#"["private"]"#),
-        Bytes::from(vec![b'a'; crate::license::cluster::MAX_BYTES + 1025]),
+        Bytes::from(vec![b'a'; crate::license::cluster::MAX_BYTES + 1024]),
     ] {
         let (status, headers, body) = Box::pin(answer_request_full(stack, license_import_request(malformed))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -886,6 +905,16 @@ async fn assert_server_license_admin_routes(stack: &GatewayStack, deployment: uu
             "INVALID_ARGUMENT"
         );
     }
+
+    // The gateway enforces the V5 envelope limit before the JSON decoder runs.
+    let oversized = license_import_request(Bytes::from(vec![b'a'; crate::license::cluster::MAX_BYTES + 1025]));
+    let (status, headers, body) = Box::pin(answer_request_full(stack, oversized)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert_eq!(headers[http::header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"]["status"],
+        "RESOURCE_EXHAUSTED"
+    );
 }
 
 async fn assert_typed_admin_permissions_and_etag(stack: &GatewayStack) {

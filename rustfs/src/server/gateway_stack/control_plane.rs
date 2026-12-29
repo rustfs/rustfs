@@ -793,20 +793,7 @@ where
 }
 
 fn upload_handler_error(error: rustfs_s3_types::S3Error) -> HandlerError {
-    let error = if error.code() == &rustfs_s3_types::S3ErrorCode::AccessDenied {
-        // A valid signature reached the upload permission check. Keep it distinct
-        // from the gateway's unauthenticated refusal.
-        HandlerError::new(
-            rustfs_gateway::ErrorCode::custom(
-                crate::admin::handlers::admin_v5::UPLOAD_PERMISSION_DENIED.to_owned(),
-                http::StatusCode::FORBIDDEN,
-            ),
-            "The caller does not have permission.",
-        )
-    } else {
-        handler_error(error)
-    };
-    error.with_partial_body_refusal()
+    handler_error(crate::admin::handlers::admin_v5::pre_body_permission_error(error)).with_partial_body_refusal()
 }
 
 /// The handler's answer as the gateway writes it: its status, its headers except those the
