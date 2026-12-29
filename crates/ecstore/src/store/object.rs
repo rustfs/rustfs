@@ -4910,7 +4910,16 @@ impl ECStore {
         {
             Ok((pinfo, _)) => {
                 if let Some(owner) = capacity_owner {
-                    if self.is_decommission_capacity_target_reserved(owner, pinfo.index).await? {
+                    // A stale owned null record must be replaced in its own pool.
+                    // Normal capacity admission still has to reserve that pool.
+                    if self.is_decommission_capacity_target_reserved(owner, pinfo.index).await?
+                        || (pinfo.index != owner.source_pool_index
+                            && opts
+                                .version_id
+                                .as_deref()
+                                .is_none_or(|id| Uuid::parse_str(id).is_ok_and(|version| version.is_nil()))
+                            && crate::data_movement::decommission_system_record_kind(bucket, object).is_some())
+                    {
                         return Ok(pinfo.index);
                     }
                 } else {

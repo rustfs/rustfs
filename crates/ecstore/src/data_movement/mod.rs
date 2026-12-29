@@ -2094,19 +2094,42 @@ async fn data_movement_target_has_write_quorum(
         .await
 }
 
-fn decommission_system_record_kind(bucket: &str, object: &str) -> Option<&'static str> {
+pub(crate) fn decommission_system_record_kind(bucket: &str, object: &str) -> Option<&'static str> {
     if bucket != crate::disk::RUSTFS_META_BUCKET {
         return None;
     }
     if let Some(kind) = crate::bucket::migration::legacy_iam_migration_record_kind(object) {
         return Some(kind);
     }
+    match object {
+        "config/config.json" => return Some("server configuration"),
+        "config/tier-config.bin" => return Some("tier configuration"),
+        _ => {}
+    }
+    for (prefix, kind) in [
+        ("config/mfa/", "MFA"),
+        ("config/iam/plugin-delegations/", "IAM plugin delegation"),
+    ] {
+        if object
+            .strip_prefix(prefix)
+            .is_some_and(|key| !key.is_empty() && !key.ends_with('/'))
+        {
+            return Some(kind);
+        }
+    }
     let (name, file) = object
         .strip_prefix(crate::disk::BUCKET_META_PREFIX)?
         .strip_prefix('/')?
         .split_once('/')?;
-    (file == crate::bucket::metadata::BUCKET_METADATA_FILE && !crate::store::utils::is_reserved_or_invalid_bucket(name, false))
-        .then_some("bucket metadata")
+    if crate::store::utils::is_reserved_or_invalid_bucket(name, false) {
+        return None;
+    }
+    match file {
+        crate::bucket::metadata::BUCKET_METADATA_FILE => Some("bucket metadata"),
+        crate::bucket::metadata::BUCKET_INCARNATION_FILE => Some("bucket incarnation"),
+        ".replication/resync.bin" => Some("replication resync"),
+        _ => None,
+    }
 }
 
 /// A concurrent legacy import could create the same system record on two
@@ -2129,21 +2152,133 @@ fn check_decommission_system_record(
 
     // Proof on the source or a partial marker on the target cannot authorize
     // replacement. Leave genuine target ownership and upload takeover intact.
-    if source.mod_time.zip(target.mod_time).is_some_and(|(src, dst)| src > dst)
-        && [source, target]
-            .into_iter()
-            .all(|info| is_unversioned_data_movement_object(info) && !info.delete_marker)
-        && !is_owned_data_movement_target(target)
-        && !is_data_movement_upload_takeover_target(source, target, data_movement_part_checksum_writer_enabled())
+    if ![source, target]
+        .into_iter()
+        .all(|info| is_unversioned_data_movement_object(info) && !info.delete_marker)
+    {
+        return Ok(());
+    }
+    let can_replace =
+        is_owned_data_movement_target(target) && source.mod_time.zip(target.mod_time).is_some_and(|(src, dst)| src > dst);
+    let different_incarnation = record == "bucket incarnation" && (source.etag.is_none() || source.etag != target.etag);
+    if different_incarnation
+        || !(can_replace
+            || is_superseding_unversioned_data_movement_object(source, target)
+            || matches_data_movement_copy(source, target, data_movement_part_checksum_writer_enabled()))
     {
         let cause = Error::PreconditionFailed;
         return Err(data_movement_context_error(
             format!(
-                "{cause}: {record} conflict between source pool {source_pool} and older target pool {target_pool} \
-                 without migration ownership. Keep both pools attached and collect decommission status and server logs \
+                "{cause}: {record} conflict between source pool {source_pool} and target pool {target_pool}. \
+                 Keep both pools attached and collect decommission status and server logs \
                  for support before retrying. Do not edit system files."
             ),
             cause,
+        ));
+    }
+    Ok(())
+}
+
+fn matches_data_movement_copy(source: &ObjectInfo, target: &ObjectInfo, compare_part_checksums: bool) -> bool {
+    is_equivalent_data_movement_object_identity(source, target, true, compare_part_checksums)
+        || (compare_part_checksums && is_legacy_data_movement_checksum_target(source, target))
+        || is_data_movement_upload_takeover_target(source, target, compare_part_checksums)
+}
+
+/// A capacity plan only selects destinations for new bytes. It cannot hide
+/// existing system records from reads or make a different pool authoritative.
+/// Run under the fixed object fence both before admission and before cleanup.
+async fn inspect_system_record_targets(
+    store: &ECStore,
+    source_pool: usize,
+    bucket: &str,
+    source: &ObjectInfo,
+    owner: Option<DecommissionCapacityOwner>,
+) -> Result<Option<DataMovementCopy>> {
+    let mut existing = None;
+    for idx in 0..store.pools.len() {
+        if idx == source_pool {
+            continue;
+        }
+        let Some(target) = find_data_movement_target_info(store, idx, bucket, source).await? else {
+            continue;
+        };
+        check_decommission_system_record(bucket, source, &target, source_pool, idx)?;
+        // Do not choose between independently published survivors, or
+        // overwrite a delete marker under a live-record proof.
+        // A queued or suspended pool can still answer configuration reads,
+        // but it cannot be the durable destination of this retirement.
+        if existing.is_some()
+            || target.delete_marker
+            || !is_unversioned_data_movement_object(&target)
+            || store.pool_meta.read().await.is_suspended(idx)
+            || store.is_pool_rebalancing(idx).await
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        existing = Some((idx, target));
+    }
+    let Some((idx, target)) = existing else {
+        return Ok(None);
+    };
+    let copy = if matches_data_movement_copy(source, &target, data_movement_part_checksum_writer_enabled()) {
+        DataMovementCopy::Committed
+    } else if is_superseding_unversioned_data_movement_object(source, &target) {
+        DataMovementCopy::Superseded
+    } else {
+        // Only an older migration-owned copy may be replaced in place.
+        // Do not strand an interrupted write on a different pool.
+        if let Some(owner) = owner {
+            store.check_decommission_system_record_capacity(owner, Some(idx)).await?;
+        }
+        return Ok(None);
+    };
+    if !data_movement_target_has_write_quorum(store, idx, bucket, &target).await? {
+        return Err(Error::ErasureWriteQuorum);
+    }
+    if let Some(owner) = owner {
+        let committed_pool = (copy == DataMovementCopy::Committed).then_some(idx);
+        let reserved = store.check_decommission_system_record_capacity(owner, committed_pool).await?;
+        if copy == DataMovementCopy::Committed {
+            if reserved {
+                store
+                    .reconcile_decommission_capacity_for_preexisting_target(owner, idx, source, &target)
+                    .await?;
+            } else if !is_owned_data_movement_target(&target) && !is_owned_data_movement_target(source) {
+                return Err(Error::PreconditionFailed);
+            }
+        }
+    }
+    Ok(Some(copy))
+}
+
+pub(crate) async fn verify_decommission_system_record_cleanup(
+    store: &ECStore,
+    source_pool: usize,
+    bucket: &str,
+    object: &str,
+) -> Result<()> {
+    let probe = ObjectInfo {
+        bucket: bucket.to_owned(),
+        name: object.to_owned(),
+        ..Default::default()
+    };
+    let source = find_data_movement_target_info(store, source_pool, bucket, &probe)
+        .await?
+        .ok_or(Error::ErasureWriteQuorum)?;
+    if source.delete_marker
+        || inspect_system_record_targets(store, source_pool, bucket, &source, None)
+            .await?
+            .is_none()
+    {
+        // All pools answered, but the destination that justified cleanup
+        // disappeared or no longer qualifies. A replay has no memory of that
+        // observation and could republish the obsolete source as a new record.
+        return Err(data_movement_context_error(
+            format!(
+                "System record changed before cleanup of source pool {source_pool}. Keep all pools attached and verify the surviving configuration before restarting decommission."
+            ),
+            Error::PreconditionFailed,
         ));
     }
     Ok(())
@@ -2245,10 +2380,7 @@ fn resolve_data_movement_overwrite_resume_copy(
         return Ok(None);
     };
 
-    if is_equivalent_data_movement_object_identity(source, &target, true, compare_part_checksums)
-        || (compare_part_checksums && is_legacy_data_movement_checksum_target(source, &target))
-        || is_data_movement_upload_takeover_target(source, &target, compare_part_checksums)
-    {
+    if matches_data_movement_copy(source, &target, compare_part_checksums) {
         return Ok(Some((DataMovementCopy::Committed, target)));
     }
 
@@ -2491,6 +2623,14 @@ async fn migrate_object_inner(
             });
             owner.with_mutation_id(mutation_id)
         });
+        if mutation_fence.is_some()
+            && is_unversioned_data_movement_object(&object_info)
+            && !object_info.delete_marker
+            && decommission_system_record_kind(&bucket, &object_info.name).is_some()
+            && let Some(copy) = inspect_system_record_targets(&store, pool_idx, &bucket, &object_info, capacity_owner).await?
+        {
+            return Ok(copy);
+        }
         // Both PUT and multipart rebalance publication must serialize with
         // store-level deletes, even when neither physical set shares the fixed
         // lock domain. Decommission supplies its own read anchor at commit.
@@ -3120,6 +3260,12 @@ mod tests {
         for (key, protected) in [
             ("config/iam/groups/team/members.json", true),
             ("buckets/interop/.metadata.bin", true),
+            ("buckets/interop/.bucket-incarnation", true),
+            ("buckets/interop/.replication/resync.bin", true),
+            ("config/config.json", true),
+            ("config/tier-config.bin", true),
+            ("config/mfa/person/totp.json", true),
+            ("config/iam/plugin-delegations/v1/app/owner.json", true),
             ("config/unrelated.json", false),
         ] {
             let set = pool.get_disks_by_key(key);
@@ -3161,7 +3307,8 @@ mod tests {
                 find_data_movement_target_info(&store, 1, bucket, &source)
                     .await
                     .expect("read quorum")
-                    .is_some()
+                    .is_some(),
+                "{key}"
             );
             if protected {
                 assert_eq!(adjudicate().await, Err(Error::ErasureWriteQuorum), "{key}");
@@ -5722,6 +5869,8 @@ mod tests {
             check_decommission_system_record(bucket, &source, &takeover, 0, 1).expect_err("mismatched takeover");
         }
         for key in [
+            "config/iam/plugin-delegations/",
+            "config/mfa/",
             "config/iam/format.json.old",
             "config/iam/groups/team/members.json.old",
             "config/iam/users/person/other.json",
