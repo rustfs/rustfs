@@ -20,10 +20,7 @@ use std::collections::HashMap;
 use time::OffsetDateTime;
 
 use super::key_name::KeyName;
-use super::{
-    addr::AddrFunc, binary::BinaryFunc, bool_null::BoolFunc, bool_null::key_empty_string_is_absent, date::DateFunc,
-    number::NumberFunc, string::StringFunc,
-};
+use super::{addr::AddrFunc, binary::BinaryFunc, bool_null::BoolFunc, date::DateFunc, number::NumberFunc, string::StringFunc};
 use crate::policy::function::Quantifier;
 
 #[derive(Clone, Deserialize, Debug)]
@@ -56,9 +53,9 @@ pub enum Condition {
     DateLessThanEquals(DateFunc),
     DateGreaterThan(DateFunc),
     DateGreaterThanEquals(DateFunc),
-    /// Wraps any condition with IfExists semantics: if none of the
-    /// referenced keys are present in the request context, the
-    /// condition evaluates to true.
+    /// Wraps any condition with per-key IfExists semantics: each key absent from
+    /// the request context evaluates to true, while every present key is
+    /// evaluated normally by the inner operator.
     IfExists(Box<Condition>),
 }
 
@@ -214,14 +211,6 @@ impl Condition {
         }
     }
 
-    pub fn has_any_key_in(&self, values: &HashMap<String, Vec<String>>) -> bool {
-        self.keys().into_iter().any(|key| {
-            values
-                .get(&key.name())
-                .is_some_and(|present| !key_empty_string_is_absent(key) || present.iter().any(|value| !value.is_empty()))
-        })
-    }
-
     pub fn references_key_name(&self, key_name: &KeyName) -> bool {
         use Condition::*;
         match self {
@@ -255,107 +244,85 @@ impl Condition {
         }
     }
 
-    pub(crate) fn evaluate_for_effect<'a>(
-        &'a self,
+    pub(crate) async fn evaluate_for_effect(
+        &self,
         quantifier: Quantifier,
-        values: &'a HashMap<String, Vec<String>>,
-        resolver: Option<&'a dyn PolicyVariableResolver>,
+        values: &HashMap<String, Vec<String>>,
+        resolver: Option<&dyn PolicyVariableResolver>,
         deny: bool,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
-        Box::pin(async move {
-            use Condition::*;
-            match self {
-                StringLike(s) | ArnLike(s) => s.evaluate_like_for_effect(quantifier, false, deny, values, resolver).await,
-                StringNotLike(s) | ArnNotLike(s) => s.evaluate_like_for_effect(quantifier, true, deny, values, resolver).await,
-                IpAddress(s) => s.evaluate_for_effect(quantifier, false, deny, values),
-                NotIpAddress(s) => s.evaluate_for_effect(quantifier, true, deny, values),
-                IfExists(inner) => {
-                    if !inner.has_any_key_in(values) {
-                        return true;
-                    }
-                    inner.evaluate_for_effect(quantifier, values, resolver, deny).await
-                }
-                _ => self.evaluate_with_resolver(quantifier, values, resolver).await,
+    ) -> bool {
+        use Condition::*;
+
+        let mut if_exists = false;
+        let mut cond = self;
+        while let IfExists(inner) = cond {
+            if_exists = true;
+            cond = inner;
+        }
+
+        match cond {
+            StringEquals(s) => {
+                s.evaluate_with_resolver(quantifier, false, if_exists, false, values, resolver)
+                    .await
             }
-        })
+            StringNotEquals(s) => {
+                s.evaluate_with_resolver(quantifier, false, if_exists, true, values, resolver)
+                    .await
+            }
+            StringEqualsIgnoreCase(s) => {
+                s.evaluate_with_resolver(quantifier, true, if_exists, false, values, resolver)
+                    .await
+            }
+            StringNotEqualsIgnoreCase(s) => {
+                s.evaluate_with_resolver(quantifier, true, if_exists, true, values, resolver)
+                    .await
+            }
+            StringLike(s) | ArnLike(s) => {
+                s.evaluate_like_for_effect(quantifier, if_exists, false, deny, values, resolver)
+                    .await
+            }
+            StringNotLike(s) | ArnNotLike(s) => {
+                s.evaluate_like_for_effect(quantifier, if_exists, true, deny, values, resolver)
+                    .await
+            }
+            ArnEquals(s) => {
+                s.evaluate_with_resolver(quantifier, false, if_exists, false, values, resolver)
+                    .await
+            }
+            ArnNotEquals(s) => {
+                s.evaluate_with_resolver(quantifier, false, if_exists, true, values, resolver)
+                    .await
+            }
+            BinaryEquals(s) => s.evaluate_with_quantifier(quantifier, if_exists, values),
+            IpAddress(s) => s.evaluate_for_effect(quantifier, if_exists, false, deny, values),
+            NotIpAddress(s) => s.evaluate_for_effect(quantifier, if_exists, true, deny, values),
+            Null(s) => s.evaluate_null_with_quantifier(if_exists, values),
+            Bool(s) => s.evaluate_bool_with_quantifier(quantifier, if_exists, values),
+            NumericEquals(s) => s.evaluate_with_quantifier(quantifier, i64::eq, if_exists, false, values),
+            NumericNotEquals(s) => s.evaluate_with_quantifier(quantifier, i64::ne, if_exists, true, values),
+            NumericLessThan(s) => s.evaluate_with_quantifier(quantifier, i64::lt, if_exists, false, values),
+            NumericLessThanEquals(s) => s.evaluate_with_quantifier(quantifier, i64::le, if_exists, false, values),
+            NumericGreaterThan(s) => s.evaluate_with_quantifier(quantifier, i64::gt, if_exists, false, values),
+            NumericGreaterThanIfExists(s) => s.evaluate_with_quantifier(quantifier, i64::gt, true, false, values),
+            NumericGreaterThanEquals(s) => s.evaluate_with_quantifier(quantifier, i64::ge, if_exists, false, values),
+            DateEquals(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::eq, if_exists, false, values),
+            DateNotEquals(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::ne, if_exists, true, values),
+            DateLessThan(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::lt, if_exists, false, values),
+            DateLessThanEquals(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::le, if_exists, false, values),
+            DateGreaterThan(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::gt, if_exists, false, values),
+            DateGreaterThanEquals(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::ge, if_exists, false, values),
+            IfExists(_) => unreachable!("IfExists wrapper already unwrapped above"),
+        }
     }
 
-    pub fn evaluate_with_resolver<'a>(
-        &'a self,
+    #[cfg(test)]
+    pub async fn evaluate_with_resolver(
+        &self,
         quantifier: Quantifier,
-        values: &'a HashMap<String, Vec<String>>,
-        resolver: Option<&'a dyn PolicyVariableResolver>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
-        Box::pin(async move {
-            use Condition::*;
-
-            match self {
-                StringEquals(s) => {
-                    s.evaluate_with_resolver(quantifier, false, false, false, values, resolver)
-                        .await
-                }
-                StringNotEquals(s) => {
-                    s.evaluate_with_resolver(quantifier, false, false, true, values, resolver)
-                        .await
-                }
-                StringEqualsIgnoreCase(s) => {
-                    s.evaluate_with_resolver(quantifier, true, false, false, values, resolver)
-                        .await
-                }
-                StringNotEqualsIgnoreCase(s) => {
-                    s.evaluate_with_resolver(quantifier, true, false, true, values, resolver)
-                        .await
-                }
-                StringLike(s) => {
-                    s.evaluate_with_resolver(quantifier, false, true, false, values, resolver)
-                        .await
-                }
-                StringNotLike(s) => {
-                    s.evaluate_with_resolver(quantifier, false, true, true, values, resolver)
-                        .await
-                }
-                ArnLike(s) => {
-                    s.evaluate_with_resolver(quantifier, false, true, false, values, resolver)
-                        .await
-                }
-                ArnNotLike(s) => {
-                    s.evaluate_with_resolver(quantifier, false, true, true, values, resolver)
-                        .await
-                }
-                ArnEquals(s) => {
-                    s.evaluate_with_resolver(quantifier, false, false, false, values, resolver)
-                        .await
-                }
-                ArnNotEquals(s) => {
-                    s.evaluate_with_resolver(quantifier, false, false, true, values, resolver)
-                        .await
-                }
-                BinaryEquals(s) => s.evaluate_with_quantifier(quantifier, values),
-                IpAddress(s) => s.evaluate_with_quantifier(quantifier, false, values),
-                NotIpAddress(s) => s.evaluate_with_quantifier(quantifier, true, values),
-                Null(s) => s.evaluate_null_with_quantifier(quantifier, values),
-                Bool(s) => s.evaluate_bool_with_quantifier(quantifier, values),
-                NumericEquals(s) => s.evaluate_with_quantifier(quantifier, i64::eq, false, false, values),
-                NumericNotEquals(s) => s.evaluate_with_quantifier(quantifier, i64::ne, false, true, values),
-                NumericLessThan(s) => s.evaluate_with_quantifier(quantifier, i64::lt, false, false, values),
-                NumericLessThanEquals(s) => s.evaluate_with_quantifier(quantifier, i64::le, false, false, values),
-                NumericGreaterThan(s) => s.evaluate_with_quantifier(quantifier, i64::gt, false, false, values),
-                NumericGreaterThanIfExists(s) => s.evaluate_with_quantifier(quantifier, i64::gt, true, false, values),
-                NumericGreaterThanEquals(s) => s.evaluate_with_quantifier(quantifier, i64::ge, false, false, values),
-                DateEquals(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::eq, false, false, values),
-                DateNotEquals(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::ne, false, true, values),
-                DateLessThan(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::lt, false, false, values),
-                DateLessThanEquals(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::le, false, false, values),
-                DateGreaterThan(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::gt, false, false, values),
-                DateGreaterThanEquals(s) => s.evaluate_with_quantifier(quantifier, OffsetDateTime::ge, false, false, values),
-                IfExists(inner) => {
-                    if !inner.has_any_key_in(values) {
-                        return true;
-                    }
-                    return inner.evaluate_with_resolver(quantifier, values, resolver).await;
-                }
-            }
-        })
+        values: &HashMap<String, Vec<String>>,
+        resolver: Option<&dyn PolicyVariableResolver>,
+    ) -> bool {
+        self.evaluate_for_effect(quantifier, values, resolver, false).await
     }
 
     pub fn serialize_map<T: SerializeMap>(&self, se: &mut T) -> Result<(), T::Error> {
@@ -672,6 +639,237 @@ mod tests {
         assert!(
             !user_agent.evaluate(&values).await,
             "empty values for other keys remain present for IfExists and Null"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_if_exists_treats_empty_vec_as_absent() {
+        let cond = Condition::IfExists(Box::new(make_string_condition("StringEquals", "s3:x-amz-acl", "private")));
+        let empty_vec = HashMap::from([("x-amz-acl".to_string(), Vec::new())]);
+        assert!(
+            cond.evaluate_with_resolver(Quantifier::None, &empty_vec, None).await,
+            "IfExists must evaluate to true when the key has an empty Vec"
+        );
+
+        let user_agent = Condition::IfExists(Box::new(make_string_condition("StringEquals", "aws:UserAgent", "curl")));
+        let empty_ua_vec = HashMap::from([("UserAgent".to_string(), Vec::new())]);
+        let empty_ua_str = HashMap::from([("UserAgent".to_string(), vec![String::new()])]);
+        assert!(user_agent.evaluate_with_resolver(Quantifier::None, &empty_ua_vec, None).await);
+        assert!(!user_agent.evaluate_with_resolver(Quantifier::None, &empty_ua_str, None).await);
+    }
+
+    #[tokio::test]
+    async fn test_if_exists_evaluates_each_key_independently_across_operators() {
+        struct IfExistsCase {
+            operator: &'static str,
+            entries: serde_json::Value,
+            matching_ctx: HashMap<String, Vec<String>>,
+            mismatching_ctx: HashMap<String, Vec<String>>,
+        }
+
+        let cases = [
+            IfExistsCase {
+                operator: "StringEqualsIfExists",
+                entries: serde_json::json!({"s3:x-amz-acl": "public-read", "s3:x-amz-storage-class": "GLACIER"}),
+                matching_ctx: HashMap::from([("x-amz-acl".to_string(), vec!["public-read".to_string()])]),
+                mismatching_ctx: HashMap::from([("x-amz-acl".to_string(), vec!["private".to_string()])]),
+            },
+            IfExistsCase {
+                operator: "StringNotEqualsIfExists",
+                entries: serde_json::json!({"s3:x-amz-acl": "public-read", "s3:x-amz-storage-class": "GLACIER"}),
+                matching_ctx: HashMap::from([("x-amz-acl".to_string(), vec!["private".to_string()])]),
+                mismatching_ctx: HashMap::from([("x-amz-acl".to_string(), vec!["public-read".to_string()])]),
+            },
+            IfExistsCase {
+                operator: "StringEqualsIgnoreCaseIfExists",
+                entries: serde_json::json!({"s3:x-amz-acl": "Public-Read", "s3:x-amz-storage-class": "GLACIER"}),
+                matching_ctx: HashMap::from([("x-amz-acl".to_string(), vec!["public-read".to_string()])]),
+                mismatching_ctx: HashMap::from([("x-amz-acl".to_string(), vec!["private".to_string()])]),
+            },
+            IfExistsCase {
+                operator: "StringNotEqualsIgnoreCaseIfExists",
+                entries: serde_json::json!({"s3:x-amz-acl": "Public-Read", "s3:x-amz-storage-class": "GLACIER"}),
+                matching_ctx: HashMap::from([("x-amz-acl".to_string(), vec!["private".to_string()])]),
+                mismatching_ctx: HashMap::from([("x-amz-acl".to_string(), vec!["public-read".to_string()])]),
+            },
+            IfExistsCase {
+                operator: "StringLikeIfExists",
+                entries: serde_json::json!({"s3:prefix": "logs/*", "s3:x-amz-acl": "public-*"}),
+                matching_ctx: HashMap::from([("prefix".to_string(), vec!["logs/2026".to_string()])]),
+                mismatching_ctx: HashMap::from([("prefix".to_string(), vec!["data/2026".to_string()])]),
+            },
+            IfExistsCase {
+                operator: "StringNotLikeIfExists",
+                entries: serde_json::json!({"s3:prefix": "logs/*", "s3:x-amz-acl": "public-*"}),
+                matching_ctx: HashMap::from([("prefix".to_string(), vec!["data/2026".to_string()])]),
+                mismatching_ctx: HashMap::from([("prefix".to_string(), vec!["logs/2026".to_string()])]),
+            },
+            IfExistsCase {
+                operator: "ArnEqualsIfExists",
+                entries: serde_json::json!({
+                    "s3express:AccessPointArn": "arn:aws:s3express:us-east-1:123456789012:accesspoint/ap-1",
+                    "s3vectors:kmsKeyArn": "arn:aws:kms:us-east-1:123456789012:key/k1"
+                }),
+                matching_ctx: HashMap::from([(
+                    "AccessPointArn".to_string(),
+                    vec!["arn:aws:s3express:us-east-1:123456789012:accesspoint/ap-1".to_string()],
+                )]),
+                mismatching_ctx: HashMap::from([(
+                    "AccessPointArn".to_string(),
+                    vec!["arn:aws:s3express:us-east-1:123456789012:accesspoint/ap-2".to_string()],
+                )]),
+            },
+            IfExistsCase {
+                operator: "ArnNotEqualsIfExists",
+                entries: serde_json::json!({
+                    "s3express:AccessPointArn": "arn:aws:s3express:us-east-1:123456789012:accesspoint/ap-1",
+                    "s3vectors:kmsKeyArn": "arn:aws:kms:us-east-1:123456789012:key/k1"
+                }),
+                matching_ctx: HashMap::from([(
+                    "AccessPointArn".to_string(),
+                    vec!["arn:aws:s3express:us-east-1:123456789012:accesspoint/ap-2".to_string()],
+                )]),
+                mismatching_ctx: HashMap::from([(
+                    "AccessPointArn".to_string(),
+                    vec!["arn:aws:s3express:us-east-1:123456789012:accesspoint/ap-1".to_string()],
+                )]),
+            },
+            IfExistsCase {
+                operator: "ArnLikeIfExists",
+                entries: serde_json::json!({
+                    "s3express:AccessPointArn": "arn:aws:s3express:us-east-1:123456789012:accesspoint/ap-*",
+                    "s3vectors:kmsKeyArn": "arn:aws:kms:us-east-1:123456789012:key/*"
+                }),
+                matching_ctx: HashMap::from([(
+                    "AccessPointArn".to_string(),
+                    vec!["arn:aws:s3express:us-east-1:123456789012:accesspoint/ap-1".to_string()],
+                )]),
+                mismatching_ctx: HashMap::from([(
+                    "AccessPointArn".to_string(),
+                    vec!["arn:aws:s3express:us-east-1:123456789012:accesspoint/other-1".to_string()],
+                )]),
+            },
+            IfExistsCase {
+                operator: "ArnNotLikeIfExists",
+                entries: serde_json::json!({
+                    "s3express:AccessPointArn": "arn:aws:s3express:us-east-1:123456789012:accesspoint/ap-*",
+                    "s3vectors:kmsKeyArn": "arn:aws:kms:us-east-1:123456789012:key/*"
+                }),
+                matching_ctx: HashMap::from([(
+                    "AccessPointArn".to_string(),
+                    vec!["arn:aws:s3express:us-east-1:123456789012:accesspoint/other-1".to_string()],
+                )]),
+                mismatching_ctx: HashMap::from([(
+                    "AccessPointArn".to_string(),
+                    vec!["arn:aws:s3express:us-east-1:123456789012:accesspoint/ap-1".to_string()],
+                )]),
+            },
+            IfExistsCase {
+                operator: "BinaryEqualsIfExists",
+                entries: serde_json::json!({"aws:username": "aGVsbG8=", "aws:UserAgent": "d29ybGQ="}),
+                matching_ctx: HashMap::from([("username".to_string(), vec!["aGVsbG8=".to_string()])]),
+                mismatching_ctx: HashMap::from([("username".to_string(), vec!["d29ybGQ=".to_string()])]),
+            },
+            IfExistsCase {
+                operator: "IpAddressIfExists",
+                entries: serde_json::json!({"aws:SourceIp": "203.0.113.0/24", "aws:SourceIp/a": "198.51.100.0/24"}),
+                matching_ctx: HashMap::from([("SourceIp".to_string(), vec!["203.0.113.7".to_string()])]),
+                mismatching_ctx: HashMap::from([("SourceIp".to_string(), vec!["198.51.100.7".to_string()])]),
+            },
+            IfExistsCase {
+                operator: "NotIpAddressIfExists",
+                entries: serde_json::json!({"aws:SourceIp": "203.0.113.0/24", "aws:SourceIp/a": "198.51.100.0/24"}),
+                matching_ctx: HashMap::from([("SourceIp".to_string(), vec!["198.51.100.7".to_string()])]),
+                mismatching_ctx: HashMap::from([("SourceIp".to_string(), vec!["203.0.113.7".to_string()])]),
+            },
+            IfExistsCase {
+                operator: "BoolIfExists",
+                entries: serde_json::json!({"aws:SecureTransport": "true", "aws:MultiFactorAuthPresent": "true"}),
+                matching_ctx: HashMap::from([("SecureTransport".to_string(), vec!["true".to_string()])]),
+                mismatching_ctx: HashMap::from([("SecureTransport".to_string(), vec!["false".to_string()])]),
+            },
+            IfExistsCase {
+                operator: "NumericEqualsIfExists",
+                entries: serde_json::json!({"s3:max-keys": "10", "s3:object-lock-remaining-retention-days": "30"}),
+                matching_ctx: HashMap::from([("max-keys".to_string(), vec!["10".to_string()])]),
+                mismatching_ctx: HashMap::from([("max-keys".to_string(), vec!["11".to_string()])]),
+            },
+            IfExistsCase {
+                operator: "NumericNotEqualsIfExists",
+                entries: serde_json::json!({"s3:max-keys": "10", "s3:object-lock-remaining-retention-days": "30"}),
+                matching_ctx: HashMap::from([("max-keys".to_string(), vec!["11".to_string()])]),
+                mismatching_ctx: HashMap::from([("max-keys".to_string(), vec!["10".to_string()])]),
+            },
+            IfExistsCase {
+                operator: "NumericLessThanIfExists",
+                entries: serde_json::json!({"s3:max-keys": "10", "s3:object-lock-remaining-retention-days": "30"}),
+                matching_ctx: HashMap::from([("max-keys".to_string(), vec!["9".to_string()])]),
+                mismatching_ctx: HashMap::from([("max-keys".to_string(), vec!["10".to_string()])]),
+            },
+            IfExistsCase {
+                operator: "NumericGreaterThanIfExists",
+                entries: serde_json::json!({"s3:max-keys": "10", "s3:object-lock-remaining-retention-days": "30"}),
+                matching_ctx: HashMap::from([("max-keys".to_string(), vec!["11".to_string()])]),
+                mismatching_ctx: HashMap::from([("max-keys".to_string(), vec!["10".to_string()])]),
+            },
+            IfExistsCase {
+                operator: "DateEqualsIfExists",
+                entries: serde_json::json!({"s3:object-lock-retain-until-date": "2030-01-01T00:00:00Z", "aws:CurrentTime": "2030-01-01T00:00:00Z"}),
+                matching_ctx: HashMap::from([("CurrentTime".to_string(), vec!["2030-01-01T00:00:00Z".to_string()])]),
+                mismatching_ctx: HashMap::from([("CurrentTime".to_string(), vec!["2029-01-01T00:00:00Z".to_string()])]),
+            },
+            IfExistsCase {
+                operator: "DateNotEqualsIfExists",
+                entries: serde_json::json!({"s3:object-lock-retain-until-date": "2030-01-01T00:00:00Z", "aws:CurrentTime": "2030-01-01T00:00:00Z"}),
+                matching_ctx: HashMap::from([("CurrentTime".to_string(), vec!["2029-01-01T00:00:00Z".to_string()])]),
+                mismatching_ctx: HashMap::from([("CurrentTime".to_string(), vec!["2030-01-01T00:00:00Z".to_string()])]),
+            },
+            IfExistsCase {
+                operator: "DateLessThanIfExists",
+                entries: serde_json::json!({"s3:object-lock-retain-until-date": "2030-01-01T00:00:00Z", "aws:CurrentTime": "2030-01-01T00:00:00Z"}),
+                matching_ctx: HashMap::from([("CurrentTime".to_string(), vec!["2029-01-01T00:00:00Z".to_string()])]),
+                mismatching_ctx: HashMap::from([("CurrentTime".to_string(), vec!["2030-01-01T00:00:00Z".to_string()])]),
+            },
+            IfExistsCase {
+                operator: "StringEqualsIfExistsIfExists",
+                entries: serde_json::json!({"s3:x-amz-acl": "public-read", "s3:x-amz-storage-class": "GLACIER"}),
+                matching_ctx: HashMap::from([("x-amz-acl".to_string(), vec!["public-read".to_string()])]),
+                mismatching_ctx: HashMap::from([("x-amz-acl".to_string(), vec!["private".to_string()])]),
+            },
+        ];
+
+        for case in &cases {
+            let doc = serde_json::json!({ case.operator: &case.entries });
+            let functions: Functions = serde_json::from_slice(&serde_json::to_vec(&doc).expect("serialize")).expect("parse");
+            assert!(
+                functions.evaluate(&case.matching_ctx).await,
+                "{} must pass when one key matches and the other is absent",
+                case.operator
+            );
+            assert!(
+                !functions.evaluate(&case.mismatching_ctx).await,
+                "{} must fail when the present key does not match even if the other is absent",
+                case.operator
+            );
+        }
+
+        // NullIfExists with {"aws:SourceIp": "false", "aws:UserAgent": "true"}:
+        // SourceIp=[""] is absent (skipped -> true), UserAgent=[""] is present (is_null=false != true -> false).
+        let null_ctx = HashMap::from([
+            ("SourceIp".to_string(), vec![String::new()]),
+            ("UserAgent".to_string(), vec![String::new()]),
+        ]);
+        let null_mismatch: Functions =
+            serde_json::from_slice(br#"{"NullIfExists":{"aws:SourceIp":"false","aws:UserAgent":"true"}}"#).expect("parse");
+        assert!(
+            !null_mismatch.evaluate(&null_ctx).await,
+            "NullIfExists must still evaluate present aws:UserAgent even when aws:SourceIp is absent"
+        );
+        let null_match: Functions =
+            serde_json::from_slice(br#"{"NullIfExists":{"aws:SourceIp":"false","aws:UserAgent":"false"}}"#).expect("parse");
+        assert!(
+            null_match.evaluate(&null_ctx).await,
+            "NullIfExists must skip absent aws:SourceIp and pass when present aws:UserAgent matches"
         );
     }
 }
