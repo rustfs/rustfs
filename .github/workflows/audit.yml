@@ -315,6 +315,22 @@ jobs:
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Exercise real OCI packaging, startup, registry retry and conflicts
         run: python3 scripts/test_release_images.py
+      - name: Verify GNU package updates reject unavailable indexes
+        if: matrix.variant == 'gnu'
+        run: |
+          set -euo pipefail
+          # Replay the download and runtime refresh commands offline in the tested image.
+          checked=0
+          while read -ra args; do
+            result=0
+            output=$(docker run --rm --pull=never --network none --user 0 --entrypoint apt-get \
+              rustfs-acceptance:gnu-amd64 -o Acquire::Retries=0 "${args[@]}" 2>&1) || result=$?
+            printf '%s\n' "$output"
+            test "$result" -eq 100
+            grep -q 'Failed to fetch' <<< "$output"
+            checked=$((checked + 1))
+          done < <(sed -n 's/^RUN apt-get \(update[^&]*\) && .*/\1/p' Dockerfile.glibc)
+          test "$checked" -eq 2
       - name: Exercise amd64 OCI archive scanning
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         env:

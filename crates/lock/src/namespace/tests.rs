@@ -1547,7 +1547,7 @@ async fn test_namespace_lock_distributed_quorum_rollback_retries_release_false()
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_namespace_lock_distributed_even_node_read_write_quorum_split() {
     let manager1 = Arc::new(GlobalLockManager::new());
     let manager2 = Arc::new(GlobalLockManager::new());
@@ -1576,9 +1576,8 @@ async fn test_namespace_lock_distributed_even_node_read_write_quorum_split() {
         .await
         .expect_err("write lock should fail because four-node cluster requires quorum of 3");
 
-    let err_str = err.to_string().to_lowercase();
     assert!(
-        err_str.contains("quorum") || err_str.contains("not reached"),
+        matches!(err, LockError::QuorumNotReached { required: 3, .. }),
         "expected quorum error, got: {err}"
     );
 }
