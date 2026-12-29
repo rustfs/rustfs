@@ -13147,6 +13147,7 @@ impl SetDisks {
                 check_opts.incl_free_versions,
                 true,
                 true,
+                false,
                 self.default_parity_count,
                 crate::set_disk::core::metadata_read::MetadataBatching::for_delete_source(check_opts),
                 crate::set_disk::core::metadata_read::AbsencePolicy::Wait,

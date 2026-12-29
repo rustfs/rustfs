@@ -2723,6 +2723,7 @@ impl SetDisks {
             incl_free_versions,
             false,
             true,
+            false,
             0,
             MetadataBatching::Disabled,
             AbsencePolicy::Wait,
@@ -2757,6 +2758,7 @@ impl SetDisks {
             incl_free_versions,
             true,
             caller_allows_early_stop,
+            false,
             default_parity_count,
             MetadataBatching::Disabled,
             AbsencePolicy::Wait,
@@ -2789,6 +2791,7 @@ impl SetDisks {
             incl_free_versions,
             true,
             caller_allows_early_stop,
+            false,
             default_parity_count,
             MetadataBatching::Get,
             AbsencePolicy::Wait,
@@ -10170,14 +10173,20 @@ mod tests {
                 ("RUSTFS_GET_CODEC_STREAMING_BODY_COMPAT_CONFIRMED", Some("true")),
                 ("RUSTFS_GET_CODEC_STREAMING_HEADER_COMPAT_CONFIRMED", Some("true")),
             ],
-            || assert!(!non_inline_data_read_early_stop_allowed(true, "bucket", "object")),
+            || {
+                assert!(!non_inline_data_read_early_stop_allowed(true, "bucket", "object", false));
+                assert!(
+                    non_inline_data_read_early_stop_allowed(true, "bucket", "object", true),
+                    "a caller sink forces the legacy producer, so metadata early stop is allowed"
+                );
+            },
         );
         temp_env::with_vars(
             [
                 (ENV_RUSTFS_GET_METADATA_TWO_PHASE_READ_PLAN_ENABLE, Some("true")),
                 ("RUSTFS_GET_CODEC_STREAMING_ROLLOUT", Some("off")),
             ],
-            || assert!(non_inline_data_read_early_stop_allowed(true, "bucket", "object")),
+            || assert!(non_inline_data_read_early_stop_allowed(true, "bucket", "object", false)),
         );
     }
 
@@ -12223,6 +12232,7 @@ mod tests {
                             true,
                             false,
                             allow_early_stop,
+                            false,
                             PARITY,
                             MetadataBatching::Disabled,
                             AbsencePolicy::ReturnWhenDecided,
@@ -12291,6 +12301,7 @@ mod tests {
                 true,
                 false,
                 false,
+                false,
                 PARITY,
                 MetadataBatching::Disabled,
                 AbsencePolicy::Wait,
@@ -12337,6 +12348,7 @@ mod tests {
                         true,
                         false,
                         true,
+                        false,
                         PARITY,
                         MetadataBatching::Disabled,
                         AbsencePolicy::Wait,
@@ -12390,6 +12402,7 @@ mod tests {
                         object,
                         "",
                         true,
+                        false,
                         false,
                         false,
                         PARITY,

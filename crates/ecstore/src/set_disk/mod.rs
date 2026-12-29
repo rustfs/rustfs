@@ -2167,11 +2167,14 @@ mod prepared_get_object_metadata_tests {
             .await
             .expect("write large object");
 
-        for (pct, min_size, lock_optimization, expected_reads) in [
-            ("0", "1", "true", 3),
-            ("100", "134217728", "true", 3),
-            ("100", "1", "false", 3),
-            ("100", "1", "true", 4),
+        for (pct, min_size, lock_optimization, with_sink, expected_reads) in [
+            ("0", "1", "true", false, 3),
+            ("100", "134217728", "true", false, 3),
+            ("100", "1", "false", false, 3),
+            // A sink keeps the request on the legacy producer, so metadata
+            // selection must early-stop exactly like the other excluded cases.
+            ("100", "1", "true", true, 3),
+            ("100", "1", "true", false, 4),
         ] {
             temp_env::async_with_vars(
                 [
@@ -2182,16 +2185,33 @@ mod prepared_get_object_metadata_tests {
                     (rustfs_config::ENV_OBJECT_LOCK_OPTIMIZATION_ENABLE, Some(lock_optimization)),
                 ],
                 async {
+                    let reader_opts = ObjectOptions {
+                        get_object_sink: with_sink.then(|| {
+                            crate::object_api::GetObjectSink::new(crate::object_api::GetObjectSinkWriter::new(Box::new(
+                                tokio::io::sink(),
+                            )))
+                        }),
+                        ..opts.clone()
+                    };
                     let _hedge = rename_fanout_barrier::arm(&object, 0, rename_fanout_barrier::PHASE_NON_INLINE_HEDGE_TIMER);
                     let calls = disk_call_counters::observe(&object);
-                    let _reader = set
-                        .get_object_reader(bucket, &object, None, HeaderMap::new(), &opts)
+                    let mut reader = set
+                        .get_object_reader(bucket, &object, None, HeaderMap::new(), &reader_opts)
                         .await
                         .expect("open GET reader");
+                    let read_version_calls = calls.total(disk_call_counters::KIND_READ_VERSION);
+                    if with_sink {
+                        let mut completion = Vec::new();
+                        reader
+                            .stream
+                            .read_to_end(&mut completion)
+                            .await
+                            .expect("sink request should drain the legacy producer");
+                        assert!(completion.is_empty(), "sink pipe carries only completion");
+                    }
                     assert_eq!(
-                        calls.total(disk_call_counters::KIND_READ_VERSION),
-                        expected_reads,
-                        "pct={pct}, min={min_size}, lock_optimization={lock_optimization}"
+                        read_version_calls, expected_reads,
+                        "pct={pct}, min={min_size}, lock_optimization={lock_optimization}, with_sink={with_sink}"
                     );
                 },
             )
@@ -4147,7 +4167,12 @@ fn should_use_codec_streaming(config: GetCodecStreamingConfig, bucket: &str, obj
     is_optimization_enabled_for_request(config.enabled, config.rollout_pct, bucket, object)
 }
 
-pub(in crate::set_disk) fn codec_streaming_rollout_applies(bucket: &str, object: &str) -> bool {
+pub(in crate::set_disk) fn codec_streaming_rollout_applies(bucket: &str, object: &str, has_object_sink: bool) -> bool {
+    if has_object_sink {
+        // A caller-provided sink keeps the request on the legacy producer, so
+        // metadata planning must not treat it as codec streaming either.
+        return false;
+    }
     let config = get_codec_streaming_config();
     config.enabled
         && config.body_compat_confirmed
@@ -4178,10 +4203,18 @@ fn codec_streaming_auto_preferred(fi: &FileInfo, object_size: i64) -> bool {
 ///
 /// Data-read metadata early-stop must not short-circuit a GET that will be
 /// served by the codec streaming reader, so metadata read callers treat a true
-/// result like an explicit rollout opt-in.
-pub(in crate::set_disk) fn codec_streaming_auto_candidate(bucket: &str, object: &str, candidate: &FileInfo) -> bool {
+/// result like an explicit rollout opt-in. A request carrying a caller sink is
+/// served by the legacy producer (see `GetCodecStreamingFallbackReason::ObjectSink`)
+/// and therefore never counts as an auto candidate.
+pub(in crate::set_disk) fn codec_streaming_auto_candidate(
+    bucket: &str,
+    object: &str,
+    candidate: &FileInfo,
+    has_object_sink: bool,
+) -> bool {
     let config = get_codec_streaming_config();
-    matches!(config.rollout, GetCodecStreamingRollout::Auto)
+    !has_object_sink
+        && matches!(config.rollout, GetCodecStreamingRollout::Auto)
         && config.body_compat_confirmed
         && config.header_compat_confirmed
         && codec_streaming_auto_preferred(candidate, candidate.size)

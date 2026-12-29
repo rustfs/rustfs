@@ -1453,6 +1453,7 @@ impl SetDisks {
         commit_disks: Option<VersionedPutTargets<'_>>,
     ) -> Result<GetObjectFileInfo> {
         let vid = opts.version_id.as_deref().unwrap_or_default();
+        let has_object_sink = opts.get_object_sink.is_some();
         let is_meta_bucket = crate::bucket::utils::is_meta_bucketname(bucket);
         let metadata_metrics_path = if is_meta_bucket {
             GET_OBJECT_PATH_INTERNAL_META
@@ -1506,8 +1507,8 @@ impl SetDisks {
                         metadata_cache_lookup_start,
                     );
                     let snapshot = if cached.capability == GetObjectMetadataCacheCapability::QuorumSelected
-                        && non_inline_data_read_early_stop_allowed(read_data, bucket, object)
-                        && late_materialization_candidate_is_safe(bucket, object, &cached.fi)
+                        && non_inline_data_read_early_stop_allowed(read_data, bucket, object, has_object_sink)
+                        && late_materialization_candidate_is_safe(bucket, object, &cached.fi, has_object_sink)
                     {
                         GetObjectFileInfo::shared_with_late_metadata_refresh(cached)
                     } else {
@@ -1597,6 +1598,7 @@ impl SetDisks {
             read_data,
             opts.incl_free_versions,
             allow_early_stop,
+            has_object_sink,
             self.default_parity_count,
             batching,
             absence_policy,
@@ -1898,8 +1900,8 @@ impl SetDisks {
         metadata_fanout_diagnostics.record_quorum_candidate_latency(metadata_metrics_path, read_quorum);
         let needs_late_metadata_fanout = !metadata_fanout_complete
             && allow_early_stop
-            && non_inline_data_read_early_stop_allowed(read_data, bucket, object)
-            && late_materialization_candidate_is_safe(bucket, object, &fi);
+            && non_inline_data_read_early_stop_allowed(read_data, bucket, object, has_object_sink)
+            && late_materialization_candidate_is_safe(bucket, object, &fi, has_object_sink);
         // A returning drive can answer successfully with an older version.
         // Unlike a busy or cancelled slot, its exclusion by quorum selection
         // is positive repair evidence even if no shard reader was opened.
@@ -12852,11 +12854,15 @@ mod tests {
                 // Metadata early stop must treat the same candidates as opted in so
                 // their fanout completes before the codec streaming reader runs.
                 let selected = codec_streaming_test_fileinfo_with_layout(large, 1, 2, 2);
-                assert!(super::super::codec_streaming_auto_candidate("bucket", "object", &selected));
+                assert!(super::super::codec_streaming_auto_candidate("bucket", "object", &selected, false));
+                assert!(
+                    !super::super::codec_streaming_auto_candidate("bucket", "object", &selected, true),
+                    "a caller sink keeps the request on the legacy producer and must not be an auto candidate"
+                );
                 let small = codec_streaming_test_fileinfo_with_layout(16 * 1024 * 1024, 1, 2, 2);
-                assert!(!super::super::codec_streaming_auto_candidate("bucket", "object", &small));
+                assert!(!super::super::codec_streaming_auto_candidate("bucket", "object", &small, false));
                 let other_layout = codec_streaming_test_fileinfo_with_layout(large, 1, 4, 4);
-                assert!(!super::super::codec_streaming_auto_candidate("bucket", "object", &other_layout));
+                assert!(!super::super::codec_streaming_auto_candidate("bucket", "object", &other_layout, false));
             },
         );
 
