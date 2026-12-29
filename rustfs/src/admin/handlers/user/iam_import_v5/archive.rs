@@ -504,6 +504,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn iam_import_v5_rejects_null_if_exists_in_service_account_claims() {
         use rustfs_credentials::{EMBEDDED_POLICY_TYPE, IAM_POLICY_CLAIM_NAME_SA};
         use rustfs_iam::sys::{FEDERATED_POLICY_BOUNDARY_CLAIM, SESSION_POLICY_NAME, SESSION_POLICY_NAME_EXTRACTED};
@@ -512,6 +513,11 @@ mod tests {
         use std::collections::HashMap;
 
         let (_dir, iam, root_caller) = import_fixture().await;
+        // The store reads back the saved account using the process credentials, even when the request has a scoped root.
+        let _ = rustfs_credentials::init_global_action_credentials(
+            Some(root_caller.access_key.clone()),
+            Some(root_caller.secret_key.clone()),
+        );
         let parent = "v5-claims-parent";
         iam.create_user(
             parent,
