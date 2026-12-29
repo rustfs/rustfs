@@ -2903,7 +2903,7 @@ fn render_capabilities(enabled: Vec<&str>, single_node: bool, strict_paths: bool
         views.push(json!({"method": "ListPools", "views": ["BASIC", "OPERATIONS"]}));
     }
     if enabled.contains(&"GetAccountUsage") {
-        views.push(json!({"method": "GetAccountUsage", "views": ["SNAPSHOT", "snapshot"]}));
+        views.push(json!({"method": "GetAccountUsage", "views": ["SNAPSHOT", "snapshot", "DETAIL"]}));
     }
     if enabled.contains(&"GetSiteReplication") {
         views.push(json!({"method": "GetSiteReplication", "views": ["BASIC", "HEALTH"]}));

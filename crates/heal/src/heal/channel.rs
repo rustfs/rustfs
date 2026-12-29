@@ -76,6 +76,9 @@ struct HealTaskStatusPayload<'a> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     cancelled: bool,
     items: &'a [HealResultItem],
+    /// Index into this exact report and the typed count for its single dry-run traversal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delete_recovery_dry_run: Option<(usize, usize)>,
     truncated: bool,
     /// Cursor for incremental consumption (HS-06): sequence of the next item
     /// to be produced. Absent on responses without sequencing (0).
@@ -99,6 +102,15 @@ fn u64_is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+fn dry_run_discovery(items: &[HealResultItem]) -> Option<(usize, usize)> {
+    let mut counts = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| Some((index, item.delete_recovery?.dry_run_discovered?)));
+    let only = counts.next()?;
+    counts.next().is_none().then_some(only)
+}
+
 fn encode_heal_task_status_payload(
     summary: &str,
     mut items: Vec<HealResultItem>,
@@ -110,6 +122,11 @@ fn encode_heal_task_status_payload(
             summary,
             cancelled: context.cancelled,
             items: &items,
+            delete_recovery_dry_run: if !truncated && context.settings.is_some_and(|s| s.dry_run && s.recursive) {
+                dry_run_discovery(&items)
+            } else {
+                None
+            },
             truncated,
             next_seq: context.sequence.0,
             min_seq: context.sequence.1,
@@ -931,6 +948,43 @@ mod tests {
     };
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn dry_run_discovery_preserves_the_legacy_item_and_omits_ambiguous_counts() {
+        let item = HealResultItem {
+            delete_recovery: Some(rustfs_madmin::heal_commands::DeleteRecoveryStatus {
+                dry_run_discovered: Some(2),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let settings = HealOpts {
+            dry_run: true,
+            recursive: true,
+            ..Default::default()
+        };
+        let encode = |items, truncated| {
+            let context = HealStatusResponseContext {
+                settings: Some(&settings),
+                truncated,
+                ..Default::default()
+            };
+            let (bytes, _) = encode_heal_task_status_payload("finished", items, &context).expect("report");
+            serde_json::from_slice::<serde_json::Value>(&bytes).expect("channel JSON")
+        };
+        let report = encode(vec![HealResultItem::default(), item.clone()], false);
+        assert_eq!(report["delete_recovery_dry_run"], serde_json::json!([1, 2]));
+        assert_eq!(
+            report["items"][1]["deleteRecovery"],
+            serde_json::json!({"pending":0,"blocked":0,"failed":0})
+        );
+        assert!(encode(vec![item.clone()], true).get("delete_recovery_dry_run").is_none());
+        assert!(
+            encode(vec![item.clone(), item], false)
+                .get("delete_recovery_dry_run")
+                .is_none()
+        );
+    }
 
     // Mock storage for testing
     struct MockStorage;

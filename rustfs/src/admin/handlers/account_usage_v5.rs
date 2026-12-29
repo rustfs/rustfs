@@ -87,7 +87,56 @@ fn project(names: Vec<String>, samples: &HashMap<String, BucketUsageInfo>) -> S3
     })
 }
 
-async fn read(req: &AdminRequest) -> S3Result<AccountUsage> {
+// Keep observations separate from certified totals and never return AccountInfo
+// policy, server, access or unscoped snapshot fields through this view.
+#[derive(Serialize)]
+struct BucketDetail {
+    name: String,
+    initial_scan: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scan_progress: Option<rustfs_madmin::BucketScanProgress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_usage: Option<rustfs_madmin::BucketObservedUsage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage_value_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage_updated_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    objects: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct AccountUsageDetail {
+    buckets: Vec<BucketDetail>,
+}
+
+fn project_detail(names: Vec<String>, mut view: AdminUsageSnapshot) -> AccountUsageDetail {
+    let buckets = names
+        .into_iter()
+        .map(|name| {
+            let mut row = rustfs_madmin::BucketAccessInfo {
+                name,
+                ..Default::default()
+            };
+            super::account_info::apply_bucket_snapshot(&mut row, &mut view);
+            BucketDetail {
+                name: row.name,
+                initial_scan: row.initial_scan.unwrap_or(false),
+                scan_progress: row.scan_progress,
+                observed_usage: row.observed_usage,
+                usage_value_state: row.usage_value_state,
+                usage_updated_at: row.usage_updated_at,
+                size: row.size,
+                objects: row.objects,
+            }
+        })
+        .collect();
+    AccountUsageDetail { buckets }
+}
+
+async fn read(req: &AdminRequest, detail: bool) -> S3Result<AdminResponse> {
     let context = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
     let credentials = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
     let (cred, owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
@@ -160,6 +209,25 @@ async fn read(req: &AdminRequest) -> S3Result<AccountUsage> {
         }
     }
     names.sort_unstable();
+    let current_view = || {
+        store.topology_generation() == generation
+            && sys.summary_generation(&store) == metadata_generation
+            && app_context_from_envelope(req.envelope()).is_some_and(|live| Arc::ptr_eq(&live, &context))
+    };
+    if detail {
+        let result = if names.is_empty() {
+            AccountUsageDetail { buckets: Vec::new() }
+        } else {
+            let view = load_admin_usage_snapshot(store.clone(), &names)
+                .await
+                .map_err(|_| s3_error!(ServiceUnavailable))?;
+            project_detail(names, view)
+        };
+        if !current_view() {
+            return Err(s3_error!(ServiceUnavailable));
+        }
+        return owned_json_response(StatusCode::OK, &result);
+    }
     let samples = if names.is_empty() {
         HashMap::new()
     } else {
@@ -185,25 +253,23 @@ async fn read(req: &AdminRequest) -> S3Result<AccountUsage> {
                 .buckets_usage
         }
     };
-    if store.topology_generation() != generation
-        || sys.summary_generation(&store) != metadata_generation
-        || !app_context_from_envelope(req.envelope()).is_some_and(|live| Arc::ptr_eq(&live, &context))
-    {
+    if !current_view() {
         return Err(s3_error!(ServiceUnavailable));
     }
-    project(names, &samples)
+    owned_json_response(StatusCode::OK, &project(names, &samples)?)
 }
 
 #[async_trait::async_trait]
 impl Operation for GetAccountUsageV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        if !matches!(req.uri().query(), None | Some("" | "view=SNAPSHOT" | "view=snapshot")) {
-            return Err(s3_error!(InvalidArgument));
-        }
-        let usage = tokio::time::timeout(Duration::from_secs(5), read(&req))
+        let detail = match req.uri().query() {
+            None | Some("" | "view=SNAPSHOT" | "view=snapshot") => false,
+            Some("view=DETAIL") => true,
+            _ => return Err(s3_error!(InvalidArgument)),
+        };
+        tokio::time::timeout(Duration::from_secs(5), read(&req, detail))
             .await
-            .map_err(|_| s3_error!(ServiceUnavailable))??;
-        owned_json_response(StatusCode::OK, &usage)
+            .map_err(|_| s3_error!(ServiceUnavailable))?
     }
 }
 

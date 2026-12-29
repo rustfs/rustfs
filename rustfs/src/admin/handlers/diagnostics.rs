@@ -1541,6 +1541,46 @@ mod tests {
     }
 
     #[test]
+    fn top_locks_v5_accepts_only_a_bounded_count_and_empty_get() {
+        use crate::admin::operation::test_support::TestRequest;
+
+        let path = "/rustfs/admin/v5/topLocks";
+        for (query, expected) in [("", 1000), ("?count=1", 1), ("?count=1000", 1000), ("?count=10000", 10000)] {
+            let req = TestRequest::new(Method::GET, format!("{path}{query}").parse::<Uri>().unwrap()).build();
+            assert_eq!(top_locks_v5_limit(&req).unwrap(), expected);
+        }
+        for query in [
+            "count=0",
+            "count=10001",
+            "count=01",
+            "count=-1",
+            "count=",
+            "count=%2B1",
+            "count=18446744073709551616",
+            "count=1&count=2",
+            "count=1&pageSize=1",
+            "limit=1",
+            "count",
+            "count=%ZZ",
+        ] {
+            let req = TestRequest::new(Method::GET, format!("{path}?{query}").parse::<Uri>().unwrap()).build();
+            assert_eq!(top_locks_v5_limit(&req).unwrap_err().code(), &S3ErrorCode::InvalidArgument, "{query}");
+        }
+        for req in [
+            TestRequest::new(Method::POST, path).build(),
+            TestRequest::new(Method::GET, path).body("{}".to_owned()).build(),
+        ] {
+            assert_eq!(top_locks_v5_limit(&req).unwrap_err().code(), &S3ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[tokio::test]
+    async fn top_locks_v5_never_collects_for_an_anonymous_request() {
+        let req = build_request(Method::GET, "/rustfs/admin/v5/topLocks?count=1000");
+        assert!(GetTopLocksV5Handler.call(req, Params::new()).await.is_err());
+    }
+
+    #[test]
     fn top_locks_limit_parsing() {
         assert_eq!(parse_top_locks_limit(&Uri::from_static("/x")), TOP_LOCKS_DEFAULT_LIMIT);
         assert_eq!(parse_top_locks_limit(&Uri::from_static("/x?count=5")), 5);
