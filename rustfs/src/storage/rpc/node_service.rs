@@ -3896,7 +3896,7 @@ mod tests {
         LoadServiceAccountRequest, LoadTransitionTierConfigRequest, LoadUserRequest, LocalStorageInfoRequest, MakeBucketRequest,
         MakeVolumeRequest, MakeVolumesRequest, MrfLifecycleRequest, Mss, PingRequest, PoolMetaNativeRecoveryRequest,
         PreparePartTransactionRequest, ReadAllRequest, ReadAtRequest, ReadMultipleRequest, ReadVersionRequest, ReadXlRequest,
-        RecoverDeleteTransactionRequest, RecoverMultipartSourceRequest, ReloadPoolMetaRequest,
+        RecoverDeleteTransactionRequest, RecoverMultipartSourceRequest, RefreshIamCacheRequest, ReloadPoolMetaRequest,
         ReloadSiteReplicationConfigRequest, RenameDataBatchItem, RenameDataBatchRequest, RenameDataRequest, RenameFileRequest,
         RenamePartRequest, ScannerActivityRequest, ScannerDirtyUsageSnapshotRequest, ScannerPublicationLeaseReleaseRequest,
         ScannerPublicationLeaseRequest, ServerInfoRequest, SettlePartTransactionRequest, SignalServiceRequest,
@@ -5167,21 +5167,21 @@ mod tests {
         assert!(format!("{:?}", service.local_peer).contains("LocalPeerS3Client"));
     }
 
-    #[tokio::test]
-    async fn iam_cache_refresh_requires_a_bound_rpc_before_accessing_the_instance() {
-        use crate::storage::storage_api::set_tonic_canonical_body_digest;
-        use rustfs_protos::proto_gen::node_service::{RefreshIamCacheRequest, node_service_server::NodeService as _};
-        use rustfs_protos::{CanonicalMutationBody as _, IamCacheRevision};
-
-        let service = make_server_for_context(None);
-        let request = RefreshIamCacheRequest::for_member(
+    fn iam_cache_refresh_request() -> RefreshIamCacheRequest {
+        RefreshIamCacheRequest::for_member(
             uuid::Uuid::new_v4(),
             &"a".repeat(64),
             "member",
             "http://node:9000",
             "owner",
-            IamCacheRevision::User(Some([1; 16])),
-        );
+            rustfs_protos::IamCacheRevision::User(Some([1; 16])),
+        )
+    }
+
+    #[tokio::test]
+    async fn iam_cache_refresh_requires_a_bound_rpc_before_accessing_the_instance() {
+        let service = make_server_for_context(None);
+        let request = iam_cache_refresh_request();
         let digest = request.canonical_body().unwrap();
         let mut without_auth = tonic::Request::new(request.clone());
         set_tonic_canonical_body_digest(&mut without_auth, &digest).unwrap();
@@ -13498,6 +13498,7 @@ mod tests {
         assert_tampered!(load_user, LoadUserRequest::default());
         assert_tampered!(load_service_account, LoadServiceAccountRequest::default());
         assert_tampered!(load_group, LoadGroupRequest::default());
+        assert_tampered!(refresh_iam_cache, iam_cache_refresh_request());
         assert_tampered!(reload_site_replication_config, ReloadSiteReplicationConfigRequest::default());
         assert_tampered!(signal_service, SignalServiceRequest::default());
         assert_tampered!(
