@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     num::{NonZeroU8, NonZeroU32, NonZeroUsize},
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex as StdMutex, Weak},
     time::Duration,
 };
 
@@ -148,6 +148,41 @@ pub(crate) trait VectorRequestAccess: Send + Sync {
         guard: Arc<VectorCatalogOperationGuard>,
         definition: &VectorIndexDefinitionV1,
     ) -> Result<ManagedDatasetAccess, VectorServiceError>;
+}
+
+type LocalIndexMutationKey = (String, Uuid, String);
+
+#[derive(Default)]
+struct LocalIndexMutationLocks {
+    entries: StdMutex<HashMap<LocalIndexMutationKey, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl LocalIndexMutationLocks {
+    async fn lock(&self, key: LocalIndexMutationKey) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
+            let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            entries.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = entries.get(&key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let mutex = Arc::new(tokio::sync::Mutex::new(()));
+                entries.insert(key, Arc::downgrade(&mutex));
+                mutex
+            }
+        };
+        mutex.lock_owned().await
+    }
+}
+
+static LOCAL_INDEX_MUTATION_LOCKS: LazyLock<LocalIndexMutationLocks> = LazyLock::new(LocalIndexMutationLocks::default);
+
+fn local_index_mutation_key(context: &dyn VectorRequestAccess) -> LocalIndexMutationKey {
+    let bucket = context.bucket();
+    (
+        bucket.storage_bucket_id().as_str().to_owned(),
+        bucket.incarnation().as_uuid(),
+        context.index_name().as_str().to_owned(),
+    )
 }
 
 pub(crate) struct VectorService<B: TableCatalogObjectBackend> {
@@ -659,6 +694,10 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         mutation: IndexMutation<'a>,
     ) -> BoxFuture<'a, Result<(), VectorServiceError>> {
         Box::pin(async move {
+            // Serialize local writers for the same index before they read the
+            // committed head or write speculative fragments. Cross-node writers
+            // still converge through the catalog CAS retry loop below.
+            let _local_mutation_guard = LOCAL_INDEX_MUTATION_LOCKS.lock(local_index_mutation_key(context)).await;
             let mut expected_resource = None;
             for attempt in 0..self.max_write_attempts.get() {
                 let begun = self.begin_index(context, expected_resource.as_ref()).await?;
@@ -1402,6 +1441,29 @@ mod tests {
                 .get("body"),
             Some(&None)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_index_mutation_locks_serialize_same_key_and_allow_distinct_keys() {
+        let locks = LocalIndexMutationLocks::default();
+        let key = ("bucket".to_string(), Uuid::new_v4(), "index".to_string());
+        let other = ("bucket".to_string(), Uuid::new_v4(), "index".to_string());
+
+        let held = locks.lock(key.clone()).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), locks.lock(key.clone()))
+                .await
+                .is_err(),
+            "a second local writer for the same index must wait"
+        );
+        let other_guard = tokio::time::timeout(Duration::from_secs(1), locks.lock(other))
+            .await
+            .expect("a distinct index must not wait behind another index");
+        drop(other_guard);
+        drop(held);
+        let _reacquired = tokio::time::timeout(Duration::from_secs(1), locks.lock(key))
+            .await
+            .expect("dropping the local writer guard must release the key");
     }
 
     #[test]
