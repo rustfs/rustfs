@@ -5085,6 +5085,42 @@ impl SetDisks {
             .discard_corrupt_single_drive_index(bucket, object, &disks, &can_commit)
             .await?
         else {
+            // A concurrent whole-index discard holds the same namespace write lock, so
+            // an absent index observed here is authoritative for this retry.
+            if let [Some(disk)] = disks.as_slice() {
+                let metadata_path = format!("{object}{SLASH_SEPARATOR}{}", crate::disk::STORAGE_FORMAT_FILE);
+                match disk.read_all(bucket, &metadata_path).await {
+                    Err(
+                        DiskError::FileNotFound
+                        | DiskError::FileVersionNotFound
+                        | DiskError::PathNotFound
+                        | DiskError::VolumeNotFound,
+                    ) => {
+                        if !can_commit() {
+                            return Err(Error::from(DiskError::DiskOngoingReq));
+                        }
+                        let mut result = HealResultItem {
+                            heal_item_type: HealItemType::Object.to_string(),
+                            bucket: bucket.to_string(),
+                            object: object.to_string(),
+                            disk_count: self.set_endpoints.len(),
+                            parity_blocks: self.default_parity_count,
+                            data_blocks: self.set_endpoints.len().saturating_sub(self.default_parity_count),
+                            ..Default::default()
+                        };
+                        result.detail = "corrupt single-drive index already absent".to_string();
+                        *absence = Some(HealedObjectAbsence {
+                            pool_index: self.pool_index,
+                            set_index: self.set_index,
+                            removed: false,
+                            corrupt_index_discarded: true,
+                        });
+                        return Ok(Some((result, None)));
+                    }
+                    Err(err) => return Err(Error::from(err)),
+                    Ok(_) => {}
+                }
+            }
             return Ok(None);
         };
         let mut result = self.metadata_less_data_dir_heal_result(bucket, object, &cleanup, false).await;

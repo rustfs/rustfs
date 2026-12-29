@@ -230,10 +230,21 @@ pub(super) async fn heal_object_with_runtime(
                     identity.version_id = None;
                     result = Ok(discarded);
                 }
+                Ok(Some(discarded)) => {
+                    if let Some(err) = discarded.error {
+                        if matches!(err, Error::StaleBucketIncarnation { .. } | Error::TaskCancelled | Error::TaskTimeout) {
+                            return ((0, Err(err)), None);
+                        }
+                        result = Err(err);
+                    }
+                }
                 Err(err @ (Error::StaleBucketIncarnation { .. } | Error::TaskCancelled | Error::TaskTimeout)) => {
                     return ((0, Err(err)), None);
                 }
-                _ => {}
+                Err(err) => {
+                    result = Err(err);
+                }
+                Ok(None) => {}
             }
         }
         let (size, receipt, error, storage_detail) = match result {

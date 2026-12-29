@@ -890,7 +890,10 @@ impl ErasureSetHealer {
                 )
                 .await;
 
-            if matches!(bucket_result, Err(Error::TaskCancelled | Error::TaskTimeout)) {
+            if matches!(
+                bucket_result,
+                Err(Error::TaskCancelled | Error::TaskTimeout | Error::StaleBucketIncarnation { .. })
+            ) {
                 return bucket_result.map(|_| ());
             }
 
@@ -2395,7 +2398,9 @@ impl ErasureSetHealer {
                         );
                         CheckpointObjectOutcome::Processed
                     }
-                    Err(err @ Error::TaskCancelled) | Err(err @ Error::TaskTimeout) => return Err(err),
+                    Err(err @ (Error::TaskCancelled | Error::TaskTimeout | Error::StaleBucketIncarnation { .. })) => {
+                        return Err(err);
+                    }
                     Err(err) if matches!(err, Error::TransientSkip { .. } | Error::DanglingDeleteDeferred { .. }) => {
                         let message = err.to_string();
                         telemetry_unknown |= !increment_counter(skipped_objects);

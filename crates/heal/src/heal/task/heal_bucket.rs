@@ -846,10 +846,15 @@ impl HealTask {
                                     identity.version_id = None;
                                     Ok(result)
                                 }
+                                Ok(Some(result)) => match result.error {
+                                    Some(err) => Err(err),
+                                    None => heal_attempt,
+                                },
                                 Err(err @ (Error::StaleBucketIncarnation { .. } | Error::TaskCancelled | Error::TaskTimeout)) => {
                                     Err(err)
                                 }
-                                _ => heal_attempt,
+                                Err(err) if err.is_recoverable_object_heal() => Err(err),
+                                Ok(None) | Err(_) => heal_attempt,
                             }
                         } else {
                             heal_attempt

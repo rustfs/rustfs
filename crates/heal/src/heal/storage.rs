@@ -2393,7 +2393,7 @@ impl HealStorageAPI for ECStoreHealStorage {
                     .live_ecstore()
                     .discard_corrupt_single_drive_index_at_incarnation(bucket, object, expected, opts)
                     .await
-                    .map_err(Error::Storage);
+                    .map_err(|error| incarnation_storage_error(bucket, expected, error));
                 self.adapt_optional_object_heal_result_with_receipt(bucket, object, opts, Some(expected), backend)
                     .await
             }),
