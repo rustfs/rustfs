@@ -181,7 +181,7 @@ fn valid_etag(value: &str) -> bool {
     tag.is_some_and(|tag| !tag.is_empty() && !tag.contains('"'))
 }
 
-fn valid_generation(id: &str) -> bool {
+pub(crate) fn valid_generation(id: &str) -> bool {
     id.len() == 36
         && id != "00000000-0000-0000-0000-000000000000"
         && id.bytes().enumerate().all(|(index, byte)| match index {
@@ -190,18 +190,18 @@ fn valid_generation(id: &str) -> bool {
         })
 }
 
-fn uuid_v4(value: &str) -> bool {
+pub(crate) fn uuid_v4(value: &str) -> bool {
     valid_generation(value) && value.as_bytes()[14] == b'4' && matches!(value.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
 }
 
-fn valid_digest_etag(value: &str) -> bool {
+pub(crate) fn valid_digest_etag(value: &str) -> bool {
     value
         .strip_prefix('"')
         .and_then(|tag| tag.strip_suffix('"'))
         .is_some_and(|tag| tag.len() == 64 && tag.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+pub(crate) fn count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
     let value = String::deserialize(deserializer)?;
     value
         .parse::<u64>()
@@ -221,7 +221,7 @@ struct Resource<T> {
     fields: T,
 }
 
-fn invalid_resource() -> AdminClientError {
+pub(crate) fn invalid_resource() -> AdminClientError {
     AdminClientError::Decode {
         message: "unexpected admin v5 resource".into(),
     }
@@ -232,15 +232,25 @@ impl AdminClient {
         self.read_v5_query(name, &[]).await
     }
 
-    fn v5_url(&self, name: &str, query: &[(&str, String)]) -> Result<reqwest::Url, AdminClientError> {
+    pub(crate) fn v5_url(&self, name: &str, query: &[(&str, String)]) -> Result<reqwest::Url, AdminClientError> {
         if !self.api_prefix.trim_end_matches('/').ends_with(DEFAULT_ADMIN_API_PREFIX) {
             return Err(AdminClientError::InvalidEndpoint("v5 requires the RustFS admin API prefix".into()));
         }
         self.url_for(&format!("/v5/{name}"), query)
     }
 
-    async fn post_v5<T: de::DeserializeOwned>(
+    pub(crate) async fn post_v5<T: de::DeserializeOwned>(
         &self,
+        name: &str,
+        query: &[(&str, String)],
+        input: &impl serde::Serialize,
+    ) -> Result<T, AdminClientError> {
+        self.write_v5(http::Method::POST, name, query, input).await
+    }
+
+    pub(crate) async fn write_v5<T: de::DeserializeOwned>(
+        &self,
+        method: http::Method,
         name: &str,
         query: &[(&str, String)],
         input: &impl serde::Serialize,
@@ -248,7 +258,7 @@ impl AdminClient {
         let url = self.v5_url(name, query)?;
         let body = serde_json::to_vec(input).map_err(|_| AdminClientError::InvalidEndpoint("invalid JSON input".into()))?;
         let hash = rustfs_signer::request_signature_v4::payload_sha256(&body);
-        let request = self.signed_request(http::Method::POST, url, body, Some("application/json"), &hash)?;
+        let request = self.signed_request(method, url, body, Some("application/json"), &hash)?;
         self.execute(request).await
     }
 

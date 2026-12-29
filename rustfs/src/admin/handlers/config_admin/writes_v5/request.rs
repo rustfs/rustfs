@@ -122,14 +122,18 @@ fn path_id(path: &str, suffix: &str) -> S3Result<String> {
     Ok(id.into_owned())
 }
 
+pub(super) fn editable_subsystem(subsystem: &str) -> bool {
+    matches!(
+        subsystem,
+        SCANNER_SUB_SYS | HEAL_SUB_SYS | STORAGE_CLASS_SUB_SYS | S3VECTORS_MAINTENANCE_SUB_SYS | IDENTITY_OPENID_SUB_SYS
+    )
+}
+
 pub(super) fn editable(id: &str) -> S3Result<()> {
     let (subsystem, _) = selector(id)?;
     // Target edits require destination and subscription checks performed by
     // the dedicated plugin operations. Do not route them through generic KV.
-    if !matches!(
-        subsystem,
-        SCANNER_SUB_SYS | HEAL_SUB_SYS | STORAGE_CLASS_SUB_SYS | S3VECTORS_MAINTENANCE_SUB_SYS | IDENTITY_OPENID_SUB_SYS
-    ) {
+    if !editable_subsystem(subsystem) {
         return Err(invalid());
     }
     Ok(())

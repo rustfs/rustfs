@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{DirectoryRequest, User, user_etag};
-use crate::admin::handlers::admin_v5::{can_write_local_settings, etag_mismatch, read_limited_json_body, valid_etag};
+use crate::admin::handlers::admin_v5::{etag_mismatch, read_limited_json_body, valid_etag};
 use crate::admin::handlers::bucket_settings_v5::{authenticate_settings_request, present_request_id};
-use crate::admin::handlers::groups_v5::{batch, standalone_write};
-use crate::admin::handlers::iam_directory_v5::{confirm_iam_change, user_action_id};
+use crate::admin::handlers::groups_v5::batch;
+use crate::admin::handlers::iam_directory_v5::IamWrite;
+use crate::admin::handlers::iam_directory_v5::user_action_id;
 use crate::admin::handlers::mutation_receipt_v5::{Admission, Request};
 use crate::admin::handlers::pagination_v5::parse_query;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -17,10 +18,10 @@ use rustfs_iam::error::Error as IamError;
 use rustfs_iam::sys::{SITE_REPLICATOR_SERVICE_ACCOUNT, UserChange};
 use rustfs_madmin::AccountStatus;
 use rustfs_policy::policy::action::AdminAction;
+use rustfs_protos::IamCacheRevision;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(in crate::admin::handlers) enum UserMutationV5Handler {
@@ -125,16 +126,11 @@ impl Operation for UserMutationV5Handler {
             Self::Delete => delete_condition(&req)?,
             Self::Enable | Self::Disable => status_condition(&mut req).await?,
         };
-        if !can_write_local_settings(&store) {
-            return Err(s3_error!(ServiceUnavailable));
-        }
-        let guards = standalone_write(store.clone()).await?;
+        let guards = IamWrite::acquire(&req, &store, method, matches!(operation, Self::Delete)).await?;
         // Recheck both the caller and the actual operation after any wait,
         // before consulting a receipt, even when the target was deleted.
         let current = authenticate_settings_request(&mut req).await?;
-        if !Arc::ptr_eq(&store, &current) || !can_write_local_settings(&store) {
-            return Err(s3_error!(ServiceUnavailable));
-        }
+        guards.check(&current)?;
         let directory = DirectoryRequest::resolve(&req).await?;
         directory.require(action, None).await?;
         let context = directory.shared_context()?;
@@ -154,14 +150,13 @@ impl Operation for UserMutationV5Handler {
         let replay = Request::for_owner(&req, method, request_id.as_deref(), &(&id, &etag), || {
             owner.ok_or_else(|| s3_error!(AccessDenied))
         })?;
-        if let Some(value) = replay.lookup(&store).await? {
+        if let Some(value) = guards.lookup(&replay, &context, &id).await? {
             return operation.reply(&id, &value);
         }
 
         // Keep the guards through publication and receipt completion even if
         // the client disconnects after the durable claim was written.
         tokio::spawn(async move {
-            let _guards = guards;
             let change = operation.status().map_or(UserChange::Delete, UserChange::Status);
             let edit = iam
                 .prepare_user_change(&id, change, |revision| user_etag(store.id, &id, revision) == etag)
@@ -172,17 +167,24 @@ impl Operation for UserMutationV5Handler {
                 Admission::Fresh(permit) => permit,
             };
             let mut changed = false;
-            let next = confirm_iam_change(
-                edit.commit_tracked(&mut changed).await.map_err(write_error),
-                changed,
-                revoke_express_principal_cluster_wide(Some(&context), [id.as_str()]),
-            )
-            .await?;
+            let next = guards
+                .confirm(
+                    match guards.site() {
+                        Some(site) => edit.commit_fenced(&mut changed, site).await,
+                        None => edit.commit_tracked(&mut changed).await,
+                    }
+                    .map_err(write_error),
+                    changed,
+                    revoke_express_principal_cluster_wide(Some(&context), [id.as_str()]),
+                )
+                .await?;
             let receipt = match next {
                 Some(rev) => json!({"etag":user_etag(store.id, &id, rev)}),
                 None => json!({}),
             };
-            permit.finish(&receipt).await?;
+            guards
+                .finish(permit, &context, &id, IamCacheRevision::User(next), &receipt)
+                .await?;
             operation.reply(&id, &receipt)
         })
         .await

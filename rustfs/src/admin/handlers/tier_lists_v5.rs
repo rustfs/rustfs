@@ -10,7 +10,7 @@ use crate::admin::auth::{
     authorize_authenticated_admin_envelope_with_context_and_scope,
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::runtime_sources::{AppContext, app_context_from_envelope};
+use crate::admin::runtime_sources::{AppContext, app_context_from_envelope, current_token_signing_key};
 use crate::admin::storage_api::runtime_sources::TierConfigMgr;
 use crate::admin::storage_api::tier::{TierConfig, TierType};
 use crate::admin::utils::owned_json_response;
@@ -37,6 +37,8 @@ pub(super) struct TierChoice {
     provider: TierType,
     #[serde(skip_serializing_if = "Option::is_none")]
     etag: Option<String>,
+    #[serde(rename = "credentialEtag", skip_serializing_if = "Option::is_none")]
+    credential_etag: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -82,13 +84,18 @@ pub(super) fn tier_etag(deployment: uuid::Uuid, name: &str, revision: [u8; 32]) 
 }
 
 // Lifecycle tokens resume in ListTiers. Both pages must hash the same revisioned rows.
-async fn directory(app: &AppContext) -> S3Result<(Vec<TierConfig>, BTreeMap<String, TierChoice>)> {
+async fn directory(
+    app: &AppContext,
+    with_credentials_revision: bool,
+) -> S3Result<(Vec<TierConfig>, BTreeMap<String, TierChoice>)> {
     let store = app.object_store();
     let deployment = store.id;
-    let (configs, revision) = TierConfigMgr::list_with_revision(store)
+    let key = with_credentials_revision.then(current_token_signing_key).flatten();
+    let mut snapshot = TierConfigMgr::directory_snapshot(store, key.as_deref())
         .await
         .map_err(|_| s3_error!(ServiceUnavailable))?;
-    let rows = configs
+    let rows = snapshot
+        .configs
         .iter()
         .map(|tier| {
             (
@@ -96,12 +103,13 @@ async fn directory(app: &AppContext) -> S3Result<(Vec<TierConfig>, BTreeMap<Stri
                 TierChoice {
                     name: tier.name.clone(),
                     provider: tier.tier_type.clone(),
-                    etag: revision.map(|stamp| tier_etag(deployment, &tier.name, stamp)),
+                    etag: snapshot.revision.map(|stamp| tier_etag(deployment, &tier.name, stamp)),
+                    credential_etag: snapshot.credential_etags.remove(&tier.name),
                 },
             )
         })
         .collect();
-    Ok((configs, rows))
+    Ok((snapshot.configs, rows))
 }
 
 pub(super) async fn lifecycle_tier_choices(
@@ -109,7 +117,7 @@ pub(super) async fn lifecycle_tier_choices(
     app: &AppContext,
     references: &BTreeSet<&str>,
 ) -> S3Result<(Vec<TierChoice>, Vec<TierChoice>, Option<String>)> {
-    let (_, rows) = directory(app).await?;
+    let (_, rows) = directory(app, false).await?;
     let linked = references.iter().filter_map(|key| rows.get(*key).cloned()).collect();
     let (_, page) = Query::default().page()?;
     let (page, token) = page.select(req, METHOD, &BASIC, rows)?;
@@ -244,7 +252,7 @@ impl Operation for ListTiersV5Handler {
 
         let query: Query = parse_query(req.uri().query())?;
         let (view, page) = query.page()?;
-        let (configs, rows) = directory(&app).await?;
+        let (configs, rows) = directory(&app, view == WITH_STATS).await?;
         let response = if view == WITH_STATS {
             let configs: BTreeMap<_, _> = configs.iter().map(|config| (config.name.as_str(), config)).collect();
             let (tiers, next_page_token) = page.select_searching(&req, METHOD, &view, rows, |row, term| {

@@ -21,6 +21,8 @@ Because Docker named volumes usually share the same physical device in local des
 
 Each container listens on 9000 for S3 and 9001 for management. The test sets `RUSTFS_ADMIN_LEGACY_ON_S3=false` to catch management requests sent to S3. The host publishes management on loopback by default. Set `RUSTFS_MANAGEMENT_HOST_IP` to an explicit private host address if a management client runs on another host. Recreate the containers with `docker compose up -d` after changing the mappings.
 
+Each embedded Console uses the matching site's published S3 port for STS and object requests. For remote browser access, override both browser endpoints and the allowed Console origin separately for each site. Keep the internal deployment addresses for peer traffic.
+
 Default host endpoints:
 
 - Site 1 API: `http://127.0.0.1:9000`

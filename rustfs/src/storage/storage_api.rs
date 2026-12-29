@@ -30,8 +30,9 @@ use rustfs_storage_api as storage_contracts;
 
 pub(crate) mod ecstore_integrity {
     pub(crate) use rustfs_ecstore::api::integrity::{
-        AuditPlan, IntegrityError, ItemState, Job, JobControl, JobMode, JobRequest, JobState, Protection, Readiness,
-        control_if_current, control_job, create_job, get_job, inventory, plan_audit, readiness, resume_job,
+        AuditPlan, IntegrityError, InventoryPage, ItemState, Job, JobControl, JobMode, JobRequest, JobState, MAX_ITEMS,
+        Protection, Readiness, control_if_current, control_job, create_job, get_job, inventory, plan_audit, readiness,
+        resume_job,
     };
 }
 
@@ -787,7 +788,6 @@ pub(crate) mod ecstore_rpc {
         tonic_boot_epoch_response_headers, tonic_boot_epoch_response_headers_with_capabilities,
         verify_ns_scanner_capability_with_usage_capabilities, verify_put_file_capability, verify_stream_auth_data_frame,
         verify_stream_auth_eof_frame, verify_tonic_boot_epoch_response, verify_tonic_peer_capability_bitset_response,
-        verify_tonic_rpc_response_proof,
     };
     pub(crate) use rustfs_ecstore::api::rpc::{
         CanonicalSha256Sink, KMS_SIGNAL_SUBSYSTEM, LocalPeerS3Client, MAX_NETWORK_PROBE_BYTES, MAX_NETWORK_PROBE_DURATION,
@@ -804,7 +804,7 @@ pub(crate) mod ecstore_rpc {
         tonic_boot_epoch_response_headers_with_local_fleet_capabilities, tonic_msgpack_manifest_capability_requested,
         tonic_rpc_auth_failure_reason, verify_put_file_auth_trailer, verify_rpc_signature, verify_tonic_canonical_body_digest,
         verify_tonic_canonical_body_sha256, verify_tonic_mutation_body_digest, verify_tonic_mutation_body_digest_reject_unsigned,
-        verify_tonic_mutation_body_sha256, verify_tonic_rpc_signature_with_bootstrap_and_peer,
+        verify_tonic_mutation_body_sha256, verify_tonic_rpc_response_proof, verify_tonic_rpc_signature_with_bootstrap_and_peer,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::rpc::{
@@ -916,7 +916,6 @@ pub(crate) use ecstore_disk::{RemoteBackgroundIo, with_remote_background_io};
 pub(crate) use ecstore_rpc::gen_signature_headers;
 pub(crate) use ecstore_rpc::rpc_background_admission;
 pub(crate) use ecstore_rpc::sign_tonic_rpc_response_proof;
-#[cfg(test)]
 pub(crate) use ecstore_rpc::verify_tonic_rpc_response_proof;
 #[cfg(test)]
 pub(crate) use ecstore_rpc::{gen_tonic_replay_scope_headers, gen_tonic_signature_headers, verify_tonic_boot_epoch_response};

@@ -163,14 +163,20 @@ fn path_under_console_api_prefix<'a>(path: &'a str, api_prefix: Option<&str>) ->
 
 fn is_object_zip_download_path(path: &str) -> bool {
     (path.starts_with(ADMIN_PREFIX) || path.starts_with(MINIO_ADMIN_PREFIX))
-        && path.contains(OBJECT_ZIP_DOWNLOADS_PATH)
+        && (path.contains(OBJECT_ZIP_DOWNLOADS_PATH) || path.contains("/media/v5/objectZipDownloads/"))
         && path.ends_with(".zip")
 }
 
 fn is_oidc_sensitive_query_path(path: &str) -> bool {
     path.strip_prefix(ADMIN_PREFIX)
         .or_else(|| path.strip_prefix(MINIO_ADMIN_PREFIX))
-        .is_some_and(|path| path.starts_with("/v3/oidc/callback/") || has_path_prefix(path, "/v3/oidc/logout"))
+        .is_some_and(|path| {
+            path.starts_with("/v3/oidc/callback/")
+                || has_path_prefix(path, "/v3/oidc/logout")
+                || has_path_prefix(path, "/v3/oidc/backchannel-logout")
+                || path.starts_with("/auth/v5/oidc/callback/")
+                || has_path_prefix(path, "/auth/v5/oidc/logout")
+        })
 }
 
 /// Tower middleware layer that creates a canonical [`RequestContext`] from HTTP headers
@@ -422,7 +428,8 @@ impl ListenerBoundaryLayer {
         }
         if admin {
             return !(v5 && has_path_prefix(path, MINIO_ADMIN_PREFIX))
-                && !has_path_prefix(path, "/rustfs/admin/auth")
+                && (!has_path_prefix(path, "/rustfs/admin/auth")
+                    || (request.method() == Method::GET && crate::admin::handlers::oidc::is_v5_oidc_path(path)))
                 && !has_path_prefix(path, "/minio/admin/auth");
         }
         // The embedded Console signs its version request. Keep this exception
@@ -503,6 +510,7 @@ where
         let v5 = crate::admin::route_table::is_admin_v5_path(request.uri().path());
         let head = request.method() == Method::HEAD;
         let permitted = self.boundary.permits(&request);
+        let oidc = crate::admin::handlers::oidc::is_v5_oidc_path(request.uri().path());
         let route = self.boundary.metric_route(&request, permitted, v5);
         let role = self.boundary.role;
         let start = Instant::now();
@@ -542,6 +550,7 @@ where
             let mut response = future.await?;
             let status = response.status();
             if !status.is_success()
+                && !(oidc && status.is_redirection())
                 && !response
                     .headers()
                     .get(http::header::CONTENT_TYPE)
@@ -2792,6 +2801,12 @@ pub(in crate::server) mod tests {
             ("GET", "/minio/admin/v5/account", [false; 4]),
             ("OPTIONS", "/minio/admin/media/v5", [false; 4]),
             ("GET", "/rustfs/admin/auth/login", [false; 4]),
+            ("GET", "/rustfs/admin/auth/v5/oidc/providers", [false, false, true, true]),
+            ("POST", "/rustfs/admin/auth/v5/oidc/providers", [false; 4]),
+            ("GET", "/rustfs/admin/auth/v5/oidc/config", [false; 4]),
+            ("GET", "/minio/admin/auth/v5/oidc/providers", [false; 4]),
+            ("GET", "/rustfs/admin/peer/v5/siteReplication/join", [false, false, true, true]),
+            ("GET", "/minio/admin/peer/v5/siteReplication/join", [false; 4]),
             ("GET", "/rustfs/admin/v3/info", [false, true, true, true]),
             ("GET", "/minio/admin/v4/unknown", [false, true, true, true]),
             ("PUT", "/minio/admin/import-bucket-metadata", [false, true, true, true]),
@@ -4967,6 +4982,19 @@ pub(in crate::server) mod tests {
     }
 
     #[test]
+    fn redact_v5_browser_tokens_and_oauth_parameters() {
+        for (path, key) in [
+            ("/rustfs/admin/auth/v5/oidc/callback/default", "code"),
+            ("/rustfs/admin/auth/v5/oidc/callback/default", "state"),
+            ("/rustfs/admin/auth/v5/oidc/logout", "logout_token"),
+            ("/rustfs/admin/media/v5/objectZipDownloads/example.zip", "token"),
+        ] {
+            let uri = format!("{path}?{key}=sensitive").parse().unwrap();
+            assert_eq!(redact_sensitive_uri_query(&uri), format!("{path}?{key}=redacted"));
+        }
+    }
+
+    #[test]
     fn request_log_context_redacts_oidc_callback_and_logout_query_secrets() {
         for (uri, expected) in [
             (
@@ -4980,6 +5008,10 @@ pub(in crate::server) mod tests {
             (
                 "/rustfs/admin/v3/oidc/logout?logout_token=signed-logout-token",
                 "/rustfs/admin/v3/oidc/logout?logout_token=redacted",
+            ),
+            (
+                "/minio/admin/v3/oidc/backchannel-logout/default?logout_token=signed-logout-token",
+                "/minio/admin/v3/oidc/backchannel-logout/default?logout_token=redacted",
             ),
         ] {
             let request = Request::builder().method(Method::GET).uri(uri).body(()).expect("request");
@@ -5029,6 +5061,14 @@ pub(in crate::server) mod tests {
             (
                 "/tools/rustfs/api/rustfs/admin/v3/oidc/logout?logout_token=signed-logout-token",
                 "/tools/rustfs/api/rustfs/admin/v3/oidc/logout?logout_token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/backchannel-logout/default?logout_token=signed-logout-token",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/backchannel-logout/default?logout_token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/minio/admin/v3/oidc/backchannel-logout/default?logout_token=signed-logout-token",
+                "/tools/rustfs/api/minio/admin/v3/oidc/backchannel-logout/default?logout_token=redacted",
             ),
             (
                 "/tools/rustfs/api/rustfs/admin/v3/oidc/logout/?logout_token=signed-logout-token",

@@ -196,3 +196,22 @@ proptest! {
         prop_assert_eq!(guard(input, Disposition::Refresh).is_ok(), mrf::valid_revision(&raw));
     }
 }
+
+#[test]
+fn diagnostic_observations_require_one_exact_request_identity() {
+    let id = Uuid::new_v4();
+    let request = Uuid::new_v4();
+    assert!(matches!(observation_request("view=DETAIL", id).unwrap(), MrfOperation::Get {id: value} if value == id));
+    assert!(matches!(observation_request("view=DIAGNOSTICS", id).unwrap(), MrfOperation::Diagnostics {id: value} if value == id));
+    assert!(matches!(observation_request(&format!("view=RECEIPT&requestId={request}"), id).unwrap(),
+        MrfOperation::Receipt { id: value, request_id } if value==id && request_id==request));
+    for raw in [
+        "view=RECEIPT",
+        "view=DETAIL&requestId=123",
+        "view=RECEIPT&request_id=a",
+        "view=RECEIPT&requestId=00000000-0000-0000-0000-000000000000",
+        "view=DETAIL&view=DIAGNOSTICS",
+    ] {
+        assert!(observation_request(raw, id).is_err(), "{raw}");
+    }
+}

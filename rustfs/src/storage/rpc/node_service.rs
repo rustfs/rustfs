@@ -76,6 +76,7 @@ use uuid::Uuid;
 #[cfg(feature = "e2e-test-hooks")]
 mod e2e_rpc_delay;
 pub(crate) mod heal;
+mod iam_cache;
 pub(crate) mod mrf;
 
 const LOG_COMPONENT_STORAGE: &str = "storage";
@@ -2679,7 +2680,9 @@ impl Node for NodeService {
             }));
         };
 
-        let resp = iam_sys.delete_user(&access_key, false).await;
+        // The sender already committed the deletion. A delayed notification
+        // must never delete an account recreated under the same name.
+        let resp = iam_sys.refresh_user_revision(&access_key, None).await;
         if let Err(err) = resp {
             return Ok(Response::new(DeleteUserResponse {
                 error_code: None,
@@ -2877,6 +2880,17 @@ impl Node for NodeService {
     }
 
     async fn signal_service(&self, request: Request<SignalServiceRequest>) -> Result<Response<SignalServiceResponse>, Status> {
+        // This signal has no legacy/digestless form. The common verifier
+        // checks the complete canonical body whenever a digest is present.
+        if request
+            .get_ref()
+            .vars
+            .as_ref()
+            .and_then(|vars| vars.value.get(PEER_RESTSUB_SYS))
+            .is_some_and(|subsystem| subsystem == rustfs_protos::KMS_RELOAD_V5)
+        {
+            require_incarnation_body_digest(&request)?;
+        }
         verify_node_signal_body(&request, "signal service")?;
         let request = request.into_inner();
         let vars = match request.vars {
@@ -2905,6 +2919,24 @@ impl Node for NodeService {
                 // KMS configuration is persisted outside the server config
                 // document, so it converges through its own reload rather than
                 // through the server config publication fence.
+                if sub_system == rustfs_protos::KMS_RELOAD_V5 {
+                    let ack = match (
+                        self.server_ctx.as_deref(),
+                        vars.get(rustfs_protos::KMS_RELOAD_CHALLENGE),
+                        vars.get(rustfs_protos::KMS_RELOAD_PROOF),
+                    ) {
+                        (Some(slot), Some(challenge), Some(proof)) if !dry_run && vars.len() == 5 => {
+                            match slot.kms_reload_handler() {
+                                Some(reload) => reload(slot, challenge, proof).await,
+                                None => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let mut response = signal_service_response(ack.is_some(), None);
+                    response.get_mut().config_fingerprint = ack;
+                    return Ok(response);
+                }
                 if sub_system == KMS_SIGNAL_SUBSYSTEM {
                     return Ok(kms_dynamic_config_signal_response(dry_run).await);
                 }
@@ -3315,6 +3347,13 @@ impl Node for NodeService {
             .map_err(|_| Status::unavailable("scanner publication lease response authentication is unavailable"))?
             .into();
         Ok(Response::new(response))
+    }
+
+    async fn refresh_iam_cache(
+        &self,
+        request: Request<RefreshIamCacheRequest>,
+    ) -> Result<Response<RefreshIamCacheResponse>, Status> {
+        self.apply_iam_cache_refresh(request).await
     }
 
     async fn mrf_lifecycle(&self, request: Request<MrfLifecycleRequest>) -> Result<Response<MrfLifecycleResponse>, Status> {
@@ -3857,7 +3896,7 @@ mod tests {
         LoadServiceAccountRequest, LoadTransitionTierConfigRequest, LoadUserRequest, LocalStorageInfoRequest, MakeBucketRequest,
         MakeVolumeRequest, MakeVolumesRequest, MrfLifecycleRequest, Mss, PingRequest, PoolMetaNativeRecoveryRequest,
         PreparePartTransactionRequest, ReadAllRequest, ReadAtRequest, ReadMultipleRequest, ReadVersionRequest, ReadXlRequest,
-        RecoverDeleteTransactionRequest, RecoverMultipartSourceRequest, ReloadPoolMetaRequest,
+        RecoverDeleteTransactionRequest, RecoverMultipartSourceRequest, RefreshIamCacheRequest, ReloadPoolMetaRequest,
         ReloadSiteReplicationConfigRequest, RenameDataBatchItem, RenameDataBatchRequest, RenameDataRequest, RenameFileRequest,
         RenamePartRequest, ScannerActivityRequest, ScannerDirtyUsageSnapshotRequest, ScannerPublicationLeaseReleaseRequest,
         ScannerPublicationLeaseRequest, ServerInfoRequest, SettlePartTransactionRequest, SignalServiceRequest,
@@ -5126,6 +5165,38 @@ mod tests {
         let service = make_server();
         // LocalPeerS3Client is a struct, not an Option, so we just check it exists
         assert!(format!("{:?}", service.local_peer).contains("LocalPeerS3Client"));
+    }
+
+    fn iam_cache_refresh_request() -> RefreshIamCacheRequest {
+        RefreshIamCacheRequest::for_member(
+            uuid::Uuid::new_v4(),
+            &"a".repeat(64),
+            "member",
+            "http://node:9000",
+            "owner",
+            rustfs_protos::IamCacheRevision::User(Some([1; 16])),
+        )
+    }
+
+    #[tokio::test]
+    async fn iam_cache_refresh_requires_a_bound_rpc_before_accessing_the_instance() {
+        let service = make_server_for_context(None);
+        let request = iam_cache_refresh_request();
+        let digest = request.canonical_body().unwrap();
+        let mut without_auth = tonic::Request::new(request.clone());
+        set_tonic_canonical_body_digest(&mut without_auth, &digest).unwrap();
+        let mut without_body = tonic::Request::new(request.clone());
+        mark_v2_authenticated(&mut without_body);
+        for incomplete in [without_auth, without_body] {
+            assert_eq!(
+                service.refresh_iam_cache(incomplete).await.unwrap_err().code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+        let mut signed = tonic::Request::new(request);
+        set_tonic_canonical_body_digest(&mut signed, &digest).unwrap();
+        mark_v2_authenticated(&mut signed);
+        assert_eq!(service.refresh_iam_cache(signed).await.unwrap_err().code(), tonic::Code::Unavailable);
     }
 
     mod mrf_lifecycle_rpc_tests {
@@ -13427,6 +13498,7 @@ mod tests {
         assert_tampered!(load_user, LoadUserRequest::default());
         assert_tampered!(load_service_account, LoadServiceAccountRequest::default());
         assert_tampered!(load_group, LoadGroupRequest::default());
+        assert_tampered!(refresh_iam_cache, iam_cache_refresh_request());
         assert_tampered!(reload_site_replication_config, ReloadSiteReplicationConfigRequest::default());
         assert_tampered!(signal_service, SignalServiceRequest::default());
         assert_tampered!(
@@ -14074,6 +14146,42 @@ mod tests {
         // KMS configuration is not a server config subsystem: it converges
         // through its own branch, so it must stay out of this allow-list.
         assert!(!super::supports_dynamic_config_rpc(KMS_SIGNAL_SUBSYSTEM));
+    }
+
+    #[tokio::test]
+    async fn kms_reload_v5_requires_a_bound_signal_and_an_installed_server() {
+        let service = create_test_node_service();
+        let signal = || {
+            Request::new(SignalServiceRequest {
+                vars: Some(Mss {
+                    value: HashMap::from([
+                        (PEER_RESTSIGNAL.to_string(), SERVICE_SIGNAL_RELOAD_DYNAMIC.to_string()),
+                        (PEER_RESTSUB_SYS.to_string(), rustfs_protos::KMS_RELOAD_V5.to_owned()),
+                        (PEER_RESTDRY_RUN.to_string(), "false".to_owned()),
+                        (rustfs_protos::KMS_RELOAD_CHALLENGE.to_owned(), uuid::Uuid::new_v4().to_string()),
+                        (rustfs_protos::KMS_RELOAD_PROOF.to_owned(), "0".repeat(64)),
+                    ]),
+                }),
+            })
+        };
+        let error = service.signal_service(signal()).await.expect_err("unsigned reload");
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        let mut bound = signal();
+        let body = bound.get_ref().canonical_body().expect("canonical signal");
+        set_tonic_canonical_body_digest(&mut bound, &body).expect("bind signal");
+        mark_v2_authenticated(&mut bound);
+        let response = service
+            .signal_service(bound)
+            .await
+            .expect("uninstalled response")
+            .into_inner();
+        assert!(!response.success);
+        assert!(response.error_info.is_none() && response.config_fingerprint.is_none());
+        let mut changed = signal();
+        set_tonic_canonical_body_digest(&mut changed, &body).expect("old digest");
+        mark_v2_authenticated(&mut changed);
+        let error = service.signal_service(changed).await.expect_err("wrong challenge");
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
     }
 
     #[tokio::test]

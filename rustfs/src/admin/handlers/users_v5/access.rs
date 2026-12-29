@@ -5,11 +5,12 @@
 //! group policy documents nor inherited permissions are part of this edit.
 
 use super::{DirectoryRequest, User, mutations::write_error, user_etag};
+use crate::admin::handlers::iam_directory_v5::IamWrite;
 use crate::admin::handlers::{
-    admin_v5::{can_write_local_settings, read_limited_json_body, valid_etag},
+    admin_v5::{read_limited_json_body, valid_etag},
     bucket_settings_v5::{authenticate_settings_request, present_request_id, present_value},
-    groups_v5::{batch, standalone_write},
-    iam_directory_v5::{MAX_IAM_PATH_SEGMENT_BYTES, confirm_iam_change, user_action_id},
+    groups_v5::batch,
+    iam_directory_v5::{MAX_IAM_PATH_SEGMENT_BYTES, user_action_id},
     mutation_receipt_v5::{Admission, Request},
     pagination_v5::valid_id,
     policies::bindings_v5::PolicyBinding,
@@ -22,11 +23,11 @@ use matchit::Params;
 use rustfs_iam::sys::{SITE_REPLICATOR_SERVICE_ACCOUNT, UserAccessRecord};
 use rustfs_madmin::AccountStatus;
 use rustfs_policy::policy::action::AdminAction;
+use rustfs_protos::IamCacheRevision;
 use rustfs_s3_types::{S3Result, s3_error};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
 use uuid::Uuid;
 
 pub(in crate::admin::handlers) struct SetUserAccessV5Handler;
@@ -170,14 +171,15 @@ impl Operation for SetUserAccessV5Handler {
             (AdminAction::RemoveUserFromGroupAdminAction, change.remove_groups.len()),
         ];
         authorize(&DirectoryRequest::resolve(&req).await?, &actions).await?;
-        if !can_write_local_settings(&store) {
-            return Err(s3_error!(ServiceUnavailable));
-        }
-        let guards = standalone_write(store.clone()).await?;
+        let guards = IamWrite::acquire(
+            &req,
+            &store,
+            "SetUserAccess",
+            change.policies.is_some() && change.add_groups.is_empty() && change.remove_groups.is_empty(),
+        )
+        .await?;
         let current = authenticate_settings_request(&mut req).await?;
-        if !Arc::ptr_eq(&store, &current) || !can_write_local_settings(&store) {
-            return Err(s3_error!(ServiceUnavailable));
-        }
+        guards.check(&current)?;
         let directory = DirectoryRequest::resolve(&req).await?;
         authorize(&directory, &actions).await?;
         if directory.disabled("GetUser") {
@@ -201,34 +203,51 @@ impl Operation for SetUserAccessV5Handler {
             &(&id, &change.etag, &change.policies, &change.add_groups, &change.remove_groups),
             || caller.ok_or_else(|| s3_error!(AccessDenied)),
         )?;
-        if let Some(value) = request.lookup(&store).await? {
+        if let Some(value) = guards.lookup(&request, &ctx, &id).await? {
             return response(&id, value);
         }
         tokio::spawn(async move {
-            let _guards = guards;
-            let plan = iam
-                .prepare_user_access(&id, &change.add_groups, &change.remove_groups, change.policies.as_deref(), |record| {
-                    access_etag(store.id, &id, record) == change.etag
-                })
-                .await
-                .map_err(write_error)?;
-            let permit = match request.begin(&store).await? {
-                Admission::Replay(value) => return response(&id, value),
-                Admission::Fresh(permit) => permit,
-            };
+            let matches = |record: &UserAccessRecord| access_etag(store.id, &id, record) == change.etag;
             let mut changed = false;
-            let next = confirm_iam_change(
-                plan.commit_tracked(&mut changed).await.map_err(write_error),
-                changed,
-                revoke_express_principal_cluster_wide(Some(&ctx), [id.as_str()]),
-            )
-            .await?;
+            let (permit, committed) = if let Some(site) = guards.site() {
+                let policies = change.policies.as_deref().ok_or_else(|| s3_error!(InvalidArgument))?;
+                let plan = iam
+                    .prepare_user_policy_replacement(&id, policies, matches)
+                    .await
+                    .map_err(write_error)?;
+                let permit = match request.begin(&store).await? {
+                    Admission::Replay(value) => return response(&id, value),
+                    Admission::Fresh(permit) => permit,
+                };
+                (permit, plan.commit_fenced(&mut changed, site).await)
+            } else {
+                let plan = iam
+                    .prepare_user_access(&id, &change.add_groups, &change.remove_groups, change.policies.as_deref(), matches)
+                    .await
+                    .map_err(write_error)?;
+                let permit = match request.begin(&store).await? {
+                    Admission::Replay(value) => return response(&id, value),
+                    Admission::Fresh(permit) => permit,
+                };
+                (permit, plan.commit_tracked(&mut changed).await)
+            };
+            let next = guards
+                .confirm(
+                    committed.map_err(write_error),
+                    changed,
+                    revoke_express_principal_cluster_wide(Some(&ctx), [id.as_str()]),
+                )
+                .await?;
             let receipt = json!({
                 "status":if next.status==AccountStatus::Enabled {"ENABLED"}else{"DISABLED"},
                 "etag":user_etag(store.id,&id,next.direct.principal_revision),
                 "accessEtag":access_etag(store.id, &id, &next),
             });
-            permit.finish(&receipt).await?;
+            let revision = IamCacheRevision::UserAccess {
+                principal: next.direct.principal_revision,
+                mapping: next.direct.mapping_revision,
+            };
+            guards.finish(permit, &ctx, &id, revision, &receipt).await?;
             response(&id, receipt)
         })
         .await

@@ -43,7 +43,7 @@ struct RegisterAdminEndpoint {
     expected_revision: u64,
 }
 
-pub(super) struct SiteAdminEndpointHandler;
+pub(in crate::admin::handlers) struct SiteAdminEndpointHandler;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -51,7 +51,7 @@ struct AdminEndpointQuery {
     deployment_id: Uuid,
 }
 
-pub(super) struct GetSiteAdminEndpointHandler;
+pub(in crate::admin::handlers) struct GetSiteAdminEndpointHandler;
 
 #[async_trait::async_trait]
 impl Operation for GetSiteAdminEndpointHandler {
@@ -59,9 +59,16 @@ impl Operation for GetSiteAdminEndpointHandler {
         let credential = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationAddAction).await?;
         reject_site_replicator_on_public_admin(&credential)?;
         let deployment_id = registration_deployment_id(req.uri().query())?;
-        let binding = load_site_admin_endpoint(&HOST, deployment_id)
-            .await?
-            .ok_or_else(|| s3_error!(NoSuchKey, "site replication management registration not found"))?;
+        let binding = load_site_admin_endpoint(&HOST, deployment_id).await?.ok_or_else(|| {
+            if crate::admin::route_table::is_admin_v5_path(req.uri().path()) {
+                let mut error =
+                    rustfs_s3_types::S3Error::new(rustfs_s3_types::S3ErrorCode::Custom("SiteAdminEndpointNotFound".into()));
+                error.set_status_code(StatusCode::NOT_FOUND);
+                error
+            } else {
+                s3_error!(NoSuchKey, "site replication management registration not found")
+            }
+        })?;
         owned_json_response(
             StatusCode::OK,
             &serde_json::json!({
@@ -90,7 +97,12 @@ impl Operation for SiteAdminEndpointHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let credential = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationAddAction).await?;
         reject_site_replicator_on_public_admin(&credential)?;
-        let input: RegisterAdminEndpoint = read_site_replication_json(req, "", false).await?;
+        let input: RegisterAdminEndpoint = if crate::admin::route_table::is_admin_v5_path(req.uri().path()) {
+            let mut req = req;
+            crate::admin::handlers::admin_v5::read_limited_json_body(&mut req, rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE).await?
+        } else {
+            read_site_replication_json(req, "", false).await?
+        };
         if input.access_key.is_empty() || input.secret_key.is_empty() {
             return Err(s3_error!(InvalidRequest, "site replication registration requires peer credentials"));
         }
@@ -99,7 +111,7 @@ impl Operation for SiteAdminEndpointHandler {
         let management = PeerConnection::new(&input.admin_endpoint, false, &input.admin_ca_cert_pem)?;
         let body = PeerAdminRequest::get(
             &management,
-            "/rustfs/admin/v3/site-replication/metainfo?peer-state=true",
+            "/rustfs/admin/peer/v5/siteReplication/metadata?peer-state=true",
             &input.access_key,
         )
         .send_get(&input.secret_key)
@@ -199,12 +211,12 @@ pub(super) fn require_same_deployment(expected: Uuid, observed: &str) -> S3Resul
     Ok(())
 }
 
-pub(super) async fn site_add_management_connection(site: &PeerSite) -> S3Result<(PeerConnection, Option<Uuid>)> {
+pub(super) async fn site_add_management_connection(site: &PeerSite) -> S3Result<(PeerConnection, Uuid)> {
     let data = PeerConnection::try_from(site)?;
-    if let Some(binding) = find_site_admin_endpoint(&HOST, &data).await? {
-        return Ok((binding.management_connection()?, Some(binding.deployment_id())));
-    }
-    Ok((data, None))
+    let binding = find_site_admin_endpoint(&HOST, &data)
+        .await?
+        .ok_or_else(|| s3_error!(PreconditionFailed, "site management endpoint is not registered"))?;
+    Ok((binding.management_connection()?, binding.deployment_id()))
 }
 
 pub(super) async fn registered_peer(deployment_id: &str) -> S3Result<Option<SiteAdminEndpoint>> {

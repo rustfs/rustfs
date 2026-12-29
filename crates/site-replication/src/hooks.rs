@@ -18,7 +18,7 @@ use rustfs_lifecycle::parse_lifecycle_date;
 use rustfs_policy::policy::BucketPolicy;
 use rustfs_s3_types::s3_error;
 
-pub const SITE_REPLICATION_PEER_BUCKET_OPS_PATH: &str = "/rustfs/admin/v3/site-replication/peer/bucket-ops";
+pub const SITE_REPLICATION_PEER_BUCKET_OPS_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/bucketOperations";
 
 pub const SITE_REPLICATION_BUCKET_OP_MAKE_WITH_VERSIONING: &str = "make-with-versioning";
 
@@ -43,7 +43,7 @@ pub struct SiteReplicationBootstrapPlan {
 
 pub fn bootstrap_bucket_op_path(bucket: &str, operation: &str) -> String {
     format!(
-        "/rustfs/admin/v3/site-replication/peer/bucket-ops?{}",
+        "/rustfs/admin/peer/v5/siteReplication/bucketOperations?{}",
         form_urlencoded::Serializer::new(String::new())
             .append_pair("bucket", bucket)
             .append_pair("operation", operation)
@@ -692,7 +692,7 @@ fn site_replication_delete_bucket_path(bucket: &str, force_delete: bool) -> Stri
         "delete-bucket"
     };
     format!(
-        "/rustfs/admin/v3/site-replication/peer/bucket-ops?{}",
+        "/rustfs/admin/peer/v5/siteReplication/bucketOperations?{}",
         form_urlencoded::Serializer::new(String::new())
             .append_pair("bucket", bucket)
             .append_pair("operation", operation)
@@ -984,7 +984,7 @@ pub fn site_replication_bucket_meta_hook(
         broadcast_site_replication_json_with_runtime(
             host,
             &runtime,
-            "/rustfs/admin/v3/site-replication/peer/bucket-meta",
+            "/rustfs/admin/peer/v5/siteReplication/bucketMetadata",
             &encode_bucket_meta_wire_item(item),
         )
         .await

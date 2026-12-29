@@ -255,6 +255,32 @@ impl Operation for GatewayKeyInventoryHandler {
     }
 }
 
+fn v5_inventory_query(query: Option<&str>) -> S3Result<InventoryQuery> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Selectors {
+        bucket: Option<String>,
+        max_findings: Option<String>,
+    }
+
+    let selectors: Selectors = super::pagination_v5::parse_query(query)?;
+    if let Some(bucket) = &selectors.bucket {
+        crate::storage::ecstore_bucket::utils::check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidArgument))?;
+    }
+    let max_findings = match selectors.max_findings {
+        Some(raw) => raw
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=MAX_FINDINGS_LIMIT).contains(n) && raw.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| s3_error!(InvalidArgument))?,
+        None => DEFAULT_MAX_FINDINGS,
+    };
+    Ok(InventoryQuery {
+        bucket: selectors.bucket,
+        max_findings,
+    })
+}
+
 pub(super) struct GetGatewayKeyInventoryV5Handler;
 
 #[async_trait::async_trait]
@@ -263,28 +289,33 @@ impl Operation for GetGatewayKeyInventoryV5Handler {
         if req.method() != Method::GET {
             return Err(s3_error!(MethodNotAllowed));
         }
-        if req.uri().query().is_some() || !req.body_is_known_empty() {
+        if !req.body_is_known_empty() {
             return Err(s3_error!(InvalidArgument));
         }
+        let query = v5_inventory_query(req.uri().query())?;
         let input_cred = req
             .credentials()
             .ok_or_else(|| s3_error!(InvalidRequest, "get cred failed"))?;
+        let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let generation = store.topology_generation();
         let (cred, owner) = authenticate_envelope_credentials_with_context(input_cred, req.envelope()).await?;
         let report = rustfs_iam::sys::with_scoped_root_credentials(
             action_credentials_from_envelope(req.envelope()),
             inventory(
-                InventoryQuery {
-                    bucket: None,
-                    max_findings: DEFAULT_MAX_FINDINGS,
-                },
+                query,
                 req.headers(),
                 &cred,
                 owner,
                 AdminRequestOrigin::with_server_context(req.envelope()),
-                || object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable)),
+                || Ok(store.clone()),
             ),
         )
         .await?;
+        if generation != store.topology_generation()
+            || !object_store_from_envelope(req.envelope()).is_some_and(|active| Arc::ptr_eq(&store, &active))
+        {
+            return Err(s3_error!(ServiceUnavailable));
+        }
         owned_json_response(StatusCode::OK, &inventory_view(&report))
     }
 }
@@ -520,6 +551,53 @@ mod tests {
         );
     }
 
+    #[test]
+    fn v5_inventory_rejects_invalid_or_ambiguous_selectors() {
+        assert_eq!(
+            v5_inventory_query(None).unwrap(),
+            InventoryQuery {
+                bucket: None,
+                max_findings: DEFAULT_MAX_FINDINGS
+            }
+        );
+        assert_eq!(
+            v5_inventory_query(Some("maxFindings=10000&bucket=photos")).unwrap(),
+            InventoryQuery {
+                bucket: Some("photos".into()),
+                max_findings: MAX_FINDINGS_LIMIT
+            }
+        );
+        for raw in [
+            "bucket=",
+            "bucket=ab",
+            "bucket=photos&bucket=photos",
+            "bucket=photos&%62ucket=other",
+            "bucket=photos%2Fkey",
+            "bucket=photos&unknown=1",
+            "bucket=%FF",
+            "maxFindings=1&maxFindings=2",
+            "maxFindings=",
+            "maxFindings=0",
+            "maxFindings=10001",
+            "maxFindings=%2B1",
+            "maxFindings=1.0",
+            "max-findings=2",
+        ] {
+            assert_eq!(v5_inventory_query(Some(raw)).unwrap_err().code(), &S3ErrorCode::InvalidArgument, "{raw}");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn v5_inventory_never_broadens_invalid_limits(input in ".{0,64}") {
+            let query = format!("bucket=photos&maxFindings={}", urlencoding::encode(&input));
+            let limit = input.parse::<usize>().ok()
+                .filter(|n| (1..=MAX_FINDINGS_LIMIT).contains(n) && input.bytes().all(|b| b.is_ascii_digit()));
+            let expected = limit.map(|max_findings| InventoryQuery { bucket: Some("photos".into()), max_findings });
+            proptest::prop_assert_eq!(v5_inventory_query(Some(&query)).ok(), expected);
+        }
+    }
+
     #[tokio::test]
     async fn v5_inventory_does_not_accept_legacy_queries_bodies_or_missing_credentials() {
         let path = "/rustfs/admin/v5/gatewayKeyInventory";
@@ -531,7 +609,7 @@ mod tests {
             ),
             (
                 TestRequest::new(Method::GET, format!("{path}?bucket=photos")),
-                S3ErrorCode::InvalidArgument,
+                S3ErrorCode::InvalidRequest,
             ),
             (TestRequest::new(Method::GET, path).body(b"{}".to_vec()), S3ErrorCode::InvalidArgument),
             (TestRequest::new(Method::POST, path), S3ErrorCode::MethodNotAllowed),
@@ -802,6 +880,20 @@ mod ghsa_6277_tests {
             assert_eq!(response.into_parts().0, StatusCode::OK);
 
             let v5 = "/rustfs/admin/v5/gatewayKeyInventory";
+            let allowed = format!("{v5}?bucket=allowed&maxFindings=1");
+            let response = GetGatewayKeyInventoryV5Handler
+                .call(inventory_request(&allowed, scoped_user, scoped_secret), Params::new())
+                .await
+                .expect("bucket-scoped V5 reads do not require cluster-wide access");
+            assert_eq!(response.into_parts().0, StatusCode::OK);
+            for bucket in ["restricted", "shared"] {
+                let path = format!("{v5}?bucket={bucket}&maxFindings=1");
+                let error = GetGatewayKeyInventoryV5Handler
+                    .call(inventory_request(&path, deny_user, deny_secret), Params::new())
+                    .await
+                    .expect_err("a findings cap must not bypass any bucket or key authorization");
+                assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+            }
             for (user, secret) in [(deny_user, deny_secret), (scoped_user, scoped_secret)] {
                 let error = GetGatewayKeyInventoryV5Handler
                     .call(inventory_request(v5, user, secret), Params::new())

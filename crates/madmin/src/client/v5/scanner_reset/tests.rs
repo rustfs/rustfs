@@ -161,3 +161,35 @@ proptest! {
         prop_assert_eq!(reset_input(ETAG,&"é".repeat(count),Some(REQUEST)).is_ok(),(1..=256).contains(&count));
     }
 }
+
+#[tokio::test]
+async fn named_resets_read_the_scanner_once_and_submit_conditional_operations() {
+    for usage in [true, false] {
+        let scanner = json!({"name":"scanner","etag":ETAG,"state":"RUNNING"});
+        let server = TestServer::sequence(vec![
+            (scanner.to_string(), 200, String::new()),
+            (ACCEPTED.into(), 202, String::new()),
+        ])
+        .await;
+        let sdk = client(&server);
+        let operation = if usage {
+            sdk.scanner_usage_state_accept_full_rebuild_intent(REQUEST).await
+        } else {
+            sdk.scanner_cycle_state_reset_full_rescan().await
+        }
+        .expect("operation");
+        assert_eq!(operation.name, NAME);
+        assert_eq!(server.request_count(), 2);
+        let sent = server.recorded();
+        assert!(sent.path.ends_with(if usage {
+            "/v5/scanner:resetUsage"
+        } else {
+            "/v5/scanner:resetCycle"
+        }));
+        let input: Value = serde_json::from_str(&sent.body).expect("signed request");
+        assert_eq!(input["etag"], ETAG);
+        if usage {
+            assert_eq!(input["requestId"], REQUEST);
+        }
+    }
+}

@@ -143,7 +143,11 @@ mkdir -p data logs
 chown -R 10001:10001 data logs
 
 # Using latest version
-docker run -d -p 9000:9000 -p 127.0.0.1:9001:9001 -v $(pwd)/data:/data -v $(pwd)/logs:/logs rustfs/rustfs:latest
+docker run -d -p 9000:9000 -p 127.0.0.1:9001:9001 \
+  -e RUSTFS_CONSOLE_S3_ENDPOINT=http://127.0.0.1:9000 \
+  -e RUSTFS_CONSOLE_STS_ENDPOINT=http://127.0.0.1:9000 \
+  -e RUSTFS_CORS_ALLOWED_ORIGINS=http://127.0.0.1:9001 \
+  -v "$(pwd)/data:/data" -v "$(pwd)/logs:/logs" rustfs/rustfs:latest
 
 # Using specific version
 docker run -d -p 9000:9000 -p 127.0.0.1:9001:9001 -v $(pwd)/data:/data -v $(pwd)/logs:/logs rustfs/rustfs:1.0.5
@@ -167,7 +171,11 @@ If you use [podman](https://github.com/containers/podman) instead of docker, you
 mkdir -p data logs
 
 # Run the container (podman will automatically set the folders ownership)
-podman run -d -p 9000:9000 -p 127.0.0.1:9001:9001 -v $(pwd)/data:/data:Z,U -v $(pwd)/logs:/logs:Z,U rustfs/rustfs:latest
+podman run -d -p 9000:9000 -p 127.0.0.1:9001:9001 \
+  -e RUSTFS_CONSOLE_S3_ENDPOINT=http://127.0.0.1:9000 \
+  -e RUSTFS_CONSOLE_STS_ENDPOINT=http://127.0.0.1:9000 \
+  -e RUSTFS_CORS_ALLOWED_ORIGINS=http://127.0.0.1:9001 \
+  -v "$(pwd)/data:/data:Z,U" -v "$(pwd)/logs:/logs:Z,U" rustfs/rustfs:latest
 ```
 
 If you enable TLS with a bind-mounted certificate directory, prepare that mount the same way:
@@ -183,9 +191,13 @@ You can also use Docker Compose. Using the `docker-compose-simple.yml` file in t
 docker compose -f docker-compose-simple.yml up -d
 ```
 
+Open the local Console at `http://127.0.0.1:9001/rustfs/console/`. The browser uses `http://127.0.0.1:9000` for S3 and STS. Use `127.0.0.1` consistently because `localhost` is a different browser origin. The `dev` profile in `docker-compose.yml` uses ports 9011 and 9010 for its additional instance. The optional `proxy` profile serves S3, STS and Console assets. Use the restricted management port for the full Console and Admin V5.
+
 The Compose examples publish S3 on the host and bind management to host loopback. With `docker-compose-simple.yml`, `RUSTFS_CONSOLE_PORT` sets the host management port while the container still listens on 9001. Set `RUSTFS_MANAGEMENT_HOST_IP` to an explicit private host address when a remote management client needs access. A proxy on a restricted container network can reach `rustfs:9001` without a host management port mapping.
 
-The decommission example publishes the RustFS S3 API at `http://localhost:9100` and management at `http://127.0.0.1:9101`. The observability example publishes them at `http://localhost:9000` and `http://127.0.0.1:9001`. Both use container ports 9000 and 9001. The [site replication example](.docker/test/site-replication/README.md#ports) maps those container ports separately for each site.
+For TLS or remote browsers, override `RUSTFS_CONSOLE_S3_ENDPOINT` and `RUSTFS_CONSOLE_STS_ENDPOINT` with [browser-reachable URLs](crates/config/README.md#browser-endpoints-for-the-embedded-console) and set `RUSTFS_CORS_ALLOWED_ORIGINS` to the exact Console origin, including any non-default port. If a trusted same-origin proxy already routes S3 and STS, set all three Compose variables to empty strings to disable the local defaults.
+
+The decommission example publishes the RustFS S3 API at `http://127.0.0.1:9100` and management at `http://127.0.0.1:9101`. The observability example publishes them at `http://127.0.0.1:9000` and `http://127.0.0.1:9001`. Both use container ports 9000 and 9001. The [site replication example](.docker/test/site-replication/README.md#ports) maps those container ports separately for each site.
 
 Release and source development images advertise only the S3 port for automatic publication (`-P`). Publish management explicitly with `-p 127.0.0.1:9001:9001` when the host needs access. `RUSTFS_CONSOLE_ENABLE=false` disables the web UI while preserving the management listener. With host networking, set `RUSTFS_CONSOLE_ADDRESS` to a loopback or private host address because the container binds directly on the host network. Limit access to port 9001 on shared container or Pod networks.
 
@@ -339,7 +351,7 @@ Follow the [SwarmCLI chart guide](https://docs.rustfs.com/en/installation/cloud-
 
 ### Accessing RustFS
 
-1. **Access the Console**: Open your web browser and navigate to `http://localhost:9001` to access the RustFS console.
+1. **Open the Console** at `http://127.0.0.1:9001/rustfs/console/` for the local container examples above. For other deployments, use the configured management URL.
     - Default credentials: `rustfsadmin` / `rustfsadmin`
 2. **Create a Bucket**: Use the console to create a new bucket for your objects.
 3. **Upload Objects**: You can upload files directly through the console or use S3-compatible APIs/clients to interact with your RustFS instance.

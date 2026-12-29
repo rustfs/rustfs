@@ -87,6 +87,7 @@ uuid = { workspace = true }
 doctest = false
 
 [dev-dependencies]
+proptest = { workspace = true }
 rcgen = { workspace = true }
 serde_json = { workspace = true }
 temp-env = { workspace = true, features = ["async_closure"] }
