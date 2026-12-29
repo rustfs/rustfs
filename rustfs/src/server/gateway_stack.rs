@@ -51,6 +51,8 @@
 mod admin;
 pub(in crate::server) mod compatibility;
 mod control_plane;
+#[cfg(test)]
+pub(crate) use control_plane::host_license_routes;
 mod express_listing;
 pub(in crate::server) mod indeterminate_audit;
 mod reserved_console;

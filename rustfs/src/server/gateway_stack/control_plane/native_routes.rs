@@ -439,7 +439,7 @@ pub(super) fn append_rows(rows: &mut Vec<OverlayRow>) {
 }
 
 pub(super) fn contains(name: &str) -> bool {
-    ROWS.iter().any(|row| row.name == name)
+    matches!(name, super::license::GET | super::license::PUT) || ROWS.iter().any(|row| row.name == name)
 }
 
 #[cfg(test)]

@@ -1007,6 +1007,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         route_sample(Method::GET, "?replication-check/{bucket}", "?replication-check/demo-bucket"),
         route(Method::GET, "?events/"),
         route_sample(Method::GET, "?events/{bucket}", "?events/demo-bucket"),
+        admin_route(Method::GET, "/v3/license"),
+        admin_route(Method::PUT, "/v3/license"),
         admin_route(Method::GET, "/v3/integrity/readiness"),
         admin_route_sample(Method::GET, "/v3/integrity/{bucket}/inventory", "/v3/integrity/example/inventory"),
         admin_route_sample(Method::POST, "/v3/integrity/{bucket}/jobs", "/v3/integrity/example/jobs"),
@@ -2121,6 +2123,10 @@ fn admin_route_census() {
         let path = super::route_table::canonicalize_admin_path(path);
         declared.insert(format!("{method}|{path}"));
     };
+    // The host also declares operations in its assembled gateway dialect.
+    for (method, path) in crate::server::gateway_stack::host_license_routes() {
+        register(method.as_str(), path);
+    }
     for row in native::host_routes() {
         register(row.method, row.path);
         if let Some(alias) = row.alias {

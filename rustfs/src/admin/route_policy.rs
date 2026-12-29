@@ -1849,6 +1849,8 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         CONFIG_UPDATE,
         RouteRiskLevel::High,
     ),
+    admin(HttpMethod::Get, "/rustfs/admin/v3/license", SERVER_INFO, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Put, "/rustfs/admin/v3/license", CONFIG_UPDATE, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v3/config", CONFIG_UPDATE, RouteRiskLevel::High),
     admin(HttpMethod::Put, "/rustfs/admin/v3/config", CONFIG_UPDATE, RouteRiskLevel::High),
     admin(
@@ -4453,6 +4455,12 @@ mod tests {
         assert_not_action(HttpMethod::Get, "/rustfs/admin/v4/heal/delete-residue/inspect", SERVER_INFO);
         assert_action(HttpMethod::Post, "/rustfs/admin/v4/heal/delete-residue/discard", HEAL);
         assert_not_action(HttpMethod::Post, "/rustfs/admin/v4/heal/delete-residue/discard", SERVER_INFO);
+    }
+
+    #[test]
+    fn license_inspection_and_installation_have_distinct_permissions() {
+        assert_action(HttpMethod::Get, "/rustfs/admin/v3/license", SERVER_INFO);
+        assert_action(HttpMethod::Put, "/rustfs/admin/v3/license", CONFIG_UPDATE);
     }
 
     #[test]

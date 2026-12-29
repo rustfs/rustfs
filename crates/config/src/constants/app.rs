@@ -382,6 +382,9 @@ pub const ENV_RUSTFS_LICENSE: &str = "RUSTFS_LICENSE";
 /// Environment variable for the RSA public key used to verify server licenses.
 pub const ENV_RUSTFS_LICENSE_PUBLIC_KEY: &str = "RUSTFS_LICENSE_PUBLIC_KEY";
 
+/// Independently trusted Ed25519 key for Connect server licenses (unpadded base64url).
+pub const ENV_RUSTFS_SERVER_LICENSE_PUBLIC_KEY: &str = "RUSTFS_SERVER_LICENSE_PUBLIC_KEY";
+
 /// Default log filename for rustfs
 /// This is the default log filename for rustfs.
 /// It is used to store the logs of the application.

@@ -112,6 +112,13 @@ pub(crate) mod error {
     pub(crate) use crate::storage::storage_api::{QuotaError, StorageError};
 }
 
+pub(crate) mod license {
+    pub(crate) use crate::storage::storage_api::{
+        ECStore, StorageError, ecstore_config::com::read_config_limited_no_lock, save_config_no_lock,
+        with_config_object_read_lock, with_config_object_write_lock,
+    };
+}
+
 pub(crate) mod kms {
     pub(crate) mod contract {
         pub(crate) mod bucket {

@@ -2300,6 +2300,7 @@ fn run_server<'a>(
             .map_err(|_| Error::other("startup CAS gate release timed out"))??;
         }
 
+        crate::license::cluster::start(store.clone(), server_ctx.clone(), ctx.clone()).await;
         let capacity_tasks = crate::capacity::capacity_integration::init_capacity_management_managed().await;
 
         #[cfg(all(test, unix))]

@@ -436,6 +436,24 @@ pub mod compression {
 
 pub mod config {
     pub mod com {
+        /// Read bounded metadata under the caller's config object lock, preserving corrupt empty objects.
+        ///
+        /// # Errors
+        /// Returns the storage error on read failure or corruption, including an oversized object.
+        pub async fn read_config_limited_no_lock(
+            api: std::sync::Arc<crate::store::ECStore>,
+            file: &str,
+            max_bytes: usize,
+        ) -> crate::error::Result<Vec<u8>> {
+            let opts = crate::object_api::ObjectOptions {
+                no_lock: true,
+                ..Default::default()
+            };
+            crate::config::com::read_config_limited_preserve_empty_with_metadata_opts(api, file, &opts, max_bytes)
+                .await
+                .map(|(bytes, _)| bytes)
+        }
+
         /// Preserve empty existing objects so callers can distinguish corruption from absence.
         pub async fn read_config_preserve_empty_with_metadata_opts(
             api: std::sync::Arc<crate::store::ECStore>,

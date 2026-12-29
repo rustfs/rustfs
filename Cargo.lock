@@ -10652,6 +10652,7 @@ dependencies = [
  "hyper-util",
  "insta",
  "jiff 1.1.1",
+ "jsonwebtoken",
  "libc",
  "libsystemd",
  "matchit 0.9.2",

@@ -832,6 +832,44 @@ async fn build_typed_admin_fixture() -> (rustfs_test_utils::TestECStoreEnv, Gate
     (env, stack)
 }
 
+async fn assert_server_license_admin_routes(stack: &GatewayStack, deployment: uuid::Uuid) {
+    for path in ["/rustfs/admin/v3/license", "/minio/admin/v3/license"] {
+        let (status, _, body) = Box::pin(answer_request(stack, signed(Method::GET, path, ""))).await;
+        assert_eq!(status, StatusCode::OK, "{path} read: {body}");
+        let report = serde_json::from_str::<serde_json::Value>(&body).expect("license report");
+        assert_eq!(report["deploymentId"], deployment.to_string());
+        assert!(report["licenseId"].is_null());
+        assert!(report["expiresAt"].is_null());
+
+        // A caller permitted to update configuration still needs ServerInfo for inspection.
+        let read = signed_request(Signed::Header, Method::GET, path, "", TYPED_ADMIN_USER, TYPED_ADMIN_SECRET);
+        assert_eq!(Box::pin(answer_request(stack, read)).await.0, StatusCode::FORBIDDEN);
+        let denied = signed_body_request(
+            Method::PUT,
+            path,
+            "",
+            TYPED_ADMIN_DENIED_USER,
+            TYPED_ADMIN_DENIED_SECRET,
+            Bytes::from_static(b"license"),
+        );
+        let (body, reads) = CountedBody::new(7);
+        let response = Box::pin(stack.call(denied.map(|_| body))).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "unauthorized import read a body");
+    }
+
+    let oversized = signed_body_request(
+        Method::PUT,
+        "/rustfs/admin/v3/license",
+        "",
+        TYPED_ADMIN_USER,
+        TYPED_ADMIN_SECRET,
+        Bytes::from(vec![b'a'; crate::license::cluster::MAX_BYTES + 1]),
+    );
+    let (status, _, body) = Box::pin(answer_request_full(stack, oversized)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
 async fn assert_typed_admin_permissions_and_etag(stack: &GatewayStack) {
     use serde_json::{Value, json};
 
@@ -1244,7 +1282,7 @@ fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned_objec
 async fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned_object_lambda_case() {
     use rustfs_gateway_dialect_rustfs_admin::native::{extensions, ops as native_ops};
 
-    let (_env, stack) = Box::pin(build_typed_admin_fixture()).await;
+    let (env, stack) = Box::pin(build_typed_admin_fixture()).await;
 
     // All extension rows and the selected native claimed routes are registered on the primary service,
     // while the companion Object Lambda fallback service omits native claimed routes.
@@ -1254,6 +1292,8 @@ async fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned
         assert!(fallback.operations().any(|registered| registered == row.name), "fallback {}", row.name);
     }
     let all_native_ops = [
+        "rustfs:GetV3License",
+        "rustfs:PutV3License",
         native_ops::delete_v3_bucket_etag_by_bucket::NAME,
         native_ops::delete_v3_target_by_target_type_by_target_name::NAME,
         native_ops::get_v3_bucket_etag_by_bucket::NAME,
@@ -1272,7 +1312,7 @@ async fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned
         native_ops::put_v3_site_replication_remove_v2::NAME,
         native_ops::put_v3_storage_units::NAME,
     ];
-    assert_eq!(all_native_ops.len(), 17);
+    assert_eq!(all_native_ops.len(), 19);
     for mounted in all_native_ops {
         assert!(stack.service.operations().any(|registered| registered == mounted), "{mounted}");
         assert!(
@@ -1281,10 +1321,30 @@ async fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned
         );
     }
 
+    Box::pin(assert_server_license_admin_routes(&stack, env.ecstore.id)).await;
     Box::pin(assert_typed_admin_permissions_and_etag(&stack)).await;
     Box::pin(assert_typed_admin_target_replication_and_heal_writes(&stack)).await;
     Box::pin(assert_typed_admin_delete_residue(&stack)).await;
-    Box::pin(assert_typed_admin_gets_and_object_lambda_fallback(&stack)).await;
+    // Object Lambda reaches the S3 entitlement gate, even on paths shared with admin.
+    Box::pin(crate::license::cluster::with_test_grant(env.ecstore.id, async |grant| {
+        let path = "/rustfs/admin/v3/license";
+        let import = signed_body_request(Method::PUT, path, "", TYPED_ADMIN_USER, TYPED_ADMIN_SECRET, grant.into());
+        let (status, _, body) = Box::pin(answer_request_full(&stack, import)).await;
+        if option_env!("RUSTFS_SERVER_LICENSE_PUBLIC_KEY").is_some() {
+            assert!(matches!(status, StatusCode::BAD_REQUEST | StatusCode::SERVICE_UNAVAILABLE));
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let report = serde_json::from_str::<serde_json::Value>(&body).expect("installation report");
+            assert_eq!(report["status"], "ACTIVE");
+            assert_eq!(report["deploymentId"], env.ecstore.id.to_string());
+            let (status, _, body) = Box::pin(answer_request(&stack, signed(Method::GET, path, ""))).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&body).expect("reloaded grant"), report);
+        }
+        assert!(crate::license::has_valid_license());
+        Box::pin(assert_typed_admin_gets_and_object_lambda_fallback(&stack)).await;
+    }))
+    .await;
 }
 
 #[tokio::test]

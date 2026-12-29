@@ -1394,10 +1394,11 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         | ops::get_v4_heal_mrf_cluster_responsibilities::NAME
         | ops::get_v4_heal_mrf_cluster_responsibilities_by_node_id_by_id::NAME
         | ops::post_v4_heal_mrf_cluster_responsibilities_actions::NAME => (AdminAction::HealAdminAction, ResourceShape::Service),
-        ops::get_v3_version_check::NAME | ops::get_v3_scanner_config::NAME | ops::get_v3_scanner_progress::NAME => {
-            (AdminAction::ServerInfoAdminAction, ResourceShape::Service)
-        }
-        ops::put_v3_scanner_config::NAME => (AdminAction::ConfigUpdateAdminAction, ResourceShape::Service),
+        super::license::GET
+        | ops::get_v3_version_check::NAME
+        | ops::get_v3_scanner_config::NAME
+        | ops::get_v3_scanner_progress::NAME => (AdminAction::ServerInfoAdminAction, ResourceShape::Service),
+        super::license::PUT | ops::put_v3_scanner_config::NAME => (AdminAction::ConfigUpdateAdminAction, ResourceShape::Service),
         ops::get_v3_pools_maintenance_status::NAME => match request.action {
             "admin:ServerInfo" => (AdminAction::ServerInfoAdminAction, ResourceShape::Service),
             "admin:Decommission" => (AdminAction::DecommissionAdminAction, ResourceShape::Service),
@@ -1433,6 +1434,25 @@ mod tests {
     use rustfs_gateway::{BucketName, TargetOrigin};
     use rustfs_gateway_core::op::AuthRequirement;
     use rustfs_s3_types::S3ErrorCode;
+
+    #[test]
+    fn server_license_routes_require_the_exact_action_before_reading_the_body() {
+        for (name, action, expected) in [
+            (super::super::license::GET, "admin:ServerInfo", AdminAction::ServerInfoAdminAction),
+            (super::super::license::PUT, "admin:ConfigUpdate", AdminAction::ConfigUpdateAdminAction),
+        ] {
+            let mut req = route(name, AuthRequirement::new(action, ResourceShape::Service), None);
+            assert_eq!(
+                permission(&req).unwrap(),
+                Permission::Admin {
+                    action: Action::AdminAction(expected),
+                    bucket: None
+                }
+            );
+            req.action = "admin:ListUsers";
+            assert_eq!(permission(&req).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+        }
+    }
 
     fn route<'a>(operation: &'static str, auth: AuthRequirement, bucket: Option<&'a BucketName>) -> AuthzRequest<'a> {
         AuthzRequest {

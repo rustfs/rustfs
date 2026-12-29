@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod cluster;
+
 use rustfs_crypto::{Token, parse_license_with_public_key};
 pub use rustfs_license::{
     LicenseError, LicenseMetadata, LicenseProvider, LicenseResult, LicenseStatus, SERVER_ENTITLEMENT, SharedLicenseProvider,
@@ -32,6 +34,7 @@ pub type SharedLicenseVerifier = Arc<dyn LicenseVerifier>;
 #[derive(Clone, Debug, Default)]
 struct LicenseState {
     token: Option<Token>,
+    cluster: Option<cluster::VerifiedLicense>,
     status: LicenseStatus,
 }
 
@@ -187,6 +190,9 @@ impl LicenseProvider for OpenSourceLicenseProvider {
         #[cfg(feature = "license")]
         {
             let state = license_state().read().map_err(|_| LicenseError::StatePoisoned)?;
+            if _entitlement == SERVER_ENTITLEMENT && state.cluster.as_ref().is_some_and(cluster::VerifiedLicense::active_here) {
+                return Ok(());
+            }
             match &state.status {
                 LicenseStatus::Missing => return Err(LicenseError::Missing),
                 LicenseStatus::Invalid(message) => return Err(LicenseError::Invalid(message.clone())),
@@ -212,12 +218,21 @@ impl LicenseProvider for OpenSourceLicenseProvider {
     fn status(&self) -> LicenseStatus {
         license_state()
             .read()
-            .map(|state| state.status.clone())
+            .map(|state| {
+                if state.cluster.as_ref().is_some_and(cluster::VerifiedLicense::active_here) {
+                    LicenseStatus::Valid
+                } else {
+                    state.status.clone()
+                }
+            })
             .unwrap_or(LicenseStatus::Unavailable)
     }
 
     fn metadata(&self) -> Option<LicenseMetadata> {
         license_state().read().ok().and_then(|state| {
+            if let Some(license) = state.cluster.as_ref().filter(|license| license.active_here()) {
+                return Some(license.metadata());
+            }
             state.token.as_ref().map(|token| LicenseMetadata {
                 subject: token.name.clone(),
                 expires_at: Some(token.expired),
@@ -227,7 +242,8 @@ impl LicenseProvider for OpenSourceLicenseProvider {
 }
 
 fn default_license_provider() -> SharedLicenseProvider {
-    Arc::new(OpenSourceLicenseProvider)
+    static DEFAULT: OnceLock<SharedLicenseProvider> = OnceLock::new();
+    DEFAULT.get_or_init(|| Arc::new(OpenSourceLicenseProvider)).clone()
 }
 
 fn license_provider() -> &'static SharedLicenseProvider {
@@ -429,9 +445,7 @@ mod tests {
         });
     }
 
-    #[test]
-    #[serial]
-    fn appauth_verifier_accepts_signed_license_with_trimmed_public_key() {
+    fn signed_appauth_fixture(token: &Token) -> (String, String) {
         let mut rng = rand::rng();
         let private_key = PrivateKey::new(&mut rng, 2048).expect("private key should be generated");
         let public_key = PublicKey::from(&private_key);
@@ -439,11 +453,28 @@ mod tests {
         let public_key_pem = public_key
             .to_public_key_pem(LineEnding::LF)
             .expect("public key should encode");
+        let signed_license = sign_license_token(token, &private_key_pem).expect("license should sign");
+        (public_key_pem, signed_license)
+    }
+
+    pub(super) fn initialize_test_appauth_license() {
+        let (key, token) = signed_appauth_fixture(&Token {
+            name: "typed-admin-test".to_owned(),
+            expired: now_epoch_secs().expect("clock") + 3600,
+        });
+        temp_env::with_var(rustfs_config::ENV_RUSTFS_LICENSE_PUBLIC_KEY, Some(key), || {
+            initialize_license_result(Some(token)).expect("valid AppAuth license");
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn appauth_verifier_accepts_signed_license_with_trimmed_public_key() {
         let expected = Token {
             name: "test_app".to_string(),
             expired: 100,
         };
-        let signed_license = sign_license_token(&expected, &private_key_pem).expect("license should sign");
+        let (public_key_pem, signed_license) = signed_appauth_fixture(&expected);
         let public_key_env = format!(" \n{public_key_pem}\t ");
 
         let actual = temp_env::with_var(rustfs_config::ENV_RUSTFS_LICENSE_PUBLIC_KEY, Some(public_key_env), || {

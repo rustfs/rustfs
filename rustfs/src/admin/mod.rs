@@ -103,6 +103,7 @@ fn register_admin_routes(r: &mut S3Router<AdminOperation>) -> std::io::Result<()
     handlers::s3_extension::register_s3_extension_routes(r)?;
     batch_job::register_batch_job_route(r)?;
     integrity::register_integrity_routes(r)?;
+    handlers::license::register(r)?;
     site_replication::register_site_replication_route(r)?;
     profile_admin::register_profiling_route(r)?;
     diagnostics::register_diagnostics_route(r)?;
