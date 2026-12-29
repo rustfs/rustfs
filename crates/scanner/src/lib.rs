@@ -355,6 +355,16 @@ pub(crate) fn scanner_internal_read_options() -> ScannerObjectOptions {
     }
 }
 
+/// Options for scanner reads of low-frequency durable control markers. They
+/// stay unlocked but keep read repair enabled so a degraded write can heal its
+/// shards.
+pub(crate) fn scanner_internal_control_read_options() -> ScannerObjectOptions {
+    ScannerObjectOptions {
+        no_lock: true,
+        ..Default::default()
+    }
+}
+
 pub type ScannerObjectToDelete = ObjectToDelete;
 pub type ScannerPutObjReader = <ECStore as ObjectIO>::PutObjectReader;
 
@@ -1409,6 +1419,13 @@ mod tests {
         let opts = scanner_internal_read_options();
         assert!(opts.no_lock);
         assert!(opts.suppress_read_repair);
+    }
+
+    #[test]
+    fn internal_control_reads_keep_read_repair() {
+        let opts = scanner_internal_control_read_options();
+        assert!(opts.no_lock);
+        assert!(!opts.suppress_read_repair);
     }
 
     #[test]

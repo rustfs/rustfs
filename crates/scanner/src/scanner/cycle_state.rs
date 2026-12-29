@@ -1556,7 +1556,7 @@ async fn read_cycle_recovery_marker_bytes(
             DATA_USAGE_BLOOM_RECOVERY_PATH.as_str(),
             None,
             http::HeaderMap::new(),
-            &crate::scanner_internal_read_options(),
+            &crate::scanner_internal_control_read_options(),
         )
         .await
     {
@@ -1607,7 +1607,7 @@ async fn read_cycle_recovery_marker_revision(
             DATA_USAGE_BLOOM_RECOVERY_PATH.as_str(),
             None,
             http::HeaderMap::new(),
-            &crate::scanner_internal_read_options(),
+            &crate::scanner_internal_control_read_options(),
         )
         .await
     {

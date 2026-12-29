@@ -4102,6 +4102,10 @@ pub(crate) fn maybe_bump_local_meta_mutation_gen_for_path(volume: &str, path: &s
     }
 }
 
+fn is_usage_cache_page_bundle(bundle: &str) -> bool {
+    Uuid::parse_str(bundle).is_ok_and(|id| !id.is_nil() && id.hyphenated().to_string() == bundle)
+}
+
 fn is_usage_cache_page_path(name: &str) -> bool {
     let Some(rest) = name
         .strip_prefix(crate::data_usage::DATA_USAGE_CACHE_NAME)
@@ -4110,18 +4114,44 @@ fn is_usage_cache_page_path(name: &str) -> bool {
     else {
         return false;
     };
-    let Some((bundle, leaf)) = rest.split_once('/') else {
-        return false;
-    };
-    !leaf.contains('/')
-        && Uuid::parse_str(bundle).is_ok_and(|id| !id.is_nil() && id.hyphenated().to_string() == bundle)
-        && (rustfs_utils::crypto::is_sha256_checksum(leaf) || leaf == "staging")
+    match rest.split_once('/') {
+        None => is_usage_cache_page_bundle(rest),
+        Some((bundle, leaf)) => {
+            !leaf.contains('/')
+                && is_usage_cache_page_bundle(bundle)
+                && (rustfs_utils::crypto::is_sha256_checksum(leaf) || leaf == "staging")
+        }
+    }
 }
 
-fn is_non_authority_meta_bucket_path(path: &str) -> bool {
+fn is_usage_cache_page_meta_path(rest: &str) -> bool {
+    if is_usage_cache_page_path(rest) {
+        return true;
+    }
+    let Some((bucket, name)) = rest.split_once('/') else {
+        return false;
+    };
+    !bucket.is_empty()
+        && !bucket.contains('/')
+        && bucket != "."
+        && bucket != ".."
+        && is_usage_cache_page_path(name)
+        && !crate::store::utils::is_reserved_or_invalid_bucket(bucket, false)
+}
+
+pub(crate) fn is_non_authority_meta_bucket_path(path: &str) -> bool {
     let trimmed = path.trim_matches('/');
     if trimmed.is_empty() {
         return false;
+    }
+    // Reclaim deletes a bundle directory directly without a block leaf; check it
+    // before transaction-UUID normalization strips the bundle name.
+    if let Some(rest) = trimmed
+        .strip_prefix(crate::disk::BUCKET_META_PREFIX)
+        .and_then(|rest| rest.strip_prefix('/'))
+        && is_usage_cache_page_meta_path(rest)
+    {
+        return true;
     }
     // Only unwrap a rollback file together with its transaction directory.
     // A bare backup name is not an alias for the object it follows.
@@ -4152,7 +4182,7 @@ fn is_non_authority_meta_bucket_path(path: &str) -> bool {
     if rest.is_empty() {
         return false;
     }
-    if is_usage_cache_page_path(rest) {
+    if is_usage_cache_page_meta_path(rest) {
         return true;
     }
     match rest.split_once('/') {
@@ -11777,6 +11807,11 @@ mod tests {
             format!("buckets/{bucket}/.usage-cache.bin.pages/{tx_uuid}/{}", "b".repeat(64)),
             format!("buckets/{bucket}/.usage-cache.bin.pages/{tx_uuid}/staging"),
             format!("buckets/{bucket}/.usage-cache.bin.bkp.pages/{tx_uuid}/staging"),
+            format!("buckets/.usage-cache.bin.pages/{tx_uuid}"),
+            format!("buckets/.usage-cache.bin.bkp.pages/{tx_uuid}"),
+            format!("buckets/{bucket}/.usage-cache.bin.pages/{tx_uuid}"),
+            format!("buckets/{bucket}/.usage-cache.bin.bkp.pages/{tx_uuid}"),
+            format!("buckets/{bucket}/.usage-cache.bin.pages/{tx_uuid}/{rollback}"),
             format!("buckets/.usage-cache.bin.pages/{tx_uuid}/{}/{rollback}", "b".repeat(64)),
             "buckets/.usage.v2.json".to_string(),
             "buckets/.usage.v2.json.bkp".to_string(),
@@ -11856,8 +11891,12 @@ mod tests {
             format!("buckets/.usage-cache.bin.pages/{tx_uuid}/not-a-sha256"),
             format!("buckets/.usage-cache.bin.pages/{tx_uuid}/staging/extra"),
             format!("buckets/.usage-cache.bin.bkp.bkp.pages/{tx_uuid}/staging"),
+            "buckets/.usage-cache.bin.pages/not-a-uuid".to_string(),
+            format!("buckets/.rustfs.sys/.usage-cache.bin.pages/{tx_uuid}"),
             format!("buckets/.rustfs.sys/.usage-cache.bin.pages/{tx_uuid}/staging"),
             format!("buckets/{bucket}/.usage-cache.bin.pages/{tx_uuid}/not-a-sha256"),
+            format!("buckets/{bucket}/.usage-cache.bin.pages/not-a-uuid"),
+            format!("buckets/{bucket}/nested/.usage-cache.bin.pages/{tx_uuid}"),
             format!("buckets/{bucket}/nested/.usage-cache.bin.pages/{tx_uuid}/staging"),
             format!("{replay}/.bucket-incarnation"),
             format!("{replay}.bkp"),

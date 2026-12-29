@@ -959,7 +959,7 @@ async fn read_scanner_pause_backlog_replica(store: Arc<SetDisks>) -> ScannerPaus
             SCANNER_PAUSE_BACKLOG_PATH.as_str(),
             None,
             HeaderMap::new(),
-            &crate::scanner_internal_read_options(),
+            &crate::scanner_internal_control_read_options(),
         )
         .await
     {

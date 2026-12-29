@@ -959,6 +959,7 @@ pub(crate) async fn run_startup_shutdown_sequence(
         .await;
 
         let clear_unclean_shutdown_markers = async {
+            crate::storage::scanner_dirty_journal::flush_durable_dirty_usage_journal_on_shutdown(store.current()).await;
             if rustfs_utils::get_env_bool(rustfs_config::ENV_SCANNER_READ_ONLY_HANDOFF, false)
                 && store.current().scanner_namespace_mutation_generation() == 0
                 && rustfs_scanner::scanner_process_was_read_only()

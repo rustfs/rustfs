@@ -96,10 +96,11 @@ pub(crate) fn scanner_cycle_outcome_with_pending_maintenance(
 }
 
 pub(super) fn scanner_cycle_outcome_retries_with_deferred_backoff(outcome: ScannerCycleOutcome) -> bool {
-    matches!(
-        outcome,
-        ScannerCycleOutcome::Deferred(_) | ScannerCycleOutcome::StatePersistenceFailed | ScannerCycleOutcome::Failed
-    )
+    matches!(outcome, ScannerCycleOutcome::Deferred(_) | ScannerCycleOutcome::StatePersistenceFailed)
+}
+
+pub(super) fn scanner_cycle_outcome_retries_with_failed_backoff(outcome: ScannerCycleOutcome) -> bool {
+    outcome == ScannerCycleOutcome::Failed
 }
 
 pub(super) async fn remote_dirty_usage_acknowledgement_pending<F, E, C, CF>(
@@ -206,6 +207,21 @@ pub(super) fn scanner_deferred_retry_interval(
         return Some(cycle_interval);
     }
     Some(retry_interval)
+}
+
+pub(super) fn scanner_failed_cycle_retry_interval(
+    backoff: ScannerRetryBackoff,
+    runtime_config: &ScannerRuntimeConfig,
+) -> Option<Duration> {
+    let cycle_interval = runtime_config.cycle_interval.max(Duration::from_secs(1));
+    let retry_interval = backoff.retry_interval(cycle_interval)?;
+    // Preserve an operator-selected nominal cadence during convergence.
+    if runtime_config.cycle_interval_source != ScannerRuntimeConfigSource::Default {
+        return Some(cycle_interval);
+    }
+    // Failed cycles must retry past the 3s bootstrap clamp without disabling
+    // dirty-usage wakes for longer than the ordinary cycle cadence.
+    Some(retry_interval.min(cycle_interval))
 }
 
 pub(super) fn scanner_superseded_retry_interval(
