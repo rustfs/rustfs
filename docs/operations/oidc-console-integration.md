@@ -97,6 +97,31 @@ mc admin service restart rustfs
 
 Behind a reverse proxy or load balancer, set `RUSTFS_BROWSER_REDIRECT_URL` and keep session affinity for the authorize and callback requests.
 
+## IdP-initiated Console logout
+
+Register the following HTTPS back-channel logout URI on the same IdP client as the Console callback. Replace the host and provider ID for each deployment.
+
+```text
+https://rustfs.example.com/rustfs/admin/v3/oidc/backchannel-logout/default
+```
+
+When using the Console listener with `RUSTFS_CONSOLE_API_PREFIX`, include that prefix before `/rustfs/admin` in the registered URI.
+
+The IdP must be able to reach this endpoint directly. Forward the POST body and Content-Type through the reverse proxy. Use a separate client registration per environment for independent audiences. RustFS checks the discovered issuer and applies the same audience rules to ID Tokens and Logout Tokens. The configured client ID must appear in `aud`, and every additional audience must be listed in `other_audiences`.
+
+The endpoint accepts one form field named `logout_token` in an `application/x-www-form-urlencoded` request of at most 32 KiB. It validates the signed [OpenID Connect Back-Channel Logout Token](https://openid.net/specs/openid-connect-backchannel-1_0.html#LogoutToken) against the provider's advertised asymmetric algorithms and JWKS. A successful or already completed logout returns HTTP 200. Invalid notifications and failed revocations return HTTP 400. Rate limiting returns HTTP 429. Retry delivery after temporary failures while the signed event is valid.
+
+- If the IdP sends `sid`, configure it to include the same session ID in the login ID token. A notification with both `sid` and `sub` must match both. An unknown session leaves other devices signed in.
+- A notification with only `sub` ends Console sessions for that subject within the provider, issuer and client. Fractional timestamps are accepted. RustFS checks expiration with fractional precision and compares issuance times by whole second. Sessions issued in the logout second or earlier are affected.
+- The shared IAM store indexes new Console logins by hashed selectors and records logout events for retries. Existing logins from before the upgrade expire normally. Independent web identity grants and existing policy mappings are unchanged. Upgrade every node before relying on this feature.
+- Confirm that the IdP sends a logout event on administrative sign-out or account disablement. RustFS keeps no local account status. The IdP must also refuse subsequent authorization requests for disabled users. Without a notification, the existing session retains its normal lifetime.
+
+With site replication enabled, upgrade all participating RustFS sites before registering the URI. A receiving site indexes the hashed session and subject identifiers in each signed Console STS grant. The site that receives the notification distributes an `oidc-console-logout` IAM item to its peers. Each site retains the cutoff for at least the maximum Console credential lifetime plus the five-minute authorization window, so delayed grants cannot restore a revoked session. Earlier releases and MinIO peers do not support this item.
+
+An offline site can continue accepting its local credentials until it receives the event or they expire. A failed delivery returns HTTP 400 and uses the [IAM deletion retry queue](site-replication-operations.md#iam-convergence-and-repair-boundary). The queue holds up to 256 distinct deletion records per peer. If a retry escalates, verify affected credentials at that site and revoke any remaining sessions there.
+
+To verify the configuration, sign in from two browsers and end one session at the IdP. Check that the next authenticated request from that browser fails on each cluster node and at every site that received the credential. For a session-specific event, check that the second browser still works. Repeat with administrative account disablement and verify both event delivery and refusal of a new login.
+
 ## Policy mapping
 
 Claim values are used verbatim as policy names (after `claim_prefix`, if any). Names must satisfy `is_safe_claim_policy_name` in `crates/iam/src/sys.rs`: ASCII letters, digits, `_`, `-`, `:`, `.` only, so a value containing `/` (for example Keycloak's full group path `/consoleAdmin`) never matches. Built-in policies:

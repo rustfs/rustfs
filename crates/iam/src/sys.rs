@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod console_sessions;
 mod policy_binding;
 mod policy_edit;
 mod service_edit;
