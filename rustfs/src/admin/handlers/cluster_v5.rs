@@ -30,6 +30,8 @@ use tokio::sync::OnceCell;
 use tokio::time::timeout;
 use uuid::Uuid;
 
+pub(super) mod detail;
+
 pub(super) struct GetClusterV5Handler;
 pub(super) struct GetStorageV5Handler;
 pub(super) struct GetClusterSnapshotV5Handler;
@@ -340,6 +342,9 @@ impl DiskInventory {
                     endpoint.to_string(),
                 );
                 let mut disk = reports.remove(&slot).flatten().unwrap_or_else(|| Disk {
+                    pool_index: slot.0,
+                    set_index: slot.1,
+                    disk_index: slot.2,
                     endpoint: slot.3,
                     state: "unknown".to_owned(),
                     ..Default::default()
@@ -435,7 +440,7 @@ impl DiskInventory {
             } else {
                 "OFFLINE"
             };
-            let mut drive = json!({"state":state});
+            let mut drive = json!({"state":state, "poolIndex":disk.pool_index, "setIndex":disk.set_index});
             if let Ok(id) = Uuid::parse_str(&disk.uuid)
                 && !id.is_nil()
             {
@@ -624,6 +629,9 @@ fn snapshot(
 #[async_trait::async_trait]
 impl Operation for GetClusterV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if detail::requested(&req)? {
+            return detail::system(&req, false).await;
+        }
         no_query(&req)?;
         owned_json_response(StatusCode::OK, &read_cluster(&req, None).await?.cluster)
     }
@@ -632,6 +640,9 @@ impl Operation for GetClusterV5Handler {
 #[async_trait::async_trait]
 impl Operation for GetStorageV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if detail::requested(&req)? {
+            return detail::system(&req, true).await;
+        }
         no_query(&req)?;
         let storage = read_storage(&req, &InventoryRead::new()).await?;
         owned_json_response(StatusCode::OK, &storage.value)
@@ -641,6 +652,9 @@ impl Operation for GetStorageV5Handler {
 #[async_trait::async_trait]
 impl Operation for GetClusterSnapshotV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if detail::requested(&req)? {
+            return detail::snapshot(&req).await;
+        }
         let sections = Sections::parse(req.uri().query())?;
         let context = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let disabled = req.disabled_v5_methods.as_deref().unwrap_or_default();
@@ -816,6 +830,10 @@ mod tests {
         assert_eq!(storage["usedBytes"], "9007199254740990");
         assert_eq!(storage["totalCapacityStatus"], "PARTIAL");
         let drives = &full["inventory"][0]["drives"];
+        for (disk, row) in disks.info.disks.iter().zip(drives.as_array().unwrap()) {
+            assert_eq!(row["poolIndex"], disk.pool_index);
+            assert_eq!(row["setIndex"], disk.set_index);
+        }
         assert_eq!(drives[0]["id"], limited["inventory"][0]["drives"][0]["id"]);
         assert_eq!(drives[0]["totalBytes"], storage["totalBytes"]);
         assert_eq!(drives[0]["healing"], false);

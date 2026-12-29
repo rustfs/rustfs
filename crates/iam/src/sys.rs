@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod console_sessions;
 mod policy_binding;
 mod policy_edit;
 mod service_edit;
 mod user_edit;
-pub use policy_binding::{BindingChange, BindingTarget, PolicyBindingRecord, PreparedBindingChange};
+pub use policy_binding::{
+    BindingChange, BindingTarget, PolicyBindingRecord, PreparedBindingChange, PreparedUserPolicyReplacement,
+};
 pub use policy_edit::{PolicyChange, PreparedPolicyChange};
 pub use service_edit::{ImportedServiceAccount, LockedServiceAccount, PreparedServiceAccount, ServiceAccountVersion};
 pub use user_edit::{PreparedUserAccess, PreparedUserChange, PreparedUserCreation, UserAccessRecord, UserChange};

@@ -44,6 +44,8 @@ struct Create {
     mode: String,
     #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
     max_objects: Option<u64>,
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    max_duration_seconds: Option<u64>,
     #[serde(default)]
     dry_run: bool,
 }
@@ -82,6 +84,9 @@ impl Create {
             || self
                 .max_objects
                 .is_some_and(|max| !(1..=MAX_MANUAL_TRANSITION_OBJECTS).contains(&max))
+            || self
+                .max_duration_seconds
+                .is_some_and(|seconds| !(1..=MAX_MANUAL_TRANSITION_DURATION_SECONDS).contains(&seconds))
             || is_reserved_or_invalid_bucket(&self.bucket, false)
             || self.prefix.len() > 1024
             || !is_valid_object_prefix(&self.prefix)
@@ -121,6 +126,7 @@ impl Create {
             tier: self.tier.clone(),
             dry_run: self.dry_run,
             max_objects: Some(self.max_objects.unwrap_or(DEFAULT_MANUAL_TRANSITION_MAX_OBJECTS)),
+            max_duration: self.max_duration_seconds.map(std::time::Duration::from_secs),
             job_id: Some(job),
             ..Default::default()
         }
@@ -468,6 +474,23 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned()
+    }
+
+    #[test]
+    fn duration_is_enforced_by_the_worker_and_part_of_the_input() {
+        let mut input = create();
+        let original = serde_json::to_value(&input).unwrap();
+        assert!(original.get("maxDurationSeconds").is_none());
+        for seconds in [1, MAX_MANUAL_TRANSITION_DURATION_SECONDS] {
+            input.max_duration_seconds = Some(seconds);
+            input.validate().unwrap();
+            assert_eq!(input.options(Uuid::new_v4()).max_duration, Some(std::time::Duration::from_secs(seconds)));
+            assert_ne!(serde_json::to_value(&input).unwrap(), original);
+        }
+        for seconds in [0, MAX_MANUAL_TRANSITION_DURATION_SECONDS + 1] {
+            input.max_duration_seconds = Some(seconds);
+            assert!(input.validate().is_err());
+        }
     }
 
     #[test]

@@ -36,6 +36,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 mod archive;
+mod local;
+pub(in crate::admin::handlers) use local::local_status;
 mod receipt;
 mod restore;
 pub(in crate::admin::handlers) use receipt::read_operation;
@@ -50,6 +52,10 @@ pub(in crate::admin::handlers) enum KmsBackupV5Handler {
     Validate,
     Restore,
     Abort,
+    LocalBackup,
+    LocalValidate,
+    LocalRestore,
+    LocalAbort,
 }
 
 #[derive(Deserialize)]
@@ -58,7 +64,7 @@ struct Query {
     request_id: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Create {
     #[serde(default, deserialize_with = "present_value")]
@@ -108,6 +114,7 @@ impl Backup {
 
 pub(in crate::admin) fn dependency_disabled(method: &str, disabled: &[String]) -> bool {
     let required: &[&str] = match method {
+        "CreateKmsLocalRestore" => &["ValidateKmsLocalRestore", "AbortKmsLocalRestore"],
         "CreateKmsBackup" => &["GetOperation", "GetArtifact", "DownloadArtifact"],
         "ValidateKmsRestore" => &["CreateUpload", "WriteUpload", "GetUpload"],
         "CreateKmsRestore" => &[
@@ -124,7 +131,16 @@ pub(in crate::admin) fn dependency_disabled(method: &str, disabled: &[String]) -
     disabled.iter().any(|entry| required.contains(&entry.as_str()))
 }
 
-pub(in crate::admin) const METHODS: [&str; 4] = ["CreateKmsBackup", "ValidateKmsRestore", "CreateKmsRestore", "AbortKmsRestore"];
+pub(in crate::admin) const METHODS: [&str; 8] = [
+    "CreateKmsBackup",
+    "ValidateKmsRestore",
+    "CreateKmsRestore",
+    "AbortKmsRestore",
+    "CreateKmsLocalBackup",
+    "ValidateKmsLocalRestore",
+    "CreateKmsLocalRestore",
+    "AbortKmsLocalRestore",
+];
 
 pub(in crate::admin::handlers) fn retain_methods(req: &AdminRequest, methods: &mut Vec<&'static str>) {
     let snapshot = app_context_from_envelope(req.envelope()).map(|app| app.kms().handle().admin_snapshot(false));
@@ -132,7 +148,9 @@ pub(in crate::admin::handlers) fn retain_methods(req: &AdminRequest, methods: &m
         return;
     }
     let startup_failed = snapshot.is_some_and(|s| s.backend.is_none() && matches!(s.status, KmsServiceStatus::Error(_)));
-    methods.retain(|method| !METHODS.contains(method) || (startup_failed && *method == "AbortKmsRestore"));
+    methods.retain(|method| {
+        !METHODS.contains(method) || (startup_failed && matches!(*method, "AbortKmsRestore" | "AbortKmsLocalRestore"))
+    });
 }
 
 fn invalid() -> S3Error {
@@ -191,6 +209,10 @@ impl KmsBackupV5Handler {
             Self::Validate => ("ValidateKmsRestore", KmsAdminOperation::RestoreDryRun),
             Self::Restore => ("CreateKmsRestore", KmsAdminOperation::Restore),
             Self::Abort => ("AbortKmsRestore", KmsAdminOperation::RestoreAbort),
+            Self::LocalBackup => ("CreateKmsLocalBackup", KmsAdminOperation::Backup),
+            Self::LocalValidate => ("ValidateKmsLocalRestore", KmsAdminOperation::RestoreDryRun),
+            Self::LocalRestore => ("CreateKmsLocalRestore", KmsAdminOperation::Restore),
+            Self::LocalAbort => ("AbortKmsLocalRestore", KmsAdminOperation::RestoreAbort),
         }
     }
 
@@ -199,7 +221,7 @@ impl KmsBackupV5Handler {
         let caller = info.cred.as_ref().ok_or_else(|| s3_error!(AccessDenied))?;
         let audit = KmsAdminAudit::from_envelope(req.envelope(), caller);
         let actions = match self {
-            Self::Backup => kms_backup_actions(),
+            Self::Backup | Self::LocalBackup => kms_backup_actions(),
             _ => kms_restore_actions(),
         };
         let access = authorize_authenticated_admin_envelope_with_context_and_scope(
@@ -262,12 +284,26 @@ async fn backup(mut req: AdminRequest, store: Arc<ECStore>, id: Uuid, input: Cre
     artifact_v5::export_kms_backup(&mut req, id, input.backup_id.as_deref(), snapshot(app, input.backup_id.clone())).await
 }
 
+// A disconnected HTTP waiter must not be able to drop the outcome audit
+// while the storage mutation and its durable receipt are still completing.
+async fn audited_write(
+    write: impl Future<Output = S3Result<AdminResponse>> + Send + 'static,
+    finish: impl FnOnce(Option<&'static str>) + Send + 'static,
+) -> S3Result<AdminResponse> {
+    spawn_detached_mutation_owner(async move {
+        let result = write.await;
+        finish(result.as_ref().err().map(|_| "operation_failed"));
+        result
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
 async fn run_restore(
     mut req: AdminRequest,
     store: Arc<ECStore>,
     restore: Restore,
-    audit: KmsAdminAudit,
-    operation: KmsAdminOperation,
+    finish: impl FnOnce(Option<&'static str>) + Send + 'static,
 ) -> S3Result<AdminResponse> {
     let uploads = ArchiveUploads::kms_restore(&mut req).await?;
     if !Arc::ptr_eq(&store, uploads.store()) {
@@ -277,12 +313,12 @@ async fn run_restore(
     spawn_detached_mutation_owner(async move {
         let response = with_config_object_write_lock(store, uploads.lock(), move |guard| restore.run(req, uploads, guard))
             .await
-            .map_err(|_| unavailable())?;
+            .unwrap_or_else(|_| Err(unavailable()));
         let failed = match &response {
             Err(_) => true,
             Ok(value) => value["metadata"]["state"].as_str().is_some_and(|state| state != "SUCCEEDED"),
         };
-        audit.finish_with_class(operation, failed.then_some("operation_failed"));
+        finish(failed.then_some("operation_failed"));
         owned_json_response(StatusCode::OK, &response?)
     })
     .await
@@ -295,7 +331,30 @@ impl Operation for KmsBackupV5Handler {
         let store = authenticate_settings_request(&mut req).await?;
         let audit = self.authorize(&req).await?;
         recovery_identity::check(req.headers(), req.uri().query(), store.id)?;
-        let result = match self {
+        let operation = self.details().1;
+        let finish = move |class| audit.finish_with_class(operation, class);
+        match self {
+            Self::LocalValidate => {
+                let input = read_limited_json_body(&mut req, MAX_BODY).await?;
+                let result = local::validate(req, store, input).await;
+                finish(result.as_ref().err().map(|_| "operation_failed"));
+                result
+            }
+            Self::LocalBackup => {
+                let id = local::request_key(&req)?;
+                let input = read_json_body_with_validated_query(&mut req, MAX_BODY).await?;
+                audited_write(local::Edit::Backup(input).submit(req, store, id), finish).await
+            }
+            Self::LocalRestore => {
+                let id = local::request_key(&req)?;
+                let input = read_json_body_with_validated_query(&mut req, MAX_BODY).await?;
+                audited_write(local::Edit::Restore(input).submit(req, store, id), finish).await
+            }
+            Self::LocalAbort => {
+                let id = local::request_key(&req)?;
+                let input = read_json_body_with_validated_query(&mut req, MAX_BODY).await?;
+                audited_write(local::Edit::Abort(input).submit(req, store, id), finish).await
+            }
             Self::Backup => {
                 let id = query_id(&req)?;
                 let input: Create = if req.body_is_known_empty() {
@@ -306,28 +365,22 @@ impl Operation for KmsBackupV5Handler {
                 if let Some(name) = &input.backup_id {
                     validated_bundle_name(name).map_err(|_| invalid())?;
                 }
-                spawn_detached_mutation_owner(backup(req, store, id, input))
-                    .await
-                    .map_err(|_| unavailable())?
+                audited_write(backup(req, store, id, input), finish).await
             }
             Self::Validate => {
                 let preview: Preview = read_limited_json_body(&mut req, MAX_BODY).await?;
-                return run_restore(req, store, Restore::Validate(preview), audit, self.details().1).await;
+                run_restore(req, store, Restore::Validate(preview), finish).await
             }
             Self::Restore => {
                 let id = query_id(&req)?;
                 let apply: Apply = read_json_body_with_validated_query(&mut req, MAX_BODY).await?;
-                return run_restore(req, store, Restore::Apply(id, apply), audit, self.details().1).await;
+                run_restore(req, store, Restore::Apply(id, apply), finish).await
             }
             Self::Abort => {
                 let id = params.get("restore").and_then(canonical_id).ok_or_else(invalid)?;
                 let input = read_limited_json_body::<Abort>(&mut req, MAX_BODY).await?;
-                spawn_detached_mutation_owner(input.run(req, store, id))
-                    .await
-                    .map_err(|_| unavailable())?
+                audited_write(input.run(req, store, id), finish).await
             }
-        };
-        audit.finish_with_class(self.details().1, result.as_ref().err().map(|_| "operation_failed"));
-        result
+        }
     }
 }

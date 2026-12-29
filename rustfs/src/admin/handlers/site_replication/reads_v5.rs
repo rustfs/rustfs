@@ -37,7 +37,7 @@ pub(crate) struct GetSiteRepairStatusV5Handler;
 pub(crate) struct GetSiteRemovalCapabilitiesV5Handler;
 
 const REPAIR_PREFIX: &str = "repair-site-replication-";
-const PEER_STATE: &str = "/rustfs/admin/v3/site-replication/metainfo?peer-state=true";
+const PEER_STATE: &str = "/rustfs/admin/peer/v5/siteReplication/metadata?peer-state=true";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]

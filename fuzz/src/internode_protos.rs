@@ -44,6 +44,10 @@ use rustfs_protos::{
 const MAX_WIRE_BYTES: usize = 32 * 1024;
 
 pub fn fuzz_internode_protos(data: &[u8]) {
+    if let [lo, hi, elapsed, ..] = data {
+        rustfs_ecstore::fuzz_exports::fuzz_rpc_replay_clock(u16::from_le_bytes([*lo, *hi]), *elapsed);
+    }
+
     let capped = if data.len() > MAX_WIRE_BYTES {
         &data[..MAX_WIRE_BYTES]
     } else {

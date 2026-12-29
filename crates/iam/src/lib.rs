@@ -98,6 +98,13 @@ pub(crate) async fn notify_iam_load_policy(policy_name: &str) -> Vec<IamNotifica
 }
 
 pub(crate) async fn notify_iam_delete_user(access_key: &str) -> Vec<IamNotificationPeerErr> {
+    #[cfg(test)]
+    if DELETE_USER_NOTIFICATION_PROBE
+        .try_with(|calls| calls.lock().expect("record delete notification").push(access_key.to_owned()))
+        .is_ok()
+    {
+        return Vec::new();
+    }
     match runtime_sources::notification_sys() {
         Some(notification_sys) => notification_sys
             .delete_user(access_key)
@@ -122,6 +129,7 @@ pub(crate) struct LoadUserNotificationProbe {
 
 #[cfg(test)]
 tokio::task_local! {
+    pub(crate) static DELETE_USER_NOTIFICATION_PROBE: std::sync::Arc<std::sync::Mutex<Vec<String>>>;
     pub(crate) static LOAD_USER_NOTIFICATION_PROBE: std::sync::Arc<LoadUserNotificationProbe>;
     pub(crate) static LOAD_SERVICE_ACCOUNT_NOTIFICATION_PROBE: std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 }

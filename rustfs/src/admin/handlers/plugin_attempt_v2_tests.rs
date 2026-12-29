@@ -14,7 +14,7 @@ use crate::admin::{
 use crate::storage::storage_api::{StorageObjectOptions, StoragePutObjReader};
 use rustfs_iam::{
     store::{
-        Store as _, UserType,
+        MappedPolicy, Store as _, UserType,
         object::{IAM_CONFIG_PREFIX, ObjectStore},
     },
     sys::IamSys,
@@ -412,9 +412,13 @@ async fn delegation_registration_authenticates_actual_signing_secret_before_snap
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[test]
 #[serial_test::serial]
-async fn delegation_registration_keeps_request_snapshot_across_body_processing() {
+fn delegation_registration_keeps_request_snapshot_across_body_processing() {
+    rustfs_test_utils::run_cascade_test(check_delegation_request_snapshot);
+}
+
+async fn check_delegation_request_snapshot() {
     temp_env::async_with_vars([("RUSTFS_SKIP_BACKGROUND_TASK", Some("1"))], async {
         let fixture = Fixture::new().await;
         fixture
@@ -450,10 +454,8 @@ async fn delegation_registration_keeps_request_snapshot_across_body_processing()
                 started.notified().await;
                 let mut next = original.clone();
                 if edit == "recreate-same-secret" {
-                    store
-                        .delete_user_identity(PARENT, UserType::Reg)
-                        .await
-                        .expect("delete original owner");
+                    // A real deletion also removes the old owner's policy binding.
+                    store.delete_shared_user(PARENT, None).await.expect("delete original owner");
                 } else {
                     next.credentials.secret_key = "replacement-body-fixture-secret".into();
                 }
@@ -461,7 +463,12 @@ async fn delegation_registration_keeps_request_snapshot_across_body_processing()
                     .save_user_identity(PARENT, UserType::Reg, next, None)
                     .await
                     .expect("edit after request authentication");
-                if edit == "rotate-restore" {
+                if edit == "recreate-same-secret" {
+                    store
+                        .save_mapped_policy(PARENT, UserType::Reg, false, MappedPolicy::new(PARENT), None)
+                        .await
+                        .expect("restore the same grant for the replacement owner");
+                } else if edit == "rotate-restore" {
                     store
                         .save_user_identity(PARENT, UserType::Reg, original.clone(), None)
                         .await
@@ -474,6 +481,12 @@ async fn delegation_registration_keeps_request_snapshot_across_body_processing()
                 .expect("bounded handler interleaving");
             let error = registered.expect_err("registration cannot adopt authority changed after the request snapshot");
             assert_eq!(error.code(), &S3ErrorCode::AccessDenied, "{edit}");
+            if edit == "recreate-same-secret" {
+                CreateDelegation
+                    .call(fixture.request_as(PARENT, Some(SECRET), registration_body().into()), Params::new())
+                    .await
+                    .expect("a fresh request can register for the replacement owner");
+            }
         }
     })
     .await;

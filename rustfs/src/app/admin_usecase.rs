@@ -247,6 +247,10 @@ impl DefaultAdminUsecase {
         Self { context: None }
     }
 
+    pub(crate) fn from_context(context: Arc<AppContext>) -> Self {
+        Self { context: Some(context) }
+    }
+
     pub fn from_global() -> Self {
         Self {
             context: current_app_context(),

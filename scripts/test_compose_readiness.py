@@ -18,6 +18,8 @@ DECOMMISSION = "docker-compose.decommission.yml"
 OBSERVABILITY = ".docker/observability/docker-compose-example-for-rustfs.yml"
 SITES = ".docker/test/site-replication/docker-compose.yml"
 CLUSTER = ".docker/compose/docker-compose.cluster.yaml"
+LOCAL_BUILD = ".docker/compose/docker-compose.cluster.local-build.yml"
+PROFILING = ".docker/compose/docker-compose.cluster.local-build.profiling-amd64.yml"
 EXAMPLES = {
     MAIN: ["rustfs", "rustfs-dev"],
     SIMPLE: ["rustfs"],
@@ -25,14 +27,25 @@ EXAMPLES = {
     OBSERVABILITY: ["rustfs"],
     SITES: ["rustfs-site1", "rustfs-site2", "rustfs-site3"],
 }
+CONSOLES = {
+    **{path: EXAMPLES[path] for path in (MAIN, SIMPLE, DECOMMISSION, OBSERVABILITY)},
+    CLUSTER: [f"node{i}" for i in range(4)],
+    LOCAL_BUILD: [f"node{i}" for i in range(1, 5)],
+    PROFILING: [f"node{i}" for i in range(1, 5)],
+}
 READY = b'{"status":"ok","ready":true}'
 
 
 def services(path, **overrides):
     result = subprocess.check_output(
-        ["docker", "compose", "--profile", "*", "-f", path, "config", "--format", "json"],
+        ["docker", "compose", "--env-file", os.devnull, "--profile", "*", "-f", path, "config", "--format", "json"],
         cwd=ROOT,
-        env=dict(os.environ, RUSTFS_SITE_REPL_IMAGE="rustfs/rustfs:test", RUSTFS_SITE_REPL_RC_IMAGE="rustfs/rc:test", **overrides),
+        env={
+            **{key: value for key, value in os.environ.items() if not key.startswith("RUSTFS_")},
+            "RUSTFS_SITE_REPL_IMAGE": "rustfs/rustfs:test",
+            "RUSTFS_SITE_REPL_RC_IMAGE": "rustfs/rc:test",
+            **overrides,
+        },
     )
     return json.loads(result)["services"]
 
@@ -53,20 +66,79 @@ class Endpoint(BaseHTTPRequestHandler):
 class ComposeReadiness(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.examples = {path: services(path) for path in [*EXAMPLES, CLUSTER]}
+        cls.examples = {path: services(path) for path in [*EXAMPLES, CLUSTER, LOCAL_BUILD, PROFILING]}
 
     def test_browser_endpoints(self):
         public = {
             "RUSTFS_CONSOLE_S3_ENDPOINT": "https://objects.example:9443/data",
             "RUSTFS_CONSOLE_STS_ENDPOINT": "https://sts.example/session",
             "RUSTFS_CORS_ALLOWED_ORIGINS": "https://console.example",
+            "RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS": "https://management.example",
         }
-        for path in (MAIN, SIMPLE):
+        for path, names in CONSOLES.items():
             rendered = services(path, **public)
-            for name in EXAMPLES[path]:
+            for name in names:
                 with self.subTest(path=path, service=name):
                     env = rendered[name]["environment"]
                     self.assertEqual({key: env.get(key) for key in public}, public)
+
+    def check_console_ports(self, path, rendered, names=None):
+        ports = set()
+        for name in (CONSOLES[path] if names is None else names):
+            with self.subTest(path=path, service=name):
+                service = rendered[name]
+                exposed = {row["target"]: row for row in service["ports"]}
+                self.assertEqual(exposed[9001].get("host_ip"), "127.0.0.1")
+                data = exposed[9000]["published"]
+                management = exposed[9001]["published"]
+                self.assertNotEqual(data, management)
+                self.assertTrue(ports.isdisjoint((data, management)))
+                ports.update((data, management))
+                env = service["environment"]
+                self.assertEqual(env.get("RUSTFS_CONSOLE_STS_ENDPOINT"), f"http://127.0.0.1:{data}")
+                self.assertEqual(env.get("RUSTFS_CONSOLE_S3_ENDPOINT"), f"http://127.0.0.1:{data}")
+                self.assertEqual(env.get("RUSTFS_CORS_ALLOWED_ORIGINS"), f"http://127.0.0.1:{management}")
+                self.assertEqual(env.get("RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS"), "")
+                self.assertEqual(env.get("RUSTFS_ADMIN_LEGACY_ON_S3"), "false")
+
+    def test_site_consoles_use_their_own_data_origin(self):
+        self.check_console_ports(SITES, self.examples[SITES], EXAMPLES[SITES])
+
+    def test_local_console_ports(self):
+        for path in CONSOLES:
+            self.check_console_ports(path, self.examples[path])
+        self.check_console_ports(SIMPLE, services(SIMPLE, RUSTFS_S3_PORT="18000", RUSTFS_CONSOLE_PORT="18001"))
+        self.check_console_ports(CLUSTER, services(CLUSTER, RUSTFS_NODE2_MANAGEMENT_PORT="19199"))
+        self.check_console_ports(PROFILING, services(PROFILING, RUSTFS_NODE4_MANAGEMENT_PORT="19200"))
+        self.check_console_ports(
+            LOCAL_BUILD, services(LOCAL_BUILD, RUSTFS_NODE3_PORT="18002", RUSTFS_NODE3_MANAGEMENT_PORT="19102")
+        )
+
+    def test_same_origin_console_can_leave_both_browser_routes_unset(self):
+        env = services(
+            SIMPLE, RUSTFS_CONSOLE_S3_ENDPOINT="", RUSTFS_CONSOLE_STS_ENDPOINT="", RUSTFS_CORS_ALLOWED_ORIGINS=""
+        )["rustfs"]["environment"]
+        for key in ("RUSTFS_CONSOLE_S3_ENDPOINT", "RUSTFS_CONSOLE_STS_ENDPOINT", "RUSTFS_CORS_ALLOWED_ORIGINS"):
+            self.assertEqual(env[key], "")
+
+    def test_public_proxy_keeps_the_management_api_private(self):
+        nginx = self.examples[MAIN]["nginx"]
+        self.assertEqual({(row["target"], row["published"]) for row in nginx["ports"]}, {(80, "80"), (443, "443")})
+        self.assertFalse(any(row.get("host_ip") for row in nginx["ports"]))
+        config = (ROOT / ".docker/nginx/nginx.conf").read_text()
+        self.assertRegex(config, r"location / \{\s*proxy_pass http://rustfs:9000;")
+        self.assertEqual(config.count("proxy_pass http://rustfs:9001;"), 1)
+        self.assertRegex(config, r"location /rustfs/console \{\s*proxy_pass http://rustfs:9001;")
+        self.assertNotRegex(config, r"(?m)^\s*location\s+[^{}]*/rustfs/admin")
+
+    def test_local_systemd_console(self):
+        template = (ROOT / "deploy/config/rustfs.env").read_text()
+        env = dict(line.split("=", 1) for line in template.splitlines() if line.startswith("RUSTFS_"))
+        self.assertEqual(env["RUSTFS_ADMIN_LEGACY_ON_S3"], "false")
+        self.assertEqual(env["RUSTFS_CONSOLE_ADDRESS"], "127.0.0.1:9001")
+        for key in ("RUSTFS_CONSOLE_S3_ENDPOINT", "RUSTFS_CONSOLE_STS_ENDPOINT", "RUSTFS_CORS_ALLOWED_ORIGINS"):
+            self.assertNotIn(key, env)
+            self.assertIn(f"# {key}=https://", template)
 
     def test_startup_dependencies(self):
         self.assertEqual(self.examples[MAIN]["nginx"]["depends_on"]["rustfs"]["condition"], "service_healthy")

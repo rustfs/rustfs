@@ -62,11 +62,50 @@ impl DefaultKeyWrite {
             .as_deref()
             .ok_or_else(|| KmsError::validation_error("missing default key"))?;
         let data = with_default(&self.document, key)?;
+        ConfigurationWrite {
+            store: self.store,
+            etag: Some(self.etag),
+        }
+        .save(data)
+        .await
+    }
+}
+
+/// The runtime revision and the persisted object's ETag protect different
+/// races. A fresh installation must not replace a document we failed to load.
+pub(in crate::admin::handlers) struct ConfigurationWrite {
+    store: Arc<ECStore>,
+    etag: Option<String>,
+}
+
+impl ConfigurationWrite {
+    pub(in crate::admin::handlers) async fn prepare(store: Arc<ECStore>, current: Option<&KmsConfig>) -> S3Result<Self> {
+        if let Some(config) = current {
+            let existing = DefaultKeyWrite::prepare(store, config).await?;
+            return Ok(Self {
+                store: existing.store,
+                etag: Some(existing.etag),
+            });
+        }
+        if crate::config::get_config_snapshot().is_none_or(|startup| startup.kms_enable) {
+            return Err(s3_error!(PreconditionFailed));
+        }
+        Ok(Self { store, etag: None })
+    }
+
+    pub(in crate::admin::handlers) async fn persist(self, config: KmsConfig) -> Result<(), KmsError> {
+        let data = super::seal_persisted_kms_config(&config, rustfs_kms::config_secret::config_secret_from_env().as_deref())
+            .map_err(|_| KmsError::backend_error("could not seal KMS configuration"))?;
+        self.save(data).await
+    }
+
+    async fn save(self, data: Vec<u8>) -> Result<(), KmsError> {
         let options = StorageObjectOptions {
             max_parity: true,
             write_completion: WriteCompletion::TailDrained,
             http_preconditions: Some(HTTPPreconditions {
-                if_match: Some(self.etag),
+                if_match: self.etag.clone(),
+                if_none_match: self.etag.is_none().then(|| "*".into()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -75,7 +114,7 @@ impl DefaultKeyWrite {
             .await
             .map_err(|error| match error {
                 StorageError::PreconditionFailed => KmsError::invalid_operation("KMS configuration changed"),
-                _ => KmsError::backend_error("could not persist the default key"),
+                _ => KmsError::backend_error("could not persist KMS configuration"),
             })
     }
 }
@@ -97,6 +136,44 @@ fn with_default(document: &[u8], key: &str) -> Result<Vec<u8>, KmsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn configuration_write_persists_once_and_stale_creates_do_not_publish() {
+        use crate::admin::handlers::kms_dynamic::load_kms_config_from_store;
+        use crate::app::gating_test_env::{isolated_multi_pool_ecstore, run_large_stack_test};
+
+        run_large_stack_test("kms-configuration-write", || async {
+            let (root, _paths, store) = isolated_multi_pool_ecstore().await;
+            let mut config = KmsConfig::local(root.path().join("keys")).with_insecure_development_defaults();
+            config.allow_immediate_deletion = rustfs_kms::config::allow_immediate_deletion_from_env();
+            let create = || ConfigurationWrite {
+                store: store.clone(),
+                etag: None,
+            };
+            let manager = rustfs_kms::KmsServiceManager::new();
+            let mut guard = manager.admin_write().await;
+            guard
+                .configure_with_persistence(config.clone(), false, || create().persist(config.clone()))
+                .await
+                .expect("create KMS document");
+            let saved = guard.admin_snapshot(false).revision;
+            let mut stale = config.clone();
+            stale.default_key_id = Some("stale-key".into());
+            assert!(
+                guard
+                    .configure_with_persistence(stale.clone(), false, || create().persist(stale))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(saved, guard.admin_snapshot(false).revision);
+            let loaded = load_kms_config_from_store(store)
+                .await
+                .expect("read KMS document")
+                .expect("persisted configuration");
+            assert!(kms_config_is_unchanged(&config, &loaded));
+        });
+    }
 
     #[test]
     fn default_write_preserves_provider_and_opaque_fields() {

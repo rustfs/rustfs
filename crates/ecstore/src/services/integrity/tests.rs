@@ -465,14 +465,31 @@ fn job_request_validation_and_protection_classification_cover_all_negative_branc
     let err = huge_max.validate().expect_err("huge max_object_bytes must fail");
     assert!(err.to_string().contains("invalid byte rate or staging limit"), "unexpected error: {err}");
 
-    // 3. Invalid keys (empty, trailing '/', embedded '\0', > 1024 chars).
-    for bad_key in ["", "trailing/", "null\0byte", &"x".repeat(1025)] {
+    // 3. Invalid keys (empty, trailing '/', embedded '\0', > 1024 chars, traversal segments).
+    for bad_key in [
+        "",
+        "trailing/",
+        "null\0byte",
+        &"x".repeat(1025),
+        "public/../private/secret",
+        "../secret",
+        "public/./ok",
+        "public\\..\\private",
+    ] {
         let mut req = request(JobMode::Audit, valid_digest.clone());
         req.items[0].key = bad_key.to_string();
         let err = req.validate().expect_err("invalid key must fail");
         assert!(
             err.to_string().contains("invalid object key"),
             "expected 'invalid object key' for {bad_key:?}, got {err}"
+        );
+
+        let mut migrate_req = request(JobMode::Migrate, valid_digest.clone());
+        migrate_req.items[0].target_key = Some(bad_key.to_string());
+        let err = migrate_req.validate().expect_err("invalid target_key must fail");
+        assert!(
+            err.to_string().contains("invalid object key"),
+            "expected 'invalid object key' for target {bad_key:?}, got {err}"
         );
     }
 
@@ -624,6 +641,44 @@ async fn a_selected_audit_never_follows_a_replaced_null_version_or_accepts_a_sta
     let done = finish(store, &bucket, id).await;
     assert_eq!(done.state, JobState::Complete);
     assert_eq!(done.results[0].state, ItemState::Stale);
+}
+
+#[tokio::test]
+#[serial_test::serial(shard_integrity_rollout)]
+async fn legacy_dot_segment_jobs_remain_readable_and_cancellable_but_cannot_run() {
+    let (_dirs, store, bucket) = fixture().await;
+    for mode in [JobMode::Audit, JobMode::Migrate] {
+        let created = create_job(store.clone(), &bucket, request(JobMode::Audit, "A".repeat(43) + "="))
+            .await
+            .expect("create");
+        let mut legacy = created;
+        legacy.request = request(mode, "A".repeat(43) + "=");
+        match mode {
+            JobMode::Audit => legacy.request.items[0].key = "inputs/./item.txt".into(),
+            JobMode::Migrate => legacy.request.items[0].target_key = Some("outputs/../item.txt".into()),
+        }
+        // Write the old format directly. The current save path reads the checkpoint back.
+        save_config_with_opts_quiet(
+            store.clone(),
+            &path(&bucket, legacy.id),
+            serde_json::to_vec(&legacy).expect("encode pre-upgrade checkpoint"),
+            &ObjectOptions::default(),
+        )
+        .await
+        .expect("write pre-upgrade checkpoint");
+        let observed = get_job(store.clone(), &bucket, legacy.id)
+            .await
+            .expect("read pre-upgrade job");
+        assert!(matches!(
+            control_if_current(store.clone(), &observed, JobControl::Resume).await,
+            Err(IntegrityError::Invalid("invalid object key"))
+        ));
+        let cancelled = control_if_current(store.clone(), &observed, JobControl::Cancel)
+            .await
+            .expect("cancel without changing the observed revision");
+        assert_eq!(cancelled.state, JobState::Cancelled);
+        assert_eq!(cancelled.revision, observed.revision + 1);
+    }
 }
 
 #[tokio::test]

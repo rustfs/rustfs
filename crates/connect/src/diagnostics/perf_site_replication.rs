@@ -408,7 +408,7 @@ impl S3SiteReplicationProbe {
     }
 
     /// Use a separately configured source management endpoint for topology checks.
-    /// If omitted, the probe uses the source S3 endpoint for legacy shared listeners.
+    /// Topology probes require this registration before any S3 traffic.
     ///
     /// # Errors
     /// Returns an error for an invalid endpoint, CA certificate, or HTTP client configuration.
@@ -538,10 +538,13 @@ impl S3SiteReplicationProbe {
         cancel: &'a CancellationToken,
     ) -> futures::future::BoxFuture<'a, Result<(), SiteReplicationProbeError>> {
         Box::pin(async move {
-            let transport = self.source_admin.as_ref().unwrap_or(&self.source.transport);
+            let transport = self
+                .source_admin
+                .as_ref()
+                .ok_or(SiteReplicationProbeError::SiteReplicationUnavailable)?;
             let url = transport
                 .endpoint
-                .join("rustfs/admin/v3/site-replication/info")
+                .join("rustfs/admin/v5/siteReplication?view=HEALTH")
                 .map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
             let response = transport
                 .send(&self.source.credentials, Method::GET, url, Bytes::new(), deadline, Some(cancel))
@@ -552,25 +555,17 @@ impl S3SiteReplicationProbe {
             let body = drain_response(response, 262_144, deadline, Some(cancel)).await?;
             let info: SiteReplicationInfo =
                 serde_json::from_slice(&body).map_err(|_| SiteReplicationProbeError::ProtocolFailure)?;
-            let expected = [&request.source_deployment_id, &request.destination_deployment_id];
+            let source = format!("replicationSites/{}", request.source_deployment_id);
+            let destination = format!("replicationSites/{}", request.destination_deployment_id);
+            // Both peers have the same membership list. Require the responder's
+            // authenticated local identity before writing the scratch object.
             if !info.enabled
-                || !expected
+                || info.local_site.as_deref() != Some(source.as_str())
+                || [&source, &destination]
                     .iter()
-                    .all(|id| info.sites.iter().any(|site| &site.deployment_id == *id))
+                    .any(|name| info.sites.iter().filter(|site| &site.name == *name).count() != 1)
             {
                 return Err(SiteReplicationProbeError::SiteReplicationUnavailable);
-            }
-            if self.source_admin.is_some() {
-                // The membership list may be identical on both sites. The top-level name identifies the responder.
-                let mut local = info.sites.iter().filter(|site| site.name == info.name);
-                if info.name.is_empty()
-                    || local
-                        .next()
-                        .is_none_or(|site| site.deployment_id != request.source_deployment_id)
-                    || local.next().is_some()
-                {
-                    return Err(SiteReplicationProbeError::SiteReplicationUnavailable);
-                }
             }
             Ok(())
         })
@@ -1320,18 +1315,14 @@ fn map_publish_error(error: std::io::Error) -> SiteReplicationPerformanceError {
 #[derive(Deserialize)]
 struct SiteReplicationInfo {
     enabled: bool,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
+    #[serde(rename = "localSite")]
+    local_site: Option<String>,
     sites: Vec<SiteInfo>,
 }
 
 #[derive(Deserialize)]
 struct SiteInfo {
-    #[serde(default)]
     name: String,
-    #[serde(rename = "deploymentID", alias = "deploymentId")]
-    deployment_id: String,
 }
 
 #[derive(Deserialize)]
@@ -1778,8 +1769,8 @@ mod tests {
         .expect("probe endpoint")
     }
 
-    const TOPOLOGY: &str = r#"{"enabled":true,"name":"east","sites":[{"name":"east","deploymentID":"deployment-a"},{"name":"west","deploymentID":"deployment-b"}]}"#;
-    const WRONG_LOCAL_SITE: &str = r#"{"enabled":true,"name":"west","sites":[{"name":"east","deploymentID":"deployment-a"},{"name":"west","deploymentID":"deployment-b"}]}"#;
+    const TOPOLOGY: &str = r#"{"enabled":true,"identityStatus":{"state":"AVAILABLE"},"localSite":"replicationSites/deployment-a","sites":[{"name":"replicationSites/deployment-a"},{"name":"replicationSites/deployment-b"}]}"#;
+    const WRONG_LOCAL_SITE: &str = r#"{"enabled":true,"identityStatus":{"state":"AVAILABLE"},"localSite":"replicationSites/deployment-b","sites":[{"name":"replicationSites/deployment-a"},{"name":"replicationSites/deployment-b"}]}"#;
     const VERSION_LIST: &str =
         "<ListVersionsResult><Version><Key>probe-key</Key><VersionId>v1</VersionId></Version></ListVersionsResult>";
 
@@ -1827,7 +1818,7 @@ mod tests {
         }
 
         let requests = admin_requests.await.expect("management capture");
-        assert!(requests[0].starts_with("GET /rustfs/admin/v3/site-replication/info "));
+        assert!(requests[0].starts_with("GET /rustfs/admin/v5/siteReplication?view=HEALTH "));
         let management_headers = requests[0].to_ascii_lowercase();
         assert!(management_headers.contains(&format!("host: {}\r\n", admin.trim_start_matches("http://"))));
         assert!(management_headers.contains("credential=site-a/"));
@@ -1844,22 +1835,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_listener_accepts_legacy_topology_without_names() {
-        let (source, requests) = serve_probe_responses(vec![(
-            "200 OK",
-            "",
-            r#"{"enabled":true,"sites":[{"deploymentID":"deployment-a"},{"deploymentID":"deployment-b"}]}"#,
-        )])
-        .await;
+    async fn missing_management_endpoint_does_not_send_the_probe_to_s3() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
         let probe = S3SiteReplicationProbe::new(
             test_endpoint("site-a", "deployment-a", &source),
             test_endpoint("site-b", "deployment-b", "http://127.0.0.1:1"),
         );
-        probe
+        let result = probe
             .confirm_topology(&request(), Instant::now() + Duration::from_secs(5), &CancellationToken::new())
-            .await
-            .expect("legacy topology");
-        assert!(requests.await.expect("shared listener capture")[0].starts_with("GET /rustfs/admin/v3/site-replication/info "));
+            .await;
+        assert!(matches!(result, Err(SiteReplicationProbeError::SiteReplicationUnavailable)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

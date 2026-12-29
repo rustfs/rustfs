@@ -8,12 +8,12 @@ use super::{
     PluginContractDomain, TargetEndpointSource, TargetInstanceReadModel, collect_target_instances, map_instance_config,
     module_disabled_block_reason, plugin_instance_domain_context,
 };
-use crate::admin::auth::{
-    AdminResourceScope, authorize_admin_envelope, authorize_authenticated_admin_envelope_with_context_and_scope,
-};
+use crate::admin::auth::{AdminResourceScope, authorize_authenticated_admin_envelope_with_context_and_scope};
 use crate::admin::handlers::{
     admin_v5::single_node_deployment,
     bucket_settings_v5::authenticate_settings_request,
+    cluster_v5::{self, detail},
+    extensions,
     iam_directory_v5::{member, name},
     pagination_v5::{DirectoryPage, parse_query, valid_id},
     target_descriptor::RuntimeHealthStatus,
@@ -175,19 +175,33 @@ fn catalog_items(collection: &str, schemas: Vec<ExtensionSchema>) -> S3Result<BT
     Ok(items)
 }
 
-async fn catalog_access(req: &AdminRequest) -> S3Result<()> {
-    authorize_admin_envelope(req.envelope(), vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]).await?;
-    let app = app_context_from_envelope(req.envelope()).ok_or_else(unavailable)?;
+async fn catalog_access(req: &AdminRequest) -> S3Result<Arc<AppContext>> {
+    let app = cluster_v5::authorize(req, AdminAction::ServerInfoAdminAction).await?;
     if !single_node_deployment(&app.object_store()) {
         return Err(unavailable());
     }
-    Ok(())
+    Ok(app)
 }
 
 #[async_trait::async_trait]
 impl Operation for ListExtensionsV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        catalog_access(&req).await?;
+        let app = catalog_access(&req).await?;
+        if detail::requested(&req)? {
+            detail::require_enabled(&req, detail::SNAPSHOT_METHODS)?;
+            detail::require_enabled(&req, &["GetRuntimeCapabilities", "GetClusterSnapshot"])?;
+            detail::require_snapshot_data_access(&req, &app).await?;
+            let mut catalog = detail::running(&req, &app, async {
+                extensions::build_extension_catalog_response()
+                    .await
+                    .map_err(|_| unavailable())
+            })
+            .await?;
+            catalog.cluster_snapshot.path = detail::SNAPSHOT.into();
+            catalog.runtime_capabilities.ops_diagnostics.runtime_capability_path = Some(detail::CAPABILITIES.into());
+            catalog.runtime_capabilities.ops_profiler.runtime_capability_path = Some(detail::CAPABILITIES.into());
+            return owned_json_response(StatusCode::OK, &catalog);
+        }
         let (page, _) = selection("extensions", req.uri().query())?;
         let entries = catalog_items("extensions", builtin_extension_schemas())?;
         let (rows, next_page_token) = page.select(&req, "ListExtensions", &(), entries)?;

@@ -3,7 +3,7 @@
 
 //! Policy enumeration and single-document reads for Admin v5.
 
-use super::admin_v5::can_write_local_settings;
+use super::admin_v5::supports_revisioned_writes;
 use super::iam_directory_v5::{DirectoryRequest, authorize, member, name, page};
 use super::iam_error::iam_error_to_s3_error;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -90,7 +90,7 @@ impl Operation for ListPoliciesV5Handler {
         let (mut policies, next_page_token) = page(&req, "ListPolicies", rows)?;
         let store = directory.context()?.object_store();
         // A principal may delete a policy without being allowed to read its document.
-        if can_write_local_settings(&store)
+        if supports_revisioned_writes(&store)
             && !directory.disabled("DeletePolicy")
             && directory.require(AdminAction::DeletePolicyAdminAction, None).await.is_ok()
             && crate::site_replication::site_replication_inactive_on(store.clone())
@@ -123,7 +123,7 @@ impl Operation for GetPolicyV5Handler {
         }
         let mut policy = Policy::summary(&id);
         if !policy.built_in
-            && let Some(store) = object_store_from_envelope(req.envelope()).filter(|s| can_write_local_settings(s))
+            && let Some(store) = object_store_from_envelope(req.envelope()).filter(|s| supports_revisioned_writes(s))
         {
             // Read the document with its generation. Pairing a cached policy with
             // a newer on-disk generation could authorize a stale replacement.

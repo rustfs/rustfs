@@ -20,6 +20,13 @@ so RustFS cannot reach the configured KMS or OTLP endpoint. Add an extraEgress r
 Management access from your workstation:
   kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "rustfs.managementServiceName" . }} {{ .Values.service.console.port }}:{{ .Values.service.console.port }}
 
+{{- if eq ($rfs.console_enable | toString) "true" }}
+
+For local Console login with port forwarding, also forward the data Service in a second terminal.
+  kubectl port-forward -n {{ .Release.Namespace }} --address 127.0.0.1 svc/{{ include "rustfs.fullname" . }}-svc {{ .Values.service.endpoint.port }}:{{ .Values.service.endpoint.port }}
+Set config.rustfs.console_s3_endpoint and config.rustfs.console_sts_endpoint to the forwarded data URL and config.rustfs.cors_allowed_origins to the exact Console origin.
+{{- end }}
+
 If data readiness removes a Pod from both Services, use a kubeconfig scoped to that Pod for recovery. Set POD to its name and verify its UID before and after opening the tunnel.
   kubectl get pod -n {{ .Release.Namespace }} "$POD" -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,IP:.status.podIP
   kubectl port-forward -n {{ .Release.Namespace }} --address 127.0.0.1 "pod/$POD" {{ .Values.service.console.port }}:{{ .Values.service.console.port }}

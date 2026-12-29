@@ -32,24 +32,28 @@
 //! Advisory: <https://github.com/rustfs/rustfs/security/advisories/GHSA-3p3x-734c-h5vx>
 
 use crate::common::rustfs_binary_path_with_features;
+use crate::protocols::sftp_helpers::{build_test_s3_client, wait_for_s3_ready};
 use crate::protocols::test_env::{DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY, ProtocolTestEnvironment};
 use anyhow::{Context, Result};
+use aws_sdk_s3::types::{BucketVersioningStatus, VersioningConfiguration};
 use rcgen::generate_simple_self_signed;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use suppaftp::types::Response;
-use suppaftp::{DataStream, FtpError, RustlsConnector, RustlsFtpStream, Status, TlsStream};
+use suppaftp::{DataStream, FtpError, FtpStream, RustlsConnector, RustlsFtpStream, Status, TlsStream};
 use tokio::process::Command;
 use tracing::info;
 
 // Fixed FTPS port for testing
 const FTPS_PORT: u16 = 9021;
 const FTPS_ADDRESS: &str = "127.0.0.1:9021";
+const S3_ADDRESS: &str = "127.0.0.1:9201";
+const S3_ENDPOINT: &str = "http://127.0.0.1:9201";
 
 #[derive(Debug)]
 struct AcceptAnyServerCertVerifier;
@@ -185,6 +189,84 @@ async fn assert_ftps_ghsa_3p3x_wrong_credentials_rejected() -> Result<()> {
     Ok(())
 }
 
+async fn check_plain_ftp_mkd(cert_dir: &Path) -> Result<()> {
+    let env = ProtocolTestEnvironment::new().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let binary_path = rustfs_binary_path_with_features(Some("ftps,webdav"));
+    let mut server = Command::new(binary_path)
+        .env("RUSTFS_CONSOLE_ENABLE", "false")
+        .env("RUSTFS_ADDRESS", S3_ADDRESS)
+        .env("RUSTFS_FTPS_ENABLE", "true")
+        .env("RUSTFS_FTPS_ADDRESS", FTPS_ADDRESS)
+        .env("RUSTFS_FTPS_TLS_ENABLED", "false")
+        // Configuration validation requires a certificate directory even with TLS disabled.
+        .env("RUSTFS_FTPS_CERTS_DIR", cert_dir)
+        .arg(&env.temp_dir)
+        .kill_on_drop(true)
+        .spawn()?;
+    let result = async {
+        ProtocolTestEnvironment::wait_for_port_ready(FTPS_PORT, 30)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut ftp = FtpStream::connect(FTPS_ADDRESS)?;
+        ftp.login(DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY)?;
+        ftp.mkdir("testbucket")?;
+        ftp.cwd("testbucket")?;
+        ftp.custom_command("MKD empty", &[Status::PathCreated])?;
+        ftp.custom_command("MKD empty", &[Status::FileUnavailable])?;
+        ftp.quit()?;
+        Ok(())
+    }
+    .await;
+    let _ = server.kill().await;
+    let _ = server.wait().await;
+    result
+}
+
+async fn check_ftps_mkd_preserves_marker(ftp: &mut RustlsFtpStream) -> Result<()> {
+    let s3 = build_test_s3_client(S3_ENDPOINT);
+    wait_for_s3_ready(&s3, 30).await?;
+    let bucket = "versioned-markers";
+    s3.create_bucket().bucket(bucket).send().await?;
+    s3.put_bucket_versioning()
+        .bucket(bucket)
+        .versioning_configuration(
+            VersioningConfiguration::builder()
+                .status(BucketVersioningStatus::Enabled)
+                .build(),
+        )
+        .send()
+        .await?;
+    s3.put_object()
+        .bucket(bucket)
+        .key("month/")
+        .content_type("text/plain")
+        .metadata("label", "keep")
+        .body(aws_sdk_s3::primitives::ByteStream::from_static(b"keep-me"))
+        .send()
+        .await?;
+    let before = s3.list_object_versions().bucket(bucket).send().await?;
+    assert_eq!(before.versions().len(), 1);
+    assert_eq!(before.versions()[0].version_id(), Some("null"));
+    assert_eq!(before.versions()[0].size(), Some(7));
+
+    ftp.custom_command("MKD /versioned-markers/month", &[Status::FileUnavailable])?;
+
+    let object = s3.get_object().bucket(bucket).key("month/").send().await?;
+    assert_eq!(object.content_type(), Some("text/plain"));
+    assert_eq!(
+        object
+            .metadata()
+            .and_then(|metadata| metadata.get("label"))
+            .map(String::as_str),
+        Some("keep")
+    );
+    assert_eq!(object.body.collect().await?.into_bytes().as_ref(), b"keep-me");
+    let after = s3.list_object_versions().bucket(bucket).send().await?;
+    assert_eq!(after.versions(), before.versions());
+    assert_eq!(after.delete_markers(), before.delete_markers());
+    Ok(())
+}
+
 /// Test FTPS: put, ls, mkdir, rmdir, delete operations
 pub async fn test_ftps_core_operations() -> Result<()> {
     let env = ProtocolTestEnvironment::new().map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -209,16 +291,20 @@ pub async fn test_ftps_core_operations() -> Result<()> {
     tokio::fs::write(&domain_key_path, domain_cert.signing_key.serialize_pem()).await?;
 
     info!("Generated 2 certificates in {:?}", cert_dir);
+    check_plain_ftp_mkd(&cert_dir).await?;
 
     // Start server manually
     info!("Starting FTPS server on {}", FTPS_ADDRESS);
     let binary_path = rustfs_binary_path_with_features(Some("ftps,webdav"));
     let mut server_process = Command::new(&binary_path)
         .env("RUSTFS_CONSOLE_ENABLE", "false")
+        .env("RUSTFS_ADDRESS", S3_ADDRESS)
         .env("RUSTFS_FTPS_ENABLE", "true")
+        .env("RUSTFS_FTPS_TLS_ENABLED", "true")
         .env("RUSTFS_FTPS_ADDRESS", FTPS_ADDRESS)
         .env("RUSTFS_FTPS_CERTS_DIR", cert_dir.to_str().unwrap())
         .arg(&env.temp_dir)
+        .kill_on_drop(true)
         .spawn()?;
 
     // Ensure server is cleaned up even on failure
@@ -250,6 +336,11 @@ pub async fn test_ftps_core_operations() -> Result<()> {
         info!("Testing FTPS: cd to bucket");
         ftp_stream.cwd(bucket_name)?;
         info!("PASS: cd to bucket '{}' successful", bucket_name);
+
+        ftp_stream.custom_command("MKD empty", &[Status::PathCreated])?;
+        ftp_stream.custom_command("MKD empty", &[Status::FileUnavailable])?;
+        ftp_stream.rmdir("empty")?;
+        check_ftps_mkd_preserves_marker(&mut ftp_stream).await?;
 
         info!("Testing consecutive TLS 1.3 STOR transfers on one control connection");
         let filename = "test.txt";

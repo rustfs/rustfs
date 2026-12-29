@@ -474,6 +474,35 @@
         }
       }
     },
+    "/configuration/directives": {
+      "get": {
+        "operationId": "GetConfigurationDirectives",
+        "description": "Read persisted configuration, optionally limited to a subsystem or key. Sensitive values are redacted. Requires admin:ConfigUpdate.",
+        "parameters": [{"name": "key", "in": "query", "required": false, "schema": {"type": "string"}}],
+        "responses": {
+          "200": {
+            "description": "The requested representation.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ConfigurationDirectives"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "put": {
+        "operationId": "UpdateConfigurationDirectives",
+        "description": "Apply configuration directives on a standalone deployment. Requires admin:ConfigUpdate, the current etag and a signed JSON body up to 1 MiB. Provide original secrets when required. Redaction placeholders are rejected. Changes to identity providers require separate authorization.",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateConfigurationDirectivesRequest"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "The requested representation.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateConfigurationDirectivesResponse"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/configuration": {
       "get": {
         "operationId": "GetConfiguration",
@@ -814,7 +843,7 @@
       },
       "post": {
         "operationId": "CreateUser",
-        "description": "Create an enabled local user. Existing identities return 409 USER_ALREADY_EXISTS. The optional requestId binds this deployment, caller, target, secret and explicit assignments. Only send initialAccess when CREATE_USER_INITIAL_ACCESS is advertised. Each selected group requires admin:AddUserToGroup and direct policies require admin:AttachUserOrGroupPolicy. All assignments become effective with the user, or none do. Requires admin:CreateUser, one server with namespace locks and inactive site replication. The root user, caller, session parent and reserved identities are excluded.",
+        "description": "Create an enabled local user. Existing identities return 409 USER_ALREADY_EXISTS. The optional requestId binds this deployment, caller, target, secret and explicit assignments. Only send initialAccess when CREATE_USER_INITIAL_ACCESS is advertised. Each selected group requires admin:AddUserToGroup and direct policies require admin:AttachUserOrGroupPolicy. All assignments become effective with the user, or none do. Requires admin:CreateUser, namespace locks and inactive site replication. The root user, caller, session parent and reserved identities are excluded. On a cluster, every member must acknowledge the committed revision. Initial assignments require a single server.",
         "parameters": [
           {"name": "userId", "in": "query", "required": true, "schema": {"type": "string", "minLength": 1, "description": "A regular IAM access key of 3 to 250 UTF-8 bytes, leaving room for the policy mapping suffix."}},
           {"name": "requestId", "in": "query", "required": false, "schema": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
@@ -846,7 +875,7 @@
       },
       "delete": {
         "operationId": "DeleteUser",
-        "description": "Delete an unreferenced local user with admin:DeleteUser. No body. Direct policies, group memberships, service accounts, unexpired sessions and active or pending MFA prevent deletion (412 USER_IN_USE). The request never cascades to related records. Requires a single server with namespace locks and inactive site replication. A stale generation returns 409 ETAG_MISMATCH. Optional requestId binds the caller, deployment, method and input.",
+        "description": "Delete an unreferenced local user with admin:DeleteUser. No body. Direct policies, group memberships, service accounts, unexpired sessions and active or pending MFA prevent deletion (412 USER_IN_USE). The request never cascades to related records. Requires namespace locks and inactive site replication. A stale generation returns 409 ETAG_MISMATCH. Optional requestId binds the caller, deployment, method and input. On a cluster, every member must acknowledge the committed revision.",
         "parameters": [
           {"name": "user", "in": "path", "required": true, "description": "Encode the original ID once as a single UTF-8 path segment (at most 255 bytes after decoding).", "schema": {"type": "string", "minLength": 1}},
           {"name": "etag", "in": "query", "required": true, "schema": {"type": "string", "pattern": "^\"[0-9a-fA-F]{64}\"$"}},
@@ -861,7 +890,7 @@
     "/users/{user}:setAccess": {
       "post": {
         "operationId": "SetUserAccess",
-        "description": "Conditionally replace one local user’s direct policies and edit memberships in one transaction. Requires a standalone deployment with namespace locks and inactive site replication. Supplying policies requires admin:AttachUserOrGroupPolicy. Group additions and removals require admin:AddUserToGroup and admin:RemoveUserFromGroup respectively. Credentials, status and inherited policy bindings are unchanged.",
+        "description": "Conditionally replace one local user’s direct policies and edit memberships in one transaction. Requires namespace locks and inactive site replication. Supplying policies requires admin:AttachUserOrGroupPolicy. Group additions and removals require admin:AddUserToGroup and admin:RemoveUserFromGroup respectively. Credentials, status and inherited policy bindings are unchanged. On a cluster, every member must acknowledge the committed revision. When USER_ACCESS_POLICIES_ONLY is advertised, send only direct policies. Group membership changes require a single server.",
         "parameters": [
           {
             "name": "user",
@@ -905,7 +934,7 @@
     "/users/{user}:resetSecret": {
       "post": {
         "operationId": "ResetUserSecret",
-        "description": "Rotate a local user secret without changing its status or assignments. The exact identity generation is required. Self-service changes require a separate proof. A stale generation returns 409 ETAG_MISMATCH. Requires admin:CreateUser, one server with namespace locks and inactive site replication. The root user, caller, session parent and reserved identities are excluded.",
+        "description": "Rotate a local user secret without changing its status or assignments. The exact identity generation is required. Self-service changes require a separate proof. A stale generation returns 409 ETAG_MISMATCH. Requires admin:CreateUser, namespace locks and inactive site replication. The root user, caller, session parent and reserved identities are excluded. On a cluster, every member must acknowledge the committed revision. To recover an uncertain result, send the same requestId, original etag and secret. A reused ID with different input returns 409.",
         "parameters": [
           {"name": "user", "in": "path", "required": true, "description": "Encode the original ID once as a single UTF-8 path segment (at most 255 bytes after decoding).", "schema": {"type": "string", "minLength": 1}}
         ],
@@ -1285,7 +1314,7 @@
     "/policies": {
       "post": {
         "operationId": "CreatePolicy",
-        "description": "Create a previously unused policy with admin:CreatePolicy. An existing policy returns 409 POLICY_ALREADY_EXISTS. Remaining assignments return 412 POLICY_IN_USE. Requires a single server, namespace locks and inactive site replication. Optional requestId binds the caller, deployment, method and input.",
+        "description": "Create a previously unused policy with admin:CreatePolicy. An existing policy returns 409 POLICY_ALREADY_EXISTS. Remaining assignments return 412 POLICY_IN_USE. Requires namespace locks and inactive site replication. Optional requestId binds the caller, deployment, method and input. On a cluster, every member must acknowledge the committed revision.",
         "parameters": [
           {
             "name": "policyId",
@@ -1369,7 +1398,7 @@
     "/policies/{policy}": {
       "patch": {
         "operationId": "UpdatePolicy",
-        "description": "Replace the document with admin:CreatePolicy, preserving assignments. Send the exact resource name and the etag from a single-policy read. Stale etags return 409 ETAG_MISMATCH. Requires a single server, namespace locks and inactive site replication. Optional requestId binds the caller, deployment, method and input.",
+        "description": "Replace the document with admin:CreatePolicy, preserving assignments. Send the exact resource name and the etag from a single-policy read. Stale etags return 409 ETAG_MISMATCH. Requires namespace locks and inactive site replication. Optional requestId binds the caller, deployment, method and input. On a cluster, every member must acknowledge the committed revision.",
         "parameters": [
           {
             "name": "policy",
@@ -1686,7 +1715,7 @@
     "/extensions": {
       "get": {
         "operationId": "ListExtensions",
-        "description": "Single-node deployment. Requires admin:ServerInfo. Reports only built-in schema declarations, without instance settings or execution privileges.",
+        "description": "Single-node deployment. Requires admin:ServerInfo. Reports only built-in schema declarations, without instance settings or execution privileges. Use view=DETAIL without filters or pagination for the running standalone catalog. The embedded snapshot requires admin:ServerInfo, admin:StorageInfo and admin:DataUsageInfo and the corresponding methods enabled.",
         "parameters": [
           {
             "name": "filter",
@@ -1701,21 +1730,15 @@
             "name": "pageSize",
             "in": "query",
             "description": "Zero or omitted selects 50. Values above 500 are limited to 500.",
-            "schema": {
-              "type": "integer",
-              "minimum": 0,
-              "default": 50
-            }
+            "schema": {"type": "integer", "minimum": 0, "default": 50}
           },
           {
             "name": "pageToken",
             "in": "query",
             "description": "Opaque token from the previous page. Page size may change.",
-            "schema": {
-              "type": "string",
-              "minLength": 1
-            }
-          }
+            "schema": {"type": "string", "minLength": 1}
+          },
+          {"name": "view", "in": "query", "required": false, "schema": {"type": "string", "enum": ["DETAIL"]}}
         ],
         "responses": {
           "200": {
@@ -1723,7 +1746,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ListExtensionsResponse"
+                  "oneOf": [{"$ref": "#/components/schemas/ListExtensionsResponse"}, {"$ref": "#/components/schemas/ExtensionsDetail"}]
                 }
               }
             }
@@ -2499,6 +2522,27 @@
         "responses": {
           "200": {"description": "MFA enrollment state.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UserMfa"}}}},
           "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/oidcRuntime": {
+      "get": {
+        "operationId": "GetOidcRuntime",
+        "description": "Read the effective OIDC provider sources, editability, callback settings and restart state. Requires admin:ServerInfo. Client secrets are never returned.",
+        "responses": {
+          "200": {
+            "description": "Provider configuration and restart state.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcRuntime"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
         }
       }
     },
@@ -4065,7 +4109,7 @@
       "/healResponsibilities": {
         "get": {
           "operationId": "ListHealResponsibilities",
-          "description": "Read a revision-bound page with admin:Heal. A bounded page may be empty and still carry a next token.",
+          "description": "Read a revision-bound page with admin:Heal. A bounded page may be empty and still carry a next token. Use view=SUMMARY for per-node counts or view=DETAIL for responsibility observations. Both use limit and cursor instead of filter and page tokens. Only DETAIL accepts active=true.",
           "parameters": [
             {
               "name": "filter",
@@ -4080,21 +4124,13 @@
               "name": "pageSize",
               "in": "query",
               "required": false,
-              "schema": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 500,
-                "description": "Defaults to 50 for zero or omitted."
-              }
+              "schema": {"type": "integer", "minimum": 0, "maximum": 500, "description": "Defaults to 50 for zero or omitted."}
             },
-            {
-              "name": "pageToken",
-              "in": "query",
-              "required": false,
-              "schema": {
-                "type": "string"
-              }
-            }
+            {"name": "pageToken", "in": "query", "required": false, "schema": {"type": "string"}},
+            {"name": "view", "in": "query", "required": false, "schema": {"type": "string", "enum": ["SUMMARY", "DETAIL"]}},
+            {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 1}},
+            {"name": "cursor", "in": "query", "required": false, "schema": {"type": "string"}},
+            {"name": "active", "in": "query", "required": false, "schema": {"type": "string", "enum": ["true"]}}
           ],
           "responses": {
             "200": {
@@ -4102,7 +4138,10 @@
               "content": {
                 "application/json": {
                   "schema": {
-                    "$ref": "#/components/schemas/ListHealResponsibilitiesResponse"
+                    "oneOf": [
+                      {"$ref": "#/components/schemas/ListHealResponsibilitiesResponse"},
+                      {"$ref": "#/components/schemas/HealObservation"}
+                    ]
                   }
                 }
               }
@@ -4177,26 +4216,17 @@
       "/nodes/{node}/healResponsibilities/{responsibility}": {
         "get": {
           "operationId": "GetNodeHealResponsibility",
-          "description": "Read the current responsibility and revision at the specified node with admin:Heal.",
+          "description": "Read the current responsibility and revision at the specified node with admin:Heal. Use view=DETAIL or DIAGNOSTICS for a node observation. Only view=RECEIPT takes a required requestId.",
           "parameters": [
+            {"name": "node", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+            {"name": "responsibility", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
             {
-              "name": "node",
-              "in": "path",
-              "required": true,
-              "schema": {
-                "type": "string",
-                "pattern": "^[0-9a-f]{64}$"
-              }
+              "name": "view",
+              "in": "query",
+              "required": false,
+              "schema": {"type": "string", "enum": ["DETAIL", "DIAGNOSTICS", "RECEIPT"]}
             },
-            {
-              "name": "responsibility",
-              "in": "path",
-              "required": true,
-              "schema": {
-                "type": "string",
-                "format": "uuid"
-              }
-            }
+            {"name": "requestId", "in": "query", "required": false, "schema": {"type": "string", "format": "uuid"}}
           ],
           "responses": {
             "200": {
@@ -4204,7 +4234,7 @@
               "content": {
                 "application/json": {
                   "schema": {
-                    "$ref": "#/components/schemas/HealResponsibility"
+                    "oneOf": [{"$ref": "#/components/schemas/HealResponsibility"}, {"$ref": "#/components/schemas/HealObservation"}]
                   }
                 }
               }
@@ -4594,10 +4624,29 @@
           }
         }
       },
+      "/deleteResidueInspection": {
+        "get": {
+          "operationId": "InspectDeleteResidue",
+          "description": "Inspect one object in an erasure set with admin:Heal. The response includes an opaque resource name only for an observed residue. Only a discardable observation has a fingerprint and etag.",
+          "parameters": [
+            {"name": "bucket", "in": "query", "required": true, "schema": {"type": "string"}},
+            {"name": "object", "in": "query", "required": true, "schema": {"type": "string"}},
+            {"name": "pool", "in": "query", "required": true, "schema": {"type": "integer", "minimum": 0}},
+            {"name": "set", "in": "query", "required": true, "schema": {"type": "integer", "minimum": 0}}
+          ],
+          "responses": {
+            "200": {
+              "description": "The requested representation.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DeleteResidueInspection"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/deleteResidues": {
         "get": {
           "operationId": "ListDeleteResidues",
-          "description": "Scan one physical drive of one bucket per page, inspecting up to 16 transactions. Continue on the same server while nextPageToken is present, including after empty pages. Physical continuations are single use and expire after five minutes. A page can reflect concurrent changes. Summaries omit object names and disk identities. Requires admin:Heal.",
+          "description": "Scan one physical drive of one bucket per page, inspecting up to 16 transactions. Continue on the same server while nextPageToken is present, including after empty pages. Physical continuations are single use and expire after five minutes. A page can reflect concurrent changes. Summaries omit object names and disk identities. Requires admin:Heal. Use view=DETAIL with bucket to inspect a physical discovery page. Only that view accepts cursor and limit. Candidates are authorized individually. Do not mix with filter, pageSize or pageToken.",
           "parameters": [
             {
               "name": "filter",
@@ -4612,22 +4661,18 @@
               "name": "pageSize",
               "in": "query",
               "required": false,
-              "schema": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 4294967295
-              }
+              "schema": {"type": "integer", "minimum": 0, "maximum": 4294967295}
             },
             {
               "name": "pageToken",
               "in": "query",
               "required": false,
-              "schema": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 16384
-              }
-            }
+              "schema": {"type": "string", "minLength": 1, "maxLength": 16384}
+            },
+            {"name": "view", "in": "query", "required": false, "schema": {"type": "string", "enum": ["DETAIL"]}},
+            {"name": "bucket", "in": "query", "required": false, "schema": {"type": "string"}},
+            {"name": "cursor", "in": "query", "required": false, "schema": {"type": "string", "format": "uuid"}},
+            {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 1, "maximum": 64}}
           ],
           "responses": {
             "200": {
@@ -4635,7 +4680,10 @@
               "content": {
                 "application/json": {
                   "schema": {
-                    "$ref": "#/components/schemas/ListDeleteResiduesResponse"
+                    "oneOf": [
+                      {"$ref": "#/components/schemas/ListDeleteResiduesResponse"},
+                      {"$ref": "#/components/schemas/DeleteResidueInventoryPage"}
+                    ]
                   }
                 }
               }
@@ -4683,19 +4731,15 @@
       "/deleteResidues/{residue}:discard": {
         "post": {
           "operationId": "DiscardDeleteResidue",
-          "description": "Discard only the observed legacy evidence. The server rechecks the full participant set and fingerprint under lock. Supply a signed JSON body up to 16 KiB. A completed requestId with identical inputs can replay without touching new evidence. Requires admin:Heal.",
+          "description": "Discard only the observed legacy evidence. The server rechecks the full participant set and fingerprint under lock. Supply a signed JSON body up to 16 KiB. A completed requestId with identical inputs can replay without touching new evidence. Requires admin:Heal. Use view=DETAIL for the full inspection report including the reclaimed count. A replay must specify the same view.",
           "parameters": [
             {
               "name": "residue",
               "in": "path",
               "required": true,
-              "schema": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 16384,
-                "pattern": "^[A-Za-z0-9_-]+$"
-              }
-            }
+              "schema": {"type": "string", "minLength": 1, "maxLength": 16384, "pattern": "^[A-Za-z0-9_-]+$"}
+            },
+            {"name": "view", "in": "query", "required": false, "schema": {"type": "string", "enum": ["DETAIL"]}}
           ],
           "requestBody": {
             "required": true,
@@ -4713,8 +4757,10 @@
               "content": {
                 "application/json": {
                   "schema": {
-                    "type": "object",
-                    "additionalProperties": false
+                    "oneOf": [
+                      {"type": "object", "additionalProperties": false},
+                      {"$ref": "#/components/schemas/DeleteResidueInspection"}
+                    ]
                   }
                 }
               }
@@ -5261,7 +5307,7 @@
       "/decommissions/{decommission}:cancel": {
         "post": {
           "operationId": "CancelDecommission",
-          "description": "Request a stop of this running or queued generation. Progress counters and checkpoint times do not invalidate its etag. A change of owner, state or blocking reason requires a new read. Check ListDecommissions for the terminal state. Requires admin:Decommission, a single host with multiple pools and a signed JSON body up to 16 KiB. Reusing the same requestId replays the committed response only for an identical request from the same caller.",
+          "description": "Request a stop of this running or queued generation. Progress counters and checkpoint times do not invalidate its etag. A change of owner, state or blocking reason requires a new read. Check ListDecommissions for the terminal state. Requires admin:Decommission, multiple pools and a signed JSON body up to 16 KiB. Reusing the same requestId replays the committed response only for an identical request from the same caller. Send the request to the leader of the source pool. A non-owner returns 409 DECOMMISSION_NOT_POOL_LEADER without claiming the request ID.",
           "parameters": [
             {
               "name": "decommission",
@@ -5306,7 +5352,7 @@
       "/decommissions/{decommission}:clear": {
         "post": {
           "operationId": "ClearDecommission",
-          "description": "Clear this failed or cancelled generation only if no unresolved entries remain. Completed source records cannot be cleared. Requires admin:Decommission, a single host with multiple pools and a signed JSON body up to 16 KiB. Reusing the same requestId replays the committed response only for an identical request from the same caller.",
+          "description": "Clear this failed or cancelled generation only if no unresolved entries remain. Completed source records cannot be cleared. Requires admin:Decommission, multiple pools and a signed JSON body up to 16 KiB. Reusing the same requestId replays the committed response only for an identical request from the same caller. Send the request to the leader of the source pool. A non-owner returns 409 DECOMMISSION_NOT_POOL_LEADER without claiming the request ID.",
           "parameters": [
             {
               "name": "decommission",
@@ -5498,7 +5544,7 @@
       "/decommissions": {
         "post": {
           "operationId": "CreateDecommission",
-          "description": "Atomically reserve the ordered set of source pools. At least one active destination must remain. Requires admin:Decommission, a single host with multiple pools and a signed JSON body up to 16 KiB. Reusing the same requestId replays the committed response only for an identical request from the same caller.",
+          "description": "Atomically reserve the ordered set of source pools. At least one active destination must remain. Requires admin:Decommission, multiple pools and a signed JSON body up to 16 KiB. Reusing the same requestId replays the committed response only for an identical request from the same caller. Send the request to the leader of the first source pool. A non-owner returns 409 DECOMMISSION_NOT_POOL_LEADER without claiming the request ID.",
           "parameters": [
             {
               "name": "requestId",
@@ -5604,11 +5650,14 @@
       "/healSummary": {
         "get": {
           "operationId": "GetHealSummary",
-          "description": "Count outstanding MRF work on reporting nodes. Requires admin:Heal. Missing nodes are identified by opaque digests. If no node reports, return 503 instead of a false zero.",
+          "description": "Count outstanding MRF work on reporting nodes. Requires admin:Heal. Missing nodes are identified by opaque digests. If no node reports, return 503 instead of a false zero. Use view=DETAIL for background healing coverage and scan progress. Requires GetBackgroundHeal to be enabled.",
+          "parameters": [{"name": "view", "in": "query", "required": false, "schema": {"type": "string", "enum": ["DETAIL"]}}],
           "responses": {
             "200": {
               "description": "Pending count from the available reports.",
-              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HealSummary"}}}
+              "content": {"application/json": {"schema": {
+                    "oneOf": [{"$ref": "#/components/schemas/HealSummary"}, {"$ref": "#/components/schemas/HealSummaryDetail"}]
+                  }}}
             },
             "default": {"$ref": "#/components/responses/Error"}
           }
@@ -5713,11 +5762,53 @@
       "/scanner": {
         "get": {
           "operationId": "GetScanner",
-          "description": "Read the responding node's scanner without starting a scan. Requires admin:ServerInfo. A disabled scanner, an unavailable report and a measured idle scanner are distinct. The etag identifies the observed cycle and state independently of sample time.",
+          "description": "Read the responding node's scanner without starting a scan. Requires admin:ServerInfo. A disabled scanner, an unavailable report and a measured idle scanner are distinct. The etag identifies the observed cycle and state independently of sample time. Use view=DETAIL for scan scheduling, runtime configuration, pause backlog and healing observations.",
+          "parameters": [{"name": "view", "in": "query", "required": false, "schema": {"type": "string", "enum": ["DETAIL"]}}],
           "responses": {
             "200": {
               "description": "Scanner state with the observed cycle when known.",
-              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Scanner"}}}
+              "content": {"application/json": {"schema": {"oneOf": [{"$ref": "#/components/schemas/Scanner"}, {"$ref": "#/components/schemas/ScannerDetail"}]}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/scanner/progress": {
+        "get": {
+          "operationId": "GetScannerProgress",
+          "description": "Read cluster scanner progress and ETA. Requires admin:ServerInfo. Missing observations are null.",
+          "responses": {
+            "200": {
+              "description": "Current scanner progress",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ScannerProgress"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/scanner/config": {
+        "get": {
+          "operationId": "GetScannerConfig",
+          "description": "Read effective scanner settings and cluster environment overrides. Requires admin:ServerInfo. can_update reports admin:ConfigUpdate permission.",
+          "responses": {
+            "200": {
+              "description": "Current scanner configuration",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ScannerConfig"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        },
+        "put": {
+          "operationId": "UpdateScannerConfig",
+          "description": "Change only the supplied scanner settings. Requires admin:ConfigUpdate, full cluster coverage and no environment override for the changed settings. Maximum request size is 16384 bytes.",
+          "requestBody": {
+            "required": true,
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateScannerConfigRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Current scanner configuration",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ScannerConfig"}}}
             },
             "default": {"$ref": "#/components/responses/Error"}
           }
@@ -5994,7 +6085,7 @@
       "/kms:reload": {
         "post": {
           "operationId": "ReloadKms",
-          "description": "Apply persisted configuration to the observed service revision using kms:ServiceControl. Single node only. Requires GetKms and GetOperation support. A stale etag returns ABORTED. Keep the published service on candidate failure. A running service with identical configuration is unchanged.",
+          "description": "Apply persisted configuration using kms:ServiceControl. Submit the etag to the node that served GetKms. A stale etag returns ABORTED. Requires GetKms, ReloadKms and GetOperation on every member. Local failure preserves the running service and skips peer reload. Local success requests confirmation of the same persisted revision from all members, even when the local configuration is unchanged.",
           "requestBody": {
             "required": true,
             "description": "Signed JSON up to 16 KiB.",
@@ -6002,7 +6093,7 @@
           },
           "responses": {
             "200": {
-              "description": "The original caller can read operations/reload-kms-{requestId}-{service revision digest} with kms:ServiceControl. A completed operation has a minimal Kms response or an error. An unconfirmed receipt returns UNAVAILABLE and is never re-executed.",
+              "description": "The original caller can read operations/reload-kms-{requestId}-{service revision digest} with kms:ServiceControl. SUCCEEDED and PARTIAL return the same minimal local Kms response. PARTIAL means cluster convergence was not confirmed. FAILED returns an error. Replay the original input and requestId to recover the receipt. A new attempt needs a fresh GetKms and requestId. An unconfirmed receipt returns UNAVAILABLE and is never re-executed.",
               "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Operation"}}}
             },
             "default": {"$ref": "#/components/responses/Error"}
@@ -6252,7 +6343,8 @@
           "parameters": [
             {"name": "filter", "in": "query", "description": "Equality on state (ENABLED, DISABLED, PENDING_DELETION or DELETED) or keyUsage (ENCRYPT_DECRYPT or SIGN_VERIFY), using quoted values. Combine the two fields with AND.", "schema": {"type": "string"}},
             {"name": "pageSize", "in": "query", "schema": {"type": "integer", "minimum": 0}},
-            {"name": "pageToken", "in": "query", "schema": {"type": "string"}}
+            {"name": "pageToken", "in": "query", "schema": {"type": "string"}},
+            {"name": "deleteRevisionFor", "in": "query", "description": "Read just name, state, keyUsage and etag for one key before a conditional deletion. Requires kms:ListKeys and kms:DeleteKey on this key. Cannot be combined with pagination or filters.", "schema": {"type": "string", "minLength": 1, "maxLength": 2048}}
           ],
           "responses": {
             "200": {
@@ -6357,14 +6449,51 @@
         },
         "get": {
           "operationId": "GetKmsConfig",
-          "description": "Read the running service's cache settings and default key with kms:Configure. The revision matches the configuration ETag in GetKms. No credential, endpoint or filesystem path is returned.",
+          "description": "Read the running service's cache settings and default key with kms:Configure. The revision matches the configuration ETag in GetKms. No credential, endpoint or filesystem path is returned. Set view=REVISION_ONLY to read only the service etag for ConfigureKms and ReconfigureKms, even if no service is configured.",
           "responses": {
             "200": {
-              "description": "Cache settings and credential presence without secret material.",
-              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KmsConfig"}}}
+              "description": "Configuration metadata by default, or only the service revision for REVISION_ONLY.",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/KmsConfig"
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "etag"
+                        ],
+                        "properties": {
+                          "etag": {
+                            "type": "string",
+                            "pattern": "^\"[0-9a-f]{64}\"$"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
             },
-            "default": {"$ref": "#/components/responses/Error"}
-          }
+            "default": {
+              "$ref": "#/components/responses/Error"
+            }
+          },
+          "parameters": [
+            {
+              "name": "view",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "enum": [
+                  "REVISION_ONLY"
+                ]
+              }
+            }
+          ]
         }
       },
       "/kms/backupStatus": {
@@ -6870,7 +6999,11 @@
         "get": {
           "operationId": "GetGatewayKeyInventory",
           "description": "Scan version listings for stored object names the S3 gateway would refuse. Requires admin:InspectData. Vector storage buckets are excluded. No object bodies or KMS material are read. Each distinct key counts once. The response contains at most 1,000 findings with complete totals.",
-          "responses": {
+          "parameters": [
+          {"name": "bucket", "in": "query", "required": false, "schema": {"type": "string", "minLength": 3, "maxLength": 63}},
+          {"name": "maxFindings", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 1, "maximum": 10000, "default": 1000}}
+        ],
+        "responses": {
             "200": {
               "description": "Refused object names and the gateway rules that prevent access.",
               "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GatewayKeyInventory"}}}
@@ -6964,6 +7097,127 @@
             "default": {
               "$ref": "#/components/responses/Error"
             }
+          }
+        }
+      },
+      "/kms/localBackupStatus": {
+        "get": {
+          "operationId": "GetKmsLocalBackupStatus",
+          "description": "Requires global kms:Backup. Read local backup coordinates and readiness. Includes configured locations and KEK identifiers, never key material or provider errors.",
+          "responses": {
+            "200": {
+              "description": "Local KMS recovery result.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GetKmsLocalBackupStatusResponse"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kmsLocalBackups": {
+        "post": {
+          "operationId": "CreateKmsLocalBackup",
+          "description": "Requires global kms:Backup. Export to a new named directory below the server backup root. The sealed bundle stays on the server.",
+          "parameters": [
+            {
+              "name": "requestId",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              },
+              "required": true
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateKmsLocalBackupRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Local KMS recovery result.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateKmsLocalBackupResponse"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kmsLocalRestores:validate": {
+        "post": {
+          "operationId": "ValidateKmsLocalRestore",
+          "description": "Requires global kms:Restore. Check an existing local bundle against the current target, including while the service is running. Only a clean report yields a planId.",
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ValidateKmsLocalRestoreRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Local KMS recovery result.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ValidateKmsLocalRestoreResponse"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kmsLocalRestores": {
+        "post": {
+          "operationId": "CreateKmsLocalRestore",
+          "description": "Requires global kms:Restore. Stop the local KMS service first. Supply both confirmations and the planId from validation. The server checks the caller, manifest, target and generation again under the lifecycle lock.",
+          "parameters": [
+            {
+              "name": "requestId",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              },
+              "required": true
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateKmsLocalRestoreRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Local KMS recovery result.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateKmsLocalRestoreResponse"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
+      "/kmsLocalRestores:abort": {
+        "post": {
+          "operationId": "AbortKmsLocalRestore",
+          "description": "Requires global kms:Restore. Explicitly confirm the configured key directory to abort an interrupted local restore while the service is stopped. Uploaded restore operations keep their own abort protocol.",
+          "parameters": [
+            {
+              "name": "requestId",
+              "in": "query",
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              },
+              "required": true
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "description": "Signed JSON up to 16 KiB.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AbortKmsLocalRestoreRequest"}}}
+          },
+          "responses": {
+            "200": {
+              "description": "Local KMS recovery result.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AbortKmsLocalRestoreResponse"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
           }
         }
       },
@@ -7627,11 +7881,12 @@
     "/cluster": {
       "get": {
         "operationId": "GetCluster",
-        "description": "Requires admin:ServerInfo. Read deployment identity and topology. Only a node with a known process generation carries a node etag.",
+        "description": "Requires admin:ServerInfo. Read deployment identity and topology. Only a node with a known process generation carries a node etag. Use view=DETAIL for the full server information, pool inventory, discovery links and self-test status.",
+        "parameters": [{"name": "view", "in": "query", "required": false, "schema": {"type": "string", "enum": ["DETAIL"]}}],
         "responses": {
           "200": {
             "description": "Deployment and configured node references",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Cluster" } } }
+            "content": { "application/json": { "schema": {"oneOf": [{"$ref": "#/components/schemas/Cluster"}, {"$ref": "#/components/schemas/ClusterDetail"}]} } }
           },
           "default": { "$ref": "#/components/responses/Error" }
         }
@@ -7640,11 +7895,12 @@
     "/storage": {
       "get": {
         "operationId": "GetStorage",
-        "description": "Requires admin:StorageInfo. Capacity covers the configured data slots. Partial measurements are not cluster totals and unknown values are omitted.",
+        "description": "Requires admin:StorageInfo. Capacity covers the configured data slots. Partial measurements are not cluster totals and unknown values are omitted. Use view=DETAIL for individual disk and backend observations.",
+        "parameters": [{"name": "view", "in": "query", "required": false, "schema": {"type": "string", "enum": ["DETAIL"]}}],
         "responses": {
           "200": {
             "description": "Storage capacity, erasure layout and disk counts",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Storage" } } }
+            "content": { "application/json": { "schema": {"oneOf": [{"$ref": "#/components/schemas/Storage"}, {"$ref": "#/components/schemas/StorageDetail"}]} } }
           },
           "default": { "$ref": "#/components/responses/Error" }
         }
@@ -7653,15 +7909,30 @@
     "/clusterSnapshot": {
       "get": {
         "operationId": "GetClusterSnapshot",
-        "description": "Defaults to system. Repeated sections require CLUSTER_SECTIONS. Each requested section uses its direct method's permissions. A response includes only available sections. When none is available, all disabled returns 404, all enabled sections denied returns 403 and an unavailable or unmeasured section returns 503.",
-        "parameters": [{
-          "name": "sections", "in": "query", "style": "form", "explode": true,
-          "schema": {"type": "array", "uniqueItems": true, "minItems": 1, "maxItems": 3, "items": {"type": "string", "enum": ["system","usage","storage"]}, "default": ["system"]}
-        }],
+        "description": "Defaults to system. Repeated sections require CLUSTER_SECTIONS. Each requested section uses its direct method's permissions. A response includes only available sections. When none is available, all disabled returns 404, all enabled sections denied returns 403 and an unavailable or unmeasured section returns 503. Use view=DETAIL without sections to include live component status. Requires admin:ServerInfo, admin:StorageInfo and admin:DataUsageInfo and all corresponding sections enabled.",
+        "parameters": [
+          {
+            "name": "sections",
+            "in": "query",
+            "style": "form",
+            "explode": true,
+            "schema": {
+              "type": "array",
+              "uniqueItems": true,
+              "minItems": 1,
+              "maxItems": 3,
+              "items": {"type": "string", "enum": ["system", "usage", "storage"]},
+              "default": ["system"]
+            }
+          },
+          {"name": "view", "in": "query", "required": false, "schema": {"type": "string", "enum": ["DETAIL"]}}
+        ],
         "responses": {
           "200": {
             "description": "One or more independently authorized observations",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ClusterSnapshot" } } }
+            "content": { "application/json": { "schema": {
+                  "oneOf": [{"$ref": "#/components/schemas/ClusterSnapshot"}, {"$ref": "#/components/schemas/ClusterSnapshotDetail"}]
+                } } }
           },
           "default": { "$ref": "#/components/responses/Error" }
         }
@@ -7670,11 +7941,12 @@
     "/dataUsage": {
       "get": {
         "operationId": "GetDataUsage",
-        "description": "Reads persisted object usage. Requires admin:DataUsageInfo or the existing s3:ListBucket inventory grant. List-only callers see authorized, non-vector buckets only. Does not enumerate objects.",
+        "description": "Reads persisted object usage. Requires admin:DataUsageInfo or the existing s3:ListBucket inventory grant. List-only callers see authorized, non-vector buckets only. Does not enumerate objects. Use view=DETAIL for per-bucket usage. ListBucket-only callers receive scoped totals without global capacity, publication or topology data.",
+        "parameters": [{"name": "view", "in": "query", "required": false, "schema": {"type": "string", "enum": ["DETAIL"]}}],
         "responses": {
           "200": {
             "description": "Measured totals in the caller's visible namespace. Missing measurements are omitted.",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DataUsage" } } }
+            "content": { "application/json": { "schema": {"oneOf": [{"$ref": "#/components/schemas/DataUsage"}, {"$ref": "#/components/schemas/DataUsageDetail"}]} } }
           },
           "default": { "$ref": "#/components/responses/Error" }
         }
@@ -7683,20 +7955,23 @@
     "/healthReport": {
       "get": {
         "operationId": "GetHealthReport",
-        "description": "Requires admin:OBDInfo. Checks only the receiving node. This report does not determine cluster readiness.",
+        "description": "Requires admin:OBDInfo. Checks only the receiving node. This report does not determine cluster readiness. Use view=DETAIL without scope on a running instance for supported node probes and a list of unsupported probes.",
         "parameters": [
           {
             "name": "scope",
             "in": "query",
             "required": false,
             "description": "NODE checks local storage and host memory. STORAGE checks local storage only.",
-            "schema": { "type": "string", "enum": ["NODE", "STORAGE"], "default": "NODE" }
-          }
+            "schema": {"type": "string", "enum": ["NODE", "STORAGE"], "default": "NODE"}
+          },
+          {"name": "view", "in": "query", "required": false, "schema": {"type": "string", "enum": ["DETAIL"]}}
         ],
         "responses": {
           "200": {
             "description": "Diagnostic findings without addresses, paths or host identifiers. Unavailable probes return UNKNOWN.",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HealthReport" } } }
+            "content": { "application/json": { "schema": {
+                  "oneOf": [{"$ref": "#/components/schemas/HealthReport"}, {"$ref": "#/components/schemas/HealthReportDetail"}]
+                } } }
           },
           "default": { "$ref": "#/components/responses/Error" }
         }
@@ -8206,14 +8481,18 @@
     "/integrityReadiness": {
       "get": {
         "operationId": "GetIntegrityReadiness",
-        "description": "Read integrity admission blockers with admin:ServerInfo. Local write enablement does not verify the fleet.",
+        "description": "Read integrity admission blockers with admin:ServerInfo. Local write enablement does not verify the fleet. Use view=DETAIL for the individual admission and operator attestation signals.",
+        "parameters": [{"name": "view", "in": "query", "required": false, "schema": {"type": "string", "enum": ["DETAIL"]}}],
         "responses": {
           "200": {
             "description": "Current admission state and each unmet requirement.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/IntegrityReadiness"
+                  "oneOf": [
+                    {"$ref": "#/components/schemas/IntegrityReadiness"},
+                    {"$ref": "#/components/schemas/IntegrityReadinessDetail"}
+                  ]
                 }
               }
             }
@@ -8227,27 +8506,20 @@
     "/buckets/{bucket}/integrityInventory": {
       "get": {
         "operationId": "GetBucketIntegrityInventory",
-        "description": "Sample the first page of at most 100 versions under the requested prefix with admin:InspectData. A truncated page never represents the full scope.",
+        "description": "Sample the first page of at most 100 versions under the requested prefix with admin:InspectData. A truncated page never represents the full scope. Use view=DETAIL to page over exact versions with per-object authorization. Only this view accepts markers and limit. versionMarker requires keyMarker.",
         "parameters": [
-          {
-            "name": "bucket",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^[^/]+$"
-            }
-          },
+          {"name": "bucket", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[^/]+$"}},
           {
             "name": "prefix",
             "in": "query",
             "required": false,
-            "schema": {
-              "type": "string",
-              "maxLength": 1024
-            },
+            "schema": {"type": "string", "maxLength": 1024},
             "description": "Literal object key prefix of at most 1024 UTF-8 bytes. Omit for the whole bucket."
-          }
+          },
+          {"name": "view", "in": "query", "required": false, "schema": {"type": "string", "enum": ["DETAIL"]}},
+          {"name": "keyMarker", "in": "query", "required": false, "schema": {"type": "string"}},
+          {"name": "versionMarker", "in": "query", "required": false, "schema": {"type": "string"}},
+          {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 1, "maximum": 100}}
         ],
         "responses": {
           "200": {
@@ -8255,7 +8527,10 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/IntegrityInventory"
+                  "oneOf": [
+                    {"$ref": "#/components/schemas/IntegrityInventory"},
+                    {"$ref": "#/components/schemas/IntegrityInventoryDetail"}
+                  ]
                 }
               }
             }
@@ -8269,17 +8544,9 @@
     "/buckets/{bucket}/integrityJobs/{job}": {
       "get": {
         "operationId": "GetIntegrityJob",
-        "description": "Read one durable checkpoint under the current bucket incarnation with admin:DescribeBatchJob. This neither starts nor resumes a job. A signed x-rustfs-expected-deployment-id is honored when present.",
+        "description": "Read one durable checkpoint under the current bucket incarnation with admin:DescribeBatchJob. This neither starts nor resumes a job. A signed x-rustfs-expected-deployment-id is honored when present. Use view=DETAIL to include the submitted manifest, version results and revision.",
         "parameters": [
-          {
-            "name": "bucket",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^[^/]+$"
-            }
-          },
+          {"name": "bucket", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[^/]+$"}},
           {
             "name": "job",
             "in": "path",
@@ -8288,11 +8555,10 @@
               "type": "string",
               "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
               "format": "uuid",
-              "not": {
-                "const": "00000000-0000-0000-0000-000000000000"
-              }
+              "not": {"const": "00000000-0000-0000-0000-000000000000"}
             }
-          }
+          },
+          {"name": "view", "in": "query", "required": false, "schema": {"type": "string", "enum": ["DETAIL"]}}
         ],
         "responses": {
           "200": {
@@ -8300,7 +8566,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/IntegrityJob"
+                  "oneOf": [{"$ref": "#/components/schemas/IntegrityJob"}, {"$ref": "#/components/schemas/IntegrityJobDetail"}]
                 }
               }
             }
@@ -8455,6 +8721,92 @@
           "default": {
             "$ref": "#/components/responses/Error"
           }
+        }
+      }
+    },
+    "/kms:configure": {
+      "post": {
+        "operationId": "ConfigureKms",
+        "description": "Configure a stopped service without starting it. Requires kms:Configure on a single node, the service etag from GetKms and a unique requestId. Environment-managed configurations cannot be edited. Local key material and directory cannot be changed. Omit optional fields when unset.",
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 64 KiB. Configuration uses provider-specific field names.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigureKmsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The service publication without configuration or secrets.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Kms"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/kms:reconfigure": {
+      "post": {
+        "operationId": "ReconfigureKms",
+        "description": "Replace the service after checking the candidate backend and persist its configuration. Requires kms:Configure on a single node, the service etag from GetKms and a unique requestId. Environment-managed configurations cannot be edited. Local key material and directory cannot be changed. Omit optional fields when unset.",
+        "requestBody": {
+          "required": true,
+          "description": "Signed JSON up to 64 KiB. Configuration uses provider-specific field names.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigureKmsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The service publication without configuration or secrets.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Kms"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/siteReplication/adminEndpoint": {
+      "get": {
+        "operationId": "GetSiteAdminEndpoint",
+        "description": "Read a verified site binding without credentials or CA material. Requires admin:SiteReplicationAdd. An unregistered site returns SITE_ADMIN_ENDPOINT_NOT_FOUND.",
+        "parameters": [
+          {"name": "deploymentId", "in": "query", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "responses": {
+          "200": {"description": "Current site management binding", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SiteAdminEndpoint"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "put": {
+        "operationId": "RegisterSiteAdminEndpoint",
+        "description": "Verify both origins against the pinned deployment and replace the binding at expectedRevision. Requires admin:SiteReplicationAdd. After an uncertain response, read the binding before submitting another update.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref":"#/components/schemas/RegisterSiteAdminEndpointRequest"}}}},
+        "responses": {
+          "200": {"description": "New verified revision", "content": {"application/json": {"schema": {"$ref":"#/components/schemas/SiteAdminEndpointReceipt"}}}},
+          "default": {"$ref": "#/components/responses/Error"}
         }
       }
     },
@@ -8628,6 +8980,21 @@
           "default": {
             "$ref": "#/components/responses/Error"
           }
+        }
+      }
+    },
+    "/buckets/{bucket}/integrityJobs:createFromManifest": {
+      "post": {
+        "operationId": "CreateIntegrityJobFromManifest",
+        "description": "Create a paused audit or migration for explicitly selected versions. Requires admin:StartBatchJob and a signed manifest up to 128 KiB. Only migrations specify target_key, distinct for every item and different from all sources. Never retry an uncertain submission automatically.",
+        "parameters": [{"name": "bucket", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[^/]+$"}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/IntegrityManifest"}}}},
+        "responses": {
+          "201": {
+            "description": "The requested representation.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/IntegrityJobDetail"}}}
+          },
+          "default": {"$ref": "#/components/responses/Error"}
         }
       }
     },
@@ -9205,18 +9572,15 @@
     "/transitionJobs/{job}": {
       "get": {
         "operationId": "GetTransitionJob",
-        "description": "Read a manual transition without updating its lease. Progress does not change the cancellation revision. Requires admin:SetTier.",
+        "description": "Read a manual transition without updating its lease. Progress does not change the cancellation revision. Requires admin:SetTier. Use view=DETAIL for the execution report, queue state and control endpoints.",
         "parameters": [
           {
             "name": "job",
             "in": "path",
             "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
-            }
-          }
+            "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"}
+          },
+          {"name": "view", "in": "query", "required": false, "schema": {"type": "string", "enum": ["DETAIL"]}}
         ],
         "responses": {
           "200": {
@@ -9224,7 +9588,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TransitionJob"
+                  "oneOf": [{"$ref": "#/components/schemas/TransitionJob"}, {"$ref": "#/components/schemas/TransitionJobDetail"}]
                 }
               }
             }
@@ -9323,6 +9687,7 @@
         "operationId": "ListRecoveryRecords",
         "description": "List recovery control summaries across the three protocols. Continue while nextPageToken is present, including after an empty filtered page. Requires admin:ListTier.",
         "parameters": [
+          {"name": "protocol", "in": "query", "required": false, "schema": {"type": "string", "enum": ["transition_transaction", "tier_delete_journal", "tier_delete_manifest"]}},
           {
             "name": "filter",
             "in": "query",
@@ -9405,16 +9770,13 @@
     "/replicationMetrics": {
       "get": {
         "operationId": "GetReplicationMetrics",
-        "description": "Read current queued bytes and failures over the preceding hour for the authorized replication sources. Requires admin:GetReplicationMetrics. An incomplete cluster sample returns an error.",
+        "description": "Read current queued bytes and failures over the preceding hour for the authorized replication sources. Requires admin:GetReplicationMetrics. An incomplete cluster sample returns an error. Use view=DETAIL with a configured bucket and no target for the observed per-target metrics and node coverage.",
         "parameters": [
           {
             "name": "bucket",
             "in": "query",
             "required": false,
-            "schema": {
-              "type": "string",
-              "description": "Source bucket ID or buckets/{bucket}."
-            }
+            "schema": {"type": "string", "description": "Source bucket ID or buckets/{bucket}."}
           },
           {
             "name": "target",
@@ -9424,7 +9786,8 @@
               "type": "string",
               "description": "An exact replication target ARN or buckets/{bucket}/replicationTargets/{arn}. A qualified target must agree with bucket."
             }
-          }
+          },
+          {"name": "view", "in": "query", "required": false, "schema": {"type": "string", "enum": ["DETAIL"]}}
         ],
         "responses": {
           "200": {
@@ -9432,7 +9795,10 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ReplicationMetrics"
+                  "oneOf": [
+                    {"$ref": "#/components/schemas/ReplicationMetrics"},
+                    {"$ref": "#/components/schemas/ReplicationMetricsDetail"}
+                  ]
                 }
               }
             }
@@ -9446,16 +9812,13 @@
     "/replicationFailures": {
       "get": {
         "operationId": "ListReplicationFailures",
-        "description": "List the durable missed-replication backlog under admin:ReplicationDiff, with one entry per distinct operation and target. Reuse the same selector and principal for subsequent pages. Restart from page one if the visible backlog or bucket generation changes.",
+        "description": "List the durable missed-replication backlog under admin:ReplicationDiff, with one entry per distinct operation and target. Reuse the same selector and principal for subsequent pages. Restart from page one if the visible backlog or bucket generation changes. Use view=DETAIL with one bucket, no filters or page parameters, for aggregate runtime and durable counts without object identities. This view requires admin:GetReplicationMetrics and enabled GetReplicationMetrics.",
         "parameters": [
           {
             "name": "bucket",
             "in": "query",
             "required": false,
-            "schema": {
-              "type": "string",
-              "description": "Source bucket ID or buckets/{bucket}."
-            }
+            "schema": {"type": "string", "description": "Source bucket ID or buckets/{bucket}."}
           },
           {
             "name": "filter",
@@ -9466,22 +9829,9 @@
               "description": "Only target = \"<target>\" is supported. An exact replication target ARN or buckets/{bucket}/replicationTargets/{arn}. A qualified target must agree with bucket."
             }
           },
-          {
-            "name": "pageSize",
-            "in": "query",
-            "schema": {
-              "type": "integer",
-              "minimum": 0,
-              "default": 50
-            }
-          },
-          {
-            "name": "pageToken",
-            "in": "query",
-            "schema": {
-              "type": "string"
-            }
-          }
+          {"name": "pageSize", "in": "query", "schema": {"type": "integer", "minimum": 0, "default": 50}},
+          {"name": "pageToken", "in": "query", "schema": {"type": "string"}},
+          {"name": "view", "in": "query", "required": false, "schema": {"type": "string", "enum": ["DETAIL"]}}
         ],
         "responses": {
           "200": {
@@ -9489,7 +9839,10 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ListReplicationFailuresResponse"
+                  "oneOf": [
+                    {"$ref": "#/components/schemas/ListReplicationFailuresResponse"},
+                    {"$ref": "#/components/schemas/ReplicationFailuresDetail"}
+                  ]
                 }
               }
             }
@@ -11376,6 +11729,443 @@
       }
     },
     "schemas": {
+      "KmsVaultAuthentication": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "Token": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "token": {
+                    "type": "string",
+                    "writeOnly": true
+                  }
+                },
+                "required": [
+                  "token"
+                ]
+              }
+            },
+            "required": [
+              "Token"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "AppRole": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "role_id": {
+                    "type": "string"
+                  },
+                  "secret_id": {
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "secret_id_file": {
+                    "type": "string"
+                  },
+                  "mount": {
+                    "type": "string"
+                  },
+                  "refresh_safety_window_secs": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "role_id"
+                ]
+              }
+            },
+            "required": [
+              "AppRole"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "Kubernetes": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "role": {
+                    "type": "string"
+                  },
+                  "mount": {
+                    "type": "string"
+                  },
+                  "jwt_path": {
+                    "type": "string"
+                  },
+                  "refresh_safety_window_secs": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "role"
+                ]
+              }
+            },
+            "required": [
+              "Kubernetes"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "TokenFile": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "poll_interval_secs": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "refresh_safety_window_secs": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            },
+            "required": [
+              "TokenFile"
+            ]
+          }
+        ]
+      },
+      "KmsAwsConfiguration": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "backend_type": {
+            "type": "string",
+            "enum": [
+              "AWS",
+              "AwsKms",
+              "aws",
+              "aws-kms",
+              "aws_kms"
+            ]
+          },
+          "default_key_id": {
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "retry_attempts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_cached_keys": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cache_ttl_seconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "enable_cache": {
+            "type": "boolean"
+          },
+          "allow_insecure_dev_defaults": {
+            "type": "boolean"
+          },
+          "region": {
+            "type": "string"
+          },
+          "endpoint_url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "backend_type",
+          "region"
+        ]
+      },
+      "KmsLocalConfiguration": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "backend_type": {
+            "type": "string",
+            "enum": [
+              "Local",
+              "local"
+            ]
+          },
+          "default_key_id": {
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "retry_attempts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_cached_keys": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cache_ttl_seconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "enable_cache": {
+            "type": "boolean"
+          },
+          "allow_insecure_dev_defaults": {
+            "type": "boolean"
+          },
+          "key_dir": {
+            "type": "string"
+          },
+          "file_permissions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "master_key": {
+            "type": "string",
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "backend_type",
+          "key_dir"
+        ]
+      },
+      "KmsVaultKV2Configuration": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "backend_type": {
+            "type": "string",
+            "enum": [
+              "VaultKV2",
+              "Vault",
+              "vault",
+              "vault-kv2",
+              "vault_kv2"
+            ]
+          },
+          "default_key_id": {
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "retry_attempts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_cached_keys": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cache_ttl_seconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "enable_cache": {
+            "type": "boolean"
+          },
+          "allow_insecure_dev_defaults": {
+            "type": "boolean"
+          },
+          "address": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "mount_path": {
+            "type": "string"
+          },
+          "ca_cert_path": {
+            "type": "string"
+          },
+          "client_cert_path": {
+            "type": "string"
+          },
+          "client_key_path": {
+            "type": "string"
+          },
+          "skip_tls_verify": {
+            "type": "boolean"
+          },
+          "auth_method": {
+            "$ref": "#/components/schemas/KmsVaultAuthentication"
+          },
+          "kv_mount": {
+            "type": "string"
+          },
+          "key_path_prefix": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "backend_type",
+          "address",
+          "auth_method"
+        ]
+      },
+      "KmsVaultTransitConfiguration": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "backend_type": {
+            "type": "string",
+            "enum": [
+              "VaultTransit",
+              "vault-transit",
+              "vault_transit"
+            ]
+          },
+          "default_key_id": {
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "retry_attempts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_cached_keys": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cache_ttl_seconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "enable_cache": {
+            "type": "boolean"
+          },
+          "allow_insecure_dev_defaults": {
+            "type": "boolean"
+          },
+          "address": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "mount_path": {
+            "type": "string"
+          },
+          "ca_cert_path": {
+            "type": "string"
+          },
+          "client_cert_path": {
+            "type": "string"
+          },
+          "client_key_path": {
+            "type": "string"
+          },
+          "skip_tls_verify": {
+            "type": "boolean"
+          },
+          "auth_method": {
+            "$ref": "#/components/schemas/KmsVaultAuthentication"
+          }
+        },
+        "required": [
+          "backend_type",
+          "address",
+          "auth_method"
+        ]
+      },
+      "ConfigureKmsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "etag": {
+            "type": "string",
+            "pattern": "^\"[0-9a-f]{64}\"$"
+          },
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          },
+          "configuration": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KmsAwsConfiguration"
+              },
+              {
+                "$ref": "#/components/schemas/KmsLocalConfiguration"
+              },
+              {
+                "$ref": "#/components/schemas/KmsVaultKV2Configuration"
+              },
+              {
+                "$ref": "#/components/schemas/KmsVaultTransitConfiguration"
+              }
+            ],
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "configuration",
+          "etag",
+          "requestId"
+        ]
+      },
+      "SiteAdminEndpoint": {
+        "type": "object", "additionalProperties": false,
+        "required": ["deploymentId", "dataEndpoint", "adminEndpoint", "revision"],
+        "properties": {
+          "deploymentId": {"type":"string","format":"uuid"},
+          "dataEndpoint": {"type":"string","format":"uri"},
+          "adminEndpoint": {"type":"string","format":"uri"},
+          "revision": {"type":"integer","minimum":1}
+        }
+      },
+      "RegisterSiteAdminEndpointRequest": {
+        "type": "object", "additionalProperties": false,
+        "required": ["dataEndpoint", "adminEndpoint", "expectedDeploymentId", "expectedRevision", "accessKey", "secretKey"],
+        "properties": {
+          "dataEndpoint": {"type":"string","format":"uri"},
+          "adminEndpoint": {"type":"string","format":"uri"},
+          "dataCaCertPem": {"type":"string","writeOnly":true},
+          "adminCaCertPem": {"type":"string","writeOnly":true},
+          "accessKey": {"type":"string","minLength":1,"writeOnly":true},
+          "secretKey": {"type":"string","minLength":1,"writeOnly":true},
+          "expectedDeploymentId": {"type":"string","format":"uuid"},
+          "expectedRevision": {"type":"integer","minimum":0}
+        }
+      },
+      "SiteAdminEndpointReceipt": {
+        "type": "object", "additionalProperties": false,
+        "required": ["deploymentId", "revision"],
+        "properties": {
+          "deploymentId": {"type":"string","format":"uuid"},
+          "revision": {"type":"integer","minimum":1}
+        }
+      },
       "UploadBinding": {
         "type": "object",
         "additionalProperties": false,
@@ -11698,7 +12488,7 @@
               }
             }
           },
-          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "CREATE_USER_INITIAL_ACCESS enables atomic assignment of local groups and policies during CreateUser. BUCKET_QUOTA_REQUEST_ID identifies durable request IDs on quota update and clear. BUCKET_SETTINGS_NAVIGATION identifies the NAVIGATION view of GetBucketSettings. BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify conditional replace and clear support. BUCKET_SETTINGS_OBJECT_LOCK_WRITE identifies conditional default-retention updates on Object Lock enabled buckets. BUCKET_SETTINGS_VERSIONING_WRITE identifies conditional versioning status updates. CANDIDATE_PAGING requires the corresponding read and continuation methods: GetBucketLifecycle and ListTiers (BASIC), GetBucketReplication and ListReplicationTargets, or GetBucketNotifications and ListNotificationTargets (ARN). OBJECT_DELETED_VIEW enables deletedView on ListObjectEntries. SHARED_TARGET_CONFIRMATION enables confirmSharedChange on SaveBucketReplicationRule with GetOperation. SITE_DRIFT_PAGING enables drift filters and pagination on GetSiteReplicationStatus. ZIP_PREFIX_SELECTION enables prefixes on CreateObjectZipDownload. MODULE_CONVERGENCE enables UpdateModuleSwitches with a committed revision and explicit reload state alongside GetModuleSwitches. Check the corresponding methods and views before sending optional parameters. The caller still needs the operation-specific S3 permission." }
+          "features": { "type": "array", "uniqueItems": true, "items": { "type": "string" }, "description": "STRICT_PATH_SEGMENTS means the listener signs each URL path segment independently, preserving an escaped slash as %2F in the canonical URI. Without this feature, a slash decoded once remains a slash in the canonical URI. The wire path always keeps the segment escaped. CREATE_USER_INITIAL_ACCESS enables atomic assignment of local groups and policies during CreateUser. USER_ACCESS_POLICIES_ONLY limits SetUserAccess to direct policies. BUCKET_QUOTA_REQUEST_ID identifies durable request IDs on quota update and clear. BUCKET_SETTINGS_NAVIGATION identifies the NAVIGATION view of GetBucketSettings. BUCKET_SETTINGS_CORS_WRITE, BUCKET_SETTINGS_ENCRYPTION_WRITE and BUCKET_SETTINGS_POLICY_WRITE identify conditional replace and clear support. BUCKET_SETTINGS_OBJECT_LOCK_WRITE identifies conditional default-retention updates on Object Lock enabled buckets. BUCKET_SETTINGS_VERSIONING_WRITE identifies conditional versioning status updates. CANDIDATE_PAGING requires the corresponding read and continuation methods: GetBucketLifecycle and ListTiers (BASIC), GetBucketReplication and ListReplicationTargets, or GetBucketNotifications and ListNotificationTargets (ARN). OBJECT_DELETED_VIEW enables deletedView on ListObjectEntries. SHARED_TARGET_CONFIRMATION enables confirmSharedChange on SaveBucketReplicationRule with GetOperation. SITE_DRIFT_PAGING enables drift filters and pagination on GetSiteReplicationStatus. ZIP_PREFIX_SELECTION enables prefixes on CreateObjectZipDownload. MODULE_CONVERGENCE enables UpdateModuleSwitches with a committed revision and explicit reload state alongside GetModuleSwitches. Check the corresponding methods and views before sending optional parameters. The caller still needs the operation-specific S3 permission." }
         }
       },
       "Etag": { "type": "string", "pattern": "^\"[^\"]+\"$" },
@@ -12119,6 +12909,7 @@
         "required": ["newSecretKey", "etag"],
         "properties": {
           "newSecretKey": {"type": "string", "writeOnly": true, "description": "At least 8 UTF-8 bytes."},
+          "requestId": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},
           "etag": {"type": "string", "pattern": "^\"[0-9a-fA-F]{64}\"$"}
         }
       },
@@ -12136,6 +12927,7 @@
         "additionalProperties": false,
         "required": ["sessionsRevoked"],
         "properties": {
+          "etag": {"type": "string", "pattern": "^\"[0-9a-fA-F]{64}\"$", "description": "The user revision committed by ResetUserSecret when requestId was supplied."},
           "sessionsRevoked": {"type": "boolean", "description": "True only if invalidating the old STS generation and cleaning up derived sessions both completed."},
           "propagationState": {"type": "string", "description": "NOT_CONFIGURED for a local change without site replication."}
         }
@@ -13157,6 +13949,649 @@
           }
         ]
       },
+      "ConfigurationDirectives": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["directives", "etag"],
+        "properties": {"directives": {"type": "string"}, "etag": {"type": "string"}}
+      },
+      "UpdateConfigurationDirectivesRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mode", "directives", "etag"],
+        "properties": {
+          "mode": {"type": "string", "enum": ["REPLACE", "SET", "DELETE"]},
+          "directives": {"type": "string", "minLength": 1},
+          "etag": {"type": "string", "minLength": 1},
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "UpdateConfigurationDirectivesResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["restartRequired"],
+        "properties": {"restartRequired": {"type": "boolean"}}
+      },
+      "IntegrityManifestItem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key"],
+        "properties": {
+          "key": {"type": "string", "minLength": 1},
+          "version_id": {"type": ["string", "null"]},
+          "expected_sha256": {"type": ["string", "null"], "description": "Base64 SHA-256 from an independent source."},
+          "target_key": {"type": ["string", "null"]}
+        }
+      },
+      "IntegrityManifest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mode", "items", "bytes_per_second", "max_object_bytes"],
+        "properties": {
+          "mode": {"type": "string", "enum": ["audit", "migrate"]},
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/IntegrityManifestItem"}, "minItems": 1, "maxItems": 64},
+          "bytes_per_second": {"type": "integer", "minimum": 65536, "maximum": 1073741824},
+          "max_object_bytes": {"type": "integer", "minimum": 1, "maximum": 5368709120}
+        }
+      },
+      "IntegrityJobDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "format_version",
+          "id",
+          "bucket",
+          "bucket_incarnation",
+          "request",
+          "state",
+          "revision",
+          "results",
+          "etag"
+        ],
+        "properties": {
+          "format_version": {"type": "integer", "minimum": 0},
+          "id": {"type": "string", "format": "uuid"},
+          "bucket": {"type": "string"},
+          "bucket_incarnation": {"type": "string", "format": "uuid"},
+          "request": {"$ref": "#/components/schemas/IntegrityManifest"},
+          "state": {
+            "type": "string",
+            "enum": ["paused", "running", "pause_requested", "cancel_requested", "cancelled", "complete", "failed"]
+          },
+          "revision": {"type": "integer", "minimum": 0},
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "state",
+                "expected_sha256",
+                "evidence_source",
+                "source_size",
+                "target_version_id"
+              ],
+              "properties": {
+                "state": {"type": "string"},
+                "expected_sha256": {"type": ["string", "null"]},
+                "evidence_source": {"type": ["string", "null"]},
+                "source_size": {"type": ["integer", "null"]},
+                "target_version_id": {"type": ["string", "null"]}
+              }
+            }
+          },
+          "etag": {"type": "string"}
+        }
+      },
+      "IntegrityReadinessDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "local_reader_supported",
+          "write_requested",
+          "fleet_operator_attested",
+          "new_writes_enabled_here",
+          "fleet_capability_verified",
+          "unverified_requirements"
+        ],
+        "properties": {
+          "local_reader_supported": {"type": "boolean"},
+          "write_requested": {"type": "boolean"},
+          "fleet_operator_attested": {"type": "boolean"},
+          "new_writes_enabled_here": {"type": "boolean"},
+          "fleet_capability_verified": {"type": "boolean"},
+          "unverified_requirements": {"type": "array", "items": {"type": "string"}}
+        }
+      },
+      "IntegrityInventoryDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["observed_at", "bucket_incarnation", "items", "is_truncated", "next_key_marker", "next_version_marker"],
+        "properties": {
+          "observed_at": {"type": "string"},
+          "bucket_incarnation": {"type": "string", "format": "uuid"},
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "key",
+                "version_id",
+                "data_dir",
+                "size",
+                "protection",
+                "checksums",
+                "checksum_is_multipart",
+                "audit_unsupported",
+                "source_fingerprint",
+                "observation_error"
+              ],
+              "properties": {
+                "key": {"type": "string"},
+                "version_id": {"type": "string"},
+                "data_dir": {"type": ["string", "null"]},
+                "size": {"type": "integer"},
+                "protection": {
+                  "type": "string",
+                  "enum": ["unknown", "legacy", "independent_commitment", "invalid_declaration", "no_payload"]
+                },
+                "checksums": {"type": "object", "additionalProperties": {"type": "string"}},
+                "checksum_is_multipart": {"type": "boolean"},
+                "audit_unsupported": {"type": ["string", "null"]},
+                "source_fingerprint": {"type": "string"},
+                "observation_error": {"type": ["string", "null"]}
+              }
+            }
+          },
+          "is_truncated": {"type": "boolean"},
+          "next_key_marker": {"type": ["string", "null"]},
+          "next_version_marker": {"type": ["string", "null"]}
+        }
+      },
+      "DeleteResidueInspection": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["bucket", "object", "pool", "set", "incarnation", "complete", "reason", "participants", "transactions", "reclaimed"],
+        "properties": {
+          "bucket": {"type": "string"},
+          "object": {"type": "string"},
+          "pool": {"type": "integer", "minimum": 0},
+          "set": {"type": "integer", "minimum": 0},
+          "incarnation": {"type": "string"},
+          "complete": {"type": "boolean"},
+          "reason": {"type": "string"},
+          "participants": {"type": "array", "items": {"type": "object"}},
+          "transactions": {"type": "array", "items": {"type": "object"}},
+          "fingerprint": {"type": "string"},
+          "reclaimed": {"type": "integer", "minimum": 0},
+          "name": {"type": "string"},
+          "etag": {"type": "string"}
+        }
+      },
+      "DeleteResidueInventoryPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["bucket", "incarnation", "source", "sourceStatus", "candidates", "nextCursor", "incompleteSources", "complete"],
+        "properties": {
+          "bucket": {"type": "string"},
+          "incarnation": {"type": "string", "format": "uuid"},
+          "source": {"type": "object"},
+          "sourceStatus": {"type": "string", "enum": ["scanned", "unavailable", "unreadable"]},
+          "candidates": {"type": "array", "items": {"type": "object"}},
+          "nextCursor": {"type": ["string", "null"]},
+          "incompleteSources": {"type": "integer", "minimum": 0},
+          "complete": {"type": "boolean"}
+        }
+      },
+      "HealObservation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "contractVersion",
+          "topologyFingerprint",
+          "observationStartedAtMs",
+          "observationFinishedAtMs",
+          "expectedNodes",
+          "pageComplete",
+          "nodes",
+          "nextCursor"
+        ],
+        "properties": {
+          "contractVersion": {"type": "integer", "minimum": 0},
+          "topologyFingerprint": {"type": "string"},
+          "observationStartedAtMs": {"type": "integer", "minimum": 0},
+          "observationFinishedAtMs": {"type": "integer", "minimum": 0},
+          "expectedNodes": {"type": "integer", "minimum": 0},
+          "pageComplete": {"type": "boolean"},
+          "pending_count": {"type": "integer", "minimum": 0},
+          "total_pending": {"type": "integer", "minimum": 0},
+          "recreate_failed_loops": {"type": "integer", "minimum": 0},
+          "scanner_heal_executed": {"type": "integer", "minimum": 0},
+          "read_repair_executed": {"type": "integer", "minimum": 0},
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["nodeId", "host", "state"],
+              "properties": {
+                "nodeId": {"type": "string"},
+                "host": {"type": "string"},
+                "state": {"type": "string"},
+                "reply": {"type": "object"}
+              }
+            }
+          },
+          "nextCursor": {"type": ["string", "null"]}
+        }
+      },
+      "TransitionJobDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "mode",
+          "job_id",
+          "status_endpoint",
+          "cancel_endpoint",
+          "cancel_requested",
+          "bucket",
+          "prefix",
+          "tier",
+          "dry_run",
+          "created_at_unix_nanos",
+          "updated_at_unix_nanos",
+          "completed_at_unix_nanos",
+          "report",
+          "queue_snapshot",
+          "failure_reason"
+        ],
+        "properties": {
+          "status": {"type": "string"},
+          "mode": {"type": "string"},
+          "job_id": {"type": "string"},
+          "status_endpoint": {"type": "string"},
+          "cancel_endpoint": {"type": "string"},
+          "cancel_requested": {"type": "boolean"},
+          "bucket": {"type": "string"},
+          "prefix": {"type": "string"},
+          "tier": {"type": ["string", "null"]},
+          "dry_run": {"type": "boolean"},
+          "created_at_unix_nanos": {"type": "integer"},
+          "updated_at_unix_nanos": {"type": "integer"},
+          "completed_at_unix_nanos": {"type": ["integer", "null"]},
+          "report": {"type": "object"},
+          "queue_snapshot": {"type": "object"},
+          "failure_reason": {"type": ["string", "null"]}
+        }
+      },
+      "ClusterDetail": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["info", "admin_discovery", "bitrotSelftest"],
+        "properties": {
+          "info": {"type": "object"},
+          "admin_discovery": {"type": "object"},
+          "bitrotSelftest": {"type": "string", "enum": ["passed", "failed", "unknown"]}
+        }
+      },
+      "StorageDetail": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["info", "admin_discovery", "backend"],
+        "properties": {"info": {"type": "object"}, "admin_discovery": {"type": "object"}, "backend": {"type": "object"}}
+      },
+      "HealthReportDetail": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["version", "deployment_id", "region", "timestamp", "cpu", "memory", "os", "process", "drives", "unsupported_probes"],
+        "properties": {
+          "version": {"type": "string"},
+          "deployment_id": {"type": ["string", "null"]},
+          "region": {"type": ["string", "null"]},
+          "timestamp": {"type": ["string", "null"]},
+          "cpu": {"type": "object"},
+          "memory": {"type": "object"},
+          "os": {"type": "object"},
+          "process": {"type": "object"},
+          "drives": {"type": "array", "items": {"type": "object"}},
+          "unsupported_probes": {"type": "array", "items": {"type": "string"}}
+        }
+      },
+      "HealSummaryDetail": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "bitrotStartTime",
+          "bitrotStartCycle",
+          "currentScanMode",
+          "state",
+          "healQueueLength",
+          "healActiveTasks",
+          "healOperations",
+          "eexist_failures",
+          "clusterStatusComplete",
+          "coverage"
+        ],
+        "properties": {
+          "bitrotStartTime": {"type": ["string", "null"], "format": "date-time"},
+          "bitrotStartCycle": {"type": "integer", "minimum": 0},
+          "currentScanMode": {"type": "integer"},
+          "state": {"type": "string"},
+          "healQueueLength": {"type": "integer", "minimum": 0},
+          "healActiveTasks": {"type": "integer", "minimum": 0},
+          "healOperations": {"type": "object"},
+          "eexist_failures": {"type": "integer", "minimum": 0},
+          "clusterStatusComplete": {"type": "boolean"},
+          "coverage": {"type": "object"}
+        }
+      },
+      "ClusterSnapshotDetail": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["snapshot"],
+        "properties": {"snapshot": {"type": ["object", "null"]}}
+      },
+      "ExtensionsDetail": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["extensions", "runtime_capabilities", "cluster_snapshot", "external_plugin_flow"],
+        "properties": {
+          "extensions": {"type": "array", "items": {"type": "object"}},
+          "runtime_capabilities": {"type": "object"},
+          "cluster_snapshot": {"type": "object"},
+          "external_plugin_flow": {"type": "object"}
+        }
+      },
+      "ScannerDetail": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "enabled",
+          "disabled_reason",
+          "freshness",
+          "metrics",
+          "cycle_schedule",
+          "runtime_config",
+          "cycle_recovery",
+          "bitrot",
+          "disk_io_budget",
+          "data_movement_pause",
+          "pause_backlog",
+          "catch_up_estimate",
+          "heal_observation"
+        ],
+        "properties": {
+          "enabled": {"type": "boolean"},
+          "disabled_reason": {"type": ["string", "null"]},
+          "freshness": {"type": "object"},
+          "metrics": {"type": "object"},
+          "cycle_schedule": {"type": "object"},
+          "runtime_config": {"type": "object"},
+          "cycle_recovery": {"type": "object"},
+          "bitrot": {"type": "object"},
+          "disk_io_budget": {"type": "array", "items": {"type": "object"}},
+          "data_movement_pause": {"type": "object"},
+          "pause_backlog": {"type": "object"},
+          "catch_up_estimate": {"type": "object"},
+          "heal_observation": {"type": "object"}
+        }
+      },
+      "DataUsageDetail": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "snapshot_view",
+          "initial_scan_progress",
+          "unmeasured_buckets",
+          "total_capacity",
+          "total_used_capacity",
+          "total_free_capacity",
+          "last_update",
+          "objects_total_count",
+          "versions_total_count",
+          "delete_markers_total_count",
+          "objects_total_size",
+          "replication_info",
+          "buckets_count",
+          "buckets_usage",
+          "usage_snapshot_complete",
+          "bucket_sizes",
+          "disk_usage_status"
+        ],
+        "properties": {
+          "snapshot_view": {"type": "boolean"},
+          "initial_scan_progress": {"type": "object"},
+          "unmeasured_buckets": {"type": "array", "items": {"type": "string"}},
+          "total_capacity": {"type": "integer", "minimum": 0},
+          "total_used_capacity": {"type": "integer", "minimum": 0},
+          "total_free_capacity": {"type": "integer", "minimum": 0},
+          "last_update": {"type": ["object", "null"]},
+          "objects_total_count": {"type": "integer", "minimum": 0},
+          "versions_total_count": {"type": "integer", "minimum": 0},
+          "delete_markers_total_count": {"type": "integer", "minimum": 0},
+          "objects_total_size": {"type": "integer", "minimum": 0},
+          "replication_info": {"type": "object"},
+          "buckets_count": {"type": "integer", "minimum": 0},
+          "buckets_usage": {"type": "object"},
+          "usage_snapshot_complete": {"type": "boolean"},
+          "bucket_sizes": {"type": "object"},
+          "disk_usage_status": {"type": "array", "items": {"type": "object"}}
+        }
+      },
+      "ReplicationMetricsDetail": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "Stats",
+          "completedReplicationSize",
+          "replicaSize",
+          "replicaCount",
+          "replicationCount",
+          "failed",
+          "queued",
+          "provider_available",
+          "cluster_complete",
+          "observed_node_count",
+          "expected_node_count"
+        ],
+        "properties": {
+          "Stats": {"type": "object"},
+          "completedReplicationSize": {"type": "integer"},
+          "replicaSize": {"type": "integer"},
+          "replicaCount": {"type": "integer"},
+          "replicationCount": {"type": "integer"},
+          "failed": {"type": "object"},
+          "queued": {"type": "object"},
+          "provider_available": {"type": "boolean"},
+          "cluster_complete": {"type": "boolean"},
+          "observed_node_count": {"type": "integer", "minimum": 0},
+          "expected_node_count": {"type": "integer", "minimum": 0}
+        }
+      },
+      "ReplicationFailuresDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "Bucket",
+          "Targets",
+          "TotalFailedCount",
+          "TotalFailedSize",
+          "QueuedCount",
+          "QueuedSize",
+          "PerObjectEntriesAvailable",
+          "RuntimeStatsAvailable",
+          "ClusterComplete",
+          "ObservedNodeCount",
+          "ExpectedNodeCount",
+          "DurableBacklogAvailable",
+          "DurableCount",
+          "DurableSize",
+          "PerTargetDurableEntriesAvailable",
+          "Head405Retries"
+        ],
+        "properties": {
+          "Bucket": {"type": "string"},
+          "Targets": {"type": "array", "items": {"type": "object"}},
+          "TotalFailedCount": {"type": "integer"},
+          "TotalFailedSize": {"type": "integer"},
+          "QueuedCount": {"type": "integer"},
+          "QueuedSize": {"type": "integer"},
+          "PerObjectEntriesAvailable": {"type": "boolean"},
+          "RuntimeStatsAvailable": {"type": "boolean"},
+          "ClusterComplete": {"type": "boolean"},
+          "ObservedNodeCount": {"type": "integer", "minimum": 0},
+          "ExpectedNodeCount": {"type": "integer", "minimum": 0},
+          "DurableBacklogAvailable": {"type": "boolean"},
+          "DurableCount": {"type": "integer"},
+          "DurableSize": {"type": "integer"},
+          "PerTargetDurableEntriesAvailable": {"type": "boolean"},
+          "Head405Retries": {"type": "integer", "minimum": 0}
+        }
+      },
+      "OidcRuntime": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "providers",
+          "restart_required"
+        ],
+        "properties": {
+          "providers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OidcRuntimeProvider"
+            }
+          },
+          "restart_required": {
+            "type": "boolean"
+          }
+        }
+      },
+      "OidcRuntimeProvider": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "provider_id",
+          "source",
+          "editable",
+          "enabled",
+          "display_name",
+          "config_url",
+          "issuer",
+          "client_id",
+          "client_secret_configured",
+          "scopes",
+          "other_audiences",
+          "redirect_uri",
+          "redirect_uri_dynamic",
+          "claim_name",
+          "claim_prefix",
+          "role_policy",
+          "groups_claim",
+          "allowed_groups",
+          "allowed_groups_claim",
+          "roles_claim",
+          "email_claim",
+          "username_claim",
+          "hide_from_ui"
+        ],
+        "properties": {
+          "provider_id": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "env",
+              "persisted"
+            ]
+          },
+          "editable": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "config_url": {
+            "type": "string"
+          },
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "client_id": {
+            "type": "string"
+          },
+          "client_secret_configured": {
+            "type": "boolean"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "other_audiences": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "redirect_uri": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "redirect_uri_dynamic": {
+            "type": "boolean"
+          },
+          "claim_name": {
+            "type": "string"
+          },
+          "claim_prefix": {
+            "type": "string"
+          },
+          "role_policy": {
+            "type": "string"
+          },
+          "groups_claim": {
+            "type": "string"
+          },
+          "allowed_groups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "allowed_groups_claim": {
+            "type": "string"
+          },
+          "roles_claim": {
+            "type": "string"
+          },
+          "email_claim": {
+            "type": "string"
+          },
+          "username_claim": {
+            "type": "string"
+          },
+          "hide_from_ui": {
+            "type": "boolean"
+          }
+        }
+      },
       "ListIdentityProvidersResponse": {
         "type": "object",
         "required": ["identityProviders"],
@@ -13970,6 +15405,7 @@
               "provider"
             ],
             "properties": {
+              "credentialEtag": {"type":"string","pattern":"^\"[a-f0-9]{64}\"$","description":"Opaque per-tier configuration revision for drift detection. Use etag for conditional writes."},
               "name": {
                 "type": "string"
               },
@@ -14676,7 +16112,7 @@
         "properties": {
           "source": {"type": "object", "additionalProperties": false, "required": ["provider", "endpoint", "bucket"], "properties": {"provider": {"const": "S3"}, "endpoint": {"type": "string", "format": "uri"}, "bucket": {"type": "string"}, "region": {"type": "string"}}},
           "credentials": {"type": "object", "writeOnly": true, "additionalProperties": false, "required": ["accessKey", "secretKey"], "properties": {"accessKey": {"type": "string"}, "secretKey": {"type": "string"}, "sessionToken": {"type": "string"}, "expiration": {"type": "string", "format": "date-time"}}},
-          "options": {"type": "object", "additionalProperties": false, "properties": {"replicationSync": {"type": "boolean"}, "bandwidthLimit": {"type": "integer", "format": "int64", "minimum": 0}, "disableProxy": {"type": "boolean"}, "skipTlsVerify": {"type": "boolean"}, "caCertPem": {"type": "string"}, "path": {"type": "string"}, "adminEndpoint": {"type": "string", "description": "Optional HTTP(S) origin for replica metadata repair. Empty clears the binding."}}}
+          "options": {"type": "object", "additionalProperties": false, "properties": {"replicationSync": {"type": "boolean"}, "healthCheckDuration": {"type":"string","pattern":"^(0|[1-9][0-9]*)$","description":"Nanoseconds."}, "storageClass": {"type":"string"}, "bandwidthLimit": {"type": "integer", "format": "int64", "minimum": 0}, "disableProxy": {"type": "boolean"}, "skipTlsVerify": {"type": "boolean"}, "caCertPem": {"type": "string"}, "path": {"type": "string"}, "adminEndpoint": {"type": "string", "description": "Optional HTTP(S) origin for replica metadata repair. Empty clears the binding."}}}
         }
       },
       "RemoveBucketReplicationRuleRequest": {
@@ -14731,7 +16167,10 @@
       "BucketReplicationTarget": {
         "type": "object",
         "required": ["name", "arn", "source", "state", "etag"],
-        "properties": {"name": {"type": "string"}, "arn": {"type": "string"}, "source": {"type": "object", "required": ["provider", "bucket"], "properties": {"provider": {"type": "string"}, "bucket": {"type": "string"}, "endpoint": {"type": "string"}, "region": {"type": "string"}}}, "state": {"type": "string", "enum": ["UNKNOWN"]}, "etag": {"type": "string"}, "referenceCount": {"type": "integer", "minimum": 0}, "options": {"type": "object", "required": ["replicationSync"], "properties": {"replicationSync": {"type": "boolean"}, "adminEndpoint": {"type": "string", "format": "uri"}}}}
+        "properties": {"name": {"type": "string"}, "arn": {"type": "string"}, "source": {"type": "object", "required": ["provider", "bucket"], "properties": {"provider": {"type": "string"}, "bucket": {"type": "string"}, "endpoint": {"type": "string"}, "region": {"type": "string"}}}, "state": {"type": "string", "enum": ["UNKNOWN"]}, "etag": {"type": "string"}, "referenceCount": {"type": "integer", "minimum": 0}, "options": {"type": "object", "required": ["replicationSync"], "properties": {
+"skipTlsVerify": {"type": "boolean"},
+"hasCaCert": {"type": "boolean"},
+"hasCredentials": {"type": "boolean"},"replicationSync": {"type": "boolean"}, "healthCheckDuration": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"}, "storageClass": {"type":"string"}, "bandwidthLimit":{"type":"integer","minimum":0}, "disableProxy":{"type":"boolean"}, "path":{"type":"string"}, "adminEndpoint": {"type": "string", "format": "uri"}}}}
       },
       "ListReplicationTargetsResponse": {
         "type": "object",
@@ -14945,6 +16384,8 @@
             "etag"
           ],
           "properties": {
+            "poolIndex": {"type":"integer","minimum":0,"description":"Zero-based position for this topology revision."},
+            "endpointSetHash": {"type":"string","pattern":"^sha256:[0-9a-f]{64}$","description":"SHA-256 of the exact configured pool argument, without revealing its paths."},
             "name": {
               "type": "string",
               "pattern": "^pools/[0-9a-f]{64}$"
@@ -16033,6 +17474,11 @@
             "pendingCommit"
           ],
           "properties": {
+            "activeVolumes": {
+              "type": "array",
+              "items": {"type": "string"},
+              "description": "Active volume expressions for inline pool planning, when available to the operator."
+            },
             "operation": {
               "type": "string",
               "pattern": "^operations/reload-pools-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
@@ -16132,6 +17578,10 @@
             "state"
           ],
           "properties": {
+            "startTime": {"type":"string","format":"date-time"},
+            "objectsDecommissioned": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
+            "objectsDecommissionedFailed": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
+            "bytesDecommissionedFailed": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
             "state": {
               "type": "string",
               "enum": [
@@ -16326,6 +17776,195 @@
             "name": {"type": "string", "const": "tlsDiagnostics"},
             "state": {"type": "string", "enum": ["TLS", "PLAINTEXT", "UNKNOWN"]},
             "findings": {"type": "array", "items": {"$ref": "#/components/schemas/Finding"}}
+          }
+        },
+        "ScannerProgress": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "disabled_reason", "state", "cycle", "started_at", "sampled_at", "nodes_total", "nodes_responded", "leader", "last_attempt", "last_success_at", "buckets", "objects", "eta", "checkpoint"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "disabled_reason": {"type": ["string", "null"]},
+            "state": {"type": "string", "enum": ["scanning", "idle", "unknown"]},
+            "cycle": {"type": ["integer", "null"], "minimum": 0},
+            "started_at": {"type": ["string", "null"], "format": "date-time"},
+            "sampled_at": {"type": "string", "format": "date-time"},
+            "nodes_total": {"type": "integer", "minimum": 0},
+            "nodes_responded": {"type": "integer", "minimum": 0},
+            "leader": {"type": ["string", "null"]},
+            "last_attempt": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "required": ["cycle", "result", "partial_reason", "duration_seconds"],
+              "properties": {
+                "cycle": {"type": "integer", "minimum": 0},
+                "result": {"type": "string"},
+                "partial_reason": {"type": ["string", "null"]},
+                "duration_seconds": {"type": "number"}
+              }
+            },
+            "last_success_at": {"type": ["string", "null"], "format": "date-time"},
+            "buckets": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "required": ["total", "completed", "active", "remaining"],
+              "properties": {
+                "total": {"type": "integer", "minimum": 0},
+                "completed": {"type": "integer", "minimum": 0},
+                "active": {"type": "integer", "minimum": 0},
+                "remaining": {"type": "integer", "minimum": 0}
+              }
+            },
+            "objects": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["scanned", "estimated_total", "estimated_remaining", "observed_rate_per_second"],
+              "properties": {
+                "scanned": {"type": ["integer", "null"], "minimum": 0},
+                "estimated_total": {"type": ["integer", "null"], "minimum": 0},
+                "estimated_remaining": {"type": ["integer", "null"], "minimum": 0},
+                "observed_rate_per_second": {"type": ["number", "null"]}
+              }
+            },
+            "eta": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["state", "seconds", "reason"],
+              "properties": {
+                "state": {"type": "string", "enum": ["available", "insufficient_information"]},
+                "seconds": {"type": ["integer", "null"], "minimum": 0},
+                "reason": {"type": ["string", "null"]}
+              }
+            },
+            "checkpoint": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "required": ["resume_after", "reason", "last_event", "persisted_sets", "used", "ignored", "stale", "cleared", "save_failures"],
+              "properties": {
+                "resume_after": {"type": "string"},
+                "reason": {"type": "string"},
+                "last_event": {"type": "string"},
+                "persisted_sets": {"type": "integer", "minimum": 0},
+                "used": {"type": "integer", "minimum": 0},
+                "ignored": {"type": "integer", "minimum": 0},
+                "stale": {"type": "integer", "minimum": 0},
+                "cleared": {"type": "integer", "minimum": 0},
+                "save_failures": {"type": "integer", "minimum": 0}
+              }
+            }
+          }
+        },
+        "ScannerConfig": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["speed", "max_concurrent_set_scans", "max_concurrent_disk_scans", "walkers_per_disk", "disk_io_budget_iops", "disk_io_budget_bytes_per_sec", "delay", "max_wait_seconds", "start_delay_seconds", "cycle_interval_seconds", "can_update", "env_managed_config", "config_coverage_complete"],
+          "properties": {
+            "speed": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "string", "enum": ["fastest", "fast", "default", "slow", "slowest"]},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "max_concurrent_set_scans": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "integer", "minimum": 0},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "max_concurrent_disk_scans": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "integer", "minimum": 0},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "walkers_per_disk": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "integer", "minimum": 1, "maximum": 16},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "disk_io_budget_iops": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "string", "pattern": "^(auto|off|[0-9]+)$"},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "disk_io_budget_bytes_per_sec": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "string", "pattern": "^(auto|off|[0-9]+)$"},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "delay": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "number"},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "max_wait_seconds": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "number"},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "start_delay_seconds": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": ["integer", "null"], "minimum": 0},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "cycle_interval_seconds": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "source"],
+              "properties": {
+                "value": {"type": "integer", "minimum": 0},
+                "source": {"type": "string", "enum": ["env", "config", "scanner_compat_config", "default"]}
+              }
+            },
+            "can_update": {"type": "boolean"},
+            "env_managed_config": {"type": "array", "items": {"type": "string"}},
+            "config_coverage_complete": {"type": "boolean"}
+          }
+        },
+        "UpdateScannerConfigRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "speed": {"type": "string", "enum": ["fastest", "fast", "default", "slow", "slowest"]},
+            "max_concurrent_set_scans": {"type": "integer", "minimum": 0},
+            "max_concurrent_disk_scans": {"type": "integer", "minimum": 0},
+            "walkers_per_disk": {"type": "integer", "minimum": 1, "maximum": 16},
+            "disk_io_budget_iops": {"type": "string", "pattern": "^(auto|off|[0-9]+)$"},
+            "disk_io_budget_bytes_per_sec": {"type": "string", "pattern": "^(auto|off|[0-9]+)$"}
           }
         },
         "Scanner": {
@@ -16848,6 +18487,8 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "force": {"type":"boolean","description":"Restart a running service. Requires its current etag and a requestId when true."},
+            "etag": {"type":"string","pattern":"^\"[0-9a-f]{64}\"$","description":"Service revision required only for a forced restart."},
             "requestId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}
           }
         },
@@ -17070,6 +18711,9 @@
             },
             "description": {"type": "string"},
             "tags": {"type": "array", "items": {"$ref": "#/components/schemas/Tag"}},
+            "createTime": {"type": "string", "format": "date-time"},
+            "origin": {"type": "string"},
+            "keyManager": {"type": "string"},
             "deleteTime": {"type": "string", "format": "date-time"},
             "impact": {"$ref": "#/components/schemas/KmsKeyImpact"},
             "etag": {"type": "string", "pattern": "^\"[0-9a-f]{64}\"$"},
@@ -17304,6 +18948,220 @@
             "etag": {"$ref": "#/components/schemas/Etag"},
             "defaultKey": {"type": "string"}
           }
+        },
+        "KmsLocalConfigSummary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "formatVersion",
+            "backend",
+            "defaultKeyId",
+            "allowInsecureDevDefaults",
+            "timeoutSecs",
+            "retryAttempts",
+            "enableCache",
+            "backendReference"
+          ],
+          "properties": {
+            "formatVersion": {"type": "integer", "minimum": 0},
+            "backend": {"type": "string"},
+            "defaultKeyId": {"type": ["string", "null"]},
+            "allowInsecureDevDefaults": {"type": "boolean"},
+            "timeoutSecs": {"type": "integer", "minimum": 0},
+            "retryAttempts": {"type": "integer", "minimum": 0},
+            "enableCache": {"type": "boolean"},
+            "backendReference": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "keyDir", "filePermissions", "masterKeyConfigured"],
+              "properties": {
+                "kind": {"type": "string", "const": "local"},
+                "keyDir": {"type": "string"},
+                "filePermissions": {"type": ["integer", "null"], "minimum": 0},
+                "masterKeyConfigured": {"type": "boolean"}
+              }
+            }
+          }
+        },
+        "GetKmsLocalBackupStatusResponse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "serviceStatus",
+            "backend",
+            "responsibility",
+            "exportSupported",
+            "deploymentIdentity",
+            "backupRoot",
+            "backupKekConfigured",
+            "backupKekId",
+            "backupKekVersion",
+            "targetKeyDir"
+          ],
+          "properties": {
+            "serviceStatus": {"type": "string", "enum": ["Running", "Configured", "NotConfigured", "Error"]},
+            "backend": {"type": ["string", "null"]},
+            "responsibility": {"enum": ["full-material", "reference-only", "metadata-plus-external-root", null]},
+            "exportSupported": {"type": "boolean"},
+            "deploymentIdentity": {"type": ["string", "null"]},
+            "backupRoot": {"type": ["string", "null"]},
+            "backupKekConfigured": {"type": "boolean"},
+            "backupKekId": {"type": ["string", "null"]},
+            "backupKekVersion": {"type": ["integer", "null"], "minimum": 0},
+            "targetKeyDir": {"type": ["string", "null"]},
+            "unavailableReason": {"type": "string"}
+          }
+        },
+        "CreateKmsLocalBackupRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"backupId": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"}}
+        },
+        "CreateKmsLocalBackupResponse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "backupId",
+            "snapshotGeneration",
+            "deploymentIdentity",
+            "artifactCount",
+            "manifestDigest",
+            "backupKekId",
+            "backupKekVersion",
+            "sanitizedConfigIncluded"
+          ],
+          "properties": {
+            "backupId": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"},
+            "snapshotGeneration": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "deploymentIdentity": {"type": "string"},
+            "artifactCount": {"type": "integer", "minimum": 0},
+            "manifestDigest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "backupKekId": {"type": "string"},
+            "backupKekVersion": {"type": "integer", "minimum": 0},
+            "sanitizedConfigIncluded": {"type": "boolean"}
+          }
+        },
+        "ValidateKmsLocalRestoreRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["bundle"],
+          "properties": {
+            "bundle": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"},
+            "observedGeneration": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}
+          }
+        },
+        "ValidateKmsLocalRestoreResponse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["report"],
+          "properties": {
+            "report": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["backupId", "targetDeploymentIdentity", "blockers", "conflicts", "externalMismatches"],
+              "properties": {
+                "backupId": {"type": "string"},
+                "targetDeploymentIdentity": {"type": "string"},
+                "blockers": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["code", "detail"],
+                    "properties": {
+                      "code": {
+                        "type": "string",
+                        "enum": [
+                          "bundle-corrupted",
+                          "bundle-truncated",
+                          "unknown-format-version",
+                          "wrong-backup-kek",
+                          "missing-artifact",
+                          "incomplete-bundle",
+                          "unsupported-backend",
+                          "deployment-mismatch",
+                          "external-dependency-unavailable"
+                        ]
+                      },
+                      "detail": {"type": "string"}
+                    }
+                  }
+                },
+                "conflicts": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["keyId", "kind", "detail"],
+                    "properties": {
+                      "keyId": {"type": "string"},
+                      "kind": {
+                        "type": "string",
+                        "enum": ["key-already-exists", "version-regression", "generation-regression", "state-regression"]
+                      },
+                      "detail": {"type": "string"}
+                    }
+                  }
+                },
+                "externalMismatches": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["dependency", "expected", "observed"],
+                    "properties": {"dependency": {"type": "string"}, "expected": {"type": "string"}, "observed": {"type": "string"}}
+                  }
+                }
+              }
+            },
+            "configComparison": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["bundle", "current", "identical"],
+              "properties": {
+                "bundle": {"$ref": "#/components/schemas/KmsLocalConfigSummary"},
+                "current": {"$ref": "#/components/schemas/KmsLocalConfigSummary"},
+                "identical": {"type": "boolean"}
+              }
+            },
+            "planId": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+          }
+        },
+        "CreateKmsLocalRestoreRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["bundle", "confirmBackupId", "confirmConflictPolicy", "planId"],
+          "properties": {
+            "bundle": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"},
+            "observedGeneration": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "confirmBackupId": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"},
+            "confirmConflictPolicy": {"type": "string", "const": "restore-into-empty-target"},
+            "planId": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+          }
+        },
+        "CreateKmsLocalRestoreResponse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["backupId", "snapshotGeneration", "restoredKeyIds", "saltRestored", "resumed"],
+          "properties": {
+            "backupId": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"},
+            "snapshotGeneration": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "restoredKeyIds": {"type": "array", "items": {"type": "string"}},
+            "saltRestored": {"type": "boolean"},
+            "resumed": {"type": "boolean"}
+          }
+        },
+        "AbortKmsLocalRestoreRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["confirmTargetKeyDir"],
+          "properties": {"confirmTargetKeyDir": {"type": "string", "minLength": 1}}
+        },
+        "AbortKmsLocalRestoreResponse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["targetKeyDir", "aborted"],
+          "properties": {"targetKeyDir": {"type": "string"}, "aborted": {"type": "boolean", "const": true}}
         },
         "BackupStatus": {
           "type": "object",
@@ -18631,6 +20489,8 @@
         "type":"object","required":["state"],
         "description":"No path or raw disk UUID. Byte counts require both system and storage.",
         "properties":{
+          "poolIndex":{"type":"integer","minimum":0},
+          "setIndex":{"type":"integer","minimum":0},
           "id":{"type":"string"},
           "state":{"type":"string","enum":["ONLINE","OFFLINE","UNKNOWN"]},
           "healing":{"type":"boolean"},
@@ -20082,6 +21942,7 @@
       "RecoveryRecord": {
         "type": "object",
         "properties": {
+          "protocol": {"type": "string", "enum": ["transition_transaction", "tier_delete_journal", "tier_delete_manifest"]},
           "name": {
             "type": "string",
             "pattern": "^recoveryRecords/[0-9a-f]{64}$"
@@ -21077,6 +22938,8 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
+              "healthCheckDuration": {"type":"string","pattern":"^(0|[1-9][0-9]*)$","description":"Nanoseconds."},
+              "storageClass": {"type":"string"},
               "replicationSync": {
                 "type": "boolean"
               },
@@ -21359,6 +23222,7 @@
           "state"
         ],
         "properties": {
+          "credentialEtag": {"type":"string","pattern":"^\"[a-f0-9]{64}\"$","description":"Opaque per-tier configuration revision for drift detection. Use etag for conditional writes."},
           "name": {
             "type": "string",
             "pattern": "^tiers/[^/]+$"
@@ -21390,6 +23254,7 @@
           "credentials"
         ],
         "properties": {
+          "force": {"type":"boolean","default":false,"description":"Allow an existing remote prefix. Never replaces an existing tier."},
           "source": {
             "$ref": "#/components/schemas/TierSource"
           },
@@ -21526,6 +23391,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "maxDurationSeconds": {"type": "integer", "minimum": 1, "maximum": 3600},
           "bucket": {
             "type": "string",
             "minLength": 3,

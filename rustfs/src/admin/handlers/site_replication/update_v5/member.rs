@@ -235,7 +235,7 @@ impl Patch {
 async fn confirm(peer: &PeerInfo, state: &SiteReplicationState) -> S3Result<()> {
     let id = Uuid::try_parse(&peer.deployment_id).map_err(|_| mismatch())?;
     let secret = site_replicator_service_account_secret(&state.service_account_access_key).await?;
-    let uri = Uri::from_static("/rustfs/admin/v3/site-replication/metainfo?peer-state=true");
+    let uri = Uri::from_static("/rustfs/admin/peer/v5/siteReplication/metadata?peer-state=true");
     let info = fetch_peer_sr_info(peer, state, &secret, &uri).await.map_err(|_| mismatch())?;
     if info.deployment_id != peer.deployment_id {
         return Err(mismatch());
