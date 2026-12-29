@@ -99,7 +99,7 @@ pub const PLUGIN_ATTEMPT_DELEGATION_CLAIM: &str = "rustfs:plugin-delegation-v1";
 pub const SESSION_POLICY_NAME: &str = "sessionPolicy";
 pub const SESSION_POLICY_NAME_EXTRACTED: &str = "sessionPolicy-extracted";
 const VERIFIED_FEDERATED_POLICY_CLAIM: &str = "x-rustfs-internal-federated-policy";
-const FEDERATED_POLICY_BOUNDARY_CLAIM: &str = "x-rustfs-internal-federated-boundary";
+pub const FEDERATED_POLICY_BOUNDARY_CLAIM: &str = "x-rustfs-internal-federated-boundary";
 pub(crate) const SITE_REPLICATOR_CLAIM: &str = "site-replicator";
 
 #[derive(Clone)]
@@ -4377,6 +4377,45 @@ fn validate_session_policy_bytes(bytes: &[u8]) -> Result<Policy> {
 fn decode_session_policy(encoded: &str) -> Result<Policy> {
     let bytes = base64_simd::URL_SAFE_NO_PAD.decode_to_vec(encoded.as_bytes())?;
     validate_session_policy_bytes(&bytes)
+}
+
+fn validate_strict_session_policy_bytes(bytes: &[u8]) -> Result<Policy> {
+    if bytes.len() > MAX_SVCSESSION_POLICY_SIZE {
+        return Err(IamError::PolicyTooLarge);
+    }
+    let policy = Policy::parse_config(bytes)?;
+    if policy.version.is_empty() {
+        return Err(IamError::InvalidArgument);
+    }
+    Ok(policy)
+}
+
+fn decode_strict_session_policy(encoded: &str) -> Result<Policy> {
+    let bytes = base64_simd::URL_SAFE_NO_PAD.decode_to_vec(encoded.as_bytes())?;
+    validate_strict_session_policy_bytes(&bytes)
+}
+
+/// Strictly validate policy-carrying claims (`sessionPolicy`,
+/// `sessionPolicy-extracted`, and `x-rustfs-internal-federated-boundary`)
+/// supplied by untrusted callers such as IAM archive imports.
+///
+/// # Errors
+/// Rejects malformed, oversized, versionless, or deprecated-operator policies
+/// (such as `NullIfExists`) in any of those claims.
+pub fn validate_strict_policy_claims(claims: &HashMap<String, Value>) -> Result<()> {
+    for key in [SESSION_POLICY_NAME, FEDERATED_POLICY_BOUNDARY_CLAIM] {
+        if let Some(value) = claims.get(key) {
+            let encoded = value.as_str().ok_or(IamError::InvalidArgument)?;
+            decode_strict_session_policy(encoded)?;
+        }
+    }
+
+    if let Some(value) = claims.get(SESSION_POLICY_NAME_EXTRACTED) {
+        let raw = value.as_str().ok_or(IamError::InvalidArgument)?;
+        validate_strict_session_policy_bytes(raw.as_bytes())?;
+    }
+
+    Ok(())
 }
 
 fn creator_session_policy_from_claims(claims: &HashMap<String, Value>) -> Result<Option<String>> {
@@ -13207,6 +13246,41 @@ mod tests {
             assert_eq!(evaluate_prepared_session_policy(&prepared, &args).await, Some(true));
         }
         assert!(Policy::parse_config(raw.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn validate_strict_policy_claims_rejects_null_if_exists_and_accepts_valid_claims() {
+        let legacy_raw = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::bucket/*"],"Condition":{"NullIfExists":{"s3:if-none-match":"false"}}}]}"#;
+        let valid_raw = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::bucket/*"],"Condition":{"Null":{"s3:if-none-match":"false"}}}]}"#;
+        let legacy_b64 = base64_simd::URL_SAFE_NO_PAD.encode_to_string(legacy_raw.as_bytes());
+        let valid_b64 = base64_simd::URL_SAFE_NO_PAD.encode_to_string(valid_raw.as_bytes());
+        let empty_b64 = base64_simd::URL_SAFE_NO_PAD.encode_to_string(b"{}");
+
+        for bad_claims in [
+            HashMap::from([(SESSION_POLICY_NAME.to_owned(), Value::String(legacy_b64.clone()))]),
+            HashMap::from([(SESSION_POLICY_NAME_EXTRACTED.to_owned(), Value::String(legacy_raw.to_owned()))]),
+            HashMap::from([(FEDERATED_POLICY_BOUNDARY_CLAIM.to_owned(), Value::String(legacy_b64.clone()))]),
+            HashMap::from([
+                (SESSION_POLICY_NAME.to_owned(), Value::String(valid_b64.clone())),
+                (FEDERATED_POLICY_BOUNDARY_CLAIM.to_owned(), Value::String(legacy_b64)),
+            ]),
+            HashMap::from([(SESSION_POLICY_NAME.to_owned(), Value::String(empty_b64.clone()))]),
+            HashMap::from([(SESSION_POLICY_NAME_EXTRACTED.to_owned(), Value::String("{}".to_owned()))]),
+            HashMap::from([(FEDERATED_POLICY_BOUNDARY_CLAIM.to_owned(), Value::String(empty_b64))]),
+            HashMap::from([(FEDERATED_POLICY_BOUNDARY_CLAIM.to_owned(), Value::Bool(true))]),
+        ] {
+            assert!(
+                validate_strict_policy_claims(&bad_claims).is_err(),
+                "untrusted policy claims must reject NullIfExists or malformed policy: {bad_claims:?}"
+            );
+        }
+
+        let valid_claims = HashMap::from([
+            (SESSION_POLICY_NAME.to_owned(), Value::String(valid_b64.clone())),
+            (SESSION_POLICY_NAME_EXTRACTED.to_owned(), Value::String(valid_raw.to_owned())),
+            (FEDERATED_POLICY_BOUNDARY_CLAIM.to_owned(), Value::String(valid_b64)),
+        ]);
+        validate_strict_policy_claims(&valid_claims).expect("valid non-NullIfExists claims must pass");
     }
 
     /// A session policy that requires conditional writes must decode and gate

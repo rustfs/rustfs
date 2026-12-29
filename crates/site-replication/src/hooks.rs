@@ -302,8 +302,14 @@ pub fn encode_service_account_replication_policy(
     }
 
     let policy = match session_policy {
-        Some(policy) => serde_json::from_str::<Policy>(policy)
-            .map_err(|err| s3_error!(InvalidArgument, "invalid service account replication policy: {:?}", err))?,
+        Some(policy) => {
+            let policy = Policy::from_stored_json(policy.as_bytes())
+                .map_err(|err| s3_error!(InvalidArgument, "invalid service account replication policy: {:?}", err))?;
+            policy
+                .validate()
+                .map_err(|err| s3_error!(InvalidArgument, "invalid service account replication policy: {:?}", err))?;
+            policy
+        }
         None => Policy::default(),
     };
     if policy.statements.is_empty() && (!policy.id.is_empty() || !policy.version.is_empty())
