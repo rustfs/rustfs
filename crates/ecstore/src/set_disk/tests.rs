@@ -7246,6 +7246,9 @@ fn inline_put_admission_bounds_only_the_multi_block_extension() {
     assert!(should_inline_put(&config, &single_drive, 128 * 1024, 0, true, false));
     assert!(!should_inline_put(&config, &single_drive, 128 * 1024 + 1, 0, true, false));
     assert!(!should_inline_put(&config, &single_drive, 128 * 1024 + 1, 0, false, false));
+    let single_data_with_parity = coding::Erasure::try_new(1, 1, block).expect("valid multi-drive 1+1 erasure geometry");
+    assert!(should_inline_put(&config, &single_data_with_parity, 16 * 1024, 0, true, false));
+    assert!(!should_inline_put(&config, &single_data_with_parity, 16 * 1024 + 1, 0, true, false));
     let small_blocks = coding::Erasure::try_new(12, 4, 4096).expect("valid fixture erasure geometry");
     assert!(should_inline_put(&config, &small_blocks, 32 * 4096, 0, false, false));
     assert!(!should_inline_put(&config, &small_blocks, 32 * 4096 + 1, 0, false, false));

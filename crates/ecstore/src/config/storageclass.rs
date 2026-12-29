@@ -342,13 +342,14 @@ impl Config {
 
     /// Per-shard inline admission for writes. Versioned buckets normally use
     /// one eighth of the per-shard budget so long version histories do not
-    /// grow `xl.meta` without bound. A single-drive deployment has no erasure
-    /// fan-out (one shard is the whole object) and its versioned histories are
-    /// already bounded by [`Self::versioned_inline_history_fits`], so a
-    /// versioned write may use the same per-shard budget as an unversioned
-    /// object. Multi-drive erasure layouts keep the existing one-eighth policy.
-    pub(crate) fn should_inline_write(&self, shard_size: i64, data_shards: usize, versioned: bool) -> bool {
-        if versioned && data_shards == 1 {
+    /// grow `xl.meta` without bound. A single-drive `1+0` deployment has no
+    /// erasure fan-out (one shard is the whole object) and its versioned
+    /// histories are already bounded by [`Self::versioned_inline_history_fits`],
+    /// so a versioned write may use the same per-shard budget as an unversioned
+    /// object. Multi-drive erasure layouts, including `1+N` layouts with a
+    /// single data shard, keep the existing one-eighth policy.
+    pub(crate) fn should_inline_write(&self, shard_size: i64, data_shards: usize, parity_shards: usize, versioned: bool) -> bool {
+        if versioned && data_shards == 1 && parity_shards == 0 {
             self.should_inline(shard_size, data_shards, false)
         } else {
             self.should_inline(shard_size, data_shards, versioned)
@@ -765,15 +766,20 @@ mod tests {
         let config = Config::default();
         for size in [1, 16 * 1024, 16 * 1024 + 1, 64 * 1024, 128 * 1024] {
             assert!(
-                config.should_inline_write(size, 1, true),
+                config.should_inline_write(size, 1, 0, true),
                 "single-drive versioned size {size} should inline"
             );
         }
-        assert!(!config.should_inline_write(128 * 1024 + 1, 1, true));
-        assert!(!config.should_inline_write(128 * 1024 + 1, 1, false));
-        // Multi-drive erasure layouts keep the MinIO-compatible one-eighth budget.
-        assert!(config.should_inline_write(16 * 1024, 8, true));
-        assert!(!config.should_inline_write(16 * 1024 + 1, 8, true));
+        assert!(!config.should_inline_write(128 * 1024 + 1, 1, 0, true));
+        assert!(!config.should_inline_write(128 * 1024 + 1, 1, 0, false));
+        // Multi-drive erasure layouts, including 1+N, keep the MinIO-compatible
+        // one-eighth budget.
+        assert!(config.should_inline_write(16 * 1024, 8, 4, true));
+        assert!(!config.should_inline_write(16 * 1024 + 1, 8, 4, true));
+        for parity_shards in 1..=3 {
+            assert!(config.should_inline_write(16 * 1024, 1, parity_shards, true));
+            assert!(!config.should_inline_write(16 * 1024 + 1, 1, parity_shards, true));
+        }
         // The read-side policy is unchanged; existing inline placement is read
         // from persisted metadata, not recomputed from this write budget.
         assert!(config.should_inline(16 * 1024, 1, true));
