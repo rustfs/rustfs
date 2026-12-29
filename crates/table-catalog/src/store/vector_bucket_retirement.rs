@@ -96,15 +96,14 @@ struct CatalogBucketRetirementAuthority {
     reference: CatalogMetadataRef,
 }
 
-fn maintenance_timeout_result(
-    timeout: TableCatalogStoreError,
+fn retirement_discovery_result(
+    error: TableCatalogStoreError,
     authority: TableCatalogStoreResult<Option<CatalogBucketRetirementAuthority>>,
-) -> TableCatalogStoreError {
-    // Discovery treats NotFound as terminal. A missing system volume or a malformed
-    // authority is not evidence that the lifecycle writer owns this incarnation.
+) -> TableCatalogStoreResult<()> {
+    // A missing system volume or a malformed authority cannot establish retirement.
     match authority {
-        Ok(Some(_)) => TableCatalogStoreError::NotFound("Vector bucket catalog is retiring".into()),
-        Ok(None) | Err(_) => timeout,
+        Ok(Some(_)) => Ok(()),
+        Ok(None) | Err(_) => Err(error),
     }
 }
 
@@ -153,27 +152,39 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Ok(())
     }
 
-    pub(super) async fn maintenance_lifecycle_read_error(
-        &self,
-        bucket: &BucketHandle,
+    /// Confirm that a queued discovery lost its bucket to retirement, or retain its original error.
+    pub(crate) async fn confirm_retired_vector_discovery(
+        backend: &B,
+        resource: &VectorMaintenanceResourceV1,
+        budget: &VectorMaintenanceDiscoveryBudget,
         error: TableCatalogStoreError,
-    ) -> TableCatalogStoreError {
+    ) -> TableCatalogStoreResult<()> {
         use crate::storage_api::table::managed::BUCKET_LIFECYCLE_LOCK_OBJECT;
 
-        let TableCatalogStoreError::LockUnavailable { source, .. } = &error else {
-            return error;
-        };
-        let rustfs_lock::LockError::Timeout { resource, .. } = source.as_ref() else {
-            return error;
-        };
-        let lifecycle = rustfs_lock::ObjectKey::new(bucket.storage_bucket_id().as_str(), BUCKET_LIFECYCLE_LOCK_OBJECT);
-        if resource != &lifecycle.to_string() {
-            return error;
+        let bucket = resource.bucket().to_handle()?;
+        match &error {
+            TableCatalogStoreError::NotFound(_) => {}
+            TableCatalogStoreError::LockUnavailable { source, .. } => {
+                let rustfs_lock::LockError::Timeout { resource, .. } = source.as_ref() else {
+                    return Err(error);
+                };
+                let lifecycle = rustfs_lock::ObjectKey::new(bucket.storage_bucket_id().as_str(), BUCKET_LIFECYCLE_LOCK_OBJECT);
+                if resource != &lifecycle.to_string() {
+                    return Err(error);
+                }
+            }
+            _ => return Err(error),
         }
-        let authority = self
-            .read_bucket_retirement_authority(bucket, &TableCatalogObjectMutationFence::default())
+        if !budget.try_start_call() {
+            return Err(error);
+        }
+        // The physical bucket may already be gone. Read only the retained system record,
+        // which validates the full captured handle, including the original incarnation.
+        let catalog = Self::for_vector_handle_unchecked(backend.clone(), TableCatalogObjectPaths::for_vector(), bucket.clone());
+        let authority = catalog
+            .read_bucket_retirement_authority(&bucket, &TableCatalogObjectMutationFence::default())
             .await;
-        maintenance_timeout_result(error, authority)
+        retirement_discovery_result(error, authority)
     }
 
     fn read_bucket_retirement_authority<'a>(

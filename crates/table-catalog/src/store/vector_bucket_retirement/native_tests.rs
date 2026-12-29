@@ -18,9 +18,36 @@ fn catalog_retirement_preserves_timeout_when_authority_cannot_be_verified() {
         TableCatalogStoreError::Conflict("different bucket incarnation".into()),
         TableCatalogStoreError::Invalid("invalid authority".into()),
     ] {
-        let result = maintenance_timeout_result(lock_timeout("bucket/@latest"), Err(error));
-        assert!(matches!(result, TableCatalogStoreError::LockUnavailable { .. }));
+        let result = retirement_discovery_result(lock_timeout("bucket/@latest"), Err(error));
+        assert!(matches!(result, Err(TableCatalogStoreError::LockUnavailable { .. })));
     }
+}
+
+async fn discover_retirements(
+    store: &evidence::tests::NativeProofStore,
+    resource: &VectorMaintenanceResourceV1,
+) -> TableCatalogStoreResult<()> {
+    let budget = VectorMaintenanceDiscoveryBudget::new(
+        tokio_util::sync::CancellationToken::new(),
+        tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+        NonZeroUsize::new(4).unwrap(),
+    );
+    let result = store
+        .list_vector_retirement_authorities(
+            &resource.identity().unwrap(),
+            &Namespace::parse(resource.namespace()).unwrap(),
+            &CatalogName::parse(resource.name()).unwrap(),
+            None,
+            NonZeroU16::new(1).unwrap(),
+            &budget,
+        )
+        .await;
+    let error = result
+        .err()
+        .expect("the lifecycle writer or missing bucket must prevent the read");
+    let result = ObjectTableCatalogStore::confirm_retired_vector_discovery(&store.backend, resource, &budget, error).await;
+    assert_eq!(budget.remaining_calls(), 0);
+    result
 }
 
 #[test]
@@ -29,32 +56,52 @@ fn catalog_retirement_stops_maintenance_reads_only_after_authority_publication()
     run_native_vector_delete_test("catalog-retirement-maintenance-read", || async {
         let (store, resource, _fixture) = evidence::tests::completed_native_resource().await;
         let bucket = resource.bucket.to_handle().unwrap();
-        let identity = resource.identity().unwrap();
-        let namespace = Namespace::parse(resource.namespace()).unwrap();
-        let name = CatalogName::parse(resource.name()).unwrap();
         let physical = store.backend.store.clone();
         let instance = physical.id;
         let captured = bucket.clone();
+        let owner = store.clone();
+        let queued = resource.clone();
         physical
             .delete_managed_bucket_with_preparation(&bucket, move |writer| async move {
                 // The same lifecycle writer excludes both reads. Only the second has proof
                 // that cleanup has taken ownership of this bucket incarnation.
-                let before = store.read_vector_maintenance_resource(&identity, &namespace, &name).await;
+                let before = discover_retirements(&owner, &queued).await;
                 assert!(matches!(before, Err(TableCatalogStoreError::LockUnavailable { .. })));
-                store
+                owner
                     .prepare_vector_bucket_delete(&captured, writer, CatalogCleanupExecution::new(instance).unwrap())
                     .await
                     .unwrap();
-                let after = store.read_vector_maintenance_resource(&identity, &namespace, &name).await;
-                assert!(matches!(after, Err(TableCatalogStoreError::NotFound(_))));
-                let metadata = store
-                    .maintenance_lifecycle_read_error(&captured, lock_timeout("bucket-targets/transaction.lock"))
-                    .await;
-                assert!(matches!(metadata, TableCatalogStoreError::LockUnavailable { .. }));
+                discover_retirements(&owner, &queued).await.unwrap();
                 Ok(())
             })
             .await
             .unwrap();
+        // A waiter may only resume after physical deletion. Its original identity still has proof.
+        discover_retirements(&store, &resource).await.unwrap();
+        let budget = VectorMaintenanceDiscoveryBudget::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            NonZeroUsize::new(1).unwrap(),
+        );
+        let metadata = ObjectTableCatalogStore::confirm_retired_vector_discovery(
+            &store.backend,
+            &resource,
+            &budget,
+            lock_timeout("bucket-targets/transaction.lock"),
+        )
+        .await;
+        assert!(matches!(metadata, Err(TableCatalogStoreError::LockUnavailable { .. })));
+        assert_eq!(budget.remaining_calls(), 1);
+        let mut other = resource.clone();
+        other.bucket.bucket_incarnation = Uuid::new_v4();
+        let missing = ObjectTableCatalogStore::confirm_retired_vector_discovery(
+            &store.backend,
+            &other,
+            &budget,
+            TableCatalogStoreError::NotFound("different incarnation".into()),
+        )
+        .await;
+        assert!(matches!(missing, Err(TableCatalogStoreError::NotFound(_))));
     });
 }
 

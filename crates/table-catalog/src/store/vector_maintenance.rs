@@ -637,11 +637,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     ) -> BoxFuture<'a, TableCatalogStoreResult<VectorMaintenanceResourceSnapshot>> {
         Box::pin(async move {
             let bucket = self.maintenance_bucket(resource)?;
-            let lifecycle = match self.backend.acquire_bucket_lifecycle_read(bucket).await {
-                Ok(guard) => guard,
-                // A queued GC continuation can race the writer removing this bucket's catalog.
-                Err(error) => return Err(self.maintenance_lifecycle_read_error(bucket, error).await),
-            };
+            let lifecycle = self.backend.acquire_bucket_lifecycle_read(bucket).await?;
             let gc = self
                 .backend
                 .acquire_read_lock(

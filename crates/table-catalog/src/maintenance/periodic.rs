@@ -1383,9 +1383,21 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                             )
                             .with_include_optimizations(include_optimizations);
                             context.source.check_admission(&context.identity).await?;
-                            let Some((next_target, next_stage)) =
-                                context.source.next_resource_target(&target.resource, stage, &budget).await?
-                            else {
+                            let next = match context.source.next_resource_target(&target.resource, stage, &budget).await {
+                                Ok(next) => next,
+                                Err(error) => {
+                                    // Retirement can take over between the resource read and the authority scan.
+                                    ObjectTableCatalogStore::confirm_retired_vector_discovery(
+                                        &backend,
+                                        &target.resource,
+                                        &budget,
+                                        error,
+                                    )
+                                    .await?;
+                                    None
+                                }
+                            };
+                            let Some((next_target, next_stage)) = next else {
                                 deferred_resource_terminal = true;
                                 return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal));
                             };
