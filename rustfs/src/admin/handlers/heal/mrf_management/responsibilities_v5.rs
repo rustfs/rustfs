@@ -87,6 +87,7 @@ async fn prepare(req: &AdminRequest, method: &'static str) -> S3Result<Route> {
     if store.id.is_nil() || !deployment_methods(req, &store).await.contains(&method) {
         return Err(unavailable());
     }
+    recovery_identity::check(req.headers(), req.uri().query(), store.id)?;
     recovery_identity::require_active(req, &route.context)?;
     route.nodes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     if route.nodes.windows(2).any(|pair| pair[0].id == pair[1].id) {
@@ -250,8 +251,56 @@ fn consume_page(
     }))
 }
 
+fn observation_kind(uri: &http::Uri) -> Option<super::CursorKind> {
+    use super::CursorKind;
+    let mut view = None;
+    let mut active = false;
+    for (name, value) in url::form_urlencoded::parse(uri.query()?.as_bytes()) {
+        match name.as_ref() {
+            "view" => view = Some(value),
+            "active" => active = value == "true",
+            _ => {}
+        }
+    }
+    match view.as_deref() {
+        Some("SUMMARY") => Some(CursorKind::Summary),
+        Some("DETAIL") if active => Some(CursorKind::Active),
+        Some("DETAIL") => Some(CursorKind::Responsibilities),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DetailQuery {
+    view: String,
+    request_id: Option<String>,
+}
+
+fn observation_request(raw: &str, id: Uuid) -> S3Result<MrfOperation> {
+    let query: DetailQuery = parse_query(Some(raw))?;
+    match (query.view.as_str(), query.request_id.as_deref()) {
+        ("DETAIL", None) => Ok(MrfOperation::Get { id }),
+        ("DIAGNOSTICS", None) => Ok(MrfOperation::Diagnostics { id }),
+        ("RECEIPT", Some(value)) => Ok(MrfOperation::Receipt {
+            id,
+            request_id: canonical_id(value)?,
+        }),
+        _ => Err(invalid()),
+    }
+}
+
 async fn list(req: AdminRequest, method: &'static str, params: Option<Params<'_, '_>>) -> S3Result<AdminResponse> {
     authorize(&req, Method::GET).await?;
+    if params.is_none()
+        && let Some(kind) = observation_kind(req.uri())
+    {
+        let route = prepare(&req, method).await?;
+        return match kind {
+            super::CursorKind::Summary => super::summary_observation(route, req.uri()).await,
+            _ => super::page_observation(route, req.uri(), kind).await,
+        };
+    }
     let node = params.as_ref().map(routed_node).transpose()?;
     let query: Query = parse_query(req.uri().query())?;
     let size = page_size(query.page_size.as_deref())?;
@@ -417,12 +466,15 @@ pub(in crate::admin::handlers) struct GetNodeHealResponsibilityV5Handler;
 impl Operation for GetNodeHealResponsibilityV5Handler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize(&req, Method::GET).await?;
-        if req.uri().query().is_some() {
-            return Err(invalid());
-        }
         let id = responsibility_id(&params)?;
+        let observation = req.uri().query().map(|raw| observation_request(raw, id)).transpose()?;
         let route = prepare(&req, "GetNodeHealResponsibility").await?;
         let owner = target(&route.nodes, Some(routed_node(&params)?))?;
+        if let Some(operation) = observation {
+            let started = mrf::now_ms();
+            let reply = route.observe(owner, operation, QUERY_TIMEOUT).await;
+            return super::response(&route, started, vec![reply], None);
+        }
         let MrfReply::Get { observation } = reply(route.observe(owner, MrfOperation::Get { id }, QUERY_TIMEOUT).await.reply)?
         else {
             return Err(unavailable());

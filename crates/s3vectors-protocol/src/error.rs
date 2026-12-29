@@ -102,6 +102,10 @@ impl ProtocolError {
         self.code
     }
 
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
     pub fn status_code(&self) -> StatusCode {
         self.code.status_code()
     }

@@ -137,8 +137,6 @@ mod tests {
             "client",
             "--state-dir",
             "/state",
-            "--endpoint",
-            "https://storage.example",
             "--access-key-file",
             "/access",
             "--secret-key-file",
@@ -167,13 +165,19 @@ mod tests {
             "get",
             "--acknowledge-l1",
         ];
+        assert!(Opt::parse_command(base.into_iter().chain(["--endpoint", "https://storage.example"])).is_err());
+
+        let admin = "https://admin.example";
+        let args = base.into_iter().chain(["--admin-endpoint", admin]);
         assert!(matches!(
-            Opt::parse_command(base),
-            Ok(CommandResult::ConnectClientPerformance(options)) if options.offline_key_id.is_none()
+            Opt::parse_command(args.clone()),
+            Ok(CommandResult::ConnectClientPerformance(options))
+                if options.admin_endpoint == admin && options.offline_key_id.is_none()
         ));
         assert!(matches!(
-            Opt::parse_command(base.into_iter().chain(["--offline-key-id", "selected"])),
-            Ok(CommandResult::ConnectClientPerformance(options)) if options.offline_key_id.as_deref() == Some("selected")
+            Opt::parse_command(args.chain(["--offline-key-id", "selected"])),
+            Ok(CommandResult::ConnectClientPerformance(options))
+                if options.admin_endpoint == admin && options.offline_key_id.as_deref() == Some("selected")
         ));
     }
 

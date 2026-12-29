@@ -13,7 +13,7 @@ use crate::admin::handlers::{
     tier_lists_v5::{public_endpoint, tier_etag},
     upload_v5::{canonical_id, request_id, request_id_reused},
 };
-use crate::admin::runtime_sources::AppContext;
+use crate::admin::runtime_sources::{AppContext, current_token_signing_key};
 use crate::admin::utils::owned_json_response;
 use crate::storage::helper::spawn_detached_mutation_owner;
 use crate::storage::storage_api::ecstore_error::Error as StorageError;
@@ -104,6 +104,8 @@ struct Secrets {
 struct Create {
     source: Source,
     credentials: Secrets,
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    force: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -159,7 +161,7 @@ struct Clear {
 impl Create {
     fn config(self, tier: &str) -> S3Result<TierConfig> {
         reads_v5::check_tier(tier)?;
-        let Self { source, credentials } = self;
+        let Self { source, credentials, .. } = self;
         if source.bucket.trim().is_empty()
             || (!source.options.storage_class.is_empty()
                 && !matches!(source.provider.as_str(), "s3" | "rustfs" | "azure" | "gcs"))
@@ -264,7 +266,7 @@ impl MethodKind {
 }
 
 enum Change {
-    Add(Box<TierConfig>),
+    Add(Box<TierConfig>, bool),
     Edit(String, Box<Update>),
     Remove(Vec<Reference>),
     Proof(String, Uuid, String),
@@ -339,9 +341,9 @@ impl Change {
         let store = app.object_store();
         let handle = app.tier_config().handle();
         let target = match self {
-            Self::Add(config) => {
+            Self::Add(config, force) => {
                 let tier = config.name.clone();
-                TierConfigMgr::add_and_save(&handle, store.clone(), *config, false)
+                TierConfigMgr::add_and_save(&handle, store.clone(), *config, force)
                     .await
                     .map_err(update_error)?;
                 tier
@@ -419,9 +421,19 @@ impl Change {
         };
         spawn_transition_tier_config_propagation("save_tier");
         let deployment = store.id;
-        let (rows, stamp) = TierConfigMgr::list_with_revision(store).await.map_err(|_| unavailable())?;
-        let row = rows.iter().find(|config| config.name == target).ok_or_else(unavailable)?;
-        Ok(render(row, Some(tier_etag(deployment, &row.name, stamp.ok_or_else(unavailable)?))))
+        let snapshot = TierConfigMgr::directory_snapshot(store, current_token_signing_key().as_deref())
+            .await
+            .map_err(|_| unavailable())?;
+        let row = snapshot
+            .configs
+            .iter()
+            .find(|config| config.name == target)
+            .ok_or_else(unavailable)?;
+        let mut view = render(row, Some(tier_etag(deployment, &row.name, snapshot.revision.ok_or_else(unavailable)?)));
+        if let Some(stamp) = snapshot.credential_etags.get(&row.name) {
+            view["credentialEtag"] = json!(stamp);
+        }
+        Ok(view)
     }
 }
 
@@ -473,15 +485,16 @@ impl Operation for CreateTierV5Handler {
         let id = request_id(query.request_id.as_deref())?;
         let input: Create = read_json_body_with_validated_query(&mut req, BODY_LIMIT).await?;
         let digest = digest(&(id, &query.tier_id, &input))?;
+        let force = input.force.unwrap_or_default();
         let config = input.config(&query.tier_id)?;
         if query.validate_only {
-            let row = TierConfigMgr::validate_add(app.object_store(), config)
+            let row = TierConfigMgr::validate_add_with_force(app.object_store(), config, force)
                 .await
                 .map_err(update_error)?;
             authorize(&req, &app.object_store()).await?;
             return owned_json_response(StatusCode::OK, &render(&row, None));
         }
-        commit(req, app, MethodKind::Create, id, digest, Change::Add(Box::new(config))).await
+        commit(req, app, MethodKind::Create, id, digest, Change::Add(Box::new(config), force)).await
     }
 }
 

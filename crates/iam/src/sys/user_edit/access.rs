@@ -26,7 +26,7 @@ pub struct PreparedUserAccess<'a> {
     _parent: OwnedMutexGuard<MutationLockState>,
 }
 
-fn local_user(name: &str) -> Result<()> {
+pub(in crate::sys) fn local_user(name: &str) -> Result<()> {
     validate_target(name)?;
     if name.len() > 250 || crate::manager::is_virtual_parent_id(name) {
         return Err(Error::InvalidArgument);

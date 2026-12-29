@@ -127,6 +127,14 @@ fn decommission(deployment: Uuid, pool: &str, row: &PoolStatus) -> S3Result<Opti
         progress.sort_all_objects();
         digest(&("rustfs.admin.v5.decommission-record", &name, &progress))?
     };
+    // These observations are not part of the cancellation precondition.
+    progress["objectsDecommissioned"] = json!(info.items_decommissioned.to_string());
+    progress["objectsDecommissionedFailed"] = json!(info.items_decommission_failed.to_string());
+    progress["bytesDecommissionedFailed"] = json!(info.bytes_failed.to_string());
+    if let Some(started) = info.start_time {
+        let start = started.checked_to_offset(UtcOffset::UTC).ok_or_else(unavailable)?;
+        progress["startTime"] = json!(start.format(&Rfc3339).map_err(|_| unavailable())?);
+    }
     Ok(Some(Decommission {
         pool_state,
         value: json!({"name": name, "pools": [pool], "progress": progress, "etag": format!("\"{revision}\"")}),
@@ -238,8 +246,16 @@ pub(super) async fn inventory(app: &AppContext, with_decommission: bool) -> S3Re
     };
     let mut records = records.into_iter().flatten();
     let mut pools = Vec::with_capacity(names.len());
-    for (name, pool) in names.iter().zip(&store.pools) {
-        pools.push(pool_row(name, &etag, pool.set_count, &policy, state, records.next().flatten())?);
+    for (index, (name, pool)) in names.iter().zip(&store.pools).enumerate() {
+        let mut row = pool_row(name, &etag, pool.set_count, &policy, state, records.next().flatten())?;
+        // The ordinal is valid only for this topology. A controller must also
+        // match the configured endpoint set before using the opaque pool name.
+        row["poolIndex"] = json!(index);
+        row["endpointSetHash"] = json!(format!(
+            "sha256:{}",
+            faster_hex::hex_string(&Sha256::digest(pool.endpoints.cmd_line.as_bytes()))
+        ));
+        pools.push(row);
     }
     if generation != store.topology_generation() || store.locked_erasure_policy() != Some(policy) {
         return Err(unavailable());
@@ -352,7 +368,9 @@ mod tests {
         assert_eq!(
             record.value["progress"],
             json!({
-                "state":"RUNNING", "completed":"0", "updateTime":"2026-10-01T00:00:00.123456789Z"
+                "state":"RUNNING", "completed":"0", "updateTime":"2026-10-01T00:00:00.123456789Z",
+                "startTime":"2026-10-01T00:00:00.123456789Z", "objectsDecommissioned":"0",
+                "objectsDecommissionedFailed":"0", "bytesDecommissionedFailed":"0"
             })
         );
         assert_ne!(record.value["name"], decommission(id, "pools/b", &row).unwrap().unwrap().value["name"]);
@@ -454,6 +472,15 @@ mod tests {
             let basic = inventory(&context, false).await.unwrap();
             let operations = inventory(&context, true).await.unwrap();
             assert_eq!(basic.names.len(), 2);
+            for (index, pool) in context.object_store().pools.iter().enumerate() {
+                let raw = &pool.endpoints.cmd_line;
+                let expected = format!("sha256:{}", faster_hex::hex_string(&Sha256::digest(raw.as_bytes())));
+                for sample in [&basic, &operations] {
+                    assert_eq!(sample.pools[index]["poolIndex"], index);
+                    assert_eq!(sample.pools[index]["endpointSetHash"], expected);
+                    assert!(!sample.pools[index].to_string().contains(raw.as_str()));
+                }
+            }
             assert_ne!(basic.names[0], basic.names[1]);
             assert_eq!(basic.names, operations.names);
             assert_eq!(basic.etag, operations.etag);

@@ -870,8 +870,15 @@ pub(super) async fn export_readiness(manager: &KmsServiceManager, deployment: Op
 }
 
 fn backup_status() -> BoxFuture<'static, KmsBackupStatusResponse> {
+    backup_status_for(current_kms_runtime_service_manager(), current_deployment_id())
+}
+
+fn backup_status_for(
+    manager: Option<Arc<KmsServiceManager>>,
+    deployment: Option<String>,
+) -> BoxFuture<'static, KmsBackupStatusResponse> {
     Box::pin(async move {
-        let Some(service_manager) = current_kms_runtime_service_manager() else {
+        let Some(service_manager) = manager else {
             return KmsBackupStatusResponse {
                 service_status: "unavailable".to_string(),
                 backend: None,
@@ -889,7 +896,7 @@ fn backup_status() -> BoxFuture<'static, KmsBackupStatusResponse> {
 
         let status = service_manager.get_status().await;
         let config = service_manager.get_config().await;
-        let deployment_identity = current_deployment_id().filter(|id| !id.is_empty());
+        let deployment_identity = deployment.filter(|id| !id.is_empty());
 
         let (backend, responsibility, target_key_dir) = match &config {
             Some(config) => (

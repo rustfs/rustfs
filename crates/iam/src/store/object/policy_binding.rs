@@ -20,9 +20,17 @@ pub struct PolicyBindingRecord {
 pub(crate) struct BindingEdit {
     identity: WriteCommitGuard,
     mapping: WriteCommitGuard,
+    pub(crate) fences: Vec<WriteCommitGuard>,
 }
 
 impl BindingEdit {
+    pub(crate) fn ensure_live(&self) -> Result<()> {
+        if self.identity.is_lock_lost() || self.mapping.is_lock_lost() || self.fences.iter().any(WriteCommitGuard::is_lock_lost) {
+            return Err(Error::other("policy binding lock lost"));
+        }
+        Ok(())
+    }
+
     fn options(&self, group: Option<&WriteCommitGuard>) -> Result<IamObjectOptions> {
         let mut opts = IamObjectOptions::default();
         for guard in [Some(&self.identity), group].into_iter().flatten() {
@@ -35,6 +43,9 @@ impl BindingEdit {
         }
         if self.mapping.is_lock_lost() {
             return Err(Error::other("policy binding lock lost"));
+        }
+        for guard in &self.fences {
+            super::references::fence(&mut opts, guard)?;
         }
         opts.add_write_commit_guard(&self.mapping);
         Ok(opts)
@@ -67,7 +78,11 @@ impl ObjectStore {
         let mapping = WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
             .await
             .map_err(Error::other)?;
-        Ok(BindingEdit { identity, mapping })
+        Ok(BindingEdit {
+            identity,
+            mapping,
+            fences: Vec::new(),
+        })
     }
 
     pub(crate) async fn binding_record(
@@ -104,12 +119,43 @@ impl ObjectStore {
             .filter(|v| !v.is_nil())
             .ok_or_else(|| Error::other("missing principal generation"))?
             .into_bytes();
+        let mapping = self.mapping_with_generation(name, group, edit, transaction).await?;
+        let (mapping_revision, policies) = match mapping {
+            Some((mapping, generation)) => {
+                let mut policies = mapping.to_slice();
+                policies.sort_unstable();
+                policies.dedup();
+                (Some(generation), policies)
+            }
+            None => (None, Vec::new()),
+        };
+        Ok(PolicyBindingRecord {
+            principal_revision,
+            mapping_revision,
+            policies,
+        })
+    }
+
+    pub(crate) async fn locked_regular_user(&self, name: &str, edit: &BindingEdit) -> Result<(UserIdentity, [u8; 16])> {
+        let mut opts = IamObjectOptions::default();
+        opts.add_write_commit_guard(&edit.identity);
+        let (identity, generation) = super::user_edit::read(self.api(), name, &principal_path(name, false), &opts).await?;
+        Ok((identity, generation.ok_or(Error::UserRevisionMismatch)?))
+    }
+
+    pub(crate) async fn mapping_with_generation(
+        &self,
+        name: &str,
+        group: bool,
+        edit: Option<&BindingEdit>,
+        transaction: Option<&WriteCommitGuard>,
+    ) -> Result<Option<(MappedPolicy, [u8; 16])>> {
         let path = get_mapped_policy_path(name, UserType::Reg, group);
         let opts = match edit {
             Some(edit) => edit.options(transaction)?,
             None => LoadMode::Locked.read_opts(),
         };
-        let (mapping_revision, policies) = match read_config_preserve_empty_with_metadata_opts(self.api(), &path, &opts)
+        match read_config_preserve_empty_with_metadata_opts(self.api(), &path, &opts)
             .await
             .map_err(Error::from)
         {
@@ -119,19 +165,11 @@ impl ObjectStore {
                     .filter(|v| !v.is_nil())
                     .ok_or_else(|| Error::other("missing binding generation"))?;
                 let mapping: MappedPolicy = Self::decode_iam_config_strict(&bytes)?;
-                let mut policies = mapping.to_slice();
-                policies.sort_unstable();
-                policies.dedup();
-                (Some(generation.into_bytes()), policies)
+                Ok(Some((mapping, generation.into_bytes())))
             }
-            Err(Error::ConfigNotFound) => (None, Vec::new()),
-            Err(error) => return Err(error),
-        };
-        Ok(PolicyBindingRecord {
-            principal_revision,
-            mapping_revision,
-            policies,
-        })
+            Err(Error::ConfigNotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) async fn save_binding(

@@ -7,14 +7,11 @@
 mod document;
 
 use self::document::Document;
-use crate::admin::handlers::admin_v5::{
-    can_write_local_settings, etag_mismatch, read_json_body_with_validated_query, valid_etag,
-};
+use crate::admin::handlers::admin_v5::{etag_mismatch, read_json_body_with_validated_query, valid_etag};
 use crate::admin::handlers::bucket_settings_v5::{authenticate_settings_request, present_request_id};
-use crate::admin::handlers::groups_v5::{batch, standalone_write};
-use crate::admin::handlers::iam_directory_v5::{
-    DirectoryRequest, MAX_IAM_PATH_SEGMENT_BYTES, authorize, confirm_iam_change, name, policy_target_id,
-};
+use crate::admin::handlers::groups_v5::batch;
+use crate::admin::handlers::iam_directory_v5::IamWrite;
+use crate::admin::handlers::iam_directory_v5::{DirectoryRequest, MAX_IAM_PATH_SEGMENT_BYTES, authorize, name, policy_target_id};
 use crate::admin::handlers::iam_error::iam_error_to_s3_error;
 use crate::admin::handlers::mutation_receipt_v5::{Admission, Request};
 use crate::admin::handlers::pagination_v5::{parse_query, valid_id};
@@ -29,6 +26,7 @@ use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_iam::error::Error as IamError;
 use rustfs_iam::sys::PolicyChange;
 use rustfs_policy::policy::{action::AdminAction, default::DEFAULT_POLICIES};
+use rustfs_protos::IamCacheRevision;
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -195,14 +193,9 @@ async fn mutate(
         (None, Some(_)) => PolicyChange::Delete,
         (None, None) => return Err(s3_error!(InvalidRequest)),
     };
-    if !can_write_local_settings(&store) {
-        return Err(s3_error!(ServiceUnavailable));
-    }
-    let guards = standalone_write(store.clone()).await?;
+    let guards = IamWrite::acquire(&req, &store, operation, document.is_some()).await?;
     let current = authenticate_settings_request(&mut req).await?;
-    if !Arc::ptr_eq(&store, &current) || !can_write_local_settings(&store) {
-        return Err(s3_error!(ServiceUnavailable));
-    }
+    guards.check(&current)?;
     let directory = DirectoryRequest::resolve(&req).await?;
     directory.require(action, None).await?;
     let app = directory.shared_context()?;
@@ -216,14 +209,13 @@ async fn mutate(
     let replay = Request::for_owner(&req, operation, request_id.as_deref(), &(&id, &etag, document.map(|doc| doc.0)), || {
         owner.ok_or_else(|| s3_error!(AccessDenied))
     })?;
-    if let Some(value) = replay.lookup(&store).await? {
+    if let Some(value) = guards.lookup(&replay, &app, &id).await? {
         return reply(&id, deleting, &value);
     }
 
     // An HTTP disconnect must not cancel a durable change between admission,
     // cache publication and completion of the original receipt.
     tokio::spawn(async move {
-        let _guards = guards;
         let edit = iam
             .prepare_policy_change(&id, change, |revision| {
                 etag.as_ref().is_some_and(|tag| policy_etag(store.id, &id, revision) == *tag)
@@ -235,17 +227,28 @@ async fn mutate(
             Admission::Fresh(permit) => permit,
         };
         let mut changed = false;
-        let committed = confirm_iam_change(
-            edit.commit_tracked(&mut changed).await.map_err(write_error),
-            changed,
-            revoke_express_iam_policy_cluster_wide(Some(&app)),
-        )
-        .await?;
+        let committed = guards
+            .confirm(
+                match guards.site() {
+                    Some(site) => edit.commit_fenced(&mut changed, site).await,
+                    None => edit.commit_tracked(&mut changed).await,
+                }
+                .map_err(write_error),
+                changed,
+                revoke_express_iam_policy_cluster_wide(Some(&app)),
+            )
+            .await?;
         let receipt = match committed {
             Some(revision) => json!({"etag":policy_etag(store.id, &id, revision)}),
             None => json!({}),
         };
-        permit.finish(&receipt).await?;
+        if let Some(revision) = committed {
+            guards
+                .finish(permit, &app, &id, IamCacheRevision::Policy(revision), &receipt)
+                .await?;
+        } else {
+            permit.finish(&receipt).await?;
+        }
         reply(&id, deleting, &receipt)
     })
     .await

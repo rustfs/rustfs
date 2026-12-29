@@ -39,6 +39,8 @@ sudo install -o root -g rustfs -m 0660 deploy/config/rustfs.env /etc/default/rus
 sudoedit /etc/default/rustfs
 ```
 
+For the embedded Console, set both [browser endpoints](../../crates/config/README.md#browser-endpoints-for-the-embedded-console) in `/etc/default/rustfs` and allow the exact Console origin in `RUSTFS_CORS_ALLOWED_ORIGINS` when the data listener has a separate origin. Use HTTPS URLs covered by the server certificate when TLS is enabled.
+
 ## 3. Configure Systemd Service
 
 ```bash

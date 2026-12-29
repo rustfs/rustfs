@@ -1565,7 +1565,7 @@ fn validate_heal_start_options(options: &HealOpts) -> S3Result<()> {
     Ok(())
 }
 
-fn json_response(status: StatusCode, body: Vec<u8>) -> AdminResponse {
+pub(super) fn json_response(status: StatusCode, body: Vec<u8>) -> AdminResponse {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if let Ok(value) = HeaderValue::from_str(&body.len().to_string()) {

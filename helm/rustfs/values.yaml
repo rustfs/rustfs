@@ -143,6 +143,14 @@ config:
     address: null
     console_enable: "true"
     console_address: null
+    # Public URLs used by the embedded Console when S3 and STS are on a separate origin.
+    # The chart cannot infer browser addresses from a Service, Ingress or Gateway.
+    console_s3_endpoint: ""
+    console_sts_endpoint: ""
+    # Comma-separated browser origins. Set the first for data and STS requests.
+    # The embedded Console uses same-origin management requests.
+    cors_allowed_origins: ""
+    console_cors_allowed_origins: ""
     # Temporary compatibility for needed legacy Admin routes on the S3 listener.
     admin_legacy_on_s3: false
     region: "us-east-1"

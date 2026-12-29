@@ -3232,6 +3232,86 @@ impl NotificationSys {
         })
     }
 
+    fn has_admin_v5_peers(&self, endpoints: &EndpointServerPools) -> bool {
+        let expected: Vec<_> = endpoints
+            .peer_grid_host_slots_sorted()
+            .into_iter()
+            .filter_map(|(host, grid_host, is_local)| (!is_local).then_some((host, grid_host)))
+            .collect();
+        !expected.is_empty()
+            && expected.len() == self.peer_clients.len()
+            && expected.iter().map(|(host, _)| host).eq(&self.peer_topology_hosts)
+            && self.peer_clients.iter().zip(expected).all(|(client, (host, grid_host))| {
+                client.as_ref().is_some_and(|client| {
+                    client.topology_member() == host && Some(client.grid_host.as_str()) == grid_host.as_deref()
+                })
+            })
+    }
+
+    /// Confirm the committed revision on every remote member of the pinned topology.
+    /// The caller checks the local projection and holds the deployment mutation fence.
+    ///
+    /// # Errors
+    /// A failed or missing acknowledgement leaves convergence unconfirmed. Never replay the write.
+    pub async fn refresh_iam_cache(
+        &self,
+        endpoints: &EndpointServerPools,
+        deployment: Uuid,
+        topology_fingerprint: &str,
+        name: &str,
+        revision: rustfs_protos::IamCacheRevision,
+    ) -> Result<()> {
+        let nodes = endpoints.get_nodes();
+        if nodes.len() != self.peer_clients.len() + 1
+            || nodes.iter().filter(|node| node.is_local).count() != 1
+            || !self.has_admin_v5_peers(endpoints)
+        {
+            return Err(Error::other("incomplete IAM peer topology"));
+        }
+        let budget = admin_peer_probe_timeout();
+        let results = timeout(
+            budget,
+            stream::iter(0..self.peer_clients.len())
+                .map(|idx| async move {
+                    let peer = self.peer_clients[idx]
+                        .as_ref()
+                        .ok_or_else(|| Error::other("missing IAM peer"))?;
+                    peer.refresh_iam_cache(deployment, topology_fingerprint, name, revision, budget)
+                        .await
+                })
+                .buffer_unordered(LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY)
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .map_err(|_| Error::other("IAM cache acknowledgement deadline exceeded"))?;
+        results.into_iter().collect()
+    }
+
+    /// Attempt every confirmation within one admin deadline. A missing peer,
+    /// timed-out response or rejected proof never counts as convergence.
+    pub async fn confirm_admin_v5_peers<F, Fut>(&self, endpoints: &EndpointServerPools, confirm: F) -> bool
+    where
+        F: Fn(PeerRestClient) -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        let nodes = endpoints.get_nodes();
+        if nodes.len() != self.peer_clients.len() + 1
+            || nodes.iter().filter(|node| node.is_local).count() != 1
+            || !self.has_admin_v5_peers(endpoints)
+        {
+            return false;
+        }
+        timeout(
+            admin_peer_probe_timeout(),
+            stream::iter(self.peer_clients.iter().flatten().cloned())
+                .map(confirm)
+                .buffer_unordered(LARGE_FLEET_CAPABILITY_PROBE_CONCURRENCY)
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .is_ok_and(|results| results.into_iter().all(|confirmed| confirmed))
+    }
+
     /// Read capabilities from every remote member of the pinned store topology.
     /// A missing member, old node or exhausted deadline invalidates the set.
     pub fn admin_v5_peer_capabilities<'a>(
@@ -3239,20 +3319,7 @@ impl NotificationSys {
         endpoints: &'a EndpointServerPools,
     ) -> BoxFuture<'a, Option<Vec<rustfs_protos::proto_gen::node_service::AdminV5PeerCapabilities>>> {
         Box::pin(async move {
-            let expected: Vec<_> = endpoints
-                .peer_grid_host_slots_sorted()
-                .into_iter()
-                .filter_map(|(host, grid_host, is_local)| (!is_local).then_some((host, grid_host)))
-                .collect();
-            if expected.is_empty()
-                || expected.iter().map(|(host, _)| host).ne(&self.peer_topology_hosts)
-                || expected.len() != self.peer_clients.len()
-                || !self.peer_clients.iter().zip(expected).all(|(client, (host, grid_host))| {
-                    client.as_ref().is_some_and(|client| {
-                        client.topology_member() == host && Some(client.grid_host.as_str()) == grid_host.as_deref()
-                    })
-                })
-            {
+            if !self.has_admin_v5_peers(endpoints) {
                 return None;
             }
 
@@ -7040,6 +7107,57 @@ mod tests {
         assert!(msg.contains("2 failure(s)"));
         assert!(msg.contains("peer-1 failed"));
         assert!(msg.contains("local save failed"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kms_reload_confirmations_require_all_members_of_the_pinned_fleet() {
+        use crate::layout::{endpoint::Endpoint, endpoints::PoolEndpoints};
+        let members = (0..3)
+            .map(|idx| {
+                let url = format!("http://peer-{idx}:9000/data");
+                let mut endpoint = Endpoint::try_from(url.as_str()).expect("endpoint");
+                endpoint.is_local = idx == 0;
+                endpoint.pool_idx = 0;
+                endpoint.set_idx = 0;
+                endpoint.disk_idx = idx;
+                endpoint
+            })
+            .collect::<Vec<_>>();
+        let endpoints = EndpointServerPools::from(vec![PoolEndpoints {
+            legacy: false,
+            set_count: 1,
+            drives_per_set: members.len(),
+            endpoints: members.into(),
+            cmd_line: String::new(),
+            platform: String::new(),
+        }]);
+        let (peer_clients, all_peer_clients, peer_topology_hosts) =
+            PeerRestClient::build_clients_from_slots(endpoints.peer_grid_host_slots_sorted());
+        let mut notification = NotificationSys {
+            peer_clients,
+            all_peer_clients,
+            peer_topology_hosts,
+            peer_admin_caches: Vec::new(),
+            tier_config_reload_workers: Default::default(),
+        };
+        assert!(notification.confirm_admin_v5_peers(&endpoints, |_| async { true }).await);
+        let calls = AtomicUsize::new(0);
+        assert!(
+            !notification
+                .confirm_admin_v5_peers(&endpoints, |peer| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    async move { peer.topology_member() != "peer-1:9000" }
+                })
+                .await
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(
+            !notification
+                .confirm_admin_v5_peers(&endpoints, |_| std::future::pending())
+                .await
+        );
+        notification.peer_clients[0] = None;
+        assert!(!notification.confirm_admin_v5_peers(&endpoints, |_| async { true }).await);
     }
 
     #[test]

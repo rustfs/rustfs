@@ -8,7 +8,7 @@ mod access;
 mod credentials;
 mod mutations;
 mod reset_mfa;
-use super::admin_v5::can_write_local_settings;
+use super::admin_v5::{can_write_local_settings, single_node_deployment, supports_revisioned_writes};
 pub(super) use access::SetUserAccessV5Handler;
 pub(super) use credentials::UserCredentialV5Handler;
 pub(super) use mutations::UserMutationV5Handler;
@@ -255,7 +255,7 @@ impl Operation for GetUserV5Handler {
         directory.require(AdminAction::GetUserAdminAction, Some(&id)).await?;
         let iam = directory.context()?.iam().handle();
         let store = directory.context()?.object_store();
-        let deployment = can_write_local_settings(&store).then_some(store.id);
+        let deployment = supports_revisioned_writes(&store).then_some(store.id);
         if view == UserView::Access {
             let snapshot = policy_preview_v5::user_snapshot(&directory, &id)?;
             let user = User::basic(id.clone(), snapshot.info.status.clone())
@@ -322,7 +322,11 @@ impl Operation for GetUserV5Handler {
         .await;
         if let (Some(deployment), Some(groups), Some(direct)) = (deployment, group_names.as_deref(), policies.as_deref())
             && !directory.disabled("SetUserAccess")
-            && let Ok(record) = iam.user_access_record(&id).await
+            && let Ok(record) = (if single_node_deployment(&store) {
+                iam.user_access_record(&id).await
+            } else {
+                iam.distributed_user_access_record(&id).await
+            })
         {
             user.access_etag = access::matching_revision(deployment, &user, groups, direct, &record);
         }

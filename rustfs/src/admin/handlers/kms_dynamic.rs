@@ -49,6 +49,7 @@ use tracing::{Instrument, error, info, warn};
 const KMS_CONFIG_PATH: &str = "config/kms_config.json";
 
 pub(super) mod default_key;
+pub(crate) mod reload_v5;
 const STATIC_KMS_LOCAL_CONFIG_REQUIRED: &str =
     "Static KMS must be configured through RUSTFS_KMS_STATIC_SECRET_KEY or RUSTFS_KMS_STATIC_SECRET_KEY_FILE";
 const LOG_COMPONENT_ADMIN: &str = "admin";
@@ -326,6 +327,16 @@ fn normalize_configure_request_secrets(
     }
 
     validate_vault_local_file_access(&request.to_kms_config(), existing_config, true)
+}
+
+/// Apply exactly the same credential inheritance and path restrictions as the
+/// existing dynamic service. Never forward provider errors to the caller.
+pub(super) fn prepare_configuration(mut request: ConfigureKmsRequest, existing: Option<&KmsConfig>) -> S3Result<KmsConfig> {
+    normalize_configure_request_secrets(&mut request, existing).map_err(|_| s3_error!(InvalidArgument))?;
+    ensure_kms_request_persistable(&request).map_err(|_| s3_error!(PreconditionFailed))?;
+    let config = request.to_kms_config();
+    config.validate().map_err(|_| s3_error!(InvalidArgument))?;
+    Ok(config)
 }
 
 fn ensure_kms_config_persistable(config: &KmsConfig) -> Result<(), String> {

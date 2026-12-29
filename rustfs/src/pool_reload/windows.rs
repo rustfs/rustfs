@@ -177,7 +177,7 @@ async fn save_inner(
     let state = state.clone();
     with_config_object_write_lock(store.clone(), POOL_MAINTENANCE_CONFIG_FILE.into(), move |guard| async move {
         let current = read_window_data(store.clone(), true).await.map_err(|_| unavailable())?;
-        let (epoch, revision, mut history, was_active) = if let Some((bytes, generation)) = current {
+        let (epoch, revision, mut history, was_active, was_pending) = if let Some((bytes, generation)) = current {
             // A native abort can release an old window that lacks modern
             // projection fields. A v5 change requires a complete snapshot.
             let previous = if condition.is_some() {
@@ -188,9 +188,15 @@ async fn save_inner(
                 )
             };
             let history = History::read(&bytes, generation, previous.epoch, OffsetDateTime::now_utc().unix_timestamp())?;
-            (previous.epoch, Some(generation), history, previous.active)
+            (
+                previous.epoch,
+                Some(generation),
+                history,
+                previous.active,
+                previous.pending_commit.is_some(),
+            )
         } else {
-            (0, None, History::default(), false)
+            (0, None, History::default(), false, false)
         };
         if expected_epoch.is_some_and(|expected| expected != epoch) || state.epoch <= epoch {
             return Err(stale());
@@ -214,6 +220,28 @@ async fn save_inner(
                 return Err(PoolReloadError::Conflict(
                     "rebalance is active or awaiting terminal acknowledgement".into(),
                 ));
+            }
+        }
+        // The peer that initiated a drain may not have refreshed this node.
+        // Exclude a new window or cutover under the same window writer that
+        // serializes with activation. Existing pending intents must still converge.
+        if !store.single_pool() && ((state.active && !was_active) || (state.pending_commit.is_some() && !was_pending)) {
+            let snapshot = store.admin_pool_meta_read_snapshot().await.map_err(|_| unavailable())?;
+            if snapshot.pools.len() != store.pools.len()
+                || snapshot
+                    .pools
+                    .iter()
+                    .enumerate()
+                    .any(|(idx, row)| row.id != idx || row.cmd_line != store.pools[idx].endpoints.cmd_line)
+            {
+                return Err(stale());
+            }
+            if snapshot.pools.iter().any(|row| {
+                row.decommission
+                    .as_ref()
+                    .is_some_and(|info| info.has_decommission_state() && !info.complete && !info.failed && !info.canceled)
+            }) {
+                return Err(PoolReloadError::Conflict("decommission is active or queued".into()));
             }
         }
         if let Some(check) = &condition {
@@ -253,162 +281,4 @@ async fn save_inner(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[serial_test::serial]
-    fn pool_window_rechecks_the_persisted_rebalance_even_when_the_local_runtime_is_cold() {
-        use crate::storage_api::pool_reload::{RebalanceInfo, RebalanceStats, test_store_with_persisted_rebalance_meta};
-        crate::app::gating_test_env::run_large_stack_test("pool-window-rebalance-cold", || async {
-            let run = RebalanceMeta {
-                id: Uuid::new_v4().to_string(),
-                pool_stats: vec![RebalanceStats {
-                    participating: true,
-                    info: RebalanceInfo {
-                        status: RebalStatus::Started,
-                        start_time: Some(OffsetDateTime::now_utc()),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }],
-                ..Default::default()
-            };
-            let (_dirs, store) = test_store_with_persisted_rebalance_meta(run).await;
-            *store.rebalance_meta.write().await = None;
-            let state = PoolMaintenanceState {
-                epoch: 1,
-                active: true,
-                mode: Some(TopologyReloadMode::Expand),
-                config_locked: true,
-                ..Default::default()
-            };
-            assert!(matches!(save(&store, &state, Some(0), None).await, Err(PoolReloadError::Conflict(_))));
-            assert!(read_maintenance_snapshot(store).await.unwrap().is_none());
-        });
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn rebalance_rechecks_the_durable_window_under_a_shared_lease() {
-        crate::app::gating_test_env::run_large_stack_test("pool-window-rebalance-admission", || async {
-            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
-            let guard = lock_maintenance_for_rebalance(store.clone()).await.unwrap();
-            assert!(!guard.is_lock_lost());
-            drop(guard);
-            let state = PoolMaintenanceState {
-                epoch: 1,
-                active: true,
-                mode: Some(TopologyReloadMode::Expand),
-                config_locked: true,
-                ..Default::default()
-            };
-            save(&store, &state, Some(0), None).await.unwrap();
-            assert!(matches!(
-                lock_maintenance_for_rebalance(store.clone()).await,
-                Err(StorageError::PreconditionFailed)
-            ));
-            let closed = PoolMaintenanceState {
-                epoch: 2,
-                ..Default::default()
-            };
-            save(&store, &closed, Some(1), None).await.unwrap();
-            let guard = lock_maintenance_for_rebalance(store).await.unwrap();
-            assert!(!guard.is_lock_lost());
-        });
-    }
-
-    fn request() -> WindowRequest {
-        WindowRequest {
-            caller: [1; 32],
-            id: Uuid::new_v4(),
-            digest: [2; 32],
-        }
-    }
-
-    #[test]
-    fn pool_window_history_preserves_native_shape_and_binds_replays_to_the_committed_generation() {
-        let state = PoolMaintenanceState {
-            active: true,
-            epoch: 1,
-            mode: Some(TopologyReloadMode::Expand),
-            config_locked: true,
-            entered_by: Some("safe***user".into()),
-            ..Default::default()
-        };
-        let mut history = History::default();
-        let old = serde_json::to_vec(&state).unwrap();
-        assert_eq!(
-            serde_json::to_vec(&Document {
-                state: &state,
-                history: &history
-            })
-            .unwrap(),
-            old
-        );
-        let key = request();
-        history.append(&state, key, vec!["pools/original".into()]).unwrap();
-        let bytes = serde_json::to_vec(&Document {
-            state: &state,
-            history: &history,
-        })
-        .unwrap();
-        let legacy = decode_maintenance_snapshot(&bytes).unwrap();
-        assert_eq!(serde_json::to_vec(&legacy).unwrap(), old);
-        let generation = Uuid::new_v4();
-        let now = history.receipts[0].created;
-        assert!(History::read(&bytes, generation, 2, now).is_err());
-        let history = History::read(&bytes, generation, 1, now).unwrap();
-        assert_eq!(history.find(key).unwrap().unwrap().generation, Some(generation));
-        assert!(history.find(WindowRequest { caller: [3; 32], ..key }).unwrap().is_none());
-        assert!(history.find(WindowRequest { digest: [3; 32], ..key }).is_err());
-        let expired = History::read(&bytes, generation, 1, now + RETENTION_SECONDS).unwrap();
-        assert!(expired.find(key).unwrap().is_none());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn pool_window_competing_writers_cannot_replace_the_winner_or_reopen_it_after_native_exit() {
-        crate::app::gating_test_env::run_large_stack_test("pool-window-race", || async {
-            let (_dir, _paths, store) = crate::app::gating_test_env::isolated_multi_pool_ecstore().await;
-            let state = PoolMaintenanceState {
-                epoch: 1,
-                active: true,
-                mode: Some(TopologyReloadMode::Expand),
-                config_locked: true,
-                ..Default::default()
-            };
-            let condition = |request| WindowCondition {
-                store: store.clone(),
-                topology: store.topology_generation(),
-                revision: None,
-                request: Some(request),
-                pools: vec!["pools/first".into()],
-            };
-            let first = request();
-            let other = request();
-            let (a, b) = tokio::join!(
-                save(&store, &state, Some(0), Some(condition(first))),
-                save(&store, &state, Some(0), Some(condition(other)))
-            );
-            assert_ne!(a.is_ok(), b.is_ok());
-            let (key, loser, winner) = if a.is_ok() { (first, other, a) } else { (other, first, b) };
-            let record = winner.unwrap().unwrap().record;
-            assert_ne!(record.1, Uuid::nil());
-            assert!(replay_window(store.clone(), loser).await.unwrap().is_none());
-            let closed = PoolMaintenanceState {
-                epoch: 2,
-                ..Default::default()
-            };
-            let mut stale = condition(other);
-            stale.revision = Some(Uuid::new_v4());
-            assert!(save(&store, &closed, Some(1), Some(stale)).await.is_err());
-            save(&store, &closed, Some(1), None).await.unwrap();
-            assert!(save(&store, &state, Some(0), Some(condition(key))).await.is_err());
-            let previous = replay_window(store.clone(), key).await.unwrap().unwrap();
-            assert_eq!(previous.record.1, record.1);
-            assert!(previous.record.0.active);
-            assert!(!read_maintenance_snapshot(store).await.unwrap().unwrap().0.active);
-        });
-    }
-}
+mod tests;

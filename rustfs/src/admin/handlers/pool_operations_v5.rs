@@ -38,6 +38,13 @@ pub(super) async fn maintenance(req: &AdminRequest, app: &AppContext, names: &[S
         .map_err(|_| s3_error!(ServiceUnavailable))?
         .map_err(|_| s3_error!(ServiceUnavailable))?;
     let mut view = maintenance_view(store.id, names, record.as_ref().map(|snap| &snap.window));
+    if let Some(volumes) = req
+        .envelope()
+        .server_context()
+        .and_then(|slot| crate::pool_reload::active_volume_expressions(slot, &store))
+    {
+        view["activeVolumes"] = json!(volumes);
+    }
     if let Some(receipt) = record.and_then(|snap| snap.receipts.into_iter().find(|row| row.pending.is_some())) {
         // A pending cutover is resumed by its own protocol, even across a mixed-version handoff.
         view["controlProtocol"] = json!("V5");

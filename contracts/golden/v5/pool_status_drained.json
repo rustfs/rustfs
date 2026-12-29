@@ -6,7 +6,11 @@
       "pools/7518896b7618d9f039e9e2592f1196d5289f8dc53815b4a2ee7b7b083e7c3b78"
     ],
     "progress": {
+      "bytesDecommissionedFailed": "0",
       "completed": "549755813888",
+      "objectsDecommissioned": "0",
+      "objectsDecommissionedFailed": "0",
+      "startTime": "2026-01-15T10:00:00Z",
       "state": "COMPLETE",
       "updateTime": "2026-01-15T12:00:00Z"
     }

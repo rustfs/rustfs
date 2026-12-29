@@ -158,7 +158,7 @@ async fn upload_part_contract(server: super::super::RustFSServer, gateway: bool)
                 "You did not provide the number of bytes specified by the Content-Length HTTP header.",
             ),
             "missing-trailer" if gateway => (400, "InvalidRequest", "The checksum trailer does not match x-amz-trailer."),
-            "wrong-width" if gateway => (400, "InvalidDigest", "The checksum value is not valid for the named algorithm"),
+            "wrong-width" if gateway => (400, "BadDigest", "The checksum value is not valid for the named algorithm"),
             "bad-checksum" | "bad-trailer" | "missing-trailer" | "bad-replacement" => {
                 (400, "BadDigest", "The CRC32 you specified did not match the calculated checksum.")
             }
