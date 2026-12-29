@@ -80,7 +80,7 @@ impl Target {
     }
 }
 
-fn generation(value: &str) -> S3Result<u64> {
+pub(super) fn generation(value: &str) -> S3Result<u64> {
     value
         .parse::<u64>()
         .ok()

@@ -556,6 +556,22 @@ fn merge_static_tier_credentials(
     validate_static_tier_credentials(access_key, secret_key)
 }
 
+/// Redacted configurations and their revisions from one durable read.
+pub struct TierDirectorySnapshot {
+    pub configs: Vec<TierConfig>,
+    pub revision: Option<[u8; 32]>,
+    pub credential_etags: BTreeMap<String, String>,
+}
+
+// The full configuration must stay inside ecstore. The public revision must
+// not permit testing guesses about low-entropy credentials offline.
+fn tier_credential_etag(tier: &TierConfig, deployment: uuid::Uuid, key: &[u8]) -> io::Result<String> {
+    let scope = ("rustfs.admin.v5.tier-credentials.v1", deployment, &tier.name, tier);
+    let bytes = serde_json::to_vec(&scope).map_err(io::Error::other)?;
+    let revision = rustfs_utils::crypto::hmac_sha256(key, bytes);
+    Ok(format!("\"{}\"", faster_hex::hex_string(&revision)))
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct TierConfigMgr {
     #[serde(skip)]
@@ -6717,6 +6733,16 @@ impl TierConfigMgr {
             .filter(|recovered| {
                 recovered.intent.state == TierMutationIntentState::Committed
                     && published_digest == Some(recovered.intent.candidate_digest)
+                    // An edit can retain the old digest. While the coordinator
+                    // drains this exact mutation, matching bytes do not prove
+                    // publication or peer acknowledgement.
+                    && !recovered.intent.affected_targets.iter().any(|target| {
+                        let id = &recovered.intent.mutation_id;
+                        let tier = &target.tier_name;
+                        runtime.draining.contains_key(tier)
+                            && (runtime.prepared_mutation_blocks.get(tier) == Some(id)
+                                || runtime.committed_mutation_blocks.get(tier).is_some_and(|ids| ids.contains(id)))
+                    })
             })
             .map(|recovered| recovered.intent.mutation_id)
             .collect::<HashSet<_>>();
@@ -7103,6 +7129,25 @@ impl TierConfigMgr {
         }
     }
 
+    /// Per-tier drift tokens are independent of unrelated tier edits. They
+    /// cannot replace the full configuration revision for conditional writes.
+    pub async fn directory_snapshot(api: Arc<ECStore>, key: Option<&str>) -> io::Result<TierDirectorySnapshot> {
+        let deployment = api.id;
+        let loaded = load_tier_config_for_recovery(api).await?;
+        let mut credential_etags = BTreeMap::new();
+        if let Some(key) = key.filter(|key| !key.is_empty()) {
+            for tier in loaded.config.tiers.values() {
+                let etag = tier_credential_etag(tier, deployment, key.as_bytes())?;
+                credential_etags.insert(tier.name.clone(), etag);
+            }
+        }
+        Ok(TierDirectorySnapshot {
+            configs: loaded.config.list_tiers(),
+            revision: loaded.revision,
+            credential_etags,
+        })
+    }
+
     /// Return the redacted rows and revision from a single durable read.
     /// Pre-revision configurations remain readable but cannot authorize a write.
     pub async fn list_with_revision(api: Arc<ECStore>) -> io::Result<(Vec<TierConfig>, Option<[u8; 32]>)> {
@@ -7113,7 +7158,16 @@ impl TierConfigMgr {
     /// Exercise the same name, destination and credential checks as an add,
     /// without publishing the candidate or claiming a mutation.
     pub async fn validate_add(api: Arc<ECStore>, config: TierConfig) -> std::result::Result<TierConfig, TierConfigUpdateError> {
-        let mutation = TierCandidateMutation::add(config, false).map_err(TierConfigUpdateError::Mutation)?;
+        Self::validate_add_with_force(api, config, false).await
+    }
+
+    /// Validate exactly the same remote-prefix policy used by add_and_save.
+    pub async fn validate_add_with_force(
+        api: Arc<ECStore>,
+        config: TierConfig,
+        force: bool,
+    ) -> std::result::Result<TierConfig, TierConfigUpdateError> {
+        let mutation = TierCandidateMutation::add(config, force).map_err(TierConfigUpdateError::Mutation)?;
         let (current, version) = load_tier_config_for_update(api).await.map_err(TierConfigUpdateError::Load)?;
         let prepared = Self::prevalidate_candidate_owned(current, version, mutation).await?;
         prepared

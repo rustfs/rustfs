@@ -2124,6 +2124,9 @@ fn assemble_s3_stack(
     if assembly.console_origin && config.admin_legacy_on_s3.is_some() {
         server_ctx.admin_v5_peer_capabilities.get_or_init(|| {
             let methods = admin::handlers::admin_v5::cluster_methods(router.admin_v5_disabled_methods());
+            if methods.contains(&"ReloadKms") {
+                admin::handlers::kms_dynamic::reload_v5::install(&server_ctx);
+            }
             admin::handlers::admin_v5::peer_capabilities(&methods)
         });
     }

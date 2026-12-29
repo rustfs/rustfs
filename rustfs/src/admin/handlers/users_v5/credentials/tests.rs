@@ -79,6 +79,20 @@ async fn user_credentials_reject_query_secrets_malformed_initial_access_and_mixe
             .await
             .is_err()
     );
+    let id = Uuid::new_v4().to_string();
+    let retry = json!({"etag":etag,"newSecretKey":"fixture-1","requestId":id}).to_string();
+    let parsed = read_limited_json_body::<ResetBody>(&mut request(reset, &retry), MAX_BYTES)
+        .await
+        .unwrap();
+    assert_eq!(parsed.request_id, Some(id));
+    for rejected in [Value::Null, json!(Uuid::nil()), json!("00000000-0000-4000-A000-000000000000")] {
+        let invalid = json!({"etag":etag,"newSecretKey":"fixture-1","requestId":rejected}).to_string();
+        assert!(
+            read_limited_json_body::<ResetBody>(&mut request(reset, &invalid), MAX_BYTES)
+                .await
+                .is_err()
+        );
+    }
     for field in ["requestId", "status", "groups", "policies", "secretKey"] {
         let body = json!({"etag":etag,"newSecretKey":"fixture-1",(field):"forbidden"}).to_string();
         assert!(

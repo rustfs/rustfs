@@ -233,6 +233,11 @@ pub trait LockClient: Send + Sync + std::fmt::Debug {
     /// Close client
     async fn close(&self) -> Result<()>;
 
+    /// Approximate outstanding cleanups on a busy peer. Used only to schedule a redundant vote.
+    fn busy_release_count(&self) -> Option<usize> {
+        None
+    }
+
     /// Check if client is online
     async fn is_online(&self) -> bool;
 

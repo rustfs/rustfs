@@ -95,8 +95,10 @@ pub(super) async fn authorize(
             | ops::get_v5_config_schemas_by_schema::NAME
             | ops::get_v5_config_sections_by_section::NAME
             | ops::get_v5_configuration::NAME
+            | ops::get_v5_configuration_directives::NAME
             | ops::get_v5_data_usage::NAME
             | ops::get_v5_decommissions::NAME
+            | ops::get_v5_delete_residue_inspection::NAME
             | ops::get_v5_delete_residues::NAME
             | ops::get_v5_delete_residues_by_residue::NAME
             | ops::get_v5_expiry_status::NAME
@@ -117,6 +119,7 @@ pub(super) async fn authorize(
             | ops::get_v5_kms_config::NAME
             | ops::get_v5_kms_keys::NAME
             | ops::get_v5_kms_keys_by_key::NAME
+            | ops::get_v5_kms_local_backup_status::NAME
             | ops::get_v5_kms_rekey_status::NAME
             | ops::get_v5_kms_status::NAME
             | ops::get_v5_legacy_replica_metadata::NAME
@@ -129,6 +132,7 @@ pub(super) async fn authorize(
             | ops::get_v5_notification_targets::NAME
             | ops::get_v5_notification_targets_by_target_subscriptions::NAME
             | ops::get_v5_object_data_cache::NAME
+            | ops::get_v5_oidc_runtime::NAME
             | ops::get_v5_operations::NAME
             | ops::get_v5_operations_by_operation::NAME
             | ops::get_v5_operations_by_operation_results::NAME
@@ -154,9 +158,12 @@ pub(super) async fn authorize(
             | ops::get_v5_replication_metrics::NAME
             | ops::get_v5_runtime_capabilities::NAME
             | ops::get_v5_scanner::NAME
+            | ops::get_v5_scanner_config::NAME
+            | ops::get_v5_scanner_progress::NAME
             | ops::get_v5_service_accounts::NAME
             | ops::get_v5_service_accounts_by_service_account::NAME
             | ops::get_v5_site_replication::NAME
+            | ops::get_v5_site_replication_admin_endpoint::NAME
             | ops::get_v5_site_replication_metadata::NAME
             | ops::get_v5_site_replication_removal_capabilities::NAME
             | ops::get_v5_site_replication_repair_status::NAME
@@ -225,6 +232,7 @@ pub(super) async fn authorize(
             | ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_cancel::NAME
             | ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_pause::NAME
             | ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_resume::NAME
+            | ops::post_v5_buckets_by_bucket_integrity_jobs_create_from_manifest::NAME
             | ops::post_v5_buckets_by_bucket_kv_entries_verify_read::NAME
             | ops::post_v5_buckets_by_bucket_lifecycle_remove_rule::NAME
             | ops::post_v5_buckets_by_bucket_lifecycle_save_rule::NAME
@@ -274,6 +282,7 @@ pub(super) async fn authorize(
             | ops::post_v5_inspection_archives::NAME
             | ops::post_v5_kms_backups::NAME
             | ops::post_v5_kms_clear_cache::NAME
+            | ops::post_v5_kms_configure::NAME
             | ops::post_v5_kms_keys::NAME
             | ops::post_v5_kms_keys_by_key_add_tags::NAME
             | ops::post_v5_kms_keys_by_key_cancel_deletion::NAME
@@ -284,6 +293,11 @@ pub(super) async fn authorize(
             | ops::post_v5_kms_keys_by_key_remove_tags::NAME
             | ops::post_v5_kms_keys_by_key_rotate::NAME
             | ops::post_v5_kms_keys_by_key_schedule_deletion::NAME
+            | ops::post_v5_kms_local_backups::NAME
+            | ops::post_v5_kms_local_restores::NAME
+            | ops::post_v5_kms_local_restores_abort::NAME
+            | ops::post_v5_kms_local_restores_validate::NAME
+            | ops::post_v5_kms_reconfigure::NAME
             | ops::post_v5_kms_rekey::NAME
             | ops::post_v5_kms_reload::NAME
             | ops::post_v5_kms_restores::NAME
@@ -365,6 +379,9 @@ pub(super) async fn authorize(
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys::NAME
             | ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::NAME
             | ops::put_media_v5_uploads_by_upload::NAME
+            | ops::put_v5_configuration_directives::NAME
+            | ops::put_v5_scanner_config::NAME
+            | ops::put_v5_site_replication_admin_endpoint::NAME
     ) {
         // The edge pins the operation and target. The serving instance checks
         // the caller's permissions for the selected scope.
@@ -613,8 +630,14 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::get_v5_config_sections_by_section::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
         }
         ops::get_v5_configuration::NAME => Some((ops::get_v5_configuration::AUTH, Some(AdminAction::ConfigUpdateAdminAction))),
+        ops::get_v5_configuration_directives::NAME => {
+            Some((ops::get_v5_configuration_directives::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
+        }
         ops::get_v5_data_usage::NAME => Some((ops::get_v5_data_usage::AUTH, None)),
         ops::get_v5_decommissions::NAME => Some((ops::get_v5_decommissions::AUTH, None)),
+        ops::get_v5_delete_residue_inspection::NAME => {
+            Some((ops::get_v5_delete_residue_inspection::AUTH, Some(AdminAction::HealAdminAction)))
+        }
         ops::get_v5_delete_residues::NAME => Some((ops::get_v5_delete_residues::AUTH, Some(AdminAction::HealAdminAction))),
         ops::get_v5_delete_residues_by_residue::NAME => {
             Some((ops::get_v5_delete_residues_by_residue::AUTH, Some(AdminAction::HealAdminAction)))
@@ -649,6 +672,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_kms_config::NAME => Some((ops::get_v5_kms_config::AUTH, None)),
         ops::get_v5_kms_keys::NAME => Some((ops::get_v5_kms_keys::AUTH, None)),
         ops::get_v5_kms_keys_by_key::NAME => Some((ops::get_v5_kms_keys_by_key::AUTH, None)),
+        ops::get_v5_kms_local_backup_status::NAME => Some((ops::get_v5_kms_local_backup_status::AUTH, None)),
         ops::get_v5_kms_rekey_status::NAME => Some((ops::get_v5_kms_rekey_status::AUTH, None)),
         ops::get_v5_kms_status::NAME => Some((ops::get_v5_kms_status::AUTH, None)),
         ops::get_v5_legacy_replica_metadata::NAME => {
@@ -675,6 +699,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_object_data_cache::NAME => {
             Some((ops::get_v5_object_data_cache::AUTH, Some(AdminAction::ServerInfoAdminAction)))
         }
+        ops::get_v5_oidc_runtime::NAME => Some((ops::get_v5_oidc_runtime::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_operations::NAME => Some((ops::get_v5_operations::AUTH, None)),
         ops::get_v5_operations_by_operation::NAME => Some((ops::get_v5_operations_by_operation::AUTH, None)),
         ops::get_v5_operations_by_operation_results::NAME => Some((ops::get_v5_operations_by_operation_results::AUTH, None)),
@@ -728,6 +753,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             Some((ops::get_v5_runtime_capabilities::AUTH, Some(AdminAction::ServerInfoAdminAction)))
         }
         ops::get_v5_scanner::NAME => Some((ops::get_v5_scanner::AUTH, Some(AdminAction::ServerInfoAdminAction))),
+        ops::get_v5_scanner_config::NAME => Some((ops::get_v5_scanner_config::AUTH, Some(AdminAction::ServerInfoAdminAction))),
+        ops::get_v5_scanner_progress::NAME => {
+            Some((ops::get_v5_scanner_progress::AUTH, Some(AdminAction::ServerInfoAdminAction)))
+        }
         ops::get_v5_service_accounts::NAME => {
             Some((ops::get_v5_service_accounts::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
         }
@@ -738,6 +767,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_site_replication::NAME => {
             Some((ops::get_v5_site_replication::AUTH, Some(AdminAction::SiteReplicationInfoAction)))
         }
+        ops::get_v5_site_replication_admin_endpoint::NAME => Some((
+            ops::get_v5_site_replication_admin_endpoint::AUTH,
+            Some(AdminAction::SiteReplicationAddAction),
+        )),
         ops::get_v5_site_replication_metadata::NAME => {
             Some((ops::get_v5_site_replication_metadata::AUTH, Some(AdminAction::SiteReplicationInfoAction)))
         }
@@ -927,6 +960,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         }
         ops::post_v5_kms_backups::NAME => Some((ops::post_v5_kms_backups::AUTH, None)),
         ops::post_v5_kms_clear_cache::NAME => Some((ops::post_v5_kms_clear_cache::AUTH, None)),
+        ops::post_v5_kms_configure::NAME => Some((ops::post_v5_kms_configure::AUTH, None)),
         ops::post_v5_kms_keys::NAME => Some((ops::post_v5_kms_keys::AUTH, None)),
         ops::post_v5_kms_keys_by_key_add_tags::NAME => Some((ops::post_v5_kms_keys_by_key_add_tags::AUTH, None)),
         ops::post_v5_kms_keys_by_key_cancel_deletion::NAME => Some((ops::post_v5_kms_keys_by_key_cancel_deletion::AUTH, None)),
@@ -941,6 +975,11 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_kms_keys_by_key_schedule_deletion::NAME => {
             Some((ops::post_v5_kms_keys_by_key_schedule_deletion::AUTH, None))
         }
+        ops::post_v5_kms_local_backups::NAME => Some((ops::post_v5_kms_local_backups::AUTH, None)),
+        ops::post_v5_kms_local_restores::NAME => Some((ops::post_v5_kms_local_restores::AUTH, None)),
+        ops::post_v5_kms_local_restores_abort::NAME => Some((ops::post_v5_kms_local_restores_abort::AUTH, None)),
+        ops::post_v5_kms_local_restores_validate::NAME => Some((ops::post_v5_kms_local_restores_validate::AUTH, None)),
+        ops::post_v5_kms_reconfigure::NAME => Some((ops::post_v5_kms_reconfigure::AUTH, None)),
         ops::post_v5_kms_rekey::NAME => Some((ops::post_v5_kms_rekey::AUTH, None)),
         ops::post_v5_kms_reload::NAME => Some((ops::post_v5_kms_reload::AUTH, None)),
         ops::post_v5_kms_restores::NAME => Some((ops::post_v5_kms_restores::AUTH, None)),
@@ -1157,6 +1196,14 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
             None,
         )),
         ops::put_media_v5_uploads_by_upload::NAME => Some((ops::put_media_v5_uploads_by_upload::AUTH, None)),
+        ops::put_v5_configuration_directives::NAME => {
+            Some((ops::put_v5_configuration_directives::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
+        }
+        ops::put_v5_scanner_config::NAME => Some((ops::put_v5_scanner_config::AUTH, Some(AdminAction::ConfigUpdateAdminAction))),
+        ops::put_v5_site_replication_admin_endpoint::NAME => Some((
+            ops::put_v5_site_replication_admin_endpoint::AUTH,
+            Some(AdminAction::SiteReplicationAddAction),
+        )),
         _ => None,
     };
     if let Some((auth, required)) = v5_service {
@@ -1230,6 +1277,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         }
         ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_resume::NAME => {
             Some(ops::post_v5_buckets_by_bucket_integrity_jobs_by_job_resume::AUTH)
+        }
+        ops::post_v5_buckets_by_bucket_integrity_jobs_create_from_manifest::NAME => {
+            Some(ops::post_v5_buckets_by_bucket_integrity_jobs_create_from_manifest::AUTH)
         }
         ops::post_v5_buckets_by_bucket_kv_entries_verify_read::NAME => {
             Some(ops::post_v5_buckets_by_bucket_kv_entries_verify_read::AUTH)
@@ -1462,6 +1512,7 @@ mod tests {
             (runtime::NAME, runtime::AUTH),
             (release::NAME, release::AUTH),
             (ops::get_v5_module_switches::NAME, ops::get_v5_module_switches::AUTH),
+            (ops::get_v5_oidc_runtime::NAME, ops::get_v5_oidc_runtime::AUTH),
             (ops::get_v5_identity_providers::NAME, ops::get_v5_identity_providers::AUTH),
             (
                 ops::get_v5_identity_providers_by_provider::NAME,
@@ -1789,6 +1840,10 @@ mod tests {
                 ops::get_v5_buckets_by_bucket_integrity_jobs_by_job::AUTH,
             ),
             (
+                ops::post_v5_buckets_by_bucket_integrity_jobs_create_from_manifest::NAME,
+                ops::post_v5_buckets_by_bucket_integrity_jobs_create_from_manifest::AUTH,
+            ),
+            (
                 ops::post_v5_buckets_by_bucket_integrity_jobs::NAME,
                 ops::post_v5_buckets_by_bucket_integrity_jobs::AUTH,
             ),
@@ -2018,6 +2073,36 @@ mod tests {
         for (name, auth, action, permission_expected) in [
             (config::NAME, config::AUTH, "kms:Configure", Permission::SectionRead),
             (
+                ops::get_v5_kms_local_backup_status::NAME,
+                ops::get_v5_kms_local_backup_status::AUTH,
+                "kms:Backup",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_kms_local_backups::NAME,
+                ops::post_v5_kms_local_backups::AUTH,
+                "kms:Backup",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_kms_local_restores::NAME,
+                ops::post_v5_kms_local_restores::AUTH,
+                "kms:Restore",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_kms_local_restores_abort::NAME,
+                ops::post_v5_kms_local_restores_abort::AUTH,
+                "kms:Restore",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_kms_local_restores_validate::NAME,
+                ops::post_v5_kms_local_restores_validate::AUTH,
+                "kms:Restore",
+                Permission::SectionRead,
+            ),
+            (
                 ops::post_v5_kms_backups::NAME,
                 ops::post_v5_kms_backups::AUTH,
                 "kms:Backup",
@@ -2063,6 +2148,18 @@ mod tests {
                 ops::delete_v5_service_accounts_by_service_account::NAME,
                 ops::delete_v5_service_accounts_by_service_account::AUTH,
                 "admin:RemoveServiceAccount",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_kms_configure::NAME,
+                ops::post_v5_kms_configure::AUTH,
+                "kms:Configure",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_kms_reconfigure::NAME,
+                ops::post_v5_kms_reconfigure::AUTH,
+                "kms:Configure",
                 Permission::SectionRead,
             ),
             (
@@ -2225,6 +2322,9 @@ mod tests {
         assert_eq!(recovery::AUTH.actions(), &["admin:Heal"]);
         assert_eq!(tls::AUTH.actions(), &["admin:Profiling"]);
         assert_eq!(scanner::AUTH.actions(), &["admin:ServerInfo"]);
+        assert_eq!(ops::get_v5_scanner_config::AUTH.actions(), &["admin:ServerInfo"]);
+        assert_eq!(ops::get_v5_scanner_progress::AUTH.actions(), &["admin:ServerInfo"]);
+        assert_eq!(ops::put_v5_scanner_config::AUTH.actions(), &["admin:ConfigUpdate"]);
         assert_eq!(expiry::AUTH.actions(), &["admin:ServerInfo"]);
         assert_eq!(intent::AUTH.actions(), &["admin:ConfigUpdate"]);
         assert_eq!(resync::AUTH.actions(), &["admin:SiteReplicationResync"]);
@@ -2233,8 +2333,18 @@ mod tests {
         for (name, auth, expected) in [
             (background::NAME, background::AUTH, Some(AdminAction::HealAdminAction)),
             (
+                ops::get_v5_configuration_directives::NAME,
+                ops::get_v5_configuration_directives::AUTH,
+                Some(AdminAction::ConfigUpdateAdminAction),
+            ),
+            (
                 ops::get_v5_configuration::NAME,
                 ops::get_v5_configuration::AUTH,
+                Some(AdminAction::ConfigUpdateAdminAction),
+            ),
+            (
+                ops::put_v5_configuration_directives::NAME,
+                ops::put_v5_configuration_directives::AUTH,
                 Some(AdminAction::ConfigUpdateAdminAction),
             ),
             (
@@ -2685,6 +2795,11 @@ mod tests {
                 Some(AdminAction::HealAdminAction),
             ),
             (
+                ops::get_v5_delete_residue_inspection::NAME,
+                ops::get_v5_delete_residue_inspection::AUTH,
+                Some(AdminAction::HealAdminAction),
+            ),
+            (
                 ops::get_v5_delete_residues::NAME,
                 ops::get_v5_delete_residues::AUTH,
                 Some(AdminAction::HealAdminAction),
@@ -2718,6 +2833,21 @@ mod tests {
             (profiling::NAME, profiling::AUTH, Some(AdminAction::ProfilingAdminAction)),
             (recovery::NAME, recovery::AUTH, Some(AdminAction::HealAdminAction)),
             (tls::NAME, tls::AUTH, Some(AdminAction::ProfilingAdminAction)),
+            (
+                ops::get_v5_scanner_config::NAME,
+                ops::get_v5_scanner_config::AUTH,
+                Some(AdminAction::ServerInfoAdminAction),
+            ),
+            (
+                ops::get_v5_scanner_progress::NAME,
+                ops::get_v5_scanner_progress::AUTH,
+                Some(AdminAction::ServerInfoAdminAction),
+            ),
+            (
+                ops::put_v5_scanner_config::NAME,
+                ops::put_v5_scanner_config::AUTH,
+                Some(AdminAction::ConfigUpdateAdminAction),
+            ),
             (scanner::NAME, scanner::AUTH, Some(AdminAction::ServerInfoAdminAction)),
             (expiry::NAME, expiry::AUTH, Some(AdminAction::ServerInfoAdminAction)),
             (intent::NAME, intent::AUTH, Some(AdminAction::ConfigUpdateAdminAction)),
@@ -2916,6 +3046,16 @@ mod tests {
                 ops::post_v5_recovery_records_by_record_retry_transition::NAME,
                 ops::post_v5_recovery_records_by_record_retry_transition::AUTH,
                 Some(AdminAction::SetTierAction),
+            ),
+            (
+                ops::get_v5_site_replication_admin_endpoint::NAME,
+                ops::get_v5_site_replication_admin_endpoint::AUTH,
+                Some(AdminAction::SiteReplicationAddAction),
+            ),
+            (
+                ops::put_v5_site_replication_admin_endpoint::NAME,
+                ops::put_v5_site_replication_admin_endpoint::AUTH,
+                Some(AdminAction::SiteReplicationAddAction),
             ),
             (
                 ops::post_v5_site_replication_add_sites::NAME,

@@ -2197,7 +2197,39 @@ fn resolve_runtime(slot: Option<&Arc<ServerContextSlot>>) -> Result<Arc<PoolRelo
     Err(PoolReloadError::NotInitialized("pool hot-reload runtime is not initialized".to_string()))
 }
 
-/// The single-host decommission owner holds this gate through publication.
+fn pool_coordinator_key() -> String {
+    format!("{POOL_MAINTENANCE_CONFIG_FILE}:reload")
+}
+
+/// Cross-node starts must serialize before healing or creating metadata buckets.
+/// A competing preflight can otherwise refuse a peer heal before either run is
+/// durable. Acquire in the same order as reload, outside the local orchestration
+/// gate. The maintenance object's own read lock still follows the start gates.
+pub(crate) async fn coordinate_decommission_start(store: &ECStore) -> Result<Arc<rustfs_lock::NamespaceLockGuard>, StorageError> {
+    use crate::storage_api::pool_reload::{NamespaceLocking as _, RUSTFS_META_BUCKET, get_lock_acquire_timeout};
+
+    let lock = store.new_ns_lock(RUSTFS_META_BUCKET, &pool_coordinator_key()).await?;
+    acquire_decommission_coordinator(&lock, get_lock_acquire_timeout()).await
+}
+
+async fn acquire_decommission_coordinator(
+    lock: &rustfs_lock::NamespaceLockWrapper,
+    timeout: Duration,
+) -> Result<Arc<rustfs_lock::NamespaceLockGuard>, StorageError> {
+    // A peer can hold the coordinator through bucket healing and activation.
+    // Allow one more ordered wait before admission, never retry the mutation.
+    let guard = match lock.get_write_lock_with_contended_hint(timeout, true).await {
+        Err(rustfs_lock::LockError::Timeout { .. }) => lock.get_write_lock_with_contended_hint(timeout, true).await,
+        result => result,
+    }
+    .map_err(|_| StorageError::SlowDown)?;
+    if !lock.still_holds_write_guard(&guard) {
+        return Err(StorageError::SlowDown);
+    }
+    Ok(Arc::new(guard))
+}
+
+/// The decommission owner holds the local orchestration gate through publication.
 /// Lock order matches reload: orchestration, reload gate, movement start, store start.
 /// In particular, taking a bucket topology read lock here would invert cutover.
 pub(crate) async fn run_local_decommission<F: std::future::Future>(
@@ -2221,9 +2253,7 @@ pub(crate) async fn run_local_decommission<F: std::future::Future>(
     let persisted = read_maintenance_snapshot(store.clone())
         .await
         .map_err(|_| PoolReloadError::Internal("cannot verify the maintenance window".into()))?;
-    let blocks = |state: &PoolMaintenanceState| {
-        state.pending_commit.is_some() || (starting && state.active && state.mode != Some(TopologyReloadMode::Decommission))
-    };
+    let blocks = |state: &PoolMaintenanceState| blocks_decommission(state, starting);
     if blocks(&runtime.maintenance.read()) || persisted.as_ref().is_some_and(|(state, _)| blocks(state)) {
         return Err(PoolReloadError::Conflict("conflicting pool maintenance window".into()));
     }
@@ -2285,11 +2315,48 @@ fn active_volumes_from_runtime(runtime: &PoolReloadRuntime, endpoints: &Endpoint
     endpoints.as_ref().iter().map(|pool| pool.cmd_line.clone()).collect()
 }
 
+/// Expose the editable volume expressions only for the runtime that owns
+/// this request. A reload can replace the store behind a server slot.
+pub(crate) fn active_volume_expressions(slot: &Arc<ServerContextSlot>, store: &Arc<ECStore>) -> Option<Vec<String>> {
+    let runtime = resolve_runtime(Some(slot)).ok()?;
+    let _gate = runtime.reload_gate.try_lock().ok()?;
+    if runtime.shutdown_token.is_cancelled()
+        || !Arc::ptr_eq(&runtime, &resolve_runtime(Some(slot)).ok()?)
+        || !slot
+            .installed_object_store()
+            .is_some_and(|current| Arc::ptr_eq(&current, store))
+    {
+        return None;
+    }
+    let volumes = active_volumes_from_runtime(&runtime, &resolve_active_endpoints(store));
+    (!volumes.is_empty() && volumes.iter().all(|volume| !volume.is_empty())).then_some(volumes)
+}
+
 /// Rebalance obtains this lease after its movement and start gates, before
 /// acquiring pool or rebalance metadata locks. Never spawn a detached waiter
 /// holding this lease after its enclosing start gates have been dropped.
 pub(crate) fn lock_maintenance_for_rebalance(
     store: Arc<ECStore>,
+) -> BoxFuture<'static, Result<rustfs_lock::NamespaceLockGuard, StorageError>> {
+    lock_movement_window(store, |state| state.active)
+}
+
+fn blocks_decommission(state: &PoolMaintenanceState, starting: bool) -> bool {
+    state.pending_commit.is_some() || (starting && state.active && state.mode != Some(TopologyReloadMode::Decommission))
+}
+
+/// The store polls the future only after acquiring its start gates. The window
+/// read lease must fence every replica write, not just the admission check.
+pub(crate) fn lock_maintenance_for_decommission(
+    store: Arc<ECStore>,
+    starting: bool,
+) -> BoxFuture<'static, Result<rustfs_lock::NamespaceLockGuard, StorageError>> {
+    lock_movement_window(store, move |state| blocks_decommission(state, starting))
+}
+
+fn lock_movement_window(
+    store: Arc<ECStore>,
+    blocks: impl FnOnce(&PoolMaintenanceState) -> bool + Send + 'static,
 ) -> BoxFuture<'static, Result<rustfs_lock::NamespaceLockGuard, StorageError>> {
     use crate::storage_api::pool_reload::{NamespaceLocking as _, RUSTFS_META_BUCKET, get_lock_acquire_timeout};
 
@@ -2300,7 +2367,7 @@ pub(crate) fn lock_maintenance_for_rebalance(
             .await
             .map_err(|_| StorageError::SlowDown)?;
         if let Some((bytes, _)) = read_window_data(store, true).await?
-            && decode_maintenance_snapshot(&bytes)?.active
+            && blocks(&decode_maintenance_snapshot(&bytes)?)
         {
             return Err(StorageError::PreconditionFailed);
         }
@@ -7508,6 +7575,53 @@ RUSTFS_REGION="us-west-2"
         assert_eq!(after_restart.epoch, 2);
 
         unregister_runtime(&slot);
+    }
+
+    #[tokio::test]
+    async fn decommission_waits_once_more_for_a_busy_coordinator_before_admission() {
+        use crate::storage_api::pool_reload::RUSTFS_META_BUCKET;
+        use rustfs_lock::{FastObjectLockManager, GlobalLockManager, NamespaceLock, NamespaceLockWrapper, ObjectKey};
+
+        let timeout = Duration::from_millis(250);
+        for release in [true, false] {
+            let backend = Arc::new(FastObjectLockManager::new());
+            let manager = Arc::new(GlobalLockManager::Enabled(backend.clone()));
+            let participant = |owner: &str| {
+                NamespaceLockWrapper::new(
+                    NamespaceLock::with_local_manager("pool".into(), manager.clone()),
+                    ObjectKey::new(RUSTFS_META_BUCKET, pool_coordinator_key()),
+                    owner.into(),
+                )
+            };
+            let holder = participant("holder");
+            let waiter = participant("waiter");
+            let guard = holder.get_write_lock(timeout).await.unwrap();
+            let timeouts = || backend.get_metrics().shard_metrics.timeouts;
+            let acquire = acquire_decommission_coordinator(&waiter, timeout);
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                if release {
+                    let (result, ()) = tokio::join!(acquire, async {
+                        while timeouts() == 0 {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        drop(guard);
+                    });
+                    result
+                } else {
+                    acquire.await
+                }
+            })
+            .await
+            .expect("coordinator wait must be bounded");
+
+            if release {
+                assert!(waiter.still_holds_write_guard(&result.unwrap()));
+                assert_eq!(timeouts(), 1);
+            } else {
+                assert!(matches!(result, Err(StorageError::SlowDown)));
+                assert_eq!(timeouts(), 2);
+            }
+        }
     }
 
     #[tokio::test]

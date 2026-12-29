@@ -33,6 +33,183 @@ mod multipart_copy_heal_tests {
     use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
 
+    #[test]
+    #[serial_test::serial(storage_class_env)]
+    fn minio_multipart_move_commits_and_reuses_the_copy_before_source_cleanup() {
+        use super::{
+            DataMovementSourceSeed, SourceBodyMustNotBeRead, active_rebalance_meta_for_pool, seed_data_movement_source_reader,
+        };
+        use crate::data_movement::{DataMovementCopy, is_equivalent_data_movement_object_identity, migrate_object};
+
+        run_large_stack_async_test("minio-multipart-move", || async {
+            let root = tempfile::tempdir().expect("temporary movement store");
+            let (ctx, store, _shutdown) =
+                without_storage_class_env(build_isolated_test_store(root.path(), "minio-multipart-move", &[4, 4])).await;
+            crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+            let bucket = format!("minio-move-{}", Uuid::new_v4());
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create movement bucket");
+            *store.rebalance_meta.write().await = Some(active_rebalance_meta_for_pool(store.pools.len(), 0));
+
+            const SPLIT: usize = 5 * 1024 * 1024;
+            const MULTIPART: usize = SPLIT + 9;
+            const DISTINCT_ETAG: &str = "0123456789abcdef0123456789abcdef";
+            enum ObjectEtag {
+                Native,
+                Missing,
+                Empty,
+                Distinct,
+            }
+            use ObjectEtag::*;
+            for (object, version_id, size, missing_parts, object_etag) in [
+                ("all-missing", None, MULTIPART, 2, Native),
+                ("one-missing", Some(Uuid::new_v4()), MULTIPART, 1, Native),
+                ("no-object-etag", None, MULTIPART, 2, Missing),
+                ("empty-object-etag", Some(Uuid::new_v4()), MULTIPART, 2, Empty),
+                ("no-object-etag-only", Some(Uuid::new_v4()), MULTIPART, 0, Missing),
+                ("empty-object-etag-only", None, MULTIPART, 0, Empty),
+                ("inline-put", None, 2048, 1, Native),
+                ("noninline-put", None, 409600, 1, Native),
+                ("put-no-etags", Some(Uuid::new_v4()), 2048, 1, Missing),
+                ("put-no-object-etag", None, 409600, 0, Missing),
+                ("put-empty-object-etag", Some(Uuid::new_v4()), 409600, 0, Empty),
+                ("put-distinct-etag", None, 2048, 0, Distinct),
+            ] {
+                let multipart_split = (size == MULTIPART).then_some(SPLIT);
+                let part_count = if multipart_split.is_some() { 2 } else { 1 };
+                let mut body = vec![b'a'; size];
+                if let Some(split) = multipart_split {
+                    body[split..].copy_from_slice(b"last part");
+                }
+                let seeded = seed_data_movement_source_reader(
+                    &store,
+                    &bucket,
+                    object,
+                    DataMovementSourceSeed {
+                        pool_idx: 0,
+                        version_id,
+                        body: body.clone(),
+                        multipart_split,
+                        mod_time: OffsetDateTime::UNIX_EPOCH + time::Duration::SECOND,
+                        user_defined: Default::default(),
+                    },
+                )
+                .await;
+                drop(seeded);
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while ctx.namespace_commits_pending() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("source publication must drain before rewriting the fixture");
+
+                // The mover revalidates the physical source at commit. Reproduce
+                // the missing MinIO ETags on every disk before opening its reader.
+                let path = format!("{object}/xl.meta");
+                let disks = store.pools[0].get_disks_by_key(object).disk_inventory().await;
+                for disk in disks {
+                    let disk = disk.expect("source disk");
+                    let raw = disk.read_all(&bucket, &path).await.expect("read physical source");
+                    let mut xl = FileMeta::load(&raw).expect("decode source including inline payload");
+                    assert_eq!(xl.versions.len(), 1);
+                    let mut version = xl.versions[0].parse_version_meta().expect("decode source version");
+                    let record = version.object.as_mut().expect("source data version");
+                    assert_eq!(record.part_etags.len(), part_count);
+                    assert!(record.part_etags.iter().all(|etag| !etag.is_empty()));
+                    if missing_parts == part_count {
+                        // Match MinIO's nil PartETags field, including on a single PUT.
+                        record.part_etags.clear();
+                    } else {
+                        for etag in record.part_etags.iter_mut().take(missing_parts) {
+                            etag.clear();
+                        }
+                    }
+                    match object_etag {
+                        Missing => {
+                            record.meta_user.remove("etag");
+                        }
+                        Empty => {
+                            record.meta_user.insert("etag".to_owned(), String::new());
+                        }
+                        Distinct => {
+                            record.meta_user.insert("etag".to_owned(), DISTINCT_ETAG.to_owned());
+                        }
+                        Native => {}
+                    }
+                    xl.add_version_filemata(version).expect("replace fixture version");
+                    disk.write_all(&bucket, &path, xl.marshal_msg().expect("encode fixture manifest").into())
+                        .await
+                        .expect("publish fixture manifest");
+                }
+                let opts = ObjectOptions {
+                    versioned: version_id.is_some(),
+                    version_id: version_id.map(|id| id.to_string()),
+                    include_part_checksums: true,
+                    ..Default::default()
+                };
+                let raw = ObjectOptions {
+                    raw_data_movement_read: true,
+                    ..opts.clone()
+                };
+                let reader = store.pools[0]
+                    .get_object_reader(&bucket, object, None, HeaderMap::new(), &raw)
+                    .await
+                    .expect("open fixture source");
+                assert_eq!(reader.object_info.parts.len(), part_count, "{object}");
+                for (index, part) in reader.object_info.parts.iter().enumerate() {
+                    assert_eq!(part.etag.is_empty(), index < missing_parts, "{object} part {}", part.number);
+                }
+                match object_etag {
+                    Missing => assert!(reader.object_info.etag.is_none()),
+                    Empty => assert_eq!(reader.object_info.etag.as_deref(), Some("")),
+                    Distinct => assert_eq!(reader.object_info.etag.as_deref(), Some(DISTINCT_ETAG)),
+                    Native => assert!(reader.object_info.etag.as_ref().is_some_and(|etag| !etag.is_empty())),
+                }
+                let is_multipart = reader.object_info.is_multipart();
+                assert_eq!(is_multipart, multipart_split.is_some() || matches!(object_etag, Empty), "{object}");
+                let source = reader.object_info.clone();
+                let committed = migrate_object(store.clone(), 0, bucket.clone(), reader, None, "test_data_movement")
+                    .await
+                    .expect("missing object or part ETags must not prevent transfer");
+                assert_eq!(committed, DataMovementCopy::Committed);
+
+                let mut target = store.pools[1]
+                    .get_object_reader(&bucket, object, None, HeaderMap::new(), &opts)
+                    .await
+                    .expect("open committed target");
+                let mut bytes = Vec::new();
+                target.stream.read_to_end(&mut bytes).await.expect("read committed target");
+                assert_eq!(bytes, body);
+                assert_eq!(target.object_info.etag, source.etag);
+                assert!(is_equivalent_data_movement_object_identity(&source, &target.object_info, true, true));
+                let data_dir = target.object_info.data_dir;
+                drop(target);
+
+                // Simulate interruption after commit. Multipart retries skip
+                // the copy before reading. Single PUTs check at publication.
+                let mut retry = store.pools[0]
+                    .get_object_reader(&bucket, object, None, HeaderMap::new(), &raw)
+                    .await
+                    .expect("source remains until cleanup");
+                if is_multipart {
+                    retry.stream = Box::new(SourceBodyMustNotBeRead);
+                }
+                let resumed = migrate_object(store.clone(), 0, bucket.clone(), retry, None, "test_data_movement")
+                    .await
+                    .expect("settle the already committed movement");
+                assert_eq!(resumed, DataMovementCopy::Committed);
+                let after = store.pools[1]
+                    .get_object_info(&bucket, object, &opts)
+                    .await
+                    .expect("retained target");
+                assert_eq!(after.data_dir, data_dir);
+            }
+        });
+    }
+
     const ANCHOR: &str = ".mpu-source-retirement";
 
     #[derive(serde::Deserialize, serde::Serialize)]
@@ -426,6 +603,7 @@ mod multipart_copy_heal_tests {
                 lineage,
                 generation: self.publication.source_generation,
                 attempt: self.publication.attempt,
+                movement_part_etags_sha256: None,
             };
             condition
                 .attach(&mut fi.clone())

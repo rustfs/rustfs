@@ -1027,6 +1027,13 @@ impl NodeService for MinimalLockNodeService {
         Err(Status::unimplemented("lock-only test server"))
     }
 
+    async fn refresh_iam_cache(
+        &self,
+        _request: Request<rustfs_protos::proto_gen::node_service::RefreshIamCacheRequest>,
+    ) -> Result<Response<rustfs_protos::proto_gen::node_service::RefreshIamCacheResponse>, Status> {
+        Err(Status::unimplemented("lock-only test server"))
+    }
+
     async fn mrf_lifecycle(&self, _request: Request<MrfLifecycleRequest>) -> Result<Response<MrfLifecycleResponse>, Status> {
         Err(Status::unimplemented("lock-only test server"))
     }

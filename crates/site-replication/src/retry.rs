@@ -80,12 +80,12 @@ pub const SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH: &str = "internal
 pub fn collapsed_retry_queue_path(path: &str) -> Option<&'static str> {
     let base_path = path.split_once('?').map(|(base, _)| base).unwrap_or(path);
     match base_path {
-        "/rustfs/admin/v3/site-replication/peer/iam-item" | SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH => {
-            Some(SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH)
-        }
-        "/rustfs/admin/v3/site-replication/peer/bucket-meta" | SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH => {
-            Some(SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH)
-        }
+        "/rustfs/admin/v3/site-replication/peer/iam-item"
+        | SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH
+        | SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH => Some(SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH),
+        "/rustfs/admin/v3/site-replication/peer/bucket-meta"
+        | "/rustfs/admin/peer/v5/siteReplication/bucketMetadata"
+        | SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH => Some(SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH),
         _ => None,
     }
 }
@@ -93,7 +93,19 @@ pub fn collapsed_retry_queue_path(path: &str) -> Option<&'static str> {
 pub fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicationRetryEvent>) -> bool {
     let mut changed = false;
     let mut normalized: Vec<SiteReplicationRetryEvent> = Vec::with_capacity(queue.len());
+    let mut by_delivery = HashMap::with_capacity(queue.len());
     for mut event in queue.drain(..) {
+        // Upgrade durable retry keys once, before deduplication. Old URLs
+        // are never used for transport, even when recovering after a stop.
+        let (base, suffix) = event.path.split_at(event.path.find('?').unwrap_or(event.path.len()));
+        if let Some(path) = match base {
+            "/rustfs/admin/v3/site-replication/peer/bucket-ops" => Some(SITE_REPLICATION_PEER_BUCKET_OPS_PATH),
+            "/rustfs/admin/v3/site-replication/peer/edit" => Some(SITE_REPLICATION_PEER_EDIT_PATH),
+            _ => None,
+        } {
+            event.path = format!("{path}{suffix}");
+            changed = true;
+        }
         if let Some(path) = collapsed_retry_queue_path(&event.path)
             && event.path != path
         {
@@ -101,13 +113,19 @@ pub fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicationRetr
             changed = true;
         }
 
-        let duplicate = normalized.iter().position(|existing| {
-            existing.path == event.path && same_retry_deployment(&existing.peer_deployment_id, &event.peer_deployment_id)
-        });
-        let Some(index) = duplicate else {
+        // This now runs on every state read. Keep the first position for
+        // each bound delivery without merging historical, unbound rows.
+        let index = if event.peer_deployment_id.is_empty() {
+            normalized.len()
+        } else {
+            *by_delivery
+                .entry((event.peer_deployment_id.clone(), event.path.clone()))
+                .or_insert(normalized.len())
+        };
+        if index == normalized.len() {
             normalized.push(event);
             continue;
-        };
+        }
 
         changed = true;
         let existing = &mut normalized[index];
@@ -120,6 +138,9 @@ pub fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicationRetr
         // recording taints the merged entry, so only both-recorded merges
         // stay settleable.
         let deletions_recorded = existing.deletions_recorded && event.deletions_recorded;
+        // A delayed failure from an older edit may have the newest timestamp.
+        // Its diagnostics must not lower the generation required to settle.
+        let edit_generation = existing.edit_generation.max(event.edit_generation);
         if event_is_newer {
             let retry_count = existing.retry_count.max(event.retry_count);
             *existing = event;
@@ -128,6 +149,7 @@ pub fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicationRetr
             existing.retry_count = existing.retry_count.max(event.retry_count);
         }
         existing.deletions_recorded = deletions_recorded;
+        existing.edit_generation = edit_generation;
         existing.failed = existing.retry_count >= SITE_REPLICATION_RETRY_FAILED_AFTER;
     }
     *queue = normalized;
@@ -138,12 +160,16 @@ pub fn migrate_collapsed_retry_queue_paths(host: &'static dyn SiteReplicationHos
     Box::pin(async move {
         // Avoid acquiring an exclusive distributed lock on every reconcile tick
         // when there are no legacy collapsed retry-queue paths to normalize.
-        let mut preview_queue = load_site_replication_state(host).await?.retry_queue;
-        if preview_queue.is_empty() || !normalize_collapsed_retry_queue_paths(&mut preview_queue) {
+        let mut preview = load_site_replication_state(host).await?;
+        if preview.retry_queue.is_empty()
+            || (!preview.retry_queue_normalized && !normalize_collapsed_retry_queue_paths(&mut preview.retry_queue))
+        {
             return Ok(());
         }
         update_site_replication_state_when_changed(host, |state| {
-            Ok(if normalize_collapsed_retry_queue_paths(&mut state.retry_queue) {
+            let changed = state.retry_queue_normalized || normalize_collapsed_retry_queue_paths(&mut state.retry_queue);
+            state.retry_queue_normalized = false;
+            Ok(if changed {
                 StateCommit::Changed(())
             } else {
                 StateCommit::Unchanged(())
@@ -515,7 +541,7 @@ pub fn enqueue_site_replication_iam_snapshot<'a>(
     })
 }
 
-pub const SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH: &str = "/rustfs/admin/v3/site-replication/peer/iam-item";
+pub const SITE_REPLICATION_PEER_IAM_ITEM_WIRE_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/iamItem";
 
 /// Per-peer cap on recorded deletion bodies. Beyond it the peer's collapsed
 /// IAM entry degrades to the escalation semantics (an unrecorded deletion may
@@ -547,6 +573,10 @@ pub fn iam_deletion_replay_matches(record: &SiteReplicationIamDeletionReplay, pe
 /// newer revision of one another.
 pub fn iam_item_deletion_entity(item: &SRIAMItem) -> Option<String> {
     match item.r#type.as_str() {
+        rustfs_madmin::SR_IAM_ITEM_CONSOLE_LOGOUT => item
+            .console_logout
+            .as_ref()
+            .map(|event| format!("oidc-console-logout:{}", event.id)),
         "policy" if item.policy.is_none() => Some(iam_policy_deletion_mark_entity(&item.name)),
         "iam-user" => item
             .iam_user
@@ -582,6 +612,11 @@ pub fn iam_item_deletion_entity(item: &SRIAMItem) -> Option<String> {
 /// yields one entity per removed member so a stale re-add of that member can
 /// be judged, and a group delete (no members) yields the group itself.
 pub fn iam_item_deletion_mark_entities(item: &SRIAMItem) -> Vec<String> {
+    // The receiving IAM index keeps the expiring cutoff for late STS grants.
+    // Only failed deliveries need a record in site replication state.
+    if item.r#type == rustfs_madmin::SR_IAM_ITEM_CONSOLE_LOGOUT {
+        return Vec::new();
+    }
     if item.r#type == "group-info" {
         let Some(update) = item
             .group_info
@@ -1160,7 +1195,7 @@ async fn current_retry_connection(
     {
         binding.admin_connection(current)?
     } else {
-        runtime_peer_connection(current)?
+        return Ok(None);
     };
     Ok((&connection == expected).then_some(connection))
 }
@@ -1320,8 +1355,8 @@ pub fn classify_site_replication_retry_event(event: &SiteReplicationRetryEvent) 
     }
     let base_path = event.path.split_once('?').map(|(base, _)| base).unwrap_or(&event.path);
     match base_path {
-        "/rustfs/admin/v3/site-replication/peer/iam-item" => Some(RetryDrainAction::IamSnapshot),
-        "/rustfs/admin/v3/site-replication/peer/bucket-meta" => Some(RetryDrainAction::BucketMetadataSnapshot),
+        "/rustfs/admin/peer/v5/siteReplication/iamItem" => Some(RetryDrainAction::IamSnapshot),
+        "/rustfs/admin/peer/v5/siteReplication/bucketMetadata" => Some(RetryDrainAction::BucketMetadataSnapshot),
         SITE_REPLICATION_PEER_EDIT_PATH => Some(RetryDrainAction::PeerEdit),
         SITE_REPLICATION_PEER_BUCKET_OPS_PATH => {
             let operation = retry_bucket_operation(&event.path)?;
@@ -1616,7 +1651,7 @@ pub fn deferred_site_replication_retry_events(
 /// Peer link-check upload drain: a bodiless-in-spirit POST every peer accepts
 /// with the replication service account, discarding the payload. The cheapest
 /// authenticated proof that the peer is reachable again.
-pub const SITE_REPLICATION_PEER_DEVNULL_PATH: &str = "/rustfs/admin/v3/site-replication/devnull";
+pub const SITE_REPLICATION_PEER_DEVNULL_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/speedTest";
 
 pub fn probe_site_replication_peer_reachable<'a>(
     host: &'static dyn SiteReplicationHost,

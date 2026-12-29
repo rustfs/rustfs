@@ -6,6 +6,7 @@ use super::super::{SetUserAccessV5Handler, access::matching_revision};
 use super::{UserMutationV5Handler::*, *};
 use crate::admin::operation::test_support::TestRequest;
 use proptest::prelude::*;
+use std::sync::Arc;
 use uuid::Uuid;
 
 fn status_request(path: &str, body: &str) -> AdminRequest {
@@ -258,6 +259,32 @@ fn user_mutations_use_distinct_actions_and_never_replay_a_write_on_a_successor()
         assert_eq!(created, value(initial().await).await);
         assert_eq!(iam.user_status_with_revision(fresh).await.unwrap(), rotated);
         assert!(iam.get_user(fresh).await.unwrap().credentials.secret_key == "new-fixture");
+
+        let rotation_id = Uuid::new_v4();
+        let conditional_reset = |secret: &str| {
+            let url = format!("/rustfs/admin/v5/users/{fresh}:resetSecret");
+            let body =
+                json!({"etag":user_etag(store.id, fresh, rotated.1.unwrap()), "newSecretKey":secret,"requestId":rotation_id});
+            Reset.call(signed(&url, body), Params::new())
+        };
+        let receipt = value(conditional_reset("rotated-fixture").await).await;
+        let current = iam.user_status_with_revision(fresh).await.unwrap();
+        assert_eq!(
+            receipt,
+            json!({"sessionsRevoked":true,"propagationState":"NOT_CONFIGURED","etag":user_etag(store.id, fresh, current.1.unwrap())})
+        );
+        assert_ne!(rotated, current);
+        assert_eq!(value(conditional_reset("rotated-fixture").await).await, receipt);
+        assert_eq!(
+            conditional_reset("different-fixture").await.unwrap_err().status_code(),
+            Some(StatusCode::CONFLICT)
+        );
+        assert_eq!(iam.user_status_with_revision(fresh).await.unwrap(), current);
+        iam.policy_db_set(actor, UserType::Reg, false, "delete").await.unwrap();
+        assert_eq!(
+            conditional_reset("rotated-fixture").await.unwrap_err().status_code(),
+            Some(StatusCode::FORBIDDEN)
+        );
 
         let provisioned = "user-with-initial-access";
         iam.create_group("restricted", vec![]).await.unwrap();

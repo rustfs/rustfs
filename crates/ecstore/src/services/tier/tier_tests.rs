@@ -64,6 +64,31 @@ impl Drop for SetupTypeGuard {
     }
 }
 
+#[test]
+fn tier_credential_revision_is_scoped_and_tracks_nonpublic_changes() {
+    let deployment = uuid::Uuid::new_v4();
+    let key = uuid::Uuid::new_v4();
+    let stamp = |tier: &TierConfig| tier_credential_etag(tier, deployment, key.as_bytes()).expect("revision");
+    let mut tier = build_s3_tier("COLD");
+    let original = stamp(&tier);
+    assert_eq!(original, stamp(&build_s3_tier("COLD")));
+    assert_ne!(original, stamp(&build_s3_tier("OTHER")));
+    assert_ne!(
+        original,
+        tier_credential_etag(&tier, uuid::Uuid::new_v4(), key.as_bytes()).expect("other store")
+    );
+    assert_ne!(
+        original,
+        tier_credential_etag(&tier, deployment, uuid::Uuid::new_v4().as_bytes()).expect("other signing key")
+    );
+    tier.s3.as_mut().expect("fixture").secret_key.push('2');
+    assert_ne!(original, stamp(&tier));
+    assert_eq!(
+        tier.redacted().s3.expect("redacted").secret_key,
+        build_s3_tier("COLD").redacted().s3.expect("redacted").secret_key
+    );
+}
+
 fn build_s3_tier(name: &str) -> TierConfig {
     TierConfig {
         version: "v1".to_string(),
@@ -11905,6 +11930,60 @@ async fn peer_prepare_wait_releases_exclusive_locks_and_stale_candidate_cannot_p
         .0;
     assert!(current.tiers.contains_key("COLD-A"));
     assert!(current.tiers.contains_key("COLD-B"));
+}
+
+#[tokio::test]
+async fn refresh_during_noop_credential_commit_preserves_the_live_publish_fence() {
+    let manager = TierConfigMgr::new();
+    let store = Arc::new(CasConfigStore::default());
+    {
+        let mut current = manager.write().await;
+        current.tiers.insert("COLD-A".to_string(), build_rustfs_tier("COLD-A"));
+        current
+            .save_tiering_config_if_current(store.clone(), None)
+            .await
+            .expect("original tier should persist");
+    }
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let peer: Arc<dyn TierMutationPeer> = Arc::new(BlockingCommitTierMutationPeer {
+        started: started.clone(),
+        release: release.clone(),
+    });
+    let update_manager = manager.clone();
+    let update_store = store.clone();
+    let update = tokio::spawn(async move {
+        let edit = TierCandidateMutation::Edit(
+            "COLD-A".into(),
+            TierCreds {
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                ..Default::default()
+            },
+        );
+        TIER_DRIVER_TEST_FACTORY
+            .scope(
+                healthy_driver_factory(),
+                TIER_MUTATION_TEST_PEERS.scope(
+                    vec![peer],
+                    TierConfigMgr::update_candidate_with_config_lock(&update_manager, update_store, edit),
+                ),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("edit should wait for the peer after committing the unchanged config");
+    let before = TierConfigMgr::mutation_blocks_revision(&manager).await;
+    let snapshot = TierConfigMgr::load_and_reconcile_mutation_recovery_snapshot(&manager, store, true)
+        .await
+        .expect("an independent refresh should observe the durable coordinator commit");
+    release.add_permits(1);
+    let result = update.await.expect("credential update task should join");
+    assert_eq!(snapshot.allowance.revision, before, "refresh must not retire an active publication");
+    assert!(snapshot.has_committed_mutation_blocks);
+    result.expect("the unchanged edit should publish after the peer responds");
+    assert!(!TierConfigMgr::has_committed_mutation_block(&manager).await);
 }
 
 #[tokio::test]

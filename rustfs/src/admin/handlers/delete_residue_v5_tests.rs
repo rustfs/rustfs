@@ -263,3 +263,29 @@ fn delete_residue_scope_follows_the_filter_and_sealed_object() {
         }
     });
 }
+
+#[test]
+fn exact_observation_rejects_duplicate_and_ambiguous_targets() {
+    let key = exact_object(Some("bucket=photos&object=a%2Fb%2Bc&pool=0&set=1")).unwrap();
+    assert_eq!(key.object, "a/b+c");
+    assert_eq!(key.pool, 0);
+    assert_eq!(key.set, 1);
+    for bad in [
+        "bucket=photos&object=x&pool=1",
+        "bucket=photos&object=a&object=b&pool=0&set=1",
+        "bucket=photos&object=%2Fa&pool=0&set=0",
+        "bucket=photos&object=a&pool=-1&set=1",
+    ] {
+        assert!(exact_object(Some(bad)).is_err(), "{bad}");
+    }
+}
+
+proptest! {
+    #[test]
+    fn exact_residue_decodes_only_one_key(key in "[a-zA-Z0-9+%=]{1,120}", slot in 0usize..128) {
+        let query = format!("bucket=photos&object={}&pool={slot}&set=1",urlencoding::encode(&key));
+        let parsed = exact_object(Some(&query)).unwrap();
+        prop_assert_eq!(parsed.object,key);
+        prop_assert_eq!(parsed.pool,slot);
+    }
+}

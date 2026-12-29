@@ -5,6 +5,7 @@
 //! replication for the whole transaction, including any request receipt.
 
 use super::{Error, IamSys, OffsetDateTime, Policy, PolicyDoc, Result};
+use crate::storage_api::object_store::WriteCommitGuard;
 use crate::store::object::{ObjectStore, policy_edit::PolicyEdit};
 use rustfs_policy::policy::default::DEFAULT_POLICIES;
 use tokio::sync::RwLockWriteGuard;
@@ -35,6 +36,27 @@ impl IamSys<ObjectStore> {
     pub async fn policy_with_revision(&self, name: &str) -> Result<(Policy, Option<[u8; 16]>)> {
         let record = self.store.api.policy_record(name).await?;
         Ok((record.doc.policy, record.revision))
+    }
+
+    /// Publish exactly the stored policy revision under the same lock as a
+    /// conditional editor. Never substitute a default policy for a missing one.
+    ///
+    /// # Errors
+    /// A missing or stale document, invalid target or lost lock fails the acknowledgement.
+    pub async fn refresh_policy_revision(&self, name: &str, expected: [u8; 16]) -> Result<()> {
+        if DEFAULT_POLICIES.iter().any(|(reserved, _)| *reserved == name) {
+            return Err(Error::InvalidArgument);
+        }
+        let cache = &self.store.cache;
+        let _documents = cache.policy_edit.write().await;
+        let edit = self.store.api.lock_policy(name).await?;
+        let record = edit.current().await?;
+        if record.revision != Some(expected) {
+            return Err(Error::PolicyRevisionMismatch);
+        }
+        edit.ensure_live()?;
+        cache.add_or_update_policy_doc(name, &record.doc, OffsetDateTime::now_utc());
+        edit.ensure_live()
     }
 
     /// Prepare a change on a standalone server without publishing it. The
@@ -132,18 +154,38 @@ impl PreparedPolicyChange<'_> {
     /// # Errors
     /// Returns the same errors as `commit`. A failed readback does not undo a write.
     pub async fn commit_tracked(self, changed: &mut bool) -> Result<Option<[u8; 16]>> {
+        self.commit_inner(changed, None).await
+    }
+
+    /// Commit a create or update while the caller holds the site state lock.
+    ///
+    /// # Errors
+    /// Refuses deletion and a missing or lost distributed lease. A failed
+    /// readback may follow a successful write, reported through `changed`.
+    pub async fn commit_fenced(self, changed: &mut bool, site: &WriteCommitGuard) -> Result<Option<[u8; 16]>> {
+        self.commit_inner(changed, Some(site)).await
+    }
+
+    async fn commit_inner(self, changed: &mut bool, site: Option<&WriteCommitGuard>) -> Result<Option<[u8; 16]>> {
         *changed = false;
         let cache = &self.iam.store.cache;
         if let Some(doc) = self.document {
-            self.edit.save(&doc, self.create).await?;
+            self.edit.save(&doc, self.create, site).await?;
             *changed = true;
             cache.add_or_update_policy_doc(self.name, &doc, OffsetDateTime::now_utc());
             let record = self.edit.current().await?;
+            self.edit.ensure_live()?;
             let revision = record
                 .revision
                 .ok_or_else(|| Error::other("missing committed policy revision"))?;
+            if site.is_some_and(WriteCommitGuard::is_lock_lost) {
+                return Err(Error::other("site lock lost"));
+            }
             Ok(Some(revision))
         } else {
+            if site.is_some() {
+                return Err(Error::IAMActionNotAllowed);
+            }
             self.edit.delete().await?;
             *changed = true;
             cache.delete_policy_doc(self.name, OffsetDateTime::now_utc());

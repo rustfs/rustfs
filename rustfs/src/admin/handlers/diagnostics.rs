@@ -132,6 +132,16 @@ pub fn register_diagnostics_route(r: &mut S3Router<AdminOperation>) -> std::io::
     )?;
     r.insert(
         Method::POST,
+        "/rustfs/admin/media/v5/speedTest",
+        AdminOperation(&SpeedtestClientDevnullHandler {}),
+    )?;
+    r.insert(
+        Method::GET,
+        "/rustfs/admin/media/v5/speedTest",
+        AdminOperation(&SpeedtestClientSourceHandler {}),
+    )?;
+    r.insert(
+        Method::POST,
         format!("{ADMIN_PREFIX}/v3/speedtest/client/devnull").as_str(),
         AdminOperation(&SpeedtestClientDevnullHandler {}),
     )?;
@@ -746,9 +756,13 @@ pub struct HealthInfoHandler {}
 impl Operation for HealthInfoHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize(&req, AdminAction::HealthInfoAdminAction).await?;
-        let response = collect_health_info().await?;
-        owned_json_response(StatusCode::OK, &response)
+        health_detail().await
     }
+}
+
+pub(super) async fn health_detail() -> S3Result<AdminResponse> {
+    let response = collect_health_info().await?;
+    owned_json_response(StatusCode::OK, &response)
 }
 
 // ---------------------------------------------------------------------------

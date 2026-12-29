@@ -33,10 +33,11 @@ use crate::storage_api::site_replication::save_config as save_admin_config;
 use crate::storage_api::site_replication::{
     BUCKET_REPLICATION_CONFIG, BUCKET_TARGETS_FILE, BUCKET_VERSIONING_CONFIG, BucketMetadata, BucketOperations, BucketOptions,
     BucketTarget, BucketTargetSys, BucketTargetType, BucketTargets, Credentials, ECStore, EndpointServerPools, LatencyStat,
-    NamespaceLocking, OperatorRuleContract, RUSTFS_META_BUCKET, ReplicaRepairEndpoint, StorageError, VersioningApi as _,
-    WriteCommitGuard, delete_config_no_lock, get_lock_acquire_timeout, is_err_bucket_not_found, lock_bucket_targets_metadata,
-    metadata_sys, read_config as read_admin_config, read_config_no_lock, read_config_preserve_empty_with_metadata_opts,
-    save_config_no_lock, with_config_object_read_lock, with_config_object_write_lock,
+    NamespaceLocking, OperatorRuleContract, RUSTFS_META_BUCKET, ReplicaRepairEndpoint, StorageError, StorageObjectOptions,
+    VersioningApi as _, WriteCommitGuard, delete_config_no_lock, get_lock_acquire_timeout, is_err_bucket_not_found,
+    lock_bucket_targets_metadata, metadata_sys, read_config as read_admin_config, read_config_no_lock,
+    read_config_preserve_empty_with_metadata_opts, save_config_no_lock, with_config_object_read_lock,
+    with_config_object_write_lock,
 };
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -76,19 +77,18 @@ pub(crate) use rustfs_site_replication::{
     EVENT_ADMIN_SITE_REPLICATION_STATE, LOG_COMPONENT_ADMIN, LOG_SUBSYSTEM_SITE_REPLICATION, PeerConnection,
     PeerTlsFieldPresence, PendingEndpointRefresh, PendingRemove, PendingRemoveV2, PendingRotation,
     SERVICE_ACCOUNT_ENVELOPE_VERSION, SITE_PEER_REMOVE_V2_PATH, SITE_REMOVE_V2_ADMISSION_LOCK, SITE_REMOVE_V2_CAPABILITY_PATH,
-    SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION, SITE_REPLICATION_BUCKET_OP_LOCK, SITE_REPLICATION_EDIT_GENERATION_QUERY,
-    SITE_REPLICATION_EDIT_ORIGIN_QUERY, SITE_REPLICATION_ENDPOINT_REFRESH_RETRY_PATH, SITE_REPLICATION_PEER_EDIT_PATH,
-    SiteRemovalPeerRequest, SiteRemovalPeerResponse, SiteRemovalPlan, SiteReplicationBootstrapPlan,
-    SiteReplicationDeleteBucketIntent, SiteReplicationRepairExecutionRequest, SiteReplicationRepairMode,
-    SiteReplicationRepairPreflight, SiteReplicationRepairRequest, SiteReplicationRetryEvent, SiteReplicationRuntime,
-    SiteReplicationState, StateCommit, admit_site_removal, bootstrap_bucket_op_path, bucket_versioning_xml,
-    decode_bucket_meta_wire_option, decode_bucket_meta_wire_value, encode_service_account_replication_policy,
-    finish_site_removal, iam_deletion_mark, iam_group_deletion_mark_entity, iam_group_member_deletion_mark_entity,
-    iam_item_deletion_mark_entities, iam_policy_deletion_mark_entity, iam_policy_mapping_deletion_mark_entity,
-    iam_user_deletion_mark_entity, infer_site_name, is_derived_site_replication_rule, legacy_site_replicator_state_secret,
-    lifecycle_rule_has_expiry, next_peer_edit_generation, next_site_removal_timestamp, normalize_peer_info,
-    normalize_peer_map_by_identity, parse_endpoint_refresh_status, peer_capability_response_supported, peer_edit_path_with_fence,
-    pending_endpoint_refresh, plan_site_removal, record_iam_deletion_marks, required_removal_peers,
+    SITE_REPLICATION_BUCKET_OP_LOCK, SITE_REPLICATION_EDIT_GENERATION_QUERY, SITE_REPLICATION_EDIT_ORIGIN_QUERY,
+    SITE_REPLICATION_ENDPOINT_REFRESH_RETRY_PATH, SITE_REPLICATION_PEER_EDIT_PATH, SiteRemovalPeerRequest,
+    SiteRemovalPeerResponse, SiteRemovalPlan, SiteReplicationBootstrapPlan, SiteReplicationDeleteBucketIntent,
+    SiteReplicationRepairExecutionRequest, SiteReplicationRepairMode, SiteReplicationRepairPreflight,
+    SiteReplicationRepairRequest, SiteReplicationRetryEvent, SiteReplicationRuntime, SiteReplicationState, StateCommit,
+    admit_site_removal, bucket_versioning_xml, decode_bucket_meta_wire_option, decode_bucket_meta_wire_value,
+    encode_service_account_replication_policy, finish_site_removal, iam_deletion_mark, iam_group_deletion_mark_entity,
+    iam_group_member_deletion_mark_entity, iam_item_deletion_mark_entities, iam_policy_deletion_mark_entity,
+    iam_policy_mapping_deletion_mark_entity, iam_user_deletion_mark_entity, infer_site_name, is_derived_site_replication_rule,
+    legacy_site_replicator_state_secret, lifecycle_rule_has_expiry, next_peer_edit_generation, next_site_removal_timestamp,
+    normalize_peer_info, normalize_peer_map_by_identity, parse_endpoint_refresh_status, peer_capability_response_supported,
+    peer_edit_path_with_fence, pending_endpoint_refresh, plan_site_removal, record_iam_deletion_marks, required_removal_peers,
     retry_event_replayed_by_bootstrap, retry_stats_for_state, runtime_peer_connection, site_removal_digest,
     site_removal_preflight_token, site_removal_status, site_replication_repair_operation_response,
     site_replication_repair_preflight_token, site_replication_repair_sites, site_replication_state_replicates_ilm_expiry,
@@ -100,7 +100,7 @@ pub(crate) use rustfs_site_replication::{
     ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, SITE_REPLICATION_PEER_CONNECT_TIMEOUT, SITE_REPLICATION_PEER_ERROR_DETAIL_LIMIT,
     SITE_REPLICATION_PEER_REQUEST_TIMEOUT, SiteReplicationIamDeletionReplay, build_custom_site_replication_peer_client,
     build_site_replication_rule, edit_generation_wall_clock, parse_site_replication_state, record_iam_deletion_marks_at,
-    site_replication_peer_wire_path, validate_peer_connection_inner,
+    validate_peer_connection_inner,
 };
 
 #[cfg(test)]
@@ -958,10 +958,6 @@ impl<'a> PeerAdminRequest<'a> {
         Self(rustfs_site_replication::PeerAdminRequest::post(&HOST, connection, path, access_key))
     }
 
-    pub(crate) fn with_session_token(self, session_token: &'a str) -> Self {
-        Self(self.0.with_session_token(session_token))
-    }
-
     pub(crate) fn with_client(self, client: &'a reqwest::Client) -> Self {
         Self(self.0.with_client(client))
     }
@@ -1175,14 +1171,32 @@ pub(crate) fn site_replication_enabled() -> BoxFuture<'static, S3Result<bool>> {
 
 /// Read the serving instance's topology, including any removal in progress.
 pub(crate) async fn site_replication_inactive_on(store: Arc<ECStore>) -> S3Result<bool> {
-    let bytes =
-        match read_config_preserve_empty_with_metadata_opts(store, state_lock::SITE_REPLICATION_STATE_PATH, &Default::default())
-            .await
-        {
-            Ok((bytes, _)) => bytes,
-            Err(StorageError::ConfigNotFound) => return Ok(true),
-            Err(_) => return Err(s3_error!(ServiceUnavailable)),
-        };
+    site_replication_inactive_inner(store, false).await
+}
+
+/// Keep the global state object locked through an IAM commit. The topology pin
+/// and the local lifecycle guard are acquired first, as for a standalone edit.
+pub(crate) async fn lock_inactive_site_replication(store: Arc<ECStore>) -> S3Result<WriteCommitGuard> {
+    state_lock::with_site_replication_state_lock_on(store.clone(), move |guard| async move {
+        if guard.lock_lost_signal().is_none() || !site_replication_inactive_inner(store, true).await? || guard.is_lock_lost() {
+            return Err(s3_error!(ServiceUnavailable));
+        }
+        Ok(guard)
+    })
+    .await
+}
+
+async fn site_replication_inactive_inner(store: Arc<ECStore>, no_lock: bool) -> S3Result<bool> {
+    let opts = StorageObjectOptions {
+        no_lock,
+        suppress_read_repair: no_lock,
+        ..Default::default()
+    };
+    let bytes = match read_config_preserve_empty_with_metadata_opts(store, state_lock::SITE_REPLICATION_STATE_PATH, &opts).await {
+        Ok((bytes, _)) => bytes,
+        Err(StorageError::ConfigNotFound) => return Ok(true),
+        Err(_) => return Err(s3_error!(ServiceUnavailable)),
+    };
     let state = rustfs_site_replication::parse_site_replication_state(&bytes).map_err(|_| s3_error!(ServiceUnavailable))?;
     Ok(!state.enabled() && !state.removal_pending() && state.pending_endpoint_refresh.is_none())
 }

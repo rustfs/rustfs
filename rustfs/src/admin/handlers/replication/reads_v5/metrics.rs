@@ -17,6 +17,22 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 struct Query {
     bucket: Option<String>,
     target: Option<String>,
+    view: Option<Detail>,
+}
+
+#[derive(Deserialize)]
+pub(super) enum Detail {
+    #[serde(rename = "DETAIL")]
+    Detail,
+}
+
+impl Query {
+    fn selection(&self) -> S3Result<Selection> {
+        if self.view.is_some() && (self.bucket.is_none() || self.target.is_some()) {
+            return Err(invalid());
+        }
+        Selection::parse(self.bucket.as_deref(), self.target.as_deref())
+    }
 }
 
 #[derive(Default)]
@@ -90,6 +106,51 @@ async fn bucket_names(reader: &Reader<'_>, selection: &Selection) -> S3Result<Ve
     Ok(buckets)
 }
 
+pub(super) enum Report {
+    Metrics,
+    Failures,
+}
+
+pub(super) async fn bucket_report(req: &mut AdminRequest, bucket: &str, report: Report) -> S3Result<AdminResponse> {
+    if req.method() != http::Method::GET {
+        return Err(s3_error!(MethodNotAllowed));
+    }
+    let app = app_context_from_envelope(req.envelope()).ok_or_else(unavailable)?;
+    let reader = Reader::new(req, AdminAction::GetReplicationMetricsAction, Some(bucket), "").await?;
+    if matches!(report, Report::Failures) {
+        crate::admin::handlers::cluster_v5::detail::require_enabled(reader.req, &["GetReplicationMetrics"])?;
+    }
+    if !app_context_from_envelope(reader.req.envelope()).is_some_and(|active| Arc::ptr_eq(&active, &app))
+        || !Arc::ptr_eq(&app.object_store(), &reader.store)
+        || (!single_node_deployment(&reader.store) && current_notification_system_for_context(Some(&app)).is_none())
+    {
+        return Err(unavailable());
+    }
+    let generation = reader.store.topology_generation();
+    let snapshot = reader.snapshot(bucket).await?;
+    let stamp = Stamp::new(configured(&snapshot, true)?.ok_or_else(unavailable)?);
+    let stats = cluster_replication_stats(bucket, Some(app.clone())).await;
+    let response = match report {
+        Report::Metrics => owned_json_response(
+            StatusCode::OK,
+            &crate::admin::replication_metrics_wire::MetricsWire::from(&stats.replication_stats),
+        ),
+        Report::Failures => {
+            let ledger = crate::admin::storage_api::replication::read_durable_mrf_backlog(reader.store.clone()).await;
+            owned_json_response(StatusCode::OK, &super::super::build_mrf_response(bucket.to_owned(), &stats, &ledger))
+        }
+    }?;
+    reader.recheck(bucket, &stamp).await?;
+    reader.authorize(bucket, "").await?;
+    if generation != reader.store.topology_generation()
+        || !app_context_from_envelope(reader.req.envelope())
+            .is_some_and(|active| Arc::ptr_eq(&active, &app) && Arc::ptr_eq(&active.object_store(), &reader.store))
+    {
+        return Err(unavailable());
+    }
+    Ok(response)
+}
+
 async fn sample(reader: &Reader<'_>, selection: &Selection) -> S3Result<Value> {
     let app = app_context_from_envelope(reader.req.envelope()).ok_or_else(unavailable)?;
     if !Arc::ptr_eq(&app.object_store(), &reader.store)
@@ -129,7 +190,10 @@ async fn sample(reader: &Reader<'_>, selection: &Selection) -> S3Result<Value> {
 impl Operation for GetReplicationMetricsV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let query: Query = parse_query(req.uri().query())?;
-        let selection = Selection::parse(query.bucket.as_deref(), query.target.as_deref())?;
+        let selection = query.selection()?;
+        if query.view.is_some() {
+            return bucket_report(&mut req, selection.bucket.as_deref().ok_or_else(invalid)?, Report::Metrics).await;
+        }
         let reader = Reader::new(&mut req, AdminAction::GetReplicationMetricsAction, selection.bucket.as_deref(), "").await?;
         let result = sample(&reader, &selection).await?;
         owned_json_response(StatusCode::OK, &result)
@@ -140,6 +204,31 @@ impl Operation for GetReplicationMetricsV5Handler {
 mod tests {
     use super::*;
     use crate::admin::storage_api::replication::BucketReplicationStat;
+
+    #[test]
+    fn details_require_one_bucket_without_an_arn_or_any_other_selectors() {
+        for raw in ["bucket=photos&view=DETAIL", "view=DETAIL&bucket=photos"] {
+            assert_eq!(
+                parse_query::<Query>(Some(raw))
+                    .unwrap()
+                    .selection()
+                    .unwrap()
+                    .bucket
+                    .as_deref(),
+                Some("photos")
+            );
+        }
+        for raw in [
+            "view=DETAIL",
+            "view=DETAIL&bucket=",
+            "view=DETAIL&bucket=a&bucket=b",
+            "view=DETAIL&bucket=photos&target=arn:aws:s3:::x",
+            "view=DETAIL&bucket=photos&view=DETAIL",
+            "view=raw&bucket=photos",
+        ] {
+            assert!(parse_query::<Query>(Some(raw)).and_then(|query| query.selection()).is_err());
+        }
+    }
 
     #[test]
     fn metrics_use_the_rolling_hour_and_never_attribute_bucket_queue_bytes_to_a_target() {

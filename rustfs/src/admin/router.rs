@@ -19,7 +19,7 @@ use super::storage_api::config::read_admin_config_without_migrate;
 use crate::admin::console::is_console_path;
 #[cfg(test)]
 use crate::admin::console::make_console_server;
-use crate::admin::handlers::oidc::is_oidc_path;
+use crate::admin::handlers::oidc::{is_oidc_path, is_v5_oidc_path};
 use crate::admin::handlers::s3_extension;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation as OwnedOperation};
 use crate::admin::runtime_sources::{ServerContextSlot, current_object_store_handle, current_region, current_server_config};
@@ -999,6 +999,17 @@ fn is_object_zip_download_token_path(method: &Method, uri: &Uri) -> bool {
         return false;
     }
 
+    if let Some(id) = uri
+        .path()
+        .strip_prefix("/rustfs/admin/media/v5/objectZipDownloads/")
+        .and_then(|s| s.strip_suffix(".zip"))
+    {
+        return uuid::Uuid::parse_str(id).is_ok_and(|value| value.to_string() == id)
+            && uri
+                .query()
+                .and_then(|query| query.strip_prefix("token="))
+                .is_some_and(|token| !token.is_empty() && !token.contains('&'));
+    }
     let path = canonicalize_admin_path(uri.path());
     path.starts_with(&format!("{ADMIN_PREFIX}{ADMIN_OBJECT_ZIP_DOWNLOADS_PATH}/"))
         && path.ends_with(".zip")
@@ -1096,6 +1107,11 @@ impl<T> S3Router<T> {
             ("GetKmsKey", "RotateKmsKey"),
             ("GetKmsKey", "DestroyKmsKey"),
             ("GetOperation", "RotateKmsKey"),
+            ("GetConfigurationDirectives", "UpdateConfigurationDirectives"),
+            ("GetIntegrityJob", "CreateIntegrityJobFromManifest"),
+            ("GetSiteAdminEndpoint", "RegisterSiteAdminEndpoint"),
+            ("GetKmsConfig", "ConfigureKms"),
+            ("GetKmsConfig", "ReconfigureKms"),
             ("GetKms", "StopKms"),
             ("GetKms", "ReloadKms"),
             ("GetOperation", "ReloadKms"),
@@ -1335,6 +1351,9 @@ impl<T> S3Router<T> {
             }
         };
         if is_admin_v5_path(path) {
+            if (method == Method::GET && is_v5_oidc_path(path)) || is_object_zip_download_token_path(method, uri) {
+                return Ok(());
+            }
             if crate::auth::get_request_auth_type_with_query(headers, uri.query()) != crate::auth::AuthType::Signed {
                 return Err(access_denied("A SigV4 header signature is required"));
             }
@@ -1356,7 +1375,7 @@ impl<T> S3Router<T> {
         }
 
         // Allow unauthenticated access to OIDC endpoints (user not yet authenticated)
-        if is_oidc_path(path) {
+        if is_oidc_path(method, path) {
             return Ok(());
         }
 
@@ -1438,6 +1457,11 @@ fn dispatch_with_v5_errors<T: OwnedOperation>(
             let result = if let Ok(mat) = router.table.at(&key) {
                 let mut request = AdminRequest::new(envelope, body).with_management_listener(router.management_listener);
                 request.disabled_v5_methods.clone_from(&router.disabled_v5_methods);
+                // Keep the state cookie on its dedicated response channel and
+                // preserve redirects instead of applying JSON response framing.
+                if is_v5_oidc_path(request.uri().path()) {
+                    return mat.value.call(request, mat.params).await;
+                }
                 let result = mat.value.call(request, mat.params).await;
                 if preserve_v5_refusal {
                     return result.map(|response| super::handlers::admin_v5::response(Ok(response)));
@@ -3293,6 +3317,24 @@ mod tests {
             .check_access(&mut req)
             .await
             .expect("token download navigation should reach the handler");
+        let id = uuid::Uuid::new_v4();
+        let base = format!("/rustfs/admin/media/v5/objectZipDownloads/{id}.zip");
+        req.uri = format!("{base}?token=abc").parse().unwrap();
+        router.check_access(&mut req).await.unwrap();
+        for path in [
+            base.clone(),
+            format!("{base}?token="),
+            format!("{base}?token=abc&token=other"),
+            format!("{base}?other=x&token=abc"),
+            format!("{base}/other?token=abc"),
+            "/rustfs/admin/media/v5/objectZipDownloads/invalid.zip?token=abc".to_owned(),
+        ] {
+            req.uri = path.parse().unwrap();
+            assert!(router.check_access(&mut req).await.is_err(), "{path}");
+        }
+        req.uri = format!("{base}?token=abc").parse().unwrap();
+        req.method = Method::POST;
+        assert!(router.check_access(&mut req).await.is_err());
     }
 
     #[tokio::test]

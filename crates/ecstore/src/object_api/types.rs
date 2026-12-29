@@ -1504,6 +1504,10 @@ pub struct ObjectOptions {
 
     pub data_movement: bool,
     pub raw_data_movement_read: bool,
+    /// In-memory source manifest for preserving distinct or missing ETags.
+    /// Only the storage mover can construct this context.
+    #[doc(hidden)]
+    pub data_movement_part_etags: Option<crate::data_movement::DataMovementPartEtags>,
     /// Data-movement source cleanup only: transitioned source versions whose
     /// committed target copy now references their remote object. Deleting one
     /// of them appends no tier free version. Storage-owned; callers outside
@@ -1532,6 +1536,10 @@ pub struct ObjectOptions {
     pub preserve_etag: Option<String>,
     pub metadata_chg: bool,
     pub http_preconditions: Option<HTTPPreconditions>,
+    /// Buffered IAM imports must observe a create conflict under the commit lock.
+    /// An unlocked preflight can see a provisional record that later rolls back.
+    #[doc(hidden)]
+    pub iam_migration_create: bool,
     /// Internal create-only writes may also preserve an acknowledged deletion.
     /// Evaluated with `http_preconditions` under the namespace commit lock.
     pub preserve_delete_marker: bool,
@@ -2002,6 +2010,10 @@ impl ObjectOptions {
             quota_limit,
         });
         self.quota_admission.is_some()
+    }
+
+    pub(crate) fn should_preflight_put(&self) -> bool {
+        self.http_preconditions.is_some() && !self.iam_migration_create
     }
 
     pub(crate) fn overwrites_existing_version(&self) -> bool {

@@ -76,6 +76,17 @@ fn directory_preflight_rejects_blocked_and_unverifiable_sources_without_claiming
         let req = TestRequest::new(http::Method::POST, "/rustfs/admin/v5/decommissions")
             .extension(slot)
             .build();
+        let id = uuid::Uuid::new_v4().to_string();
+        let request = || Request::for_owner(&req, "CreateDecommission", Some(&id), &[0], || Ok([1; 32])).unwrap();
+        let coordinator = coordinate_decommission_start(&store).await.expect("preflight coordinator");
+        let mut coordinator = Arc::try_unwrap(coordinator).expect("private grant");
+        assert!(coordinator.release());
+        let Err(error) = admit(&store, request(), Some(&[0]), Some(&coordinator)).await else {
+            panic!("revoked coordinator admitted");
+        };
+        assert_eq!(error.code(), &S3ErrorCode::ServiceUnavailable);
+        assert!(request().lookup(&store).await.expect("receipt lookup").is_none());
+
         // The source holding this record is occupied. A different source
         // cannot be proved independent of the unreadable binding table.
         com::save_config(store.pools[0].clone(), "s3express/state.json", b"invalid".to_vec())
@@ -89,13 +100,74 @@ fn directory_preflight_rejects_blocked_and_unverifiable_sources_without_claiming
                     .expect("build decommission receipt key")
             };
             for _ in 0..2 {
-                let Err(error) = admit(&store, request(), Some(&sources)).await else {
+                let Err(error) = admit(&store, request(), Some(&sources), None).await else {
                     panic!("unsafe directory source admitted");
                 };
                 assert_eq!(error.code(), &expected);
                 assert!(request().lookup(&store).await.expect("check request ID").is_none());
             }
         }
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn decommission_window_rechecks_the_installed_endpoints_before_control() {
+    use crate::app::gating_test_env::{isolated_multi_pool_ecstore_with_context, run_large_stack_test};
+
+    run_large_stack_test("decommission-target-topology", || async {
+        let (_dir, _paths, store, ctx) = isolated_multi_pool_ecstore_with_context().await;
+        let original = store.instance_endpoints().expect("instance topology");
+        assert!(store.decommission_pool_leader(1).expect("local leader"));
+        store
+            .prepare_scanner_pause_backlog_retirement_for_test(1, 1024)
+            .await
+            .expect("seed a run");
+        let current = store.admin_pool_meta_read_snapshot().await.expect("durable run").pools[1].last_update;
+        let mut replacement = original.clone();
+        replacement.0[0].endpoints.as_mut().swap(0, 1);
+        assert!(ctx.replace_endpoints(replacement).is_some());
+        assert!(
+            store.decommission_pool_leader(1).is_err(),
+            "a partially replaced topology is not authoritative"
+        );
+        let rejected = store
+            .decommission_cancel_if_in_window(
+                1,
+                move |row| row.last_update == current,
+                Some(lock_maintenance_for_decommission(store.clone(), false)),
+            )
+            .await;
+        assert!(matches!(rejected, Err(StorageError::PreconditionFailed)));
+        assert_eq!(
+            store.admin_pool_meta_read_snapshot().await.expect("untouched run").pools[1].last_update,
+            current
+        );
+        assert!(ctx.replace_endpoints(original).is_some());
+        let stopped = store
+            .decommission_cancel_if_in_window(
+                1,
+                move |row| row.last_update == current,
+                Some(lock_maintenance_for_decommission(store.clone(), false)),
+            )
+            .await
+            .expect("cancel on the original leader");
+        assert!(stopped.decommission.as_ref().is_some_and(|info| info.canceled));
+        store
+            .clear_decommission_if_in_window(
+                1,
+                move |row| row.last_update == stopped.last_update,
+                Some(lock_maintenance_for_decommission(store.clone(), false)),
+            )
+            .await
+            .expect("clear exact cancellation under its lease");
+        let cleared = store.admin_pool_meta_read_snapshot().await.expect("clear persisted");
+        assert!(
+            cleared.pools[1]
+                .decommission
+                .as_ref()
+                .is_none_or(|info| !info.has_decommission_state())
+        );
     });
 }
 
@@ -138,6 +210,63 @@ fn decommission_accepts_only_the_documented_request_id_location() {
         assert!(serde_json::from_value::<Control>(json!({"etag":etag(),"requestId":bad})).is_err());
     }
     assert!(serde_json::from_value::<Control>(json!({"etag":etag(),"force":true})).is_err());
+}
+
+#[test]
+#[serial_test::serial]
+fn maintenance_window_conflict_maps_to_operation_aborted_without_masking_etag_mismatch() {
+    use crate::app::gating_test_env::{isolated_multi_pool_ecstore_with_context, run_large_stack_test};
+    use crate::pool_reload::POOL_MAINTENANCE_CONFIG_FILE;
+    use crate::storage::storage_api::ecstore_config::com;
+
+    assert_eq!(
+        map_decommission_error(StorageError::PreconditionFailed, true).code(),
+        &S3ErrorCode::OperationAborted
+    );
+    assert_eq!(
+        map_decommission_error(StorageError::PreconditionFailed, false)
+            .code()
+            .as_str(),
+        "EtagMismatch"
+    );
+
+    run_large_stack_test("decommission-window-conflict-mapping", || async {
+        let (_dir, _paths, store, _ctx) = isolated_multi_pool_ecstore_with_context().await;
+        store
+            .prepare_scanner_pause_backlog_retirement_for_test(1, 1024)
+            .await
+            .expect("seed a run");
+
+        // 1. Without a blocking maintenance window, a predicate/ETag mismatch keeps EtagMismatch.
+        let (window_conflict, window) = decommission_window(store.clone(), false);
+        let mismatch = store
+            .decommission_cancel_if_in_window(1, |_| false, Some(window))
+            .await
+            .expect_err("mismatched predicate must fail");
+        assert!(!window_conflict.load(Ordering::SeqCst));
+        assert_eq!(
+            map_decommission_error(mismatch, window_conflict.load(Ordering::SeqCst))
+                .code()
+                .as_str(),
+            "EtagMismatch"
+        );
+
+        // 2. With an active non-decommission maintenance window, PreconditionFailed maps to OperationAborted.
+        com::save_config(
+            store.clone(),
+            POOL_MAINTENANCE_CONFIG_FILE,
+            br#"{"epoch":1,"active":true,"mode":"expand"}"#.to_vec(),
+        )
+        .await
+        .expect("seed active expand maintenance window");
+        let (window_conflict, window) = decommission_window(store.clone(), true);
+        let blocked = window.await.expect_err("active expand window must block decommission start");
+        assert!(window_conflict.load(Ordering::SeqCst));
+        assert_eq!(
+            map_decommission_error(blocked, window_conflict.load(Ordering::SeqCst)).code(),
+            &S3ErrorCode::OperationAborted
+        );
+    });
 }
 
 proptest! {

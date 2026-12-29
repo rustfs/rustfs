@@ -236,3 +236,27 @@ proptest! {
         prop_assert!(!uuid_v4(&suffix) || suffix.len()==36);
     }
 }
+
+#[tokio::test]
+async fn named_heal_methods_preserve_target_and_cancel_only_the_observed_generation() {
+    let replies = [ACCEPTED, PAGE, ACCEPTED, r#"{"accepted":true,"state":"CANCELLED"}"#];
+    let server = TestServer::sequence(replies.into_iter().map(|v| (v.to_owned(), 200, String::new())).collect()).await;
+    let sdk = client(&server);
+    let (bucket, prefix) = (Some("assets"), Some("目录/a + %2F/"));
+    let created = sdk
+        .heal_start(bucket, prefix, &HealOpts::default(), false)
+        .await
+        .expect("create");
+    assert!(uuid_v4(server.recorded().query.strip_prefix("requestId=").expect("request ID")));
+    let page = sdk
+        .heal_status_since(bucket, prefix, &created.name, Some("a+/="))
+        .await
+        .expect("page");
+    assert_eq!(page.next_page_token.as_deref(), Some("next_page"));
+    assert_eq!(server.recorded().query, "pageSize=100&pageToken=a%2B%2F%3D");
+    assert!(sdk.heal_stop(bucket, prefix, Some(NAME)).await.expect("cancel").accepted);
+    let b: Value = serde_json::from_str(&server.recorded().body).expect("cancel body");
+    assert_eq!(b["etag"], ETAG);
+    assert!(sdk.heal_stop(bucket, prefix, None).await.is_err());
+    assert_eq!(server.request_count(), 4);
+}
