@@ -77,6 +77,28 @@ pub fn init_tracing() {
     });
 }
 
+/// Run an IAM deletion test on a two-worker runtime. The full ECStore purge
+/// path can exceed libtest's default stack on both the test and worker threads.
+///
+/// # Panics
+/// Panics if the thread or runtime cannot start, or if the test panics.
+pub fn run_cascade_test(test: impl AsyncFnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(8 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .expect("build IAM cascade test runtime");
+            runtime.block_on(test());
+        })
+        .expect("spawn IAM cascade test thread")
+        .join()
+        .expect("IAM cascade test thread panicked");
+}
+
 /// A real single-pool, single-set `ECStore` built over per-test temp-dir
 /// "disks". Build one with [`TestECStoreEnv::builder`].
 ///

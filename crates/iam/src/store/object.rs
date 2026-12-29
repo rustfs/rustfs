@@ -3061,9 +3061,13 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn binding_revision_excludes_recreated_identities_and_external_mappings() {
+    fn binding_revision_excludes_recreated_identities_and_external_mappings() {
+        rustfs_test_utils::run_cascade_test(check_binding_revisions_after_recreation);
+    }
+
+    async fn check_binding_revisions_after_recreation() {
         use crate::{
             manager::IamCache,
             store::{Store, UserType},
