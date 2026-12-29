@@ -6707,6 +6707,15 @@ impl SetDisks {
                 false
             };
             fi.add_object_part(1, etag, w_size, mod_time, actual_size, index_op, None);
+            if let Some(source) = &opts.data_movement_part_etags {
+                if !opts.data_movement {
+                    return Err(Error::PartMissingOrCorrupt);
+                }
+                source.restore_single_put(&mut fi.parts[0])?;
+                if opts.preserve_etag.is_none() {
+                    fi.metadata.remove("etag");
+                }
+            }
             fi.parts[0].integrity = part_integrity;
             fi.persist_shard_integrity()?;
             if opts.data_movement {

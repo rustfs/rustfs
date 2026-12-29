@@ -335,6 +335,39 @@ pub struct SourceConditionV1 {
     pub lineage: SourceLineage,
     pub generation: SourceGeneration,
     pub attempt: Uuid,
+    /// Transport only. Binds each transfer ETag omitted by the final source
+    /// manifest to its exact part number before disks link the staged files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub movement_part_etags_sha256: Option<[u8; 32]>,
+}
+
+/// Hash only those staged generations whose final part ETag is absent.
+/// Number and length frame every value independently of the host word size.
+pub(crate) struct MovementPartEtagsDigest(Sha256);
+
+impl MovementPartEtagsDigest {
+    pub(crate) fn new() -> Self {
+        Self(Sha256::new_with_prefix(b"rustfs-data-movement-part-etags-v1\0"))
+    }
+
+    pub(crate) fn add(&mut self, part: &rustfs_filemeta::ObjectPartInfo) -> Result<()> {
+        if part.etag.is_empty() {
+            return Err(DiskError::FileCorrupt);
+        }
+        self.0
+            .update(u64::try_from(part.number).map_err(|_| DiskError::FileCorrupt)?.to_be_bytes());
+        self.0.update(
+            u64::try_from(part.etag.len())
+                .map_err(|_| DiskError::FileCorrupt)?
+                .to_be_bytes(),
+        );
+        self.0.update(part.etag.as_bytes());
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1553,6 +1586,7 @@ pub fn capture_source_condition(
         lineage,
         generation,
         attempt,
+        movement_part_etags_sha256: None,
     })
 }
 impl SourceConditionV1 {
