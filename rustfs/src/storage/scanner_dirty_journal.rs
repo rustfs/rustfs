@@ -506,23 +506,44 @@ async fn flush_pending_durable_dirty_usage_journal(
     owner: &str,
     timeout: Duration,
 ) -> bool {
+    flush_pending_durable_dirty_usage_journal_with(shared, timeout, move |state| {
+        let store = store.clone();
+        let owner = owner.to_string();
+        async move { flush_durable_dirty_usage_journal(store, &owner, &state).await }
+    })
+    .await
+}
+
+async fn flush_pending_durable_dirty_usage_journal_with<F, Fut>(shared: &SharedJournal, timeout: Duration, mut flush: F) -> bool
+where
+    F: FnMut(JournalState) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let result = tokio::time::timeout(timeout, async {
         let _flush_guard = shared.flush_lock.lock().await;
-        let snapshot = {
-            let pending = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            (pending.revision != pending.persisted_revision).then(|| (pending.state.clone(), pending.revision))
-        };
-        let Some((snapshot, revision)) = snapshot else {
-            return true;
-        };
-        if !flush_durable_dirty_usage_journal(store, owner, &snapshot).await {
-            return false;
+        loop {
+            let snapshot = {
+                let pending = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if pending.revision == u64::MAX {
+                    return false;
+                }
+                (pending.revision != pending.persisted_revision).then(|| (pending.state.clone(), pending.revision))
+            };
+            let Some((snapshot, revision)) = snapshot else {
+                return true;
+            };
+            if !flush(snapshot).await {
+                return false;
+            }
+            let mut pending = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.confirm_flush(revision);
+            let flushed = pending.revision == pending.persisted_revision;
+            drop(pending);
+            shared.changed.notify_one();
+            if flushed {
+                return true;
+            }
         }
-        let mut pending = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        pending.confirm_flush(revision);
-        drop(pending);
-        shared.changed.notify_one();
-        true
     })
     .await;
     match result {
@@ -686,8 +707,8 @@ mod tests {
         DURABLE_DIRTY_USAGE_REPLAY_MAX_TOP_LEVEL_ENTRIES, DurableDirtyUsageJournal, JournalState, OwnedReplayRecord,
         PendingJournal, SharedJournal, decode_owned_replay_record, durable_dirty_usage_journal_retry_interval,
         durable_dirty_usage_owner, durable_dirty_usage_replay_object, encode_owned_replay_record,
-        flush_durable_dirty_usage_journal, flush_pending_durable_dirty_usage_journal, replay_durable_dirty_usage_journal,
-        run_durable_dirty_usage_journal,
+        flush_durable_dirty_usage_journal, flush_pending_durable_dirty_usage_journal,
+        flush_pending_durable_dirty_usage_journal_with, replay_durable_dirty_usage_journal, run_durable_dirty_usage_journal,
     };
     use rustfs_scanner::{
         ScannerDirtyUsageBucket, ScannerDurableDirtyUsageReplayEntry, ScannerDurableDirtyUsageReplayRecord,
@@ -1101,6 +1122,81 @@ mod tests {
             flush_pending_durable_dirty_usage_journal(&shared, env.ecstore.clone(), &owner, Duration::from_secs(5)).await,
             "shutdown flush must persist once the in-flight flush releases the lock"
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_flush_retries_mutation_recorded_during_flush_io() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut pending = PendingJournal::default();
+        pending
+            .state
+            .record_mutation("first".to_string(), "prefix/object", 7, SegmentInvalidationProducerIdentity::PutObject);
+        pending.changed();
+        let shared = Arc::new(SharedJournal {
+            pending: Mutex::new(pending),
+            changed: Arc::new(Notify::new()),
+            flush_lock: tokio::sync::Mutex::new(()),
+            failed_attempts: std::sync::atomic::AtomicU64::new(0),
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let shared_for_flush = shared.clone();
+        let calls_for_flush = calls.clone();
+        let flushed = flush_pending_durable_dirty_usage_journal_with(&shared, Duration::from_secs(5), move |state| {
+            let shared = shared_for_flush.clone();
+            let calls = calls_for_flush.clone();
+            async move {
+                let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                assert_eq!(state.buckets.len(), call, "each flush must snapshot the latest mutations");
+                if call == 1 {
+                    let mut pending = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    pending.state.record_mutation(
+                        "second".to_string(),
+                        "prefix/object",
+                        9,
+                        SegmentInvalidationProducerIdentity::PutObject,
+                    );
+                    pending.changed();
+                }
+                true
+            }
+        })
+        .await;
+        assert!(flushed, "shutdown flush must persist mutations recorded while I/O was in flight");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let pending = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(pending.revision, 2);
+        assert_eq!(pending.persisted_revision, 2);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn shutdown_flush_rejects_exhausted_journal_revision() {
+        let env = journal_test_env().await;
+        let owner = durable_dirty_usage_owner("shutdown-saturated:9000").expect("owner");
+        let mut pending = PendingJournal::default();
+        pending.state.record_mutation(
+            "saturated".to_string(),
+            "prefix/object",
+            7,
+            SegmentInvalidationProducerIdentity::PutObject,
+        );
+        pending.revision = u64::MAX;
+        let shared = Arc::new(SharedJournal {
+            pending: Mutex::new(pending),
+            changed: Arc::new(Notify::new()),
+            flush_lock: tokio::sync::Mutex::new(()),
+            failed_attempts: std::sync::atomic::AtomicU64::new(0),
+        });
+        assert!(
+            !flush_pending_durable_dirty_usage_journal(&shared, env.ecstore.clone(), &owner, Duration::from_secs(5)).await,
+            "an exhausted revision must fail shutdown flush rather than clear unclean markers"
+        );
+        assert_eq!(shared.pending.lock().expect("pending").persisted_revision, 0);
+        assert!(matches!(
+            super::super::read_config(env.ecstore.clone(), &durable_dirty_usage_replay_object(&owner)).await,
+            Err(super::Error::ConfigNotFound)
+        ));
     }
 
     #[tokio::test]
