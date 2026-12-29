@@ -5597,6 +5597,7 @@ impl SetDisks {
                         .metadata_less_data_dir_heal_result(bucket, object, &cleanup, false)
                         .await;
                     result.detail = single_drive_corrupt_discard_detail(&cleanup, already_absent);
+                    let reclaimed_metadata_less = cleanup.matched > 0;
                     if let Some(cleanup_error) = cleanup.first_error {
                         return Ok((result, Some(Error::from(cleanup_error))));
                     }
@@ -5604,7 +5605,7 @@ impl SetDisks {
                         return Err(Error::from(DiskError::DiskOngoingReq));
                     }
                     if !opts.dry_run
-                        && (proof.allow_unversioned || !version_id.is_empty())
+                        && (proof.allow_unversioned || !version_id.is_empty() || reclaimed_metadata_less)
                         && !disks.is_empty()
                         && disks.iter().all(Option::is_some)
                         && errs

@@ -63,20 +63,24 @@ struct Fixture {
     storage: Arc<ECStoreHealStorage>,
 }
 
-async fn single_disk_fixture(bucket: &str) -> Fixture {
+async fn fixture_with_versioning(bucket: &str, versioned: bool) -> Fixture {
     let temp = tempfile::tempdir().expect("create single-drive disk directory");
     let env = rustfs_test_utils::TestECStoreEnv::builder()
         .disk_count(1)
         .base_dir(temp.path())
         .build()
         .await;
-    env.make_bucket(bucket, true).await;
+    env.make_bucket(bucket, versioned).await;
     let storage = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
     Fixture {
         _temp: temp,
         env,
         storage,
     }
+}
+
+async fn single_disk_fixture(bucket: &str) -> Fixture {
+    fixture_with_versioning(bucket, true).await
 }
 
 async fn put_versioned(env: &rustfs_test_utils::TestECStoreEnv, bucket: &str, key: &str, body: &[u8]) {
@@ -93,6 +97,20 @@ async fn put_versioned(env: &rustfs_test_utils::TestECStoreEnv, bucket: &str, ke
         )
         .await
         .expect("write versioned object");
+    let lock = env.ecstore.new_ns_lock(bucket, key).await.expect("fixture namespace lock");
+    let settled = lock
+        .get_write_lock(Duration::from_secs(30))
+        .await
+        .expect("PUT publication must finish");
+    drop(settled);
+}
+
+async fn put_unversioned(env: &rustfs_test_utils::TestECStoreEnv, bucket: &str, key: &str, body: &[u8]) {
+    let mut reader = PutObjReader::from_vec(body.to_vec());
+    env.ecstore
+        .put_object(bucket, key, &mut reader, &ObjectOptions::default())
+        .await
+        .expect("write unversioned object");
     let lock = env.ecstore.new_ns_lock(bucket, key).await.expect("fixture namespace lock");
     let settled = lock
         .get_write_lock(Duration::from_secs(30))
@@ -616,6 +634,48 @@ async fn assert_versioned_heal_retry_reclaims_orphan_data_dir_after_partial_disc
     assert!(
         !object_dir.exists(),
         "orphaned metadata-less data directories must be reclaimed before certifying absence"
+    );
+}
+
+async fn assert_unversioned_heal_retry_reclaims_orphan_data_dir_after_partial_discard() {
+    let bucket = "discard-retry-orphan-unversioned";
+    let key = "target/object.bin";
+    let fixture = fixture_with_versioning(bucket, false).await;
+    put_unversioned(&fixture.env, bucket, key, &vec![b'u'; 200 * 1024]).await;
+    let object_dir = fixture.env.disk_paths[0].join(bucket).join(key);
+    let meta_path = object_dir.join("xl.meta");
+    let incarnation = fixture
+        .env
+        .ecstore
+        .bucket_incarnation_id_from_disk(bucket)
+        .await
+        .expect("read bucket incarnation");
+    tokio::fs::remove_file(&meta_path)
+        .await
+        .expect("simulate partial discard that unlinked xl.meta before data directories");
+    assert!(object_dir.exists(), "orphaned data directory must exist before retry");
+
+    let result = fixture
+        .storage
+        .heal_object_at_incarnation(bucket, key, None, incarnation, &discard_opts())
+        .await
+        .expect("unversioned heal retry must reclaim the orphan directory");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(result.corrupt_index_discarded, "retry must certify the whole-index discard");
+    let receipt = result.receipt.expect("authoritative absence receipt");
+    assert_eq!(receipt.identity.version_id, None);
+    assert!(
+        !object_dir.exists(),
+        "orphaned metadata-less data directories must be reclaimed before certifying absence"
+    );
+}
+
+#[test]
+#[serial]
+fn discard_unversioned_heal_retry_reclaims_orphan_data_dirs() {
+    run_with_large_stack(
+        "discard-retry-orphan-unversioned",
+        assert_unversioned_heal_retry_reclaims_orphan_data_dir_after_partial_discard,
     );
 }
 
