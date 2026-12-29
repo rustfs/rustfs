@@ -14056,6 +14056,7 @@
           "format_version",
           "id",
           "bucket",
+          "bucket_incarnation",
           "request",
           "state",
           "revision",
@@ -14066,6 +14067,7 @@
           "format_version": {"type": "integer", "minimum": 0},
           "id": {"type": "string", "format": "uuid"},
           "bucket": {"type": "string"},
+          "bucket_incarnation": {"type": "string", "format": "uuid"},
           "request": {"$ref": "#/components/schemas/IntegrityManifest"},
           "state": {
             "type": "string",

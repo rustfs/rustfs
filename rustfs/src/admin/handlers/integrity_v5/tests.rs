@@ -192,15 +192,40 @@ fn detail_inventory_keeps_version_cursors_and_bounds() {
 }
 
 #[test]
-fn job_detail_redacts_internal_fields_and_matches_openapi_schema() {
+fn public_bucket_incarnation_matches_cli_shared_vector() {
+    let deployment = Uuid::parse_str("44444444-4444-4444-8444-444444444444").expect("deployment");
+    let generation = Uuid::parse_str("22222222-2222-4222-8222-222222222222").expect("generation");
+    let expected = Uuid::parse_str("d56aa0a8-2994-58cb-9e2b-b5fa0b6f33cf").expect("expected vector");
+    assert_eq!(public_bucket_incarnation(deployment, "bucket", generation), expected);
+    assert_ne!(expected, generation);
+}
+
+#[test]
+fn job_detail_projects_bucket_incarnation_redacts_internal_fields_and_matches_openapi_schema() {
     let mut stored = job();
     stored.last_error = Some("raw-storage-error-secret".to_owned());
     let deployment = Uuid::new_v4();
+    let expected_projected = public_bucket_incarnation(deployment, "photos", stored.bucket_incarnation);
+    let raw_incarnation = stored.bucket_incarnation.to_string();
     let detail = job_detail(deployment, "photos", stored.id, &stored).expect("redacted job detail");
     assert_eq!(detail["id"], stored.id.to_string());
     assert_eq!(detail["bucket"], "photos");
-    assert!(detail.get("bucket_incarnation").is_none());
+    assert_eq!(detail["bucket_incarnation"], expected_projected.to_string());
+    assert_ne!(detail["bucket_incarnation"], raw_incarnation);
     assert!(detail.get("last_error").is_none());
+
+    let page = service::InventoryPage {
+        observed_at: "2026-12-29T00:00:00Z".to_owned(),
+        bucket_incarnation: stored.bucket_incarnation,
+        items: Vec::new(),
+        is_truncated: false,
+        next_key_marker: None,
+        next_version_marker: None,
+    };
+    let projected_page = inventory_detail(deployment, "photos", page);
+    assert_eq!(projected_page.bucket_incarnation, expected_projected);
+    assert_ne!(projected_page.bucket_incarnation, stored.bucket_incarnation);
+
     let results = detail["results"].as_array().expect("results array");
     assert_eq!(results.len(), 2);
     for row in results {
@@ -212,14 +237,15 @@ fn job_detail_redacts_internal_fields_and_matches_openapi_schema() {
         "raw-storage-error-secret",
         "sensitive",
         "source_fingerprint",
-        "bucket_incarnation",
         "last_error",
+        raw_incarnation.as_str(),
     ] {
         assert!(!text.contains(forbidden), "detail leaked {forbidden}: {text}");
     }
 
     let spec: Value = serde_json::from_str(include_str!("../../openapi.v5.json")).expect("openapi v5");
     let schema = &spec["components"]["schemas"]["IntegrityJobDetail"];
+    assert_eq!(schema["properties"]["bucket_incarnation"], json!({"type": "string", "format": "uuid"}));
     let expected_keys: std::collections::BTreeSet<&str> = schema["required"]
         .as_array()
         .expect("required keys")
@@ -307,6 +333,35 @@ fn integrity_v5_object_prefix_deny_blocks_manifest_prefix_resume_and_detail() {
         iam.policy_db_set(restricted, UserType::Reg, false, restricted)
             .await
             .expect("attach restricted policy");
+
+        let public_only = "integrity-public-only";
+        let public_only_secret = "integrityPublicOnlySecret123";
+        let public_only_policy = Policy::parse_config(
+            br#"{
+                "Version":"2012-10-17",
+                "Statement":[
+                    {"Effect":"Allow","Action":["admin:StartBatchJob","admin:DescribeBatchJob","admin:InspectData"],"Resource":["arn:aws:s3:::photos","arn:aws:s3:::photos/public/*"]},
+                    {"Effect":"Deny","Action":["admin:StartBatchJob","admin:DescribeBatchJob","admin:InspectData"],"Resource":["arn:aws:s3:::photos/private/*"]}
+                ]
+            }"#,
+        )
+        .expect("public-only policy parses");
+        iam.set_policy(public_only, public_only_policy)
+            .await
+            .expect("store public-only policy");
+        iam.create_user(
+            public_only,
+            &AddOrUpdateUserReq {
+                secret_key: public_only_secret.to_owned(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create public-only user");
+        iam.policy_db_set(public_only, UserType::Reg, false, public_only)
+            .await
+            .expect("attach public-only policy");
 
         let app = Arc::new(AppContext::with_default_interfaces(
             Arc::clone(&env.ecstore),
@@ -404,6 +459,88 @@ fn integrity_v5_object_prefix_deny_blocks_manifest_prefix_resume_and_detail() {
             assert_eq!(err.code(), &S3ErrorCode::AccessDenied, "prefix={prefix}");
         }
 
+        // 3b. Path traversal keys and target_keys are rejected with 400 at admission
+        // even when caller has Allow on public/* and Deny on private/*.
+        for (ak, sk) in [(restricted, restricted_secret), (public_only, public_only_secret)] {
+            for body in [
+                json!({
+                    "mode": "audit",
+                    "items": [{"key": "public/../private/secret", "version_id": null, "expected_sha256": null, "target_key": null}],
+                    "bytes_per_second": 65536,
+                    "max_object_bytes": 1024
+                }),
+                json!({
+                    "mode": "migrate",
+                    "items": [{"key": "public/ok.bin", "version_id": null, "expected_sha256": null, "target_key": "public/../private/secret"}],
+                    "bytes_per_second": 65536,
+                    "max_object_bytes": 1024
+                }),
+            ] {
+                let err = CreateIntegrityJobFromManifestV5Handler
+                    .call(
+                        make_req(
+                            Method::POST,
+                            "/rustfs/admin/v5/buckets/photos/integrityJobs:createFromManifest",
+                            ak,
+                            sk,
+                            Some(body.to_string()),
+                        ),
+                        bucket_router.at("/photos").unwrap().params,
+                    )
+                    .await
+                    .expect_err("traversal key or target_key must fail at admission");
+                assert_eq!(err.code(), &S3ErrorCode::InvalidArgument, "user={ak} body={body}");
+            }
+
+            let err = CreateIntegrityJobV5Handler
+                .call(
+                    make_req(
+                        Method::POST,
+                        "/rustfs/admin/v5/buckets/photos/integrityJobs",
+                        ak,
+                        sk,
+                        Some(json!({"mode":"AUDIT","prefix":"public/../private"}).to_string()),
+                    ),
+                    bucket_router.at("/photos").unwrap().params,
+                )
+                .await
+                .expect_err("traversal prefix must fail at admission");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidArgument, "user={ak}");
+        }
+
+        // 3c. > MAX_ITEMS manifest is rejected with 400 BEFORE per-object IAM authorization
+        // (even though every item targets the explicitly denied private/* prefix).
+        let oversized_items: Vec<Value> = (0..=service::MAX_ITEMS)
+            .map(|i| json!({"key": format!("private/secret-{i}.bin"), "version_id": null, "expected_sha256": null, "target_key": null}))
+            .collect();
+        let oversized_manifest = json!({
+            "mode": "audit",
+            "items": oversized_items,
+            "bytes_per_second": 65536,
+            "max_object_bytes": 1024
+        });
+        let err = CreateIntegrityJobFromManifestV5Handler
+            .call(
+                make_req(
+                    Method::POST,
+                    "/rustfs/admin/v5/buckets/photos/integrityJobs:createFromManifest",
+                    restricted,
+                    restricted_secret,
+                    Some(oversized_manifest.to_string()),
+                ),
+                bucket_router.at("/photos").unwrap().params,
+            )
+            .await
+            .expect_err("> MAX_ITEMS manifest must fail before per-object IAM");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+
+        let raw_incarnation = env
+            .ecstore
+            .bucket_incarnation_id_from_disk("photos")
+            .await
+            .expect("raw bucket incarnation");
+        let expected_incarnation = public_bucket_incarnation(env.ecstore.id, "photos", raw_incarnation);
+
         // 4. Root creates a job on private/secret.bin; restricted user cannot Resume or GET ?view=DETAIL.
         let created = CreateIntegrityJobFromManifestV5Handler
             .call(
@@ -422,7 +559,8 @@ fn integrity_v5_object_prefix_deny_blocks_manifest_prefix_resume_and_detail() {
         assert_eq!(status, StatusCode::CREATED);
         let created_json: Value =
             serde_json::from_slice(&body.store_all_limited(16 * 1024).await.unwrap()).expect("created JSON");
-        assert!(created_json.get("bucket_incarnation").is_none());
+        assert_eq!(created_json["bucket_incarnation"], expected_incarnation.to_string());
+        assert_ne!(created_json["bucket_incarnation"], raw_incarnation.to_string());
         assert!(created_json.get("last_error").is_none());
         let id = created_json["id"].as_str().expect("job id");
         let etag = created_json["etag"].as_str().expect("job etag");
@@ -460,7 +598,7 @@ fn integrity_v5_object_prefix_deny_blocks_manifest_prefix_resume_and_detail() {
             assert_eq!(err.code(), &S3ErrorCode::AccessDenied, "suffix={suffix}");
         }
 
-        // 5. Root GET ?view=DETAIL succeeds and omits redacted fields.
+        // 5. Root GET ?view=DETAIL on job and inventory return the identical projected bucket_incarnation and omit redacted fields.
         let detail_resp = GetIntegrityJobV5Handler
             .call(
                 make_req(
@@ -477,11 +615,33 @@ fn integrity_v5_object_prefix_deny_blocks_manifest_prefix_resume_and_detail() {
         let (status, _, mut body) = detail_resp.into_parts();
         assert_eq!(status, StatusCode::OK);
         let detail_json: Value = serde_json::from_slice(&body.store_all_limited(16 * 1024).await.unwrap()).expect("detail JSON");
-        assert!(detail_json.get("bucket_incarnation").is_none());
+        assert_eq!(detail_json["bucket_incarnation"], expected_incarnation.to_string());
+        assert_ne!(detail_json["bucket_incarnation"], raw_incarnation.to_string());
         assert!(detail_json.get("last_error").is_none());
         for row in detail_json["results"].as_array().expect("results") {
             assert!(row.get("detail").is_none());
             assert!(row.get("source_fingerprint").is_none());
         }
+
+        let inventory_resp = GetBucketIntegrityInventoryV5Handler
+            .call(
+                make_req(
+                    Method::GET,
+                    "/rustfs/admin/v5/buckets/photos/integrityInventory?view=DETAIL",
+                    &root.access_key,
+                    &root.secret_key,
+                    None,
+                ),
+                bucket_router.at("/photos").unwrap().params,
+            )
+            .await
+            .expect("root inventory detail read");
+        let (status, _, mut body) = inventory_resp.into_parts();
+        assert_eq!(status, StatusCode::OK);
+        let inventory_json: Value =
+            serde_json::from_slice(&body.store_all_limited(64 * 1024).await.unwrap()).expect("inventory JSON");
+        assert_eq!(inventory_json["bucket_incarnation"], expected_incarnation.to_string());
+        assert_ne!(inventory_json["bucket_incarnation"], raw_incarnation.to_string());
+        assert_eq!(inventory_json["bucket_incarnation"], detail_json["bucket_incarnation"]);
     });
 }

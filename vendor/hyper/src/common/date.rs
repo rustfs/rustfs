@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::fmt::{self, Write};
 use std::str;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "http2")]
 use http::header::HeaderValue;
@@ -38,7 +38,7 @@ struct CachedDate {
     pos: usize,
     #[cfg(feature = "http2")]
     header_value: HeaderValue,
-    next_update: SystemTime,
+    second: Option<u64>,
 }
 
 thread_local!(static CACHED: RefCell<CachedDate> = RefCell::new(CachedDate::new()));
@@ -50,9 +50,9 @@ impl CachedDate {
             pos: 0,
             #[cfg(feature = "http2")]
             header_value: HeaderValue::from_static(""),
-            next_update: SystemTime::now(),
+            second: None,
         };
-        cache.update(cache.next_update);
+        cache.check();
         cache
     }
 
@@ -61,20 +61,16 @@ impl CachedDate {
     }
 
     fn check(&mut self) {
-        let now = SystemTime::now();
-        if now > self.next_update {
-            self.update(now);
-        }
+        self.update(SystemTime::now());
     }
 
     fn update(&mut self, now: SystemTime) {
-        let nanos = now
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .subsec_nanos();
-
-        self.render(now);
-        self.next_update = now + Duration::new(1, 0) - Duration::from_nanos(u64::from(nanos));
+        // Date represents a wall second, which can change in either direction.
+        let second = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        if self.second != Some(second) {
+            self.render(now.max(UNIX_EPOCH));
+            self.second = Some(second);
+        }
     }
 
     fn render(&mut self, now: SystemTime) {
@@ -109,6 +105,21 @@ mod tests {
 
     #[cfg(feature = "nightly")]
     use test::Bencher;
+
+    #[test]
+    fn date_tracks_backward_steps_and_exact_second_boundaries() {
+        let mut cache = CachedDate::new();
+        cache.update(UNIX_EPOCH - std::time::Duration::from_secs(1));
+        assert_eq!(cache.buffer(), HttpDate::from(UNIX_EPOCH).to_string().as_bytes());
+        for second in [3600, 0, 1, 1, 86400, 2] {
+            let now = UNIX_EPOCH + std::time::Duration::from_secs(second);
+            cache.update(now);
+            let expected = HttpDate::from(now).to_string();
+            assert_eq!(cache.buffer(), expected.as_bytes());
+            #[cfg(feature = "http2")]
+            assert_eq!(cache.header_value.as_bytes(), expected.as_bytes());
+        }
+    }
 
     #[test]
     fn test_date_len() {
