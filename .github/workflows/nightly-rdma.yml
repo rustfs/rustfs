@@ -393,6 +393,7 @@ jobs:
 
           mkdir -p "${PKG_DIR}/DEBIAN"
           mkdir -p "${PKG_DIR}/usr/bin"
+          mkdir -p "${PKG_DIR}/usr/lib/rustfs"
           mkdir -p "${PKG_DIR}/etc/default"
           mkdir -p "${PKG_DIR}/lib/systemd/system"
           mkdir -p "${PKG_DIR}/usr/share/doc/rustfs"
@@ -400,6 +401,8 @@ jobs:
           cp "${BIN}" "${PKG_DIR}/usr/bin/rustfs"
           chmod 755 "${PKG_DIR}/usr/bin/rustfs"
           cp deploy/build/rustfs.service "${PKG_DIR}/lib/systemd/system/"
+          ./scripts/release/package_service_scripts.sh refresh-paths > "${PKG_DIR}/usr/lib/rustfs/refresh-systemd-paths"
+          chmod 755 "${PKG_DIR}/usr/lib/rustfs/refresh-systemd-paths"
 
           cat > "${PKG_DIR}/etc/default/rustfs" << 'ENVEOF'
           # RustFS Environment Configuration
@@ -465,6 +468,7 @@ jobs:
           test -s "${PKG_DIR}/usr/share/doc/rustfs/README.md"
 
           fakeroot dpkg-deb --build "${PKG_DIR}"
+          dpkg-deb --fsys-tarfile "${DEB_FILE}" | tar -tf - | grep -Fx './usr/lib/rustfs/refresh-systemd-paths' >/dev/null
           test "$(dpkg-deb -f "${DEB_FILE}" Package)" = "rustfs"
           test "$(dpkg-deb -f "${DEB_FILE}" Version)" = "${DEB_VERSION}"
           cp -a "${DEB_FILE}" "${LATEST_FILE}"

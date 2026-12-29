@@ -37,7 +37,10 @@ cat > "${test_tmp}/bin/systemctl" <<'SCRIPT'
 printf 'systemctl %s\n' "$*" >> "$PACKAGE_SCRIPT_LOG"
 case "$1" in
     is-active) exit "${SYSTEMCTL_ACTIVE_EXIT:-0}" ;;
-    show) printf '%s\n' "${SYSTEMCTL_NEED_RELOAD:-no}" ;;
+    show)
+        if [ "${SYSTEMCTL_SHOW_EXIT:-0}" -ne 0 ]; then exit "$SYSTEMCTL_SHOW_EXIT"; fi
+        printf '%s\n' "${SYSTEMCTL_NEED_RELOAD:-no}"
+        ;;
     daemon-reload) exit "${SYSTEMCTL_RELOAD_EXIT:-0}" ;;
 esac
 SCRIPT
@@ -746,5 +749,100 @@ mv "${test_tmp}/etc/systemd/system/rustfs.service.d" "${test_tmp}/real-dropin-di
 ln -s "${test_tmp}/real-dropin-dir" "${test_tmp}/etc/systemd/system/rustfs.service.d"
 run_script after-install configure 1.0.1
 [[ ! -e "${test_tmp}/real-dropin-dir/10-rustfs-package-paths.conf" ]]
+
+# Refresh a configuration written after installation and then replace stale paths.
+rm "${test_tmp}/etc/systemd/system/rustfs.service.d"
+mv "${test_tmp}/real-dropin-dir" "${test_tmp}/etc/systemd/system/rustfs.service.d"
+cat > "${test_tmp}/bin/id" <<'SCRIPT'
+#!/bin/sh
+printf '%s\n' "${TEST_ID:-0}"
+SCRIPT
+/bin/chmod +x "${test_tmp}/bin/id"
+: > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure
+[[ ! -e $dropin_file ]]
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES="/data/rustfs{1...4}/mnmd"
+ENVEOF
+: > "$PACKAGE_SCRIPT_LOG"
+run_script refresh-paths
+cat > "${test_tmp}/expected-dropin" <<'DROPIN'
+# Managed by rustfs package postinst for existing configuration paths.
+[Service]
+ReadWritePaths=-/data/rustfs1/mnmd
+ReadWritePaths=-/data/rustfs2/mnmd
+ReadWritePaths=-/data/rustfs3/mnmd
+ReadWritePaths=-/data/rustfs4/mnmd
+DROPIN
+diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+assert_log 'systemctl daemon-reload'
+
+# An unchanged refresh must not reload or restart the service.
+: > "$PACKAGE_SCRIPT_LOG"
+run_script refresh-paths
+assert_log 'systemctl show -p NeedDaemonReload --value rustfs.service'
+if SYSTEMCTL_SHOW_EXIT=1 run_script refresh-paths; then
+  echo "FAIL: refresh ignored a failed systemd state query" >&2
+  exit 1
+fi
+
+printf '%s\n' 'RUSTFS_VOLUMES=/srv/new-volume' > "${test_tmp}/etc/default/rustfs"
+: > "$PACKAGE_SCRIPT_LOG"
+run_script refresh-paths
+grep -Fxq 'ReadWritePaths=-/srv/new-volume' "$dropin_file"
+if grep -Fq '/data/rustfs1/mnmd' "$dropin_file"; then
+  echo "FAIL: refresh retained a removed configured volume" >&2
+  exit 1
+fi
+assert_log 'systemctl daemon-reload'
+
+# Refuse unprivileged refreshes and preserve the prior drop-in on parse errors.
+cp "$dropin_file" "${test_tmp}/refresh-before"
+if TEST_ID=1000 run_script refresh-paths; then
+  echo "FAIL: unprivileged refresh succeeded" >&2
+  exit 1
+fi
+printf '%s\n' 'RUSTFS_VOLUMES="/srv/unfinished' > "${test_tmp}/etc/default/rustfs"
+if run_script refresh-paths; then
+  echo "FAIL: refresh accepted an incomplete configuration" >&2
+  exit 1
+fi
+cmp "${test_tmp}/refresh-before" "$dropin_file"
+
+# An unsafe drop-in location or missing configuration must fail.
+rm "$dropin_file"
+ln -s "${test_tmp}/dropin-target" "$dropin_file"
+if run_script refresh-paths; then
+  echo "FAIL: refresh accepted a symlinked drop-in" >&2
+  exit 1
+fi
+[[ "$(cat "${test_tmp}/dropin-target")" == "keep" ]]
+rm "$dropin_file"
+mv "${test_tmp}/etc/default/rustfs" "${test_tmp}/saved-config"
+if run_script refresh-paths; then
+  echo "FAIL: refresh accepted a missing configuration" >&2
+  exit 1
+fi
+mv "${test_tmp}/saved-config" "${test_tmp}/etc/default/rustfs"
+cp "${test_tmp}/refresh-before" "$dropin_file"
+
+# Failed reloads remain retryable without another configuration change.
+printf '%s\n' 'RUSTFS_VOLUMES=/srv/retry-volume' > "${test_tmp}/etc/default/rustfs"
+: > "$PACKAGE_SCRIPT_LOG"
+if SYSTEMCTL_RELOAD_EXIT=1 run_script refresh-paths; then
+  echo "FAIL: refresh ignored a failed systemd reload" >&2
+  exit 1
+fi
+[[ -f $unit_state ]]
+run_script refresh-paths
+[[ ! -e $unit_state ]]
+assert_log $'systemctl daemon-reload\nsystemctl daemon-reload'
+
+# Clearing configured paths removes the managed drop-in.
+: > "${test_tmp}/etc/default/rustfs"
+: > "$PACKAGE_SCRIPT_LOG"
+run_script refresh-paths
+[[ ! -e $dropin_file ]]
+assert_log 'systemctl daemon-reload'
 
 echo "PASS package service script contract"

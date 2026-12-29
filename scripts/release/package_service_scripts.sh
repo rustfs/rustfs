@@ -58,9 +58,20 @@ reload_changed_unit() {
             systemctl daemon-reload
         fi
         rm -f "$unit_state"
-    elif [ "$(systemctl show -p NeedDaemonReload --value rustfs.service 2>/dev/null || true)" = yes ]; then
+    else
         # A manual reconfigure or a retry can run without the pre-install hook.
-        systemctl daemon-reload
+        if [ "${require_parse:-0}" -eq 1 ]; then
+            need_reload=$(systemctl show -p NeedDaemonReload --value rustfs.service)
+            case $need_reload in
+                yes|no) ;;
+                *) echo "error: unable to determine whether systemd needs a reload" >&2; return 1 ;;
+            esac
+        else
+            need_reload=$(systemctl show -p NeedDaemonReload --value rustfs.service 2>/dev/null || true)
+        fi
+        if [ "$need_reload" = yes ]; then
+            systemctl daemon-reload
+        fi
     fi
 }
 SCRIPT
@@ -109,9 +120,10 @@ SCRIPT
         ;;
     esac
     ;;
-  after-install)
+  after-install|refresh-paths)
     printf '%s\n' '#!/bin/sh' 'set -e'
     emit_unit_reload
+    if [[ "$1" == after-install ]]; then
     cat <<'SCRIPT'
 if ! getent passwd rustfs > /dev/null 2>&1; then
     useradd -r -s /bin/false -d /opt/rustfs rustfs
@@ -122,6 +134,30 @@ if [ -f /etc/default/rustfs ] && [ ! -L /etc/default/rustfs ]; then
     chown root:rustfs /etc/default/rustfs
     chmod 660 /etc/default/rustfs
 fi
+SCRIPT
+    else
+    cat <<'SCRIPT'
+if [ "$(id -u)" -ne 0 ]; then
+    echo "error: run this command as root" >&2
+    exit 1
+fi
+if [ ! -f /etc/default/rustfs ] || [ -L /etc/default/rustfs ]; then
+    echo "error: /etc/default/rustfs must be a regular, non-symlink file" >&2
+    exit 1
+fi
+if [ ! -d /run/systemd/system ]; then
+    echo "error: systemd is not running" >&2
+    exit 1
+fi
+if [ -L "$dropin_dir" ] || { [ -e "$dropin_dir" ] && [ ! -d "$dropin_dir" ]; } ||
+    [ -L "$dropin_file" ] || { [ -e "$dropin_file" ] && [ ! -f "$dropin_file" ]; }; then
+    echo "error: unsafe systemd drop-in path: $dropin_file" >&2
+    exit 1
+fi
+require_parse=1
+SCRIPT
+    fi
+    cat <<'SCRIPT'
 input_snapshot=
 filtered_paths_file=
 path_check_cache=
@@ -671,6 +707,7 @@ fi
 if [ "$parse_failed" -ne 0 ]; then
     echo "warning: failed to parse /etc/default/rustfs; keeping existing systemd path drop-in" >&2
     configured_paths=
+    if [ "${require_parse:-0}" -eq 1 ]; then exit 1; fi
 fi
 if [ "$parse_failed" -eq 0 ] && [ -n "$configured_paths" ]; then
     filtered_paths_file=$(mktemp "${TMPDIR:-/tmp}/rustfs-paths.XXXXXX")
@@ -722,6 +759,14 @@ elif [ "$parse_failed" -eq 0 ] && [ -f "$dropin_file" ] && [ ! -L "$dropin_file"
     rm -f "$dropin_file"
 fi
 fi
+SCRIPT
+    if [[ "$1" == refresh-paths ]]; then
+        cat <<'SCRIPT'
+reload_changed_unit
+echo "RustFS systemd paths refreshed; restart rustfs.service to apply them."
+SCRIPT
+    else
+    cat <<'SCRIPT'
 if [ -d /run/systemd/system ]; then
     reload_changed_unit
     if [ "${1:-}" = configure ]; then
@@ -752,6 +797,7 @@ if [ -d /run/systemd/system ]; then
     fi
 fi
 SCRIPT
+    fi
     ;;
   before-remove)
     printf '%s\n' '#!/bin/sh' 'set -e'
@@ -807,7 +853,7 @@ fi
 SCRIPT
     ;;
   *)
-    echo "usage: $0 {before-install|after-install|before-remove|after-remove|rpm-before-install|rpm-before-upgrade|rpm-posttrans}" >&2
+    echo "usage: $0 {before-install|after-install|refresh-paths|before-remove|after-remove|rpm-before-install|rpm-before-upgrade|rpm-posttrans}" >&2
     exit 2
     ;;
 esac

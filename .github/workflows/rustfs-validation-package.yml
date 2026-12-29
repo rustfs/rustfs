@@ -102,10 +102,12 @@ jobs:
           binary="target/x86_64-unknown-linux-gnu/release/rustfs"
           test -x "${binary}"
           mkdir -p "${package_dir}/DEBIAN" "${package_dir}/usr/bin" "${package_dir}/etc/default" \
-            "${package_dir}/lib/systemd/system" "${package_dir}/usr/share/doc/rustfs"
+            "${package_dir}/usr/lib/rustfs" "${package_dir}/lib/systemd/system" "${package_dir}/usr/share/doc/rustfs"
           cp "${binary}" "${package_dir}/usr/bin/rustfs"
           chmod 755 "${package_dir}/usr/bin/rustfs"
           cp deploy/build/rustfs.service "${package_dir}/lib/systemd/system/"
+          ./scripts/release/package_service_scripts.sh refresh-paths > "${package_dir}/usr/lib/rustfs/refresh-systemd-paths"
+          chmod 755 "${package_dir}/usr/lib/rustfs/refresh-systemd-paths"
           cat > "${package_dir}/etc/default/rustfs" <<'ENVEOF'
           # RustFS Environment Configuration
           # RUSTFS_ACCESS_KEY=<changeme>
@@ -133,6 +135,7 @@ jobs:
           cp LICENSE README.md "${package_dir}/usr/share/doc/rustfs/"
           fakeroot dpkg-deb --build "${package_dir}" "${package_file}"
           test -s "${package_file}"
+          dpkg-deb --fsys-tarfile "${package_file}" | tar -tf - | grep -Fx './usr/lib/rustfs/refresh-systemd-paths' >/dev/null
 
       - name: Upload opaque validation package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

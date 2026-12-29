@@ -309,6 +309,7 @@ jobs:
 
           mkdir -p "${PKG_DIR}/DEBIAN"
           mkdir -p "${PKG_DIR}/usr/bin"
+          mkdir -p "${PKG_DIR}/usr/lib/rustfs"
           mkdir -p "${PKG_DIR}/etc/default"
           mkdir -p "${PKG_DIR}/lib/systemd/system"
           mkdir -p "${PKG_DIR}/usr/share/doc/rustfs"
@@ -316,6 +317,8 @@ jobs:
           cp "${BIN}" "${PKG_DIR}/usr/bin/rustfs"
           chmod 755 "${PKG_DIR}/usr/bin/rustfs"
           cp deploy/build/rustfs.service "${PKG_DIR}/lib/systemd/system/"
+          ./scripts/release/package_service_scripts.sh refresh-paths > "${PKG_DIR}/usr/lib/rustfs/refresh-systemd-paths"
+          chmod 755 "${PKG_DIR}/usr/lib/rustfs/refresh-systemd-paths"
 
           cat > "${PKG_DIR}/etc/default/rustfs" << 'ENVEOF'
           # RustFS Environment Configuration
@@ -369,6 +372,7 @@ jobs:
           cp README.md "${PKG_DIR}/usr/share/doc/rustfs/"
 
           fakeroot dpkg-deb --build "${PKG_DIR}"
+          dpkg-deb --fsys-tarfile "${DEB_FILE}" | tar -tf - | grep -Fx './usr/lib/rustfs/refresh-systemd-paths' >/dev/null
           ls -lh "${DEB_FILE}"
           echo "deb_date=${DEB_DATE}" >> "${GITHUB_OUTPUT}"
           echo "deb_file=${DEB_FILE}" >> "${GITHUB_OUTPUT}"
@@ -398,6 +402,9 @@ jobs:
 
           # fpm wants the config file to exist before packaging.
           mkdir -p ./tmp-pkg/etc/default
+          mkdir -p ./tmp-pkg/usr/lib/rustfs
+          ./scripts/release/package_service_scripts.sh refresh-paths > ./tmp-pkg/usr/lib/rustfs/refresh-systemd-paths
+          chmod 755 ./tmp-pkg/usr/lib/rustfs/refresh-systemd-paths
           cat > ./tmp-pkg/etc/default/rustfs << 'ENVEOF'
           # RustFS Environment Configuration
           # See https://docs.rustfs.com for more information
@@ -432,12 +439,14 @@ jobs:
             --config-files /etc/default/rustfs \
             "rustfs-nightly-${DEB_DATE}/usr/bin/rustfs=/usr/bin/rustfs" \
             ./tmp-pkg/etc/default/rustfs=/etc/default/rustfs \
+            ./tmp-pkg/usr/lib/rustfs/refresh-systemd-paths=/usr/lib/rustfs/refresh-systemd-paths \
             deploy/build/rustfs.service=/lib/systemd/system/rustfs.service \
             LICENSE=/usr/share/doc/rustfs/LICENSE \
             README.md=/usr/share/doc/rustfs/README.md
 
           [[ -f "$RPM_FILE" ]] || { echo "RPM build failed"; exit 1; }
           rpm -qpl "$RPM_FILE" | grep -Fx '/usr/bin/rustfs' >/dev/null
+          rpm -qpl "$RPM_FILE" | grep -Fx '/usr/lib/rustfs/refresh-systemd-paths' >/dev/null
           stat --printf='%n %s bytes\n' "$RPM_FILE"
           echo "rpm_file=$RPM_FILE" >> "$GITHUB_OUTPUT"
 

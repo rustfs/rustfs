@@ -53,6 +53,15 @@ sudo systemctl daemon-reload
 
 `ProtectSystem=strict` makes most of the filesystem read-only, while the unit keeps `/opt/rustfs` writable so the default `/opt/rustfs/events` and `/opt/rustfs/audit` queues and relative volume paths under the working directory keep working after an upgrade. For DEB and RPM packages, the package post-install script reads the existing `/etc/default/rustfs` and writes `/etc/systemd/system/rustfs.service.d/10-rustfs-package-paths.conf` with `ReadWritePaths` entries for configured local volumes, `RUSTFS_TARGET_STORE_DIR`, queue directories including suffixed `RUSTFS_*_QUEUE_DIR_*` variables, `RUSTFS_KMS_KEY_DIR`, `RUSTFS_OBS_LOG_DIRECTORY`, and a custom non-protected `RUSTFS_CONFIG_FILE` path; paths are prefixed with `-` so a missing mount does not block startup, and uninstall removes the managed drop-in. Check every local volume, queue, log, and external config file path in the existing configuration and keep existing data in place.
 
+On a package installation, if `/etc/default/rustfs` is configured after installation or its paths subsequently change, an administrator must refresh the drop-in before starting or restarting the service:
+
+```bash
+sudo /usr/lib/rustfs/refresh-systemd-paths
+sudo systemctl restart rustfs.service
+```
+
+The refresh reloads systemd when needed but does not restart the service. It reads the same supported configuration syntax and applies the same path safety checks as the package post-install script; inspect its warnings and the generated drop-in for paths that cannot be accepted automatically. It does not create configured directories or grant Unix filesystem permissions. Create and mount required paths and grant the `rustfs` user access before starting; an optional `ReadWritePaths=-...` entry for a path missing at service start does not make its parent writable. Configuration changes are not automatically trusted because `/etc/default/rustfs` is writable by the service for pool reloads.
+
 For a manual installation with `RUSTFS_VOLUMES="/mnt/disk{1...4}/rustfs"`, mount the drives, create each data directory, and give the `rustfs` user write access. Run `sudo systemctl edit rustfs.service` and add the following drop-in. Keep the original `/data/rustfs` directory present because the unit lists it as a required path.
 
 ```ini
