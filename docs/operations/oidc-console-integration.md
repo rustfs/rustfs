@@ -103,10 +103,10 @@ Behind a reverse proxy or load balancer, set `RUSTFS_BROWSER_REDIRECT_URL` and k
 
 ## IdP-initiated Console logout
 
-Register the following HTTPS back-channel logout URI on the same IdP client as the Console callback. Replace the host and provider ID for each deployment.
+Register the following HTTPS back-channel logout URI on the same IdP client as the Console callback. Use the management listener and replace the host and provider ID for each deployment. Update both URLs together during the upgrade. The existing V3 registrations continue to work for older deployments.
 
 ```text
-https://rustfs.example.com/rustfs/admin/v3/oidc/backchannel-logout/default
+https://rustfs.example.com/rustfs/admin/auth/v5/oidc/backchannel-logout/default
 ```
 
 When using the Console listener with `RUSTFS_CONSOLE_API_PREFIX`, include that prefix before `/rustfs/admin` in the registered URI.

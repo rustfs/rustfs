@@ -20,7 +20,7 @@ Logical disks share the Docker host filesystem; this tests process/RPC failure
 and namespace safety, not independent hardware failure or power-loss durability.
 """
 from pathlib import Path
-import base64, hashlib, inspect, ipaddress, json, os, subprocess, tempfile, threading, time, uuid, xml.etree.ElementTree as ET
+import base64, hashlib, inspect, ipaddress, json, os, re, subprocess, tempfile, threading, time, uuid, xml.etree.ElementTree as ET
 from urllib.parse import quote, urlencode
 ROOT = None
 PREFIX = None
@@ -936,33 +936,46 @@ def corruption_repair():
         cluster.remove()
 
 def admin_heal(client, bucket, dry_run=False, remove=False, key=None, recursive=None):
-    path = 'rustfs/admin/v3/heal/' + bucket + ('/' + key if key else '')
+    root = 'rustfs/admin/v5/'
     options = {'recursive': key is None if recursive is None else recursive, 'dryRun': dry_run, 'remove': remove, 'recreate': False, 'scanMode': 1, 'updateParity': False, 'nolock': False, 'readRepair': False}
-    (_, body) = client.request('POST', path, json.dumps(options).encode(), {'Content-Type': 'application/json'}, 200)
-    token = json.loads(body)['clientToken']
+    request = {'bucket': bucket, 'options': options}
+    if key is not None:
+        request['prefix'] = key
+    _, body = client.request('POST', root + 'healJobs?requestId=' + str(uuid.uuid4()), json.dumps(request).encode(), {'Content-Type': 'application/json'}, 200)
+    job = json.loads(body)
+    name = job['name']
+    assert re.fullmatch(r'healJobs/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', name), job
+    assert job['bucket'] == bucket and job.get('prefix') == key and job['progress']['state'] == 'ACCEPTED', job
+    assert re.fullmatch(r'"[a-f0-9]{64}"', job['etag']), job
     deadline = time.monotonic() + 90
-
-    def states(value):
-        if isinstance(value, dict):
-            for (k, v) in value.items():
-                if k == 'state' and isinstance(v, str):
-                    yield v.lower()
-                yield from states(v)
-        elif isinstance(value, list):
-            for v in value:
-                yield from states(v)
+    query = {'pageSize': 500}
+    tokens = set()
+    items = []
     while time.monotonic() < deadline:
-        (_, body) = client.request('POST', path + '?clientToken=' + token, headers={'Content-Type': 'application/json'}, expected=200)
+        _, body = client.request('GET', root + name + '?' + urlencode(query), expected=200)
         result = json.loads(body)
         with (ROOT / 'admin-responses.jsonl').open('a') as report:
             report.write(json.dumps({'bucket': bucket, 'key': key, 'dry_run': dry_run, 'remove': remove, 'recursive': options['recursive'], 'response': result}) + '\n')
-        status = set(states(result))
-        if status & {'failed', 'completed_with_errors', 'blocked'}:
+        assert all(result.get(field) == job.get(field) for field in ('name', 'etag', 'bucket', 'prefix')), result
+        state = result['progress']['state']
+        if state in ('ACCEPTED', 'RUNNING') and not tokens:
+            time.sleep(0.1)
+            continue
+        if state != 'SUCCEEDED':
             raise AssertionError('admin heal failed: ' + json.dumps(result))
-        if 'completed' in status or result.get('summary') == 'finished':
+        if not tokens:
+            discovered = result.get('deleteRecoveryDryRunDiscovered')
+        assert result.get('deleteRecoveryDryRunDiscovered') == discovered, result
+        items.extend(result['items'])
+        token = result.get('nextPageToken')
+        if token is None:
+            result['items'] = items
             return result
-        time.sleep(0.1)
-    raise TimeoutError('admin heal did not complete: ' + token)
+        # The retained report has at most 1024 observations plus a truncation marker.
+        assert token and token not in tokens and len(tokens) < 2, 'invalid heal result continuation'
+        tokens.add(token)
+        query['pageToken'] = token
+    raise TimeoutError('admin heal did not complete: ' + name)
 
 def admin_legacy_dry_run(direct=False):
     cluster = Cluster('admin-legacy', drives=4)
@@ -991,14 +1004,14 @@ def admin_legacy_dry_run(direct=False):
         cluster.remove()
 
 def verify_delete_residue_api(client, admin, bucket, keys):
-    root = 'rustfs/admin/v4/heal/delete-residue'
+    root = 'rustfs/admin/v5/'
     cursor = None
     seen = set()
     for _ in range(256):
-        query = {'bucket': bucket, 'limit': 1}
+        query = {'view': 'DETAIL', 'bucket': bucket, 'limit': 1}
         if cursor:
             query['cursor'] = cursor
-        _, body = admin.request('GET', root + '?' + urlencode(query), expected=200)
+        _, body = admin.request('GET', root + 'deleteResidues?' + urlencode(query), expected=200)
         page = json.loads(body)
         assert page['sourceStatus'] == 'scanned' and page['incompleteSources'] == 0, page
         seen.update((entry['object'], page['source']['drive']) for entry in page['candidates'])
@@ -1011,8 +1024,10 @@ def verify_delete_residue_api(client, admin, bucket, keys):
     assert seen == {(key, drive) for key in keys for drive in range(4)}, seen
 
     def inspect_key(target):
-        _, body = admin.request('GET', root + '/inspect?' + urlencode(target), expected=200)
-        return json.loads(body)
+        _, body = admin.request('GET', root + 'deleteResidueInspection?' + urlencode(target), expected=200)
+        inspection = json.loads(body)
+        assert all(inspection[field] == value for field, value in target.items()), inspection
+        return inspection
 
     for key in keys:
         target = {'bucket': bucket, 'object': key, 'pool': 0, 'set': 0}
@@ -1020,17 +1035,23 @@ def verify_delete_residue_api(client, admin, bucket, keys):
         assert preview['complete'] and preview['reason'] == 'discard_eligible', preview
         assert len(preview['participants']) == 4 and len(preview['transactions']) == 1, preview
         assert preview['fingerprint'] == inspect_key(target)['fingerprint'], preview
-        action = json.dumps({**target, 'expectedFingerprint': preview['fingerprint']}).encode()
+        assert re.fullmatch(r'deleteResidues/[A-Za-z0-9_-]+', preview['name']), preview
+        assert preview['etag'] == '"' + preview['fingerprint'] + '"', preview
+        path = root + preview['name'] + ':discard?view=DETAIL'
+        action = {'expectedFingerprint': preview['fingerprint'], 'requestId': str(uuid.uuid4())}
         headers = {'Content-Type': 'application/json'}
         if key == keys[0]:
             client.put(bucket, key, b'new current object')
-            admin.request('POST', root + '/discard', action, headers, expected=412)
+            admin.request('POST', path, json.dumps(action).encode(), headers, expected=412)
             assert client.get(bucket, key) == b'new current object'
             assert 'fingerprint' not in inspect_key(target)
         else:
-            _, body = admin.request('POST', root + '/discard', action, headers, expected=200)
+            _, body = admin.request('POST', path, json.dumps(action).encode(), headers, expected=200)
             assert json.loads(body)['reclaimed'] == 1
-            admin.request('POST', root + '/discard', action, headers, expected=412)
+            _, replay = admin.request('POST', path, json.dumps(action).encode(), headers, expected=200)
+            assert json.loads(replay) == json.loads(body), 'same request ID must replay the original receipt'
+            action['requestId'] = str(uuid.uuid4())
+            admin.request('POST', path, json.dumps(action).encode(), headers, expected=404)
             after = inspect_key(target)
             assert after['complete'] and not after['transactions'] and 'fingerprint' not in after, after
 
@@ -1074,7 +1095,7 @@ def admin_prefix_scoped():
         before = {key: residue_inventory(cluster, bucket, key) for key in {**selected, **outside}}
         cluster.restart()
         dry = admin_heal(admin, bucket, dry_run=True, remove=True, key=prefix, recursive=True)
-        assert any('delete recovery (dry run)' in item.get('detail', '') and 'discovered=2' in item.get('detail', '') for item in dry.get('items', [])), 'prefix dry run must inspect the two matching hidden transactions'
+        assert dry.get('deleteRecoveryDryRunDiscovered') == str(len(selected)), 'prefix dry run must inspect the two matching hidden transactions'
         assert {key: residue_inventory(cluster, bucket, key) for key in before} == before, 'prefix dry run must preserve every hidden transaction'
         actual = admin_heal(admin, bucket, remove=True, key=prefix, recursive=True)
         after = {key: residue_inventory(cluster, bucket, key) for key in before}
@@ -1352,7 +1373,7 @@ def admin_smoke():
         payload = b'healthy-admin-object' * 1000
         client.put_bucket(bucket)
         client.put(bucket, key, payload)
-        client.request('GET', 'rustfs/admin/v3/storageinfo', expected=404)
+        client.request('GET', 'rustfs/admin/v5/storage?view=DETAIL', expected=404)
         assert 'location' not in client.last_headers
         bucket_report = admin_heal(admin, bucket, dry_run=True)
         object_report = admin_heal(admin, bucket, key=key)

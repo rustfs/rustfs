@@ -4,10 +4,130 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
+from uuid import UUID
 from types import SimpleNamespace
 
 import delete_recovery_perf as perf
+
+
+class AdminV5Tests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        patcher = patch.object(perf.harness, "ROOT", Path(root.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.job = {
+            "name": "healJobs/00000000-0000-4000-8000-000000000001",
+            "etag": '"' + "f" * 64 + '"', "bucket": "assets", "prefix": "dir/%2F + 雪/",
+            "progress": {"state": "ACCEPTED"},
+        }
+
+    @staticmethod
+    def response(value):
+        return 200, json.dumps(value).encode()
+
+    def test_storage_uses_v5_and_only_explicit_old_baselines_use_v3(self):
+        disk = {"api_calls": {}, "last_minute": {"discover_delete_transactions": {"count": 1, "acc_time_ns": 5}}}
+        admin = Mock()
+        admin.request.return_value = self.response({"disks": [disk] * 4})
+        totals, completed = perf.operation_snapshot(admin)
+        admin.request.assert_called_once_with("GET", "rustfs/admin/v5/storage?view=DETAIL", expected=200)
+        self.assertEqual(completed, [1] * 4)
+        self.assertEqual(totals["discover_delete_transactions"], {"count": 4, "ns": 20})
+        perf.operation_snapshot(admin, legacy_baseline=True)
+        admin.request.assert_called_with("GET", "rustfs/admin/v3/storageinfo", expected=200)
+        admin.request.reset_mock()
+        admin.request.return_value = self.response({"disks": [disk] * 3})
+        with self.assertRaisesRegex(AssertionError, "four complete"):
+            perf.operation_snapshot(admin)
+        admin.request.assert_called_once_with("GET", "rustfs/admin/v5/storage?view=DETAIL", expected=200)
+
+    def test_heal_signs_literal_prefix_and_paginates_only_the_final_report(self):
+        admin = Mock()
+        page = {**self.job, "progress": {"state": "SUCCEEDED", "completed": "1"}, "deleteRecoveryDryRunDiscovered": "2"}
+        admin.request.side_effect = [
+            self.response(self.job),
+            self.response({**self.job, "progress": {"state": "RUNNING"}, "nextPageToken": "earlier"}),
+            self.response({**page, "items": [{"field": "items[0]"}], "nextPageToken": "next_1"}),
+            self.response({**page, "items": [{"field": "items[1]"}]}),
+        ]
+        with patch.object(perf.harness.time, "sleep"):
+            result = perf.harness.admin_heal(admin, "assets", dry_run=True, remove=True,
+                                             key=self.job["prefix"], recursive=True)
+        self.assertEqual(result["deleteRecoveryDryRunDiscovered"], "2")
+        self.assertEqual(result["items"], [{"field": "items[0]"}, {"field": "items[1]"}])
+        create, *polls = admin.request.call_args_list
+        self.assertEqual(create.args[0], "POST")
+        url = urlsplit(create.args[1])
+        self.assertEqual(url.path, "rustfs/admin/v5/healJobs")
+        self.assertEqual(UUID(parse_qs(url.query)["requestId"][0]).version, 4)
+        request = json.loads(create.args[2])
+        self.assertEqual(request["prefix"], self.job["prefix"])
+        self.assertTrue(all(request["options"][key] for key in ("recursive", "dryRun", "remove")))
+        endpoint = "rustfs/admin/v5/" + self.job["name"] + "?pageSize=500"
+        self.assertEqual([call.args for call in polls], [("GET", endpoint), ("GET", endpoint),
+                                                       ("GET", endpoint + "&pageToken=next_1")])
+
+    def test_unexpected_state_scope_generation_and_cursor_cannot_pass(self):
+        good = {**self.job, "progress": {"state": "SUCCEEDED"}, "items": []}
+        invalid = [{"progress": {"state": state}} for state in ("FAILED", "PARTIAL", "CANCELLED", "unknown")]
+        invalid += [{"prefix": "dir/"}, {"bucket": "other"}, {"etag": '"different"'}, {"nextPageToken": "loop"}]
+        for change in invalid:
+            with self.subTest(change=change):
+                admin = Mock()
+                page = self.response({**good, **change})
+                admin.request.side_effect = [self.response(self.job), page, page]
+                with self.assertRaises(AssertionError):
+                    perf.harness.admin_heal(admin, "assets", key=self.job["prefix"])
+        for name in ("healJobs/../storage", "healJobs/not-a-uuid", self.job["name"] + "?view=DETAIL"):
+            admin = Mock()
+            admin.request.return_value = self.response({**self.job, "name": name})
+            with self.assertRaises(AssertionError):
+                perf.harness.admin_heal(admin, "assets", key=self.job["prefix"])
+            self.assertEqual(admin.request.call_count, 1)
+
+    def test_discard_is_bound_to_the_exact_inspection_and_replays_only_the_same_request(self):
+        client, admin = Mock(), Mock()
+        client.get.return_value = b"new current object"
+        keys = ["recreated", "discarded"]
+        responses = [self.response({
+            "sourceStatus": "scanned", "incompleteSources": 0, "source": {"drive": i},
+            "candidates": [{"object": key} for key in keys], "nextCursor": str(i + 1) if i < 3 else None,
+            "complete": i == 3,
+        }) for i in range(4)]
+        for key in keys:
+            target = {"bucket": "assets", "object": key, "pool": 0, "set": 0, "complete": True}
+            preview = self.response({**target, "participants": [1, 2, 3, 4], "transactions": [{}],
+                                     "name": "deleteResidues/" + key, "reason": "discard_eligible",
+                                     "fingerprint": "a" * 64, "etag": '"' + "a" * 64 + '"'})
+            responses.extend([preview, preview])
+            if key == keys[0]:
+                responses.append((412, b""))
+            else:
+                responses.extend([self.response({"reclaimed": 1})] * 2 + [(404, b"")])
+            responses.append(self.response({**target, "transactions": []}))
+        admin.request.side_effect = responses
+        perf.harness.verify_delete_residue_api(client, admin, "assets", keys)
+        calls = admin.request.call_args_list
+        root = "rustfs/admin/v5/"
+        self.assertTrue(all(call.args[1].startswith(root) for call in calls))
+        self.assertEqual(calls[0].args[1], root + "deleteResidues?view=DETAIL&bucket=assets&limit=1")
+        self.assertTrue(calls[1].args[1].endswith("&cursor=1"))
+        self.assertTrue(calls[4].args[1].startswith(root + "deleteResidueInspection?"))
+        actions = [call for call in calls if call.args[0] == "POST"]
+        self.assertEqual([call.kwargs["expected"] for call in actions], [412, 200, 200, 404])
+        self.assertEqual([call.args[1] for call in actions],
+                         [root + "deleteResidues/" + key + ":discard?view=DETAIL" for key in [keys[0]] + [keys[1]] * 3])
+        bodies = [json.loads(call.args[2]) for call in actions]
+        self.assertEqual(bodies[1], bodies[2])
+        self.assertNotEqual(bodies[2]["requestId"], bodies[3]["requestId"])
+        for body in bodies:
+            self.assertEqual(set(body), {"requestId", "expectedFingerprint"})
+            self.assertEqual(UUID(body["requestId"]).version, 4)
+            self.assertEqual(body["expectedFingerprint"], "a" * 64)
 
 
 class EvidenceTests(unittest.TestCase):

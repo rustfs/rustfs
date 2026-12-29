@@ -172,6 +172,7 @@ their issue closes.
 | `restart_local_single_node_multidisk_rustfs.sh` | dev-tool | Restart a local single-node multi-disk instance | — |
 | `inspect_dashboard.sh` | dev-tool | Sanity-checks the Grafana dashboard JSON | `.docker/observability` |
 | `notify.sh` | dev-tool | Starts a local webhook receiver for notify-target development | — |
+| `manual_transition_admin.sh` | dev-tool | Shared V5 management requests for manual transition runbooks | — |
 | `manual_transition_debug.sh` | dev-tool | Log/metrics helper for manual transition troubleshooting | — |
 | `manual_transition_journal_audit.sh` | dev-tool | Journal + metrics + log audit for manual transition jobs | — |
 | `manual_transition_mixed_rollout_matrix.sh` | dev-tool | Matrix generator for mixed-version rollout phases | — |

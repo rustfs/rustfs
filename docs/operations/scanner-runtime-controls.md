@@ -2,7 +2,7 @@
 
 See [scanner usage statistics](scanner-usage-statistics.md) for per-bucket provenance, complete observations, quota isolation and acknowledgement requirements.
 
-**Use this when:** tuning scanner pacing or heal runtime knobs, reading `/v3/scanner/status`, `/v3/scanner/progress`, or `/v3/scanner/config`, deciding whether slow lifecycle/replication/heal progress is a scanner problem or a downstream queue problem, or migrating scanner settings from MinIO.
+**Use this when:** tuning scanner pacing or heal runtime knobs, reading `/v5/scanner?view=DETAIL`, `/v5/scanner/progress`, or `/v5/scanner/config`, deciding whether slow lifecycle/replication/heal progress is a scanner problem or a downstream queue problem, or migrating scanner settings from MinIO.
 
 **Source of truth:** `crates/config/src/constants/scanner.rs` and `crates/config/src/constants/heal.rs` (keys, env names, `DEFAULT_*` constants), `crates/scanner/src/runtime_config.rs` (resolution order, parsing, hot update), `crates/scanner/src/scanner_folder.rs` (env-only scanner knobs, alerts), `crates/scanner/src/sleeper.rs` and `crates/scanner/src/sleeper/io_budget.rs` (throttling and per-disk I/O budget), `crates/heal/src/heal/manager.rs` (`HealConfig::default`), `crates/utils/src/envs.rs` (`EXTERNAL_COMPATIBLE_SUFFIXES`, MinIO env aliases).
 
@@ -29,7 +29,7 @@ Bitrot cycle resolution differs because the canonical persistent key belongs to 
 3. Legacy compatibility key `scanner.bitrot_cycle`.
 4. Built-in default.
 
-`/v3/scanner/status` reports each effective runtime value with a `source` of `env`, `config`, `scanner_compat_config`, or `default`. Every key in the table below accepts admin config updates that take effect without a restart (`apply_scanner_runtime_config`).
+`/v5/scanner?view=DETAIL` reports each effective runtime value with a `source` of `env`, `config`, `scanner_compat_config`, or `default`. Every key in the table below accepts admin config updates that take effect without a restart (`apply_scanner_runtime_config`).
 
 ## Runtime Controls
 
@@ -256,8 +256,10 @@ Like admission, this is in-process pacing: it does not schedule other host proce
 
 ## Status Endpoint
 
+Send management requests to the management listener (normally port 9001). The paths below beginning with `/v5/` are relative to `/rustfs/admin`. The full scanner view is required for metrics and runtime settings.
+
 ```text
-GET /v3/scanner/status
+GET /v5/scanner?view=DETAIL
 ```
 
 The request must be authenticated with an admin identity that has `ServerInfoAdminAction`. The JSON response has these scanner-specific top-level objects:
@@ -390,9 +392,9 @@ This clears local retry bookkeeping, not persisted cycle state or recovery marke
 
 ## Progress and Speed Controls
 
-The Console Scanner page (`/scanner`) shows overall scanner progress and edits pacing without restarting RustFS. It reads `GET /rustfs/admin/v3/scanner/progress` and `GET /rustfs/admin/v3/scanner/config`, both authenticated with `ServerInfoAdminAction`, and saves speed changes with `PUT /rustfs/admin/v3/scanner/config`, authenticated with `ConfigUpdateAdminAction`. The config read reports `can_update: false` when the caller can view scanner status but cannot change it.
+The Console Scanner page (`/scanner`) shows overall scanner progress and edits pacing without restarting RustFS. It reads `GET /rustfs/admin/v5/scanner/progress` and `GET /rustfs/admin/v5/scanner/config`, both authenticated with `ServerInfoAdminAction`, and saves speed changes with `PUT /rustfs/admin/v5/scanner/config`, authenticated with `ConfigUpdateAdminAction`. The config read reports `can_update: false` when the caller can view scanner status but cannot change it.
 
-`GET /v3/scanner/progress` aggregates the cluster scanner probe with persisted bucket evidence:
+`GET /v5/scanner/progress` aggregates the cluster scanner probe with persisted bucket evidence:
 
 | Field | Meaning |
 |---|---|
@@ -405,11 +407,16 @@ The Console Scanner page (`/scanner`) shows overall scanner progress and edits p
 | `eta` | `state: "available"` with `seconds`, or `state: "insufficient_information"` with a reason such as `scanner_disabled`, `scanner_state_unknown`, `not_scanning`, `no_object_baseline`, `insufficient_observation_window`, `no_observed_throughput`, `baseline_reached`, `resumed_progress_unavailable`, or `estimate_unavailable`. The estimate is recomputed on every request from the reported remaining objects and the current cycle's observed rate; it is not a historical average. |
 | `checkpoint` | Resume cursor, reason, last event, and `persisted_sets`, `used`, `ignored`, `stale`, `cleared`, and `save_failures` counters from the verified scanner leader. The progress response returns `null` and the realtime cluster-scanner summary omits the field when no verified leader is available or the leader runs an older version without checkpoint reporting; counters reset when the leader process restarts. |
 
-`GET /v3/scanner/config` returns the effective runtime values and their sources (`env`, `config`, `scanner_compat_config`, or `default`) for `speed`, `delay` (a dimensionless sleep multiplier applied to elapsed operation time, not seconds), `max_wait_seconds`, `start_delay_seconds`, `cycle_interval_seconds`, `max_concurrent_set_scans`, `max_concurrent_disk_scans`, `walkers_per_disk`, `disk_io_budget_iops`, and `disk_io_budget_bytes_per_sec`. `PUT /v3/scanner/config` accepts any non-empty subset of `speed`, `max_concurrent_set_scans`, `max_concurrent_disk_scans`, `walkers_per_disk`, `disk_io_budget_iops`, and `disk_io_budget_bytes_per_sec`. Speed names are `fastest`, `fast`, `default`, `slow`, and `slowest`; `walkers_per_disk` is `1` through `16`; I/O budgets accept `auto`, `off`, or a non-negative integer rate. Updates are rejected with `InvalidRequest` when a selected field is managed by its environment variable, then persisted through the configuration transaction for the `scanner` subsystem and applied through `apply_scanner_runtime_config` with the existing peer-convergence path. The response uses the same shape as the config read. The `env_managed_config` array lists environment-managed settings observed across the cluster, named by their JSON response fields. `can_update` describes IAM permission. Writes return `ServiceUnavailable` unless `config_coverage_complete` confirms every configured node has reported its environment, including an explicitly empty set. Speed updates also reject overrides of delay, maximum wait, cycle interval or start delay, including the legacy start-delay variable.
+`GET /v5/scanner/config` returns the effective runtime values and their sources (`env`, `config`, `scanner_compat_config`, or `default`) for `speed`, `delay` (a dimensionless sleep multiplier applied to elapsed operation time, not seconds), `max_wait_seconds`, `start_delay_seconds`, `cycle_interval_seconds`, `max_concurrent_set_scans`, `max_concurrent_disk_scans`, `walkers_per_disk`, `disk_io_budget_iops`, and `disk_io_budget_bytes_per_sec`. `PUT /v5/scanner/config` accepts any non-empty subset of `speed`, `max_concurrent_set_scans`, `max_concurrent_disk_scans`, `walkers_per_disk`, `disk_io_budget_iops`, and `disk_io_budget_bytes_per_sec`. Speed names are `fastest`, `fast`, `default`, `slow`, and `slowest`; `walkers_per_disk` is `1` through `16`; I/O budgets accept `auto`, `off`, or a non-negative integer rate. Updates are rejected with `InvalidRequest` when a selected field is managed by its environment variable, then persisted through the configuration transaction for the `scanner` subsystem and applied through `apply_scanner_runtime_config` with the existing peer-convergence path. The response uses the same shape as the config read. The `env_managed_config` array lists environment-managed settings observed across the cluster, named by their JSON response fields. `can_update` describes IAM permission. Writes return `ServiceUnavailable` unless `config_coverage_complete` confirms every configured node has reported its environment, including an explicitly empty set. Speed updates also reject overrides of delay, maximum wait, cycle interval or start delay, including the legacy start-delay variable.
 
 ## Usage State Reset
 
-The supported break-glass route for rebuilding scanner usage state is `POST /v3/scanner/usage-state/reset` with body `{"mode":"full-rebuild"}`, authenticated as an admin identity holding `ConfigUpdateAdminAction` (route registered in `rustfs/src/admin/route_registration_test.rs`). Use it only after the scanner status shows a usage-floor load failure, a conflicting persisted usage floor, or an operator decision to discard the durable usage baseline and rebuild it from a full scanner pass.
+Rebuilding usage affects the entire deployment. Use the management endpoint with scanner read and configuration update permissions. Use it only after the scanner status shows a usage-floor load failure, a conflicting persisted usage floor, or an operator decision to discard the durable usage baseline and rebuild it from a full scanner pass.
+
+1. Read `GET /rustfs/admin/v5/scanner` and keep its `etag`.
+2. Preview `POST /rustfs/admin/v5/scanner:resetUsage` with that `etag`, an operator `reason`, a fresh UUIDv4 `requestId` and `validateOnly: true`. A successful preview returns `operations/scanner-preview-{uuid}` without changing state.
+3. Submit once with the same values and `validateOnly: false`. If the submission response is lost, read `GET /rustfs/admin/v5/operations/scanner-reset-{uuid}` using the preview UUID and the original identity. A missing or unresolved operation requires investigation. Do not submit another reset.
+4. Poll that operation until it completes. New successful rebuilds include the actual fence and changed files in `response.reset`. Older receipts have no reset details. Check for a fresh publication at or above both fences before trusting the rebuilt totals.
 
 The reset does not delete metadata files by hand and does not publish an authoritative zero-usage snapshot. It holds the scanner leader lock, fences the operation with the storage-owned publication epoch, CAS-publishes a v2 `bootstrap-pending` marker in the primary usage slot, then clears stale backup, legacy, and observed usage slots by object revision. The next scanner leadership claim binds that marker to a fresh epoch, and the next complete scanner cycle replaces it with authoritative usage.
 
@@ -430,23 +437,9 @@ The reset does not delete metadata files by hand and does not publish an authori
 }
 ```
 
-| Error mentions | Do |
-|---|---|
-| data movement | wait for decommission or rebalance to leave the scanner metadata path, then retry |
-| invalid scanner cycle state | run `POST /v3/scanner/cycle-state/reset` with `{"mode":"full-rescan"}` first |
-| scanner leader lock is busy | retry with an async recovery intent or wait for the current leader to restart/release the lock |
+Wait for active decommission or rebalance work to finish. If the scanner cycle itself is invalid, use `POST /rustfs/admin/v5/scanner:resetCycle` with a fresh scanner `etag`, `reason` and UUIDv4 `requestId` first. Check its operation before proceeding.
 
-When a running scanner leader already holds `leader.lock`, submit a durable async recovery intent instead of repeatedly calling the synchronous reset:
-
-```json
-{
-  "mode": "full-rebuild",
-  "async": true,
-  "idempotency_key": "<stable-operator-request-id>"
-}
-```
-
-The async form returns HTTP 202 when a new or replayable intent is accepted. Reusing the same `idempotency_key` is safe for retries of the same operator action; a different payload for the same key is rejected as a conflict. Poll `GET /v3/scanner/usage-state/recovery-intents/{intent_id}` until the intent reaches a terminal state.
+The existing V3 synchronous and asynchronous recovery endpoints remain available to older clients. A V5 reset uses its own operation record and never submits a second recovery intent through V3.
 
 A successful reset leaves usage state in `bootstrap-pending` only as a fenced rebuild marker. With the scanner enabled, the leader must treat that marker as pending full-rebuild work: clean-idle backoff must not extend the wait, an empty pause-backlog catch-up ledger must not rate-limit the rebuild, and the next admitted scanner cycle must rebuild full inventory. After a complete observation is durably saved, superseded retries may refresh dirty buckets using its validated coverage; bootstrap remains pending until authoritative publication replaces the marker.
 
@@ -530,10 +523,10 @@ Each source has `checked`, `queued`, `executed`, `failed`, `skipped`, and `misse
 ## Reading Heal Operations
 
 ```text
-POST /v3/background-heal/status
+GET /v5/healSummary?view=DETAIL
 ```
 
-Reports scanner-driven bitrot state together with heal queue execution state. `healQueueLength` and `healActiveTasks` keep the legacy totals; `healOperations` adds the same totals split by request source and priority:
+Each response reports cluster totals for scanner-driven bitrot and heal queue execution. Check `clusterStatusComplete` before using the counts. Keep individual responses for comparison and avoid adding totals across nodes. `healQueueLength` and `healActiveTasks` keep the legacy totals; `healOperations` adds the same totals split by request source and priority:
 
 | Field | Meaning |
 |---|---|
@@ -871,7 +864,7 @@ The `rustfs_stale_multipart_cleanup_blocked_total` counter has a bounded `stage`
 
 One reconnect sweep groups the newly attached blank disks in a set. If another reconnect is still pending, the ready targets are submitted after a one-second window rather than waiting indefinitely; later targets are submitted separately. Compatible automatic requests can add targets while the owner is still queued and has never executed or recovered a durable generation. Once execution or recovery fixes the target scope, later disks cannot join that generation or receive a merged receipt from it. Blank disks outside the frozen scope remain discoverable for the next automatic scan after the owner finishes.
 
-`POST /v3/background-heal/status` is an execution-queue view. `state=idle`, zero queue and active counts, an online disk, a readable object, or acceptance of an admin deep-heal request do not independently prove that a replacement disk contains every erasure shard.
+`GET /v5/healSummary?view=DETAIL` is an execution-queue view. `state=idle`, zero queue and active counts, an online disk, a readable object, or acceptance of an admin deep-heal request do not independently prove that a replacement disk contains every erasure shard.
 
 Treat replacement recovery as verified only after the repair task has completed for the exact replacement instance and an operator has confirmed the target disk contains the expected `xl.meta` and data parts for every relevant object version. A replacement that is not mounted, is unsafe to format, loses its marker, or returns a partial target outcome must be treated as deferred or incomplete. Do not automate destructive replacement actions from an `idle` observation alone. A new node must not infer replacement completion from an old or unavailable peer; regard that information as unknown or degraded until every required peer can report the same replacement instance and verified completion.
 
@@ -942,10 +935,10 @@ Read this snapshot before changing scanner controls: `blocked_source` with `life
 
 ## Reading Distributed Metrics
 
-`/rustfs/admin/v3/scanner/status` and `/rustfs/admin/v3/realtime` report the node that handles the HTTP request; the metrics endpoint does not fan out to peers. In distributed deployments, query every node explicitly and keep `by-host=true` so each response includes that node's host view:
+`/rustfs/admin/v5/scanner?view=DETAIL` and `/rustfs/admin/media/v5/realtime` report the node that handles the HTTP request; the metrics endpoint does not fan out to peers. In distributed deployments, query every node explicitly and keep `by-host=true` so each response includes that node's host view:
 
 ```bash
-for endpoint in http://node-a:9000 http://node-b:9000 http://node-c:9000; do
+for endpoint in http://node-a:9001 http://node-b:9001 http://node-c:9001; do
   node="${endpoint#http://}"
   node="${node%%:*}"
   awscurl \
@@ -954,7 +947,7 @@ for endpoint in http://node-a:9000 http://node-b:9000 http://node-c:9000; do
     --access_key "$RUSTFS_ACCESS_KEY" \
     --secret_key "$RUSTFS_SECRET_KEY" \
     --request GET \
-    "${endpoint}/rustfs/admin/v3/realtime?types=1&by-host=true&n=1" \
+    "${endpoint}/rustfs/admin/media/v5/realtime?types=1&by-host=true&n=1" \
     > "artifacts/scanner-metrics.${node}.$(date -u +%Y%m%dT%H%M%SZ).ndjson"
 done
 ```
@@ -969,17 +962,19 @@ Missing, failed, timed-out, nil, mismatched, or legacy absent identities leave t
 
 ### Persisted usage snapshot and initial progress
 
-Use `GET /rustfs/admin/v3/accountinfo?view=snapshot` for stable completed counters on buckets visible to the caller. Completed rows include their original certification time. When a first scan has eligible progress, `initial_scan=true` identifies the sample in `scan_progress`. The top-level `objects` and `size` fields are reserved for completed usage, including measured zero. Progress can report enumeration or missing sources without counts. Samples from one logical source replace earlier samples from that source, so the response is neither a count of cycle work nor a total for a changing bucket. When a verified complete traversal is newer than a measured bucket value, snapshot view attaches it as completed `scan_progress` with its original measurement time and source counts. The bucket's `objects`, `size`, `usage_value_state`, `usage_updated_at` and enclosing totals keep the measured value, and `initial_scan` stays `false`.
+Use `GET /rustfs/admin/v5/account/usage?view=SNAPSHOT` for certified counters on buckets visible to the caller. Each entry identifies a bucket in `prefix`. The decimal strings `objects` and `sizeBytes` are absent when no certified value is available. A missing counter means the measurement is unknown.
 
-`GET /rustfs/admin/v3/datausageinfo?view=snapshot` returns the same persisted view with `snapshot_view`, `initial_scan_progress`, and `unmeasured_buckets`. A small bucket certified on every expected source can be published in `buckets/.usage.buckets.json` while a larger bucket is still scanning. The scanner writes its completed-incarnation marker to the primary first, so loss of the separate file cannot reopen initial progress. First-scan eligibility requires an intact primary with explicit first-scan metadata and verified bucket identity. Backup, reset, recovery, or unreadable history can leave the bucket pending. The display data cannot authorize quota admission, whole-cycle convergence, or dirty-usage acknowledgement.
+For scan diagnostics, use `GET /rustfs/admin/v5/account/usage?view=DETAIL` on the management endpoint. Each visible bucket in `buckets` includes its name and `initial_scan` state. Check `usage_value_state` before interpreting `objects` and `size`. The optional `observed_usage` and `scan_progress` records describe observations and work in progress separately from certified totals.
 
-When a bucket changes during every scan, `datausageinfo?view=snapshot` keeps any certified value in `buckets_usage`. The optional `observed_buckets` map reports `objects`, logical `size` in bytes and `completed_at` from the oldest contributing source for a bucket awaiting its first certificate. It also reports those fields for a measured row when the complete traversal is newer than the row's certificate, if any. Each source must have finished its traversal for the current bucket incarnation. Clients should prefer this estimate to initial progress and keep it separate from the namespace totals; a measured bucket's `buckets_usage` row and enclosing totals are unchanged. A bucket without a completed row remains in `unmeasured_buckets` until it has certified usage.
+`GET /rustfs/admin/v5/dataUsage?view=DETAIL` includes `buckets_usage`, `usage_snapshot_converged`, `snapshot_view`, `initial_scan_progress`, and `unmeasured_buckets`. Compare the measured bucket's `objects_count` and `size` with the independent inventory from the same run. A small bucket certified on every expected source can be published in `buckets/.usage.buckets.json` while a larger bucket is still scanning. The scanner writes its completed-incarnation marker to the primary first, so loss of the separate file cannot reopen initial progress. First-scan eligibility requires an intact primary with explicit first-scan metadata and verified bucket identity. Backup, reset, recovery, or unreadable history can leave the bucket pending. The display data cannot authorize quota admission, whole-cycle convergence, or dirty-usage acknowledgement.
+
+When a bucket changes during every scan, `dataUsage?view=DETAIL` keeps any certified value in `buckets_usage`. The optional `observed_buckets` map reports `objects`, logical `size` in bytes and `completed_at` from the oldest contributing source for a bucket awaiting its first certificate. It also reports those fields for a measured row when the complete traversal is newer than the row's certificate, if any. Each source must have finished its traversal for the current bucket incarnation. Clients should prefer this estimate to initial progress and keep it separate from the namespace totals; a measured bucket's `buckets_usage` row and enclosing totals are unchanged. A bucket without a completed row remains in `unmeasured_buckets` until it has certified usage.
 
 `metrics.scan_progress_prepare_timeouts`, `metrics.scan_progress_writes`, and `metrics.scan_progress_write_failures` report progress companion publication. Companion failure leaves a committed checkpoint available for subsequent recovery.
 
 ## Reading Scanner Work Observations
 
-`GET /rustfs/admin/v3/scanner/status` exposes `metrics.scan_observation` for the responding node. Capture timestamped snapshots on every node, including the scanner leader, and compare their deltas over the same workload window. These process-lifetime counters reset on restart; a missing field on an older node means unobserved. They are loaded independently and may briefly disagree while operations finish. This telemetry does not change scan cadence, cached usage reads, quota authority, dirty acknowledgement, or maintenance requirements.
+`GET /rustfs/admin/v5/scanner?view=DETAIL` exposes `metrics.scan_observation` for the responding node. Capture timestamped snapshots on every node, including the scanner leader, and compare their deltas over the same workload window. These process-lifetime counters reset on restart; a missing field on an older node means unobserved. They are loaded independently and may briefly disagree while operations finish. This telemetry does not change scan cadence, cached usage reads, quota authority, dirty acknowledgement, or maintenance requirements.
 
 | Field | Meaning |
 |---|---|
@@ -1035,7 +1030,7 @@ When `scanner_missed` or `queue_full` rises, scanner lifecycle work is finding t
 
 For a mostly idle single-node, single-disk deployment with sustained CPU usage while the scanner is enabled:
 
-1. Read `/v3/scanner/status`.
+1. Read `/v5/scanner?view=DETAIL`.
 2. Check `metrics.pacing_pressure.primary_pressure`.
 3. Check `metrics.maintenance_control.primary_control` and source entries before changing runtime controls.
 4. Check `runtime_config.delay`, `runtime_config.max_wait_seconds`, and `runtime_config.cycle_interval_seconds` to confirm the active values and their sources.
