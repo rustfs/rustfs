@@ -2167,13 +2167,19 @@ mod prepared_get_object_metadata_tests {
             .await
             .expect("write large object");
 
-        for (pct, min_size, expected_reads) in [("0", "1", 3), ("100", "134217728", 3), ("100", "1", 4)] {
+        for (pct, min_size, lock_optimization, expected_reads) in [
+            ("0", "1", "true", 3),
+            ("100", "134217728", "true", 3),
+            ("100", "1", "false", 3),
+            ("100", "1", "true", 4),
+        ] {
             temp_env::async_with_vars(
                 [
                     (ENV_RUSTFS_GET_METADATA_TWO_PHASE_READ_PLAN_ENABLE, Some("true")),
                     (ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, None),
                     (ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT_PCT, Some(pct)),
                     (ENV_RUSTFS_GET_CODEC_STREAMING_MIN_SIZE, Some(min_size)),
+                    (rustfs_config::ENV_OBJECT_LOCK_OPTIMIZATION_ENABLE, Some(lock_optimization)),
                 ],
                 async {
                     let _hedge = rename_fanout_barrier::arm(&object, 0, rename_fanout_barrier::PHASE_NON_INLINE_HEDGE_TIMER);
@@ -2185,8 +2191,83 @@ mod prepared_get_object_metadata_tests {
                     assert_eq!(
                         calls.total(disk_call_counters::KIND_READ_VERSION),
                         expected_reads,
-                        "pct={pct}, min={min_size}"
+                        "pct={pct}, min={min_size}, lock_optimization={lock_optimization}"
                     );
+                },
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
+    async fn codec_streaming_lockstep_requires_surplus_or_proof_before_emitting_reconstructed_data() {
+        use crate::disk::DiskAPI;
+        use crate::object_api::ShardIntegrityWriteMode;
+        for mode in [ShardIntegrityWriteMode::Legacy, ShardIntegrityWriteMode::Protected] {
+            let (dirs, set) = make_local_set_disks(4, 2).await;
+            let bucket = "codec-lockstep";
+            let object = "first-stripe";
+            let opts = ObjectOptions {
+                no_lock: true,
+                suppress_read_repair: true,
+                shard_integrity_write_mode: Some(mode),
+                write_completion: crate::object_api::WriteCompletion::TailDrained,
+                ..Default::default()
+            };
+            set.make_bucket(bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            let payload = vec![0x5a; 64 * 1024 * 1024];
+            set.put_object(bucket, object, &mut PutObjReader::from_vec(payload.clone()), &opts)
+                .await
+                .expect("write lockstep fixture");
+            let disks = set.get_disks_internal().await;
+            let mut shards = Vec::new();
+            for (dir, disk) in dirs.iter().zip(&disks) {
+                let fi = disk
+                    .as_ref()
+                    .expect("fixture disk")
+                    .read_version("", bucket, object, "", &ReadOptions::default())
+                    .await
+                    .expect("read committed shard metadata");
+                assert_eq!(fi.parts[0].integrity.is_some(), mode == ShardIntegrityWriteMode::Protected);
+                let path = dir
+                    .path()
+                    .join(bucket)
+                    .join(object)
+                    .join(fi.data_dir.expect("data directory").to_string())
+                    .join("part.1");
+                shards.push((fi.erasure.index, path));
+            }
+            temp_env::async_with_vars(
+                [
+                    (ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, None::<&str>),
+                    ("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", Some("true")),
+                ],
+                async {
+                    // Keep setup healthy. Lose a data frame, then its first parity reserve.
+                    for index in [1, 3] {
+                        let (_, path) = shards.iter().find(|(slot, _)| *slot == index).expect("shard index");
+                        let mut shard = std::fs::read(path).expect("read shard");
+                        shard[0] ^= 1;
+                        std::fs::write(path, shard).expect("damage first frame");
+                        let mut reader = set
+                            .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                            .await
+                            .expect("open reader before first stripe");
+                        assert_eq!(test_get_object_reader_path_id(), 5, "must exercise codec streaming");
+                        let mut body = Vec::new();
+                        let result = reader.stream.read_to_end(&mut body).await;
+                        if index == 1 || mode == ShardIntegrityWriteMode::Protected {
+                            result.expect("surplus parity or independent proof should verify reconstruction");
+                            assert!(body == payload);
+                        } else {
+                            let error = result.expect_err("exact quorum cannot verify reconstruction");
+                            assert!(error.to_string().contains("insufficient source shards"), "{error}");
+                            assert!(body.is_empty(), "unverified first stripe reached the caller");
+                        }
+                    }
                 },
             )
             .await;
@@ -4103,6 +4184,7 @@ pub(in crate::set_disk) fn codec_streaming_auto_candidate(bucket: &str, object: 
         && config.body_compat_confirmed
         && config.header_compat_confirmed
         && codec_streaming_auto_preferred(candidate, candidate.size)
+        && is_lock_optimization_enabled()
         && should_use_codec_streaming(config, bucket, object)
         && codec_streaming_size_fallback(config, candidate.size).is_none()
 }

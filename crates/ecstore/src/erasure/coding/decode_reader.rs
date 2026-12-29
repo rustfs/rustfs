@@ -876,6 +876,10 @@ where
         return Ok(true);
     }
 
+    // A part digest at EOF cannot verify a reconstructed stripe before emission.
+    if state.integrity.is_none() && super::decode::is_lockstep_data_shards_only_explicitly_enabled() {
+        super::erasure::require_reconstruction_surplus(state.available_shards(), engine.data_shards())?;
+    }
     let reconstruct_outcome = match engine.reconstruct_into(state.shards_mut(), workspace) {
         Ok(outcome) => outcome,
         Err(err) => {

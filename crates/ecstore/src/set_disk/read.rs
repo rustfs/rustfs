@@ -4225,8 +4225,14 @@ impl SetDisks {
             return Err(to_object_err(DiskError::ErasureReadQuorum.into(), vec![bucket, object]));
         }
 
+        let part_md5 = full_part_md5(fi, part, part_offset, part_length);
         let missing_shards = reader_setup.completed_failed_shards();
-        if let Some(reason) = codec_streaming_reader_setup_fallback_reason(missing_shards) {
+        // The in-place duplex bridge has no part digest. When the request must
+        // continue here, keep the surviving readers on the checked codec path
+        // so an exact-quorum mismatch withholds the final stripe and repair.
+        if let Some(reason) = codec_streaming_reader_setup_fallback_reason(missing_shards)
+            && !(allow_inplace_legacy_fallback && part_md5.is_some())
+        {
             if allow_inplace_legacy_fallback {
                 // backlog#879: read quorum still holds (checked above), so the
                 // shard readers already opened here can reconstruct this part via
@@ -4290,6 +4296,12 @@ impl SetDisks {
 
         let allow_missing = reader_setup.data_shards_attempted(erasure.data_shards);
         let repair = (!suppress_read_repair).then(|| Arc::new(ShardReadRepair::default()));
+        if missing_shards > 0
+            && let Some(evidence) = &repair
+        {
+            // Failed opens have no reader to report their error during decode.
+            evidence.observe(&reader_setup.errors);
+        }
         let readers = reader_setup.readers;
         let deferred_stripe_handles = reader_setup.deferred_stripe_handles;
         let deferred_reopeners = reader_setup.deferred_reopeners;
@@ -4331,7 +4343,7 @@ impl SetDisks {
         } else {
             coding::decode_reader::ErasureDecodeReader::new_with_metrics_path(source, engine, part_length, metrics_path)?
         }
-        .with_part_md5(full_part_md5(fi, part, part_offset, part_length));
+        .with_part_md5(part_md5);
         let inner: Box<dyn AsyncRead + Unpin + Send + Sync> = if single_inflight {
             Box::new(reader)
         } else {
@@ -11077,14 +11089,20 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn codec_streaming_repair_evidence_requires_recovered_damage() {
-        for (corrupt, inconsistent, expected_calls) in [(false, false, 0), (true, false, 1), (true, true, 0)] {
+        for (corrupt, inconsistent, exact, expected_calls) in [
+            (false, false, false, 0),
+            (true, false, false, 1),
+            (true, true, false, 0),
+            (true, false, true, 1),
+            (true, true, true, 0),
+        ] {
             CAPTURED_READ_REPAIR_CALLS.store(0, Ordering::Relaxed);
             let erasure = coding::Erasure::new(2, 2, 64);
             let data: Vec<u8> = (0..64).collect();
             let setup = setup_codec_data_blocks_first_encoded_bitrot_readers(
                 &erasure,
                 &data,
-                &[],
+                if exact { &[3] } else { &[] },
                 if corrupt { &[0] } else { &[] },
                 if inconsistent { &[2] } else { &[] },
                 HashAlgorithm::HighwayHash256,
@@ -11108,7 +11126,8 @@ mod tests {
                 data.len(),
                 GET_OBJECT_PATH_CODEC_STREAMING_RUSTFS_ENGINE,
             )
-            .unwrap();
+            .expect("build part reader")
+            .with_part_md5(exact.then(|| rustfs_utils::hash::FastMd5::digest(&data)));
             let mut context =
                 DecodeReadRepairContext::new(&Uuid::new_v4().to_string(), "object", Some(Uuid::new_v4()), 0, 0, 1, false);
             context.submitter = capture_read_repair_submitter;
@@ -11121,7 +11140,11 @@ mod tests {
             };
             let mut decoded = Vec::new();
             let result = reader.read_to_end(&mut decoded).await;
-            if inconsistent {
+            if exact && inconsistent {
+                let error = result.expect_err("stale reconstructed bytes must not be reported as repaired");
+                assert!(error.to_string().contains("inconsistent read source shards"), "{error}");
+                assert!(decoded.is_empty(), "the only stripe must be withheld");
+            } else if inconsistent {
                 assert!(result.is_err(), "inconsistent reconstruction must still fail");
             } else {
                 result.unwrap();

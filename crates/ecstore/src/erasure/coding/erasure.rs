@@ -1150,6 +1150,17 @@ pub(crate) fn data_reconstruction_sources<S>(
     Ok(Some(available))
 }
 
+/// Lockstep reconstruction without an independent proof needs a verification shard.
+pub(super) fn require_reconstruction_surplus(available: usize, data_shards: usize) -> io::Result<()> {
+    if available <= data_shards {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "insufficient source shards to verify reconstructed data",
+        ));
+    }
+    Ok(())
+}
+
 /// Recovers an empty stripe after its source quorum has been established.
 pub(crate) fn recover_empty_payload_data_shards<S: ShardBytes>(shards: &mut [Option<S>], data_shards: usize) -> bool {
     let mut present = shards.iter().flatten();
@@ -1579,11 +1590,10 @@ impl Erasure {
             return Ok(false);
         }
 
-        if matches!(mode, DecodeMode::VerifiedLockstep) && sources == Some(self.data_shards) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "insufficient source shards to verify reconstructed data",
-            ));
+        if matches!(mode, DecodeMode::VerifiedLockstep)
+            && let Some(available) = sources
+        {
+            require_reconstruction_surplus(available, self.data_shards)?;
         }
         let verify_parity = matches!(mode, DecodeMode::Verified | DecodeMode::VerifiedLockstep)
             && sources.is_some_and(|available| available > self.data_shards);

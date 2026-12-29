@@ -1297,6 +1297,104 @@ async fn put_test_part_with_opts(
 }
 
 #[tokio::test]
+#[serial(body_cache_hook)]
+async fn codec_streaming_checks_degraded_later_part_before_success() {
+    let (dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "codec-later-part";
+    let object = "two-parts";
+    make_bucket_on_all(&disks, bucket).await;
+    let opts = ObjectOptions {
+        shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
+        write_completion: crate::object_api::WriteCompletion::TailDrained,
+        ..Default::default()
+    };
+    let upload = set.new_multipart_upload(bucket, object, &opts).await.expect("create upload");
+    let mut payload = vec![0x5a; 64 * 1024 * 1024];
+    payload[62 * 1024 * 1024..].fill(0x6b);
+    let (first, last) = payload.split_at(60 * 1024 * 1024);
+    let mut parts = Vec::new();
+    for (number, bytes) in [(1, first), (2, last)] {
+        parts.push(
+            put_test_part_with_opts(
+                &set,
+                bucket,
+                object,
+                &upload.upload_id,
+                number,
+                (bytes, i64::try_from(bytes.len()).expect("part size")),
+                &opts,
+            )
+            .await,
+        );
+    }
+    set.clone()
+        .complete_multipart_upload(bucket, object, &upload.upload_id, parts, &opts)
+        .await
+        .expect("complete upload");
+
+    // Only part 2 loses parity during setup, after the first part has streamed.
+    let mut data_path = None;
+    let last_md5 = rustfs_utils::hash::FastMd5::digest(last);
+    for (dir, disk) in dirs.iter().zip(&disks) {
+        let fi = disk
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("read part metadata");
+        assert!(fi.parts[1].integrity.is_none());
+        assert_eq!(crate::set_disk::parse_plain_part_md5_hex(&fi.parts[1].etag), Some(last_md5));
+        let path = dir
+            .path()
+            .join(bucket)
+            .join(object)
+            .join(fi.data_dir.expect("data directory").to_string())
+            .join("part.2");
+        if fi.erasure.index > fi.erasure.data_blocks {
+            std::fs::remove_file(path).expect("remove second part parity");
+        } else if fi.erasure.index == 1 {
+            data_path = Some(path);
+        }
+    }
+    let opts = ObjectOptions {
+        no_lock: true,
+        suppress_read_repair: true,
+        ..Default::default()
+    };
+    temp_env::async_with_vars(
+        [
+            ("RUSTFS_GET_CODEC_STREAMING_ROLLOUT", None::<&str>),
+            ("RUSTFS_GET_CODEC_STREAMING_MULTIPART_ENABLE", Some("true")),
+        ],
+        async {
+            let read = async |body: &mut Vec<u8>| {
+                let mut reader = set
+                    .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                    .await
+                    .expect("open multipart GET");
+                assert_eq!(crate::set_disk::test_get_object_reader_path_id(), 5, "must exercise codec streaming");
+                reader.stream.read_to_end(body).await
+            };
+            let mut body = Vec::new();
+            read(&mut body).await.expect("valid data at exact quorum");
+            assert!(body == payload);
+
+            // Replace whole frames including their bitrot checksums, leaving the part ETag intact.
+            let path = data_path.expect("first data shard");
+            let mut bytes = std::fs::read(&path).expect("read second part data");
+            let half = bytes.len() / 2;
+            bytes.copy_within(..half, half);
+            std::fs::write(path, bytes).expect("install stale frames");
+            body.clear();
+            let error = read(&mut body)
+                .await
+                .expect_err("stale second part cannot reach successful EOF");
+            assert!(error.to_string().contains("inconsistent read source shards"), "{error}");
+            assert!(body.starts_with(first) && body.len() < payload.len(), "must withhold final stripe");
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn list_object_parts_pagination_preserves_sparse_markers_and_terminates() {
     let (_temp_dirs, disks, set_disks) = hermetic_set_disks(4).await;
     let bucket = "multipart-pagination";
