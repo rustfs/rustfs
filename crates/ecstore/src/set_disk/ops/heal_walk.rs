@@ -144,14 +144,19 @@ impl HealWalkCollector {
 
     /// Whether the CRC-checked `meta` block decodes no valid version at all.
     ///
-    /// An entry whose metadata still decodes any healthy version is partial
-    /// corruption: emitting an unversioned placeholder would let a latest-only
-    /// read succeed and silently skip the damaged version.
+    /// An entry whose metadata still decodes any version is partial corruption:
+    /// emitting an unversioned placeholder would let a latest-only read succeed
+    /// and silently skip the damaged version. Listing metadata omits trailing
+    /// `InlineData`, so payload availability is checked when heal reads the full
+    /// index, not here.
     fn whole_index_unreadable(entry: &MetaCacheEntry, bucket: &str) -> bool {
         let Ok(meta) = FileMeta::load_without_inline_validation(&entry.metadata) else {
             return true;
         };
-        !meta.has_recoverable_version(bucket, &entry.name)
+        !meta
+            .versions
+            .iter()
+            .any(|version| version.into_fileinfo(bucket, &entry.name, true).is_ok())
     }
 
     /// An unreadable whole-index entry has no exact version selector; keep it
@@ -841,6 +846,74 @@ mod tests {
                 "merged={merged}: a latest-only read would hide the corrupt older version"
             );
         }
+    }
+
+    #[test]
+    fn listing_stripped_inline_latest_is_not_whole_index_corruption() {
+        use bytes::Bytes;
+        use rustfs_filemeta::FileInfo;
+
+        let name = "inline-healthy";
+        let mut metadata = FileMeta::new();
+        let mut latest = FileInfo::new(name, 2, 1);
+        latest.name = name.to_string();
+        latest.volume = "bucket".to_string();
+        latest.version_id = Some(Uuid::from_u128(1));
+        latest.versioned = true;
+        latest.mod_time = Some(OffsetDateTime::from_unix_timestamp(1).expect("fixture timestamp"));
+        latest.set_inline_data();
+        latest.data = Some(Bytes::from(vec![0x52; 64]));
+        metadata.add_version(latest).expect("healthy inline latest version");
+        metadata
+            .add_version_filemata(FileMetaVersion {
+                version_type: VersionType::Object,
+                object: Some(MetaObject {
+                    version_id: Some(Uuid::from_u128(2)),
+                    erasure_algorithm: ErasureAlgo::ReedSolomon,
+                    erasure_m: 2,
+                    erasure_n: 2,
+                    erasure_block_size: 1 << 20,
+                    bitrot_checksum_algo: ChecksumAlgo::HighwayHash,
+                    part_numbers: vec![1],
+                    part_sizes: vec![10],
+                    part_actual_sizes: vec![10, 20],
+                    mod_time: Some(OffsetDateTime::from_unix_timestamp(2).expect("fixture timestamp")),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .expect("corrupt older version should be accepted before semantic decoding");
+
+        let full = metadata.marshal_msg().expect("fixture metadata should serialize");
+        let (tmp_buf, _major, minor) = FileMeta::check_xl2_v1(&full).expect("valid xl header");
+        let (size, rest) = FileMeta::read_bytes_header(tmp_buf).expect("valid metadata header");
+        let header_len = full.len() - rest.len();
+        let crc_len = if minor >= 2 { 5 } else { 0 };
+        let want = usize::try_from(size).expect("metadata size fits usize") + header_len + crc_len;
+        assert!(want < full.len(), "fixture must carry trailing inline data");
+        let entry = MetaCacheEntry {
+            name: name.to_string(),
+            metadata: full[..want].to_vec(),
+            ..Default::default()
+        };
+
+        assert!(
+            !HealWalkCollector::whole_index_unreadable(&entry, "bucket"),
+            "a listing-stripped healthy inline version still proves the meta block decoded"
+        );
+        let collector = corrupt_emitting_collector();
+        collector.ingest(entry);
+        assert_eq!(
+            collector
+                .take_decode_error()
+                .expect("decode error state should remain readable")
+                .expect("partial corruption beside a healthy inline latest must fail closed"),
+            DiskError::FileCorrupt
+        );
+        assert!(
+            collector.lock_objects().expect("collector should remain readable").is_empty(),
+            "a latest-only inline read must not hide the corrupt older version"
+        );
     }
 
     #[test]

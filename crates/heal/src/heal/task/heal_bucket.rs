@@ -661,6 +661,7 @@ impl HealTask {
             let emit_corrupt_entries = heal_opts.remove
                 && !heal_opts.dry_run
                 && matches!(self.source, HealRequestSource::Admin | HealRequestSource::Internal);
+            let discard_only_inline_retry = emit_corrupt_entries && self.storage.heal_erasure_set_is_single_drive(&heal_opts);
             let bucket_incarnation_id = match traversal_incarnation_id {
                 Some(expected) => {
                     self.await_with_control(self.storage.validate_bucket_incarnation(bucket, Some(expected)))
@@ -818,7 +819,7 @@ impl HealTask {
                             }
                             _ => false,
                         };
-                        let heal_attempt = if emit_corrupt_entries && item.version_id.is_some() && corrupt_attempt {
+                        let heal_attempt = if discard_only_inline_retry && item.version_id.is_some() && corrupt_attempt {
                             // The listing keeps only the metadata block, so a damaged inline payload is
                             // first observed here. Retry with the empty selector so the single-drive
                             // discard check verifies whole-index unreadability and preserves healthy
@@ -837,11 +838,15 @@ impl HealTask {
                                     }
                                 })
                                 .await;
-                            if matches!(&retry, Ok(result) if result.error.is_none() && result.corrupt_index_discarded) {
-                                identity.version_id = None;
-                                retry
-                            } else {
-                                heal_attempt
+                            match retry {
+                                Ok(result) if result.error.is_none() && result.corrupt_index_discarded => {
+                                    identity.version_id = None;
+                                    Ok(result)
+                                }
+                                Err(err @ (Error::StaleBucketIncarnation { .. } | Error::TaskCancelled | Error::TaskTimeout)) => {
+                                    Err(err)
+                                }
+                                _ => heal_attempt,
                             }
                         } else {
                             heal_attempt

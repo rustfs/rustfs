@@ -3271,6 +3271,7 @@ impl SetDisks {
                         lock_owned
                             && _write_lock_guard.as_ref().is_none_or(|guard| !guard.is_lock_lost())
                             && commit_fence.is_none_or(|check| check())
+                            && bucket_heal_scope.as_ref().is_none_or(|scope| scope.check().is_ok())
                     };
                     if let Some(cleanup) = self
                         .discard_corrupt_single_drive_index(bucket, object, &disks, &can_commit)

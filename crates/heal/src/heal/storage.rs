@@ -849,6 +849,13 @@ pub trait HealStorageAPI: Send + Sync {
         Ok(None)
     }
 
+    /// Whether the selected erasure set has exactly one drive slot. Alternate
+    /// backends must fail closed so the single-drive corrupt-index retry only
+    /// runs where the storage owner can discard the whole index.
+    fn heal_erasure_set_is_single_drive(&self, _opts: &HealOpts) -> bool {
+        false
+    }
+
     /// Return online formatted drive counts per `(pool_index, set_index)` so
     /// MRF backoff timers can wake immediately when an offline drive recovers.
     async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
@@ -2629,6 +2636,14 @@ impl HealStorageAPI for ECStoreHealStorage {
             .await
             .map(Some)
             .map_err(Error::Storage)
+    }
+
+    fn heal_erasure_set_is_single_drive(&self, opts: &HealOpts) -> bool {
+        let counts = StorageAdminApi::set_drive_counts(self.live_ecstore().as_ref());
+        match opts.pool {
+            Some(pool) => counts.get(pool) == Some(&1),
+            None => counts == [1],
+        }
     }
 
     async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
