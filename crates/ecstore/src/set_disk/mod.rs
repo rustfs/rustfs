@@ -795,6 +795,8 @@ fn release_materialized_read_lock(bucket: &str, object: &str, read_lock_guard: O
 const MULTIPART_GENERATED_VERSION_SUFFIX: &str = "multipart-generated-version-id";
 
 pub(crate) fn strip_internal_multipart_metadata(metadata: &mut HashMap<String, String>) {
+    rustfs_utils::http::metadata_compat::remove_str(metadata, crate::disk::local::admin_installation::LAYOUT);
+    rustfs_utils::http::metadata_compat::remove_str(metadata, crate::disk::local::admin_installation::EPOCH);
     metadata.remove(RUSTFS_MULTIPART_BUCKET_KEY);
     metadata.remove(RUSTFS_MULTIPART_OBJECT_KEY);
     rustfs_utils::http::metadata_compat::remove_str(metadata, MULTIPART_GENERATED_VERSION_SUFFIX);
@@ -1263,6 +1265,8 @@ pub(crate) use ops::heal::DanglingDeleteFailure;
 pub(crate) use ops::heal::HealedObjectAbsence;
 #[cfg(test)]
 pub(crate) use ops::heal::ReadRepairPauseScope;
+#[cfg(test)]
+pub(crate) use ops::multipart::STOP_AFTER_PREPARE;
 
 #[cfg(test)]
 pub(crate) use ops::hermetic_set_disks_isolated;

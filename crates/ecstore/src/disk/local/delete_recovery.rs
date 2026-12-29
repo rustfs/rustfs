@@ -5892,7 +5892,6 @@ impl LocalDisk {
             sync,
             move || -> std::io::Result<Result<FusedStage1Outcome>> {
                 let io = queued.start();
-                let _publication_root = publication_root;
                 #[cfg(unix)]
                 let file_path_dir = match preopened_dir {
                     #[cfg(target_os = "linux")]
@@ -5923,6 +5922,7 @@ impl LocalDisk {
                 let (old_dir, target, journal_raw, journal, sole_transaction, destination_missing, old_data_dir_state) =
                     match (|| -> Result<Option<PreparedDeleteTuple>> {
                         let (mut meta, inline_buf) = FileMeta::load_with_borrowed_inline_data(&buf)?;
+                        super::admin_publication::protect(&publication_root, &meta, fi_clone.version_id)?;
                         if meta.versions.len() > 1 && !inline_buf.is_empty() {
                             meta.data.update(inline_buf);
                         }

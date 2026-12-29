@@ -1375,6 +1375,9 @@ pub struct ReplicaTagRepairCondition {
     pub etag: String,
 }
 
+/// A one-use Admin admission, held only by the native object commit owner.
+pub type AdminUploadCommit = Arc<dyn Fn() -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
+
 #[derive(Default, Clone)]
 pub struct ObjectOptions {
     /// Exclusive per-operation read resolver. Never persisted or sent over RPC.
@@ -1383,6 +1386,22 @@ pub struct ObjectOptions {
     pub read_encryption_resolver: Option<Arc<dyn ObjectEncryptionResolver>>,
     /// Part copies retain source locks and cannot queue for capped upload staging.
     pub multipart_copy_source_locked: bool,
+    /// Unique trusted allocation attempt for an authenticated Admin upload.
+    /// Never populated from client metadata, headers or the wire.
+    #[doc(hidden)]
+    pub admin_multipart_allocation: Option<Uuid>,
+    /// Prepare the exact initial FileInfo without issuing a physical write.
+    /// The caller must persist it with the session before claiming disk slots.
+    #[doc(hidden)]
+    pub admin_multipart_preparation: Option<Arc<std::sync::OnceLock<String>>>,
+    /// Final compare-and-set for the authenticated zero/single-part upload.
+    /// Never inherited from user metadata or transported to peers.
+    #[doc(hidden)]
+    pub admin_upload_commit: Option<AdminUploadCommit>,
+    /// Server-assigned attempt tied to an admitted write. The metadata marker
+    /// alone is not authority to publish a receipt for a different operation.
+    #[doc(hidden)]
+    pub admin_publication_id: Option<Uuid>,
     #[doc(hidden)]
     pub delete_recovery_work_budget: Option<Arc<DeleteRecoveryWorkBudget>>,
     /// Shared only by the windows of one bulk-delete request.
@@ -1579,6 +1598,8 @@ pub struct ObjectOptions {
     pub replica_tag_repair: Option<ReplicaTagRepairCondition>,
     /// Optional compare-and-swap guard for a local, authorized tag edit.
     pub expected_tag_revision: Option<[u8; 32]>,
+    /// Compare the authorized object and Object Lock state under the metadata write lock.
+    pub expected_protection_revision: Option<[u8; 32]>,
     /// True when `CopyObject` carried `x-amz-tagging-directive: REPLACE`, so an
     /// in-place copy rotates `TAG_REVISION_SUFFIX` even when the resulting tag
     /// string equals the previous tag string (identical tags or repeated clear).
@@ -2799,6 +2820,35 @@ impl ObjectInfo {
         Some(hash.finalize().into())
     }
 
+    /// Internal compare-and-swap identity. A lock update must not follow a
+    /// same-content replacement, a change to authorization tags or a concurrent
+    /// lock update. This value includes private metadata and is never returned.
+    pub fn protection_revision(&self, incarnation: Uuid) -> Option<[u8; 32]> {
+        use rustfs_utils::http::{
+            SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP, try_get_consistent_str,
+        };
+
+        let mut hash = Sha256::new();
+        hash.update(b"rustfs-object-protection-v1");
+        hash.update(self.tag_revision(incarnation)?);
+        for value in [
+            self.user_defined
+                .get(metadata_keys::OBJECT_LOCK_LEGAL_HOLD)
+                .map(String::as_str),
+            self.user_defined.get(metadata_keys::OBJECT_LOCK_MODE).map(String::as_str),
+            self.user_defined
+                .get(metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE)
+                .map(String::as_str),
+            try_get_consistent_str(&self.user_defined, SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP).ok()?,
+            try_get_consistent_str(&self.user_defined, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP).ok()?,
+        ] {
+            let bytes = value.unwrap_or_default().as_bytes();
+            hash.update(u64::try_from(bytes.len()).ok()?.to_be_bytes());
+            hash.update(bytes);
+        }
+        Some(hash.finalize().into())
+    }
+
     /// Identity of a version selected for a conditional delete. A marker has
     /// no body or tags; its write time distinguishes successive null markers.
     pub fn deletion_revision(&self, incarnation: Uuid) -> Option<[u8; 32]> {
@@ -3681,6 +3731,34 @@ mod tests {
         fi.metadata.remove(AMZ_OBJECT_TAGGING);
         fi.mod_time = Some(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1));
         assert_ne!(revision(&fi), original);
+    }
+
+    #[test]
+    fn protection_revision_binds_body_policy_tags_and_both_lock_sections() {
+        let bucket = Uuid::new_v4();
+        let info = ObjectInfo {
+            data_dir: Some(Uuid::new_v4()),
+            ..Default::default()
+        };
+        let original = info.protection_revision(bucket).expect("initial protection revision");
+        assert_ne!(info.protection_revision(Uuid::new_v4()), Some(original));
+        for field in [
+            metadata_keys::OBJECT_LOCK_LEGAL_HOLD,
+            metadata_keys::OBJECT_LOCK_MODE,
+            metadata_keys::OBJECT_LOCK_RETAIN_UNTIL_DATE,
+        ] {
+            let mut changed = info.clone();
+            Arc::make_mut(&mut changed.user_defined).insert(field.to_owned(), "changed".to_owned());
+            assert_ne!(changed.protection_revision(bucket), Some(original));
+        }
+        let mut changed = info.clone();
+        changed.user_tags = Arc::new("policy=denied".into());
+        assert_ne!(changed.protection_revision(bucket), Some(original));
+        let mut replacement = info;
+        replacement.data_dir = Some(Uuid::new_v4());
+        assert_ne!(replacement.protection_revision(bucket), Some(original));
+        replacement.delete_marker = true;
+        assert_eq!(replacement.protection_revision(bucket), None);
     }
 
     #[test]

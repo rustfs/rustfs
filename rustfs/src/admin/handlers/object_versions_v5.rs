@@ -4,6 +4,9 @@
 //! Read a single object's history through the native version-list authorization.
 
 use super::admin_v5::read_json_body;
+use super::bucket_settings_v5::present_value;
+use super::inspection_v5::{bind_tag_conditions, revision};
+use super::object_transfer_v5::ObjectRef;
 use super::pagination_v5::{PageScope, invalid_page_token, page_size};
 use crate::admin::auth::authenticate_envelope_credentials_with_context;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -11,16 +14,23 @@ use crate::admin::runtime_sources::{current_region, object_store_from_envelope};
 use crate::admin::storage_api::access::ReqInfo;
 use crate::admin::storage_api::bucket::{metadata_sys::read_scoped_listing_snapshot, utils::check_valid_bucket_name_strict};
 use crate::admin::storage_api::error::StorageError;
+use crate::admin::storage_api::sse::{SseKmsPrincipal, SseKmsPrincipalExt as _, authorize_sse_kms_object_read};
 use crate::admin::utils::owned_json_response;
 use crate::app::bucket_usecase::list_objects::listed_etag_owned;
 use crate::app::metadata_listing::{self, MetadataListing};
+use crate::storage::access_owned::object_commit::authorize_copy_object_tags;
+use crate::storage::access_owned::object_misc::authorize_delete_object;
 use crate::storage::authorization::TableDataPlaneListAccess;
+use crate::storage::authorization::authorize_object_request;
+use crate::storage::authorization_actions::versioned_read_action;
+use crate::storage::sse::validate_ssec_for_read;
 use crate::storage::storage_api::{StorageObjectInfo, ecstore_bucket::utils::check_object_args};
-use http::{StatusCode, Uri};
+use http::{HeaderMap, Method, StatusCode, Uri};
 use matchit::Params;
 use rustfs_s3_types::{S3Error, S3Result, s3_error};
 use rustfs_utils::http::{SUFFIX_SOURCE_PROXY_REQUEST, get_header};
 use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
 use time::{UtcOffset, format_description::well_known::Rfc3339};
 use url::form_urlencoded;
 use uuid::Uuid;
@@ -35,6 +45,8 @@ struct Search {
     page_size: u32,
     #[serde(default, deserialize_with = "present_token")]
     page_token: Option<String>,
+    #[serde(default, deserialize_with = "present_value")]
+    include_actions: Option<bool>,
 }
 
 // Omitted means first page. A supplied JSON null must not restart a listing.
@@ -76,6 +88,8 @@ struct Position {
     version_id_marker: String,
     modified_nanos: i128,
     null_revision: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head_revision: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -90,6 +104,10 @@ struct ObjectVersion {
     size_bytes: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     content_etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowed_actions: Option<Vec<&'static str>>,
 }
 
 impl ObjectVersion {
@@ -120,13 +138,104 @@ impl ObjectVersion {
             last_modified,
             size_bytes,
             content_etag,
+            revision: None,
+            allowed_actions: None,
         })
     }
+}
+
+pub(super) fn version_revision(incarnation: Uuid, key: &str, info: &StorageObjectInfo) -> S3Result<String> {
+    if !info.delete_marker {
+        return revision(incarnation, key, info);
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"rustfs.admin.object-delete-marker.v1\0");
+    hash.update(
+        info.deletion_revision(incarnation)
+            .ok_or_else(|| s3_error!(ServiceUnavailable))?,
+    );
+    hash.update(key);
+    Ok(faster_hex::hex_string(&hash.finalize()))
+}
+
+async fn version_actions(
+    req: &AdminRequest,
+    bucket: &str,
+    item: &StorageObjectInfo,
+    can_restore: bool,
+) -> S3Result<Vec<&'static str>> {
+    let version = item
+        .version_id
+        .filter(|id| !id.is_nil())
+        .map_or_else(|| "null".to_owned(), |id| id.to_string());
+    let source = ObjectRef {
+        bucket: bucket.to_owned(),
+        object: item.name.clone(),
+        version_id: Some(version.clone()),
+    };
+    let mut actions = Vec::new();
+    let mut delete = source.request(req, Method::DELETE, "", HeaderMap::new())?;
+    if let Some(info) = delete.req_info_mut() {
+        info.suppress_denial_log = true;
+        info.suppress_denial_audit = true;
+    }
+    let server = req.envelope().server_context().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    if authorize_delete_object(server, &mut delete, bucket, &item.name, Some(&version))
+        .await
+        .is_ok()
+    {
+        actions.push("DELETE_VERSION");
+    }
+    if item.delete_marker {
+        return Ok(actions);
+    }
+    let mut read = source.request(req, Method::GET, "", HeaderMap::new())?;
+    if let Some(info) = read.req_info_mut() {
+        info.suppress_denial_log = true;
+        info.suppress_denial_audit = true;
+    }
+    let null = (version == "null").then(|| Uuid::nil().to_string());
+    let selector = null.as_deref().or(Some(version.as_str()));
+    bind_tag_conditions(&mut read, bucket, &item.name, selector, item)?;
+    if authorize_object_request(&mut read, bucket, &item.name, selector, versioned_read_action(Some(&version)))
+        .await
+        .is_err()
+        || validate_ssec_for_read(&item.user_defined, None, None).is_err()
+    {
+        return Ok(actions);
+    }
+    let Some(principal) = SseKmsPrincipal::from_request(&read) else { return Ok(actions) };
+    if authorize_sse_kms_object_read(Some(&principal), &item.user_defined)
+        .await
+        .is_err()
+    {
+        return Ok(actions);
+    }
+    actions.push("DOWNLOAD");
+    if can_restore && !item.is_latest {
+        let target = ObjectRef {
+            version_id: None,
+            ..source.clone()
+        };
+        if let Ok(mut copy) = source.authorize_copy_to(req, &target, false).await
+            && (item.user_tags.is_empty()
+                || authorize_copy_object_tags(&mut copy, source.source_facts(), true, &item.user_tags, &item.user_tags)
+                    .await
+                    .is_ok())
+        {
+            actions.push("RESTORE");
+        }
+    }
+    Ok(actions)
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Versions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    head_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actions_status: Option<serde_json::Value>,
     object_versions: Vec<ObjectVersion>,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_page_token: Option<String>,
@@ -156,6 +265,10 @@ impl Operation for SearchObjectVersionsV5Handler {
             return Err(s3_error!(InvalidArgument));
         }
         let input = read_json_body::<Search>(&mut req).await?;
+        let management = crate::admin::route_table::is_object_api_path(req.uri().path());
+        if !management && input.include_actions.is_some() {
+            return Err(s3_error!(InvalidArgument));
+        }
         let size = input.validate(bucket)?;
         let credentials = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
         let (cred, is_owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
@@ -179,11 +292,12 @@ impl Operation for SearchObjectVersionsV5Handler {
         } else if store.table_bucket_enabled(bucket).await.map_err(listing_error)? {
             return Err(s3_error!(AccessDenied));
         }
-        let scope = PageScope::new(
-            &req,
-            "SearchObjectVersions",
-            &(bucket, incarnation, &input.object, table.map(|access| &access.snapshot_fingerprint)),
-        )?;
+        let selection = (bucket, incarnation, &input.object, table.map(|access| &access.snapshot_fingerprint));
+        let scope = if management {
+            PageScope::new(&req, "SearchObjectVersions", &(selection, input.include_actions.unwrap_or(false)))?
+        } else {
+            PageScope::new(&req, "SearchObjectVersions", &selection)?
+        };
         let position = scope.decode::<Position>(input.page_token.as_deref())?;
         if position.as_ref().is_some_and(|p| p.key_marker != input.object) {
             return Err(invalid_page_token());
@@ -195,6 +309,21 @@ impl Operation for SearchObjectVersionsV5Handler {
             .list_admin_object_versions(bucket, incarnation, &input.object, size, after)
             .await
             .map_err(listing_error)?;
+        // Keep the head from the original page. A concurrent write must
+        // invalidate a restore based on this history, even on later pages.
+        let head_revision = if management {
+            match &position {
+                Some(cursor) => cursor.head_revision.clone(),
+                None => page
+                    .objects
+                    .iter()
+                    .find(|entry| entry.is_latest)
+                    .map(|entry| version_revision(incarnation, &input.object, entry))
+                    .transpose()?,
+            }
+        } else {
+            None
+        };
         let next_page_token = if page.is_truncated {
             let last = page.objects.last().ok_or_else(|| s3_error!(ServiceUnavailable))?;
             let key_marker = page
@@ -216,18 +345,46 @@ impl Operation for SearchObjectVersionsV5Handler {
                 version_id_marker,
                 modified_nanos,
                 null_revision,
+                head_revision: head_revision.clone(),
             })?)
         } else {
             None
         };
-        let object_versions = page
-            .objects
-            .into_iter()
-            .map(|item| ObjectVersion::project(item, &input.object))
-            .collect::<S3Result<_>>()?;
+        let include_actions = input.include_actions == Some(true);
+        let can_restore = include_actions
+            && !req
+                .disabled_v5_methods
+                .as_ref()
+                .is_some_and(|off| off.iter().any(|method| method == "RestoreObjectVersion"));
+        let mut object_versions = Vec::with_capacity(page.objects.len());
+        let mut actions_available = true;
+        for item in page.objects {
+            let rev = management
+                .then(|| version_revision(incarnation, &input.object, &item))
+                .transpose()?;
+            let allowed_actions = if include_actions {
+                match version_actions(&req, bucket, &item, can_restore).await {
+                    Ok(actions) => Some(actions),
+                    Err(_) => {
+                        actions_available = false;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let mut row = ObjectVersion::project(item, &input.object)?;
+            row.revision = rev;
+            row.allowed_actions = allowed_actions;
+            object_versions.push(row);
+        }
+        let actions_status =
+            include_actions.then(|| serde_json::json!({"state": if actions_available { "AVAILABLE" } else { "UNAVAILABLE" }}));
         owned_json_response(
             StatusCode::OK,
             &Versions {
+                head_revision,
+                actions_status,
                 object_versions,
                 next_page_token,
             },
@@ -251,6 +408,8 @@ mod tests {
             r#"{"object":"key","pageSize":"1"}"#,
             r#"{"object":"key","pageSize":null}"#,
             r#"{"object":"key","pageToken":null}"#,
+            r#"{"object":"key","includeActions":null}"#,
+            r#"{"object":"key","includeActions":"yes"}"#,
         ] {
             assert!(serde_json::from_str::<Search>(raw).is_err(), "{raw}");
         }
@@ -269,6 +428,7 @@ mod tests {
                 object: object.to_owned(),
                 page_size: 0,
                 page_token: None,
+                include_actions: None,
             };
             assert!(search.validate("bucket").is_err());
         }
@@ -301,6 +461,26 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn history_revisions_match_inspection_and_bind_null_delete_markers() {
+        let bucket = Uuid::new_v4();
+        let mut item = StorageObjectInfo {
+            version_id: Some(Uuid::nil()),
+            data_dir: Some(Uuid::new_v4()),
+            mod_time: Some(time::OffsetDateTime::UNIX_EPOCH),
+            ..Default::default()
+        };
+        let content = version_revision(bucket, "key", &item).expect("live revision");
+        assert_eq!(content, revision(bucket, "key", &item).expect("inspect revision"));
+        item.delete_marker = true;
+        item.data_dir = None;
+        let marker = version_revision(bucket, "key", &item).expect("null marker");
+        assert_ne!(marker, content);
+        assert_ne!(marker, version_revision(bucket, "key/", &item).expect("folder marker"));
+        item.mod_time = Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1));
+        assert_ne!(marker, version_revision(bucket, "key", &item).expect("replacement marker"));
     }
 
     proptest! {

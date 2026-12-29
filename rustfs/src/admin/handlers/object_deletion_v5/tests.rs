@@ -133,3 +133,78 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn object_deletion_expanded_results_are_not_input_indexed_in_either_order() {
+    for items in [
+        json!([{"object":"x"},{"prefix":"dir/"}]),
+        json!([{"prefix":"dir/"},{"object":"x"}]),
+    ] {
+        let input = json!({"scope":"BATCH","items":items,"confirm":true,"allVersions":false});
+        let Some(Selection::Batch(plan)) = parsed(input) else { panic!("expected batch") };
+        assert!(
+            matches!(plan.iter().find_map(BatchTarget::listing), Some(Grant::Listing {prefix, versions:false}) if prefix == "dir/")
+        );
+    }
+}
+
+#[test]
+fn object_deletion_batch_preserves_exact_keys_and_rejects_overlaps_before_planning() {
+    let batch = |items: Value| json!({"scope":"BATCH","items":items,"confirm":true,"allVersions":false});
+    let valid = batch(json!([{"object":"folder/","revision":"rev1"},{"object":"folder/a"},{"prefix":"other/"}]));
+    let Some(Selection::Batch(plan)) = parsed(valid) else { panic!("expected batch") };
+    assert!(matches!(&plan[0],BatchTarget::Key(item, Some(r)) if item.object=="folder/" && r=="rev1"));
+    assert!(matches!(&plan[1],BatchTarget::Key(item, None) if item.object=="folder/a"));
+    assert!(matches!(&plan[2],BatchTarget::Scan{prefix,exact:false,versions:false} if prefix=="other/"));
+    for items in [
+        json!([]),
+        json!([{"prefix":"/"}]),
+        json!([{"object":"a","prefix":"b/"}]),
+        json!([{"prefix":"x/","revision":"x"}]),
+        json!([{"object":"x","revision":null}]),
+        json!([{"object":"x/a"},{"prefix":"x/"}]),
+        json!([{"prefix":"x/y/"},{"prefix":"x/"}]),
+        json!([{"object":"x/a"},{"object":"x/a"}]),
+        json!([{"prefix":"root"}]),
+    ] {
+        assert!(parsed(batch(items)).is_none());
+    }
+}
+
+proptest! {
+    #[test]
+    fn object_deletion_batch_never_promotes_a_key_to_a_prefix(key in ".{0,1050}") {
+        let input=json!({"scope":"BATCH","items":[{"object":key}],"confirm":true,"allVersions":false});
+        if let Some(selection)=parsed(input) {
+            let Selection::Batch(mut items)=selection else {panic!("unexpected selection")};
+            prop_assert_eq!(items.len(),1);
+            let Some(BatchTarget::Key(item,None))=items.pop() else {panic!("unexpected scan")};
+            prop_assert_eq!(item.object,key);
+        }
+    }
+}
+
+#[test]
+fn object_deletion_force_requires_both_confirmations_and_a_non_root_prefix() {
+    let force = json!({"scope":"PREFIX","prefix":"sub/","allVersions":true,"confirm":true,"confirmForce":true});
+    assert!(matches!(
+        parsed(force.clone()),
+        Some(Selection::Scan {
+            exact: false,
+            versions: true,
+            ..
+        })
+    ));
+    for (field, value) in [
+        ("confirm", json!(false)),
+        ("confirmForce", json!(false)),
+        ("confirmForce", Value::Null),
+        ("allVersions", json!(false)),
+        ("prefix", json!("/")),
+        ("prefix", json!("")),
+    ] {
+        let mut request = force.clone();
+        request[field] = value;
+        assert!(parsed(request).is_none());
+    }
+}

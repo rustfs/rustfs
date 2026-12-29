@@ -11102,6 +11102,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "md-5",
+ "memchr",
  "memmap2",
  "metrics 0.25.1",
  "metrics-util 0.21.0",

@@ -20,6 +20,10 @@
 //! contract stays implemented `for SetDisks`, so its associated-type bounds are
 //! unchanged; method bodies are moved verbatim and runtime behavior is the same.
 
+mod admin;
+#[cfg(test)]
+pub(crate) use admin::STOP_AFTER_PREPARE;
+
 use crate::core::pools::DecommissionCapacityAdmission;
 use crate::object_api::write_commit_context::WriteCommitContext;
 use crate::set_disk::core::io_primitives::is_confirmed_missing_part_error;
@@ -4957,7 +4961,7 @@ impl SetDisks {
         Ok(None)
     }
 
-    fn validate_completed_multipart_publication(
+    pub(super) fn validate_completed_multipart_publication(
         bucket: &str,
         object: &str,
         upload_id: &str,
@@ -5005,7 +5009,7 @@ impl SetDisks {
         Ok(mark_multipart_completion_replayed(info))
     }
 
-    fn completed_multipart_physical_groups(
+    pub(super) fn completed_multipart_physical_groups(
         &self,
         candidates: Vec<Option<FileInfo>>,
         source: Option<&FileInfo>,
@@ -5718,6 +5722,15 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                     {
                         return Err(Error::SlowDown);
                     }
+                    if contains_key_str(&commit_fi.metadata, crate::disk::local::admin_installation::LAYOUT) {
+                        if _upload_commit_guard.is_none() || _part_commit_guard.is_none() {
+                            return Err(Error::ErasureWriteQuorum);
+                        }
+                        commit_set.claim_admin_part(&upload_id_path, &commit_fi, &part_info).await?;
+                        fence_commit_on_lock_loss(_part_commit_guard.as_ref(), "admin_part_commit", &part_lock_path)?;
+                        fence_commit_on_lock_loss(_upload_commit_guard.as_ref(), "admin_part_commit", &upload_id_path)?;
+                        ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
+                    }
                     // Disarm before rename_part so a Drop guard can never race
                     // with rename or touch committed multipart staging.
                     commit_staging_cleanup.disarm();
@@ -5907,11 +5920,13 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             }
         }
 
-        let disks = self.get_disks_internal().await;
+        let mut disks = self.get_disks_internal().await;
 
         let mut user_defined = opts.user_defined.clone();
         let requested_ec_block_size = crate::object_api::take_ec_block_size_hint(&mut user_defined);
         strip_native_controls(&mut user_defined);
+        rustfs_utils::http::remove_str(&mut user_defined, crate::disk::local::admin_installation::LAYOUT);
+        rustfs_utils::http::remove_str(&mut user_defined, crate::disk::local::admin_installation::EPOCH);
         rustfs_utils::http::remove_str(&mut user_defined, SUFFIX_INLINE_DATA);
         rustfs_utils::http::metadata_compat::remove_str(&mut user_defined, crate::object_api::EC_BLOCK_SIZE_INFO_INTERNAL_SUFFIX);
         rustfs_filemeta::shard_integrity::clear_integrity_metadata(&mut user_defined);
@@ -6007,8 +6022,6 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             remove_header_map(&mut user_defined, SUFFIX_REPLICATION_SSEC_CRC);
         }
 
-        let parts_metadata = vec![fi.clone(); disks.len()];
-
         if !user_defined.contains_key("content-type") {
             // TODO(backlog): detect content-type from part data when header is missing
         }
@@ -6033,23 +6046,29 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             insert_str(&mut user_defined, SUFFIX_BUCKET_INCARNATION_ID, incarnation_id.to_string());
         }
 
-        let (shuffle_disks, mut parts_metadatas) = Self::shuffle_disks_and_parts_metadata(&disks, &parts_metadata, &fi);
         let mod_time = opts.mod_time.unwrap_or_else(OffsetDateTime::now_utc);
-
-        for f in parts_metadatas.iter_mut() {
-            f.metadata = user_defined.clone();
-            mark_initial_native_source(f);
-            f.mod_time = Some(mod_time);
-            f.fresh = true;
-        }
-
-        let upload_uuid = format!("{}x{}", Uuid::new_v4(), mod_time.unix_timestamp_nanos());
-
-        // fi.mod_time = Some(now);
-
-        let upload_id = runtime_sources::deployment_upload_id(&upload_uuid);
-
+        let allocation = opts.admin_multipart_allocation.unwrap_or_else(Uuid::new_v4);
+        let upload_id = runtime_sources::deployment_upload_id(&format!("{}x{}", allocation, mod_time.unix_timestamp_nanos()));
         let upload_path = Self::get_multipart_upload_dir(bucket, object, &upload_id, opts.data_movement);
+        let installation = if opts.admin_multipart_allocation.is_some() {
+            // Lock order: bucket lifecycle, optional object precondition, then
+            // the exact upload lock shared with part writes and cleanup.
+            let guard = self
+                .admit_admin_installation(bucket, object, &upload_id, opts, &mut disks, &mut user_defined)
+                .await?;
+            if disks.iter().flatten().count() < write_quorum {
+                return Err(Error::ErasureWriteQuorum);
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        let initialize = |initial: &mut FileInfo| {
+            initial.metadata = user_defined.clone();
+            mark_initial_native_source(initial);
+            initial.mod_time = Some(mod_time);
+            initial.fresh = true;
+        };
 
         #[cfg(any(test, feature = "test-util"))]
         pause_multipart_commit(bucket, object, MultipartCommitPause::NewUploadBeforeLockLost).await;
@@ -6076,16 +6095,34 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             });
         }
         ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
-        Self::write_unique_file_info(
-            &shuffle_disks,
-            bucket,
-            RUSTFS_META_MULTIPART_BUCKET,
-            upload_path.as_str(),
-            &parts_metadatas,
-            write_quorum,
-        )
-        .await
-        .map_err(|e| to_object_err(e.into(), vec![bucket, object]))?;
+        fence_commit_on_lock_loss(installation.as_ref(), "admin_multipart_write", &upload_path)?;
+        if let Some(guard) = &installation {
+            initialize(&mut fi);
+            if let Some(preparation) = &opts.admin_multipart_preparation {
+                // No installation or slot admission precedes the durable
+                // session's adoption of this complete native descriptor.
+                let initial = serde_json::to_string(&fi).map_err(Error::other)?;
+                preparation.set(initial).map_err(|_| Error::CorruptedBackend)?;
+            } else {
+                self.prepare_admin_installation(bucket, &upload_path, &disks, &fi, guard)
+                    .await?;
+            }
+        } else {
+            let parts_metadata = vec![fi.clone(); disks.len()];
+            let (shuffle_disks, mut parts_metadatas) = Self::shuffle_disks_and_parts_metadata(&disks, &parts_metadata, &fi);
+            parts_metadatas.iter_mut().for_each(initialize);
+            Self::write_unique_file_info(
+                &shuffle_disks,
+                bucket,
+                RUSTFS_META_MULTIPART_BUCKET,
+                upload_path.as_str(),
+                &parts_metadatas,
+                write_quorum,
+            )
+            .await
+            .map_err(|e| to_object_err(e.into(), vec![bucket, object]))?;
+        }
+        fence_commit_on_lock_loss(installation.as_ref(), "admin_multipart_written", &upload_path)?;
         #[cfg(test)]
         {
             observe_multipart_commit(bucket, object, MultipartCommitPause::NewUploadBeforeLockLost);
@@ -6219,6 +6256,14 @@ impl SetDisks {
         ensure_multipart_bucket_incarnation(&self.ctx, &fi, bucket, object, upload_id, opts.expected_bucket_incarnation_id)
             .await?;
         ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
+        // Keep the native committed certificate outside the upload directory.
+        // Admin retries must still recognize this abort if the process exits
+        // between removal of the last authoritative root and its HTTP reply.
+        if contains_key_str(&fi.metadata, crate::disk::local::admin_installation::LAYOUT) {
+            Self::persist_committed_aborted_record(&disks, &upload_id_path, write_quorum).await?;
+            fence_commit_on_lock_loss(_upload_guard.as_ref(), "admin_multipart_abort_commit", &upload_id_path)?;
+            ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
+        }
         let result = match cleanup {
             Some(cleanup) => {
                 match self
@@ -6546,7 +6591,8 @@ impl SetDisks {
                 .await?;
             ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
         }
-        let mut source_condition = capture_source_condition(bucket, object, &upload_id_path, &fi, Uuid::new_v4())?;
+        let source_attempt = opts.admin_publication_id.unwrap_or_else(Uuid::new_v4);
+        let mut source_condition = capture_source_condition(bucket, object, &upload_id_path, &fi, source_attempt)?;
         // A marker copied from a prior object cannot establish how this upload's version was assigned.
         let generated_version = get_consistent_str(&fi.metadata, MULTIPART_GENERATED_VERSION_SUFFIX).and_then(|marker| {
             source_condition
@@ -7771,6 +7817,7 @@ impl SetDisks {
         let commit_namespace_lock_fence = opts.namespace_lock_fence.clone();
         let commit_bucket_lifecycle_lock_fence = opts.bucket_lifecycle_lock_fence.clone();
         let commit_is_versioned = opts.versioned || opts.version_suspended;
+        let admin_publication = opts.admin_publication_id.zip(opts.expected_bucket_incarnation_id);
         let commit_capacity_scope_token = opts.capacity_scope_token;
         let commit_object_lock_guard = object_lock_guard.take().map(Arc::new);
         let commit_object_lock_config_snapshot = opts.object_lock_config_snapshot.clone();
@@ -7980,6 +8027,18 @@ impl SetDisks {
             let cleanup_disks = rename_commit.cleanup_disks;
             let old_current_size = rename_commit.old_current_size;
             let committed_file_info = rename_commit.committed_file_info;
+            if let Some((attempt, incarnation)) = admin_publication {
+                commit_set
+                    .record_admin_publication(
+                        &commit_bucket,
+                        &commit_object,
+                        &committed_file_info,
+                        commit_is_versioned,
+                        attempt,
+                        incarnation,
+                    )
+                    .await;
+            }
 
             if needs_immediate_heal {
                 let mut request = rustfs_heal_contracts::heal_channel::create_heal_request_with_options(
@@ -8143,35 +8202,41 @@ fn initial_multipart_source_observations(selected: &FileInfo, observations: &[Fi
     {
         return false;
     }
-    observations.iter().enumerate().all(|(slot, source)| {
-        file_info_is_valid_for_metadata(source)
-            && is_initial_native_source(source).is_ok_and(|initial| initial)
-            && source.size == 0
-            && source.parts.is_empty()
-            && source.data_dir == selected.data_dir
-            && source.mod_time == selected.mod_time
-            && source.version_id.filter(|version| !version.is_nil()) == selected.version_id.filter(|version| !version.is_nil())
-            && source.metadata == selected.metadata
-            && source.checksum == selected.checksum
-            && source.mode == selected.mode
-            && source.written_by_version == selected.written_by_version
-            && source.mark_deleted == selected.mark_deleted
-            && source.replication_state_internal == selected.replication_state_internal
-            && source.transition_status == selected.transition_status
-            && source.transition_tier == selected.transition_tier
-            && source.transitioned_objname == selected.transitioned_objname
-            && source.transition_version_id == selected.transition_version_id
-            && source.transition_version == selected.transition_version
-            && source.transition_version_state == selected.transition_version_state
-            && source.expire_restored == selected.expire_restored
-            && source.erasure.algorithm == geometry.algorithm
-            && source.erasure.checksums == geometry.checksums
-            && source.erasure.data_blocks == geometry.data_blocks
-            && source.erasure.parity_blocks == geometry.parity_blocks
-            && source.erasure.block_size == geometry.block_size
-            && source.erasure.distribution == geometry.distribution
-            && geometry.distribution.get(slot) == Some(&source.erasure.index)
-    })
+    observations
+        .iter()
+        .enumerate()
+        .all(|(slot, source)| initial_source_slot_matches(selected, slot, source))
+}
+
+fn initial_source_slot_matches(selected: &FileInfo, slot: usize, source: &FileInfo) -> bool {
+    let geometry = &selected.erasure;
+    file_info_is_valid_for_metadata(source)
+        && is_initial_native_source(source).is_ok_and(|initial| initial)
+        && source.size == 0
+        && source.parts.is_empty()
+        && source.data_dir == selected.data_dir
+        && source.mod_time == selected.mod_time
+        && source.version_id.filter(|version| !version.is_nil()) == selected.version_id.filter(|version| !version.is_nil())
+        && source.metadata == selected.metadata
+        && source.checksum == selected.checksum
+        && source.mode == selected.mode
+        && source.written_by_version == selected.written_by_version
+        && source.mark_deleted == selected.mark_deleted
+        && source.replication_state_internal == selected.replication_state_internal
+        && source.transition_status == selected.transition_status
+        && source.transition_tier == selected.transition_tier
+        && source.transitioned_objname == selected.transitioned_objname
+        && source.transition_version_id == selected.transition_version_id
+        && source.transition_version == selected.transition_version
+        && source.transition_version_state == selected.transition_version_state
+        && source.expire_restored == selected.expire_restored
+        && source.erasure.algorithm == geometry.algorithm
+        && source.erasure.checksums == geometry.checksums
+        && source.erasure.data_blocks == geometry.data_blocks
+        && source.erasure.parity_blocks == geometry.parity_blocks
+        && source.erasure.block_size == geometry.block_size
+        && source.erasure.distribution == geometry.distribution
+        && geometry.distribution.get(slot) == Some(&source.erasure.index)
 }
 
 /// Check the selected publication, never the current head or a minority replica.

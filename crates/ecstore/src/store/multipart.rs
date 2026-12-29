@@ -25,6 +25,220 @@ use std::collections::HashSet;
 
 const MULTIPART_LIST_SET_CONCURRENCY: usize = 4;
 
+/// Quorum evidence for exactly one trusted Admin multipart installation.
+/// An eligible slot without a confirming observation is still unknown.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminMultipartInstallation {
+    pub upload_id: String,
+    pub pool: usize,
+    pub set: usize,
+    pub write_quorum: usize,
+    pub data_dir: Uuid,
+    pub version_id: Option<Uuid>,
+    pub source_digest: [u8; 32],
+    pub disks: Vec<Uuid>,
+    pub eligible: Vec<bool>,
+    pub installed: Vec<bool>,
+}
+
+impl ECStore {
+    /// Persist only the immutable descriptor. A lost response, including
+    /// before the first disk acknowledges, can resume the same CAS. Physical
+    /// metadata installation is still forbidden until the session advances.
+    pub async fn reserve_admin_multipart_descriptors(
+        &self,
+        bucket: &str,
+        object: &str,
+        initial: &str,
+        opts: &ObjectOptions,
+    ) -> Result<()> {
+        let allocation = opts
+            .admin_multipart_allocation
+            .filter(|v| !v.is_nil())
+            .ok_or(Error::CorruptedBackend)?;
+        let issued = opts.mod_time.ok_or(Error::CorruptedBackend)?;
+        let incarnation = opts
+            .expected_bucket_incarnation_id
+            .filter(|v| !v.is_nil())
+            .ok_or(Error::CorruptedBackend)?;
+        let id = runtime_sources::deployment_upload_id(&format!("{allocation}x{}", issued.unix_timestamp_nanos()));
+        check_list_parts_args(bucket, object, &id)?;
+        let encoded = encode_dir_object_ref(object);
+        let fi: FileInfo = serde_json::from_str(initial).map_err(|_| Error::CorruptedBackend)?;
+        let layout = crate::disk::local::admin_installation::Layout::from_info(&fi)?;
+        let pool = self.pools.get(layout.pool).ok_or(Error::CorruptedBackend)?;
+        let set = pool.get_disks_by_key(&encoded);
+        let options = ObjectOptions {
+            expected_bucket_incarnation_id: Some(incarnation),
+            admin_multipart_allocation: Some(allocation),
+            mod_time: Some(issued),
+            ..Default::default()
+        };
+        let (opts, _bucket_fence) = self.guard_multipart_bucket_incarnation(bucket, &options).await?;
+        if self.is_suspended(layout.pool).await || self.is_pool_rebalancing(layout.pool).await {
+            return Err(Error::SlowDown);
+        }
+        set.reserve_admin_descriptors(bucket, &encoded, &id, initial, &opts).await
+    }
+
+    /// Recover the original native identifier from a private, durably admitted
+    /// allocation. Probe only this exact upload, including on draining pools.
+    ///
+    /// # Errors
+    /// A changed bucket, absent or ambiguous source, lock loss, or insufficient
+    /// matching original slots leaves the allocation unconfirmed.
+    pub async fn confirm_admin_multipart_installation(
+        &self,
+        bucket: &str,
+        object: &str,
+        incarnation: Uuid,
+        allocation: Uuid,
+        issued: OffsetDateTime,
+        expected_initial: Option<&str>,
+    ) -> Result<AdminMultipartInstallation> {
+        if incarnation.is_nil() || allocation.is_nil() {
+            return Err(Error::CorruptedBackend);
+        }
+        let id = runtime_sources::deployment_upload_id(&format!("{allocation}x{}", issued.unix_timestamp_nanos()));
+        check_list_parts_args(bucket, object, &id)?;
+        let encoded = encode_dir_object_ref(object);
+        let object = encoded.as_ref();
+        let options = ObjectOptions {
+            expected_bucket_incarnation_id: Some(incarnation),
+            admin_multipart_allocation: Some(allocation),
+            mod_time: Some(issued),
+            ..Default::default()
+        };
+        // Same lock order as initiation, bucket lifecycle before the upload.
+        let (opts, _bucket_fence) = self.guard_multipart_bucket_incarnation(bucket, &options).await?;
+        let mut confirmed = None;
+        for idx in self.existing_multipart_pool_order().await {
+            let set = self.pools[idx].get_disks_by_key(object);
+            match set
+                .confirm_admin_installation(bucket, object, &id, &opts, expected_initial)
+                .await
+            {
+                Ok(proof) if confirmed.is_none() => confirmed = Some(proof),
+                Ok(_) => return Err(Error::CorruptedBackend),
+                Err(error) if is_err_invalid_upload_id(&error) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        confirmed.ok_or_else(|| StorageError::InvalidUploadID(bucket.to_owned(), object.to_owned(), id))
+    }
+
+    /// Resume the original source only after the caller reauthorized the
+    /// persisted publication. A terminal or ambiguous source never authorizes
+    /// a new write. The ordinary completion path rechecks the restored head.
+    pub async fn recover_admin_multipart_publication(
+        &self,
+        bucket: &str,
+        object: &str,
+        upload_id: &str,
+        source_digest: [u8; 32],
+        requested: &ObjectOptions,
+    ) -> Result<()> {
+        let allocation = requested
+            .admin_multipart_allocation
+            .filter(|v| !v.is_nil())
+            .ok_or(Error::CorruptedBackend)?;
+        let issued = requested.mod_time.ok_or(Error::CorruptedBackend)?;
+        let id = runtime_sources::deployment_upload_id(&format!("{allocation}x{}", issued.unix_timestamp_nanos()));
+        if id != upload_id || requested.expected_bucket_incarnation_id.is_none_or(|v| v.is_nil()) {
+            return Err(Error::CorruptedBackend);
+        }
+        check_list_parts_args(bucket, object, upload_id)?;
+        let key = encode_dir_object_ref(object);
+        let options = ObjectOptions {
+            expected_bucket_incarnation_id: requested.expected_bucket_incarnation_id,
+            admin_multipart_allocation: Some(allocation),
+            admin_publication_id: requested.admin_publication_id,
+            mod_time: Some(issued),
+            ..Default::default()
+        };
+        let (opts, _bucket_fence) = self.guard_multipart_bucket_incarnation(bucket, &options).await?;
+        for idx in self.existing_multipart_pool_order().await {
+            let set = self.pools[idx].get_disks_by_key(&key);
+            if self.is_pool_rebalancing(idx).await {
+                continue;
+            }
+            if set
+                .recover_admin_publication_source(bucket, &key, upload_id, source_digest, &opts)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(Error::ErasureWriteQuorum)
+    }
+
+    /// Recovery may reuse an exact staged part only when a fresh native
+    /// majority can still admit that ordinal. The native commit rechecks it.
+    pub async fn admin_multipart_part_available(
+        &self,
+        bucket: &str,
+        object: &str,
+        incarnation: Uuid,
+        allocation: Uuid,
+        issued: OffsetDateTime,
+        part: usize,
+    ) -> Result<bool> {
+        self.admin_multipart_progress(bucket, object, incarnation, allocation, issued, Some(part))
+            .await
+    }
+
+    /// Check only the original per-disk allocation records. A missing native
+    /// upload without positive abort evidence is not a successful cancellation.
+    pub async fn admin_multipart_abort_confirmed(
+        &self,
+        bucket: &str,
+        object: &str,
+        incarnation: Uuid,
+        allocation: Uuid,
+        issued: OffsetDateTime,
+    ) -> Result<bool> {
+        self.admin_multipart_progress(bucket, object, incarnation, allocation, issued, None)
+            .await
+    }
+
+    async fn admin_multipart_progress(
+        &self,
+        bucket: &str,
+        object: &str,
+        incarnation: Uuid,
+        allocation: Uuid,
+        issued: OffsetDateTime,
+        part: Option<usize>,
+    ) -> Result<bool> {
+        if incarnation.is_nil() || allocation.is_nil() {
+            return Err(Error::CorruptedBackend);
+        }
+        let id = runtime_sources::deployment_upload_id(&format!("{allocation}x{}", issued.unix_timestamp_nanos()));
+        check_list_parts_args(bucket, object, &id)?;
+        let encoded = encode_dir_object_ref(object);
+        let object = encoded.as_ref();
+        let options = ObjectOptions {
+            expected_bucket_incarnation_id: Some(incarnation),
+            admin_multipart_allocation: Some(allocation),
+            mod_time: Some(issued),
+            ..Default::default()
+        };
+        let (opts, _bucket_fence) = self.guard_multipart_bucket_incarnation(bucket, &options).await?;
+        for idx in self.existing_multipart_pool_order().await {
+            let set = self.pools[idx].get_disks_by_key(object);
+            let confirmed = match part {
+                Some(number) => set.admin_part_available(bucket, object, &id, &opts, number).await?,
+                None => set.admin_abort_confirmed(bucket, object, &id, &opts).await?,
+            };
+            if confirmed {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// One committed part of an active multipart upload, ready for plaintext streaming.
 ///
 /// The returned reader retains the upload and per-part read locks until it reaches
@@ -1934,6 +2148,418 @@ mod tests {
             Err(StorageError::InvalidUploadID(..))
         ));
         cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn admin_multipart_installation_resumes_zero_and_partial_descriptor_writes() {
+        use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+        use crate::disk::local::admin_installation::{Descriptor, Phase};
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "admin-reserve-retry";
+        let key = "photos/first";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let incarnation = store.bucket_incarnation_id(bucket).await.unwrap();
+        let allocation = Uuid::new_v4();
+        let issued = OffsetDateTime::now_utc();
+        let preparation = Arc::new(std::sync::OnceLock::new());
+        let options = ObjectOptions {
+            expected_bucket_incarnation_id: Some(incarnation),
+            admin_multipart_allocation: Some(allocation),
+            admin_multipart_preparation: Some(preparation.clone()),
+            mod_time: Some(issued),
+            versioned: true,
+            ..Default::default()
+        };
+        let upload = store.new_multipart_upload(bucket, key, &options).await.unwrap();
+        let initial = preparation.get().unwrap();
+        let original: FileInfo = serde_json::from_str(initial).unwrap();
+        let members = store.pools[0].get_disks_by_key(key).disk_inventory().await;
+        for disk in members.iter().flatten() {
+            assert!(Descriptor::read(disk.as_ref(), allocation).await.is_err());
+        }
+        let confirm = || store.confirm_admin_multipart_installation(bucket, key, incarnation, allocation, issued, Some(initial));
+        assert!(confirm().await.is_err(), "preparation alone cannot issue a write");
+        let reserve = || store.reserve_admin_multipart_descriptors(bucket, key, initial, &options);
+        assert!(crate::set_disk::STOP_AFTER_PREPARE.scope((), reserve()).await.is_err());
+        let mut partial = 0;
+        for disk in members.iter().flatten() {
+            if let Ok(record) = Descriptor::read(disk.as_ref(), allocation).await {
+                assert_eq!(&record.initial, initial);
+                assert!(record.phase == Phase::Prepared);
+                partial += 1;
+            }
+        }
+        assert_eq!(partial, 2);
+        assert!(confirm().await.is_err(), "a minority cannot authorize staging");
+        reserve()
+            .await
+            .expect("resume the two unacknowledged descriptor CAS operations");
+        reserve().await.expect("same descriptor after lost acknowledgments");
+        let result = confirm().await.expect("install the original metadata once");
+        assert_eq!(result.upload_id, upload.upload_id);
+        assert_eq!(Some(result.data_dir), original.data_dir);
+        assert_eq!(result.version_id, original.version_id);
+        assert_eq!(confirm().await.unwrap(), result);
+        assert!(reserve().await.is_err(), "reservation is sealed after opening");
+    }
+
+    #[tokio::test]
+    async fn admin_multipart_recovery_requires_exact_attempt_and_restored_cohort_before_activation() {
+        use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+        use crate::disk::local::admin_installation::Descriptor;
+        use crate::disk::multipart_source::{
+            MULTIPART_SOURCE_PROTOCOL_VERSION, MultipartCertificate, MultipartRecoveryRound, MultipartSourceOperation as Op,
+            MultipartSourceRequest, MultipartSourceResponse as Reply, SourceGeneration, bind_multipart_proof_snapshot,
+        };
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "admin-recovery";
+        let key = "photos/original";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let incarnation = store.bucket_incarnation_id(bucket).await.unwrap();
+        let allocation = Uuid::new_v4();
+        let attempt = Uuid::new_v4();
+        let issued = OffsetDateTime::now_utc();
+        let mut opts = ObjectOptions {
+            expected_bucket_incarnation_id: Some(incarnation),
+            admin_multipart_allocation: Some(allocation),
+            mod_time: Some(issued),
+            versioned: true,
+            ..Default::default()
+        };
+        let upload = store.new_multipart_upload(bucket, key, &opts).await.unwrap();
+        let proof = store
+            .confirm_admin_multipart_installation(bucket, key, incarnation, allocation, issued, None)
+            .await
+            .unwrap();
+        let set = store.pools[0].get_disks_by_key(key);
+        let disks = set.disk_inventory().await;
+        bind_multipart_proof_snapshot(&disks, &set.multipart_proof_verification_context()).unwrap();
+        let path = Descriptor::read(disks[0].as_ref().unwrap().as_ref(), allocation)
+            .await
+            .unwrap()
+            .path;
+        let request = |operation| MultipartSourceRequest {
+            protocol_version: MULTIPART_SOURCE_PROTOCOL_VERSION,
+            path: path.clone(),
+            operation,
+        };
+        let inspect = |slot: usize| {
+            let disk = disks[slot].as_ref().unwrap();
+            let request = request(Op::Inspect { lineage: None });
+            async move {
+                let Reply::Inspected(row) = disk.recover_multipart_source(request).await.unwrap() else {
+                    panic!("inspect")
+                };
+                row.snapshot.unwrap()
+            }
+        };
+        opts.admin_publication_id = Some(attempt);
+        let recover = || store.recover_admin_multipart_publication(bucket, key, &upload.upload_id, proof.source_digest, &opts);
+        recover().await.expect("an untouched source still admits the frozen command");
+        assert!(
+            store
+                .recover_admin_multipart_publication(bucket, key, &upload.upload_id, [0; 32], &opts)
+                .await
+                .is_err()
+        );
+        let pristine = inspect(0).await;
+        let round = MultipartRecoveryRound {
+            lineage: pristine.lineage,
+            from_generation: pristine.generation,
+            old_attempt: attempt,
+            generation: SourceGeneration {
+                epoch: 1,
+                nonce: Uuid::new_v4(),
+            },
+            round: Uuid::new_v4(),
+        };
+        let mut negative = MultipartCertificate {
+            round: round.clone(),
+            disk_ids: proof.disks.clone(),
+            proofs: Vec::new(),
+        };
+        for (slot, disk) in disks.iter().enumerate().take(round.lineage.geometry.negative_quorum()) {
+            let op = Op::Claim {
+                expected: inspect(slot).await,
+                round: round.clone(),
+            };
+            let Reply::Claimed(vote) = disk.as_ref().unwrap().recover_multipart_source(request(op)).await.unwrap() else {
+                panic!("claim")
+            };
+            negative.proofs.push(vote);
+        }
+        let missing = set.disks.write().await[3].take().unwrap();
+        assert!(recover().await.is_err(), "H alone does not certify N restored members");
+        set.disks.write().await[3] = Some(missing);
+        let mut ready = MultipartCertificate {
+            round: round.clone(),
+            disk_ids: proof.disks.clone(),
+            proofs: Vec::new(),
+        };
+        for (slot, disk) in disks.iter().enumerate() {
+            let op = Op::Restore {
+                expected: inspect(slot).await,
+                certificate: negative.clone(),
+            };
+            let Reply::Restored(vote) = disk.as_ref().unwrap().recover_multipart_source(request(op)).await.unwrap() else {
+                panic!("restore")
+            };
+            ready.proofs.push(vote);
+        }
+        let op = Op::Activate {
+            expected: inspect(0).await,
+            certificate: ready,
+        };
+        assert!(matches!(
+            disks[0]
+                .as_ref()
+                .unwrap()
+                .recover_multipart_source(request(op))
+                .await
+                .unwrap(),
+            Reply::Activated(_)
+        ));
+        let missing = set.disks.write().await[3].take().unwrap();
+        let mut foreign = opts.clone();
+        foreign.admin_publication_id = Some(Uuid::new_v4());
+        assert!(
+            store
+                .recover_admin_multipart_publication(bucket, key, &upload.upload_id, proof.source_digest, &foreign)
+                .await
+                .is_err()
+        );
+        recover()
+            .await
+            .expect("same complete Restored certificate admits Q activations with one member temporarily offline");
+        for slot in 0..3 {
+            let current = inspect(slot).await;
+            assert_eq!(current.generation, round.generation);
+            assert_eq!(current.phase, crate::disk::multipart_source::MultipartSourcePhase::Active);
+        }
+        set.disks.write().await[3] = Some(missing);
+    }
+
+    #[tokio::test]
+    async fn admin_multipart_installation_resumes_the_durable_descriptor_before_first_write() {
+        use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "admin-install-resume";
+        let key = "photos/first";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let incarnation = store.bucket_incarnation_id(bucket).await.expect("generation");
+        let allocation = Uuid::new_v4();
+        let issued = OffsetDateTime::now_utc();
+        let options = ObjectOptions {
+            expected_bucket_incarnation_id: Some(incarnation),
+            admin_multipart_allocation: Some(allocation),
+            mod_time: Some(issued),
+            versioned: true,
+            ..Default::default()
+        };
+        let interrupted = crate::set_disk::STOP_AFTER_PREPARE
+            .scope((), store.new_multipart_upload(bucket, key, &options))
+            .await;
+        assert!(interrupted.is_err());
+        let confirm = || store.confirm_admin_multipart_installation(bucket, key, incarnation, allocation, issued, None);
+        let result = confirm().await.expect("resume with the original generation");
+        assert!(result.version_id.is_some());
+        assert_eq!(result, confirm().await.expect("same original receipt"));
+        let proof = || store.admin_multipart_abort_confirmed(bucket, key, incarnation, allocation, issued);
+        assert!(!proof().await.unwrap());
+        store
+            .abort_multipart_upload(
+                bucket,
+                key,
+                &result.upload_id,
+                &ObjectOptions {
+                    expected_bucket_incarnation_id: Some(incarnation),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("abort");
+        assert!(proof().await.unwrap());
+        assert!(confirm().await.is_err(), "retired sources cannot be re-installed");
+    }
+
+    #[tokio::test]
+    async fn admin_multipart_installation_with_missing_first_erasure_member_keeps_the_full_descriptor() {
+        use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "admin-degraded-install";
+        let key = "photos/degraded";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let incarnation = store.bucket_incarnation_id(bucket).await.expect("generation");
+        let allocation = Uuid::new_v4();
+        let issued = OffsetDateTime::now_utc();
+        let options = ObjectOptions {
+            expected_bucket_incarnation_id: Some(incarnation),
+            admin_multipart_allocation: Some(allocation),
+            mod_time: Some(issued),
+            versioned: true,
+            ..Default::default()
+        };
+        let distribution = FileInfo::new(&format!("{bucket}/{key}"), 2, 2).erasure.distribution;
+        let slot = distribution.iter().position(|index| *index == 1).unwrap();
+        let set = store.pools[0].get_disks_by_key(key);
+        let missing = set.disks.write().await[slot].take().expect("original disk");
+        let upload = store
+            .new_multipart_upload(bucket, key, &options)
+            .await
+            .expect("three eligible members");
+        let confirm = || store.confirm_admin_multipart_installation(bucket, key, incarnation, allocation, issued, None);
+        let proof = confirm().await.expect("original quorum, even without shuffled member one");
+        assert_eq!(proof.upload_id, upload.upload_id);
+        assert!(!proof.eligible[slot]);
+        assert!(!proof.installed[slot]);
+        assert_eq!(proof.installed.iter().filter(|ok| **ok).count(), 3);
+        set.disks.write().await[slot] = Some(missing);
+        assert_eq!(confirm().await.expect("a late disk was never initialized"), proof);
+    }
+
+    #[tokio::test]
+    async fn admin_multipart_installation_recovers_only_original_quorum_and_preserves_parts() {
+        use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+        use sha2::Digest;
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "admin-multipart-install";
+        let key = "literal/+ %2F";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let incarnation = store.bucket_incarnation_id(bucket).await.expect("bucket generation");
+        let allocation = Uuid::new_v4();
+        let issued = OffsetDateTime::now_utc();
+        let options = ObjectOptions {
+            expected_bucket_incarnation_id: Some(incarnation),
+            admin_multipart_allocation: Some(allocation),
+            mod_time: Some(issued),
+            versioned: true,
+            ..Default::default()
+        };
+        let upload = store
+            .new_multipart_upload(bucket, key, &options)
+            .await
+            .expect("install new upload");
+        let confirm = || store.confirm_admin_multipart_installation(bucket, key, incarnation, allocation, issued, None);
+        let original = confirm()
+            .await
+            .expect("recover exact native allocation after losing the session reply");
+        assert_eq!(original.upload_id, upload.upload_id);
+        assert_eq!(original.version_id.map(|id| id.to_string()), upload.version_id);
+        assert_eq!(original.eligible, vec![true; 4]);
+        assert_eq!(original.installed, vec![true; 4]);
+        assert_eq!(original.write_quorum, 3);
+        let opts = ObjectOptions {
+            expected_bucket_incarnation_id: Some(incarnation),
+            ..Default::default()
+        };
+        // Two claims before a power loss must not permanently consume this
+        // ordinal. Only the exact old plaintext identity can complete it.
+        let members = store.pools[0].get_disks_by_key(key).disk_inventory().await;
+        for disk in members.iter().flatten().take(2) {
+            let record = crate::disk::local::admin_installation::Descriptor::read(disk.as_ref(), allocation)
+                .await
+                .unwrap();
+            record.claim_part(disk.as_ref(), allocation, 2, "3:original").await.unwrap();
+        }
+        let available = |ordinal| store.admin_multipart_part_available(bucket, key, incarnation, allocation, issued, ordinal);
+        assert!(available(2).await.unwrap());
+        for disk in members.iter().flatten() {
+            let record = crate::disk::local::admin_installation::Descriptor::read(disk.as_ref(), allocation)
+                .await
+                .unwrap();
+            record.claim_part(disk.as_ref(), allocation, 2, "3:original").await.unwrap();
+            let saved = crate::disk::local::admin_installation::Descriptor::read(disk.as_ref(), allocation)
+                .await
+                .unwrap();
+            assert!(saved.claim_part(disk.as_ref(), allocation, 2, "3:changed").await.is_err());
+        }
+        assert!(available(2).await.unwrap(), "lost all acknowledgements before rename");
+        assert!(available(1).await.unwrap(), "independent ordinal remains open");
+        let first = store
+            .put_object_part(
+                bucket,
+                key,
+                &upload.upload_id,
+                1,
+                &mut PutObjReader::from_vec(b"first part".to_vec()),
+                &opts,
+            )
+            .await
+            .expect("stage part");
+        assert!(!available(1).await.unwrap(), "a durable part cannot be overwritten");
+        assert!(
+            store.new_multipart_upload(bucket, key, &options).await.is_err(),
+            "a repeated installation must not replace the original metadata"
+        );
+        assert_eq!(confirm().await.expect("source is intact"), original);
+        let parts = store
+            .list_object_parts(bucket, key, &upload.upload_id, None, 1, &opts)
+            .await
+            .expect("list staged part");
+        assert_eq!(parts.parts.len(), 1);
+        assert_eq!(parts.parts[0].etag, first.etag);
+        assert!(!rustfs_utils::http::contains_key_str(&parts.user_defined, "admin-multipart-layout"));
+        for (generation, id, name) in [
+            (Uuid::new_v4(), allocation, key),
+            (incarnation, Uuid::new_v4(), key),
+            (incarnation, allocation, "other"),
+        ] {
+            assert!(
+                store
+                    .confirm_admin_multipart_installation(bucket, name, generation, id, issued, None)
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Save two exact heads from this test's private disks, without changing
+        // set geometry. Read quorum alone cannot confirm a new installation.
+        let key_hash =
+            hex_simd::encode_to_string(sha2::Sha256::digest(format!("{bucket}/{key}").as_bytes()), hex_simd::AsciiCase::Lower);
+        let upload_dir = crate::runtime::sources::upload_uuid_suffix(&upload.upload_id);
+        let heads: Vec<_> = dirs
+            .iter()
+            .take(2)
+            .map(|dir| {
+                dir.path()
+                    .join(crate::disk::RUSTFS_META_MULTIPART_BUCKET)
+                    .join(&key_hash)
+                    .join(&upload_dir)
+                    .join("xl.meta")
+            })
+            .collect();
+        for (index, head) in heads.iter().enumerate() {
+            tokio::fs::rename(head, head.with_extension("held"))
+                .await
+                .expect("hide test head");
+            if index == 0 {
+                let degraded = confirm().await.expect("three original members still agree");
+                assert_eq!(degraded.source_digest, original.source_digest);
+                assert_eq!(degraded.installed.iter().filter(|present| **present).count(), 3);
+            } else {
+                assert!(confirm().await.is_err(), "two slots cannot ratify the initial write");
+            }
+        }
+        for head in heads {
+            tokio::fs::rename(head.with_extension("held"), head)
+                .await
+                .expect("restore test head");
+        }
+        assert_eq!(confirm().await.expect("original quorum recovered"), original);
     }
 
     #[tokio::test]

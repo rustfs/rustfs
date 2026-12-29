@@ -16,8 +16,8 @@ use std::sync::LazyLock;
 use time::{Duration, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 
-// Only advertised on a single node. On restart a missing worker never takes
-// over an interrupted selection, even when a result page was not published.
+// A local concurrency cap and cancellation hint. Only the original
+// single-node protocol uses process-local worker absence as a verdict.
 static ACTIVE: LazyLock<Mutex<HashMap<Uuid, CancellationToken>>> = LazyLock::new(Mutex::default);
 const MAX_PAGE_BYTES: usize = 512 * 1024;
 const MAX_RECEIPT_BYTES: usize = 16 * 1024;
@@ -112,6 +112,9 @@ impl Key {
     fn path(self, store: &ECStore) -> String {
         format!("{}{}.json", prefix(store, &self.caller), self.id)
     }
+    pub(super) fn execution(self, store: &ECStore) -> String {
+        format!("{}:execute", self.path(store))
+    }
     fn page(self, number: usize, results: bool) -> String {
         let kind = if results { "results" } else { "plan" };
         format!(
@@ -128,10 +131,23 @@ impl Key {
         results: bool,
         value: &impl Serialize,
     ) -> S3Result<()> {
-        if self.deployment != store.id || !write(store, &self.page(number, results), value, MAX_PAGE_BYTES, None).await? {
+        if self.deployment != store.id {
             return Err(unavailable());
         }
+        let path = self.page(number, results);
+        if !write(store, &path, value, MAX_PAGE_BYTES, None).await? {
+            // After a lost response only the original immutable page is valid.
+            let (existing, _) = read::<Value>(store, &path, MAX_PAGE_BYTES).await?.ok_or_else(unavailable)?;
+            if existing != serde_json::to_value(value).map_err(|_| unavailable())? {
+                return Err(s3_error!(PreconditionFailed));
+            }
+        }
         Ok(())
+    }
+    pub(super) async fn saved_outcomes(self, store: &Arc<ECStore>, number: usize) -> S3Result<Option<Vec<Outcome>>> {
+        Ok(read(store, &self.page(number, true), MAX_PAGE_BYTES)
+            .await?
+            .map(|(rows, _)| rows))
     }
     pub(super) async fn load_page<T: DeserializeOwned>(
         self,
@@ -153,7 +169,8 @@ impl Key {
         };
         if self.deployment != store.id
             || receipt.key != self
-            || receipt.version != 1
+            || !matches!((receipt.version, &receipt.binding), (1, None) | (2, Some(_)))
+            || (receipt.shared() && receipt.binding_etag.is_some())
             || receipt.incarnation.is_nil()
             || receipt.worker.is_nil()
             || receipt.completed() > receipt.total
@@ -246,10 +263,19 @@ enum Change {
     Interrupt,
 }
 
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    owner: [u8; 32],
+    versioning: [u8; 32],
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::admin::handlers) struct Receipt {
     version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<Binding>,
     pub(super) key: Key,
     pub(super) bucket: String,
     pub(super) incarnation: Uuid,
@@ -274,6 +300,7 @@ impl Receipt {
         let now = OffsetDateTime::now_utc();
         Self {
             version: 1,
+            binding: None,
             key,
             bucket,
             incarnation,
@@ -291,6 +318,40 @@ impl Receipt {
             failed: 0,
             skipped: 0,
         }
+    }
+    pub(super) async fn bind(&mut self, req: &AdminRequest, versioning: &[u8]) -> S3Result<()> {
+        self.version = 2;
+        self.binding = Some(Binding {
+            owner: super::super::groups_v5::batch::owner(req).await?,
+            versioning: Sha256::digest(versioning).into(),
+        });
+        Ok(())
+    }
+    pub(super) fn shared(&self) -> bool {
+        self.binding.is_some()
+    }
+    pub(super) fn finished(&self) -> bool {
+        self.state.terminal()
+    }
+    pub(super) fn cancelled(&self) -> bool {
+        self.cancelled
+    }
+    pub(super) fn checkpoint(&self) -> Option<(usize, usize)> {
+        (self.state == State::Running).then(|| (self.completed(), self.total))
+    }
+    pub(super) async fn check_binding(&self, req: &AdminRequest, versioning: Option<&[u8]>) -> S3Result<()> {
+        if let Some(binding) = &self.binding {
+            if let Grant::Force { prefix } = &self.grant {
+                plan::authorize_force(req, &self.bucket, prefix).await?;
+            }
+            if super::super::groups_v5::batch::owner(req).await? != binding.owner {
+                return Err(s3_error!(AccessDenied));
+            }
+            if versioning.is_some_and(|xml| <[u8; 32]>::from(Sha256::digest(xml)) != binding.versioning) {
+                return Err(s3_error!(PreconditionFailed));
+            }
+        }
+        Ok(())
     }
     pub(super) async fn admit(&self, store: &Arc<ECStore>) -> S3Result<bool> {
         write(store, &self.key.path(store), self, MAX_RECEIPT_BYTES, None).await
@@ -399,6 +460,7 @@ impl Receipt {
 pub(in crate::admin::handlers) async fn get(req: &AdminRequest, store: &Arc<ECStore>, id: Uuid) -> S3Result<Receipt> {
     let key = Key::new(store, caller_digest(req)?, id);
     let mut receipt = key.read(store).await?.ok_or_else(|| s3_error!(NoSuchKey))?;
+    receipt.check_binding(req, None).await?;
     receipt.grant.authorize(req, &receipt.bucket).await?;
     let incarnation = match &receipt.binding_etag {
         Some(tag) => kv::Binding::observe(store, &receipt.bucket, tag).await?.incarnation(),
@@ -407,7 +469,7 @@ pub(in crate::admin::handlers) async fn get(req: &AdminRequest, store: &Arc<ECSt
     if incarnation != receipt.incarnation {
         return Err(s3_error!(NoSuchKey));
     }
-    if !receipt.state.terminal() && !ACTIVE.lock().contains_key(&receipt.worker) {
+    if !receipt.shared() && !receipt.state.terminal() && !ACTIVE.lock().contains_key(&receipt.worker) {
         let _pin = store.try_pin_topology().ok_or_else(unavailable)?;
         if !single_node_deployment(store) {
             return Err(unavailable());

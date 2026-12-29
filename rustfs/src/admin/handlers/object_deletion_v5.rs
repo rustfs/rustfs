@@ -79,6 +79,92 @@ impl Item {
 struct Selected(#[serde(deserialize_with = "named_fields")] Item);
 
 #[derive(Deserialize, Serialize)]
+#[serde(transparent)]
+struct BatchItem(#[serde(deserialize_with = "named_fields")] Target);
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Target {
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    object: Option<String>,
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    prefix: Option<String>,
+    #[serde(default, deserialize_with = "present_version", skip_serializing_if = "Option::is_none")]
+    version_id: Option<String>,
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+}
+
+enum BatchTarget {
+    Key(Item, Option<String>),
+    Scan { prefix: String, exact: bool, versions: bool },
+}
+
+fn batch(items: Vec<BatchItem>, all: bool, bucket: &str) -> S3Result<Selection> {
+    if !(1..=1000).contains(&items.len()) {
+        return Err(invalid());
+    }
+    let mut seen = HashSet::new();
+    let mut prefixes = Vec::new();
+    let mut plan = Vec::with_capacity(items.len());
+    for BatchItem(t) in items {
+        match (t.object, t.prefix) {
+            (Some(object), None) => {
+                let item = Item {
+                    object,
+                    version_id: t.version_id,
+                };
+                item.inspect().validate(bucket)?;
+                if !seen.insert(item.clone())
+                    || (all && (item.version_id.is_some() || t.revision.is_some()))
+                    || t.revision.as_ref().is_some_and(|v| v.is_empty() || v.len() > 128)
+                {
+                    return Err(invalid());
+                }
+                if all {
+                    plan.push(BatchTarget::Scan {
+                        prefix: item.object,
+                        exact: true,
+                        versions: true,
+                    })
+                } else {
+                    plan.push(BatchTarget::Key(item, t.revision))
+                }
+            }
+            (None, Some(prefix))
+                if t.revision.is_none()
+                    && t.version_id.is_none()
+                    && prefix.ends_with('/')
+                    && !prefix.trim_matches('/').is_empty() =>
+            {
+                Inspect {
+                    object: prefix.clone(),
+                    version_id: None,
+                }
+                .validate(bucket)?;
+                if prefixes
+                    .iter()
+                    .any(|p: &String| p.starts_with(&prefix) || prefix.starts_with(p))
+                {
+                    return Err(invalid());
+                }
+                prefixes.push(prefix.clone());
+                plan.push(BatchTarget::Scan {
+                    prefix,
+                    exact: false,
+                    versions: all,
+                });
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    if seen.iter().any(|item| prefixes.iter().any(|p| item.object.starts_with(p))) {
+        return Err(invalid());
+    }
+    Ok(Selection::Batch(plan))
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(
     tag = "scope",
     rename_all = "SCREAMING_SNAKE_CASE",
@@ -86,6 +172,13 @@ struct Selected(#[serde(deserialize_with = "named_fields")] Item);
     deny_unknown_fields
 )]
 enum Input {
+    Batch {
+        items: Vec<BatchItem>,
+        #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+        bucket_etag: Option<String>,
+        all_versions: bool,
+        confirm: bool,
+    },
     Exact {
         object: String,
         #[serde(default, deserialize_with = "present_version", skip_serializing_if = "Option::is_none")]
@@ -95,6 +188,8 @@ enum Input {
     },
     Prefix {
         prefix: String,
+        #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+        confirm_force: Option<bool>,
         all_versions: bool,
         confirm: bool,
     },
@@ -108,6 +203,7 @@ enum Input {
 }
 
 enum Selection {
+    Batch(Vec<BatchTarget>),
     Items(Vec<Item>),
     Scan { prefix: String, exact: bool, versions: bool },
 }
@@ -115,6 +211,12 @@ enum Selection {
 impl Input {
     fn validate(self, bucket: &str) -> S3Result<Selection> {
         match self {
+            Self::Batch {
+                items,
+                all_versions,
+                confirm: true,
+                ..
+            } => batch(items, all_versions, bucket),
             Self::Exact {
                 object,
                 version_id,
@@ -138,8 +240,12 @@ impl Input {
             Self::Prefix {
                 prefix,
                 all_versions,
+                confirm_force,
                 confirm: true,
-            } if prefix.ends_with('/') && !prefix.trim_matches('/').is_empty() => {
+            } if (confirm_force.is_none() || (confirm_force == Some(true) && all_versions))
+                && prefix.ends_with('/')
+                && !prefix.trim_matches('/').is_empty() =>
+            {
                 Inspect {
                     object: prefix.clone(),
                     version_id: None,
@@ -185,13 +291,46 @@ impl Input {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 enum Grant {
+    Force { prefix: String },
     Item(Item),
     Listing { prefix: String, versions: bool },
+}
+
+impl BatchTarget {
+    fn listing(&self) -> Option<Grant> {
+        let Self::Scan { prefix, versions, .. } = self else { return None };
+        Some(Grant::Listing {
+            prefix: prefix.clone(),
+            versions: *versions,
+        })
+    }
 }
 
 impl Selection {
     async fn grant(&self, req: &AdminRequest, bucket: &str) -> S3Result<Grant> {
         match self {
+            Self::Batch(items) => {
+                // Expanding even one prefix breaks the one-to-one mapping
+                // between request indices and outcomes. Prefer its list grant
+                // in either input order, and recheck every expanded scope.
+                if let Some(grant) = items.iter().find_map(BatchTarget::listing) {
+                    for target in items {
+                        if let BatchTarget::Scan { prefix, versions, .. } = target {
+                            plan::authorize_list(req, bucket, prefix, *versions).await?;
+                        }
+                    }
+                    return Ok(grant);
+                }
+                for target in items {
+                    let BatchTarget::Key(item, _) = target else { return Err(invalid()) };
+                    match plan::authorize_item(req, bucket, item).await {
+                        Ok(_) => return Ok(Grant::Item(item.clone())),
+                        Err(err) if err.code() == &S3ErrorCode::AccessDenied => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                Err(s3_error!(AccessDenied))
+            }
             Self::Scan { prefix, versions, .. } => {
                 plan::authorize_list(req, bucket, prefix, *versions).await?;
                 Ok(Grant::Listing {
@@ -220,6 +359,10 @@ impl Grant {
         match self {
             Self::Item(item) => plan::authorize_item(req, bucket, item).await.map(|_| ()),
             Self::Listing { prefix, versions } => plan::authorize_list(req, bucket, prefix, *versions).await,
+            Self::Force { prefix } => {
+                plan::authorize_list(req, bucket, prefix, true).await?;
+                plan::authorize_force(req, bucket, prefix).await
+            }
         }
     }
 }
@@ -254,8 +397,26 @@ impl Operation for CreateObjectDeletionV5Handler {
         let store = authenticate_settings_request(&mut req).await?;
         let input: Input = read_json_body_with_validated_query(&mut req, MAX_ADMIN_REQUEST_BODY_SIZE).await?;
         let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&(&bucket, &input)).map_err(|_| invalid())?).into();
+        let expected_bucket = match &input {
+            Input::Batch { bucket_etag, .. } if crate::admin::route_table::is_object_api_path(req.uri().path()) => {
+                bucket_etag.clone()
+            }
+            Input::Batch { .. } => return Err(invalid()),
+            _ => None,
+        };
         let binding_etag = match &input {
             Input::Selection { binding_etag, .. } => binding_etag.clone(),
+            _ => None,
+        };
+        let force = match &input {
+            Input::Prefix {
+                confirm_force: Some(true),
+                prefix,
+                ..
+            } if crate::admin::route_table::is_object_api_path(req.uri().path()) => Some(prefix.clone()),
+            Input::Prefix {
+                confirm_force: Some(_), ..
+            } => return Err(invalid()),
             _ => None,
         };
         let selection = input.validate(&bucket)?;
@@ -266,13 +427,39 @@ impl Operation for CreateObjectDeletionV5Handler {
                 .map(|binding| (binding.incarnation(), Vec::new(), Some(binding))),
             None => snapshot(&store, &bucket).await.map(|(id, versioning)| (id, versioning, None)),
         };
-        let grant = selection.grant(&req, &bucket).await?;
+        let grant = if let Some(prefix) = force {
+            let grant = Grant::Force { prefix };
+            grant.authorize(&req, &bucket).await?;
+            grant
+        } else {
+            selection.grant(&req, &bucket).await?
+        };
         let (incarnation, versioning, binding) = pinned?;
-        if !single_node_deployment(&store) || !deployment_methods(&req, &store).await.contains(&"CreateObjectDeletion") {
+        if expected_bucket.is_some_and(|etag| etag != super::bucket_summaries_v5::bucket_etag(store.id, &bucket, incarnation)) {
+            return Err(s3_error!(PreconditionFailed));
+        }
+        // The original endpoints and engine-bound KV jobs retain their local
+        // worker semantics. Management jobs use the shared attempt protocol.
+        let shared = crate::admin::route_table::is_object_api_path(req.uri().path()) && binding.is_none();
+        if shared {
+            if !super::admin_v5::supports_revisioned_writes(&store) {
+                return Err(unavailable());
+            }
+        } else if !single_node_deployment(&store) || !deployment_methods(&req, &store).await.contains(&"CreateObjectDeletion") {
             return Err(unavailable());
         }
         if let Some(saved) = key.read(&store).await? {
-            return saved.replay(&req, &store, incarnation, digest).await;
+            if shared != saved.shared() {
+                return Err(request_id_reused());
+            }
+            let response = saved.replay(&req, &store, incarnation, digest).await?;
+            if shared && !saved.finished() {
+                saved.check_binding(&req, Some(&versioning)).await?;
+                if let Ok(worker) = Worker::reserve() {
+                    tokio::spawn(plan::run(req, store, worker, saved, selection, versioning));
+                }
+            }
+            return Ok(response);
         }
         let worker = Worker::reserve()?;
         let kv_plan = match binding {
@@ -282,11 +469,14 @@ impl Operation for CreateObjectDeletionV5Handler {
         // KV preparation takes authoritative metadata snapshots. Reacquire the
         // topology guard only after those reads to avoid recursive read locks.
         let topology = store.try_pin_topology().ok_or_else(unavailable)?;
-        if !single_node_deployment(&store) {
+        if (!shared && !single_node_deployment(&store)) || (shared && !super::admin_v5::supports_revisioned_writes(&store)) {
             return Err(unavailable());
         }
         let mut receipt = receipt::Receipt::new(key, bucket, incarnation, digest, grant, worker.id());
         receipt.binding_etag = binding_etag;
+        if shared {
+            receipt.bind(&req, &versioning).await?;
+        }
         if !receipt.admit(&store).await? {
             drop(topology);
             return key

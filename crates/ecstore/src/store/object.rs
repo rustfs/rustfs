@@ -3157,6 +3157,7 @@ fn check_batch_delete_condition(object: &ObjectToDelete, snapshot: &ConditionalD
 fn materialized_copy_options(source: &HashMap<String, String>, dst_opts: &ObjectOptions) -> ObjectOptions {
     ObjectOptions {
         user_defined: materialized_copy_user_defined(source),
+        admin_publication_id: dst_opts.admin_publication_id,
         versioned: dst_opts.versioned,
         version_suspended: dst_opts.version_suspended,
         shard_integrity_write_mode: dst_opts.shard_integrity_write_mode,
@@ -8262,6 +8263,14 @@ impl ECStore {
         object: &str,
         opts: &ObjectOptions,
     ) -> Result<ObjectInfo> {
+        if opts.expected_protection_revision.is_some()
+            && (opts.no_lock
+                || self.ctx.lock_manager().is_disabled()
+                || opts.expected_bucket_incarnation_id.is_none()
+                || opts.audited_replica_repair.is_some())
+        {
+            return Err(Error::PreconditionFailed);
+        }
         if let Some(evidence) = &opts.audited_replica_repair {
             if opts.no_lock
                 || self.ctx.lock_manager().is_disabled()

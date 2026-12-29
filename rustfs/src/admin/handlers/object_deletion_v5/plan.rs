@@ -10,7 +10,8 @@ use crate::app::object::shared::s3_response_version_id;
 use crate::app::object_usecase::DefaultObjectUsecase;
 use crate::storage::access_owned::{listing_multipart::authorize_list_objects_v2, object_misc::authorize_delete_object};
 use crate::storage::storage_api::{
-    StorageObjectInfo, contract::list::ListOperations as _, is_err_object_not_found, is_err_version_not_found,
+    StorageObjectInfo, contract::list::ListOperations as _, ecstore_object::WriteCommitGuard, is_err_object_not_found,
+    is_err_version_not_found, with_config_object_write_lock,
 };
 use http::{HeaderMap, Method};
 use rustfs_s3_types::s3_error;
@@ -35,6 +36,23 @@ pub(super) async fn authorize_item(req: &AdminRequest, bucket: &str, item: &Item
     )
     .await?;
     Ok(action)
+}
+
+// Strong cleanup still deletes the frozen versions one by one. A new
+// object written under the prefix after planning must never be swept up.
+pub(super) async fn authorize_force(req: &AdminRequest, bucket: &str, prefix: &str) -> S3Result<()> {
+    use rustfs_policy::policy::action::{Action, S3Action};
+    let mut action = req
+        .envelope()
+        .fork_for_object_operation(Method::DELETE, http::Uri::default(), HeaderMap::new());
+    crate::storage::authorization::authorize_object_request(
+        &mut action,
+        bucket,
+        prefix,
+        None,
+        Action::S3Action(S3Action::ForceDeleteObjectAction),
+    )
+    .await
 }
 
 pub(super) async fn authorize_list(req: &AdminRequest, bucket: &str, prefix: &str, versions: bool) -> S3Result<()> {
@@ -84,10 +102,31 @@ pub(super) fn classify(error: S3Error) -> Outcome {
     }
 }
 
+struct Pending {
+    items: Vec<Planned>,
+    total: usize,
+}
+
+impl Pending {
+    async fn push(&mut self, job: &Job<'_>, item: Planned) -> S3Result<()> {
+        self.items.push(item);
+        self.total = self.total.checked_add(1).ok_or_else(unavailable)?;
+        if self.items.len() == PAGE {
+            job.receipt
+                .key
+                .save_page(job.store, self.total / PAGE - 1, false, &self.items)
+                .await?;
+            self.items.clear();
+        }
+        Ok(())
+    }
+}
+
 struct Job<'a> {
     req: &'a mut AdminRequest,
     store: &'a Arc<ECStore>,
     worker: &'a Worker,
+    lease: Option<&'a WriteCommitGuard>,
     receipt: &'a Receipt,
     versioning: &'a [u8],
 }
@@ -99,7 +138,19 @@ impl Job<'_> {
         {
             return Err(s3_error!(AccessDenied));
         }
-        if !single_node_deployment(&live) {
+        if let Some(lease) = self.lease {
+            if lease.is_lock_lost() || !super::super::admin_v5::supports_revisioned_writes(&live) {
+                return Err(unavailable());
+            }
+            let row = self.receipt.key.read(&live).await?.ok_or_else(unavailable)?;
+            row.check_binding(self.req, Some(self.versioning)).await?;
+            if !row.shared() || row.finished() {
+                return Err(unavailable());
+            }
+            if row.cancelled() {
+                self.worker.cancellation().cancel();
+            }
+        } else if !single_node_deployment(&live) {
             return Err(unavailable());
         }
         let (incarnation, versioning) = snapshot(&live, &self.receipt.bucket).await?;
@@ -109,7 +160,7 @@ impl Job<'_> {
         Ok(())
     }
 
-    async fn select(&self, item: Item) -> Planned {
+    async fn select(&self, item: Item, expected: Option<&str>) -> Planned {
         if self.worker.cancelled() {
             return Planned::Skipped(Outcome::Cancelled);
         }
@@ -122,15 +173,23 @@ impl Job<'_> {
         };
         match self.store.get_object_info_for_delete(bucket, &item.object, &opts).await {
             Ok(info) if info.delete_marker && item.version_id.is_none() => Planned::Skipped(Outcome::Changed),
+            Ok(info)
+                if expected.is_some_and(|rev| {
+                    super::super::object_versions_v5::version_revision(self.receipt.incarnation, &item.object, &info)
+                        .as_deref()
+                        .ok()
+                        != Some(rev)
+                }) =>
+            {
+                Planned::Skipped(Outcome::Changed)
+            }
             Ok(info) => Planned::selected(item, &info, self.receipt.incarnation),
             Err(err) if is_err_object_not_found(&err) || is_err_version_not_found(&err) => Planned::Skipped(Outcome::Changed),
             Err(_) => Planned::Skipped(Outcome::Unavailable),
         }
     }
 
-    async fn scan(&mut self, prefix: String, exact: bool, versions: bool) -> S3Result<usize> {
-        let mut total = 0usize;
-        let mut items = Vec::with_capacity(PAGE);
+    async fn scan(&mut self, page: &mut Pending, prefix: String, exact: bool, versions: bool) -> S3Result<()> {
         let mut marker = None;
         let mut version_marker = None;
         let bucket = &self.receipt.bucket;
@@ -166,15 +225,8 @@ impl Job<'_> {
                     version_id: versions.then(|| s3_response_version_id(info.version_id).unwrap_or_else(|| "null".to_owned())),
                 };
                 item.inspect().validate(bucket)?;
-                items.push(Planned::selected(item, &info, self.receipt.incarnation));
-                total = total.checked_add(1).ok_or_else(unavailable)?;
-                if items.len() == PAGE {
-                    self.receipt
-                        .key
-                        .save_page(self.store, total / PAGE - 1, false, &items)
-                        .await?;
-                    items.clear();
-                }
+                page.push(self, Planned::selected(item, &info, self.receipt.incarnation))
+                    .await?;
             }
             if !truncated {
                 break;
@@ -185,26 +237,35 @@ impl Job<'_> {
             marker = next;
             version_marker = version;
         }
-        if !items.is_empty() {
-            self.receipt.key.save_page(self.store, total / PAGE, false, &items).await?;
-        }
-        Ok(total)
+        Ok(())
     }
 
     async fn plan(&mut self, selection: Selection) -> S3Result<usize> {
-        match selection {
-            Selection::Scan { prefix, exact, versions } => self.scan(prefix, exact, versions).await,
-            Selection::Items(items) => {
-                for (number, batch) in items.chunks(PAGE).enumerate() {
-                    let mut planned = Vec::with_capacity(batch.len());
-                    for item in batch {
-                        planned.push(self.select(item.clone()).await);
-                    }
-                    self.receipt.key.save_page(self.store, number, false, &planned).await?;
+        let targets = match selection {
+            Selection::Batch(items) => items,
+            Selection::Scan { prefix, exact, versions } => vec![BatchTarget::Scan { prefix, exact, versions }],
+            Selection::Items(items) => items.into_iter().map(|item| BatchTarget::Key(item, None)).collect(),
+        };
+        let mut page = Pending {
+            items: Vec::with_capacity(PAGE),
+            total: 0,
+        };
+        for target in targets {
+            match target {
+                BatchTarget::Scan { prefix, exact, versions } => self.scan(&mut page, prefix, exact, versions).await?,
+                BatchTarget::Key(item, revision) => {
+                    let planned = self.select(item, revision.as_deref()).await;
+                    page.push(self, planned).await?;
                 }
-                Ok(items.len())
             }
         }
+        if !page.items.is_empty() {
+            self.receipt
+                .key
+                .save_page(self.store, page.total / PAGE, false, &page.items)
+                .await?;
+        }
+        Ok(page.total)
     }
 
     async fn delete(&mut self, item: Item, revision: [u8; 32]) -> S3Result<Outcome> {
@@ -216,6 +277,7 @@ impl Job<'_> {
         if self.worker.cancelled() {
             return Ok(Outcome::Cancelled);
         }
+        self.check_lease()?;
         DefaultObjectUsecase::with_context(app_context_from_envelope(self.req.envelope()))
             .execute_guarded_delete_object_fields(
                 envelope,
@@ -229,10 +291,33 @@ impl Job<'_> {
         Ok(Outcome::Deleted)
     }
 
+    fn check_lease(&self) -> S3Result<()> {
+        if self.lease.is_some_and(|lease| lease.is_lock_lost()) {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
     async fn execute(&mut self, selection: Selection) -> S3Result<()> {
-        let total = self.plan(selection).await?;
-        self.receipt.start(self.store, total).await?;
-        for offset in (0..total).step_by(PAGE) {
+        let (start, total) = match self.receipt.checkpoint() {
+            Some(progress) => progress,
+            None => {
+                let total = self.plan(selection).await?;
+                self.check_lease()?;
+                self.receipt.start(self.store, total).await?;
+                (0, total)
+            }
+        };
+        // An acknowledged page is never executed twice. A persisted result
+        // can also precede the progress CAS if a node exits between writes.
+        for offset in (start..total).step_by(PAGE) {
+            self.check_lease()?;
+            if self.receipt.shared()
+                && let Some(outcomes) = self.receipt.key.saved_outcomes(self.store, offset / PAGE).await?
+            {
+                self.receipt.publish(self.store, offset, outcomes).await?;
+                continue;
+            }
             let page = self
                 .receipt
                 .key
@@ -249,6 +334,7 @@ impl Job<'_> {
                     Planned::Ready { item, revision } => self.delete(item, revision).await.unwrap_or_else(classify),
                 });
             }
+            self.check_lease()?;
             self.receipt.publish(self.store, offset, outcomes).await?;
         }
         Ok(())
@@ -263,7 +349,41 @@ pub(super) async fn run(
     selection: Selection,
     versioning: Vec<u8>,
 ) {
+    if receipt.shared() {
+        // The cluster lock belongs to this attempt, independently of the
+        // short metadata CAS transactions used for cancellation and progress.
+        let key = receipt.key;
+        let _ = with_config_object_write_lock(store.clone(), key.execution(&store), move |guard| async move {
+            let Ok(Some(current)) = key.read(&store).await else { return };
+            if !current.shared() || current.finished() || current.check_binding(&req, Some(&versioning)).await.is_err() {
+                return;
+            }
+            let mut job = Job {
+                req: &mut req,
+                store: &store,
+                worker: &worker,
+                lease: Some(&guard),
+                receipt: &current,
+                versioning: &versioning,
+            };
+            let result = job.execute(selection).await;
+            if !guard.is_lock_lost() {
+                match result {
+                    Ok(()) => {
+                        let _ = current.finish(&store, true).await;
+                    }
+                    Err(e) if e.code() == &S3ErrorCode::PreconditionFailed || e.code() == &S3ErrorCode::AccessDenied => {
+                        let _ = current.finish(&store, false).await;
+                    }
+                    Err(_) => {} // Uncertain progress remains available for the same request.
+                }
+            }
+        })
+        .await;
+        return;
+    }
     let mut job = Job {
+        lease: None,
         req: &mut req,
         store: &store,
         worker: &worker,

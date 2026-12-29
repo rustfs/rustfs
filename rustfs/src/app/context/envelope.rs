@@ -172,6 +172,8 @@ pub(crate) struct RequestHead {
     pub(crate) service: Option<String>,
 }
 
+pub(crate) type AdminUploadCommit = Arc<dyn Fn() -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
+
 /// Every request fact the app layer reads.
 ///
 /// There is deliberately no generic extension lookup: a payload the app layer
@@ -208,6 +210,16 @@ pub struct RequestEnvelope {
     copy_source_bucket_generation: Option<CopySourceBucketGenerationGuard>,
     /// A server-selected source generation for an internal copy. Never populated from the wire.
     pub(crate) transfer_source_revision: Option<[u8; 32]>,
+    /// Exact current head, including a delete marker, for a historical self-copy.
+    pub(crate) transfer_destination_revision: Option<[u8; 32]>,
+    /// Server-owned precondition for an Admin Object Lock mutation.
+    pub(crate) admin_protection_revision: Option<[u8; 32]>,
+    /// Opaque write attempt, assigned only after authorization. Never inherited by forks.
+    pub(crate) admin_publication_id: Option<uuid::Uuid>,
+    /// The authenticated upload session owns the creation event, including
+    /// recovery after a different node has confirmed the original write.
+    pub(crate) admin_upload_settlement: bool,
+    pub(crate) admin_upload_commit: Option<AdminUploadCommit>,
     odm_read_generation: Option<OdmReadGenerationGuard>,
     bucket_config_mutation: Option<BucketConfigMutationSnapshot>,
     table_publication_guards: Option<TableDataPlanePublicationGuards>,
@@ -253,6 +265,17 @@ pub(crate) struct EarlyHandoffEnvelopeParts {
 }
 
 impl RequestEnvelope {
+    /// Publication evidence belongs only to the write that created the object.
+    /// In particular, COPY must never inherit evidence from its source.
+    pub(crate) fn apply_admin_publication(&self, metadata: &mut std::collections::HashMap<String, String>) {
+        const SUFFIX: &str = "admin-publication-id";
+        rustfs_utils::http::remove_str(metadata, SUFFIX);
+        rustfs_utils::http::remove_str(metadata, "admin-protection-id");
+        if let Some(id) = self.admin_publication_id.filter(|id| !id.is_nil()) {
+            rustfs_utils::http::insert_str(metadata, SUFFIX, id.to_string());
+        }
+    }
+
     /// Consumes this envelope to hand off its already-built reusable fields
     /// into [`crate::server::gateway_stack::EarlyAuthHandoff`] without cloning.
     pub(crate) fn into_early_handoff_parts(self) -> EarlyHandoffEnvelopeParts {
@@ -296,6 +319,11 @@ impl RequestEnvelope {
             pending_delete_bucket_generation: None,
             copy_source_bucket_generation: None,
             transfer_source_revision: None,
+            transfer_destination_revision: None,
+            admin_protection_revision: None,
+            admin_publication_id: None,
+            admin_upload_settlement: false,
+            admin_upload_commit: None,
             odm_read_generation: None,
             bucket_config_mutation: None,
             table_publication_guards: None,
@@ -352,6 +380,11 @@ impl RequestEnvelope {
             pending_delete_bucket_generation: extensions.remove(),
             copy_source_bucket_generation: extensions.remove(),
             transfer_source_revision: None,
+            transfer_destination_revision: None,
+            admin_protection_revision: None,
+            admin_publication_id: None,
+            admin_upload_settlement: false,
+            admin_upload_commit: None,
             odm_read_generation: extensions.remove(),
             bucket_config_mutation: extensions.remove(),
             table_publication_guards: extensions.remove(),
@@ -407,6 +440,11 @@ impl RequestEnvelope {
             pending_delete_bucket_generation: self.pending_delete_bucket_generation.clone(),
             copy_source_bucket_generation: self.copy_source_bucket_generation.clone(),
             transfer_source_revision: None,
+            transfer_destination_revision: None,
+            admin_protection_revision: None,
+            admin_publication_id: None,
+            admin_upload_settlement: false,
+            admin_upload_commit: None,
             odm_read_generation: self.odm_read_generation.clone(),
             bucket_config_mutation: self.bucket_config_mutation.clone(),
             table_publication_guards: self.table_publication_guards.clone(),
@@ -1533,6 +1571,12 @@ mod tests {
         request.native_tls_transport = Some(true);
         request.remote_addr = Some("127.0.0.1:1234".parse().unwrap());
         request.transfer_source_revision = Some([1; 32]);
+        request.transfer_destination_revision = Some([2; 32]);
+        request.admin_protection_revision = Some([3; 32]);
+        let publication = uuid::Uuid::new_v4();
+        request.admin_publication_id = Some(publication);
+        request.admin_upload_settlement = true;
+        request.admin_upload_commit = Some(Arc::new(|| Box::pin(async { true })));
         request.install_req_info(ReqInfo {
             bucket: Some("original".to_owned()),
             object: Some("previous".to_owned()),
@@ -1548,7 +1592,22 @@ mod tests {
         assert_eq!(item.headers()["x-amz-date"], "20260101T000000Z");
         assert!(!item.headers().contains_key("x-amz-bypass-governance-retention"));
         assert!(item.transfer_source_revision.is_none());
-        assert!(request.fork_for_authorization().transfer_source_revision.is_none());
+        let auth = request.fork_for_authorization();
+        for fork in [&auth, &item] {
+            assert!(fork.transfer_source_revision.is_none());
+            assert!(fork.transfer_destination_revision.is_none());
+            assert!(fork.admin_protection_revision.is_none());
+            assert!(fork.admin_publication_id.is_none());
+            assert!(!fork.admin_upload_settlement);
+            assert!(fork.admin_upload_commit.is_none());
+        }
+        let mut metadata = std::collections::HashMap::new();
+        request.apply_admin_publication(&mut metadata);
+        for prefix in ["x-rustfs-internal-", "x-minio-internal-"] {
+            assert_eq!(metadata[&format!("{prefix}admin-publication-id")], publication.to_string());
+        }
+        item.apply_admin_publication(&mut metadata);
+        assert!(metadata.is_empty());
         let info = item.req_info().unwrap();
         assert!(info.bucket.is_none() && info.object.is_none() && info.version_id.is_none());
         assert_eq!(request.req_info().unwrap().object.as_deref(), Some("previous"));

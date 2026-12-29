@@ -103,15 +103,76 @@ mod digest {
 mod stored_plan {
     use super::*;
 
+    // Preserve legacy records byte-for-byte. Only the new bound form needs
+    // compact fields to keep two maximal keys and all conditions below 4 KiB.
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Bound(
+            (String, String, Option<String>),
+            (String, String),
+            Mode,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+        Legacy(Plan),
+    }
+
     pub(super) fn serialize<S: serde::Serializer>(plan: &Plan, serializer: S) -> Result<S::Ok, S::Error> {
         let mut encoded = plan.clone();
         encoded.source.object = URL_SAFE_NO_PAD.encode_to_string(&plan.source.object);
         encoded.destination.object = URL_SAFE_NO_PAD.encode_to_string(&plan.destination.object);
-        encoded.serialize(serializer)
+        if encoded.source_revision.is_none() && encoded.destination_bucket_etag.is_none() {
+            return encoded.serialize(serializer);
+        }
+        Stored::Bound(
+            (encoded.source.bucket, encoded.source.object, encoded.source.version_id),
+            (encoded.destination.bucket, encoded.destination.object),
+            encoded.mode,
+            encoded
+                .expected_source_content_etag
+                .map(|tag| URL_SAFE_NO_PAD.encode_to_string(tag)),
+            encoded.source_revision,
+            encoded.destination_bucket_etag,
+        )
+        .serialize(serializer)
     }
 
     pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Plan, D::Error> {
-        let mut plan = Plan::deserialize(decoder)?;
+        let mut plan = match Stored::deserialize(decoder)? {
+            Stored::Legacy(plan) => plan,
+            Stored::Bound(
+                (bucket, object, version_id),
+                (target_bucket, target),
+                mode,
+                etag,
+                source_revision,
+                destination_bucket_etag,
+            ) => Plan {
+                source: ObjectRef {
+                    bucket,
+                    object,
+                    version_id,
+                },
+                destination: ObjectRef {
+                    bucket: target_bucket,
+                    object: target,
+                    version_id: None,
+                },
+                mode,
+                expected_source_content_etag: etag
+                    .map(|value| -> Result<String, D::Error> {
+                        let bytes = URL_SAFE_NO_PAD
+                            .decode_to_vec(value.as_bytes())
+                            .map_err(serde::de::Error::custom)?;
+                        String::from_utf8(bytes).map_err(serde::de::Error::custom)
+                    })
+                    .transpose()?,
+                source_revision,
+                destination_bucket_etag,
+            },
+        };
         for item in [&mut plan.source, &mut plan.destination] {
             let bytes = URL_SAFE_NO_PAD
                 .decode_to_vec(item.object.as_bytes())

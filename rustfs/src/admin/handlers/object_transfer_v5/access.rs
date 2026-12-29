@@ -27,7 +27,7 @@ impl ObjectRef {
         value
     }
 
-    pub(super) fn request(
+    pub(in crate::admin::handlers) fn request(
         &self,
         req: &AdminRequest,
         method: Method,
@@ -40,7 +40,7 @@ impl ObjectRef {
         Ok(req.envelope().fork_for_object_operation(method, uri, headers))
     }
 
-    pub(super) fn source_facts(&self) -> CopySourceObject<'_> {
+    pub(in crate::admin::handlers) fn source_facts(&self) -> CopySourceObject<'_> {
         CopySourceObject {
             bucket: &self.bucket,
             key: &self.object,
@@ -57,7 +57,11 @@ impl ObjectRef {
         Ok(headers)
     }
 
-    async fn options(&self, store: &Arc<ECStore>, expected: Uuid) -> S3Result<StorageObjectOptions> {
+    pub(in crate::admin::handlers) async fn options(
+        &self,
+        store: &Arc<ECStore>,
+        expected: Uuid,
+    ) -> S3Result<StorageObjectOptions> {
         let snapshot = BucketSettingsSnapshot::read(store.clone(), &self.bucket)
             .await
             .map_err(|_| unavailable())?;
@@ -73,7 +77,11 @@ impl ObjectRef {
         Ok(opts)
     }
 
-    async fn observe(&self, store: &Arc<ECStore>, expected: Uuid) -> S3Result<Option<StorageObjectInfo>> {
+    pub(in crate::admin::handlers) async fn observe(
+        &self,
+        store: &Arc<ECStore>,
+        expected: Uuid,
+    ) -> S3Result<Option<StorageObjectInfo>> {
         let opts = self.options(store, expected).await?;
         match store.get_object_info_for_delete(&self.bucket, &self.object, &opts).await {
             Ok(info) if local_replication_delete_code(&info, self.version_id.is_some()).is_none() => {
@@ -91,24 +99,25 @@ impl ObjectRef {
             Err(_) => Err(unavailable()),
         }
     }
-}
-
-impl Plan {
-    pub(super) async fn authorize(&self, req: &AdminRequest) -> S3Result<RequestEnvelope> {
-        for bucket in [&self.source.bucket, &self.destination.bucket] {
-            crate::bucket_engine::dispatch::refuse_unrouted(bucket, "CreateObjectTransfer")?;
-        }
+    pub(in crate::admin::handlers) async fn authorize_copy_to(
+        &self,
+        req: &AdminRequest,
+        destination: &ObjectRef,
+        create_only: bool,
+    ) -> S3Result<RequestEnvelope> {
         let server = req.envelope().server_context().ok_or_else(unavailable)?;
-        let mut headers = self.source.copy_headers()?;
-        headers.insert(IF_NONE_MATCH, HeaderValue::from_static("*"));
-        let mut copy = self.destination.request(req, Method::PUT, "", headers)?;
+        let mut headers = self.copy_headers()?;
+        if create_only {
+            headers.insert(IF_NONE_MATCH, HeaderValue::from_static("*"));
+        }
+        let mut copy = destination.request(req, Method::PUT, "", headers)?;
         authorize_copy_object(
             &mut copy,
             server,
             CopyObjectAuthorization {
-                bucket: &self.destination.bucket,
-                key: &self.destination.object,
-                source: Some(self.source.source_facts()),
+                bucket: &destination.bucket,
+                key: &destination.object,
+                source: Some(self.source_facts()),
                 query_version: None,
                 tagging: None,
                 tagging_directive: None,
@@ -118,6 +127,16 @@ impl Plan {
             },
         )
         .await?;
+        Ok(copy)
+    }
+}
+
+impl Plan {
+    pub(super) async fn authorize(&self, req: &AdminRequest) -> S3Result<RequestEnvelope> {
+        for bucket in [&self.source.bucket, &self.destination.bucket] {
+            crate::bucket_engine::dispatch::refuse_unrouted(bucket, "CreateObjectTransfer")?;
+        }
+        let copy = self.source.authorize_copy_to(req, &self.destination, true).await?;
         if self.mode == Mode::Move {
             self.delete_request(req).await?;
         }
@@ -156,6 +175,11 @@ impl Plan {
         validate_ssec_for_read(&info.user_defined, None, None)?;
         let principal = SseKmsPrincipal::from_request(copy).ok_or_else(|| s3_error!(AccessDenied))?;
         authorize_sse_kms_object_read(Some(&principal), &info.user_defined).await?;
+        if let Some(revision) = &self.source_revision
+            && *revision != super::super::inspection_v5::revision(expected, &src.object, &info)?
+        {
+            return Err(precondition());
+        }
         if let Some(expected) = &self.expected_source_content_etag {
             let etag = read_response_etag(&src.bucket, &src.object, &info.user_defined, info.etag.as_deref()).await;
             if etag.as_ref() != Some(expected) {
@@ -186,6 +210,11 @@ impl Receipt {
         copy: &RequestEnvelope,
     ) -> S3Result<Self> {
         let (source_bucket, destination_bucket) = plan.generations(copy)?;
+        if let Some(etag) = &plan.destination_bucket_etag
+            && *etag != super::super::bucket_summaries_v5::bucket_etag(store.id, &plan.destination.bucket, destination_bucket)
+        {
+            return Err(precondition());
+        }
         let info = plan.source_info(store, source_bucket, copy).await?;
         let size = info
             .get_actual_size()

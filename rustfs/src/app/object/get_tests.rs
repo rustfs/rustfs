@@ -4030,6 +4030,38 @@ async fn execute_get_object_resumes_from_relocated_pool_without_splicing_body() 
 
 #[tokio::test]
 #[serial_test::serial]
+async fn admin_object_media_reopen_stops_before_new_bytes_after_revocation() {
+    use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (_disks, store, _context) = real_get_resume_test_context().await;
+    let bucket = format!("resume-media-{}", Uuid::new_v4());
+    store.make_bucket(&bucket, &MakeBucketOptions::default()).await.unwrap();
+    let object = "private.bin";
+    put_real_cold_fill_object(&store, &bucket, object, &[0xAB; 4096]).await;
+    let info = store
+        .get_object_info(&bucket, object, &ObjectOptions::default())
+        .await
+        .unwrap();
+    let incarnation = Uuid::new_v4();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    let bound = BoundObjectRead {
+        incarnation,
+        revision: info.deletion_revision(incarnation).unwrap(),
+        reauthorize: Box::new(move || {
+            let allowed = count.fetch_add(1, Ordering::Relaxed) == 0;
+            Box::pin(async move { if allowed { Ok(()) } else { Err(s3_error!(AccessDenied)) } })
+        }),
+    };
+    let ctx = GetObjectResumeContext::new(store, &bucket, object, ObjectOptions::default(), &HeaderMap::new(), &info, 0, -1)
+        .with_bound(Some(bound));
+    drop(ctx.reopen(1).await.expect("authorized retry"));
+    assert!(matches!(ctx.reopen(2).await, Err(GetObjectResumeFailure::Fatal)));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn get_object_resume_reopen_rejects_a_replaced_object_version() {
     use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
     use tokio::io::AsyncReadExt as _;

@@ -22,6 +22,7 @@ use self::commit::lock_rename_commit_directories;
 #[cfg(target_os = "linux")]
 use rustfs_cgroup_resources::memory::MemoryPressure;
 
+pub(crate) mod admin_publication;
 mod commit;
 mod delete_log;
 #[cfg(all(unix, any(test, feature = "test-util")))]
@@ -48,6 +49,7 @@ pub(in crate::disk) mod multipart_source_abort;
 mod multipart_source_recovery;
 pub(in crate::disk) mod multipart_source_state;
 mod multipart_staging;
+pub(crate) use multipart_staging::admin_installation;
 mod placement_claim;
 pub(crate) mod pool_meta_native;
 mod replacement_lease;
@@ -12503,7 +12505,7 @@ impl LocalDisk {
         &self,
         volume: &str,
         path: &str,
-        fi: FileInfo,
+        mut fi: FileInfo,
         namespace_owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<()> {
         let namespace_owner = self.usage_watch_binding.owner(volume, namespace_owner);
@@ -12540,6 +12542,9 @@ impl LocalDisk {
         } else {
             false
         };
+        if initial_source && rustfs_utils::http::contains_key_str(&fi.metadata, admin_installation::LAYOUT) {
+            self.consume_admin_installation(path, &mut fi).await?;
+        }
         let xl_rel_path = format!("{path}/{STORAGE_FORMAT_FILE}");
         let (source_admission, volume_dir, p) = if let Some((volume_dir, recovery)) = validated_multipart_recovery {
             let Some(upload_dir) = recovery.parent() else {
@@ -12576,6 +12581,7 @@ impl LocalDisk {
             }
         }
 
+        admin_publication::protect_async(self, &meta, fi.version_id).await?;
         meta.add_version(fi)?;
 
         let fm_bytes: Bytes = meta.marshal_msg()?.into();
@@ -13335,6 +13341,11 @@ impl LocalDisk {
         };
 
         let mut meta = FileMeta::load(&buf)?;
+        // A native failed-write rollback is the only operation allowed to
+        // withdraw its own partial, uncommitted publication.
+        if !opts.undo_write {
+            admin_publication::protect_async(self, &meta, fi.version_id).await?;
+        }
         // Also protect legacy undo requests. Keep the metadata lease through
         // comparison and mutation, using the same snapshot for both.
         if opts.undo_write
@@ -15875,6 +15886,7 @@ impl LocalDisk {
                 return Err(DiskError::ConditionalDeleteConflict);
             }
         }
+        admin_publication::protect_batch(self, &fm, fis).await?;
         let data_dirs = fm.delete_versions(fis)?;
         let rollback_dir = opts.old_data_dir;
         let mut reserved_version_delete = false;
@@ -16303,6 +16315,7 @@ impl LocalDisk {
         let original = self.read_all(volume, &metadata_path).await?;
         let original_digest = rustfs_utils::crypto::hex(<sha2::Sha256 as sha2::Digest>::digest(&original));
         let mut metadata = FileMeta::load(&original)?;
+        admin_publication::protect_async(self, &metadata, version_id).await?;
         let (_, selected) = metadata.find_version(version_id)?;
         if selected.into_fileinfo(volume, object, true)?.transition_tier != condition.tier {
             return Err(DiskError::OutdatedXLMeta);
@@ -22743,6 +22756,7 @@ impl DiskAPI for LocalDisk {
                             return Ok(Err(DiskError::FileVersionNotFound));
                         }
                         let (wbuf, status_only) = match FileMeta::load(&buf).and_then(|mut xl_meta| {
+                            admin_publication::protect(&publication_root, &xl_meta, fi.version_id)?;
                             let stored = status_only_candidate.then(|| xl_meta.clone());
                             if let Some((patch, key)) = &audited_replica_patch {
                                 if !xl_meta.apply_replica_metadata_patch(&usage_bucket, key, fi.version_id, patch)? {
@@ -22801,6 +22815,7 @@ impl DiskAPI for LocalDisk {
             }
 
             let mut xl_meta = FileMeta::load(buf.as_ref())?;
+            admin_publication::protect_async(self, &xl_meta, fi.version_id).await?;
             let stored = status_only_candidate.then(|| xl_meta.clone());
 
             if let Some(patch) = &opts.audited_replica_patch {

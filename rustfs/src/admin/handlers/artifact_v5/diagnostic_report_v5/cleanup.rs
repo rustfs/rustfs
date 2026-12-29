@@ -142,6 +142,7 @@ enum SweepPhase {
     Diagnostics,
     Artifacts,
     Uploads,
+    ObjectUploads,
 }
 
 impl SweepPhase {
@@ -149,7 +150,8 @@ impl SweepPhase {
         match self {
             Self::Diagnostics => Self::Artifacts,
             Self::Artifacts => Self::Uploads,
-            Self::Uploads => Self::Diagnostics,
+            Self::Uploads => Self::ObjectUploads,
+            Self::ObjectUploads => Self::Diagnostics,
         }
     }
 }
@@ -177,6 +179,7 @@ pub(crate) fn start_diagnostic_cleanup(store: &Arc<ECStore>, shutdown: Cancellat
                     SweepPhase::Diagnostics => sweep(current, cursor.take(), now).await,
                     SweepPhase::Artifacts => sweep_artifacts(current, cursor.take(), now).await,
                     SweepPhase::Uploads => sweep_uploads(current, cursor.take(), now).await,
+                    SweepPhase::ObjectUploads => crate::admin::handlers::object_upload::sweep(current, cursor.take()).await,
                 }
             };
             tokio::select! {

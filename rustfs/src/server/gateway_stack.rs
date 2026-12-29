@@ -461,7 +461,7 @@ impl GatewayStack {
         // `Connection` is an HTTP/1 header; HTTP/2 and HTTP/3 forbid it and end only the stream.
         let http1 = request.version() < http::Version::HTTP_2;
         let is_head = request.method() == http::Method::HEAD;
-        let v5 = self.control_plane && crate::admin::route_table::is_admin_v5_path(request.uri().path());
+        let v5 = self.control_plane && crate::admin::route_table::is_management_path(request.uri().path());
         let oidc = v5 && crate::admin::handlers::oidc::is_v5_oidc_request(request.method(), request.uri().path());
         let oidc_logout = oidc && request.method() == http::Method::POST;
         // The v5 GET methods have no payload. A body-discarding codec

@@ -50,6 +50,7 @@ struct Query {
     search: Option<String>,
     page_size: Option<String>,
     page_token: Option<String>,
+    include_actions: Option<bool>,
 }
 
 impl Query {
@@ -108,6 +109,10 @@ struct ObjectEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     version_id: Option<String>,
     delete_marker: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowed_actions: Option<Vec<&'static str>>,
 }
 
 #[derive(Serialize)]
@@ -117,7 +122,20 @@ struct SectionStatus {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct PrefixActions {
+    prefix: String,
+    allowed_actions: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Entries {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefix_actions: Option<Vec<PrefixActions>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bucket_etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actions_status: Option<SectionStatus>,
     object_entries: Vec<ObjectEntry>,
     common_prefixes: Vec<String>,
     versioning: SectionStatus,
@@ -149,6 +167,11 @@ impl Operation for ListObjectEntriesV5Handler {
             return Err(s3_error!(InvalidArgument, "source proxy requests cannot list admin entries"));
         }
         let query = Query::parse(req.uri().query())?;
+        let management = crate::admin::route_table::is_object_api_path(req.uri().path());
+        if !management && query.include_actions.is_some() {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let actions = query.include_actions.unwrap_or(false);
         let size = page_size(query.page_size.as_deref())?;
         let credentials = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
         let (cred, is_owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
@@ -222,12 +245,41 @@ impl Operation for ListObjectEntriesV5Handler {
                     continue;
                 }
                 let size_bytes = (!object.delete_marker).then(|| object.get_actual_size_or_physical().to_string());
+                let revision = if management {
+                    super::object_versions_v5::version_revision(snapshot.bucket_incarnation, &object.name, &object).ok()
+                } else {
+                    None
+                };
+                let allowed_actions = if actions {
+                    let mut check =
+                        req.envelope()
+                            .fork_for_object_operation(http::Method::GET, http::Uri::default(), http::HeaderMap::new());
+                    let can_read = !object.delete_marker
+                        && crate::storage::authorization::authorize_object_request(
+                            &mut check,
+                            bucket,
+                            &object.name,
+                            None,
+                            Action::S3Action(S3Action::GetObjectAction),
+                        )
+                        .await
+                        .is_ok();
+                    Some(if can_read {
+                        vec!["DOWNLOAD", "INSPECT", "PREVIEW"]
+                    } else {
+                        Vec::new()
+                    })
+                } else {
+                    None
+                };
                 let content_etag = if object.delete_marker {
                     None
                 } else {
                     listed_etag_owned(object.etag, &object.user_defined).map(|tag| tag.opaque_tag().to_owned())
                 };
                 object_entries.push(ObjectEntry {
+                    revision,
+                    allowed_actions,
                     object: object.name,
                     size_bytes,
                     last_modified: object
@@ -277,7 +329,35 @@ impl Operation for ListObjectEntriesV5Handler {
             },
         };
 
+        let mut prefix_actions = actions.then(Vec::new);
+        if let Some(projections) = &mut prefix_actions {
+            // Check the same list request as ZIP expansion. Individual
+            // members still need independent read access on redemption.
+            for prefix in &common_prefixes {
+                let probe = Query {
+                    prefix: Some(prefix.clone()),
+                    delimiter: None,
+                    deleted_view: DeletedView::Hide,
+                    search: None,
+                    page_size: None,
+                    page_token: None,
+                    include_actions: None,
+                };
+                let allowed = probe
+                    .authorize(&req, bucket, 1000)
+                    .await
+                    .is_ok_and(|auth| auth.table_list_access().is_none());
+                projections.push(PrefixActions {
+                    prefix: prefix.clone(),
+                    allowed_actions: if allowed { vec!["DOWNLOAD"] } else { Vec::new() },
+                });
+            }
+        }
         let result = Entries {
+            prefix_actions,
+            bucket_etag: management
+                .then(|| super::bucket_summaries_v5::bucket_etag(store.id, bucket, snapshot.bucket_incarnation)),
+            actions_status: actions.then_some(SectionStatus { state: "AVAILABLE" }),
             object_entries,
             common_prefixes,
             versioning: SectionStatus { state },
