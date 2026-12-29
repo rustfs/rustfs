@@ -25246,6 +25246,220 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn issue_11024_decommission_retains_conflicting_imports_without_blocking_other_copies() {
+        use crate::config::com::read_config;
+        use crate::object_api::PutObjReader;
+
+        let (_dirs, store, _peer) =
+            Box::pin(crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None)).await;
+        let iam = "config/iam/format.json";
+        let metadata = "buckets/interop/.metadata.bin";
+        let control = "config/other.json";
+        let iam_body = br#"{"version":1}"#.to_vec();
+        let metadata_body = hex_simd::decode_to_vec(
+            include_str!("../../tests/fixtures/minio/bucket_metadata.blob.hex")
+                .trim()
+                .as_bytes(),
+        )
+        .expect("decode MinIO metadata");
+        let group = "config/iam/groups/team/members.json";
+        let group_body = br#"{"version":1,"status":"enabled","members":["member"],"updatedAt":"2026-01-01T00:00:00Z"}"#.to_vec();
+        let records = [(iam, iam_body), (metadata, metadata_body), (group, group_body)];
+        let now = OffsetDateTime::now_utc();
+        for (key, body) in &records {
+            for (index, modified) in [(0, now), (1, now - Duration::milliseconds(5))] {
+                Box::pin(store.pools[index].put_object(
+                    RUSTFS_META_BUCKET,
+                    key,
+                    &mut PutObjReader::from_vec(body.clone()),
+                    &ObjectOptions {
+                        mod_time: Some(modified),
+                        max_parity: true,
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .expect("seed independent imports");
+            }
+            assert_eq!(read_config(store.clone(), key).await.expect("visible before decommission"), *body);
+        }
+        Box::pin(store.pools[0].put_object(
+            RUSTFS_META_BUCKET,
+            control,
+            &mut PutObjReader::from_vec(b"other".to_vec()),
+            &ObjectOptions::default(),
+        ))
+        .await
+        .expect("seed an unrelated configuration record");
+        Box::pin(start_leftover_intent_test_decommission(
+            &store,
+            Vec::new(),
+            DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION,
+        ))
+        .await;
+        let before = leftover_intent_test_target(&store, 1).await;
+        let run_entry = async |key: &str| {
+            Box::pin(store.decommission_entry_for_test(
+                0,
+                MetaCacheEntry {
+                    name: key.to_owned(),
+                    ..Default::default()
+                },
+                RUSTFS_META_BUCKET.to_owned(),
+                store.pools[0].get_disks_by_key(key),
+            ))
+            .await
+            .expect("entry must record its result")
+        };
+        for (key, body) in &records {
+            run_entry(key).await;
+            assert_eq!(
+                leftover_intent_test_target(&store, 1).await,
+                before,
+                "conflict must not start a target intent"
+            );
+            for (index, modified) in [(0, now), (1, now - Duration::milliseconds(5))] {
+                let record = store.pools[index]
+                    .get_object_info(RUSTFS_META_BUCKET, key, &ObjectOptions::default())
+                    .await
+                    .expect("both copies must survive the conflict");
+                assert_eq!(record.mod_time, Some(modified));
+            }
+            assert_eq!(read_config(store.clone(), key).await.expect("visible after conflict"), *body);
+        }
+        run_entry(control).await;
+        let missing = store.pools[0]
+            .get_object_info(RUSTFS_META_BUCKET, control, &ObjectOptions::default())
+            .await
+            .expect_err("unrelated configuration record must leave the source");
+        assert!(is_err_object_not_found(&missing), "{missing:?}");
+        assert_eq!(read_config(store.clone(), control).await.expect("visible on target"), b"other");
+        let meta = store.pool_meta.read().await;
+        let info = meta.pools[0].decommission.as_ref().expect("entry counters");
+        assert_eq!((info.items_decommissioned, info.items_decommission_failed), (1, records.len()));
+        assert!(!info.complete, "unresolved configuration must prevent completion");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11024_decommission_preserves_global_config_across_three_pools() {
+        use crate::config::com::read_config;
+        use crate::object_api::PutObjReader;
+
+        let (_dirs, store, _peer) =
+            Box::pin(crate::services::rebalance::test_three_pool_stores_with_isolated_node_contexts(None)).await;
+        let iam = "config/iam/format.json";
+        let metadata = "buckets/interop/.metadata.bin";
+        let resume = "buckets/resume/.metadata.bin";
+        let now = OffsetDateTime::now_utc();
+        let latest = br#"{"version":1}"#;
+        // Matching the bytes on pool 1 cannot authorize deleting pool 0.
+        // Doing so would expose the intervening, different record on pool 2.
+        for (key, pool, offset, body) in [
+            (iam, 0, 0, latest.as_slice()),
+            (iam, 1, -10, latest.as_slice()),
+            (iam, 2, -5, br#"{"version":2}"#),
+            (metadata, 0, -10, b"old"),
+            (metadata, 1, 0, b"updated"),
+            (resume, 0, 0, b"committed"),
+        ] {
+            Box::pin(store.pools[pool].put_object(
+                RUSTFS_META_BUCKET,
+                key,
+                &mut PutObjReader::from_vec(body.to_vec()),
+                &ObjectOptions {
+                    mod_time: Some(now + Duration::milliseconds(offset)),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("seed system record");
+        }
+        let visible = async |key: &str| read_config(store.clone(), key).await.expect("read globally visible config");
+        assert_eq!(visible(iam).await, latest);
+        assert_eq!(visible(metadata).await, b"updated");
+        let layout = DecommissionErasureLayout { data: 1, parity: 0 };
+        set_decommission_capacity_info_overrides_for_test(
+            store.id,
+            vec![vec![
+                DecommissionPoolCapacityInfo::for_test(0, layout, 0, 64 << 20, 64 << 20),
+                DecommissionPoolCapacityInfo::for_test(1, layout, 96 << 20, 96 << 20, 0),
+                DecommissionPoolCapacityInfo::for_test(2, layout, 96 << 20, 96 << 20, 0),
+            ]],
+        );
+        Box::pin(store.save_current_pool_meta_for_decommission_start(&[0], Vec::new()))
+            .await
+            .expect("activate both targets");
+        let run_entry = async |key: &str| {
+            Box::pin(store.decommission_entry_for_test(
+                0,
+                MetaCacheEntry {
+                    name: key.to_owned(),
+                    ..Default::default()
+                },
+                RUSTFS_META_BUCKET.to_owned(),
+                store.pools[0].get_disks_by_key(key),
+            ))
+            .await
+            .expect("record entry outcome")
+        };
+        run_entry(iam).await;
+        assert_eq!(visible(iam).await, latest, "the source must still win");
+        for idx in [1, 2] {
+            let target = leftover_intent_test_target(&store, idx).await;
+            assert_eq!((target.pending_physical_bytes, target.consumed_physical_bytes), (0, 0));
+        }
+        run_entry(metadata).await;
+        assert_eq!(visible(metadata).await, b"updated", "a newer target must win");
+
+        // Stop after a real target publication, then replay the entry through
+        // the normal worker. It must reuse the committed copy and its charge.
+        let generation = store.active_decommission_generation(0).await.expect("generation");
+        let owner = store
+            .decommission_capacity_owner_for_worker(0, generation)
+            .await
+            .expect("owner");
+        let reader = store.pools[0]
+            .get_object_reader(
+                RUSTFS_META_BUCKET,
+                resume,
+                None,
+                HeaderMap::new(),
+                &ObjectOptions {
+                    no_lock: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("read remaining source");
+        let copy = store
+            .clone()
+            .decommission_object(0, RUSTFS_META_BUCKET.to_owned(), reader, None, owner)
+            .await
+            .expect("commit the first copy");
+        assert_eq!(copy, data_movement::DataMovementCopy::Committed);
+        let consumed = async || {
+            leftover_intent_test_target(&store, 1).await.consumed_physical_bytes
+                + leftover_intent_test_target(&store, 2).await.consumed_physical_bytes
+        };
+        let charged = consumed().await;
+        run_entry(resume).await;
+        assert_eq!(consumed().await, charged, "the same commit must not be charged twice");
+        assert_eq!(visible(resume).await, b"committed");
+        for key in [metadata, resume] {
+            let missing = store.pools[0]
+                .get_object_info(RUSTFS_META_BUCKET, key, &ObjectOptions::default())
+                .await
+                .expect_err("the settled copy must leave the source");
+            assert!(is_err_object_not_found(&missing), "{missing:?}");
+        }
+        let meta = store.pool_meta.read().await;
+        let info = meta.pools[0].decommission.as_ref().expect("entry counters");
+        assert_eq!((info.items_decommissioned, info.items_decommission_failed), (2, 1));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn decommission_keeps_set_local_scanner_objects_out_of_target_capacity() {
         use crate::object_api::PutObjReader;
         use tokio::io::AsyncReadExt as _;

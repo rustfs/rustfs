@@ -2094,6 +2094,61 @@ async fn data_movement_target_has_write_quorum(
         .await
 }
 
+fn decommission_system_record_kind(bucket: &str, object: &str) -> Option<&'static str> {
+    if bucket != crate::disk::RUSTFS_META_BUCKET {
+        return None;
+    }
+    if let Some(kind) = crate::bucket::migration::legacy_iam_migration_record_kind(object) {
+        return Some(kind);
+    }
+    let (name, file) = object
+        .strip_prefix(crate::disk::BUCKET_META_PREFIX)?
+        .strip_prefix('/')?
+        .split_once('/')?;
+    (file == crate::bucket::metadata::BUCKET_METADATA_FILE && !crate::store::utils::is_reserved_or_invalid_bucket(name, false))
+        .then_some("bucket metadata")
+}
+
+/// A concurrent legacy import could create the same system record on two
+/// pools with different modification times. A create-only PUT cannot replace
+/// an older, unowned target. Refuse it before recording a capacity intent for
+/// a write that cannot commit. This observation never authorizes source cleanup.
+fn check_decommission_system_record(
+    bucket: &str,
+    source: &ObjectInfo,
+    target: &ObjectInfo,
+    source_pool: usize,
+    target_pool: usize,
+) -> Result<()> {
+    if source_pool == target_pool {
+        return Ok(());
+    }
+    let Some(record) = decommission_system_record_kind(bucket, &source.name) else {
+        return Ok(());
+    };
+
+    // Proof on the source or a partial marker on the target cannot authorize
+    // replacement. Leave genuine target ownership and upload takeover intact.
+    if source.mod_time.zip(target.mod_time).is_some_and(|(src, dst)| src > dst)
+        && [source, target]
+            .into_iter()
+            .all(|info| is_unversioned_data_movement_object(info) && !info.delete_marker)
+        && !is_owned_data_movement_target(target)
+        && !is_data_movement_upload_takeover_target(source, target, data_movement_part_checksum_writer_enabled())
+    {
+        let cause = Error::PreconditionFailed;
+        return Err(data_movement_context_error(
+            format!(
+                "{cause}: {record} conflict between source pool {source_pool} and older target pool {target_pool} \
+                 without migration ownership. Keep both pools attached and collect decommission status and server logs \
+                 for support before retrying. Do not edit system files."
+            ),
+            cause,
+        ));
+    }
+    Ok(())
+}
+
 /// Inspect the exact version before admitting a target write. A retry can
 /// inherit a settled copy from this reservation or from a canceled one.
 pub(crate) async fn reconcile_existing_decommission_copy(
@@ -2107,6 +2162,7 @@ pub(crate) async fn reconcile_existing_decommission_copy(
         return Ok(None);
     };
     if !is_equivalent_data_movement_object_identity(source, &target, true, data_movement_part_checksum_writer_enabled()) {
+        check_decommission_system_record(bucket, source, &target, owner.source_pool_index, target_pool_idx)?;
         return Ok(None);
     }
     if !data_movement_target_has_write_quorum(store, target_pool_idx, bucket, &target).await? {
@@ -2234,10 +2290,18 @@ async fn should_treat_data_movement_overwrite_as_complete(
         return Ok(None);
     };
 
-    // A read-quorum match alone cannot authorize accounting or source deletion.
-    if copy == DataMovementCopy::Committed
-        && !data_movement_target_has_write_quorum(store, target_pool_idx, bucket, &target).await?
-    {
+    // A newer imported configuration is the only remaining authority after
+    // cleanup. Prove it survives on write quorum even when it superseded the
+    // source rather than being copied by this worker.
+    let requires_write_quorum = match copy {
+        DataMovementCopy::Committed => true,
+        DataMovementCopy::Superseded => {
+            !target.delete_marker
+                && !object_info.delete_marker
+                && decommission_system_record_kind(bucket, &object_info.name).is_some()
+        }
+    };
+    if requires_write_quorum && !data_movement_target_has_write_quorum(store, target_pool_idx, bucket, &target).await? {
         return Err(Error::ErasureWriteQuorum);
     }
     if let Some(owner) = capacity.owner {
@@ -3042,6 +3106,71 @@ mod tests {
         assert_eq!(adjudicate().await, Err(Error::ErasureWriteQuorum));
         set.disks.write().await[1] = disks[1].clone();
         assert_eq!(adjudicate().await, Ok(Some(DataMovementCopy::Committed)));
+    }
+
+    #[tokio::test]
+    async fn issue_11024_superseding_system_config_requires_target_write_quorum() {
+        use crate::storage_api_contracts::object::ObjectIO as _;
+
+        let (_dirs, store, _peer) =
+            Box::pin(crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None)).await;
+        let bucket = crate::disk::RUSTFS_META_BUCKET;
+        let pool = &store.pools[1];
+        let now = OffsetDateTime::now_utc();
+        for (key, protected) in [
+            ("config/iam/groups/team/members.json", true),
+            ("buckets/interop/.metadata.bin", true),
+            ("config/unrelated.json", false),
+        ] {
+            let set = pool.get_disks_by_key(key);
+            let disks = set.disk_inventory().await;
+            assert_eq!(disks.len(), 2);
+            Box::pin(pool.put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(b"newer".to_vec()),
+                &ObjectOptions {
+                    mod_time: Some(now),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("publish the newer target");
+            let source = ObjectInfo {
+                bucket: bucket.to_owned(),
+                name: key.to_owned(),
+                mod_time: Some(now - time::Duration::SECOND),
+                ..Default::default()
+            };
+            let adjudicate = || {
+                should_treat_data_movement_overwrite_as_complete(
+                    &store,
+                    (0, 1),
+                    bucket,
+                    &source,
+                    &Error::PreconditionFailed,
+                    true,
+                    DataMovementOverwriteCapacity {
+                        owner: None,
+                        expected_data_bytes: None,
+                    },
+                )
+            };
+            set.disks.write().await[1] = None;
+            assert!(
+                find_data_movement_target_info(&store, 1, bucket, &source)
+                    .await
+                    .expect("read quorum")
+                    .is_some()
+            );
+            if protected {
+                assert_eq!(adjudicate().await, Err(Error::ErasureWriteQuorum), "{key}");
+            } else {
+                assert_eq!(adjudicate().await, Ok(Some(DataMovementCopy::Superseded)), "{key}");
+            }
+            set.disks.write().await[1] = disks[1].clone();
+            assert_eq!(adjudicate().await, Ok(Some(DataMovementCopy::Superseded)), "{key}");
+        }
     }
 
     #[test]
@@ -5531,6 +5660,77 @@ mod tests {
             !resolve_data_movement_overwrite_resume_result_for(&err, Ok(Some(legacy_target)), &legacy_source, 0, 1, true)
                 .expect("an old-node takeover must not discard legacy part checksums")
         );
+    }
+
+    #[test]
+    fn issue_11024_system_record_conflicts_preserve_the_precondition_and_existing_resume_paths() {
+        let bucket = crate::disk::RUSTFS_META_BUCKET;
+        let mut source = ObjectInfo {
+            bucket: bucket.to_owned(),
+            name: "config/iam/format.json".to_owned(),
+            mod_time: Some(OffsetDateTime::now_utc()),
+            ..Default::default()
+        };
+        let mut target = ObjectInfo {
+            mod_time: Some(OffsetDateTime::UNIX_EPOCH),
+            ..source.clone()
+        };
+        for (key, kind) in [
+            ("config/iam/format.json", "IAM format"),
+            ("config/iam/users/person/identity.json", "IAM identity"),
+            ("config/iam/service-accounts/person/identity.json", "IAM identity"),
+            ("config/iam/sts/person/identity.json", "IAM identity"),
+            ("config/iam/groups/team/members.json", "IAM group"),
+            ("config/iam/policies/role/policy.json", "IAM policy"),
+            ("config/iam/policydb/users/person.json", "IAM policy mapping"),
+            ("buckets/interop/.metadata.bin", "bucket metadata"),
+        ] {
+            source.name = key.to_owned();
+            target.name = key.to_owned();
+            let err = check_decommission_system_record(bucket, &source, &target, 0, 2).expect_err("older unowned target");
+            assert!(matches!(data_movement_stage_source(&err), Some(Error::PreconditionFailed)));
+            let message = err.to_string();
+            assert!(message.contains(kind) && message.contains("source pool 0") && message.contains("target pool 2"));
+            assert!(message.contains("Keep both pools attached"));
+            assert!(!message.contains(key) && !message.contains("person"));
+            check_decommission_system_record("ordinary", &source, &target, 0, 1).expect("user key");
+            check_decommission_system_record(bucket, &source, &source, 0, 1).expect("same generation");
+            check_decommission_system_record(bucket, &target, &source, 0, 1).expect("newer target");
+            let mut owned = target.clone();
+            let metadata = Arc::make_mut(&mut owned.user_defined);
+            rustfs_utils::http::insert_str(metadata, SUFFIX_DATA_MOVED, "true".to_owned());
+            rustfs_utils::http::insert_str(metadata, SUFFIX_DATA_MOVED_TAGS, "v1:".to_owned());
+            assert!(is_owned_data_movement_target(&owned));
+            check_decommission_system_record(bucket, &source, &owned, 0, 1).expect("owned replacement");
+            let previous_move = ObjectInfo {
+                mod_time: source.mod_time,
+                ..owned.clone()
+            };
+            check_decommission_system_record(bucket, &previous_move, &target, 0, 1).expect_err("source ownership alone");
+            let mut partial = target.clone();
+            Arc::make_mut(&mut partial.user_defined)
+                .insert(rustfs_utils::http::internal_key_rustfs(SUFFIX_DATA_MOVED), "true".to_owned());
+            check_decommission_system_record(bucket, &source, &partial, 0, 1).expect_err("single marker");
+            let mut takeover = target.clone();
+            rustfs_utils::http::insert_str(
+                Arc::make_mut(&mut takeover.user_defined),
+                SUFFIX_DATA_MOVEMENT_UPLOAD,
+                data_movement_upload_identity(&source),
+            );
+            check_decommission_system_record(bucket, &source, &takeover, 0, 1).expect("matching old-node takeover");
+            takeover.etag = Some("unrelated".to_owned());
+            check_decommission_system_record(bucket, &source, &takeover, 0, 1).expect_err("mismatched takeover");
+        }
+        for key in [
+            "config/iam/format.json.old",
+            "config/iam/groups/team/members.json.old",
+            "config/iam/users/person/other.json",
+            "buckets/interop/nested/.metadata.bin",
+            "buckets//.metadata.bin",
+        ] {
+            source.name = key.to_owned();
+            check_decommission_system_record(bucket, &source, &target, 0, 1).expect("different record");
+        }
     }
 
     #[test]
