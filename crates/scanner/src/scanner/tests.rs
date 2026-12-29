@@ -1113,6 +1113,7 @@ struct MemoryConfigStore {
     #[cfg(feature = "diagnostic-read-version-caller")]
     pending_diagnostic_write: AtomicBool,
     objects: Mutex<HashMap<String, Vec<u8>>>,
+    read_options: Mutex<Vec<(String, bool, bool)>>,
     bucket_list_calls: AtomicUsize,
     revisions: Mutex<HashMap<String, u64>>,
     insert_after_gets: Mutex<HashMap<String, Vec<u8>>>,
@@ -1171,13 +1172,17 @@ impl crate::storage_api::scanner_io::ObjectIO for MemoryConfigStore {
         object: &str,
         _range: Option<crate::storage_api::scanner_io::HTTPRangeSpec>,
         _h: http::HeaderMap,
-        _opts: &ObjectOptions,
+        opts: &ObjectOptions,
     ) -> EcstoreResult<GetObjectReader> {
         #[cfg(feature = "diagnostic-read-version-caller")]
         self.entry_sources
             .lock()
             .await
             .push(crate::storage_api::ecstore_diagnostic::current_read_version_entry_source());
+        self.read_options
+            .lock()
+            .await
+            .push((object.to_string(), opts.no_lock, opts.suppress_read_repair));
         let key = memory_config_key(bucket, object);
         *self.get_counts.lock().await.entry(key.clone()).or_default() += 1;
         let _serial_page_read = if object.contains(".pages/") {

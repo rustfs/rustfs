@@ -760,6 +760,30 @@ async fn dual_recovery_preserves_raw_bytes_and_publishes_only_a_pending_baseline
             );
         }
     }
+    drop(objects);
+    let read_options = store.read_options.lock().await;
+    for path in [DATA_USAGE_RECOVERY_PATH.as_str(), DATA_USAGE_BLOOM_RECOVERY_PATH.as_str()] {
+        let observed: Vec<_> = read_options.iter().filter(|(object, _, _)| object == path).collect();
+        assert!(!observed.is_empty(), "dual recovery must inspect {path}");
+        assert!(
+            observed
+                .iter()
+                .all(|(_, no_lock, suppress_read_repair)| *no_lock && !*suppress_read_repair),
+            "dual recovery must keep read repair enabled for {path}: {observed:?}"
+        );
+    }
+    let evidence_prefix = format!("{}.dual-recovery/", DATA_USAGE_BLOOM_NAME_PATH.as_str());
+    let evidence_reads: Vec<_> = read_options
+        .iter()
+        .filter(|(object, _, _)| object.starts_with(&evidence_prefix))
+        .collect();
+    assert!(!evidence_reads.is_empty(), "dual recovery must inspect its preserved evidence");
+    assert!(
+        evidence_reads
+            .iter()
+            .all(|(_, no_lock, suppress_read_repair)| *no_lock && !*suppress_read_repair),
+        "dual recovery evidence must keep read repair enabled: {evidence_reads:?}"
+    );
 }
 
 #[tokio::test]

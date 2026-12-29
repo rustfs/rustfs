@@ -105,7 +105,11 @@ impl DataUsageCacheRevision {
 }
 
 fn scanner_revision_read_options(path: &str) -> ObjectOptions {
-    if path.contains(".dual-recovery/") {
+    let dual_recovery_prefix = format!("{}.dual-recovery/", DATA_USAGE_BLOOM_NAME_PATH.as_str());
+    if path == DATA_USAGE_RECOVERY_PATH.as_str()
+        || path == DATA_USAGE_BLOOM_RECOVERY_PATH.as_str()
+        || path.starts_with(&dual_recovery_prefix)
+    {
         crate::scanner_internal_control_read_options()
     } else {
         crate::scanner_internal_read_options()
