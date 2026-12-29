@@ -190,7 +190,7 @@ impl Session {
         }
     }
 
-    fn native_id(&self) -> S3Result<&str> {
+    pub(super) fn native_id(&self) -> S3Result<&str> {
         self.installation
             .as_ref()
             .map(|proof| proof.upload_id.as_str())
@@ -243,15 +243,17 @@ impl Session {
         Ok(part)
     }
 
-    pub(super) async fn native_part(
-        &self,
+    pub(super) async fn native_part_for(
         req: &AdminRequest,
+        bucket: &str,
+        object: &str,
+        id: &str,
         envelope: RequestEnvelope,
         part: &Part,
         body: Body,
     ) -> S3Result<String> {
-        let (bucket, key) = self.plan.target()?;
-        let id = self.native_id()?;
+        let bucket = BucketName::new(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
+        let key = ObjectKey::new(object).map_err(|_| invalid())?;
         let input = UploadPartWriteInput {
             target: UploadPartTarget::Gateway {
                 bucket,
@@ -285,18 +287,24 @@ impl Session {
 
     // An interrupted native call may already have committed this exact part.
     // Inspect only the authenticated attempt and never return its native listing.
-    pub(super) async fn confirm_part(&self, store: &Arc<ECStore>, part: &Part) -> S3Result<String> {
-        let id = self.native_id()?;
+    pub(super) async fn confirm_part_for(
+        store: &Arc<ECStore>,
+        bucket: &str,
+        object: &str,
+        incarnation: Uuid,
+        id: &str,
+        part: &Part,
+    ) -> S3Result<String> {
         let opts = StorageObjectOptions {
-            expected_bucket_incarnation_id: Some(self.incarnation),
+            expected_bucket_incarnation_id: Some(incarnation),
             ..Default::default()
         };
         let page = store
-            .list_object_parts(&self.plan.bucket, &self.plan.file.object, id, Some(part.number as usize - 1), 1, &opts)
+            .list_object_parts(bucket, object, id, Some(part.number as usize - 1), 1, &opts)
             .await
             .map_err(|_| unavailable())?;
         let owner = page.recorded_owner.ok_or_else(unavailable)?;
-        if page.upload_id != id || owner.bucket != self.plan.bucket || owner.object != self.plan.file.object {
+        if page.upload_id != id || owner.bucket != bucket || owner.object != object {
             return Err(unavailable());
         }
         let entry = page.parts.into_iter().next().ok_or_else(unavailable)?;
@@ -447,8 +455,14 @@ impl Session {
         // A receipt confirms the write independently of the caller's current
         // read permission. Re-evaluate the exact version for optional fields.
         let mut read = object.request(req, Method::GET, "", HeaderMap::new())?;
+        if let Some(info) = read.req_info_mut() {
+            info.suppress_denial_log = true;
+            info.suppress_denial_audit = true;
+        }
         let server = req.envelope().server_context().ok_or_else(unavailable)?;
-        if authorize_get_object(server, &mut read, &object.bucket, &object.object, object.version_id.as_deref())
+        let null_selector = (object.version_id.as_deref() == Some("null")).then(|| Uuid::nil().to_string());
+        let selector = null_selector.as_deref().or(object.version_id.as_deref());
+        if authorize_get_object(server, &mut read, &object.bucket, &object.object, selector)
             .await
             .is_ok()
         {
@@ -732,6 +746,9 @@ impl Claim {
             self.record_committed(result, true).await?;
         }
         if !self.session()?.settlement_pending() {
+            if !self.session()?.needs_active_marker() {
+                self.remove_active_marker().await;
+            }
             return Ok(());
         }
         if self.session()?.state == State::Completed && !self.settle_effects().await? {

@@ -146,12 +146,14 @@ impl Plan {
     pub(super) async fn delete_request(&self, req: &AdminRequest) -> S3Result<RequestEnvelope> {
         let src = &self.source;
         let mut delete = src.request(req, Method::DELETE, "", HeaderMap::new())?;
+        let null_selector = (src.version_id.as_deref() == Some("null")).then(|| Uuid::nil().to_string());
+        let selector = null_selector.as_deref().or(src.version_id.as_deref());
         authorize_delete_object(
             req.envelope().server_context().ok_or_else(unavailable)?,
             &mut delete,
             &src.bucket,
             &src.object,
-            src.version_id.as_deref(),
+            selector,
         )
         .await?;
         Ok(delete)

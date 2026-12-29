@@ -10,7 +10,7 @@ mod playlist;
 use super::admin_v5::read_json_body;
 use super::bucket_settings_v5::{authenticate_settings_request, present_value};
 use super::groups_v5::batch::owner;
-use super::inspection_v5::{Inspect, read_snapshot, revision};
+use super::inspection_v5::{Inspect, bind_tag_conditions, read_snapshot, revision};
 use super::operation_claims_v5::write_bounded_operation_record;
 use super::pagination_v5::{PageScope, parse_query};
 use super::upload_v5::{canonical_id, request_id_reused};
@@ -37,7 +37,7 @@ pub(super) struct CreateObjectDownloadHandler;
 pub(super) struct ReadObjectDownloadHandler;
 const MEDIA: &str = "/rustfs/admin/media/objectDownloads/";
 const MAX_RECORD: usize = 2 * 1024 * 1024;
-const MAX_AGE: i64 = 3600;
+pub(in crate::admin::handlers) const MAX_AGE: i64 = 3600;
 
 fn unavailable() -> S3Error {
     s3_error!(ServiceUnavailable)
@@ -409,7 +409,9 @@ impl Operation for ReadObjectDownloadHandler {
         .parse()
         .map_err(|_| invalid())?;
         let mut envelope = req.envelope().fork_for_object_operation(Method::GET, uri, headers);
-        let selector = target.version_id.as_deref();
+        let null_selector = (target.version_id.as_deref() == Some("null")).then(|| Uuid::nil().to_string());
+        let selector = null_selector.as_deref().or(target.version_id.as_deref());
+        bind_tag_conditions(&mut envelope, &grant.bucket, &target.object, selector, &snapshot.info)?;
         authorize_get_object(slot, &mut envelope, &grant.bucket, &target.object, selector).await?;
         let bound = bind_stream(&req, id, grant.incarnation, pin, &target);
         let input = GetObjectFields {

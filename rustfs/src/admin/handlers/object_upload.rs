@@ -31,7 +31,7 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use matchit::Params;
 use protocol::{Cancel, Complete, Create, Get, Plan, View, WritePolicy, content_digest, part_number};
 use receipt::{Claim, Key, Session, State};
-pub(super) use receipt::{list_ids, sweep, visible};
+pub(super) use receipt::{list_ids, sweep, sweep_terminal_receipts, visible};
 use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -212,10 +212,8 @@ impl Operation for WriteObjectUploadPartHandler {
         // Reading the stream is intentionally deferred until after authorization
         // against the persisted target, generation and declared part boundaries.
         let body = req.take_body();
-        let result = with_config_object_write_lock(store.clone(), key.lock(), move |guard| async move {
-            key.reauthorize(&mut req, &store).await?;
-            let mut claim = Claim::acquire(store, guard, key).await?;
-            claim.write(&mut req, body, number, digest).await
+        let result = with_config_object_write_lock(store.clone(), key.part_lock(number), move |part_guard| async move {
+            staging::write_part(store, key, part_guard, req, body, number, digest).await
         })
         .await
         .map_err(|_| unavailable())??;

@@ -142,9 +142,7 @@ fn object_deletion_expanded_results_are_not_input_indexed_in_either_order() {
     ] {
         let input = json!({"scope":"BATCH","items":items,"confirm":true,"allVersions":false});
         let Some(Selection::Batch(plan)) = parsed(input) else { panic!("expected batch") };
-        assert!(
-            matches!(plan.iter().find_map(BatchTarget::listing), Some(Grant::Listing {prefix, versions:false}) if prefix == "dir/")
-        );
+        assert!(matches!(batch_listing_grant(&plan), Some(Grant::Listing {prefix, versions:false}) if prefix == "dir/"));
     }
 }
 
@@ -207,4 +205,118 @@ fn object_deletion_force_requires_both_confirmations_and_a_non_root_prefix() {
         request[field] = value;
         assert!(parsed(request).is_none());
     }
+}
+
+#[test]
+fn object_deletion_batch_multi_prefix_grant_authorizes_every_prefix() {
+    use crate::admin::operation::test_support::TestRequest;
+    use crate::admin::runtime_sources::{AppContext, ServerContextSlot, publish_test_app_context};
+    use rustfs_iam::store::{
+        Store as _, UserType,
+        object::{IAM_CONFIG_PREFIX, ObjectStore},
+    };
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+    use rustfs_policy::policy::Policy;
+
+    let input = json!({
+        "scope": "BATCH",
+        "items": [{"prefix": "alpha/"}, {"object": "exact-key"}, {"prefix": "beta/"}],
+        "confirm": true,
+        "allVersions": false
+    });
+    let Some(Selection::Batch(plan)) = parsed(input) else { panic!("expected multi-prefix batch") };
+    let grant = batch_listing_grant(&plan).expect("multi-prefix listing grant");
+    let roundtrip: Grant = serde_json::from_slice(&serde_json::to_vec(&grant).unwrap()).unwrap();
+    assert!(matches!(
+        &roundtrip,
+        Grant::Listings(scopes)
+            if scopes == &[
+                ListingScope { prefix: "alpha/".to_owned(), versions: false },
+                ListingScope { prefix: "beta/".to_owned(), versions: false },
+            ]
+    ));
+
+    crate::app::gating_test_env::run_isolated_root_test("object-deletion-multi-prefix-grant", || async move {
+        let dir = tempfile::tempdir().unwrap();
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(dir.path())
+            .init_bucket_metadata(true)
+            .build()
+            .await;
+        crate::admin::storage_api::runtime::bootstrap_ctx().set_endpoints(env.endpoint_pools.clone());
+        env.make_bucket("deletion-test", false).await;
+        ObjectStore::new(env.ecstore.clone())
+            .save_iam_config(json!({"version":1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .unwrap();
+        let iam = rustfs_iam::build_iam_sys(env.ecstore.clone()).await.unwrap();
+        let user = "multi-prefix-deleter";
+        let secret = Uuid::new_v4().to_string();
+        let set_prefixes = |prefixes: &[&str]| {
+            let iam = iam.clone();
+            let prefixes = prefixes.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+            async move {
+                let policy = json!({
+                    "Version": "2012-10-17",
+                    "Statement": [{
+                        "Effect": "Allow",
+                        "Action": ["s3:ListBucket"],
+                        "Resource": ["arn:aws:s3:::deletion-test"],
+                        "Condition": {"StringLike": {"s3:prefix": prefixes}}
+                    }]
+                });
+                iam.set_policy(user, Policy::parse_config(&serde_json::to_vec(&policy).unwrap()).unwrap())
+                    .await
+                    .unwrap();
+            }
+        };
+        set_prefixes(&["alpha/*", "beta/*"]).await;
+        iam.create_user(
+            user,
+            &AddOrUpdateUserReq {
+                secret_key: secret.clone(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+        iam.policy_db_set(user, UserType::Reg, false, user).await.unwrap();
+        let app = Arc::new(AppContext::with_default_interfaces(
+            env.ecstore.clone(),
+            iam.clone(),
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
+        ));
+        assert!(app.publish_action_credentials(rustfs_credentials::Credentials {
+            access_key: "test-deletion-root".to_owned(),
+            secret_key: Uuid::new_v4().to_string(),
+            status: "on".to_owned(),
+            ..Default::default()
+        }));
+        publish_test_app_context(app.clone());
+        let slot = ServerContextSlot::new();
+        assert!(slot.install(app));
+
+        let build_req = || {
+            TestRequest::new(http::Method::GET, "/rustfs/admin/v5/operations/test")
+                .extension(slot.clone())
+                .credentials(user, &secret, None)
+                .console_enabled(true)
+                .build()
+        };
+
+        let mut req = build_req();
+        authenticate_settings_request(&mut req).await.unwrap();
+        let admitted = Selection::Batch(plan).grant(&req, "deletion-test").await.unwrap();
+        admitted.authorize(&req, "deletion-test").await.unwrap();
+
+        // Revoking list access on the second prefix must fail Grant::authorize.
+        set_prefixes(&["alpha/*"]).await;
+        let mut req = build_req();
+        authenticate_settings_request(&mut req).await.unwrap();
+        assert_eq!(
+            admitted.authorize(&req, "deletion-test").await.unwrap_err().code(),
+            &S3ErrorCode::AccessDenied
+        );
+    });
 }

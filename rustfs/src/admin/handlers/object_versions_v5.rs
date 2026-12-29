@@ -173,14 +173,17 @@ async fn version_actions(
         object: item.name.clone(),
         version_id: Some(version.clone()),
     };
+    let null = (version == "null").then(|| Uuid::nil().to_string());
+    let selector = null.as_deref().or(Some(version.as_str()));
     let mut actions = Vec::new();
     let mut delete = source.request(req, Method::DELETE, "", HeaderMap::new())?;
     if let Some(info) = delete.req_info_mut() {
         info.suppress_denial_log = true;
         info.suppress_denial_audit = true;
     }
+    bind_tag_conditions(&mut delete, bucket, &item.name, selector, item)?;
     let server = req.envelope().server_context().ok_or_else(|| s3_error!(ServiceUnavailable))?;
-    if authorize_delete_object(server, &mut delete, bucket, &item.name, Some(&version))
+    if authorize_delete_object(server, &mut delete, bucket, &item.name, selector)
         .await
         .is_ok()
     {
@@ -194,8 +197,6 @@ async fn version_actions(
         info.suppress_denial_log = true;
         info.suppress_denial_audit = true;
     }
-    let null = (version == "null").then(|| Uuid::nil().to_string());
-    let selector = null.as_deref().or(Some(version.as_str()));
     bind_tag_conditions(&mut read, bucket, &item.name, selector, item)?;
     if authorize_object_request(&mut read, bucket, &item.name, selector, versioned_read_action(Some(&version)))
         .await
@@ -211,7 +212,7 @@ async fn version_actions(
     {
         return Ok(actions);
     }
-    actions.push("DOWNLOAD");
+    actions.extend(["DOWNLOAD", "PREVIEW"]);
     if can_restore && !item.is_latest {
         let target = ObjectRef {
             version_id: None,

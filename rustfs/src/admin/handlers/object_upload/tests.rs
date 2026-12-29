@@ -576,3 +576,392 @@ fn object_upload_authorizes_the_original_key_and_abort_independently() {
         assert_eq!(result, response(routes.call(minimal(Method::DELETE, &query)).await).await);
     });
 }
+
+#[test]
+fn object_upload_null_version_receipt_projection_under_existing_object_tag_policy() {
+    use crate::admin::handlers::object_api::Routes;
+    use crate::admin::operation::test_support::TestRequest;
+    use crate::admin::runtime_sources::{AppContext, ServerContextSlot, publish_test_app_context};
+    use crate::admin::storage_api::metadata::BUCKET_VERSIONING_CONFIG;
+    use rustfs_iam::store::{
+        Store as _, UserType,
+        object::{IAM_CONFIG_PREFIX, ObjectStore},
+    };
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+    use rustfs_policy::policy::Policy;
+
+    crate::app::gating_test_env::run_isolated_root_test("object-upload-null-version-tag", || async {
+        let dir = tempfile::tempdir().unwrap();
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(dir.path())
+            .init_bucket_metadata(true)
+            .build()
+            .await;
+        crate::admin::storage_api::runtime::bootstrap_ctx().set_endpoints(env.endpoint_pools.clone());
+        env.make_bucket("photos", true).await;
+        env.ecstore
+            .update_bucket_metadata_config(
+                "photos",
+                BUCKET_VERSIONING_CONFIG,
+                b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>".to_vec(),
+            )
+            .await
+            .unwrap();
+        ObjectStore::new(env.ecstore.clone())
+            .save_iam_config(json!({"version":1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .unwrap();
+        let iam = rustfs_iam::build_iam_sys(env.ecstore.clone()).await.unwrap();
+        let principal = "null-version-uploader";
+        let secret = Uuid::new_v4().to_string();
+        let policy = json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:PutObject", "s3:PutObjectTagging"],
+                    "Resource": ["arn:aws:s3:::photos/suspended/*"]
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:GetObjectVersion"],
+                    "Resource": ["arn:aws:s3:::photos/suspended/*"],
+                    "Condition": {
+                        "StringEquals": {
+                            "s3:versionid": "null",
+                            "s3:ExistingObjectTag/security": "public"
+                        }
+                    }
+                }
+            ]
+        });
+        iam.set_policy(principal, Policy::parse_config(&serde_json::to_vec(&policy).unwrap()).unwrap())
+            .await
+            .unwrap();
+        iam.create_user(
+            principal,
+            &AddOrUpdateUserReq {
+                secret_key: secret.clone(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+        iam.policy_db_set(principal, UserType::Reg, false, principal).await.unwrap();
+        let app = Arc::new(AppContext::with_default_interfaces(
+            env.ecstore.clone(),
+            iam.clone(),
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
+        ));
+        assert!(app.publish_action_credentials(rustfs_credentials::Credentials {
+            access_key: "test-upload-null-root".to_owned(),
+            secret_key: Uuid::new_v4().to_string(),
+            status: "on".to_owned(),
+            ..Default::default()
+        }));
+        publish_test_app_context(app.clone());
+        let slot = ServerContextSlot::new();
+        assert!(slot.install(app));
+        let routes = Routes::from_contract().unwrap();
+        let request = |method: Method, path: &str| {
+            TestRequest::new(method, format!("/rustfs/admin/{path}"))
+                .extension(slot.clone())
+                .credentials(principal, &secret, None)
+                .console_enabled(true)
+                .header("host", "console.test")
+                .header("x-rustfs-admin-contract", "distributed-v2")
+        };
+        let post = |path: &str, data: &Value| {
+            request(Method::POST, path)
+                .header("content-type", "application/json")
+                .body(data.to_string())
+                .build()
+        };
+
+        for (tag, expect_full) in [("public", true), ("private", false)] {
+            let mut create = input(3);
+            create["file"]["object"] = json!(format!("suspended/{tag}"));
+            create["file"]["tags"] = json!([{"key": "security", "value": tag}]);
+            let row = response(routes.call(post("buckets/photos/objectUploads", &create)).await).await;
+            let name = row["name"].as_str().unwrap();
+            let bytes = bytes::Bytes::from_static(b"abc");
+            let digest = format!("sha-256=:{}:", base64_simd::STANDARD.encode_to_string(Sha256::digest(&bytes)));
+            response(
+                routes
+                    .call(
+                        request(Method::PUT, &format!("media/{name}/parts/1"))
+                            .header("content-type", "application/octet-stream")
+                            .header("content-digest", &digest)
+                            .body(bytes)
+                            .build(),
+                    )
+                    .await,
+            )
+            .await;
+            let complete = json!({"etag": row["etag"], "requestId": Uuid::new_v4()});
+            let result = response(routes.call(post(&format!("{name}:complete"), &complete)).await).await;
+            if expect_full {
+                assert_eq!(result["versionId"], "null", "expected null versionId projection: {result}");
+                assert!(result["contentEtag"].is_string());
+                assert!(result["lastModified"].is_string());
+            } else {
+                assert!(result.get("versionId").is_none(), "denied tag must omit versionId: {result}");
+                assert!(result.get("contentEtag").is_none());
+                assert!(result.get("lastModified").is_none());
+            }
+        }
+    });
+}
+
+#[test]
+fn object_upload_allows_concurrent_distinct_parts_nonblocking_get_delete_and_complete_without_sha256() {
+    use crate::admin::handlers::object_api::Routes;
+    use crate::admin::operation::test_support::TestRequest;
+    use crate::admin::runtime_sources::{AppContext, ServerContextSlot, publish_test_app_context};
+    use crate::storage::storage_api::{RUSTFS_META_BUCKET, contract::list::ListOperations as _};
+    use rustfs_iam::store::{
+        Store as _, UserType,
+        object::{IAM_CONFIG_PREFIX, ObjectStore},
+    };
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+    use rustfs_policy::policy::Policy;
+    use tokio::sync::Notify;
+
+    crate::app::gating_test_env::run_isolated_root_test("object-upload-concurrency", || async {
+        let dir = tempfile::tempdir().unwrap();
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(dir.path())
+            .init_bucket_metadata(true)
+            .build()
+            .await;
+        crate::admin::storage_api::runtime::bootstrap_ctx().set_endpoints(env.endpoint_pools.clone());
+        env.make_bucket("photos", true).await;
+        ObjectStore::new(env.ecstore.clone())
+            .save_iam_config(json!({"version":1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .unwrap();
+        let iam = rustfs_iam::build_iam_sys(env.ecstore.clone()).await.unwrap();
+        let principal = "concurrent-uploader";
+        let secret = Uuid::new_v4().to_string();
+        let policy = json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Action": ["s3:PutObject", "s3:AbortMultipartUpload", "s3:GetObject", "s3:GetObjectVersion"],
+                "Resource": ["arn:aws:s3:::photos/concurrent/*"]
+            }]
+        });
+        iam.set_policy(principal, Policy::parse_config(&serde_json::to_vec(&policy).unwrap()).unwrap())
+            .await
+            .unwrap();
+        iam.create_user(
+            principal,
+            &AddOrUpdateUserReq {
+                secret_key: secret.clone(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+        iam.policy_db_set(principal, UserType::Reg, false, principal).await.unwrap();
+        let app = Arc::new(AppContext::with_default_interfaces(
+            env.ecstore.clone(),
+            iam.clone(),
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
+        ));
+        assert!(app.publish_action_credentials(rustfs_credentials::Credentials {
+            access_key: "test-concurrent-root".to_owned(),
+            secret_key: Uuid::new_v4().to_string(),
+            status: "on".to_owned(),
+            ..Default::default()
+        }));
+        publish_test_app_context(app.clone());
+        let slot = ServerContextSlot::new();
+        assert!(slot.install(app));
+        let routes = Arc::new(Routes::from_contract().unwrap());
+        let request = |method: Method, path: &str| {
+            TestRequest::new(method, format!("/rustfs/admin/{path}"))
+                .extension(slot.clone())
+                .credentials(principal, &secret, None)
+                .console_enabled(true)
+                .header("host", "console.test")
+                .header("x-rustfs-admin-contract", "distributed-v2")
+        };
+        let post = |path: &str, data: &Value| {
+            request(Method::POST, path)
+                .header("content-type", "application/json")
+                .body(data.to_string())
+                .build()
+        };
+
+        // 1. Concurrent distinct parts + non-blocking GET while part 1 is streaming.
+        let part_size: u64 = 5 * 1024 * 1024;
+        let mut create = input(part_size + 16);
+        create["file"]["object"] = json!("concurrent/two-parts");
+        create["file"]["partSizeBytes"] = json!(part_size.to_string());
+        let row = response(routes.call(post("buckets/photos/objectUploads", &create)).await).await;
+        let name = row["name"].as_str().unwrap().to_owned();
+
+        let p1_bytes = bytes::Bytes::from(vec![1u8; part_size as usize]);
+        let p1_digest = format!("sha-256=:{}:", base64_simd::STANDARD.encode_to_string(Sha256::digest(&p1_bytes)));
+        let p1_started = Arc::new(Notify::new());
+        let p1_release = Arc::new(Notify::new());
+        let p1_stream = {
+            let started = p1_started.clone();
+            let release = p1_release.clone();
+            let head = p1_bytes.slice(0..1024);
+            let tail = p1_bytes.slice(1024..);
+            futures_util::stream::unfold(0u8, move |step| {
+                let started = started.clone();
+                let release = release.clone();
+                let head = head.clone();
+                let tail = tail.clone();
+                async move {
+                    match step {
+                        0 => Some((Ok::<bytes::Bytes, std::io::Error>(head), 1)),
+                        1 => {
+                            started.notify_one();
+                            release.notified().await;
+                            Some((Ok(tail), 2))
+                        }
+                        _ => None,
+                    }
+                }
+            })
+        };
+        let p1_req = request(Method::PUT, &format!("media/{name}/parts/1"))
+            .header("content-type", "application/octet-stream")
+            .header("content-digest", &p1_digest)
+            .body(rustfs_s3_types::Body::from_stream(p1_stream))
+            .build();
+        let p1_task = {
+            let routes = routes.clone();
+            tokio::spawn(async move { routes.call(p1_req).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), p1_started.notified())
+            .await
+            .expect("part 1 should enter streaming receive");
+
+        // While part 1 is mid-stream, part 2 and GET must complete immediately without blocking on key.lock().
+        let p2_bytes = bytes::Bytes::from(vec![2u8; 16]);
+        let p2_digest = format!("sha-256=:{}:", base64_simd::STANDARD.encode_to_string(Sha256::digest(&p2_bytes)));
+        let p2_req = request(Method::PUT, &format!("media/{name}/parts/2"))
+            .header("content-type", "application/octet-stream")
+            .header("content-digest", &p2_digest)
+            .body(p2_bytes)
+            .build();
+        let p2_resp = tokio::time::timeout(std::time::Duration::from_secs(10), routes.call(p2_req))
+            .await
+            .expect("part 2 must not block behind in-flight part 1");
+        assert_eq!(response(p2_resp).await["partNumber"], 2);
+
+        let get_resp = tokio::time::timeout(std::time::Duration::from_secs(10), routes.call(request(Method::GET, &name).build()))
+            .await
+            .expect("GET must not block behind in-flight part 1");
+        assert_eq!(response(get_resp).await["receivedBytes"], "16");
+
+        // Release part 1 and confirm it completes cleanly.
+        p1_release.notify_one();
+        let p1_resp = tokio::time::timeout(std::time::Duration::from_secs(15), p1_task)
+            .await
+            .expect("part 1 task timeout")
+            .expect("part 1 join");
+        assert_eq!(response(p1_resp).await["partNumber"], 1);
+
+        // 2. Delete all staged chunks before Complete without sha256 to prove verify_manifest short-circuits.
+        let stage_prefix = format!("admin-v5/object-upload-data/{}/", env.ecstore.id);
+        let staged = env
+            .ecstore
+            .clone()
+            .list_objects_v2(RUSTFS_META_BUCKET, &stage_prefix, None, None, 100, false, None, false)
+            .await
+            .unwrap();
+        assert!(!staged.objects.is_empty(), "expected staged chunks before deletion");
+        for obj in staged.objects {
+            com::delete_config(env.ecstore.clone(), &obj.name).await.unwrap();
+        }
+        let complete = json!({"etag": row["etag"], "requestId": Uuid::new_v4()});
+        let finished = response(routes.call(post(&format!("{name}:complete"), &complete)).await).await;
+        assert_eq!(finished["object"], "concurrent/two-parts");
+        assert_eq!(finished["sizeBytes"], (part_size + 16).to_string());
+
+        // 3. Concurrent DELETE while a part is streaming must complete immediately and abort the in-flight part.
+        let mut cancel_create = input(part_size + 16);
+        cancel_create["file"]["object"] = json!("concurrent/cancelled-mid-part");
+        cancel_create["file"]["partSizeBytes"] = json!(part_size.to_string());
+        let cancel_row = response(routes.call(post("buckets/photos/objectUploads", &cancel_create)).await).await;
+        let cancel_name = cancel_row["name"].as_str().unwrap().to_owned();
+        let c_started = Arc::new(Notify::new());
+        let c_release = Arc::new(Notify::new());
+        let c_stream = {
+            let started = c_started.clone();
+            let release = c_release.clone();
+            let head = p1_bytes.slice(0..1024);
+            let tail = p1_bytes.slice(1024..);
+            futures_util::stream::unfold(0u8, move |step| {
+                let started = started.clone();
+                let release = release.clone();
+                let head = head.clone();
+                let tail = tail.clone();
+                async move {
+                    match step {
+                        0 => Some((Ok::<bytes::Bytes, std::io::Error>(head), 1)),
+                        1 => {
+                            started.notify_one();
+                            release.notified().await;
+                            Some((Ok(tail), 2))
+                        }
+                        _ => None,
+                    }
+                }
+            })
+        };
+        let c_req = request(Method::PUT, &format!("media/{cancel_name}/parts/1"))
+            .header("content-type", "application/octet-stream")
+            .header("content-digest", &p1_digest)
+            .body(rustfs_s3_types::Body::from_stream(c_stream))
+            .build();
+        let c_task = {
+            let routes = routes.clone();
+            tokio::spawn(async move { routes.call(c_req).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), c_started.notified())
+            .await
+            .expect("cancel test part 1 should enter receive");
+
+        let del_query = format!(
+            "{cancel_name}?etag={}&requestId={}",
+            urlencoding::encode(cancel_row["etag"].as_str().unwrap()),
+            Uuid::new_v4()
+        );
+        let del_resp = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            routes.call(request(Method::DELETE, &del_query).build()),
+        )
+        .await
+        .expect("DELETE must not block behind in-flight part");
+        assert_eq!(response(del_resp).await["state"], "ABORTED");
+
+        c_release.notify_one();
+        let c_err = tokio::time::timeout(std::time::Duration::from_secs(10), c_task)
+            .await
+            .expect("in-flight cancelled part should finish")
+            .expect("join")
+            .unwrap_err();
+        assert_eq!(c_err.status_code(), Some(StatusCode::CONFLICT));
+        // Orphan staged chunks written after cancel must be cleaned up.
+        let remaining = env
+            .ecstore
+            .clone()
+            .list_objects_v2(RUSTFS_META_BUCKET, &stage_prefix, None, None, 100, false, None, false)
+            .await
+            .unwrap();
+        assert!(
+            remaining.objects.is_empty(),
+            "orphan chunks left behind after concurrent cancel: {:?}",
+            remaining.objects.iter().map(|o| &o.name).collect::<Vec<_>>()
+        );
+    });
+}

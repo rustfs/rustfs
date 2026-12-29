@@ -442,3 +442,48 @@ async fn artifact_cleanup_retires_expired_media_artifacts_and_preserves_idempote
     assert!(!active.retired);
     assert!(active.require_active().is_ok());
 }
+
+#[tokio::test]
+async fn media_grant_cleanup_deletes_only_expired_grants_and_child_resources() {
+    let (_dirs, store) = isolated_store_over_temp_disks().await;
+    let owner = faster_hex::hex_string(&[0x33u8; 32]);
+    let now = OffsetDateTime::now_utc();
+    let expired_time = now - time::Duration::seconds(crate::admin::handlers::object_download::MAX_AGE + 2 * 3600 + 60);
+    let active_time = now - time::Duration::seconds(300);
+    let expired_id = Uuid::new_v4();
+    let active_id = Uuid::new_v4();
+    let child_digest = faster_hex::hex_string(&[0x44u8; 32]);
+
+    let expired_root = format!("admin/media/object-download/{}/{owner}/{expired_id}.json", store.id);
+    let expired_child = format!("{expired_root}.resources/{child_digest}.json");
+    let active_root = format!("admin/media/object-download/{}/{owner}/{active_id}.json", store.id);
+    let unrelated = format!("admin/media/object-download/{}/{owner}/not-a-grant.txt", store.id);
+
+    for (path, mod_time) in [
+        (&expired_root, expired_time),
+        (&expired_child, expired_time),
+        (&active_root, active_time),
+        (&unrelated, expired_time),
+    ] {
+        let opts = StorageObjectOptions {
+            mod_time: Some(mod_time),
+            ..Default::default()
+        };
+        com::save_config_with_opts_quiet(store.clone(), path, b"\"sealed\"".to_vec(), &opts)
+            .await
+            .unwrap();
+    }
+
+    assert!(cleanup::sweep_media_grants(store.clone(), None, now).await.unwrap().is_none());
+
+    assert!(matches!(
+        com::read_config(store.clone(), &expired_root).await,
+        Err(StorageError::ConfigNotFound)
+    ));
+    assert!(matches!(
+        com::read_config(store.clone(), &expired_child).await,
+        Err(StorageError::ConfigNotFound)
+    ));
+    assert_eq!(com::read_config(store.clone(), &active_root).await.unwrap(), b"\"sealed\"");
+    assert_eq!(com::read_config(store.clone(), &unrelated).await.unwrap(), b"\"sealed\"");
+}

@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 // single-node protocol uses process-local worker absence as a verdict.
 static ACTIVE: LazyLock<Mutex<HashMap<Uuid, CancellationToken>>> = LazyLock::new(Mutex::default);
 const MAX_PAGE_BYTES: usize = 512 * 1024;
-const MAX_RECEIPT_BYTES: usize = 16 * 1024;
+const MAX_RECEIPT_BYTES: usize = 2 * 1024 * 1024;
 
 pub(super) struct Worker(Uuid, CancellationToken);
 
@@ -175,6 +175,7 @@ impl Key {
             || receipt.worker.is_nil()
             || receipt.completed() > receipt.total
             || receipt.finished.is_some() != receipt.state.terminal()
+            || matches!(&receipt.grant, Grant::Listings(scopes) if scopes.is_empty())
         {
             return Err(unavailable());
         }

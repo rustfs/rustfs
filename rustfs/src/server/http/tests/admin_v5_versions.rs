@@ -191,3 +191,112 @@ fn admin_v5_versions_preserves_null_and_rejects_malformed_or_disabled_search() {
         );
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_versions_includes_preview_and_authorizes_null_version_with_existing_object_tag() {
+    use crate::app::storage_api::bucket::metadata::BUCKET_VERSIONING_CONFIG;
+    use crate::server::gateway_handlers::test_support::signed_body_request_with_headers;
+    use rustfs_utils::http::headers::AMZ_OBJECT_TAGGING;
+
+    crate::app::gating_test_env::run_isolated_root_test("admin-v5-versions-preview-null-tag", || async {
+        const ALLOWED: &str = "null-versions/allowed";
+        const DENIED: &str = "null-versions/denied";
+        const MGMT_PATH: &str = "/rustfs/admin/buckets/admin-v5-versions/objectVersions:search";
+
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+        let opts = |versioned, security: &str| StorageObjectOptions {
+            versioned,
+            user_defined: [(AMZ_OBJECT_TAGGING.to_owned(), format!("security={security}"))].into(),
+            ..Default::default()
+        };
+        for (key, tag) in [(ALLOWED, "public"), (DENIED, "private")] {
+            env.ecstore
+                .put_object(BUCKET, key, &mut StoragePutObjReader::from_vec(b"old".to_vec()), &opts(false, tag))
+                .await
+                .unwrap();
+        }
+        env.ecstore
+            .update_bucket_metadata_config(
+                BUCKET,
+                BUCKET_VERSIONING_CONFIG,
+                b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+            )
+            .await
+            .unwrap();
+        for (key, tag) in [(ALLOWED, "private"), (DENIED, "public")] {
+            env.ecstore
+                .put_object(BUCKET, key, &mut StoragePutObjReader::from_vec(b"latest".to_vec()), &opts(true, tag))
+                .await
+                .unwrap();
+        }
+        let policy = json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:ListBucketVersions"],
+                    "Resource": format!("arn:aws:s3:::{BUCKET}")
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:GetObjectVersion", "s3:DeleteObjectVersion"],
+                    "Resource": format!("arn:aws:s3:::{BUCKET}/null-versions/*"),
+                    "Condition": {
+                        "StringEquals": {
+                            "s3:versionid": "null",
+                            "s3:ExistingObjectTag/security": "public"
+                        }
+                    }
+                }
+            ]
+        });
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        iam.set_policy(READER, Policy::parse_config(&serde_json::to_vec(&policy).unwrap()).unwrap())
+            .await
+            .unwrap();
+        iam.policy_db_set(READER, UserType::Reg, false, READER).await.unwrap();
+
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let search = |object: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-rustfs-admin-contract", "distributed-v2".parse().unwrap());
+            headers.insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
+            let body = serde_json::to_vec(&json!({"object": object, "includeActions": true})).unwrap();
+            answer(
+                edge.clone(),
+                signed_body_request_with_headers(Method::POST, MGMT_PATH, "", READER, USER_SECRET, Bytes::from(body), headers),
+            )
+        };
+
+        let allowed = v5_json(search(ALLOWED).await, StatusCode::OK);
+        let null_row = allowed["objectVersions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["versionId"] == "null")
+            .expect("null version row");
+        let actions: Vec<&str> = null_row["allowedActions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(actions.contains(&"DOWNLOAD"), "expected DOWNLOAD in {actions:?}");
+        assert!(actions.contains(&"PREVIEW"), "expected PREVIEW in {actions:?}");
+        assert!(actions.contains(&"DELETE_VERSION"), "expected DELETE_VERSION in {actions:?}");
+
+        let denied = v5_json(search(DENIED).await, StatusCode::OK);
+        let denied_null = denied["objectVersions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["versionId"] == "null")
+            .expect("denied null version row");
+        assert_eq!(denied_null["allowedActions"], json!([]));
+    });
+}

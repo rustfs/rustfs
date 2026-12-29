@@ -129,3 +129,86 @@ fn admin_object_media_rechecks_current_read_and_exact_session_on_resume() {
         v5_json(post(create).await, StatusCode::FORBIDDEN);
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn admin_object_download_authorizes_null_version_under_existing_object_tag_policy() {
+    use crate::app::storage_api::bucket::metadata::BUCKET_VERSIONING_CONFIG;
+    use rustfs_utils::http::headers::AMZ_OBJECT_TAGGING;
+
+    crate::app::gating_test_env::run_isolated_root_test("admin-object-media-null-tag", || async {
+        const ALLOWED: &str = "null-media/allowed";
+        const DENIED: &str = "null-media/denied";
+
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+        let opts = |versioned, security: &str| StorageObjectOptions {
+            versioned,
+            user_defined: [(AMZ_OBJECT_TAGGING.to_owned(), format!("security={security}"))].into(),
+            ..Default::default()
+        };
+        for (key, tag) in [(ALLOWED, "public"), (DENIED, "private")] {
+            env.ecstore
+                .put_object(BUCKET, key, &mut StoragePutObjReader::from_vec(b"null-body".to_vec()), &opts(false, tag))
+                .await
+                .unwrap();
+        }
+        env.ecstore
+            .update_bucket_metadata_config(
+                BUCKET,
+                BUCKET_VERSIONING_CONFIG,
+                b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+            )
+            .await
+            .unwrap();
+        // Invert tags on the latest version so consulting the wrong version flips both decisions.
+        for (key, tag) in [(ALLOWED, "private"), (DENIED, "public")] {
+            env.ecstore
+                .put_object(BUCKET, key, &mut StoragePutObjReader::from_vec(b"latest".to_vec()), &opts(true, tag))
+                .await
+                .unwrap();
+        }
+        let policy = json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Action": "s3:GetObjectVersion",
+                "Resource": format!("arn:aws:s3:::{BUCKET}/null-media/*"),
+                "Condition": {
+                    "StringEquals": {
+                        "s3:versionid": "null",
+                        "s3:ExistingObjectTag/security": "public"
+                    }
+                }
+            }]
+        });
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        iam.set_policy(CURRENT, Policy::parse_config(&serde_json::to_vec(&policy).unwrap()).unwrap())
+            .await
+            .unwrap();
+        iam.policy_db_set(CURRENT, UserType::Reg, false, CURRENT).await.unwrap();
+
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let create = |object: &str| {
+            let body = json!({
+                "object": object,
+                "versionId": "null",
+                "intent": "DOWNLOAD",
+                "requestId": uuid::Uuid::new_v4().to_string()
+            });
+            answer(edge.clone(), object_json(CREATE, CURRENT, &body))
+        };
+
+        let ticket = v5_json(create(ALLOWED).await, StatusCode::OK);
+        let uri = ticket["uri"].as_str().unwrap();
+        let req = signed_request_with_headers(Signed::Header, Method::GET, uri, "", CURRENT, USER_SECRET, contract_headers());
+        let (code, _, body) = answer(edge.clone(), req).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body, "null-body");
+
+        v5_json(create(DENIED).await, StatusCode::FORBIDDEN);
+    });
+}

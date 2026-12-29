@@ -20295,7 +20295,10 @@ impl DiskAPI for LocalDisk {
             Ok(())
         };
         #[cfg(any(unix, windows))]
-        let file_path = self.io_get_object_path(volume, path)?;
+        let (volume_dir, file_path) = self.io_get_bucket_and_object_path(volume, path)?;
+        #[cfg(any(unix, windows))]
+        let ensure_parent =
+            volume == RUSTFS_META_BUCKET && path.starts_with(admin_publication::CONTROL_PREFIX) && replacement.is_some();
         #[cfg(any(unix, windows))]
         let sync_metadata = effective_durability(volume).syncs_recovery_protocol_state();
 
@@ -20304,6 +20307,7 @@ impl DiskAPI for LocalDisk {
             use std::io::Write as _;
 
             let path = path.to_string();
+            let publication_root = self.publication_root.clone();
             os::record_native_publication(&file_path);
             #[cfg(target_os = "linux")]
             let mount_lease = self.mount_lease.clone();
@@ -20314,12 +20318,20 @@ impl DiskAPI for LocalDisk {
                 commit_allowed()?;
                 #[cfg(test)]
                 run_owned_file_before_open(&file_path);
+                let parent = file_path
+                    .parent()
+                    .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "conditional file has no parent"))?;
+                let created_dirs = if ensure_parent {
+                    Some(
+                        os::mkdir_all_below_existing_base_std(parent, &volume_dir, &publication_root)
+                            .map_err(DiskError::conditional_file_not_committed)?,
+                    )
+                } else {
+                    None
+                };
                 // A persistent directory lock bounds metadata growth. Removing
                 // per-target lock files can split flock ownership across inodes.
-                let lock_path = file_path
-                    .parent()
-                    .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "conditional file has no parent"))?
-                    .join(".rustfs-cas.lock");
+                let lock_path = parent.join(".rustfs-cas.lock");
                 let lock = std::fs::OpenOptions::new()
                     .create(true)
                     .truncate(false)
@@ -20404,9 +20416,15 @@ impl DiskAPI for LocalDisk {
                                 let _ = std::fs::remove_file(&temporary);
                                 return Err(err);
                             }
-                            if sync_metadata && let Err(err) = os::fsync_dir_std(parent) {
-                                rollback_after_fsync_failure(parent)?;
-                                return Err(err);
+                            if sync_metadata {
+                                let sync_result = match &created_dirs {
+                                    Some(dirs) => os::fsync_directory_guard_std(dirs, parent, &volume_dir),
+                                    None => os::fsync_dir_std(parent),
+                                };
+                                if let Err(err) = sync_result {
+                                    rollback_after_fsync_failure(parent)?;
+                                    return Err(err);
+                                }
                             }
                         }
                         None => {
@@ -20434,6 +20452,13 @@ impl DiskAPI for LocalDisk {
             move |_: &dyn Fn() -> bool| {
                 #[cfg(test)]
                 run_owned_file_before_open(&file_path);
+                if ensure_parent {
+                    let parent = file_path
+                        .parent()
+                        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "conditional file has no parent"))?;
+                    let _ = os::mkdir_all_below_existing_base_std(parent, &volume_dir, &publication_root)
+                        .map_err(DiskError::conditional_file_not_committed)?;
+                }
                 os::compare_and_update_control_file(
                     &file_path,
                     expected.as_deref(),

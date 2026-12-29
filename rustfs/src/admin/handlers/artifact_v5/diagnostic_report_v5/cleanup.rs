@@ -9,6 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 const ARTIFACTS_ROOT: &str = "admin-v5/media/artifacts/";
 const UPLOADS_ROOT: &str = "admin-v5/media/uploads/";
+const MEDIA_GRANT_RETENTION: time::Duration =
+    time::Duration::seconds(crate::admin::handlers::object_download::MAX_AGE + 2 * 3600);
 
 fn report_key(name: &str, root: &str) -> bool {
     let Some((owner, file)) = name.strip_prefix(root).and_then(|suffix| suffix.split_once('/')) else {
@@ -31,6 +33,19 @@ fn upload_key(name: &str) -> bool {
         return false;
     };
     valid_digest(owner) && canonical_id(file).is_some()
+}
+
+fn media_grant_key(name: &str, root: &str) -> bool {
+    let Some((owner, rest)) = name.strip_prefix(root).and_then(|suffix| suffix.split_once('/')) else {
+        return false;
+    };
+    if !valid_digest(owner) {
+        return false;
+    }
+    if let Some((parent, child)) = rest.split_once(".json.resources/") {
+        return canonical_id(parent).is_some() && child.strip_suffix(".json").is_some_and(valid_digest);
+    }
+    rest.strip_suffix(".json").and_then(canonical_id).is_some()
 }
 
 fn next_page_cursor(
@@ -137,12 +152,37 @@ pub(in crate::admin::handlers) async fn sweep_uploads(
     next_page_cursor(cursor, page.is_truncated, page.next_continuation_token)
 }
 
+pub(super) async fn sweep_media_grants(
+    store: Arc<ECStore>,
+    cursor: Option<String>,
+    now: OffsetDateTime,
+) -> Result<Option<String>, StorageError> {
+    let root = format!("admin/media/object-download/{}/", store.id);
+    let page = store
+        .clone()
+        .list_objects_v2(RUSTFS_META_BUCKET, &root, cursor.clone(), None, 64, false, None, false)
+        .await?;
+    for object in &page.objects {
+        if media_grant_key(&object.name, &root)
+            && object
+                .mod_time
+                .is_some_and(|modified| now - modified >= MEDIA_GRANT_RETENTION)
+        {
+            let _ = com::delete_config(store.clone(), &object.name).await;
+        }
+    }
+    next_page_cursor(cursor, page.is_truncated, page.next_continuation_token)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SweepPhase {
     Diagnostics,
     Artifacts,
     Uploads,
     ObjectUploads,
+    ObjectUploadReceipts,
+    MediaGrants,
+    AdminWitnesses,
 }
 
 impl SweepPhase {
@@ -151,7 +191,10 @@ impl SweepPhase {
             Self::Diagnostics => Self::Artifacts,
             Self::Artifacts => Self::Uploads,
             Self::Uploads => Self::ObjectUploads,
-            Self::ObjectUploads => Self::Diagnostics,
+            Self::ObjectUploads => Self::ObjectUploadReceipts,
+            Self::ObjectUploadReceipts => Self::MediaGrants,
+            Self::MediaGrants => Self::AdminWitnesses,
+            Self::AdminWitnesses => Self::Diagnostics,
         }
     }
 }
@@ -180,6 +223,11 @@ pub(crate) fn start_diagnostic_cleanup(store: &Arc<ECStore>, shutdown: Cancellat
                     SweepPhase::Artifacts => sweep_artifacts(current, cursor.take(), now).await,
                     SweepPhase::Uploads => sweep_uploads(current, cursor.take(), now).await,
                     SweepPhase::ObjectUploads => crate::admin::handlers::object_upload::sweep(current, cursor.take()).await,
+                    SweepPhase::ObjectUploadReceipts => {
+                        crate::admin::handlers::object_upload::sweep_terminal_receipts(current, cursor.take(), now).await
+                    }
+                    SweepPhase::MediaGrants => sweep_media_grants(current, cursor.take(), now).await,
+                    SweepPhase::AdminWitnesses => current.gc_admin_publication_witnesses_once(cursor.take(), now).await,
                 }
             };
             tokio::select! {

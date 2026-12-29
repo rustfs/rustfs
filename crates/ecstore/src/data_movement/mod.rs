@@ -319,13 +319,15 @@ fn data_movement_new_multipart_opts(object_info: &ObjectInfo, src_pool_idx: usiz
     }
 }
 
-fn data_movement_user_defined(object_info: &ObjectInfo) -> HashMap<String, String> {
+pub(crate) fn data_movement_user_defined(object_info: &ObjectInfo) -> HashMap<String, String> {
     let mut user_defined = object_info
         .user_defined
         .iter()
         .filter(|(key, _)| {
             !is_data_movement_internal_metadata(key, SUFFIX_DATA_MOVEMENT_UPLOAD)
                 && !is_data_movement_internal_metadata(key, SUFFIX_PART_CHECKSUMS)
+                && !is_data_movement_internal_metadata(key, crate::disk::local::admin_publication::BODY)
+                && !is_data_movement_internal_metadata(key, crate::disk::local::admin_publication::PROTECTION)
         })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<HashMap<_, _>>();
@@ -428,6 +430,8 @@ pub(crate) fn prepare_tiered_data_movement_file_info(file_info: &mut rustfs_file
 }
 
 fn prepare_tiered_data_movement_file_info_for(file_info: &mut rustfs_filemeta::FileInfo, writer_enabled: bool) -> Result<()> {
+    rustfs_utils::http::remove_str(&mut file_info.metadata, crate::disk::local::admin_publication::BODY);
+    rustfs_utils::http::remove_str(&mut file_info.metadata, crate::disk::local::admin_publication::PROTECTION);
     if !writer_enabled {
         rustfs_utils::http::remove_str(&mut file_info.metadata, SUFFIX_PART_CHECKSUMS);
         for part in &mut file_info.parts {
@@ -1372,6 +1376,8 @@ fn is_data_movement_rewritten_metadata(
         rustfs_utils::http::SUFFIX_INLINE_DATA,
         crate::object_api::ENCRYPTED_PART_LAYOUT_QUORUM_SUFFIX,
         crate::object_api::LOGICAL_BODY_REVISION_SUFFIX,
+        crate::disk::local::admin_publication::BODY,
+        crate::disk::local::admin_publication::PROTECTION,
     ]
     .iter()
     .any(|suffix| is_data_movement_internal_metadata(key, suffix))
@@ -6201,6 +6207,77 @@ mod tests {
             ..source.clone()
         };
         assert!(!is_equivalent_data_movement_object(&source, &malformed));
+    }
+
+    #[test]
+    fn data_movement_strips_admin_publication_and_protection_markers() {
+        let body_id = Uuid::new_v4().to_string();
+        let protection_id = Uuid::new_v4().to_string();
+        let mut user_defined = HashMap::from([("content-type".to_string(), "application/octet-stream".to_string())]);
+        rustfs_utils::http::insert_str(&mut user_defined, crate::disk::local::admin_publication::BODY, body_id.clone());
+        rustfs_utils::http::insert_str(
+            &mut user_defined,
+            crate::disk::local::admin_publication::PROTECTION,
+            protection_id.clone(),
+        );
+        user_defined.insert(
+            format!(
+                "{}{}",
+                rustfs_utils::http::MINIO_INTERNAL_PREFIX,
+                crate::disk::local::admin_publication::BODY
+            ),
+            body_id,
+        );
+        user_defined.insert(
+            format!(
+                "{}{}",
+                rustfs_utils::http::MINIO_INTERNAL_PREFIX,
+                crate::disk::local::admin_publication::PROTECTION
+            ),
+            protection_id,
+        );
+        let d1 = Uuid::from_u128(0x1234);
+        let source = ObjectInfo {
+            bucket: "bucket".to_string(),
+            name: "admin-key".to_string(),
+            size: 16,
+            actual_size: 16,
+            data_dir: Some(d1),
+            user_defined: Arc::new(user_defined.clone()),
+            ..Default::default()
+        };
+
+        let moved_meta = data_movement_user_defined(&source);
+        assert_eq!(moved_meta.get("content-type").map(String::as_str), Some("application/octet-stream"));
+        assert!(!rustfs_utils::http::contains_key_str(
+            &moved_meta,
+            crate::disk::local::admin_publication::BODY
+        ));
+        assert!(!rustfs_utils::http::contains_key_str(
+            &moved_meta,
+            crate::disk::local::admin_publication::PROTECTION
+        ));
+
+        let target = ObjectInfo {
+            data_dir: Some(Uuid::from_u128(0x5678)),
+            user_defined: Arc::new(moved_meta),
+            ..source.clone()
+        };
+        assert!(is_equivalent_data_movement_metadata(&source, &target, 16, 16));
+
+        for writer_enabled in [false, true] {
+            let mut fi = rustfs_filemeta::FileInfo::new("bucket/admin-key", 2, 2);
+            fi.metadata = user_defined.clone();
+            prepare_tiered_data_movement_file_info_for(&mut fi, writer_enabled).expect("strip tiered markers");
+            assert!(!rustfs_utils::http::contains_key_str(
+                &fi.metadata,
+                crate::disk::local::admin_publication::BODY
+            ));
+            assert!(!rustfs_utils::http::contains_key_str(
+                &fi.metadata,
+                crate::disk::local::admin_publication::PROTECTION
+            ));
+        }
     }
 
     #[test]

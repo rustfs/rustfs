@@ -27,12 +27,14 @@ pub(super) async fn authorize_item(req: &AdminRequest, bucket: &str, item: &Item
     let mut action =
         req.envelope()
             .fork_for_object_operation(Method::DELETE, uri.parse().map_err(|_| invalid())?, HeaderMap::new());
+    let null_selector = (item.version_id.as_deref() == Some("null")).then(|| Uuid::nil().to_string());
+    let selector = null_selector.as_deref().or(item.version_id.as_deref());
     authorize_delete_object(
         req.envelope().server_context().ok_or_else(unavailable)?,
         &mut action,
         bucket,
         &item.object,
-        item.version_id.as_deref(),
+        selector,
     )
     .await?;
     Ok(action)

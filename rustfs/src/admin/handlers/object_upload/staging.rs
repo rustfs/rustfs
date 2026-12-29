@@ -173,31 +173,50 @@ impl PayloadStream for Payload {
     }
 }
 
+fn staged_body_for(req: &AdminRequest, store: &Arc<ECStore>, key: Key, part: &Part) -> S3Result<Body> {
+    Body::from_stream(Payload {
+        stream: Stage::new(req, store, key, part)?.stream(),
+        remaining: part.size,
+        ended: false,
+    })
+    .map_err(|_| unavailable())
+}
+
 impl Session {
     pub(super) fn staged_body(&self, req: &AdminRequest, store: &Arc<ECStore>, part: &Part) -> S3Result<Body> {
-        Body::from_stream(Payload {
-            stream: Stage::new(req, store, self.key, part)?.stream(),
-            remaining: part.size,
-            ended: false,
-        })
-        .map_err(|_| unavailable())
+        staged_body_for(req, store, self.key, part)
     }
 
     pub(super) async fn verify_manifest(&self, req: &AdminRequest, store: &Arc<ECStore>, input: &Complete) -> S3Result<()> {
-        let mut whole = Sha256::new();
-        for part in self.parts.values() {
-            let mut digest = Sha256::new();
-            let mut stream = Stage::new(req, store, self.key, part)?.stream();
-            while let Some(bytes) = stream.next().await {
-                let bytes = bytes?;
-                digest.update(&bytes);
-                whole.update(&bytes);
-            }
-            if faster_hex::hex_string(&digest.finalize()) != part.sha256 {
-                return Err(unavailable());
-            }
+        if self.plan.file.sha256.is_none() && input.sha256.is_none() {
+            return Ok(());
         }
-        let actual = faster_hex::hex_string(&whole.finalize());
+        if let (Some(declared), Some(provided)) = (&self.plan.file.sha256, &input.sha256)
+            && declared != provided
+        {
+            return Err(s3_error!(BadDigest));
+        }
+        let actual = if self.parts.len() <= 1 {
+            match self.parts.values().next() {
+                Some(part) => part.sha256.clone(),
+                None => faster_hex::hex_string(&Sha256::digest([])),
+            }
+        } else {
+            let mut whole = Sha256::new();
+            for part in self.parts.values() {
+                let mut digest = Sha256::new();
+                let mut stream = Stage::new(req, store, self.key, part)?.stream();
+                while let Some(bytes) = stream.next().await {
+                    let bytes = bytes?;
+                    digest.update(&bytes);
+                    whole.update(&bytes);
+                }
+                if faster_hex::hex_string(&digest.finalize()) != part.sha256 {
+                    return Err(unavailable());
+                }
+            }
+            faster_hex::hex_string(&whole.finalize())
+        };
         if [&self.plan.file.sha256, &input.sha256]
             .into_iter()
             .flatten()
@@ -286,115 +305,291 @@ async fn receive(mut body: rustfs_s3_types::Body, part: &Part, destination: Opti
     Ok(())
 }
 
-impl Claim {
-    pub(super) async fn write(
-        &mut self,
-        req: &mut AdminRequest,
-        body: rustfs_s3_types::Body,
-        number: u32,
-        digest: String,
-    ) -> S3Result<Value> {
-        let row = self.session()?;
-        row.active()?;
-        let size = row.plan.bytes(number)?;
-        row.authorize_part(req, &self.store, number, &digest).await?;
-        protocol::check_length(req.headers(), size)?;
-        if let Some(existing) = row.parts.get(&number) {
-            if existing.sha256 != digest {
-                return Err(conflict());
-            }
-            receive(body, existing, None).await?;
-            row.key.reauthorize(req, &self.store).await?;
-            row.authorize_part(req, &self.store, number, &digest).await?;
-            return Ok(existing.render());
-        }
-        if let Some(pending) = row.pending.get(&number) {
-            let part = &pending.part;
-            if pending.native_started {
-                if part.sha256 != digest {
-                    return Err(conflict());
-                }
-                receive(body, part, None).await?;
-                row.key.reauthorize(req, &self.store).await?;
-                let envelope = row.authorize_part(req, &self.store, number, &digest).await?;
-                let mut confirmed = part.clone();
-                confirmed.native_etag = Some(match row.confirm_part(&self.store, part).await {
-                    Ok(etag) => etag,
-                    Err(_) => {
-                        if !self
-                            .store
-                            .admin_multipart_part_available(
-                                &row.plan.bucket,
-                                &row.plan.file.object,
-                                row.incarnation,
-                                row.allocation,
-                                row.created,
-                                number as usize,
-                            )
-                            .await
-                            .map_err(|_| unavailable())?
-                        {
-                            return Err(unavailable());
-                        }
-                        // Only a quorum still able to admit this ordinal may
-                        // restart an attempt that did not reach native rename.
-                        // Read the immutable original body, never replacement bytes.
-                        row.active()?;
-                        self.held()?;
-                        row.native_part(req, envelope, part, row.staged_body(req, &self.store, part)?)
-                            .await?
-                    }
-                });
-                return self.acknowledge(confirmed).await;
-            }
-            cleanup_part(&self.store, row.key, part).await?;
-        }
-        let mut part = Part {
-            number,
-            size,
-            sha256: digest.clone(),
-            stage: Uuid::new_v4(),
-            native_etag: None,
-        };
-        let stage = Stage::new(req, &self.store, row.key, &part)?;
-        self.session_mut()?.pending.insert(
-            number,
-            Pending {
-                part: part.clone(),
-                native_started: false,
-            },
-        );
-        self.save().await?;
-        if let Err(error) = receive(body, &part, Some((&stage, &self.guard))).await {
-            self.held()?;
-            if cleanup_part(&self.store, self.session()?.key, &part).await.is_ok() {
-                self.session_mut()?.pending.remove(&number);
-                self.save().await?;
-            }
-            return Err(error);
-        }
-        let row = self.session()?;
-        row.key.reauthorize(req, &self.store).await?;
-        let envelope = row.authorize_part(req, &self.store, number, &digest).await?;
-        row.active()?;
-        if row.plan.multipart() {
-            let body = row.staged_body(req, &self.store, &part)?;
-            self.session_mut()?
-                .pending
-                .get_mut(&number)
-                .ok_or_else(unavailable)?
-                .native_started = true;
-            self.save().await?;
-            self.held()?;
-            #[cfg(test)]
-            super::tests::disconnect(self.session()?.key.id, super::tests::Cut::BeforePart)?;
-            part.native_etag = Some(self.session()?.native_part(req, envelope, &part, body).await?);
-            #[cfg(test)]
-            super::tests::disconnect(self.session()?.key.id, super::tests::Cut::AfterPart)?;
-        }
-        self.acknowledge(part).await
+struct NativePartTarget {
+    bucket: String,
+    object: String,
+    incarnation: Uuid,
+    allocation: Uuid,
+    created: OffsetDateTime,
+    upload_id: String,
+}
+
+impl NativePartTarget {
+    fn from_session(row: &Session) -> S3Result<Self> {
+        Ok(Self {
+            bucket: row.plan.bucket.clone(),
+            object: row.plan.file.object.clone(),
+            incarnation: row.incarnation,
+            allocation: row.allocation,
+            created: row.created,
+            upload_id: row.native_id()?.to_owned(),
+        })
     }
 
+    async fn confirm_part(&self, store: &Arc<ECStore>, part: &Part) -> S3Result<String> {
+        Session::confirm_part_for(store, &self.bucket, &self.object, self.incarnation, &self.upload_id, part).await
+    }
+
+    async fn native_part(&self, req: &AdminRequest, envelope: RequestEnvelope, part: &Part, body: Body) -> S3Result<String> {
+        Session::native_part_for(req, &self.bucket, &self.object, &self.upload_id, envelope, part, body).await
+    }
+}
+
+enum Phase1Outcome {
+    Replay(Part),
+    Resume { part: Part, target: NativePartTarget },
+    Stage { part: Part, stage: Stage },
+}
+
+enum Phase2Outcome {
+    Done(Value),
+    UploadNative {
+        envelope: Box<RequestEnvelope>,
+        target: NativePartTarget,
+    },
+}
+
+async fn finish_acknowledge(store: Arc<ECStore>, key: Key, part: Part) -> S3Result<Value> {
+    let stage_id = part.stage;
+    let number = part.number;
+    let cleanup_copy = part.clone();
+    let result = with_config_object_write_lock(store.clone(), key.lock(), {
+        let store = store.clone();
+        move |guard| async move {
+            let mut claim = Claim::acquire(store, guard, key).await?;
+            let row = claim.session()?;
+            let still_ours = row
+                .pending
+                .get(&number)
+                .is_some_and(|pending| pending.native_started && pending.part.stage == stage_id);
+            if row.active().is_err() || !still_ours {
+                return Err(conflict());
+            }
+            claim.acknowledge(part).await
+        }
+    })
+    .await
+    .map_err(|_| unavailable())?;
+    if let Err(error) = result {
+        if error.status_code() == Some(StatusCode::CONFLICT) {
+            let _ = cleanup_part(&store, key, &cleanup_copy).await;
+        }
+        return Err(error);
+    }
+    result
+}
+
+pub(super) async fn write_part(
+    store: Arc<ECStore>,
+    key: Key,
+    part_guard: WriteCommitGuard,
+    req: AdminRequest,
+    body: rustfs_s3_types::Body,
+    number: u32,
+    digest: String,
+) -> S3Result<Value> {
+    let (mut req, phase1) = with_config_object_write_lock(store.clone(), key.lock(), {
+        let store = store.clone();
+        let digest = digest.clone();
+        move |guard| async move {
+            let mut req = req;
+            let result = async {
+                key.reauthorize(&mut req, &store).await?;
+                let mut claim = Claim::acquire(store.clone(), guard, key).await?;
+                let row = claim.session()?;
+                row.active()?;
+                let size = row.plan.bytes(number)?;
+                row.authorize_part(&req, &store, number, &digest).await?;
+                protocol::check_length(req.headers(), size)?;
+                if let Some(existing) = row.parts.get(&number) {
+                    if existing.sha256 != digest {
+                        return Err(conflict());
+                    }
+                    return Ok(Phase1Outcome::Replay(existing.clone()));
+                }
+                if let Some(pending) = row.pending.get(&number) {
+                    let part = pending.part.clone();
+                    if pending.native_started {
+                        if part.sha256 != digest {
+                            return Err(conflict());
+                        }
+                        return Ok(Phase1Outcome::Resume {
+                            part,
+                            target: NativePartTarget::from_session(row)?,
+                        });
+                    }
+                    cleanup_part(&store, row.key, &part).await?;
+                }
+                let part = Part {
+                    number,
+                    size,
+                    sha256: digest,
+                    stage: Uuid::new_v4(),
+                    native_etag: None,
+                };
+                let stage = Stage::new(&req, &store, row.key, &part)?;
+                claim.session_mut()?.pending.insert(
+                    number,
+                    Pending {
+                        part: part.clone(),
+                        native_started: false,
+                    },
+                );
+                claim.save().await?;
+                Ok(Phase1Outcome::Stage { part, stage })
+            }
+            .await;
+            (req, result)
+        }
+    })
+    .await
+    .map_err(|_| unavailable())?;
+    let phase1 = phase1?;
+
+    match phase1 {
+        Phase1Outcome::Replay(existing) => {
+            receive(body, &existing, None).await?;
+            key.reauthorize(&mut req, &store).await?;
+            let (row, _) = key.read(&store).await?.ok_or_else(|| s3_error!(NoSuchUpload))?;
+            row.active()?;
+            if row.parts.get(&number) != Some(&existing) {
+                return Err(conflict());
+            }
+            row.authorize_part(&req, &store, number, &digest).await?;
+            Ok(existing.render())
+        }
+        Phase1Outcome::Resume { mut part, target } => {
+            receive(body, &part, None).await?;
+            key.reauthorize(&mut req, &store).await?;
+            let (row, _) = key.read(&store).await?.ok_or_else(|| s3_error!(NoSuchUpload))?;
+            row.active()?;
+            if !row
+                .pending
+                .get(&number)
+                .is_some_and(|pending| pending.native_started && pending.part == part)
+            {
+                return Err(conflict());
+            }
+            let envelope = row.authorize_part(&req, &store, number, &digest).await?;
+            let native_etag = match target.confirm_part(&store, &part).await {
+                Ok(etag) => etag,
+                Err(_) => {
+                    if !store
+                        .admin_multipart_part_available(
+                            &target.bucket,
+                            &target.object,
+                            target.incarnation,
+                            target.allocation,
+                            target.created,
+                            number as usize,
+                        )
+                        .await
+                        .map_err(|_| unavailable())?
+                    {
+                        return Err(unavailable());
+                    }
+                    if part_guard.is_lock_lost() {
+                        return Err(unavailable());
+                    }
+                    // Only a quorum still able to admit this ordinal may
+                    // restart an attempt that did not reach native rename.
+                    // Read the immutable original body, never replacement bytes.
+                    let staged = staged_body_for(&req, &store, key, &part)?;
+                    target.native_part(&req, envelope, &part, staged).await?
+                }
+            };
+            part.native_etag = Some(native_etag);
+            finish_acknowledge(store, key, part).await
+        }
+        Phase1Outcome::Stage { mut part, stage } => {
+            if let Err(error) = receive(body, &part, Some((&stage, &part_guard))).await {
+                if cleanup_part(&store, key, &part).await.is_ok() {
+                    let part_stage = part.stage;
+                    let store_c = store.clone();
+                    let _ = with_config_object_write_lock(store_c.clone(), key.lock(), move |guard| async move {
+                        let mut claim = Claim::acquire(store_c, guard, key).await?;
+                        if let Some(row) = claim.row.as_mut()
+                            && row
+                                .pending
+                                .get(&number)
+                                .is_some_and(|pending| pending.part.stage == part_stage && !pending.native_started)
+                        {
+                            row.pending.remove(&number);
+                            let _ = claim.save().await;
+                        }
+                        Ok::<_, S3Error>(())
+                    })
+                    .await;
+                }
+                return Err(error);
+            }
+            let part_stage = part.stage;
+            let (req, phase2) = with_config_object_write_lock(store.clone(), key.lock(), {
+                let store = store.clone();
+                let part = part.clone();
+                let digest = digest.clone();
+                move |guard| async move {
+                    let mut req = req;
+                    let result = async {
+                        key.reauthorize(&mut req, &store).await?;
+                        let mut claim = Claim::acquire(store.clone(), guard, key).await?;
+                        let row = claim.session()?;
+                        let still_ours = row
+                            .pending
+                            .get(&number)
+                            .is_some_and(|pending| pending.part.stage == part_stage && !pending.native_started);
+                        if row.active().is_err() || !still_ours {
+                            return Err(conflict());
+                        }
+                        let envelope = row.authorize_part(&req, &store, number, &digest).await?;
+                        if !row.plan.multipart() {
+                            return claim.acknowledge(part).await.map(Phase2Outcome::Done);
+                        }
+                        let target = NativePartTarget::from_session(row)?;
+                        claim
+                            .session_mut()?
+                            .pending
+                            .get_mut(&number)
+                            .ok_or_else(unavailable)?
+                            .native_started = true;
+                        claim.save().await?;
+                        Ok(Phase2Outcome::UploadNative {
+                            envelope: Box::new(envelope),
+                            target,
+                        })
+                    }
+                    .await;
+                    (req, result)
+                }
+            })
+            .await
+            .map_err(|_| unavailable())?;
+            let (envelope, target) = match phase2 {
+                Ok(Phase2Outcome::Done(value)) => return Ok(value),
+                Ok(Phase2Outcome::UploadNative { envelope, target }) => (*envelope, target),
+                Err(error) => {
+                    if error.status_code() == Some(StatusCode::CONFLICT) {
+                        let _ = cleanup_part(&store, key, &part).await;
+                    }
+                    return Err(error);
+                }
+            };
+            if part_guard.is_lock_lost() {
+                return Err(unavailable());
+            }
+            let staged = staged_body_for(&req, &store, key, &part)?;
+            #[cfg(test)]
+            super::tests::disconnect(key.id, super::tests::Cut::BeforePart)?;
+            let native_etag = target.native_part(&req, envelope, &part, staged).await?;
+            #[cfg(test)]
+            super::tests::disconnect(key.id, super::tests::Cut::AfterPart)?;
+            part.native_etag = Some(native_etag);
+            finish_acknowledge(store, key, part).await
+        }
+    }
+}
+
+impl Claim {
     async fn acknowledge(&mut self, part: Part) -> S3Result<Value> {
         let result = part.render();
         let row = self.session_mut()?;
@@ -481,5 +676,216 @@ mod tests {
             Err(std::io::Error::other("interrupted")),
         ]));
         assert!(receive(interrupted, &part, None).await.is_err());
+    }
+
+    #[test]
+    fn object_upload_sweep_uses_active_marker_and_expires_installing_sessions() {
+        crate::app::gating_test_env::run_isolated_root_test("object-upload-active-installing", || async {
+            let dir = tempfile::tempdir().unwrap();
+            let env = rustfs_test_utils::TestECStoreEnv::builder()
+                .base_dir(dir.path())
+                .init_bucket_metadata(true)
+                .build()
+                .await;
+            let store = env.ecstore;
+
+            // 1. Expired State::Installing session must be expired, settled by sweep, and lose its active marker.
+            let mut installing = super::super::tests::open(10 * 1024 * 1024);
+            installing.key.deployment = store.id;
+            installing.state = State::Installing;
+            installing.installation = None;
+            let prepared_raw = "{}".to_owned();
+            installing.prepared = Some((prepared_raw.clone(), Sha256::digest(prepared_raw.as_bytes()).into()));
+            installing.created -= Duration::hours(25);
+            assert!(installing.expiration_due());
+            let wire = installing.render().unwrap();
+            assert_eq!(wire["state"], "EXPIRED");
+            assert!(wire.get("retryAfterSeconds").is_none());
+            assert!(installing.settlement_pending());
+            let installing_key = installing.key;
+            let current = store.clone();
+            with_config_object_write_lock(store.clone(), installing_key.lock(), move |guard| async move {
+                let mut claim = Claim::acquire(current, guard, installing_key).await?;
+                claim.row = Some(installing);
+                claim.save().await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(com::read_config(store.clone(), &installing_key.active_path()).await.is_ok());
+
+            // 2. Settled historical session must not keep an active marker so sweep never visits it.
+            let mut settled = super::super::tests::open(0);
+            settled.key.deployment = store.id;
+            settled.state = State::Aborted;
+            settled.cancellation = Some(Cancel {
+                etag: settled.etag(),
+                request_id: Uuid::new_v4().to_string(),
+            });
+            let settled_key = settled.key;
+            let current = store.clone();
+            with_config_object_write_lock(store.clone(), settled_key.lock(), move |guard| async move {
+                let mut claim = Claim::acquire(current, guard, settled_key).await?;
+                claim.row = Some(settled);
+                claim.save().await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(matches!(
+                com::read_config(store.clone(), &settled_key.active_path()).await,
+                Err(StorageError::ConfigNotFound)
+            ));
+
+            assert!(sweep(store.clone(), None).await.unwrap().is_none());
+            let (row, _) = installing_key.read(&store).await.unwrap().unwrap();
+            assert!(row.retired);
+            assert!(!row.settlement_pending());
+            assert_eq!(row.render().unwrap()["state"], "EXPIRED");
+            assert!(matches!(
+                com::read_config(store.clone(), &installing_key.active_path()).await,
+                Err(StorageError::ConfigNotFound)
+            ));
+        });
+    }
+
+    #[test]
+    fn object_upload_verify_manifest_short_circuits_without_reading_staged_chunks() {
+        use crate::admin::operation::test_support::TestRequest;
+
+        crate::app::gating_test_env::run_isolated_root_test("object-upload-verify-short-circuit", || async {
+            let dir = tempfile::tempdir().unwrap();
+            let env = rustfs_test_utils::TestECStoreEnv::builder()
+                .base_dir(dir.path())
+                .init_bucket_metadata(true)
+                .build()
+                .await;
+            let store = env.ecstore;
+            let req = TestRequest::new(Method::POST, "/rustfs/admin/objectUploads/test:complete").build();
+
+            // Multi-part session without any staged chunks on disk: omitting sha256 short-circuits cleanly.
+            let mut mp = super::super::tests::open(10 * 1024 * 1024);
+            mp.key.deployment = store.id;
+            for number in 1..=mp.plan.part_count {
+                mp.parts.insert(
+                    number,
+                    Part {
+                        number,
+                        size: mp.plan.bytes(number).unwrap(),
+                        sha256: faster_hex::hex_string(&Sha256::digest([number as u8])),
+                        stage: Uuid::new_v4(),
+                        native_etag: Some(format!("etag-{number}")),
+                    },
+                );
+            }
+            let no_digest = Complete {
+                etag: mp.etag(),
+                request_id: Uuid::new_v4().to_string(),
+                sha256: None,
+            };
+            mp.verify_manifest(&req, &store, &no_digest)
+                .await
+                .expect("complete without sha256 must not read staged chunks");
+
+            // Single-part session with sha256 compares directly against part.sha256 without reading chunks.
+            let mut single = super::super::tests::open(3);
+            single.key.deployment = store.id;
+            let part_digest = faster_hex::hex_string(&Sha256::digest(b"abc"));
+            single.parts.insert(
+                1,
+                Part {
+                    number: 1,
+                    size: 3,
+                    sha256: part_digest.clone(),
+                    stage: Uuid::new_v4(),
+                    native_etag: None,
+                },
+            );
+            let matching = Complete {
+                etag: single.etag(),
+                request_id: Uuid::new_v4().to_string(),
+                sha256: Some(part_digest),
+            };
+            single
+                .verify_manifest(&req, &store, &matching)
+                .await
+                .expect("single-part sha256 matches part.sha256 directly");
+            let mismatched = Complete {
+                etag: single.etag(),
+                request_id: Uuid::new_v4().to_string(),
+                sha256: Some("0".repeat(64)),
+            };
+            assert_eq!(
+                single.verify_manifest(&req, &store, &mismatched).await.unwrap_err().code(),
+                &S3ErrorCode::BadDigest
+            );
+        });
+    }
+
+    #[test]
+    fn object_upload_sweep_terminal_receipts_reaps_only_expired_settled_receipts() {
+        crate::app::gating_test_env::run_isolated_root_test("object-upload-terminal-gc", || async {
+            let dir = tempfile::tempdir().unwrap();
+            let env = rustfs_test_utils::TestECStoreEnv::builder()
+                .base_dir(dir.path())
+                .init_bucket_metadata(true)
+                .build()
+                .await;
+            let store = env.ecstore;
+            let base_now = OffsetDateTime::now_utc();
+
+            // 1. Settled aborted receipt.
+            let mut aborted = super::super::tests::open(0);
+            aborted.key.deployment = store.id;
+            aborted.state = State::Aborted;
+            aborted.cancellation = Some(Cancel {
+                etag: aborted.etag(),
+                request_id: Uuid::new_v4().to_string(),
+            });
+            let aborted_key = aborted.key;
+            let current = store.clone();
+            with_config_object_write_lock(store.clone(), aborted_key.lock(), move |guard| async move {
+                let mut claim = Claim::acquire(current, guard, aborted_key).await?;
+                claim.row = Some(aborted);
+                claim.save().await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+            // 2. Active open receipt (must never be deleted even far in the future until retired).
+            let mut active = super::super::tests::open(0);
+            active.key.deployment = store.id;
+            let active_key = active.key;
+            let current = store.clone();
+            with_config_object_write_lock(store.clone(), active_key.lock(), move |guard| async move {
+                let mut claim = Claim::acquire(current, guard, active_key).await?;
+                claim.row = Some(active);
+                claim.save().await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+            // Within 30-day TERMINAL_RETENTION: neither receipt is deleted.
+            assert!(
+                sweep_terminal_receipts(store.clone(), None, base_now + Duration::days(10))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(aborted_key.read(&store).await.unwrap().is_some());
+            assert!(active_key.read(&store).await.unwrap().is_some());
+
+            // Past 30-day TERMINAL_RETENTION: settled aborted receipt is reaped, active non-retired receipt stays.
+            assert!(
+                sweep_terminal_receipts(store.clone(), None, base_now + Duration::days(31))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(aborted_key.read(&store).await.unwrap().is_none());
+            assert!(active_key.read(&store).await.unwrap().is_some());
+        });
     }
 }

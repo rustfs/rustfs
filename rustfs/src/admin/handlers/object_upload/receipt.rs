@@ -22,6 +22,10 @@ fn prefix(deployment: Uuid, owner: &[u8; 32]) -> String {
     format!("admin-v5/operations/object-upload/{deployment}/{}/", faster_hex::hex_string(owner))
 }
 
+fn active_root(deployment: Uuid) -> String {
+    format!("admin-v5/operations/object-upload-active/{deployment}/")
+}
+
 impl Key {
     pub async fn new(req: &AdminRequest, store: &ECStore, id: Uuid) -> S3Result<Self> {
         if store.id.is_nil() {
@@ -46,8 +50,16 @@ impl Key {
         format!("{}{}.json", prefix(self.deployment, &self.owner), self.id)
     }
 
+    pub fn active_path(self) -> String {
+        format!("{}{}/{}", active_root(self.deployment), faster_hex::hex_string(&self.owner), self.id)
+    }
+
     pub fn lock(self) -> String {
         format!("{}:attempt", self.path())
+    }
+
+    pub fn part_lock(self, number: u32) -> String {
+        format!("{}:part:{number}", self.path())
     }
 
     pub async fn read(self, store: &Arc<ECStore>) -> S3Result<Option<(Session, String)>> {
@@ -307,7 +319,18 @@ impl Session {
     }
 
     pub fn expiration_due(&self) -> bool {
-        matches!(self.state, State::Open | State::Reserved | State::Prepared) && self.expired()
+        matches!(self.state, State::Open | State::Reserved | State::Prepared | State::Installing) && self.expired()
+    }
+
+    pub fn needs_active_marker(&self) -> bool {
+        match self.state {
+            State::Aborted => false,
+            State::Completed => self.settlement_pending(),
+            State::Reserved | State::Prepared | State::Installing | State::Open => {
+                !self.retired || !self.parts.is_empty() || !self.pending.is_empty()
+            }
+            State::Finalizing | State::Reconciling | State::Aborting | State::CleanupPending => true,
+        }
     }
 
     pub fn settlement_pending(&self) -> bool {
@@ -319,6 +342,13 @@ impl Session {
                     .publication
                     .as_ref()
                     .is_some_and(|proof| !proof.staging_released || !proof.effects.done()))
+    }
+
+    pub fn terminal_receipt_expired(&self, now: OffsetDateTime) -> bool {
+        !self.needs_active_marker()
+            && !self.settlement_pending()
+            && (self.state.terminal() || self.retired)
+            && now - self.updated >= TERMINAL_RETENTION
     }
 
     pub fn active(&self) -> S3Result<()> {
@@ -354,10 +384,12 @@ impl Session {
         } else if self.state == State::Open && self.rejected.is_some() {
             value["state"] = json!("FAILED");
         }
-        if matches!(
-            self.state,
-            State::Installing | State::Finalizing | State::Reconciling | State::Aborting | State::CleanupPending
-        ) {
+        if !self.expiration_due()
+            && matches!(
+                self.state,
+                State::Installing | State::Finalizing | State::Reconciling | State::Aborting | State::CleanupPending
+            )
+        {
             value["retryAfterSeconds"] = json!(5);
         }
         Ok(value)
@@ -396,8 +428,10 @@ impl Session {
             .is_some_and(|v| v == "RECOVERY_DETAILS,UPLOAD_RECOVERY_REASON")
         {
             let reason = match self.state {
-                State::Installing => Some("MANUAL_REVIEW_INSTALLATION_UNCONFIRMED"),
-                State::Open if self.pending.values().any(|p| p.native_started) => Some("PART_UNCONFIRMED"),
+                State::Installing if !self.expiration_due() => Some("MANUAL_REVIEW_INSTALLATION_UNCONFIRMED"),
+                State::Open if !self.expiration_due() && self.pending.values().any(|p| p.native_started) => {
+                    Some("PART_UNCONFIRMED")
+                }
                 State::Reconciling => Some("MANUAL_REVIEW_PUBLICATION_UNCONFIRMED"),
                 State::CleanupPending => Some("CLEANUP_PENDING"),
                 _ => None,
@@ -472,6 +506,7 @@ pub(super) struct Claim {
     pub guard: WriteCommitGuard,
     pub row: Option<Session>,
     revision: Option<String>,
+    has_active_marker: bool,
 }
 
 impl Claim {
@@ -480,11 +515,13 @@ impl Claim {
             Some((row, tag)) => (Some(row), Some(tag)),
             None => (None, None),
         };
+        let has_active_marker = row.as_ref().is_some_and(Session::needs_active_marker);
         Ok(Self {
             store,
             guard,
             row,
             revision,
+            has_active_marker,
         })
     }
 
@@ -533,14 +570,36 @@ impl Claim {
         Ok(())
     }
 
+    pub async fn remove_active_marker(&mut self) {
+        if let Ok(row) = self.session() {
+            let _ = com::delete_config(self.store.clone(), &row.key.active_path()).await;
+            self.has_active_marker = false;
+        }
+    }
+
     pub async fn save(&mut self) -> S3Result<()> {
         self.held()?;
         self.session_mut()?.updated = OffsetDateTime::now_utc();
-        let row = self.session()?;
-        row.validate(row.key)?;
-        if self.store.id != row.key.deployment {
-            return Err(unavailable());
+        let (needs_marker, active_path) = {
+            let row = self.session()?;
+            row.validate(row.key)?;
+            if self.store.id != row.key.deployment {
+                return Err(unavailable());
+            }
+            (row.needs_active_marker(), row.key.active_path())
+        };
+        if needs_marker && !self.has_active_marker {
+            let marker_opts = StorageObjectOptions {
+                max_parity: true,
+                write_completion: crate::storage::storage_api::ecstore_object::WriteCompletion::TailDrained,
+                ..Default::default()
+            };
+            com::save_config_with_opts_quiet(self.store.clone(), &active_path, vec![0], &marker_opts)
+                .await
+                .map_err(|_| unavailable())?;
+            self.has_active_marker = true;
         }
+        let row = self.session()?;
         let conditions = HTTPPreconditions {
             if_none_match: self.revision.is_none().then(|| "*".to_owned()),
             if_match: self.revision.clone(),
@@ -555,11 +614,30 @@ impl Claim {
         }
         self.held()?;
         self.revision = Some(etag);
+        if !needs_marker {
+            self.remove_active_marker().await;
+        }
         Ok(())
     }
 }
 
-fn sweep_key(deployment: Uuid, name: &str) -> Option<Key> {
+fn active_sweep_key(deployment: Uuid, name: &str) -> Option<Key> {
+    let root = active_root(deployment);
+    let (raw, id) = name.strip_prefix(&root)?.split_once('/')?;
+    if !protocol::valid_digest(raw) {
+        return None;
+    }
+    let mut owner = [0; 32];
+    faster_hex::hex_decode(raw.as_bytes(), &mut owner).ok()?;
+    let key = Key {
+        deployment,
+        owner,
+        id: canonical_id(id)?,
+    };
+    (key.active_path() == name).then_some(key)
+}
+
+fn receipt_sweep_key(deployment: Uuid, name: &str) -> Option<Key> {
     let root = format!("admin-v5/operations/object-upload/{deployment}/");
     let (raw, file) = name.strip_prefix(&root)?.split_once('/')?;
     if !protocol::valid_digest(raw) {
@@ -583,21 +661,83 @@ pub(in crate::admin::handlers) async fn sweep(
     cursor: Option<String>,
 ) -> Result<Option<String>, StorageError> {
     use crate::storage::storage_api::{RUSTFS_META_BUCKET, contract::list::ListOperations as _};
-    let root = format!("admin-v5/operations/object-upload/{}/", store.id);
+    let root = active_root(store.id);
     let page = store
         .clone()
         .list_objects_v2(RUSTFS_META_BUCKET, &root, cursor.clone(), None, 16, false, None, false)
         .await?;
     for object in page.objects {
-        let Some(key) = sweep_key(store.id, &object.name) else { continue };
-        let Ok(Some((session, _))) = key.read(&store).await else { continue };
-        if !session.settlement_pending() {
+        let Some(key) = active_sweep_key(store.id, &object.name) else { continue };
+        match key.read(&store).await {
+            Ok(Some((session, _))) => {
+                if !session.settlement_pending() && session.needs_active_marker() {
+                    continue;
+                }
+                let current = store.clone();
+                let _ = with_config_object_write_lock(store.clone(), key.lock(), move |guard| async move {
+                    let mut claim = Claim::acquire(current, guard, key).await?;
+                    claim.settle().await
+                })
+                .await;
+            }
+            Ok(None) => {
+                let current = store.clone();
+                let _ = with_config_object_write_lock(store.clone(), key.lock(), move |guard| async move {
+                    let claim = Claim::acquire(current, guard, key).await?;
+                    if claim.row.is_none() {
+                        let _ = com::delete_config(claim.store.clone(), &key.active_path()).await;
+                    }
+                    Ok::<_, S3Error>(())
+                })
+                .await;
+            }
+            Err(_) => continue,
+        }
+    }
+    if page.is_truncated {
+        return page
+            .next_continuation_token
+            .filter(|next| !next.is_empty() && cursor.as_ref() != Some(next))
+            .map(Some)
+            .ok_or(StorageError::CorruptedFormat);
+    }
+    Ok(None)
+}
+
+/// Bounded TTL garbage collection for terminal/retired object-upload receipts
+/// once they have settled and passed `TERMINAL_RETENTION`.
+pub(in crate::admin::handlers) async fn sweep_terminal_receipts(
+    store: Arc<ECStore>,
+    cursor: Option<String>,
+    now: OffsetDateTime,
+) -> Result<Option<String>, StorageError> {
+    use crate::storage::storage_api::{RUSTFS_META_BUCKET, contract::list::ListOperations as _};
+    let root = format!("admin-v5/operations/object-upload/{}/", store.id);
+    let page = store
+        .clone()
+        .list_objects_v2(RUSTFS_META_BUCKET, &root, cursor.clone(), None, 64, false, None, false)
+        .await?;
+    for object in page.objects {
+        let Some(key) = receipt_sweep_key(store.id, &object.name) else {
+            continue;
+        };
+        if object.mod_time.is_some_and(|modified| now - modified < TERMINAL_RETENTION) {
+            continue;
+        }
+        let Ok(Some((session, _))) = key.read(&store).await else {
+            continue;
+        };
+        if !session.terminal_receipt_expired(now) {
             continue;
         }
         let current = store.clone();
         let _ = with_config_object_write_lock(store.clone(), key.lock(), move |guard| async move {
-            let mut claim = Claim::acquire(current, guard, key).await?;
-            claim.settle().await
+            let claim = Claim::acquire(current, guard, key).await?;
+            if claim.row.as_ref().is_some_and(|row| row.terminal_receipt_expired(now)) {
+                let _ = com::delete_config(claim.store.clone(), &key.path()).await;
+                let _ = com::delete_config(claim.store.clone(), &key.active_path()).await;
+            }
+            Ok::<_, S3Error>(())
         })
         .await;
     }

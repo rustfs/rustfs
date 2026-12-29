@@ -288,21 +288,44 @@ impl Input {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct ListingScope {
+    prefix: String,
+    versions: bool,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 enum Grant {
     Force { prefix: String },
     Item(Item),
     Listing { prefix: String, versions: bool },
+    Listings(Vec<ListingScope>),
 }
 
 impl BatchTarget {
-    fn listing(&self) -> Option<Grant> {
+    fn listing_scope(&self) -> Option<ListingScope> {
         let Self::Scan { prefix, versions, .. } = self else { return None };
-        Some(Grant::Listing {
+        Some(ListingScope {
             prefix: prefix.clone(),
             versions: *versions,
         })
+    }
+}
+
+fn batch_listing_grant(items: &[BatchTarget]) -> Option<Grant> {
+    let mut scopes = items.iter().filter_map(BatchTarget::listing_scope).collect::<Vec<_>>();
+    match scopes.len() {
+        0 => None,
+        1 => {
+            let scope = scopes.pop()?;
+            Some(Grant::Listing {
+                prefix: scope.prefix,
+                versions: scope.versions,
+            })
+        }
+        _ => Some(Grant::Listings(scopes)),
     }
 }
 
@@ -311,14 +334,10 @@ impl Selection {
         match self {
             Self::Batch(items) => {
                 // Expanding even one prefix breaks the one-to-one mapping
-                // between request indices and outcomes. Prefer its list grant
+                // between request indices and outcomes. Prefer its list grants
                 // in either input order, and recheck every expanded scope.
-                if let Some(grant) = items.iter().find_map(BatchTarget::listing) {
-                    for target in items {
-                        if let BatchTarget::Scan { prefix, versions, .. } = target {
-                            plan::authorize_list(req, bucket, prefix, *versions).await?;
-                        }
-                    }
+                if let Some(grant) = batch_listing_grant(items) {
+                    grant.authorize(req, bucket).await?;
                     return Ok(grant);
                 }
                 for target in items {
@@ -359,6 +378,15 @@ impl Grant {
         match self {
             Self::Item(item) => plan::authorize_item(req, bucket, item).await.map(|_| ()),
             Self::Listing { prefix, versions } => plan::authorize_list(req, bucket, prefix, *versions).await,
+            Self::Listings(scopes) => {
+                if scopes.is_empty() {
+                    return Err(unavailable());
+                }
+                for scope in scopes {
+                    plan::authorize_list(req, bucket, &scope.prefix, scope.versions).await?;
+                }
+                Ok(())
+            }
             Self::Force { prefix } => {
                 plan::authorize_list(req, bucket, prefix, true).await?;
                 plan::authorize_force(req, bucket, prefix).await

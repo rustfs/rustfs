@@ -13214,6 +13214,13 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 // options carry none of it.
                 let mut put_opts = dst_opts.clone();
                 put_opts.user_defined = crate::store::materialized_copy_user_defined(&src_info.user_defined);
+                if let Some(id) = dst_opts.admin_publication_id.filter(|id| !id.is_nil()) {
+                    rustfs_utils::http::insert_str(
+                        &mut put_opts.user_defined,
+                        crate::disk::local::admin_publication::BODY,
+                        id.to_string(),
+                    );
+                }
                 put_opts.inherit_shard_integrity(src_info);
                 return self.put_object(dst_bucket, dst_object, &mut put_reader, &put_opts).await;
             }
@@ -13422,7 +13429,23 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         } else {
             None
         };
+        let admin_publication = dst_opts
+            .admin_publication_id
+            .filter(|id| !id.is_nil())
+            .zip(dst_opts.expected_bucket_incarnation_id.filter(|id| !id.is_nil()));
         let mut replacement_metadata = (*src_info.user_defined).clone();
+        rustfs_utils::http::metadata_compat::remove_str(&mut replacement_metadata, crate::disk::local::admin_publication::BODY);
+        rustfs_utils::http::metadata_compat::remove_str(
+            &mut replacement_metadata,
+            crate::disk::local::admin_publication::PROTECTION,
+        );
+        if let Some((attempt, _)) = admin_publication {
+            rustfs_utils::http::insert_str(
+                &mut replacement_metadata,
+                crate::disk::local::admin_publication::BODY,
+                attempt.to_string(),
+            );
+        }
         rustfs_filemeta::shard_integrity::clear_integrity_metadata(&mut replacement_metadata);
         rustfs_utils::http::metadata_compat::remove_str(
             &mut replacement_metadata,
@@ -13638,6 +13661,18 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
             )
             .await
             .map_err(|e| to_object_err(e.into(), vec![src_bucket, src_object]))?;
+        }
+
+        if let Some((attempt, incarnation)) = admin_publication {
+            self.record_admin_publication(
+                src_bucket,
+                src_object,
+                &fi,
+                src_opts.versioned || src_opts.version_suspended,
+                attempt,
+                incarnation,
+            )
+            .await;
         }
 
         self.invalidate_get_object_metadata_cache(src_bucket, src_object).await;

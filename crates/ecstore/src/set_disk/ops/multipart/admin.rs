@@ -7,7 +7,7 @@
 use super::*;
 use crate::store::AdminMultipartInstallation;
 
-use crate::disk::local::admin_installation::{Descriptor, EPOCH, LAYOUT, Layout, Phase};
+use crate::disk::local::admin_installation::{Descriptor, EPOCH, LAYOUT, Layout, PartClaimError, Phase};
 
 impl Layout {
     fn matches(&self, allocation: Uuid, set: &SetDisks) -> Result<bool> {
@@ -403,7 +403,9 @@ impl SetDisks {
             return Err(Error::CorruptedBackend);
         }
         let records = self.admin_descriptors(&disks, path, id).await?;
-        let first = records.iter().flatten().next().ok_or(Error::ErasureWriteQuorum)?.info()?;
+        let first_record = records.iter().flatten().next().ok_or(Error::ErasureWriteQuorum)?;
+        let expected_initial = first_record.initial.as_str();
+        let first = first_record.info()?;
         if first.data_dir != info.data_dir || first.mod_time != info.mod_time || first.version_id != info.version_id {
             return Err(Error::CorruptedBackend);
         }
@@ -418,15 +420,66 @@ impl SetDisks {
         {
             return Err(Error::PreconditionFailed);
         }
-        let votes = join_all(disks.iter().zip(&records).map(|(disk, record)| {
-            let identity = &identity;
-            async move {
-                let (disk, record) = (disk.as_ref()?, record.as_ref()?);
-                record.claim_part(disk.as_ref(), id, part, identity).await.ok()
-            }
-        }))
+        enum ClaimOutcome {
+            Claimed,
+            Conflict,
+            Failed,
+        }
+        const MAX_CAS_RETRIES: usize = 64;
+        let outcomes = join_all(
+            disks
+                .iter()
+                .zip(&records)
+                .zip(&layout.disks)
+                .map(|((disk, record), expected_disk_id)| {
+                    let identity = &identity;
+                    async move {
+                        let (Some(disk), Some(record)) = (disk.as_ref(), record.as_ref()) else {
+                            return ClaimOutcome::Failed;
+                        };
+                        let mut current = record.clone();
+                        for attempt in 0..MAX_CAS_RETRIES {
+                            match current.claim_part(disk.as_ref(), id, part, identity).await {
+                                Ok(()) => return ClaimOutcome::Claimed,
+                                Err(PartClaimError::IdentityConflict) => return ClaimOutcome::Conflict,
+                                Err(err @ (PartClaimError::CasConflict | PartClaimError::LockBusy)) => {
+                                    if attempt + 1 == MAX_CAS_RETRIES {
+                                        return ClaimOutcome::Failed;
+                                    }
+                                    if matches!(err, PartClaimError::LockBusy) {
+                                        let delay_ms = ((attempt as u64 + 1) * 2 + (part as u64 % 5)).min(15);
+                                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                                    } else {
+                                        tokio::task::yield_now().await;
+                                    }
+                                    if disk.get_disk_id().await.ok().flatten() != Some(*expected_disk_id) {
+                                        return ClaimOutcome::Failed;
+                                    }
+                                    let Ok(reloaded) = Descriptor::read(disk.as_ref(), id).await else {
+                                        return ClaimOutcome::Failed;
+                                    };
+                                    if reloaded.path != path || reloaded.initial != expected_initial {
+                                        return ClaimOutcome::Failed;
+                                    }
+                                    current = reloaded;
+                                }
+                                Err(PartClaimError::InvalidState | PartClaimError::Io) => return ClaimOutcome::Failed,
+                            }
+                        }
+                        ClaimOutcome::Failed
+                    }
+                }),
+        )
         .await;
-        if votes.iter().flatten().count() < quorum {
+        if outcomes.iter().any(|outcome| matches!(outcome, ClaimOutcome::Conflict)) {
+            return Err(Error::PreconditionFailed);
+        }
+        if outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, ClaimOutcome::Claimed))
+            .count()
+            < quorum
+        {
             return Err(Error::ErasureWriteQuorum);
         }
         Ok(())

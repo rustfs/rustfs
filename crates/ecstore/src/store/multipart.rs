@@ -2389,6 +2389,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_multipart_concurrent_put_object_parts_retry_descriptor_cas_cleanly() {
+        use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
+        use sha2::{Digest as _, Sha256};
+
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "admin-concurrent-parts";
+        let key = "photos/concurrent";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let incarnation = store.bucket_incarnation_id(bucket).await.expect("generation");
+        let allocation = Uuid::new_v4();
+        let issued = OffsetDateTime::now_utc();
+        let options = ObjectOptions {
+            expected_bucket_incarnation_id: Some(incarnation),
+            admin_multipart_allocation: Some(allocation),
+            mod_time: Some(issued),
+            versioned: true,
+            ..Default::default()
+        };
+        let upload = store
+            .new_multipart_upload(bucket, key, &options)
+            .await
+            .expect("create admin multipart upload");
+        let proof = store
+            .confirm_admin_multipart_installation(bucket, key, incarnation, allocation, issued, None)
+            .await
+            .expect("seal admin installation");
+        assert_eq!(proof.upload_id, upload.upload_id);
+
+        // Verify installation control files are sharded out of .rustfs.sys root.
+        for dir in &dirs {
+            let root_entries = std::fs::read_dir(dir.path().join(crate::disk::RUSTFS_META_BUCKET))
+                .expect("meta root")
+                .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            assert!(
+                !root_entries
+                    .iter()
+                    .any(|name| name.starts_with("admin-multipart-installation-")),
+                "flat installation descriptor must not live in .rustfs.sys root: {root_entries:?}"
+            );
+        }
+
+        // Upload 8 distinct parts concurrently; claim_admin_part must retry CAS collisions cleanly.
+        let tasks = (1..=8usize).map(|part_num| {
+            let store = store.clone();
+            let upload_id = upload.upload_id.clone();
+            async move {
+                let data = vec![part_num as u8; 4096];
+                let sha256_b64 = base64_simd::STANDARD.encode_to_string(Sha256::digest(&data));
+                let mut reader = PutObjReader::from_vec(data);
+                let mut part_opts = ObjectOptions {
+                    expected_bucket_incarnation_id: Some(incarnation),
+                    ..Default::default()
+                };
+                part_opts.user_defined.insert("x-amz-checksum-sha256".to_string(), sha256_b64);
+                store
+                    .put_object_part(bucket, key, &upload_id, part_num, &mut reader, &part_opts)
+                    .await
+            }
+        });
+        let results = futures::future::join_all(tasks).await;
+        for (idx, result) in results.into_iter().enumerate() {
+            let part = result.unwrap_or_else(|err| panic!("concurrent part {} failed: {err:?}", idx + 1));
+            assert_eq!(part.part_num, idx + 1);
+        }
+    }
+
+    #[tokio::test]
     async fn admin_multipart_installation_with_missing_first_erasure_member_keeps_the_full_descriptor() {
         use crate::bucket::metadata_sys::{init_bucket_metadata_sys, test_support::isolated_store_over_temp_disks};
         let (_dirs, store) = isolated_store_over_temp_disks().await;

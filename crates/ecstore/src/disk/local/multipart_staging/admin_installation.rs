@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 pub(crate) const LAYOUT: &str = "admin-multipart-layout";
 pub(crate) const EPOCH: &str = "admin-multipart-installation-epoch";
-const MAX_RECORD: usize = 1024 * 1024;
+pub(crate) const MAX_RECORD: usize = 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,25 +60,52 @@ pub(crate) struct Descriptor {
     pub claimed_parts: std::collections::BTreeMap<usize, String>,
 }
 
-fn location(id: Uuid) -> String {
-    format!("admin-multipart-installation-v1-{id}")
+#[derive(Debug)]
+pub(crate) enum PartClaimError {
+    InvalidState,
+    IdentityConflict,
+    CasConflict,
+    LockBusy,
+    Io,
+}
+
+pub(crate) fn location(id: Uuid) -> String {
+    let shard = format!("{:02x}", id.as_bytes()[0]);
+    format!("{}{shard}/v1-{id}", crate::disk::local::admin_publication::INSTALLATIONS_PREFIX)
 }
 
 impl Descriptor {
-    pub async fn claim_part(&self, disk: &impl DiskAPI, id: Uuid, part: usize, identity: &str) -> Result<()> {
+    pub async fn claim_part(
+        &self,
+        disk: &impl DiskAPI,
+        id: Uuid,
+        part: usize,
+        identity: &str,
+    ) -> std::result::Result<(), PartClaimError> {
         if self.phase != Phase::Closed(true) || !(1..=10_000).contains(&part) {
-            return Err(DiskError::ConditionalDeleteConflict);
+            return Err(PartClaimError::InvalidState);
         }
         if let Some(old) = self.claimed_parts.get(&part) {
             return if old == identity {
                 Ok(())
             } else {
-                Err(DiskError::ConditionalDeleteConflict)
+                Err(PartClaimError::IdentityConflict)
             };
         }
         let mut updated = self.clone();
         updated.claimed_parts.insert(part, identity.to_owned());
-        updated.save(disk, id, Some(self)).await
+        let expected = self.encode().map_err(|_| PartClaimError::Io)?;
+        let replacement = updated.encode().map_err(|_| PartClaimError::Io)?;
+        match disk
+            .compare_and_update_file(RUSTFS_META_BUCKET, &location(id), Some(expected), Some(replacement))
+            .await
+        {
+            Ok(ConditionalFileUpdate::Updated) => Ok(()),
+            Ok(ConditionalFileUpdate::Mismatch) => Err(PartClaimError::CasConflict),
+            Ok(ConditionalFileUpdate::Missing) => Err(PartClaimError::InvalidState),
+            Err(err) if crate::disk::local::admin_publication::is_cas_lock_busy(&err) => Err(PartClaimError::LockBusy),
+            Err(_) => Err(PartClaimError::Io),
+        }
     }
 
     pub fn info(&self) -> Result<FileInfo> {
