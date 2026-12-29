@@ -42,7 +42,7 @@ fn grant(signer: &SigningKey, deployment: &str, organization: Uuid, expires: i64
 }
 
 async fn call(client: &Client, server: &RustFSServer, body: Option<&[u8]>, expected: StatusCode) -> Value {
-    let endpoint = server.management_endpoint().unwrap_or_else(|| server.endpoint());
+    let endpoint = server.management_endpoint().expect("Admin API v5 management listener");
     let (method, path, payload) = match body {
         Some(grant) => (
             Method::POST,
@@ -114,6 +114,7 @@ fn service_credential_is_local_to_its_embedded_server_and_survives_restart() {
             let directory = volume.path().to_str().expect("volume path");
             let a = RustFSServerBuilder::new()
                 .address(format!("127.0.0.1:{}", find_available_port().expect("server A port")))
+                .management_address(format!("127.0.0.1:{}", find_available_port().expect("management A port")))
                 .access_key("license-user-a")
                 .secret_key("license-test-secret-a")
                 .build()
