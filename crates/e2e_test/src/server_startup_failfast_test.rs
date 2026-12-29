@@ -14,8 +14,8 @@
 
 //! Regression tests for e2e harness server-startup behavior.
 //!
-//! A server that dies during startup must be reported immediately instead of
-//! polling until the readiness timeout.
+//! Force a listener conflict so the harness must report a child that exits
+//! during startup instead of polling until the readiness timeout.
 
 #[cfg(test)]
 mod tests {
@@ -32,8 +32,8 @@ mod tests {
         let _ = rustfs_binary_path();
 
         let mut env = RustFSTestEnvironment::new().await.expect("Failed to create test environment");
-        // The v5 harness chooses a free management port unless one is supplied.
-        // Reuse this fixture's S3 address to force a conflict on every platform.
+        // The harness allocates a free management port unless the test supplies one.
+        // Overlap the two listeners explicitly on every platform.
         let console_address = env.address.clone();
         let extra_env = [
             ("RUSTFS_CONSOLE_ENABLE", "true"),

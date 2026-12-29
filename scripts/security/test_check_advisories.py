@@ -417,6 +417,49 @@ class AdvisoryGateTests(unittest.TestCase):
         self.assertEqual(code, gate.EXIT_POLICY_ERROR)
         self.assertIn("invalid_exception_schema", report["reason_codes"])
 
+    def test_transitive_renewal_is_limited_to_two_exact_versions_and_one_deadline(self) -> None:
+        deadline = "2027-08-01T23:59:59Z"
+        for adv_id, crate, version in (
+            ("RUSTSEC-2026-0542", "humantime", "=2.4.0"),
+            ("RUSTSEC-2026-0555", "chrono-tz", "=0.10.4"),
+        ):
+            self.h.write_valid_pair(
+                adv_id=adv_id, crate=crate, affected_versions=version,
+                approved_at="2026-12-29T00:00:00Z", expires_at=deadline,
+            )
+            text = (self.h.repo / ".config/advisory-exceptions.toml").read_text()
+            self.assertEqual(gate.parse_exceptions_registry(text)[1], [])
+            for changed in (
+                text.replace(adv_id, "RUSTSEC-2026-0543"),
+                text.replace(f'crate = "{crate}"', 'crate = "chrono"'),
+                text.replace(version, f">{version}"),
+                text.replace("2026-12-29T00:00:00Z", "2026-11-18T12:17:43Z"),
+                text.replace(deadline, "2027-08-02T00:00:00Z"),
+            ):
+                _, errors = gate.parse_exceptions_registry(changed)
+                self.assertIn("validity_window_exceeded", [error["code"] for error in errors])
+
+    def test_transitive_renewal_requires_independent_approval_and_expires(self) -> None:
+        scope = dict(adv_id="RUSTSEC-2026-0542", crate="humantime", affected_versions="=2.4.0")
+        self.h.write_valid_pair(**scope, approved_at="2026-11-18T12:17:44Z", expires_at="2027-02-01T23:59:59Z")
+        base = self.h.commit("original exception")
+        deadline = "2027-08-01T23:59:59Z"
+        self.h.write_valid_pair(**scope, approved_at="2026-12-29T00:00:00Z", expires_at=deadline)
+        self.h.set_mock(hits=[make_diagnostic(scope["adv_id"], "humantime", "2.4.0", code="unmaintained")])
+        approval = {
+            "approval_reference": "https://github.com/rustfs/rustfs/pull/9492",
+            "advisory_id": scope["adv_id"], "crate": "humantime", "affected_versions": "=2.4.0",
+            "expires_at": deadline, "approver": "reviewer", "approver_association": "MEMBER", "state": "APPROVED",
+        }
+        for records in ([], [{**approval, "approver": "author"}], [{**approval, "expires_at": "2027-02-01T23:59:59Z"}]):
+            report, code = self.h.run(now="2027-02-02T00:00:00Z", base_ref=base, trusted_approvals=records, pr_author="author")
+            self.assertEqual(code, gate.EXIT_POLICY_ERROR)
+            self.assertIn("unapproved_exception_change", report["reason_codes"])
+        report, code = self.h.run(now="2027-02-02T00:00:00Z", base_ref=base, trusted_approvals=[approval], pr_author="author")
+        self.assertEqual(code, gate.EXIT_OK, report["errors"])
+        report, code = self.h.run(now=deadline, base_ref=base, trusted_approvals=[approval], pr_author="author")
+        self.assertEqual(code, gate.EXIT_EXCEPTION_EXPIRED, report["errors"])
+
     def test_scope_mismatch_and_stale_unused_exception_fail_closed(self) -> None:
         # Locked version 0.9.10 outside =0.9.9
         self.h.write_valid_pair(affected_versions="=0.9.9")
