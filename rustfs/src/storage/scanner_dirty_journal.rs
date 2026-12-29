@@ -53,6 +53,7 @@ pub(crate) struct DurableDirtyUsageJournal {
 struct SharedJournal {
     pending: Mutex<PendingJournal>,
     changed: Arc<Notify>,
+    flush_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
     failed_attempts: std::sync::atomic::AtomicU64,
 }
@@ -322,6 +323,7 @@ pub(crate) async fn start_durable_dirty_usage_journal(store: Arc<ECStore>) -> Du
             ..Default::default()
         }),
         changed: changed.clone(),
+        flush_lock: tokio::sync::Mutex::new(()),
         #[cfg(test)]
         failed_attempts: std::sync::atomic::AtomicU64::new(0),
     });
@@ -463,12 +465,15 @@ where
         }
         tokio::time::sleep_until(next_flush).await;
         let Some(current) = shared.upgrade() else { break };
+        let flush_guard = current.flush_lock.lock().await;
         let snapshot = {
             let pending = current.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (pending.revision != pending.persisted_revision).then(|| (pending.state.clone(), pending.revision))
         };
-        drop(current);
-        let Some((snapshot, revision)) = snapshot else { continue };
+        let Some((snapshot, revision)) = snapshot else {
+            drop(flush_guard);
+            continue;
+        };
         let saved = flush_durable_dirty_usage_journal(store_provider(), &owner, &snapshot).await;
         let next_interval = if saved {
             failed_flushes = 0;
@@ -478,7 +483,6 @@ where
             durable_dirty_usage_journal_retry_interval(failed_flushes)
         };
         next_flush = tokio::time::Instant::now() + next_interval;
-        let Some(current) = shared.upgrade() else { break };
         #[cfg(test)]
         if !saved {
             current.failed_attempts.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -490,6 +494,9 @@ where
         if pending.revision != pending.persisted_revision {
             changed.notify_one();
         }
+        drop(pending);
+        drop(flush_guard);
+        drop(current);
     }
 }
 
@@ -499,31 +506,27 @@ async fn flush_pending_durable_dirty_usage_journal(
     owner: &str,
     timeout: Duration,
 ) -> bool {
-    let snapshot = {
-        let pending = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        (pending.revision != pending.persisted_revision).then(|| (pending.state.clone(), pending.revision))
-    };
-    let Some((snapshot, revision)) = snapshot else {
-        return false;
-    };
-    match tokio::time::timeout(timeout, flush_durable_dirty_usage_journal(store, owner, &snapshot)).await {
-        Ok(true) => {
-            let mut pending = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            pending.confirm_flush(revision);
-            drop(pending);
-            shared.changed.notify_one();
-            true
+    let result = tokio::time::timeout(timeout, async {
+        let _flush_guard = shared.flush_lock.lock().await;
+        let snapshot = {
+            let pending = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (pending.revision != pending.persisted_revision).then(|| (pending.state.clone(), pending.revision))
+        };
+        let Some((snapshot, revision)) = snapshot else {
+            return true;
+        };
+        if !flush_durable_dirty_usage_journal(store, owner, &snapshot).await {
+            return false;
         }
-        Ok(false) => {
-            warn!(
-                event = EVENT_SCANNER_DIRTY_USAGE_JOURNAL,
-                component = LOG_COMPONENT_STORAGE,
-                subsystem = LOG_SUBSYSTEM_SCANNER,
-                state = "shutdown_flush_failed",
-                "Scanner dirty journal could not be flushed during shutdown"
-            );
-            false
-        }
+        let mut pending = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.confirm_flush(revision);
+        drop(pending);
+        shared.changed.notify_one();
+        true
+    })
+    .await;
+    match result {
+        Ok(saved) => saved,
         Err(_) => {
             warn!(
                 event = EVENT_SCANNER_DIRTY_USAGE_JOURNAL,
@@ -538,14 +541,14 @@ async fn flush_pending_durable_dirty_usage_journal(
     }
 }
 
-pub(crate) async fn flush_durable_dirty_usage_journal_on_shutdown(store: Arc<ECStore>) {
+pub(crate) async fn flush_durable_dirty_usage_journal_on_shutdown(store: Arc<ECStore>) -> bool {
     let shared = SHUTDOWN_JOURNAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .and_then(Weak::upgrade);
     let Some(shared) = shared else {
-        return;
+        return true;
     };
     let node_name = rustfs_common::get_global_local_node_name().await;
     let Some(owner) = durable_dirty_usage_owner(&node_name) else {
@@ -556,10 +559,21 @@ pub(crate) async fn flush_durable_dirty_usage_journal_on_shutdown(store: Arc<ECS
             state = "shutdown_owner_unavailable",
             "Scanner dirty journal owner is unavailable during shutdown"
         );
-        return;
+        return false;
     };
-    let _ = flush_pending_durable_dirty_usage_journal(&shared, store, &owner, DURABLE_DIRTY_USAGE_JOURNAL_SHUTDOWN_FLUSH_TIMEOUT)
-        .await;
+    let flushed =
+        flush_pending_durable_dirty_usage_journal(&shared, store, &owner, DURABLE_DIRTY_USAGE_JOURNAL_SHUTDOWN_FLUSH_TIMEOUT)
+            .await;
+    if !flushed {
+        warn!(
+            event = EVENT_SCANNER_DIRTY_USAGE_JOURNAL,
+            component = LOG_COMPONENT_STORAGE,
+            subsystem = LOG_SUBSYSTEM_SCANNER,
+            state = "shutdown_flush_failed",
+            "Scanner dirty journal could not be flushed during shutdown"
+        );
+    }
+    flushed
 }
 
 async fn flush_durable_dirty_usage_journal(store: Arc<ECStore>, owner: &str, state: &JournalState) -> bool {
@@ -897,6 +911,7 @@ mod tests {
         let shared = Arc::new(SharedJournal {
             pending: Mutex::new(PendingJournal::default()),
             changed: Arc::new(Notify::new()),
+            flush_lock: tokio::sync::Mutex::new(()),
             failed_attempts: std::sync::atomic::AtomicU64::new(0),
         });
         let handle = DurableDirtyUsageJournal {
@@ -956,6 +971,7 @@ mod tests {
         let shared = Arc::new(SharedJournal {
             pending: Mutex::new(PendingJournal::default()),
             changed: Arc::new(Notify::new()),
+            flush_lock: tokio::sync::Mutex::new(()),
             failed_attempts: std::sync::atomic::AtomicU64::new(0),
         });
         let handle = DurableDirtyUsageJournal {
@@ -1029,6 +1045,7 @@ mod tests {
         let shared = Arc::new(SharedJournal {
             pending: Mutex::new(PendingJournal::default()),
             changed: Arc::new(Notify::new()),
+            flush_lock: tokio::sync::Mutex::new(()),
             failed_attempts: std::sync::atomic::AtomicU64::new(0),
         });
         let revision = {
@@ -1050,8 +1067,39 @@ mod tests {
         let (saved, _) = decode_owned_replay_record(&owner, &bytes).expect("shutdown replay record");
         assert_eq!(saved.buckets["shutdown-bucket"].generation, 7);
         assert!(
-            !flush_pending_durable_dirty_usage_journal(&shared, env.ecstore.clone(), &owner, Duration::from_secs(5)).await,
-            "a fully persisted journal must not be rewritten on shutdown"
+            flush_pending_durable_dirty_usage_journal(&shared, env.ecstore.clone(), &owner, Duration::from_secs(5)).await,
+            "a fully persisted journal is a successful shutdown flush without rewriting"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn shutdown_flush_waits_for_in_flight_journal_flush() {
+        let env = journal_test_env().await;
+        let owner = durable_dirty_usage_owner("shutdown-lock:9000").expect("owner");
+        let mut pending = PendingJournal::default();
+        pending.state.record_mutation(
+            "shutdown-lock".to_string(),
+            "prefix/object",
+            7,
+            SegmentInvalidationProducerIdentity::PutObject,
+        );
+        pending.changed();
+        let shared = Arc::new(SharedJournal {
+            pending: Mutex::new(pending),
+            changed: Arc::new(Notify::new()),
+            flush_lock: tokio::sync::Mutex::new(()),
+            failed_attempts: std::sync::atomic::AtomicU64::new(0),
+        });
+        let in_flight = shared.flush_lock.lock().await;
+        assert!(
+            !flush_pending_durable_dirty_usage_journal(&shared, env.ecstore.clone(), &owner, Duration::from_millis(50)).await,
+            "shutdown flush must wait behind an in-flight flush and report failure on timeout"
+        );
+        drop(in_flight);
+        assert!(
+            flush_pending_durable_dirty_usage_journal(&shared, env.ecstore.clone(), &owner, Duration::from_secs(5)).await,
+            "shutdown flush must persist once the in-flight flush releases the lock"
         );
     }
 
@@ -1081,6 +1129,7 @@ mod tests {
         let shared = Arc::new(SharedJournal {
             pending: Mutex::new(pending),
             changed: changed.clone(),
+            flush_lock: tokio::sync::Mutex::new(()),
             failed_attempts: std::sync::atomic::AtomicU64::new(0),
         });
         let handle = DurableDirtyUsageJournal {
@@ -1144,6 +1193,7 @@ mod tests {
         let shared = Arc::new(SharedJournal {
             pending: Mutex::new(PendingJournal::default()),
             changed: changed.clone(),
+            flush_lock: tokio::sync::Mutex::new(()),
             failed_attempts: std::sync::atomic::AtomicU64::new(0),
         });
         let handle = DurableDirtyUsageJournal {
@@ -1354,6 +1404,7 @@ mod tests {
         let shared = Arc::new(SharedJournal {
             pending: Mutex::new(PendingJournal::default()),
             changed: Arc::new(Notify::new()),
+            flush_lock: tokio::sync::Mutex::new(()),
             failed_attempts: std::sync::atomic::AtomicU64::new(0),
         });
         let handle = DurableDirtyUsageJournal {
