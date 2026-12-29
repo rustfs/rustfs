@@ -342,6 +342,19 @@ pub(crate) type StorageError = EcstoreStorageError;
 pub type ScannerGetObjectReader = <ECStore as ObjectIO>::GetObjectReader;
 pub type ScannerObjectInfo = <ECStore as ObjectOperations>::ObjectInfo;
 pub type ScannerObjectOptions = <ECStore as ObjectOperations>::ObjectOptions;
+
+/// Options for scanner-owned internal reads (caches, checkpoints, progress and
+/// bookkeeping objects). These are unlocked helper reads, not user requests, so
+/// they must not enqueue read-repair heals for objects other writers are still
+/// committing or replacing.
+pub(crate) fn scanner_internal_read_options() -> ScannerObjectOptions {
+    ScannerObjectOptions {
+        no_lock: true,
+        suppress_read_repair: true,
+        ..Default::default()
+    }
+}
+
 pub type ScannerObjectToDelete = ObjectToDelete;
 pub type ScannerPutObjReader = <ECStore as ObjectIO>::PutObjectReader;
 
@@ -1389,6 +1402,13 @@ mod tests {
                 .as_ref(),
             ["COLD".to_string(), "WARM".to_string()]
         );
+    }
+
+    #[test]
+    fn internal_scanner_reads_never_enqueue_read_repair() {
+        let opts = scanner_internal_read_options();
+        assert!(opts.no_lock);
+        assert!(opts.suppress_read_repair);
     }
 
     #[test]

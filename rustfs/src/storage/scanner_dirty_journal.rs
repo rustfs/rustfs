@@ -34,6 +34,15 @@ const DURABLE_DIRTY_USAGE_REPLAY_MAX_ENTRIES: usize = 1024;
 const DURABLE_DIRTY_USAGE_REPLAY_MAX_TOP_LEVEL_ENTRIES: usize = 128;
 const DURABLE_DIRTY_USAGE_JOURNAL_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const DURABLE_DIRTY_USAGE_JOURNAL_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const DURABLE_DIRTY_USAGE_JOURNAL_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+fn durable_dirty_usage_journal_retry_interval(failed_attempts: u32) -> Duration {
+    let exponent = failed_attempts.saturating_sub(1).min(31);
+    let multiplier = 1u32.checked_shl(exponent).unwrap_or(u32::MAX);
+    DURABLE_DIRTY_USAGE_JOURNAL_RETRY_INTERVAL
+        .saturating_mul(multiplier)
+        .min(DURABLE_DIRTY_USAGE_JOURNAL_RETRY_MAX_INTERVAL)
+}
 
 #[derive(Clone)]
 pub(crate) struct DurableDirtyUsageJournal {
@@ -84,17 +93,26 @@ impl DurableDirtyUsageJournal {
 
     pub(crate) fn clear_confirmed_buckets(&self, cleared: Vec<ScannerDirtyUsageBucket>) {
         let Some(shared) = &self.shared else { return };
-        {
+        let changed = {
             let mut pending = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            pending.state.clear_buckets(&cleared);
+            let mut changed = pending.state.clear_buckets(&cleared);
             // Observer callbacks run after scanner locks are released. Recheck under
             // the journal lock so an intervening unknown mutation cannot lose its marker.
-            if pending.state.buckets.is_empty() && !rustfs_scanner::scanner_dirty_usage_state().pending {
+            if pending.state.buckets.is_empty()
+                && !rustfs_scanner::scanner_dirty_usage_state().pending
+                && pending.state.invalidated
+            {
                 pending.state.invalidated = false;
+                changed = true;
             }
-            pending.changed();
+            if changed {
+                pending.changed();
+            }
+            changed
+        };
+        if changed {
+            shared.changed.notify_one();
         }
-        shared.changed.notify_one();
     }
 }
 
@@ -179,7 +197,8 @@ impl JournalState {
         }
     }
 
-    fn clear_buckets(&mut self, cleared: &[ScannerDirtyUsageBucket]) {
+    fn clear_buckets(&mut self, cleared: &[ScannerDirtyUsageBucket]) -> bool {
+        let mut changed = false;
         for entry in cleared {
             if self
                 .buckets
@@ -188,8 +207,10 @@ impl JournalState {
                 && let Some(removed) = self.buckets.remove(&entry.bucket)
             {
                 self.scope_bytes = self.scope_bytes.saturating_sub(journal_scope_bytes(&removed.scope));
+                changed = true;
             }
         }
+        changed
     }
 
     fn replay_entries(&self) -> Option<Vec<ScannerDurableDirtyUsageReplayEntry>> {
@@ -428,6 +449,7 @@ where
     F: Fn() -> Arc<ECStore> + Send + 'static,
 {
     let mut next_flush = tokio::time::Instant::now() + DURABLE_DIRTY_USAGE_JOURNAL_FLUSH_INTERVAL;
+    let mut failed_flushes = 0_u32;
     loop {
         changed.notified().await;
         if shared.strong_count() == 0 {
@@ -442,12 +464,14 @@ where
         drop(current);
         let Some((snapshot, revision)) = snapshot else { continue };
         let saved = flush_durable_dirty_usage_journal(store_provider(), &owner, &snapshot).await;
-        next_flush = tokio::time::Instant::now()
-            + if saved {
-                DURABLE_DIRTY_USAGE_JOURNAL_FLUSH_INTERVAL
-            } else {
-                DURABLE_DIRTY_USAGE_JOURNAL_RETRY_INTERVAL
-            };
+        let next_interval = if saved {
+            failed_flushes = 0;
+            DURABLE_DIRTY_USAGE_JOURNAL_FLUSH_INTERVAL
+        } else {
+            failed_flushes = failed_flushes.saturating_add(1);
+            durable_dirty_usage_journal_retry_interval(failed_flushes)
+        };
+        next_flush = tokio::time::Instant::now() + next_interval;
         let Some(current) = shared.upgrade() else { break };
         #[cfg(test)]
         if !saved {
@@ -569,10 +593,11 @@ fn durable_dirty_usage_top_level_entry(object: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DURABLE_DIRTY_USAGE_REPLAY_MAX_BYTES, DURABLE_DIRTY_USAGE_REPLAY_MAX_TOP_LEVEL_ENTRIES, DurableDirtyUsageJournal,
-        JournalState, OwnedReplayRecord, PendingJournal, SharedJournal, decode_owned_replay_record, durable_dirty_usage_owner,
-        durable_dirty_usage_replay_object, encode_owned_replay_record, flush_durable_dirty_usage_journal,
-        replay_durable_dirty_usage_journal, run_durable_dirty_usage_journal,
+        DURABLE_DIRTY_USAGE_JOURNAL_RETRY_MAX_INTERVAL, DURABLE_DIRTY_USAGE_REPLAY_MAX_BYTES,
+        DURABLE_DIRTY_USAGE_REPLAY_MAX_TOP_LEVEL_ENTRIES, DurableDirtyUsageJournal, JournalState, OwnedReplayRecord,
+        PendingJournal, SharedJournal, decode_owned_replay_record, durable_dirty_usage_journal_retry_interval,
+        durable_dirty_usage_owner, durable_dirty_usage_replay_object, encode_owned_replay_record,
+        flush_durable_dirty_usage_journal, replay_durable_dirty_usage_journal, run_durable_dirty_usage_journal,
     };
     use rustfs_scanner::{
         ScannerDirtyUsageBucket, ScannerDurableDirtyUsageReplayEntry, ScannerDurableDirtyUsageReplayRecord,
@@ -772,6 +797,63 @@ mod tests {
         let record: OwnedReplayRecord = serde_json::from_slice(&bytes).expect("marker");
         assert!(record.replay.is_none());
         assert!(decode_owned_replay_record(&owner, &bytes).is_none());
+    }
+
+    #[test]
+    fn journal_retry_backoff_scales_and_caps() {
+        let expected = [5, 10, 20, 40, 80, 160, 300, 300];
+        for (attempt, seconds) in expected.into_iter().enumerate() {
+            assert_eq!(
+                durable_dirty_usage_journal_retry_interval(u32::try_from(attempt + 1).expect("attempt fits")),
+                Duration::from_secs(seconds),
+                "attempt {}",
+                attempt + 1
+            );
+        }
+        assert_eq!(
+            durable_dirty_usage_journal_retry_interval(u32::MAX),
+            DURABLE_DIRTY_USAGE_JOURNAL_RETRY_MAX_INTERVAL
+        );
+    }
+
+    #[test]
+    fn clearing_absent_buckets_does_not_bump_the_journal_revision() {
+        let shared = Arc::new(SharedJournal {
+            pending: Mutex::new(PendingJournal::default()),
+            changed: Arc::new(Notify::new()),
+            failed_attempts: std::sync::atomic::AtomicU64::new(0),
+        });
+        let handle = DurableDirtyUsageJournal {
+            shared: Some(shared.clone()),
+        };
+        handle.clear_confirmed_buckets(vec![ScannerDirtyUsageBucket {
+            bucket: "absent".to_string(),
+            generation: 1,
+        }]);
+        assert_eq!(shared.pending.lock().expect("pending").revision, 0);
+
+        {
+            let mut pending = shared.pending.lock().expect("pending");
+            pending
+                .state
+                .record_mutation("present".to_string(), "object", 7, SegmentInvalidationProducerIdentity::PutObject);
+            pending.changed();
+        }
+        let revision = shared.pending.lock().expect("pending").revision;
+        handle.clear_confirmed_buckets(vec![ScannerDirtyUsageBucket {
+            bucket: "present".to_string(),
+            generation: 6,
+        }]);
+        assert_eq!(
+            shared.pending.lock().expect("pending").revision,
+            revision,
+            "a stale clear that removed nothing must not wake a flush"
+        );
+        handle.clear_confirmed_buckets(vec![ScannerDirtyUsageBucket {
+            bucket: "present".to_string(),
+            generation: 7,
+        }]);
+        assert_eq!(shared.pending.lock().expect("pending").revision, revision + 1);
     }
 
     #[test]

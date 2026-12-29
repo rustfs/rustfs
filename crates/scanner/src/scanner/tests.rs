@@ -10453,6 +10453,48 @@ fn usage_bootstrap_rebuild_bypasses_clean_idle_until_authoritative_cycle() {
 }
 
 #[test]
+fn failed_cycle_backoff_keeps_bootstrap_retries_above_the_clamp() {
+    for outcome in [
+        ScannerCycleOutcome::Deferred(ScannerCycleDeferReason::ActivityBaselineUnavailable),
+        ScannerCycleOutcome::Failed,
+        ScannerCycleOutcome::StatePersistenceFailed,
+    ] {
+        assert!(scanner_cycle_outcome_retries_with_deferred_backoff(outcome), "{outcome:?}");
+    }
+    for outcome in [
+        ScannerCycleOutcome::Completed,
+        ScannerCycleOutcome::CompletedWithPendingMaintenance,
+        ScannerCycleOutcome::Partial,
+        ScannerCycleOutcome::Superseded,
+    ] {
+        assert!(!scanner_cycle_outcome_retries_with_deferred_backoff(outcome), "{outcome:?}");
+    }
+
+    let config = ScannerRuntimeConfig {
+        cycle_interval: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let mut deferred = ScannerRetryBackoff::default();
+    for (outcome, expected_secs) in [
+        (ScannerCycleOutcome::Failed, Some(5)),
+        (ScannerCycleOutcome::Failed, Some(10)),
+        (ScannerCycleOutcome::Failed, Some(20)),
+        (ScannerCycleOutcome::Completed, None),
+    ] {
+        deferred.record_retryable_cycle(scanner_cycle_outcome_retries_with_deferred_backoff(outcome));
+        assert_eq!(scanner_deferred_retry_interval(deferred, &config), expected_secs.map(Duration::from_secs));
+    }
+
+    deferred.record_retryable_cycle(scanner_cycle_outcome_retries_with_deferred_backoff(ScannerCycleOutcome::Failed));
+    let interval = scanner_deferred_retry_interval(deferred, &config).expect("failed-cycle retry interval");
+    assert_eq!(interval, Duration::from_secs(5));
+    let rebuild = ScannerUsageBootstrapRebuild::from_startup(PersistedUsageFloorStartup::BootstrapPending);
+    let mut plan = scanner_cycle_wait_plan(&config, ScannerCleanIdleBackoff::default(), false, std::convert::identity);
+    plan.delay = interval;
+    assert_eq!(rebuild.wait_plan(plan, Some(interval)).delay, interval);
+}
+
+#[test]
 fn superseded_retry_preserves_full_maintenance_boundaries() {
     let features = ScannerMaintenanceFeatures::default();
     for (wake, ordinary_full, retry_full) in [

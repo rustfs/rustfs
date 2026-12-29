@@ -4088,7 +4088,7 @@ pub(crate) fn bump_local_meta_mutation_gen() {
 /// known non-authority scanner, data-usage, and shutdown-marker paths.
 ///
 /// Only exact paths for `unclean-shutdown`, scanner summaries, usage caches,
-/// bucket scan progress and scanner replay records skip the generation bump.
+/// paged usage-cache blocks, bucket scan progress and scanner replay records skip the generation bump.
 /// Transaction cleanup can target `/<uuid>` or its `xl.meta.bkp` rollback file.
 /// All bucket authority files (`.metadata.bin`, `.bucket-incarnation`), bucket
 /// metadata directories (including names ending in `.usage-cache.bin`), and any
@@ -4100,6 +4100,22 @@ pub(crate) fn maybe_bump_local_meta_mutation_gen_for_path(volume: &str, path: &s
     if !is_non_authority_meta_bucket_path(path) {
         bump_local_meta_mutation_gen();
     }
+}
+
+fn is_usage_cache_page_path(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(crate::data_usage::DATA_USAGE_CACHE_NAME)
+        .map(|rest| rest.strip_prefix(".bkp").unwrap_or(rest))
+        .and_then(|rest| rest.strip_prefix(".pages/"))
+    else {
+        return false;
+    };
+    let Some((bundle, leaf)) = rest.split_once('/') else {
+        return false;
+    };
+    !leaf.contains('/')
+        && Uuid::parse_str(bundle).is_ok_and(|id| !id.is_nil() && id.hyphenated().to_string() == bundle)
+        && (rustfs_utils::crypto::is_sha256_checksum(leaf) || leaf == "staging")
 }
 
 fn is_non_authority_meta_bucket_path(path: &str) -> bool {
@@ -4136,6 +4152,9 @@ fn is_non_authority_meta_bucket_path(path: &str) -> bool {
     if rest.is_empty() {
         return false;
     }
+    if is_usage_cache_page_path(rest) {
+        return true;
+    }
     match rest.split_once('/') {
         None => {
             let base = rest.strip_suffix(".bkp").unwrap_or(rest);
@@ -4161,8 +4180,11 @@ fn is_non_authority_meta_bucket_path(path: &str) -> bool {
                 && !bucket.contains('/')
                 && bucket != "."
                 && bucket != ".."
-                && !name.contains('/')
-                && name.strip_suffix(".bkp").unwrap_or(name) == crate::data_usage::DATA_USAGE_CACHE_NAME
+                && if is_usage_cache_page_path(name) {
+                    !crate::store::utils::is_reserved_or_invalid_bucket(bucket, false)
+                } else {
+                    !name.contains('/') && name.strip_suffix(".bkp").unwrap_or(name) == crate::data_usage::DATA_USAGE_CACHE_NAME
+                }
         }
     }
 }
@@ -11749,6 +11771,13 @@ mod tests {
             format!("buckets/{bucket}/.usage-cache.bin"),
             format!("buckets/{bucket}/.usage-cache.bin.bkp"),
             format!("buckets/{bucket}/.usage-cache.bin.bkp/{tx_uuid}"),
+            format!("buckets/.usage-cache.bin.pages/{tx_uuid}/{}", "b".repeat(64)),
+            format!("buckets/.usage-cache.bin.pages/{tx_uuid}/staging"),
+            format!("buckets/.usage-cache.bin.bkp.pages/{tx_uuid}/{}", "b".repeat(64)),
+            format!("buckets/{bucket}/.usage-cache.bin.pages/{tx_uuid}/{}", "b".repeat(64)),
+            format!("buckets/{bucket}/.usage-cache.bin.pages/{tx_uuid}/staging"),
+            format!("buckets/{bucket}/.usage-cache.bin.bkp.pages/{tx_uuid}/staging"),
+            format!("buckets/.usage-cache.bin.pages/{tx_uuid}/{}/{rollback}", "b".repeat(64)),
             "buckets/.usage.v2.json".to_string(),
             "buckets/.usage.v2.json.bkp".to_string(),
             "buckets/.usage.v2.json.recovery-pending.json".to_string(),
@@ -11822,6 +11851,14 @@ mod tests {
             format!("{progress}/{rollback}/extra"),
             format!("buckets/{bucket}/.metadata.bin/{rollback}"),
             format!("buckets/{bucket}/.bucket-incarnation/{rollback}"),
+            format!("buckets/.usage-cache.bin.pages/not-a-uuid/{}", "b".repeat(64)),
+            "buckets/.usage-cache.bin.pages/00000000-0000-0000-0000-000000000000/staging".to_string(),
+            format!("buckets/.usage-cache.bin.pages/{tx_uuid}/not-a-sha256"),
+            format!("buckets/.usage-cache.bin.pages/{tx_uuid}/staging/extra"),
+            format!("buckets/.usage-cache.bin.bkp.bkp.pages/{tx_uuid}/staging"),
+            format!("buckets/.rustfs.sys/.usage-cache.bin.pages/{tx_uuid}/staging"),
+            format!("buckets/{bucket}/.usage-cache.bin.pages/{tx_uuid}/not-a-sha256"),
+            format!("buckets/{bucket}/nested/.usage-cache.bin.pages/{tx_uuid}/staging"),
             format!("{replay}/.bucket-incarnation"),
             format!("{replay}.bkp"),
             format!("{}/{}.json", rustfs_data_usage::DURABLE_DIRTY_USAGE_REPLAY_PREFIX, "A".repeat(64)),

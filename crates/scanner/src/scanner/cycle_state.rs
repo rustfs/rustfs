@@ -1556,10 +1556,7 @@ async fn read_cycle_recovery_marker_bytes(
             DATA_USAGE_BLOOM_RECOVERY_PATH.as_str(),
             None,
             http::HeaderMap::new(),
-            &ScannerObjectOptions {
-                no_lock: true,
-                ..Default::default()
-            },
+            &crate::scanner_internal_read_options(),
         )
         .await
     {
@@ -1610,10 +1607,7 @@ async fn read_cycle_recovery_marker_revision(
             DATA_USAGE_BLOOM_RECOVERY_PATH.as_str(),
             None,
             http::HeaderMap::new(),
-            &ScannerObjectOptions {
-                no_lock: true,
-                ..Default::default()
-            },
+            &crate::scanner_internal_read_options(),
         )
         .await
     {
@@ -1846,10 +1840,7 @@ async fn load_scanner_cycle_state_inner(
             DATA_USAGE_BLOOM_NAME_PATH.as_str(),
             None,
             http::HeaderMap::new(),
-            &ScannerObjectOptions {
-                no_lock: true,
-                ..Default::default()
-            },
+            &crate::scanner_internal_read_options(),
         )
         .await
     {
@@ -2174,10 +2165,7 @@ async fn reset_cycle_under_lock(
             DATA_USAGE_BLOOM_NAME_PATH.as_str(),
             None,
             http::HeaderMap::new(),
-            &ScannerObjectOptions {
-                no_lock: true,
-                ..Default::default()
-            },
+            &crate::scanner_internal_read_options(),
         )
         .await
     {
@@ -2669,10 +2657,7 @@ async fn read_cycle_state_for_usage_reset(
             DATA_USAGE_BLOOM_NAME_PATH.as_str(),
             None,
             http::HeaderMap::new(),
-            &ScannerObjectOptions {
-                no_lock: true,
-                ..Default::default()
-            },
+            &crate::scanner_internal_read_options(),
         )
         .await
     {

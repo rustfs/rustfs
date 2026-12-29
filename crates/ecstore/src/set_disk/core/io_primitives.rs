@@ -7170,7 +7170,7 @@ impl SetDisks {
         old_dir: &str,
         c: &OldDataDirCleanup,
     ) {
-        let actions = old_data_dir_cleanup_actions(c);
+        let actions = old_data_dir_cleanup_actions(bucket, c);
 
         rustfs_io_metrics::record_old_data_dir_cleanup(c.attempted, c.reclaimed, c.unreclaimed_disks.len(), c.below_quorum);
 
@@ -9027,8 +9027,8 @@ fn classify_old_data_dir_cleanup(
     }
 }
 
-/// Decision derived purely from a cleanup receipt, kept separate from `&self`
-/// so the policy is unit-testable (backlog#898 §6).
+/// Decision derived from a cleanup receipt and bucket context, kept separate
+/// from `&self` so the policy is unit-testable (backlog#898 §6).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(in crate::set_disk) struct CleanupActions {
     pub warn: bool,
@@ -9037,12 +9037,16 @@ pub(in crate::set_disk) struct CleanupActions {
 }
 
 /// Decide what to do about a cleanup receipt. Residue is the only trigger for
-/// the leak metric and the heal enqueue; `below_quorum` only widens the warn.
-fn old_data_dir_cleanup_actions(c: &OldDataDirCleanup) -> CleanupActions {
+/// the leak metric and the heal enqueue, except that system metadata never
+/// enqueues object-MRF heals; `below_quorum` only widens the warn.
+fn old_data_dir_cleanup_actions(bucket: &str, c: &OldDataDirCleanup) -> CleanupActions {
     CleanupActions {
         warn: c.has_residue() || c.below_quorum,
         emit_leak_metric: c.has_residue(),
-        enqueue_heal: c.has_residue(),
+        // System metadata repair remains with the writer's deployment and
+        // transaction fence; an object-MRF heal cannot authorize it, and an idle
+        // scanner retry loop over `.rustfs.sys` ephemeral objects would amplify writes.
+        enqueue_heal: c.has_residue() && !crate::bucket::utils::is_meta_bucketname(bucket),
     }
 }
 
@@ -18823,7 +18827,7 @@ mod tests {
         let attempted = [true, true, true];
         let receipt = classify_old_data_dir_cleanup(&errs, attempted.into_iter(), 2);
         assert!(receipt.has_residue());
-        let actions = old_data_dir_cleanup_actions(&receipt);
+        let actions = old_data_dir_cleanup_actions("user-bucket", &receipt);
         assert!(actions.emit_leak_metric, "persistent residue must be recorded by an observable metric");
         assert!(actions.enqueue_heal, "persistent residue must enqueue a heal (disk-health signal)");
         assert!(actions.warn);
@@ -18833,7 +18837,18 @@ mod tests {
     #[test]
     fn clean_cleanup_receipt_triggers_no_actions() {
         let receipt = classify_old_data_dir_cleanup(&[None, None], [true, true].into_iter(), 1);
-        assert_eq!(old_data_dir_cleanup_actions(&receipt), CleanupActions::default());
+        assert_eq!(old_data_dir_cleanup_actions("user-bucket", &receipt), CleanupActions::default());
+    }
+
+    #[test]
+    fn system_metadata_old_data_cleanup_residue_does_not_enqueue_heal() {
+        let receipt = classify_old_data_dir_cleanup(&[Some(DiskError::other("disk down")), None], [true, true].into_iter(), 1);
+        assert!(receipt.has_residue());
+        let system_actions = old_data_dir_cleanup_actions(crate::disk::RUSTFS_META_BUCKET, &receipt);
+        assert!(system_actions.emit_leak_metric);
+        assert!(!system_actions.enqueue_heal);
+        assert!(system_actions.warn);
+        assert!(old_data_dir_cleanup_actions("user-bucket", &receipt).enqueue_heal);
     }
 
     // ------------------------------------------------------------------

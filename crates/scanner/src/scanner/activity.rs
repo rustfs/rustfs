@@ -95,6 +95,13 @@ pub(crate) fn scanner_cycle_outcome_with_pending_maintenance(
     }
 }
 
+pub(super) fn scanner_cycle_outcome_retries_with_deferred_backoff(outcome: ScannerCycleOutcome) -> bool {
+    matches!(
+        outcome,
+        ScannerCycleOutcome::Deferred(_) | ScannerCycleOutcome::StatePersistenceFailed | ScannerCycleOutcome::Failed
+    )
+}
+
 pub(super) async fn remote_dirty_usage_acknowledgement_pending<F, E, C, CF>(
     cycle: u64,
     acknowledgement_count: usize,
