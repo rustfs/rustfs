@@ -410,7 +410,7 @@ pub(super) async fn authorize(
     let credentials = RequestCredentials::without_secret_key(identity.access_key_id().to_owned(), session);
     if matches!(
         request.operation,
-        ops::put_v3_storage_units::NAME | ops::get_v3_license::NAME | ops::put_v3_license::NAME
+        ops::put_v3_storage_units::NAME | ops::get_v5_server_license::NAME | ops::post_v5_server_license_import::NAME
     ) {
         let required = permission(request)?;
         let transport = context.server_extensions();
@@ -771,6 +771,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_scanner_progress::NAME => {
             Some((ops::get_v5_scanner_progress::AUTH, Some(AdminAction::ServerInfoAdminAction)))
         }
+        ops::get_v5_server_license::NAME => Some((ops::get_v5_server_license::AUTH, Some(AdminAction::ServerInfoAdminAction))),
         ops::get_v5_service_accounts::NAME => {
             Some((ops::get_v5_service_accounts::AUTH, Some(AdminAction::ListServiceAccountsAdminAction)))
         }
@@ -1114,6 +1115,9 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_scanner_reset_usage::NAME => {
             Some((ops::post_v5_scanner_reset_usage::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
         }
+        ops::post_v5_server_license_import::NAME => {
+            Some((ops::post_v5_server_license_import::AUTH, Some(AdminAction::ConfigUpdateAdminAction)))
+        }
         ops::post_v5_service_accounts::NAME => {
             Some((ops::post_v5_service_accounts::AUTH, Some(AdminAction::CreateServiceAccountAdminAction)))
         }
@@ -1408,13 +1412,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         | ops::get_v4_heal_mrf_cluster_responsibilities::NAME
         | ops::get_v4_heal_mrf_cluster_responsibilities_by_node_id_by_id::NAME
         | ops::post_v4_heal_mrf_cluster_responsibilities_actions::NAME => (AdminAction::HealAdminAction, ResourceShape::Service),
-        ops::get_v3_license::NAME
-        | ops::get_v3_version_check::NAME
-        | ops::get_v3_scanner_config::NAME
-        | ops::get_v3_scanner_progress::NAME => (AdminAction::ServerInfoAdminAction, ResourceShape::Service),
-        ops::put_v3_license::NAME | ops::put_v3_scanner_config::NAME => {
-            (AdminAction::ConfigUpdateAdminAction, ResourceShape::Service)
+        ops::get_v3_version_check::NAME | ops::get_v3_scanner_config::NAME | ops::get_v3_scanner_progress::NAME => {
+            (AdminAction::ServerInfoAdminAction, ResourceShape::Service)
         }
+        ops::put_v3_scanner_config::NAME => (AdminAction::ConfigUpdateAdminAction, ResourceShape::Service),
         ops::get_v3_pools_maintenance_status::NAME => match request.action {
             "admin:ServerInfo" => (AdminAction::ServerInfoAdminAction, ResourceShape::Service),
             "admin:Decommission" => (AdminAction::DecommissionAdminAction, ResourceShape::Service),
@@ -1454,8 +1455,12 @@ mod tests {
     #[test]
     fn server_license_routes_require_the_exact_action_before_reading_the_body() {
         for (name, action, expected) in [
-            (ops::get_v3_license::NAME, "admin:ServerInfo", AdminAction::ServerInfoAdminAction),
-            (ops::put_v3_license::NAME, "admin:ConfigUpdate", AdminAction::ConfigUpdateAdminAction),
+            (ops::get_v5_server_license::NAME, "admin:ServerInfo", AdminAction::ServerInfoAdminAction),
+            (
+                ops::post_v5_server_license_import::NAME,
+                "admin:ConfigUpdate",
+                AdminAction::ConfigUpdateAdminAction,
+            ),
         ] {
             let mut req = route(name, AuthRequirement::new(action, ResourceShape::Service), None);
             assert_eq!(

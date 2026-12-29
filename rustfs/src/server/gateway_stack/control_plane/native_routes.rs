@@ -73,7 +73,6 @@ native_routes!(
     delete_v5_users_by_user::DeleteV5UsersByUser,
     get_media_v5_artifacts_by_artifact::GetMediaV5ArtifactsByArtifact,
     get_v3_bucket_etag_by_bucket::GetV3BucketEtagByBucket,
-    get_v3_license::GetV3License,
     get_v3_pools_maintenance_status::GetV3PoolsMaintenanceStatus,
     get_v3_replication_legacy_metadata::GetV3ReplicationLegacyMetadata,
     get_v3_scanner_config::GetV3ScannerConfig,
@@ -190,6 +189,7 @@ native_routes!(
     get_v5_scanner::GetV5Scanner,
     get_v5_scanner_config::GetV5ScannerConfig,
     get_v5_scanner_progress::GetV5ScannerProgress,
+    get_v5_server_license::GetV5ServerLicense,
     get_v5_service_accounts::GetV5ServiceAccounts,
     get_v5_service_accounts_by_service_account::GetV5ServiceAccountsByServiceAccount,
     get_v5_site_replication::GetV5SiteReplication,
@@ -390,6 +390,7 @@ native_routes!(
     post_v5_replication_diffs::PostV5ReplicationDiffs,
     post_v5_scanner_reset_cycle::PostV5ScannerResetCycle,
     post_v5_scanner_reset_usage::PostV5ScannerResetUsage,
+    post_v5_server_license_import::PostV5ServerLicenseImport,
     post_v5_service_accounts::PostV5ServiceAccounts,
     post_v5_service_accounts_batch_delete::PostV5ServiceAccountsBatchDelete,
     post_v5_service_accounts_by_service_account_rotate_secret::PostV5ServiceAccountsByServiceAccountRotateSecret,
@@ -425,7 +426,6 @@ native_routes!(
     post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key::PostV5VectorBucketsByVectorBucketIndexesByIndexVectorsQueryByKey,
     put_media_v5_uploads_by_upload::PutMediaV5UploadsByUpload,
     put_v3_bucket_etag_by_bucket::PutV3BucketEtagByBucket,
-    put_v3_license::PutV3License,
     put_v3_scanner_config::PutV3ScannerConfig,
     put_v3_site_replication_peer_remove_v2::PutV3SiteReplicationPeerRemoveV2,
     put_v3_site_replication_remove_v2::PutV3SiteReplicationRemoveV2,
@@ -501,8 +501,8 @@ mod tests {
             .iter()
             .copied()
             .partition::<Vec<&RouteRecord>, _>(|record| crate::admin::route_table::is_admin_v5_path(record.path));
-        assert_eq!(legacy.iter().filter(|record| record.method == "GET").count(), 17);
-        assert_eq!(legacy.iter().filter(|record| record.method != "GET").count(), 26);
+        assert_eq!(legacy.iter().filter(|record| record.method == "GET").count(), 16);
+        assert_eq!(legacy.iter().filter(|record| record.method != "GET").count(), 25);
 
         // A newly declared method must reach the native dialect on its exact verb and path.
         let spec: serde_json::Value = serde_json::from_str(include_str!("../../../admin/openapi.v5.json")).unwrap();
