@@ -28,6 +28,14 @@ use crate::set_disk::{ObjectLockDiagGuard, is_object_lock_diag_enabled};
 use futures::FutureExt as _;
 use std::sync::Arc;
 
+fn metadata_less_reclaimable_part_entry(entry_name: &str) -> bool {
+    metadata_less_part_file(entry_name)
+        || entry_name.strip_suffix(".meta").is_some_and(metadata_less_part_file)
+        || entry_name.split_once(".integrity.").is_some_and(|(part, generation)| {
+            metadata_less_part_file(part) && Uuid::parse_str(generation).is_ok_and(|id| !id.is_nil())
+        })
+}
+
 #[cfg(test)]
 #[path = "heal_lock_wait_tests.rs"]
 mod heal_lock_wait_tests;
@@ -3271,6 +3279,7 @@ impl SetDisks {
                         lock_owned
                             && _write_lock_guard.as_ref().is_none_or(|guard| !guard.is_lock_lost())
                             && commit_fence.is_none_or(|check| check())
+                            && retirement.is_none_or(|context| !context.lifecycle_guard.is_lock_lost())
                             && bucket_heal_scope.as_ref().is_none_or(|scope| scope.check().is_ok())
                     };
                     if let Some(cleanup) = self
@@ -4042,7 +4051,7 @@ impl SetDisks {
                 return Ok(false);
             }
             let entry_name = entry.trim_end_matches(SLASH_SEPARATOR);
-            if metadata_less_part_file(entry_name) {
+            if metadata_less_reclaimable_part_entry(entry_name) {
                 has_part = true;
                 continue;
             }
@@ -5005,6 +5014,102 @@ impl SetDisks {
             .await
     }
 
+    /// Explicit single-drive discard of a whole unreadable index, without
+    /// entering any version heal or dangling-delete mutation path.
+    pub(crate) async fn discard_corrupt_single_drive_index_for_store(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &HealOpts,
+        absence: &mut Option<HealedObjectAbsence>,
+        proof: AbsenceProofRequest<'_>,
+        capacity_store: Option<&crate::store::ECStore>,
+    ) -> Result<Option<(HealResultItem, Option<Error>)>> {
+        if self.set_drive_count != 1
+            || opts.dry_run
+            || !opts.remove
+            || opts.no_lock
+            || opts.read_repair
+            || has_suffix(object, SLASH_SEPARATOR)
+            || crate::bucket::utils::is_meta_bucketname(bucket)
+            || proof.retirement.is_some_and(|context| context.lifecycle_guard.is_lock_lost())
+        {
+            return Ok(None);
+        }
+        let external = match capacity_store {
+            Some(store) => Some(self.admit_external_heal_commit(store, bucket, object, false).await?),
+            None => None,
+        };
+        let write_lock_guard = if let Some(external) = &external {
+            external
+                .namespace
+                .as_ref()
+                .and_then(|guard| guard.target_write_guard())
+                .cloned()
+        } else {
+            let ns_lock = self
+                .new_ns_lock(bucket, object)
+                .await
+                .map_err(|e| e.narrow_to_disk().unwrap_or_else(DiskError::other))?;
+            Some(Arc::new(
+                measure_heal_object_lock(
+                    "discard_corrupt_single_drive_index",
+                    HealObjectLockKind::Write,
+                    ns_lock.get_write_lock(get_lock_acquire_timeout()),
+                )
+                .await
+                .map_err(|e| {
+                    self.map_namespace_lock_error(bucket, object, "write", e)
+                        .narrow_to_disk()
+                        .unwrap_or_else(DiskError::other)
+                })?,
+            ))
+        };
+        let Some(write_lock_guard) = write_lock_guard else {
+            return Ok(None);
+        };
+        let transaction_guard = Some(self.acquire_delete_transaction_lock(bucket, object).await?);
+        let bucket_heal_scope = crate::store::bucket_heal_scope_for_object(bucket, object);
+        let can_commit = || {
+            !external.as_ref().is_some_and(|guard| guard.is_lock_lost())
+                && !write_lock_guard.is_lock_lost()
+                && transaction_guard.as_ref().is_none_or(|guard| !guard.is_lock_lost())
+                && proof.retirement.is_none_or(|context| !context.lifecycle_guard.is_lock_lost())
+                && bucket_heal_scope.as_ref().is_none_or(|scope| scope.check().is_ok())
+        };
+        if !can_commit() {
+            return Err(Error::from(DiskError::DiskOngoingReq));
+        }
+        let disks = self.get_disks_internal().await;
+        let Some(cleanup) = self
+            .discard_corrupt_single_drive_index(bucket, object, &disks, &can_commit)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut result = self.metadata_less_data_dir_heal_result(bucket, object, &cleanup, false).await;
+        result.detail = format!(
+            "discarded nonempty corrupt single-drive xl.meta; metadata-less data directories matched={}, removed={}",
+            cleanup.matched, cleanup.removed
+        );
+        if let Some(cleanup_error) = cleanup.first_error {
+            return Ok(Some((result, Some(Error::from(cleanup_error)))));
+        }
+        if !can_commit() {
+            return Err(Error::from(DiskError::DiskOngoingReq));
+        }
+        for drive in &mut result.after.drives {
+            drive.state = DriveState::Ok.to_string();
+        }
+        *absence = Some(HealedObjectAbsence {
+            pool_index: self.pool_index,
+            set_index: self.set_index,
+            removed: true,
+            corrupt_index_discarded: true,
+        });
+        Ok(Some((result, None)))
+    }
+
     /// Returns `true` when a non-destructive object heal entering
     /// [`SetDisks::heal_object_for_store`] can stage delete-recovery discovery,
     /// metadata reads, and shard reconstruction under a shared namespace read
@@ -5245,6 +5350,7 @@ impl SetDisks {
             external.as_ref().is_some_and(|guard| guard.is_lock_lost())
                 || _write_lock_guard.as_deref().is_some_and(|guard| guard.is_lock_lost())
                 || transaction_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
+                || proof.retirement.is_some_and(|context| context.lifecycle_guard.is_lock_lost())
         };
         let mut recovery_removed_version = false;
         let mut superseded_write_backups = false;
@@ -5957,6 +6063,20 @@ mod heal_result_report_tests {
         assert!(!super::metadata_less_part_file("part."));
         assert!(!super::metadata_less_part_file("part.x"));
         assert!(!super::metadata_less_part_file("xl.meta"));
+    }
+
+    #[test]
+    fn reclaimable_metadata_less_part_entries_include_integrity_sidecars() {
+        let generation = Uuid::new_v4();
+        assert!(super::metadata_less_reclaimable_part_entry("part.1"));
+        assert!(super::metadata_less_reclaimable_part_entry("part.2.meta"));
+        assert!(super::metadata_less_reclaimable_part_entry(&format!("part.1.integrity.{generation}")));
+        assert!(!super::metadata_less_reclaimable_part_entry("part.1.integrity.invalid"));
+        assert!(!super::metadata_less_reclaimable_part_entry(&format!("part.1.integrity.{}", Uuid::nil())));
+        assert!(!super::metadata_less_reclaimable_part_entry(
+            "part.0.integrity.00000000-0000-0000-0000-000000000001"
+        ));
+        assert!(!super::metadata_less_reclaimable_part_entry("xl.meta"));
     }
 
     #[test]

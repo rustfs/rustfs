@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt as _;
+use uuid::Uuid;
 
 mod storage_api;
 use storage_api::integration::{NamespaceLocking as _, ObjectIO as _};
@@ -373,6 +374,84 @@ fn admin_heal_remove_preserves_healthy_index_with_corrupt_trailing_inline_data()
     );
 }
 
+async fn assert_admin_erasure_set_remove_discards_corrupt_inline_payload() {
+    let bucket = "admin-discard-inline-erasure-set";
+    let key = "target/small-inline.txt";
+    let fixture = single_disk_fixture(bucket).await;
+    put_versioned(&fixture.env, bucket, key, &[b'z'; 64]).await;
+    let object_dir = fixture.env.disk_paths[0].join(bucket).join(key);
+    let meta_path = object_dir.join("xl.meta");
+    let raw = tokio::fs::read(&meta_path).await.expect("read inline xl.meta");
+    tokio::fs::write(&meta_path, &raw[..raw.len() - 2])
+        .await
+        .expect("truncate trailing inline payload");
+
+    let mut request = HealRequest::new(
+        HealType::ErasureSet {
+            buckets: vec![bucket.to_string()],
+            set_disk_id: "pool_0_set_0".to_string(),
+        },
+        HealOptions {
+            scan_mode: HealScanMode::Deep,
+            remove_corrupted: true,
+            recursive: true,
+            pool_index: Some(0),
+            set_index: Some(0),
+            ..Default::default()
+        },
+        HealPriority::Normal,
+    );
+    request.source = HealRequestSource::Admin;
+    let task = HealTask::from_request(request, fixture.storage.clone());
+    task.execute()
+        .await
+        .expect("explicit erasure-set admin remove should discard a corrupt inline payload");
+    let outcome = task.get_outcome().await;
+    assert_eq!(outcome.counters.failed, 0, "{outcome:?}");
+    assert!(!meta_path.exists(), "corrupt inline xl.meta must be removed");
+    assert!(!object_dir.exists(), "empty object directory should be pruned");
+}
+
+async fn assert_admin_remove_discards_corrupt_index_with_integrity_sidecar() {
+    let bucket = "admin-discard-integrity-sidecar";
+    let key = "target/object.bin";
+    let fixture = single_disk_fixture(bucket).await;
+    put_versioned(&fixture.env, bucket, key, &vec![b's'; 50_000]).await;
+    let object_dir = fixture.env.disk_paths[0].join(bucket).join(key);
+    let meta_path = object_dir.join("xl.meta");
+    let raw = tokio::fs::read(&meta_path).await.expect("read object xl.meta");
+    let meta = rustfs_filemeta::FileMeta::load(&raw).expect("decode object xl.meta");
+    let versions = meta
+        .get_file_info_versions(bucket, key, false)
+        .expect("read object versions")
+        .versions;
+    let data_dir = versions[0].data_dir.expect("non-inline object data directory");
+    let sidecar = object_dir
+        .join(data_dir.to_string())
+        .join(format!("part.1.integrity.{}", Uuid::new_v4()));
+    tokio::fs::write(&sidecar, b"proof")
+        .await
+        .expect("write shard integrity sidecar");
+    let (object_dir, meta_path) = corrupt_object_index(&fixture.env, bucket, key).await;
+
+    let task = admin_task(
+        &fixture.storage,
+        HealType::Object {
+            bucket: bucket.to_string(),
+            object: key.to_string(),
+            version_id: None,
+        },
+        true,
+        false,
+    );
+    task.execute()
+        .await
+        .expect("integrity sidecars must not block explicit corrupt-index discard");
+    assert_eq!(task.get_outcome().await.counters.failed, 0);
+    assert!(!meta_path.exists(), "corrupt xl.meta must be removed");
+    assert!(!object_dir.exists(), "empty object directory should be pruned");
+}
+
 #[test]
 #[serial]
 fn admin_object_heal_remove_discards_corrupt_inline_payload() {
@@ -393,4 +472,20 @@ fn admin_prefix_heal_remove_discards_corrupt_inline_payload() {
 #[serial]
 fn admin_prefix_heal_remove_reports_older_version_bitrot() {
     run_with_large_stack("admin-prefix-heal-older-bitrot", assert_older_version_bitrot_is_not_swallowed);
+}
+
+#[test]
+#[serial]
+fn admin_erasure_set_heal_remove_discards_corrupt_inline_payload() {
+    run_with_large_stack("admin-erasure-set-heal-discard-corrupt-inline", || {
+        assert_admin_erasure_set_remove_discards_corrupt_inline_payload()
+    });
+}
+
+#[test]
+#[serial]
+fn admin_object_heal_remove_discards_corrupt_index_with_integrity_sidecar() {
+    run_with_large_stack("admin-object-heal-discard-integrity-sidecar", || {
+        assert_admin_remove_discards_corrupt_index_with_integrity_sidecar()
+    });
 }

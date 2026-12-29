@@ -1106,6 +1106,52 @@ impl ECStore {
         })
     }
 
+    pub fn discard_corrupt_single_drive_index_at_incarnation<'a>(
+        self: &'a Arc<Self>,
+        bucket: &'a str,
+        object: &'a str,
+        expected: uuid::Uuid,
+        opts: &'a HealOpts,
+    ) -> futures::future::BoxFuture<'a, Result<Option<HealObjectStorageResult>>> {
+        Box::pin(async move {
+            let object = object.to_owned();
+            self.run_bucket_heal_at_incarnation(bucket, expected, opts, |store, bucket, opts| async move {
+                store
+                    .discard_corrupt_single_drive_index_with_absence_proof(&bucket, &object, &opts)
+                    .await
+            })
+            .await
+        })
+    }
+
+    pub fn discard_corrupt_single_drive_index_with_proof<'a>(
+        self: &'a Arc<Self>,
+        bucket: &'a str,
+        object: &'a str,
+        opts: &'a HealOpts,
+    ) -> futures::future::BoxFuture<'a, Result<Option<HealObjectStorageResult>>> {
+        Box::pin(async move {
+            if opts.dry_run
+                || opts.no_lock
+                || opts.read_repair
+                || self.ctx.lock_manager().is_disabled()
+                || super::utils::is_reserved_or_invalid_bucket(bucket, false)
+            {
+                return Ok(None);
+            }
+            if bucket_heal_scope(bucket).is_none_or(|scope| !std::ptr::eq(scope.store.as_ref(), self.as_ref()))
+                && let Ok(expected) = self.bucket_incarnation_id_from_disk(bucket).await
+                && !expected.is_nil()
+            {
+                return self
+                    .discard_corrupt_single_drive_index_at_incarnation(bucket, object, expected, opts)
+                    .await;
+            }
+            self.discard_corrupt_single_drive_index_with_absence_proof(bucket, object, opts)
+                .await
+        })
+    }
+
     pub fn heal_mrf_object_at_incarnation<'a>(
         self: &'a Arc<Self>,
         bucket: &'a str,
@@ -2304,15 +2350,16 @@ impl ECStore {
         } else {
             Some(self.acquire_bucket_lifecycle_read_lock(bucket).await?)
         };
-        let fence_is_lost = || {
-            scope.as_ref().is_some_and(|scope| scope.is_lock_lost())
-                || guard.as_ref().is_some_and(NamespaceLockGuard::is_lock_lost)
-        };
         let lifecycle_guard = scope
             .as_ref()
             .and_then(|scope| scope.lifecycle_guard())
             .or(guard.as_ref())
             .ok_or_else(|| Error::other("bucket heal requires a held lifecycle guard"))?;
+        let fence_is_lost = || {
+            scope.as_ref().is_some_and(|scope| scope.is_lock_lost())
+                || guard.as_ref().is_some_and(NamespaceLockGuard::is_lock_lost)
+                || lifecycle_guard.is_lock_lost()
+        };
         let retirement = crate::bucket::retirement::MarkerRetirementContext {
             store: crate::bucket::metadata_sys::object_store_if_initialized_in(&self.ctx).await,
             current_incarnation: if let Some(scope) = &scope {
@@ -2375,6 +2422,134 @@ impl ECStore {
             error = None;
         }
         Ok(HealObjectStorageResult { item, error, absence })
+    }
+
+    async fn discard_corrupt_single_drive_index_with_absence_proof(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &HealOpts,
+    ) -> Result<Option<HealObjectStorageResult>> {
+        if opts.dry_run || opts.no_lock || opts.read_repair || super::utils::is_reserved_or_invalid_bucket(bucket, false) {
+            return Ok(None);
+        }
+        let scope = bucket_heal_scope(bucket).filter(|scope| std::ptr::eq(scope.store.as_ref(), self));
+        let guard = if let Some(scope) = &scope {
+            scope.ensure_held()?;
+            None
+        } else {
+            Some(self.acquire_bucket_lifecycle_read_lock(bucket).await?)
+        };
+        let lifecycle_guard = scope
+            .as_ref()
+            .and_then(|scope| scope.lifecycle_guard())
+            .or(guard.as_ref())
+            .ok_or_else(|| Error::other("bucket heal requires a held lifecycle guard"))?;
+        let fence_is_lost = || {
+            scope.as_ref().is_some_and(|scope| scope.is_lock_lost())
+                || guard.as_ref().is_some_and(NamespaceLockGuard::is_lock_lost)
+                || lifecycle_guard.is_lock_lost()
+        };
+        let retirement = crate::bucket::retirement::MarkerRetirementContext {
+            store: crate::bucket::metadata_sys::object_store_if_initialized_in(&self.ctx).await,
+            current_incarnation: if let Some(scope) = &scope {
+                Some(scope.incarnation)
+            } else {
+                self.bucket_incarnation_id_from_disk(bucket)
+                    .await
+                    .ok()
+                    .filter(|id| !id.is_nil())
+            },
+            lifecycle_guard,
+        };
+        let mut proofs = None;
+        let Some((item, mut error)) = self
+            .handle_discard_corrupt_single_drive_index(
+                bucket,
+                object,
+                opts,
+                &mut proofs,
+                crate::set_disk::AbsenceProofRequest {
+                    retirement: Some(&retirement),
+                    allow_unversioned: true,
+                },
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let incarnation = if proofs.is_some() && !fence_is_lost() {
+            if let Some(scope) = &scope {
+                Some(scope.incarnation)
+            } else {
+                self.bucket_incarnation_id_from_disk(bucket)
+                    .await
+                    .ok()
+                    .filter(|id| !id.is_nil())
+            }
+        } else {
+            None
+        };
+        let absence = match (incarnation, proofs) {
+            (Some(incarnation), Some(proofs)) if !fence_is_lost() => {
+                let removed = proofs.iter().any(|proof| proof.removed);
+                let corrupt_index_discarded = proofs.iter().any(|proof| proof.corrupt_index_discarded);
+                Some(HealObjectAbsenceProof {
+                    bucket: bucket.to_owned(),
+                    object: object.to_owned(),
+                    version_id: String::new(),
+                    bucket_incarnation_id: incarnation,
+                    pool_index: opts.pool,
+                    set_index: opts.set,
+                    removed,
+                    corrupt_index_discarded,
+                    locations: proofs.into_iter().map(|proof| (proof.pool_index, proof.set_index)).collect(),
+                })
+            }
+            _ => None,
+        };
+        if absence.is_some() {
+            error = None;
+        }
+        Ok(Some(HealObjectStorageResult { item, error, absence }))
+    }
+
+    async fn handle_discard_corrupt_single_drive_index(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &HealOpts,
+        absence: &mut Option<Vec<crate::set_disk::HealedObjectAbsence>>,
+        proof: crate::set_disk::AbsenceProofRequest<'_>,
+    ) -> Result<Option<(HealResultItem, Option<Error>)>> {
+        let object = encode_dir_object(object);
+        *absence = None;
+        let pools = self.get_pools_for_heal_object(opts)?;
+        if pools.len() != 1 {
+            return Ok(None);
+        }
+        let pool = &pools[0];
+        {
+            let pool_meta = self.pool_meta.read().await;
+            if pool_meta.is_suspended(pool.pool_idx) {
+                return Ok(None);
+            }
+        }
+        if is_pool_meta_object(bucket, &object) {
+            return Ok(None);
+        }
+        let capacity_store = (!self.single_pool()).then_some(self);
+        let Some((mut item, error, proof)) = pool
+            .discard_corrupt_single_drive_index(bucket, &object, opts, proof, capacity_store)
+            .await?
+        else {
+            return Ok(None);
+        };
+        item.object = decode_dir_object(&item.object);
+        if let Some(proof) = proof {
+            *absence = Some(vec![proof]);
+        }
+        Ok(Some((item, error)))
     }
 
     async fn handle_heal_object_with_absence(

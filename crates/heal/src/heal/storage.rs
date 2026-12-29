@@ -730,6 +730,28 @@ pub trait HealStorageAPI: Send + Sync {
         self.heal_object(bucket, object, version_id, opts).await.map(Into::into)
     }
 
+    /// Discard a whole unreadable single-drive index without mutating any
+    /// decodable version. Returns `None` when the index is not discardable.
+    async fn discard_corrupt_single_drive_index_with_receipt(
+        &self,
+        _bucket: &str,
+        _object: &str,
+        _opts: &HealOpts,
+    ) -> Result<Option<HealStorageObjectResult>> {
+        Ok(None)
+    }
+
+    /// Incarnation-fenced variant of [`Self::discard_corrupt_single_drive_index_with_receipt`].
+    async fn discard_corrupt_single_drive_index_at_incarnation(
+        &self,
+        _bucket: &str,
+        _object: &str,
+        _expected: Uuid,
+        _opts: &HealOpts,
+    ) -> Result<Option<HealStorageObjectResult>> {
+        Ok(None)
+    }
+
     /// Heal bucket using ecstore
     async fn heal_bucket(&self, bucket: &str, opts: &HealOpts) -> Result<HealResultItem>;
 
@@ -1386,6 +1408,29 @@ impl ECStoreHealStorage {
             Err(err) => {
                 if !matches!(&err, Error::StaleBucketIncarnation { .. }) {
                     Self::log_object_heal_storage_failure(operation, bucket, object, version_id, opts, &err);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn adapt_optional_object_heal_result_with_receipt(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &HealOpts,
+        expected: Option<Uuid>,
+        backend_result: Result<Option<EcstoreHealObjectStorageResult>>,
+    ) -> Result<Option<HealStorageObjectResult>> {
+        match backend_result {
+            Ok(Some(result)) => Ok(Some(
+                self.object_result_with_receipt(bucket, object, None, opts, result, expected)
+                    .await,
+            )),
+            Ok(None) => Ok(None),
+            Err(err) => {
+                if !matches!(&err, Error::StaleBucketIncarnation { .. }) {
+                    Self::log_object_heal_storage_failure("discard_corrupt_single_drive_index", bucket, object, None, opts, &err);
                 }
                 Err(err)
             }
@@ -2302,6 +2347,55 @@ impl HealStorageAPI for ECStoreHealStorage {
                     backend,
                 )
                 .await
+            }),
+        )
+        .await
+    }
+
+    async fn discard_corrupt_single_drive_index_with_receipt(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &HealOpts,
+    ) -> Result<Option<HealStorageObjectResult>> {
+        run_background_object(
+            self.admission.as_ref(),
+            || self.live_ecstore().physical_heal_plan(object, opts).map_err(Error::Storage),
+            opts,
+            |result: &Option<HealStorageObjectResult>| result.as_ref().is_none_or(|result| result.error.is_none()),
+            boxed_object_operation(|| async {
+                let backend = self
+                    .live_ecstore()
+                    .discard_corrupt_single_drive_index_with_proof(bucket, object, opts)
+                    .await
+                    .map_err(Error::Storage);
+                self.adapt_optional_object_heal_result_with_receipt(bucket, object, opts, None, backend)
+                    .await
+            }),
+        )
+        .await
+    }
+
+    async fn discard_corrupt_single_drive_index_at_incarnation(
+        &self,
+        bucket: &str,
+        object: &str,
+        expected: Uuid,
+        opts: &HealOpts,
+    ) -> Result<Option<HealStorageObjectResult>> {
+        run_background_object(
+            self.admission.as_ref(),
+            || self.live_ecstore().physical_heal_plan(object, opts).map_err(Error::Storage),
+            opts,
+            |result: &Option<HealStorageObjectResult>| result.as_ref().is_none_or(|result| result.error.is_none()),
+            boxed_object_operation(|| async {
+                let backend = self
+                    .live_ecstore()
+                    .discard_corrupt_single_drive_index_at_incarnation(bucket, object, expected, opts)
+                    .await
+                    .map_err(Error::Storage);
+                self.adapt_optional_object_heal_result_with_receipt(bucket, object, opts, Some(expected), backend)
+                    .await
             }),
         )
         .await

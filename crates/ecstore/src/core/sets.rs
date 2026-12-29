@@ -1684,6 +1684,28 @@ impl Sets {
         }
         Ok((item, error, absence))
     }
+
+    pub(crate) async fn discard_corrupt_single_drive_index(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &HealOpts,
+        proof: crate::set_disk::AbsenceProofRequest<'_>,
+        capacity_store: Option<&crate::store::ECStore>,
+    ) -> Result<Option<(HealResultItem, Option<Error>, Option<crate::set_disk::HealedObjectAbsence>)>> {
+        let mut absence = None;
+        let Some((item, error)) = self
+            .get_disks_for_heal_object(object, opts)?
+            .discard_corrupt_single_drive_index_for_store(bucket, object, opts, &mut absence, proof, capacity_store)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if opts.no_lock {
+            absence = None;
+        }
+        Ok(Some((item, error, absence)))
+    }
 }
 
 #[cfg(test)]

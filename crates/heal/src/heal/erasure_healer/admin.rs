@@ -170,7 +170,7 @@ pub(super) async fn heal_object(
 pub(super) async fn heal_object_with_runtime(
     storage: &dyn HealStorageAPI,
     options: &HealOpts,
-    identity: HealObjectIdentity,
+    mut identity: HealObjectIdentity,
     task_id: &str,
     cancel: &tokio_util::sync::CancellationToken,
     runtime: &crate::sys::HealRuntime,
@@ -180,7 +180,7 @@ pub(super) async fn heal_object_with_runtime(
         if cancel.is_cancelled() {
             return ((0, Err(Error::TaskCancelled)), None);
         }
-        let result = match identity.bucket_incarnation_id {
+        let mut result = match identity.bucket_incarnation_id {
             Some(expected) => {
                 storage
                     .heal_object_at_incarnation(
@@ -204,6 +204,38 @@ pub(super) async fn heal_object_with_runtime(
                 );
             }
         };
+        let corrupt_result = matches!(
+            &result,
+            Ok(storage_result)
+                if matches!(
+                    storage_result.error.as_ref(),
+                    Some(Error::Storage(crate::heal::StorageError::FileCorrupt))
+                )
+        ) || matches!(&result, Err(Error::Storage(crate::heal::StorageError::FileCorrupt)));
+        if options.remove && !options.dry_run && identity.version_id.is_some() && corrupt_result {
+            let discard = match identity.bucket_incarnation_id {
+                Some(expected) => {
+                    storage
+                        .discard_corrupt_single_drive_index_at_incarnation(&identity.bucket, &identity.object, expected, options)
+                        .await
+                }
+                None => {
+                    storage
+                        .discard_corrupt_single_drive_index_with_receipt(&identity.bucket, &identity.object, options)
+                        .await
+                }
+            };
+            match discard {
+                Ok(Some(discarded)) if discarded.error.is_none() && discarded.corrupt_index_discarded => {
+                    identity.version_id = None;
+                    result = Ok(discarded);
+                }
+                Err(err @ (Error::StaleBucketIncarnation { .. } | Error::TaskCancelled | Error::TaskTimeout)) => {
+                    return ((0, Err(err)), None);
+                }
+                _ => {}
+            }
+        }
         let (size, receipt, error, storage_detail) = match result {
             Ok(result) => (result_object_size_u64(&result.item), result.receipt, result.error, result.item.detail),
             Err(error) => (0, None, Some(error), String::new()),

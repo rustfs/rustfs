@@ -821,25 +821,28 @@ impl HealTask {
                         };
                         let heal_attempt = if discard_only_inline_retry && item.version_id.is_some() && corrupt_attempt {
                             // The listing keeps only the metadata block, so a damaged inline payload is
-                            // first observed here. Retry with the empty selector so the single-drive
-                            // discard check verifies whole-index unreadability and preserves healthy
-                            // sibling versions. Adopt that result only when it actually discarded the
-                            // whole corrupt index; otherwise the healthy latest version would mask the
-                            // requested version's failure.
+                            // first observed here. Retry only the whole-index discard path so a healthy
+                            // sibling or decodable latest version can never be mutated by this recovery.
                             let retry = self
                                 .await_with_control(async {
                                     match traversal_incarnation_id {
                                         Some(expected) => {
                                             self.storage
-                                                .heal_object_at_incarnation(bucket, object, None, expected, &heal_opts)
+                                                .discard_corrupt_single_drive_index_at_incarnation(
+                                                    bucket, object, expected, &heal_opts,
+                                                )
                                                 .await
                                         }
-                                        None => self.storage.heal_object_with_receipt(bucket, object, None, &heal_opts).await,
+                                        None => {
+                                            self.storage
+                                                .discard_corrupt_single_drive_index_with_receipt(bucket, object, &heal_opts)
+                                                .await
+                                        }
                                     }
                                 })
                                 .await;
                             match retry {
-                                Ok(result) if result.error.is_none() && result.corrupt_index_discarded => {
+                                Ok(Some(result)) if result.error.is_none() && result.corrupt_index_discarded => {
                                     identity.version_id = None;
                                     Ok(result)
                                 }
