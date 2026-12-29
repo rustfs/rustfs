@@ -697,12 +697,13 @@ pub(crate) fn replication_delete_marker_purge_remove_options(replication_mtime: 
     }
 }
 
-pub(crate) fn replication_force_delete_remove_options() -> RemoveObjectOptions {
+/// `deleted_at` keeps the target from removing what was written under the prefix since.
+pub(crate) fn replication_force_delete_remove_options(deleted_at: Option<OffsetDateTime>) -> RemoveObjectOptions {
     RemoveObjectOptions {
         force_delete: true,
         governance_bypass: false,
         replication_delete_marker: false,
-        replication_mtime: None,
+        replication_mtime: deleted_at,
         replication_status: ReplicationStatusType::Replica,
         replication_request: true,
         replication_validity_check: false,
@@ -1586,7 +1587,9 @@ mod tests {
         assert_eq!(purge.replication_status, ReplicationStatusType::Replica);
         assert!(purge.replication_request);
 
-        let force = replication_force_delete_remove_options();
+        let deleted_at = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("timestamp");
+        let force = replication_force_delete_remove_options(Some(deleted_at));
+        assert_eq!(force.replication_mtime, Some(deleted_at));
         assert!(force.force_delete);
         assert!(!force.replication_delete_marker);
         assert_eq!(force.replication_status, ReplicationStatusType::Replica);

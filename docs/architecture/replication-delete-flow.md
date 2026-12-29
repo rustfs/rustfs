@@ -86,6 +86,8 @@ Batch deletes (`DeleteObjects`) take the same path per key through `schedule_rep
 
 `replay_mrf_journal` runs one pass at a time for the whole cluster, guarded by a recovery leader lock. A pass replays the legacy `mrf.bin` entries and pages through the delete retry journal with bounded concurrency (`REPLAY_PAGE_SIZE`, `REPLAY_CONCURRENCY`).
 
+The same pass sends the forced prefix deletes that targets still owe (`force-delete.bin`) to those that are online. An intent names the targets that have not completed it and the time of the deletion. The source lists the versions under the prefix on the target and removes those older than that time one by one, so objects written there since survive a late replay on any kind of target. That needs `s3:ListBucketVersions` on the target; without it the intent stays. An intent without a time comes from an older version and is not replayed.
+
 For each record, `replay_one` takes, in this order: the replication lock, the bucket incarnation fence, the bucket metadata transaction guard, and the object read lock. It then reads the source version history to confirm that the delete is still current and rebuilds the delete from the source rather than from the record alone.
 
 `replicate_delete_attempt_inner` sends one request per target concurrently. Before sending:
@@ -214,5 +216,5 @@ A resync walks every version for one target and re-drives it for that target, in
 - When a source delete marker is removed shortly after it was created, a detached task (`watch_and_purge_source_delete_marker`) removes the marker already delivered to the targets. Its intent is not durable across a process exit.
 - Replay is a single pass at a time for the whole cluster. The catch-up rate of a large delete backlog is bounded by it.
 - A delete marker whose only recorded target is gone, in a bucket where no rule replicates that delete any more, keeps its `FAILED` status. A delete marker written back with no replication status is removed from the source, so the stale status is kept instead.
-- The replay of a prefix force delete from `mrf.bin` drives the targets recorded in the entry without consulting the owed-target rule.
+- The replay of a prefix force delete drives the targets recorded in its intent that the bucket still has. A target that was removed is taken off the intent.
 - Scanner heal uses the current configuration. A `PENDING` or `FAILED` delete marker therefore also reaches a target that was added after the delete. A delete marker that is already `COMPLETED` on its recorded targets is not healed, so reaching a later target takes a resync.

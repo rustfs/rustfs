@@ -1144,6 +1144,7 @@ pub(crate) mod bucket {
             object: String,
             target_arns: Vec<String>,
             generation: time::OffsetDateTime,
+            deleted_at: time::OffsetDateTime,
         ) -> super::super::BoxFuture<'static, crate::storage::storage_api::Result<Uuid>> {
             Box::pin(async move {
                 let operation_id = Uuid::new_v4();
@@ -1159,7 +1160,7 @@ pub(crate) mod bucket {
                         force_delete: true,
                         delete_marker_version_id: None,
                         delete_marker: false,
-                        delete_marker_mtime: None,
+                        delete_marker_mtime: i64::try_from(deleted_at.unix_timestamp_nanos()).ok(),
                         target_delete_marker_version_ids: Default::default(),
                         target_delete_marker_version_ids_corrupt: false,
                         target_arns,

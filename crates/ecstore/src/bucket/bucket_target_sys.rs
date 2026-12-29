@@ -274,6 +274,9 @@ fn same_replication_service(edited: &BucketTarget, previous: &BucketTarget) -> b
         && edited.credentials == previous.credentials
 }
 
+/// More versions than a site deletes with one recursive request.
+const MAX_LATE_PREFIX_DELETE_VERSIONS: usize = 16_384;
+const LATE_PREFIX_DELETE_CONCURRENCY: usize = 16;
 /// Page size and page budget for [`TargetClient::replica_candidates`].
 const FIND_VERSION_BY_ETAG_PAGE_SIZE: i32 = 1000;
 const FIND_VERSION_BY_ETAG_MAX_PAGES: usize = 8;
@@ -3101,6 +3104,88 @@ impl TargetClient {
                 opts.custom_header.insert(REPLICA_SOURCE_VERSION_HEADER, value);
             }
         }
+    }
+
+    /// Removes what lies under `prefix` and was written up to `deleted_at`, version by version. One request for the whole
+    /// prefix would also take what a client writes meanwhile, because not every target looks at its time.
+    pub(crate) fn remove_prefix_written_before<'a>(
+        &'a self,
+        prefix: &'a str,
+        deleted_at: OffsetDateTime,
+        opts: RemoveObjectOptions,
+    ) -> BoxFuture<'a, Result<(), S3ClientError>> {
+        Box::pin(async move {
+            let descendants = format!("{}/", prefix.trim_end_matches('/'));
+            let (mut old, mut more) = (Vec::new(), false);
+            let (mut key_marker, mut version_marker) = (None, None);
+            while !more {
+                let page = self
+                    .client
+                    .list_object_versions()
+                    .bucket(&self.bucket)
+                    .prefix(prefix)
+                    .set_key_marker(key_marker.take())
+                    .set_version_id_marker(version_marker.take())
+                    .send()
+                    .await
+                    .map_err(|error| S3ClientError::new(format!("list_object_versions failed: {error:?}")))?;
+                let versions = page
+                    .versions()
+                    .iter()
+                    .map(|version| (version.key(), version.version_id(), version.last_modified()));
+                let markers = page
+                    .delete_markers()
+                    .iter()
+                    .map(|marker| (marker.key(), marker.version_id(), marker.last_modified()));
+                for (key, version_id, written) in versions.chain(markers) {
+                    let Some(key) = key.filter(|key| *key == prefix || key.starts_with(&descendants)) else {
+                        continue;
+                    };
+                    // The listing has no more than milliseconds. A version of the same moment stays.
+                    let is_old = written
+                        .is_some_and(|written| written.as_nanos() / 1_000_000 < deleted_at.unix_timestamp_nanos() / 1_000_000);
+                    if !is_old {
+                        continue;
+                    }
+                    if old.len() < MAX_LATE_PREFIX_DELETE_VERSIONS {
+                        old.push((key.to_owned(), version_id.map(str::to_owned)));
+                    } else {
+                        // The next replay goes on with them.
+                        more = true;
+                    }
+                }
+                if !page.is_truncated().unwrap_or(false) {
+                    break;
+                }
+                key_marker = page.next_key_marker().map(str::to_owned);
+                version_marker = page.next_version_id_marker().map(str::to_owned);
+                if key_marker.is_none() {
+                    return Err(S3ClientError::new("the listing of the target did not advance".to_string()));
+                }
+            }
+            let opts = RemoveObjectOptions {
+                force_delete: false,
+                ..opts
+            };
+            stream::iter(old)
+                .map(|(key, version_id)| {
+                    let opts = opts.clone();
+                    async move {
+                        match self.remove_object(&self.bucket, &key, version_id, opts).await {
+                            Err(error) if !matches!(error.code.as_deref(), Some("NoSuchKey" | "NoSuchVersion")) => Err(error),
+                            _ => Ok(()),
+                        }
+                    }
+                })
+                .buffer_unordered(LATE_PREFIX_DELETE_CONCURRENCY)
+                // One refused version must not keep the others.
+                .fold(Ok(()), |result, removed| async { result.and(removed) })
+                .await?;
+            if more {
+                return Err(S3ClientError::new("the prefix holds more versions than one replay removes".to_string()));
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn replica_history_suffix(&self, version: Uuid) -> String {

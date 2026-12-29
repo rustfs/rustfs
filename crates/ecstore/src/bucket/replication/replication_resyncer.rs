@@ -4703,6 +4703,8 @@ fn replicate_force_delete_to_targets<S: ReplicationStorage>(
                 let bucket = bucket.clone();
                 let object_name = object_name.clone();
                 let op_type = dobj.op_type;
+                let deleted_at = dobj.delete_object.delete_marker_mtime;
+                let remove_options = replication_force_delete_remove_options(deleted_at);
 
                 join_set.spawn(async move {
                     if ReplicationTargetStore::target_is_offline(&tgt_client).await {
@@ -4738,10 +4740,21 @@ fn replicate_force_delete_to_targets<S: ReplicationStorage>(
                     }
 
                     let started = Instant::now();
-                    if let Err(e) = tgt_client
-                        .remove_object(&tgt_client.bucket, &object_name, None, replication_force_delete_remove_options())
-                        .await
-                    {
+                    // A replay comes late. A target that ignores the time of the deletion would remove what was
+                    // written since, so such a prefix is not deleted as a whole.
+                    let late = deleted_at.filter(|_| op_type == ReplicationType::Heal);
+                    let result = match late {
+                        Some(deleted_at) => {
+                            tgt_client
+                                .remove_prefix_written_before(&object_name, deleted_at, remove_options)
+                                .await
+                        }
+                        None => tgt_client
+                            .remove_object(&tgt_client.bucket, &object_name, None, remove_options)
+                            .await
+                            .map(|_| ()),
+                    };
+                    if let Err(e) = result {
                         error!(
                             event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
                             component = LOG_COMPONENT_ECSTORE,
@@ -4808,9 +4821,14 @@ fn replicate_force_delete_to_targets<S: ReplicationStorage>(
 
             record_force_delete_target_stats(bucket, &target_infos).await;
 
-            if all_succeeded
+            let completed: Vec<_> = target_infos
+                .iter()
+                .filter(|info| info.replication_status == ReplicationStatusType::Completed)
+                .map(|info| info.arn.clone())
+                .collect();
+            if !completed.is_empty()
                 && let Some(operation_id) = dobj.delete_object.force_delete_id
-                && let Err(error) = super::replication_pool::complete_force_delete_intent(storage, operation_id).await
+                && let Err(error) = super::replication_pool::complete_force_delete_targets(storage, operation_id, completed).await
             {
                 warn!(
                     component = LOG_COMPONENT_ECSTORE,
@@ -13491,6 +13509,14 @@ mod tests {
         requests: usize,
         respond: impl Fn(&str) -> String + Send + 'static,
     ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        spawn_scripted_target_server_for_heads(requests, move |head| respond(head.lines().next().unwrap_or_default()))
+    }
+
+    /// Like [`spawn_scripted_target_server`], but `respond` gets the headers after the request line.
+    fn spawn_scripted_target_server_for_heads(
+        requests: usize,
+        respond: impl Fn(&str) -> String + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{Read, Write};
 
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("test HTTP listener should bind");
@@ -13546,7 +13572,7 @@ mod tests {
                     continue;
                 }
                 stream
-                    .write_all(respond(&request_line).as_bytes())
+                    .write_all(respond(&head).as_bytes())
                     .expect("test HTTP response should be written");
                 seen.push(request_line);
             }
@@ -13597,6 +13623,193 @@ mod tests {
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>target-bucket</Name><Prefix>object</Prefix><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>{versions}</ListVersionsResult>"
             ),
         )
+    }
+
+    /// A page of the versions under a prefix: key, version id, time, and whether it is a delete marker.
+    fn prefix_listing_response(truncated: bool, next: &str, entries: &[(&str, &str, &str, bool)]) -> String {
+        let entries: String = entries
+            .iter()
+            .map(|(key, version, time, is_marker)| {
+                let tag = if *is_marker { "DeleteMarker" } else { "Version" };
+                format!(
+                    "<{tag}><Key>{key}</Key><VersionId>{version}</VersionId><IsLatest>false</IsLatest><LastModified>{time}</LastModified></{tag}>"
+                )
+            })
+            .collect();
+        xml_response(
+            "200 OK",
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>target-bucket</Name><MaxKeys>1000</MaxKeys><IsTruncated>{truncated}</IsTruncated>{next}{entries}</ListVersionsResult>"
+            ),
+        )
+    }
+
+    fn forced_delete(prefix: &str, op_type: ReplicationType, target_arn: &str) -> DeletedObjectReplicationInfo {
+        DeletedObjectReplicationInfo {
+            bucket: "source".to_owned(),
+            op_type,
+            delete_object: ReplicationDeletedObject {
+                object_name: prefix.to_owned(),
+                force_delete: true,
+                force_delete_target_arns: vec![target_arn.to_owned()],
+                // The listing of the target gives milliseconds only.
+                delete_marker_mtime: Some(
+                    OffsetDateTime::parse("2026-09-06T10:00:00.0054Z", &Rfc3339).expect("time of the deletion"),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// A target gets the forced delete of a prefix as one request at once, but not as a replay. That one lists
+    /// the prefix and removes what is older than the deletion, and nothing beside the prefix.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_late_prefix_delete_removes_only_what_is_older_than_the_deletion() {
+        let heads = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let log = heads.clone();
+        let (endpoint, server) = spawn_scripted_target_server_for_heads(usize::MAX, move |head| {
+            log.lock().expect("request log").push(head.to_ascii_lowercase());
+            let line = head.lines().next().unwrap_or_default();
+            if !line.starts_with("GET ") {
+                empty_response("204 No Content")
+            } else if line.contains("key-marker=logs%2Fa") && line.contains("version-id-marker=a-newer") {
+                prefix_listing_response(
+                    false,
+                    "",
+                    &[
+                        ("logs/b", "marker-older", "2026-09-06T10:00:00.004Z", true),
+                        ("logs/b", "marker-same", "2026-09-06T10:00:00.005Z", true),
+                        ("logs/b", "marker-newer", "2026-09-06T10:00:00.006Z", true),
+                        ("logs", "prefix-itself", "2026-09-06T10:00:00.004Z", false),
+                    ],
+                )
+            } else {
+                prefix_listing_response(
+                    true,
+                    "<NextKeyMarker>logs/a</NextKeyMarker><NextVersionIdMarker>a-newer</NextVersionIdMarker>",
+                    &[
+                        ("logs/a", "a-older", "2026-09-06T10:00:00.004Z", false),
+                        ("logs/a", "a-same", "2026-09-06T10:00:00.005Z", false),
+                        ("logs/a", "a-newer", "2026-09-06T10:00:00.006Z", false),
+                        ("logs2/x", "neighbour", "2026-09-06T09:00:00.000Z", false),
+                    ],
+                )
+            }
+        });
+        let target = test_target_client(endpoint.clone());
+        let (_dirs, store) = install_owed_targets("source", &[&target.arn]).await;
+        register_test_target(&target).await;
+
+        for (prefix, op_type, removed) in [
+            (
+                "logs",
+                ReplicationType::Heal,
+                &[("logs/a", "a-older"), ("logs/b", "marker-older"), ("logs", "prefix-itself")][..],
+            ),
+            ("logs/", ReplicationType::Heal, &[("logs/a", "a-older"), ("logs/b", "marker-older")][..]),
+            ("logs", ReplicationType::Delete, &[("logs", "")][..]),
+        ] {
+            let late = op_type == ReplicationType::Heal;
+            let done = replicate_force_delete_to_targets(&forced_delete(prefix, op_type, &target.arn), store.clone()).await;
+
+            assert!(done, "{prefix} {op_type:?}");
+            let heads = std::mem::take(&mut *heads.lock().expect("request log"));
+            let (mut deletes, listings): (Vec<_>, Vec<_>) = heads.iter().partition(|head| head.starts_with("delete "));
+            assert_eq!(listings.len(), if late { 2 } else { 0 }, "{prefix} {op_type:?}: {heads:?}");
+            deletes.sort();
+            assert_eq!(deletes.len(), removed.len(), "{prefix} {op_type:?}: {heads:?}");
+            for (delete, (key, version)) in deletes.iter().zip(removed) {
+                assert!(delete.starts_with(&format!("delete /target-bucket/{key}?")), "{key}: {delete}");
+                assert_eq!(delete.contains("versionid="), late, "{delete}");
+                assert!(!late || delete.contains(&format!("versionid={version} ")), "{version}: {delete}");
+                assert_eq!(delete.contains("-force-delete: true"), !late, "{delete}");
+                assert!(delete.contains("-source-mtime: 2026-09-06t10:00:00.0054z"), "{delete}");
+            }
+        }
+
+        stop_scripted_target_server(&endpoint);
+        server.join().expect("test HTTP server should finish");
+    }
+
+    /// A listing that does not go on is not the whole prefix. The delete must not count as completed.
+    #[tokio::test]
+    async fn a_late_prefix_delete_fails_on_a_listing_that_does_not_advance() {
+        let (endpoint, server) = spawn_scripted_target_server(1, |line| {
+            assert!(line.starts_with("GET "), "nothing may be removed: {line}");
+            prefix_listing_response(true, "", &[("logs/a", "a-older", "2026-09-06T10:00:00.004Z", false)])
+        });
+        let target = test_target_client(endpoint);
+        let deleted_at = OffsetDateTime::parse("2026-09-06T10:00:01Z", &Rfc3339).expect("time of the deletion");
+        let options = replication_force_delete_remove_options(Some(deleted_at));
+        let result = target.remove_prefix_written_before("logs", deleted_at, options).await;
+        assert!(result.is_err_and(|error| error.to_string().contains("did not advance")));
+        assert_eq!(server.join().expect("test HTTP server should finish").len(), 1);
+    }
+
+    /// A replay pass sends the forced delete to the targets that can be reached. The intent keeps the one that
+    /// is away, and no target that the bucket has given up.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_replayed_prefix_delete_stays_for_the_target_that_is_away() {
+        use super::super::replication_config_store::ReplicationConfigStore;
+        use super::super::replication_filemeta_boundary::MrfOpKind;
+        use super::super::replication_pool::{
+            commit_force_delete_intent, persist_force_delete_intent, replay_force_delete_intents,
+        };
+        use super::super::replication_resync_boundary::decode_mrf_file;
+        const REMOVED: &str = "arn:rustfs:replication:us-east-1:target:removed";
+
+        let (endpoint, server) = spawn_scripted_target_server(usize::MAX, |line| {
+            assert!(line.starts_with("GET "), "nothing is left to remove: {line}");
+            prefix_listing_response(false, "", &[])
+        });
+        let online = test_target_client(endpoint.clone());
+        let away = test_target_client(endpoint.clone());
+        let (_dirs, store) = install_owed_targets("source", &[&online.arn, &away.arn]).await;
+        register_test_target(&online).await;
+        register_test_target(&away).await;
+        ReplicationTargetStore::mark_target_offline_for_test(&away).await;
+
+        let operation = Uuid::new_v4();
+        let intent = MrfReplicateEntry {
+            bucket: "source".to_owned(),
+            object: "logs".to_owned(),
+            target_arns: vec![online.arn.clone(), away.arn.clone(), REMOVED.to_owned()],
+            force_delete_id: Some(operation),
+            delete_marker_mtime: Some(1_700_000_000_000_000_000),
+            op: MrfOpKind::Delete,
+            ..Default::default()
+        };
+        persist_force_delete_intent(store.clone(), intent)
+            .await
+            .expect("record the forced delete");
+        // Nothing is sent before the delete is committed here.
+        replay_force_delete_intents(&store).await;
+        let owed = async || -> Vec<Vec<String>> {
+            let intents = ReplicationConfigStore::read(store.clone(), ReplicationMetadataStore::FORCE_DELETE_REPLICATION_FILE)
+                .await
+                .expect("read the intents");
+            let intents = decode_mrf_file(&intents).expect("decode the intents");
+            intents.into_iter().map(|intent| intent.target_arns).collect()
+        };
+        assert_eq!(owed().await[0].len(), 3);
+        commit_force_delete_intent(store.clone(), operation)
+            .await
+            .expect("commit the forced delete");
+
+        for _ in 0..2 {
+            assert!(
+                !replay_force_delete_intents(&store).await,
+                "the return of the target starts the next pass"
+            );
+            assert_eq!(owed().await, [[away.arn.clone()]]);
+        }
+
+        stop_scripted_target_server(&endpoint);
+        let seen = server.join().expect("test HTTP server should finish");
+        assert_eq!(seen.len(), 1, "only the target that is online is asked, and only once: {seen:?}");
     }
 
     fn version_purge_dobj(arn: &str) -> DeletedObjectReplicationInfo {

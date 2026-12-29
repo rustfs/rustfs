@@ -95,6 +95,22 @@ impl DeleteReplicationConfigSnapshot {
         })
     }
 
+    /// Leaves the targets that a delete received from a peer is passed on to. The site that took the
+    /// request serves every other site itself. Passed on along the rules of site replication, the
+    /// delete would come back to that site and take versions along that were written since. A rule of
+    /// the operator (A to B to C) does pass it on.
+    pub(crate) fn keep_targets_of_a_replica_delete(&self, decision: &mut ReplicateDecision) {
+        let Some(config) = self.replication_config() else {
+            return;
+        };
+        decision.targets_map.retain(|arn, _| {
+            !config
+                .rules
+                .iter()
+                .any(|rule| rule.destination.bucket == *arn && site_replication_rule_deployment_id(rule).is_some())
+        });
+    }
+
     pub(crate) fn has_active_rule(&self, object: &str) -> bool {
         self.replication_config()
             .is_some_and(|config| config.has_active_rules(object, true))
@@ -631,6 +647,31 @@ mod tests {
             source_selection_criteria: None,
             status: Status::ENABLED.to_string(),
         }
+    }
+
+    #[test]
+    fn a_replica_delete_is_passed_on_only_along_the_rules_of_the_operator() {
+        let peer = "arn:rustfs:replication::0c6b8bd8-6d1c-4b0c-9ce8-6d5f0a0a5d11:data";
+        let chained = "arn:rustfs:replication::9f0f1c52-1f5c-4a4b-8a51-3a1c1f0c7a22:archive";
+        let mut site_rule = replication_rule();
+        site_rule.id = Some("site-repl-0c6b8bd8-6d1c-4b0c-9ce8-6d5f0a0a5d11".to_string());
+        site_rule.destination.bucket = peer.to_string();
+        assert!(site_replication_rule_deployment_id(&site_rule).is_some());
+        let mut operator_rule = replication_rule();
+        operator_rule.destination.bucket = chained.to_string();
+        let snapshot = DeleteReplicationConfigSnapshot::from_configs_for_test(
+            VersioningConfiguration::default(),
+            Some(PersistedReplicationConfiguration {
+                role: String::new(),
+                rules: vec![site_rule, operator_rule],
+            }),
+        );
+        let mut decision = ReplicateDecision::new();
+        for arn in [peer, chained] {
+            decision.set(ReplicateTargetDecision::new(arn.to_string(), true, false));
+        }
+        snapshot.keep_targets_of_a_replica_delete(&mut decision);
+        assert_eq!(decision.targets_map.keys().map(String::as_str).collect::<Vec<_>>(), [chained]);
     }
 
     #[test]

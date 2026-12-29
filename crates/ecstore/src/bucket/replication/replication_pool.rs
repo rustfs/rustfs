@@ -172,8 +172,13 @@ static DURABLE_MRF_TARGET_BACKLOG: LazyLock<StdRwLock<Vec<DurableMrfTargetBacklo
 static MRF_BACKLOG_OBSERVABILITY: LazyLock<StdRwLock<MrfBacklogObservabilityTracker>> =
     LazyLock::new(|| StdRwLock::new(MrfBacklogObservabilityTracker::default()));
 
+/// An intent that an older version wrote carries no deletion time. Replaying it would also remove
+/// what was written under the prefix since, so it stays for an operator.
 fn should_replay_force_delete_intent(entry: &MrfReplicateEntry) -> bool {
-    entry.force_delete_id.is_some() && entry.force_delete_local_commit && !entry.target_arns.is_empty()
+    entry.force_delete_id.is_some()
+        && entry.force_delete_local_commit
+        && entry.delete_marker_mtime.is_some()
+        && !entry.target_arns.is_empty()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -526,6 +531,97 @@ pub fn complete_force_delete_intent<S: ReplicationStorage>(
     })
 }
 
+/// Remove the targets that completed the force-delete `operation_id` from its intent, and the intent
+/// with the last one. A replay must not reach a target again that is done.
+pub(super) fn complete_force_delete_targets<S: ReplicationStorage>(
+    storage: Arc<S>,
+    operation_id: uuid::Uuid,
+    completed: Vec<String>,
+) -> BoxFuture<'static, Result<(), EcstoreError>> {
+    Box::pin(async move {
+        update_force_delete_intents(storage, move |entries, _exists| {
+            let Some(index) = entries.iter().position(|entry| entry.force_delete_id == Some(operation_id)) else {
+                return Ok(false);
+            };
+            let entry = &mut entries[index];
+            let owed = entry.target_arns.len();
+            entry.target_arns.retain(|arn| !completed.contains(arn));
+            let changed = entry.target_arns.len() != owed;
+            if entry.target_arns.is_empty() {
+                entries.remove(index);
+            }
+            Ok(changed)
+        })
+        .await
+    })
+}
+
+/// Send the force-deletes that targets still owe to those that can be reached now. Returns whether a
+/// target could not be asked yet and the next pass should come soon.
+pub(super) fn replay_force_delete_intents<S: ReplicationStorage>(storage: &Arc<S>) -> BoxFuture<'_, bool> {
+    Box::pin(async move {
+        let file = ReplicationMetadataStore::FORCE_DELETE_REPLICATION_FILE;
+        let entries = match ReplicationConfigStore::read(storage.clone(), file).await {
+            Ok(data) => decode_mrf_file(&data),
+            Err(EcstoreError::ConfigNotFound) => return false,
+            Err(error) => Err(error),
+        };
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(error) => {
+                warn!(
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION,
+                    error = %error,
+                    "Failed to load durable force-delete intents"
+                );
+                return false;
+            }
+        };
+        let mut pending = false;
+        for mut entry in entries {
+            let Some(operation_id) = entry.force_delete_id.filter(|_| should_replay_force_delete_intent(&entry)) else {
+                continue;
+            };
+            // The bucket may have given up a target since, and nobody else would take that off the record.
+            if let Some(configured) = owed_replication_arns(&entry.bucket).await {
+                let (owed, given_up): (Vec<String>, Vec<String>) = std::mem::take(&mut entry.target_arns)
+                    .into_iter()
+                    .partition(|arn| configured.contains(arn));
+                entry.target_arns = owed;
+                if !given_up.is_empty()
+                    && let Err(error) = complete_force_delete_targets(storage.clone(), operation_id, given_up).await
+                {
+                    warn!(
+                        component = LOG_COMPONENT_ECSTORE,
+                        subsystem = LOG_SUBSYSTEM_REPLICATION,
+                        bucket = %entry.bucket,
+                        error = %error,
+                        "Failed to drop removed targets from a force-delete intent"
+                    );
+                }
+            }
+            let mut reachable = Vec::with_capacity(entry.target_arns.len());
+            for arn in std::mem::take(&mut entry.target_arns) {
+                match ReplicationTargetStore::remote_target_client(&entry.bucket, &arn).await {
+                    // The targets of a bucket load some time after the start.
+                    None => pending = true,
+                    // Its return starts a pass of its own.
+                    Some(client) if ReplicationTargetStore::target_is_offline(&client).await => {}
+                    Some(_) => reachable.push(arn),
+                }
+            }
+            entry.target_arns = reachable;
+            if !entry.target_arns.is_empty() {
+                // After a refusal the next regular pass is early enough.
+                let delete = force_delete_heal_replication_info(&entry, operation_id);
+                replicate_delete_with_outcome(delete, storage.clone()).await;
+            }
+        }
+        pending
+    })
+}
+
 const FORCE_DELETE_INTENT_CAS_RETRIES: usize = 3;
 
 fn is_retryable_force_delete_error(error: &EcstoreError) -> bool {
@@ -849,6 +945,9 @@ fn force_delete_heal_replication_info(entry: &MrfReplicateEntry, operation_id: u
             force_delete_id: Some(operation_id),
             force_delete_target_arns: entry.target_arns.clone(),
             force_delete_generation: entry.force_delete_generation,
+            delete_marker_mtime: entry
+                .delete_marker_mtime
+                .and_then(|nanos| OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos)).ok()),
             ..Default::default()
         },
         bucket: entry.bucket.clone(),
@@ -1340,6 +1439,7 @@ fn replay_mrf_journal<S: ReplicationStorage>(
                 true
             }
         };
+        let guarded_pending = replay_force_delete_intents(storage).await || guarded_pending;
         if guarded_pending || !entries.is_empty() {
             write_mrf_replay_stamp(storage, started_ms).await;
         }
@@ -1644,7 +1744,6 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
             pool.start_mrf_persister().await;
             pool.start_mrf_processor().await;
             pool.start_mrf_replayer().await;
-            pool.start_force_delete_processor().await;
 
             pool
         })
@@ -2250,68 +2349,6 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                 Some(Arc::clone(&self.mrf_replay_notify)),
                 MRF_WAKE_REPLAY_DEBOUNCE,
             );
-            self.task_handles.lock().await.push(handle);
-        })
-    }
-
-    fn start_force_delete_processor(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            let storage = self.storage.clone();
-            let handle = tokio::spawn(async move {
-                let data =
-                    match ReplicationConfigStore::read(storage.clone(), ReplicationMetadataStore::FORCE_DELETE_REPLICATION_FILE)
-                        .await
-                    {
-                        Ok(data) => data,
-                        Err(EcstoreError::ConfigNotFound) => return,
-                        Err(error) => {
-                            warn!(
-                                component = LOG_COMPONENT_ECSTORE,
-                                subsystem = LOG_SUBSYSTEM_REPLICATION,
-                                error = %error,
-                                "Failed to load durable force-delete intents"
-                            );
-                            return;
-                        }
-                    };
-
-                let entries = match decode_mrf_file(&data) {
-                    Ok(entries) => entries,
-                    Err(error) => {
-                        warn!(
-                            component = LOG_COMPONENT_ECSTORE,
-                            subsystem = LOG_SUBSYSTEM_REPLICATION,
-                            error = %error,
-                            "Failed to decode durable force-delete intents"
-                        );
-                        return;
-                    }
-                };
-
-                for entry in entries {
-                    if !should_replay_force_delete_intent(&entry) {
-                        continue;
-                    }
-                    let Some(operation_id) = entry.force_delete_id else {
-                        continue;
-                    };
-                    schedule_replication_delete(DeletedObjectReplicationInfo {
-                        delete_object: ReplicationDeletedObject {
-                            object_name: entry.object,
-                            force_delete: true,
-                            force_delete_id: Some(operation_id),
-                            force_delete_target_arns: entry.target_arns,
-                            force_delete_generation: entry.force_delete_generation,
-                            ..Default::default()
-                        },
-                        bucket: entry.bucket,
-                        op_type: ReplicationType::Heal,
-                        event_type: REPLICATE_HEAL_DELETE.to_string(),
-                        ..Default::default()
-                    })
-                    .await;
-                }
-            });
             self.task_handles.lock().await.push(handle);
         })
     }
@@ -9149,8 +9186,8 @@ mod tests {
 
             assert_eq!(
                 shared.read_count.load(Ordering::SeqCst),
-                2,
-                "only the leader should read the backlog: once for replay and once for acknowledgement"
+                3,
+                "only the leader should read the backlog, once for replay and once for acknowledgement, and the force-delete intents"
             );
         })
         .await;
@@ -10294,6 +10331,7 @@ mod tests {
             target_arns: vec!["arn:target:old-generation".to_string()],
             force_delete_id: Some(operation_id),
             force_delete_generation: Some(11),
+            delete_marker_mtime: Some(1_700_000_000_000_000_000),
             force_delete_local_commit: false,
             op: MrfOpKind::Delete,
             ..Default::default()
@@ -10308,8 +10346,55 @@ mod tests {
         assert_eq!(recovered[0].target_arns, vec!["arn:target:old-generation"]);
         assert_eq!(recovered[0].force_delete_generation, Some(11));
 
+        let replayed = force_delete_heal_replication_info(&recovered[0], operation_id);
+        assert_eq!(
+            replayed.delete_object.delete_marker_mtime.map(OffsetDateTime::unix_timestamp),
+            Some(1_700_000_000),
+            "the target needs the time to spare what was written since"
+        );
+        let mut timeless = committed.clone();
+        timeless.delete_marker_mtime = None;
+        assert!(!should_replay_force_delete_intent(&timeless), "an old intent could remove newer objects");
+
         committed.target_arns.clear();
         assert!(!should_replay_force_delete_intent(&committed));
+    }
+
+    /// A target that is done leaves the intent, so that a later replay for another one does not
+    /// reach it again; the last one takes the intent along.
+    #[tokio::test]
+    async fn a_force_delete_intent_keeps_only_the_targets_that_still_owe_it() {
+        let storage = Arc::new(LoadResyncNodeStore::new("force-delete-targets", empty_resync_shared_state()));
+        let operation_id = Uuid::new_v4();
+        let entry = MrfReplicateEntry {
+            bucket: "source".to_string(),
+            object: "logs/".to_string(),
+            target_arns: vec!["arn:b".to_string(), "arn:c".to_string()],
+            force_delete_id: Some(operation_id),
+            op: MrfOpKind::Delete,
+            ..Default::default()
+        };
+        persist_force_delete_intent(storage.clone(), entry)
+            .await
+            .expect("persist intent");
+        let owed = || async {
+            let data = ReplicationConfigStore::read(storage.clone(), ReplicationMetadataStore::FORCE_DELETE_REPLICATION_FILE)
+                .await
+                .expect("read journal");
+            let entries = decode_mrf_file(&data).expect("decode journal");
+            entries.into_iter().map(|entry| entry.target_arns).collect::<Vec<_>>()
+        };
+        for (completed, left) in [
+            (vec![], vec![vec!["arn:b", "arn:c"]]),
+            (vec!["arn:b".to_string()], vec![vec!["arn:c"]]),
+            (vec!["arn:c".to_string()], vec![]),
+            (vec!["arn:c".to_string()], vec![]),
+        ] {
+            complete_force_delete_targets(storage.clone(), operation_id, completed)
+                .await
+                .expect("complete targets");
+            assert_eq!(owed().await, left);
+        }
     }
 
     #[tokio::test]
@@ -10323,6 +10408,7 @@ mod tests {
             target_arns: vec!["arn:target:stable".to_string()],
             force_delete_id: Some(operation_id),
             force_delete_generation: Some(12),
+            delete_marker_mtime: Some(1_700_000_000_000_000_000),
             op: MrfOpKind::Delete,
             ..Default::default()
         };

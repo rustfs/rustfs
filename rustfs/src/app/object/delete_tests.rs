@@ -72,6 +72,7 @@ fn recursive_delete_null_versions_require_version_permission_under_excluded_pare
                 "team/",
                 version_cfg.enabled() || version_cfg.suspended(),
                 false,
+                None,
             )
             .await;
             if status.is_some() {
@@ -82,10 +83,17 @@ fn recursive_delete_null_versions_require_version_permission_under_excluded_pare
                     &rustfs_s3_types::S3ErrorCode::AccessDenied
                 );
             } else {
-                assert_eq!(
-                    result.expect("unversioned DeleteObject remains allowed"),
-                    vec![("team/null".to_owned(), Uuid::nil())]
-                );
+                let plan = result.expect("unversioned DeleteObject remains allowed");
+                assert_eq!(plan.targets, vec![("team/null".to_owned(), Uuid::nil())]);
+                // A peer that was away replays the delete. What was written since stays.
+                let written = plan.newest.expect("time of the newest version");
+                for (deleted_at, removed) in [(written, 1), (written - time::Duration::seconds(1), 0)] {
+                    let replayed =
+                        authorize_recursive_delete(&mut envelope, &store, &bucket, "team/", false, false, Some(deleted_at))
+                            .await
+                            .expect("replayed delete");
+                    assert_eq!(replayed.targets.len(), removed, "written {written}, deleted {deleted_at}");
+                }
             }
             assert_eq!(req_info_ref(&envelope).expect("request info restored").object.as_deref(), Some("team/"));
         }
@@ -178,7 +186,8 @@ fn recursive_replica_delete_checks_each_descendant_delete_permission() {
                             .headers_mut()
                             .insert("x-amz-bypass-governance-retention", HeaderValue::from_static("true"));
                     }
-                    let result = authorize_recursive_delete(&mut envelope, &store, &bucket, "team/", versioned, replica).await;
+                    let result =
+                        authorize_recursive_delete(&mut envelope, &store, &bucket, "team/", versioned, replica, None).await;
                     let allowed = grant_delete
                         && !deny_delete
                         && !(replica && denied_action == Some("s3:ReplicateDelete"))

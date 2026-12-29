@@ -26,7 +26,7 @@ Which replicated deletes carry a `versionId`:
 
 ## Minimal target policy
 
-Attach this policy to the account that the replication source uses for the RustFS target. It is MinIO's documented minimal replication policy plus `s3:DeleteObjectVersion`. Narrow `Resource` to the target buckets when the account serves only replication.
+Attach this policy to the account that the replication source uses for the RustFS target. It is MinIO's documented minimal replication policy plus `s3:DeleteObjectVersion` and `s3:ListBucketVersions`. RustFS lists the versions on the target when it catches up on a forced prefix delete that the target has missed. Narrow `Resource` to the target buckets when the account serves only replication.
 
 ```json
 {
@@ -38,6 +38,7 @@ Attach this policy to the account that the replication source uses for the RustF
         "s3:GetReplicationConfiguration",
         "s3:ListBucket",
         "s3:ListBucketMultipartUploads",
+        "s3:ListBucketVersions",
         "s3:GetBucketLocation",
         "s3:GetBucketVersioning",
         "s3:GetBucketObjectLockConfiguration",

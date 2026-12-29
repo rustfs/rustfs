@@ -14390,13 +14390,16 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 if admitted.synthetic_version_id {
                     admitted.version_id = None;
                 }
-                let dsc = ReplicationObjectBridge::check_delete_with_snapshot(
+                let mut dsc = ReplicationObjectBridge::check_delete_with_snapshot(
                     &admitted,
                     &goi,
                     &check_opts,
                     source_missing,
                     &delete_config_snapshot,
                 );
+                if opts.replication_request {
+                    delete_config_snapshot.keep_targets_of_a_replica_delete(&mut dsc);
+                }
                 if dsc.replicate_any() {
                     if admitted.version_id.is_some() {
                         admitted.version_purge_status = Some(version_purge_status_to_filemeta(VersionPurgeStatusType::Pending));
