@@ -445,8 +445,16 @@ impl FileMeta {
             let Ok(file_info) = version.into_fileinfo(bucket, object, true) else {
                 return false;
             };
-            !file_info.inline_data()
-                || Self::find_inline_data_slice(self.data.as_slice(), file_info.version_id).is_ok_and(|slice| slice.is_some())
+            if !file_info.inline_data() {
+                return true;
+            }
+            let mut key_buffer = [0; uuid::fmt::Hyphenated::LENGTH];
+            InlineData::recoverable_slice_in_raw(
+                self.data.as_slice(),
+                data_key_for_version(file_info.version_id, &mut key_buffer),
+                legacy_data_key_for_version(file_info.version_id),
+            )
+            .is_some()
         })
     }
 
@@ -3608,6 +3616,38 @@ mod test {
 
         assert!(restored.inline_data());
         assert_eq!(restored.data, Some(Bytes::from(payload)));
+    }
+
+    #[test]
+    fn has_recoverable_version_keeps_legacy_inline_sibling_when_later_entry_truncated() {
+        let mut fm = FileMeta::new();
+        let mut legacy = FileInfo::new("test", 2, 1);
+        legacy.mod_time = Some(OffsetDateTime::now_utc());
+        legacy.data = Some(Bytes::from_static(b"legacy-inline"));
+        legacy.set_inline_data();
+        fm.add_version(legacy).unwrap();
+
+        let current_key = NULL_VERSION_ID;
+        let legacy_key = legacy_data_key_for_version(Some(Uuid::nil())).unwrap();
+        let payload = fm.data.find(current_key).unwrap().unwrap();
+        fm.data.remove_key(current_key).unwrap();
+        fm.data.replace(legacy_key, payload).unwrap();
+
+        let mut later = FileInfo::new("test", 2, 1);
+        later.version_id = Some(Uuid::new_v4());
+        later.mod_time = Some(OffsetDateTime::now_utc());
+        later.data = Some(Bytes::from_static(b"later-inline"));
+        later.set_inline_data();
+        fm.add_version(later).unwrap();
+
+        let mut raw = fm.marshal_msg().expect("serialize metadata with two inline versions");
+        assert!(raw.len() > 2, "inline metadata must carry trailing payload");
+        raw.truncate(raw.len() - 2);
+        let loaded = FileMeta::load_without_inline_validation(&raw).expect("metadata CRC must remain valid");
+        assert!(
+            loaded.has_recoverable_version("bucket", "test"),
+            "an intact legacy inline payload must remain recoverable beside a truncated later entry"
+        );
     }
 
     #[test]

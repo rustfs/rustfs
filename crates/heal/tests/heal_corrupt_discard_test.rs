@@ -768,6 +768,86 @@ async fn assert_versioned_admin_retry_accepts_whole_index_receipt_after_partial_
     assert!(!object_dir.exists(), "orphaned data directory must be reclaimed");
 }
 
+async fn assert_legacy_inline_sibling_preserved_when_later_entry_truncated() {
+    let bucket = "admin-discard-legacy-inline";
+    let key = "target/legacy-inline.txt";
+    let fixture = single_disk_fixture(bucket).await;
+    put_versioned(&fixture.env, bucket, key, &[b'z'; 64]).await;
+    let object_dir = fixture.env.disk_paths[0].join(bucket).join(key);
+    let meta_path = object_dir.join("xl.meta");
+    let original = tokio::fs::read(&meta_path).await.expect("read original xl.meta");
+    let original = rustfs_filemeta::FileMeta::load(&original).expect("decode original xl.meta");
+    let source = original.versions[0]
+        .into_fileinfo(bucket, key, true)
+        .expect("decode original version");
+
+    let mut legacy = source.clone();
+    legacy.version_id = None;
+    legacy.volume = bucket.to_string();
+    legacy.name = key.to_string();
+    legacy.data = Some(bytes::Bytes::from(vec![b'L'; 64]));
+    legacy.size = 64;
+    legacy.set_inline_data();
+    let mut meta = rustfs_filemeta::FileMeta::new();
+    meta.add_version(legacy).expect("add legacy nil-UUID inline version");
+    let legacy_key = "00000000-0000-0000-0000-000000000000";
+    let payload = meta
+        .data
+        .find("null")
+        .expect("read null-keyed payload")
+        .expect("inline payload");
+    meta.data.remove_key("null").expect("remove null-keyed payload");
+    meta.data.replace(legacy_key, payload).expect("write legacy-keyed payload");
+
+    let mut later = source;
+    later.version_id = Some(Uuid::new_v4());
+    later.volume = bucket.to_string();
+    later.name = key.to_string();
+    later.data = Some(bytes::Bytes::from(vec![b'R'; 64]));
+    later.size = 64;
+    later.set_inline_data();
+    meta.add_version(later).expect("append UUID inline version");
+
+    let mut damaged = meta.marshal_msg().expect("serialize legacy and later inline versions");
+    assert!(damaged.len() > 2, "inline metadata must carry trailing payloads");
+    damaged.truncate(damaged.len() - 2);
+    tokio::fs::write(&meta_path, &damaged)
+        .await
+        .expect("write truncated inline metadata");
+
+    let task = admin_task(
+        &fixture.storage,
+        HealType::Object {
+            bucket: bucket.to_string(),
+            object: key.to_string(),
+            version_id: None,
+        },
+        true,
+        false,
+    );
+    if task.execute().await.is_ok() {
+        assert!(
+            task.get_outcome().await.counters.failed > 0,
+            "an intact legacy inline sibling must block whole-index discard"
+        );
+    }
+    assert_eq!(
+        tokio::fs::read(&meta_path).await.expect("read preserved xl.meta"),
+        damaged,
+        "the live index with an intact legacy sibling must be preserved"
+    );
+    assert!(object_dir.exists(), "the preserved object directory must remain");
+}
+
+#[test]
+#[serial]
+fn discard_legacy_inline_sibling_preserved_when_later_entry_truncated() {
+    run_with_large_stack(
+        "discard-legacy-inline-truncated",
+        assert_legacy_inline_sibling_preserved_when_later_entry_truncated,
+    );
+}
+
 #[test]
 #[serial]
 fn discard_absent_version_preserves_live_corrupt_inline_index() {
