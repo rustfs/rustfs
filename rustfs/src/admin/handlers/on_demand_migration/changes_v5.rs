@@ -189,7 +189,7 @@ impl Attempt {
             if !module_enabled() {
                 return Err(not_ready());
             }
-            license_gate()?;
+            license_gate(app_context_from_envelope(req.envelope()).as_deref())?;
         }
         let runner = global_backfill_runner().ok_or_else(unavailable)?;
         let etag = config_etag(row);

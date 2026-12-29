@@ -14,6 +14,7 @@
 
 pub(crate) mod cluster;
 
+use crate::runtime_sources::{AppContext, current_app_context};
 use rustfs_crypto::{Token, parse_license_with_public_key};
 pub use rustfs_license::{
     LicenseError, LicenseMetadata, LicenseProvider, LicenseResult, LicenseStatus, SERVER_ENTITLEMENT, SharedLicenseProvider,
@@ -34,7 +35,6 @@ pub type SharedLicenseVerifier = Arc<dyn LicenseVerifier>;
 #[derive(Clone, Debug, Default)]
 struct LicenseState {
     token: Option<Token>,
-    cluster: Option<cluster::VerifiedLicense>,
     status: LicenseStatus,
 }
 
@@ -190,9 +190,6 @@ impl LicenseProvider for OpenSourceLicenseProvider {
         #[cfg(feature = "license")]
         {
             let state = license_state().read().map_err(|_| LicenseError::StatePoisoned)?;
-            if _entitlement == SERVER_ENTITLEMENT && state.cluster.as_ref().is_some_and(cluster::VerifiedLicense::active_here) {
-                return Ok(());
-            }
             match &state.status {
                 LicenseStatus::Missing => return Err(LicenseError::Missing),
                 LicenseStatus::Invalid(message) => return Err(LicenseError::Invalid(message.clone())),
@@ -218,21 +215,12 @@ impl LicenseProvider for OpenSourceLicenseProvider {
     fn status(&self) -> LicenseStatus {
         license_state()
             .read()
-            .map(|state| {
-                if state.cluster.as_ref().is_some_and(cluster::VerifiedLicense::active_here) {
-                    LicenseStatus::Valid
-                } else {
-                    state.status.clone()
-                }
-            })
+            .map(|state| state.status.clone())
             .unwrap_or(LicenseStatus::Unavailable)
     }
 
     fn metadata(&self) -> Option<LicenseMetadata> {
         license_state().read().ok().and_then(|state| {
-            if let Some(license) = state.cluster.as_ref().filter(|license| license.active_here()) {
-                return Some(license.metadata());
-            }
             state.token.as_ref().map(|token| LicenseMetadata {
                 subject: token.name.clone(),
                 expires_at: Some(token.expired),
@@ -323,6 +311,13 @@ pub fn current_license() -> Option<Token> {
 
 /// Return whether the loaded license token is present and not expired.
 pub fn has_valid_license() -> bool {
+    has_valid_license_for(current_app_context().as_deref())
+}
+
+pub(crate) fn has_valid_license_for(app: Option<&AppContext>) -> bool {
+    if app.is_some_and(AppContext::has_server_license) {
+        return true;
+    }
     let provider = license_provider();
     if provider.status() != LicenseStatus::Valid || provider.check(SERVER_ENTITLEMENT).is_err() {
         return false;
@@ -336,6 +331,9 @@ pub fn has_valid_license() -> bool {
 
 /// Observe the current license status for observability.
 pub fn license_status() -> String {
+    if current_app_context().as_deref().is_some_and(AppContext::has_server_license) {
+        return LicenseStatus::Valid.to_string();
+    }
     license_provider().status().to_string()
 }
 
@@ -345,6 +343,9 @@ pub fn check_entitlement(entitlement: &str) -> LicenseResult<()> {
         return Err(LicenseError::InvalidEntitlement);
     }
 
+    if entitlement == SERVER_ENTITLEMENT && current_app_context().as_deref().is_some_and(AppContext::has_server_license) {
+        return Ok(());
+    }
     license_provider().check(entitlement)
 }
 
@@ -362,6 +363,15 @@ fn license_error_into_io(err: LicenseError) -> Error {
         | LicenseError::Denied { .. }
         | LicenseError::InvalidEntitlement => Error::new(ErrorKind::PermissionDenied, err.to_string()),
     }
+}
+
+/// A request may use its own deployment grant or the process-wide legacy provider.
+/// A missing slot must never borrow a grant from a different embedded server.
+pub(crate) fn license_check_for(app: Option<&AppContext>) -> Result<()> {
+    if cfg!(feature = "license") && app.is_some_and(AppContext::has_server_license) {
+        return Ok(());
+    }
+    license_provider().check(SERVER_ENTITLEMENT).map_err(license_error_into_io)
 }
 
 /// Compatibility API for call-sites that still use the legacy name.

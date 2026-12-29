@@ -15,8 +15,8 @@
 //! Paid server licenses use the Permitry JWT profile. Connect service licenses,
 //! agent credentials, and the legacy RSA verifier are separate trust domains.
 
-use super::{LicenseMetadata, SERVER_ENTITLEMENT, default_license_provider, license_provider, license_state, now_epoch_secs};
-use crate::runtime_sources::{ServerContextSlot, current_object_store_handle};
+use super::{SERVER_ENTITLEMENT, default_license_provider, license_provider, now_epoch_secs};
+use crate::runtime_sources::ServerContextSlot;
 use crate::storage_api::license::{
     ECStore, StorageError, read_config_limited_no_lock, save_config_no_lock, with_config_object_read_lock,
     with_config_object_write_lock,
@@ -31,6 +31,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const OBJECT: &str = "config/server-license.jwt";
+const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const MAX_BYTES: usize = 64 * 1024;
 const ISSUER: &str = "https://connect.rustfs.com";
 const TOKEN_TYPE: &str = "rustfs-server-license+jwt";
@@ -80,7 +82,7 @@ struct Feature {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct VerifiedLicense {
+struct VerifiedLicense {
     deployment: Uuid,
     organization: Uuid,
     id: Uuid,
@@ -93,15 +95,13 @@ impl VerifiedLicense {
         self.issued <= now && now < self.expires
     }
 
-    pub(super) fn active_here(&self) -> bool {
-        now_epoch_secs().is_ok_and(|now| self.active(now))
-            && current_object_store_handle().is_some_and(|store| store.id == self.deployment)
-    }
-
-    pub(super) fn metadata(&self) -> LicenseMetadata {
-        LicenseMetadata {
-            subject: self.organization.to_string(),
-            expires_at: Some(self.expires),
+    // A peer may install a renewal during the last normal polling interval.
+    // Check more often around the boundary, without extending the signed term.
+    fn refresh_delay(&self, now: u64) -> Duration {
+        if self.expires.abs_diff(now) <= 60 {
+            Duration::from_secs(1)
+        } else {
+            REFRESH_INTERVAL
         }
     }
 
@@ -198,7 +198,26 @@ pub(crate) struct Report {
     expires_at: Option<String>,
 }
 
-fn publish(deployment: Uuid, trust: Option<Trust>, license: Option<VerifiedLicense>) -> Result<Report, Error> {
+/// The cache follows one server's installed context across pool reloads.
+/// Reads never touch storage or the network.
+#[derive(Default)]
+pub(crate) struct ServerLicense(arc_swap::ArcSwapOption<VerifiedLicense>);
+
+impl ServerLicense {
+    pub(crate) fn active(&self, deployment: Uuid) -> bool {
+        self.0
+            .load()
+            .as_ref()
+            .is_some_and(|grant| grant.deployment == deployment && now_epoch_secs().is_ok_and(|now| grant.active(now)))
+    }
+}
+
+fn publish(
+    cache: &ServerLicense,
+    deployment: Uuid,
+    trust: Option<Trust>,
+    license: Option<VerifiedLicense>,
+) -> Result<Report, Error> {
     let now = now_epoch_secs().map_err(|_| Error::Unavailable)?;
     let status = match &license {
         None if trust.is_none() => "UNCONFIGURED",
@@ -219,8 +238,7 @@ fn publish(deployment: Uuid, trust: Option<Trust>, license: Option<VerifiedLicen
                 .ok()
         }),
     };
-    let mut state = license_state().write().map_err(|_| Error::Unavailable)?;
-    state.cluster = license;
+    cache.0.store(license.map(Arc::new));
     Ok(report)
 }
 
@@ -232,17 +250,17 @@ async fn read(store: Arc<ECStore>) -> Result<Option<Vec<u8>>, Error> {
     }
 }
 
-pub(crate) async fn inspect(store: Arc<ECStore>) -> Result<Report, Error> {
+pub(crate) async fn inspect(cache: Arc<ServerLicense>, store: Arc<ECStore>) -> Result<Report, Error> {
     let deployment = store.id;
     let Ok(trust) = Trust::configured() else {
-        return publish(deployment, None, None);
+        return publish(&cache, deployment, None, None);
     };
     with_config_object_read_lock(store.clone(), OBJECT.into(), move || async move {
         let license = read(store).await?.map(|bytes| trust.verify(&bytes, deployment)).transpose();
         match license {
-            Ok(license) => publish(deployment, Some(trust), license),
+            Ok(license) => publish(&cache, deployment, Some(trust), license),
             Err(_) => {
-                publish(deployment, Some(trust), None)?;
+                publish(&cache, deployment, Some(trust), None)?;
                 Err(Error::Corrupt)
             }
         }
@@ -251,7 +269,7 @@ pub(crate) async fn inspect(store: Arc<ECStore>) -> Result<Report, Error> {
     .map_err(|_| Error::Unavailable)?
 }
 
-pub(crate) async fn install(store: Arc<ECStore>, bytes: Vec<u8>) -> Result<Report, Error> {
+pub(crate) async fn install(cache: Arc<ServerLicense>, store: Arc<ECStore>, bytes: Vec<u8>) -> Result<Report, Error> {
     let trust = Trust::configured()?;
     let deployment = store.id;
     let license = trust.verify(&bytes, deployment)?;
@@ -271,7 +289,7 @@ pub(crate) async fn install(store: Arc<ECStore>, bytes: Vec<u8>) -> Result<Repor
                 .map_err(|_| Error::Unavailable)?;
         }
         // Publish under the object lock, only after the guarded write succeeded.
-        publish(deployment, Some(trust), Some(license))
+        publish(&cache, deployment, Some(trust), Some(license))
     })
     .await
     .map_err(|_| Error::Unavailable)?
@@ -283,15 +301,25 @@ pub(crate) async fn start(store: Arc<ECStore>, slot: Arc<ServerContextSlot>, shu
     }
     // Startup and peer refresh are independent of Connect availability. An
     // unreadable store never extends a previously verified expiration time.
-    let _ = tokio::time::timeout(Duration::from_secs(5), inspect(store)).await;
+    let _ = tokio::time::timeout(REFRESH_TIMEOUT, inspect(slot.server_license.clone(), store)).await;
     tokio::spawn(async move {
         loop {
+            let delay = slot
+                .server_license
+                .0
+                .load()
+                .as_ref()
+                .and_then(|grant| now_epoch_secs().ok().map(|now| grant.refresh_delay(now)))
+                .unwrap_or(REFRESH_INTERVAL);
             tokio::select! {
                 _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(Duration::from_secs(30)) => {
-                    if let Some(store) = slot.installed_object_store() {
-                        let _ = inspect(store).await;
-                    }
+                _ = tokio::time::sleep(delay) => {}
+            }
+            if let Some(store) = slot.installed_object_store() {
+                let refresh = inspect(slot.server_license.clone(), store);
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = tokio::time::timeout(REFRESH_TIMEOUT, refresh) => {}
                 }
             }
         }
@@ -304,6 +332,7 @@ pub(crate) use tests::with_test_grant;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::license::license_state;
     use ed25519_dalek::{Signer, SigningKey};
     use proptest::prelude::*;
     use serde_json::{Value, json};
@@ -369,34 +398,42 @@ mod tests {
         let store = env.ecstore;
         let (signer, trust, key, mut claims) = active_fixture(store.id);
         let first = sign(&signer, &trust, &claims);
-        let saved = license_state().write().expect("license state").cluster.take();
+        let cache = Arc::new(ServerLicense::default());
         temp_env::async_with_vars([(rustfs_config::ENV_RUSTFS_SERVER_LICENSE_PUBLIC_KEY, Some(key))], async {
             if option_env!("RUSTFS_SERVER_LICENSE_PUBLIC_KEY").is_some() {
                 // A runtime key must never override a distributor's build pin.
-                assert!(matches!(install(store, first).await, Err(Error::Invalid | Error::Unconfigured)));
+                assert!(matches!(
+                    install(cache.clone(), store, first).await,
+                    Err(Error::Invalid | Error::Unconfigured)
+                ));
             } else {
-                assert_eq!(inspect(store.clone()).await.expect("empty store").status, "MISSING");
-                let installed = install(store.clone(), first.clone()).await.expect("install");
+                assert_eq!(inspect(cache.clone(), store.clone()).await.expect("empty store").status, "MISSING");
+                let installed = install(cache.clone(), store.clone(), first.clone()).await.expect("install");
                 assert_eq!(installed.status, "ACTIVE");
                 assert_eq!(
-                    install(store.clone(), first.clone()).await.expect("retry").license_id,
+                    install(cache.clone(), store.clone(), first.clone())
+                        .await
+                        .expect("retry")
+                        .license_id,
                     installed.license_id
                 );
                 let renewal = Uuid::now_v7();
                 claims["jti"] = json!(renewal);
                 claims["exp"] = json!(claims["exp"].as_u64().expect("expiration") + 3600);
                 let renewed = sign(&signer, &trust, &claims);
-                install(store.clone(), renewed).await.expect("renew");
-                assert!(matches!(install(store.clone(), first).await, Err(Error::Conflict)));
+                install(cache.clone(), store.clone(), renewed).await.expect("renew");
+                assert!(matches!(install(cache.clone(), store.clone(), first).await, Err(Error::Conflict)));
 
-                license_state().write().expect("license state").cluster = None;
-                let reloaded = inspect(store).await.expect("reload from storage");
+                assert!(cache.active(store.id));
+                assert!(!cache.active(Uuid::now_v7()));
+                let cache = Arc::new(ServerLicense::default());
+                assert!(!cache.active(store.id));
+                let reloaded = inspect(cache.clone(), store).await.expect("reload from storage");
                 assert_eq!(reloaded.status, "ACTIVE");
                 assert_eq!(reloaded.license_id, Some(renewal));
             }
         })
         .await;
-        license_state().write().expect("license state").cluster = saved;
     }
 
     #[test]
@@ -408,6 +445,10 @@ mod tests {
         assert!(license.active(100));
         assert!(license.active(199));
         assert!(!license.active(200));
+        assert_eq!(license.refresh_delay(100), REFRESH_INTERVAL);
+        assert_eq!(license.refresh_delay(170), Duration::from_secs(1));
+        assert_eq!(license.refresh_delay(200), Duration::from_secs(1));
+        assert_eq!(license.refresh_delay(261), REFRESH_INTERVAL);
         assert_eq!(trust.verify(&token, Uuid::new_v4()), Err(Error::Invalid));
         assert_eq!(fixture().1.verify(&token, deployment), Err(Error::Invalid));
         token[4] ^= 1;

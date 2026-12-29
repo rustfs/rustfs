@@ -30,7 +30,7 @@ use crate::auth::{
     RUSTFS_MAX_CONTENT_LENGTH_QUERY, RUSTFS_MAX_TOTAL_OBJECT_SIZE_QUERY, check_key_valid_with_context,
     parse_presigned_multipart_max_total_object_size, parse_presigned_put_max_content_length,
 };
-use crate::license::license_check;
+use crate::license::license_check_for;
 use crate::storage::req_info::ReqInfo;
 use crate::storage::request_context::RequestContext;
 use crate::storage::request_markers::{MultipartSseOperation, MultipartStagingOperation};
@@ -196,6 +196,7 @@ fn validate_post_object_metadata(headers: &HeaderMap, raw_query: Option<&str>) -
 /// `AccessDenied` for out-of-form POST metadata or a refused license, and `InternalError` when
 /// the license cannot be checked.
 pub(crate) fn admit_operation(
+    server_ctx: Option<&ServerContextSlot>,
     method: &http::Method,
     headers: &HeaderMap,
     raw_query: Option<&str>,
@@ -232,7 +233,12 @@ pub(crate) fn admit_operation(
             format!("{RUSTFS_MAX_TOTAL_OBJECT_SIZE_QUERY} is only supported for CreateMultipartUpload"),
         ));
     }
-    license_check().map_err(|er| match er.kind() {
+    let app = if cfg!(feature = "license") {
+        server_ctx.and_then(ServerContextSlot::installed_app_context)
+    } else {
+        None
+    };
+    license_check_for(app.as_deref()).map_err(|er| match er.kind() {
         std::io::ErrorKind::PermissionDenied => s3_error!(AccessDenied, "{er}"),
         _ => {
             tracing::error!("license check failed due to unexpected error: {er}");
@@ -252,6 +258,7 @@ mod access_phase_tests {
     fn admission_rejects_delete_acl_before_operation_authorization() {
         for operation in ["DeleteObject", "DeleteBucket", "DeleteObjectTagging", "AbortMultipartUpload"] {
             let error = super::admit_operation(
+                None,
                 &http::Method::DELETE,
                 &http::HeaderMap::new(),
                 Some("%61cl&versionId=version-1"),
@@ -302,8 +309,9 @@ mod access_phase_tests {
             "x-amz-metadata-directive",
         ] {
             headers.insert(name, "test".parse().unwrap());
-            let err = super::admit_operation(&http::Method::POST, &headers, None, "PostObject", VerifiedSignature::default())
-                .expect_err("out-of-form POST wire property must be rejected");
+            let err =
+                super::admit_operation(None, &http::Method::POST, &headers, None, "PostObject", VerifiedSignature::default())
+                    .expect_err("out-of-form POST wire property must be rejected");
             assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied, "{name}");
             headers.remove(name);
         }
@@ -327,9 +335,15 @@ mod access_phase_tests {
             "X-Amz-Copy-Source=%2Fsrc%2Fkey",
             "X-Amz-Metadata-Directive=REPLACE",
         ] {
-            let err =
-                super::admit_operation(&http::Method::POST, &headers, Some(query), "PostObject", VerifiedSignature::default())
-                    .expect_err("out-of-form POST query property must be rejected");
+            let err = super::admit_operation(
+                None,
+                &http::Method::POST,
+                &headers,
+                Some(query),
+                "PostObject",
+                VerifiedSignature::default(),
+            )
+            .expect_err("out-of-form POST query property must be rejected");
             assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied, "{query}");
         }
     }
@@ -397,6 +411,7 @@ mod access_phase_tests {
             let mut headers = http::HeaderMap::new();
             headers.insert(header, "true".parse().unwrap());
             let err = super::admit_operation(
+                None,
                 &http::Method::PUT,
                 &headers,
                 Some(presigned_host_only),
@@ -420,6 +435,7 @@ mod access_phase_tests {
             let mut headers = http::HeaderMap::new();
             headers.insert(header_name, header_value.parse().unwrap());
             let err = super::admit_operation(
+                None,
                 &http::Method::PUT,
                 &headers,
                 Some(&signed_replication),
@@ -447,17 +463,24 @@ mod access_phase_tests {
                 .replace("SignedHeaders=host", "SignedHeaders=host%3Bx-rustfs-replication-part-actual-size");
             let mut headers = http::HeaderMap::new();
             headers.insert("x-rustfs-replication-part-actual-size", "1024".parse().unwrap());
-            let err =
-                super::admit_operation(&http::Method::PUT, &headers, Some(&signed_v4a_replication), "UploadPart", signature)
-                    .expect_err("presigned SigV4a UploadPart must never pass replication-only headers");
+            let err = super::admit_operation(
+                None,
+                &http::Method::PUT,
+                &headers,
+                Some(&signed_v4a_replication),
+                "UploadPart",
+                signature,
+            )
+            .expect_err("presigned SigV4a UploadPart must never pass replication-only headers");
             assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied, "{signature:?}");
         }
 
         // Browser POST policy requests do not sign HTTP headers, so replication-only headers are rejected too.
         let mut post_headers = http::HeaderMap::new();
         post_headers.insert("x-rustfs-source-version-id", "v1".parse().unwrap());
-        let err = super::admit_operation(&http::Method::POST, &post_headers, None, "PostObject", VerifiedSignature::default())
-            .expect_err("PostObject must never pass replication-only HTTP headers");
+        let err =
+            super::admit_operation(None, &http::Method::POST, &post_headers, None, "PostObject", VerifiedSignature::default())
+                .expect_err("PostObject must never pass replication-only HTTP headers");
         assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied);
 
         // Positive control: signed non-replication extension metadata on a presigned request passes admission.
@@ -465,6 +488,7 @@ mod access_phase_tests {
         let mut headers = http::HeaderMap::new();
         headers.insert("x-rustfs-meta-owner", "alice".parse().unwrap());
         super::admit_operation(
+            None,
             &http::Method::PUT,
             &headers,
             Some(&signed_meta),

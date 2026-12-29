@@ -36,12 +36,12 @@ use crate::admin::auth::authenticate_envelope_credentials_with_context;
 use crate::admin::operation::AdminRequest;
 use crate::admin::route_table;
 use crate::admin::router::{AdminOperation, EVENT_ADMIN_ROUTER_STATE, LOG_COMPONENT_ADMIN, S3Router};
+use crate::admin::runtime_sources::license_check;
 use crate::admin::runtime_sources::{current_object_store_handle, current_region};
 use crate::admin::storage_api::access::{ReqInfo, authorize_owned_request};
 use crate::admin::storage_api::contract::bucket::{BucketOperations, BucketOptions};
 use crate::admin::utils::query_value_exact;
 use crate::error::ApiError;
-use crate::license::license_check;
 use futures::future::BoxFuture;
 use http::{Method, Uri};
 use listen::ListenNotification;
@@ -115,7 +115,7 @@ pub(super) fn authorize<'a>(req: &'a mut AdminRequest, bucket: Option<&'a str>, 
             region: current_region(),
             ..Default::default()
         });
-        license_check().map_err(|er| match er.kind() {
+        license_check(req.envelope()).map_err(|er| match er.kind() {
             std::io::ErrorKind::PermissionDenied => S3Error::with_message(S3ErrorCode::AccessDenied, format!("{er}")),
             _ => {
                 error!(

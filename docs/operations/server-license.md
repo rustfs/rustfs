@@ -4,7 +4,7 @@ A paid subscription covers one RustFS deployment, including every node and pool 
 
 ## Before checkout
 
-Use a version of RustFS and the RustFS CLI (`rc`) that supports server licenses. Configure an authenticated HTTPS alias for one node or the cluster endpoint. Replace `prod` in the examples with that alias. The account needs `admin:ServerInfo` to inspect the deployment and `admin:ConfigUpdate` to install a license.
+Use a version of RustFS and the RustFS CLI (`rc`) that supports server licenses. Configure an authenticated HTTPS alias for one node or the cluster endpoint. If the administrator has moved the admin API off the S3 listener, use the management endpoint for this alias. Replace `prod` in the examples with that alias. The account needs `admin:ServerInfo` to inspect the deployment and `admin:ConfigUpdate` to install a license.
 
 ```bash
 rc admin license show prod
@@ -48,7 +48,7 @@ The CLI fetches the file itself, without redirects or cluster credentials, then 
 rc admin license show prod --json
 ```
 
-Look for `data.status` equal to `ACTIVE`, the expected deployment and license IDs, and `data.expiresAt` in UTC. The receiving node updates after the shared write succeeds. Other nodes reload on startup and poll about every 30 seconds. Inspecting a node also refreshes its status from shared storage.
+Look for `data.status` equal to `ACTIVE`, the expected deployment and license IDs, and `data.expiresAt` in UTC. The receiving node updates after the shared write succeeds. Other nodes reload on startup and poll about every 30 seconds. They check once a second within a minute of the cached expiry. Allow time for propagation and verify each node before the previous grant expires. Inspecting a node also refreshes its status from shared storage.
 
 Use **Manage billing** in Connect to manage the subscription. After renewal, download and import the new license before the old one expires. An earlier expiry or a change of organization during an active period is rejected. Refunds and cancellations can stop new downloads. A previously installed offline file remains valid until its signed expiry.
 

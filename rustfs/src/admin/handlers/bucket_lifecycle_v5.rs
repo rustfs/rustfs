@@ -202,8 +202,8 @@ fn standard(row: &BucketMetadata, output: &mut Value) -> Option<PersistedLifecyc
     }
 }
 
-fn hourly_access() -> S3Result<()> {
-    crate::license::license_check().map_err(|error| {
+fn hourly_access(app: &AppContext) -> S3Result<()> {
+    crate::license::license_check_for(Some(app)).map_err(|error| {
         if error.kind() == std::io::ErrorKind::PermissionDenied {
             s3_error!(AccessDenied)
         } else {
@@ -214,7 +214,7 @@ fn hourly_access() -> S3Result<()> {
 }
 
 async fn hourly(app: &AppContext, row: &BucketMetadata, output: &mut Value) -> Result<(), &'static str> {
-    hourly_access().map_err(|error| access_state(&error))?;
+    hourly_access(app).map_err(|error| access_state(&error))?;
     let metadata = app
         .object_store()
         .instance_bucket_metadata_sys()
@@ -616,7 +616,7 @@ async fn replay_lifecycle(
     if let Err(error) = authorize_bucket_setting_read(req.envelope_mut(), bucket, READ_VERSIONING, &latest).await {
         restrict_section(&mut saved, "versioning", access_state(&error));
     }
-    if let Err(error) = hourly_access() {
+    if let Err(error) = hourly_access(app) {
         restrict_section(&mut saved, "hourly", access_state(&error));
     }
     if let Err(state) = tier_access(req).await {
@@ -645,7 +645,7 @@ async fn mutate(
     authorize_bucket_setting_read(req.envelope_mut(), bucket, READ_RULES, &snapshot).await?;
     let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
     if matches!(kind, LifecycleKind::Hourly) {
-        hourly_access()?;
+        hourly_access(&app)?;
     }
     let incarnation = row.bucket_incarnation_id;
     let method = if matches!(edit, RuleEdit::Remove(_)) {

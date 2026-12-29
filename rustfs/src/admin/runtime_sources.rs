@@ -61,6 +61,11 @@ pub(crate) fn current_object_data_cache() -> Option<Arc<ObjectDataCacheAdapter>>
     current_object_data_cache_handle_for_context(context.as_deref())
 }
 
+pub(crate) fn license_check(envelope: &RequestEnvelope) -> std::io::Result<()> {
+    let app = envelope.server_context().and_then(|slot| slot.installed_app_context());
+    crate::license::license_check_for(app.as_deref())
+}
+
 pub(crate) fn app_context_from_envelope(envelope: &RequestEnvelope) -> Option<Arc<AppContext>> {
     match envelope.server_context() {
         Some(slot) => slot.installed_app_context(),

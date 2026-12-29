@@ -97,7 +97,7 @@ async fn authorized_snapshot(
     bucket: &str,
     action: S3Action,
 ) -> S3Result<BucketSettingsSnapshot> {
-    crate::license::license_check().map_err(|error| {
+    crate::admin::runtime_sources::license_check(req.envelope()).map_err(|error| {
         if error.kind() == std::io::ErrorKind::PermissionDenied {
             s3_error!(AccessDenied)
         } else {

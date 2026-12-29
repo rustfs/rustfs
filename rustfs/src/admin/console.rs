@@ -14,7 +14,7 @@
 
 use crate::admin::runtime_sources::{current_federated_identity_service, default_admin_usecase};
 use crate::admin::storage_api::access::RequestContext;
-use crate::license::has_valid_license;
+use crate::license::has_valid_license_for;
 use crate::server::has_path_prefix;
 use crate::server::rate_limit::{
     LABEL_RATE_LIMIT_DIMENSION, LABEL_RATE_LIMIT_SCOPE, METRIC_HTTP_SERVER_REQUESTS_RATE_LIMITED_TOTAL,
@@ -429,9 +429,12 @@ struct LicensePublicStatus {
 
 /// Returns coarse public license status without exposing license metadata.
 #[instrument]
-async fn license_handler() -> impl IntoResponse {
+async fn license_handler(
+    slot: Option<axum::Extension<Arc<crate::admin::runtime_sources::ServerContextSlot>>>,
+) -> impl IntoResponse {
+    let app = slot.and_then(|slot| slot.installed_app_context());
     Json(LicensePublicStatus {
-        licensed: has_valid_license(),
+        licensed: has_valid_license_for(app.as_deref()),
     })
 }
 

@@ -17,7 +17,10 @@
 use super::ClaimedHead;
 use crate::admin::handlers::site_replication::reject_site_replicator_on_public_admin;
 use crate::admin::handlers::storage_units::AuthorizedStorageUnitsUpdate;
-use crate::admin::{authenticate_envelope_credentials, validate_admin_request, validate_admin_request_with_bucket};
+use crate::admin::{
+    AdminResourceScope, authenticate_envelope_credentials, authorize_admin_envelope_with_context_and_scope,
+    validate_admin_request, validate_admin_request_with_bucket,
+};
 use crate::app::{RequestCredentials, RequestEnvelope, RequestHead};
 use crate::auth::get_session_token;
 use crate::runtime_sources::ServerContextSlot;
@@ -405,8 +408,11 @@ pub(super) async fn authorize(
     }
     let session = get_session_token(&head.uri, &headers).map(str::to_owned);
     let credentials = RequestCredentials::without_secret_key(identity.access_key_id().to_owned(), session);
-    if request.operation == ops::put_v3_storage_units::NAME {
-        permission(request)?;
+    if matches!(
+        request.operation,
+        ops::put_v3_storage_units::NAME | ops::get_v3_license::NAME | ops::put_v3_license::NAME
+    ) {
+        let required = permission(request)?;
         let transport = context.server_extensions();
         let mut extensions = Extensions::new();
         extensions.insert(Arc::clone(server_ctx));
@@ -427,6 +433,14 @@ pub(super) async fn authorize(
             },
             extensions,
         );
+        if request.operation != ops::put_v3_storage_units::NAME {
+            let Permission::Admin { action, bucket: None } = required else {
+                return Err(s3_error!(AccessDenied));
+            };
+            authorize_admin_envelope_with_context_and_scope(&envelope, vec![action], AdminResourceScope::bucket_object("", ""))
+                .await?;
+            return Ok(());
+        }
         let permit = AuthorizedStorageUnitsUpdate::authorize(&envelope).await?;
         return head.record_storage_units_update(permit);
     }
@@ -1394,10 +1408,13 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         | ops::get_v4_heal_mrf_cluster_responsibilities::NAME
         | ops::get_v4_heal_mrf_cluster_responsibilities_by_node_id_by_id::NAME
         | ops::post_v4_heal_mrf_cluster_responsibilities_actions::NAME => (AdminAction::HealAdminAction, ResourceShape::Service),
-        ops::get_v3_version_check::NAME | ops::get_v3_scanner_config::NAME | ops::get_v3_scanner_progress::NAME => {
-            (AdminAction::ServerInfoAdminAction, ResourceShape::Service)
+        ops::get_v3_license::NAME
+        | ops::get_v3_version_check::NAME
+        | ops::get_v3_scanner_config::NAME
+        | ops::get_v3_scanner_progress::NAME => (AdminAction::ServerInfoAdminAction, ResourceShape::Service),
+        ops::put_v3_license::NAME | ops::put_v3_scanner_config::NAME => {
+            (AdminAction::ConfigUpdateAdminAction, ResourceShape::Service)
         }
-        ops::put_v3_scanner_config::NAME => (AdminAction::ConfigUpdateAdminAction, ResourceShape::Service),
         ops::get_v3_pools_maintenance_status::NAME => match request.action {
             "admin:ServerInfo" => (AdminAction::ServerInfoAdminAction, ResourceShape::Service),
             "admin:Decommission" => (AdminAction::DecommissionAdminAction, ResourceShape::Service),
@@ -1433,6 +1450,25 @@ mod tests {
     use rustfs_gateway::{BucketName, TargetOrigin};
     use rustfs_gateway_core::op::AuthRequirement;
     use rustfs_s3_types::S3ErrorCode;
+
+    #[test]
+    fn server_license_routes_require_the_exact_action_before_reading_the_body() {
+        for (name, action, expected) in [
+            (ops::get_v3_license::NAME, "admin:ServerInfo", AdminAction::ServerInfoAdminAction),
+            (ops::put_v3_license::NAME, "admin:ConfigUpdate", AdminAction::ConfigUpdateAdminAction),
+        ] {
+            let mut req = route(name, AuthRequirement::new(action, ResourceShape::Service), None);
+            assert_eq!(
+                permission(&req).unwrap(),
+                Permission::Admin {
+                    action: Action::AdminAction(expected),
+                    bucket: None
+                }
+            );
+            req.action = "admin:ListUsers";
+            assert_eq!(permission(&req).unwrap_err().code(), &S3ErrorCode::AccessDenied);
+        }
+    }
 
     fn route<'a>(operation: &'static str, auth: AuthRequirement, bucket: Option<&'a BucketName>) -> AuthzRequest<'a> {
         AuthzRequest {

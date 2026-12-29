@@ -1,0 +1,157 @@
+// Copyright 2024 RustFS Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::{
+    Duration, RustFSServerBuilder, StatusCode, common, find_available_port, s3_client, sha256_hex, signed_admin_request,
+};
+use aws_sdk_s3::error::ProvideErrorMetadata;
+use base64_simd::URL_SAFE_NO_PAD;
+use ed25519_dalek::{Signer, SigningKey};
+use reqwest::{Client, Method};
+use rustfs::embedded::RustFSServer;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+fn grant(signer: &SigningKey, deployment: &str, organization: Uuid, expires: i64) -> Vec<u8> {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let header = json!({
+        "alg": "EdDSA",
+        "typ": "rustfs-server-license+jwt",
+        "kid": sha256_hex(signer.verifying_key().as_bytes()),
+    });
+    let claims = json!({
+        "iss": "https://connect.rustfs.com", "aud": "rustfs.server", "sub": organization,
+        "jti": Uuid::now_v7(), "iat": now, "nbf": now, "exp": expires,
+        "binding": {"fingerprint": deployment, "confidence": 100},
+        "ops": [{"kind": "feature", "feature": "rustfs.server"}],
+    });
+    let encode = |value: Value| URL_SAFE_NO_PAD.encode_to_string(value.to_string().as_bytes());
+    let payload = format!("{}.{}", encode(header), encode(claims));
+    let signature = URL_SAFE_NO_PAD.encode_to_string(signer.sign(payload.as_bytes()).to_bytes());
+    format!("{payload}.{signature}").into_bytes()
+}
+
+async fn call(client: &Client, server: &RustFSServer, body: Option<&[u8]>, expected: StatusCode) -> Value {
+    let endpoint = server.management_endpoint().unwrap_or_else(|| server.endpoint());
+    let response = signed_admin_request(
+        client,
+        &endpoint,
+        if body.is_some() { Method::PUT } else { Method::GET },
+        "/rustfs/admin/v3/license",
+        server.access_key(),
+        server.secret_key(),
+        body.unwrap_or_default(),
+    )
+    .send()
+    .await
+    .expect("send signed license request");
+    assert_eq!(response.status(), expected);
+    if expected.is_success() {
+        response.json().await.expect("license report")
+    } else {
+        Value::Null
+    }
+}
+
+async fn data_access(server: &RustFSServer, licensed: bool) {
+    let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+    let result = client.list_buckets().send().await;
+    if cfg!(feature = "license") && !licensed {
+        let error = result.expect_err("a different deployment must never authorize this server");
+        assert_eq!(error.as_service_error().and_then(|e| e.code()), Some("AccessDenied"));
+    } else {
+        result.expect("S3 must remain usable");
+    }
+}
+
+async fn second_server(volume: &str) -> RustFSServer {
+    RustFSServerBuilder::new()
+        .address(format!("127.0.0.1:{}", find_available_port().expect("server B port")))
+        .management_address(format!("127.0.0.1:{}", find_available_port().expect("management port")))
+        .access_key("license-user-b")
+        .secret_key("license-test-secret-b")
+        .volume(volume)
+        .build()
+        .await
+        .expect("start B")
+}
+
+#[test]
+fn paid_license_is_local_to_its_embedded_server_and_survives_restart() {
+    common::run_embedded_test(|| async {
+        let signer = SigningKey::from_bytes(&rand::random());
+        let key = URL_SAFE_NO_PAD.encode_to_string(signer.verifying_key().as_bytes());
+        temp_env::async_with_vars([(rustfs_config::ENV_RUSTFS_SERVER_LICENSE_PUBLIC_KEY, Some(key))], async {
+            let client = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .expect("HTTP client");
+            let volume = tempfile::tempdir().expect("B data");
+            let directory = volume.path().to_str().expect("volume path");
+            let a = RustFSServerBuilder::new()
+                .address(format!("127.0.0.1:{}", find_available_port().expect("server A port")))
+                .access_key("license-user-a")
+                .secret_key("license-test-secret-a")
+                .build()
+                .await
+                .expect("start A");
+            let b = second_server(directory).await;
+            let first = call(&client, &a, None, StatusCode::OK).await;
+            let second = call(&client, &b, None, StatusCode::OK).await;
+            assert_ne!(first["deploymentId"], second["deploymentId"]);
+            let expires = time::OffsetDateTime::now_utc().unix_timestamp() + 3600;
+            let organization = Uuid::now_v7();
+            let grant_b = grant(&signer, second["deploymentId"].as_str().expect("B ID"), organization, expires);
+            if option_env!("RUSTFS_SERVER_LICENSE_PUBLIC_KEY").is_some() {
+                assert_ne!(second["keyId"], sha256_hex(signer.verifying_key().as_bytes()));
+                let rejected = if second["status"] == "UNCONFIGURED" {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                call(&client, &b, Some(&grant_b), rejected).await;
+            } else {
+                assert_eq!(first["status"], "MISSING");
+                assert_eq!(second["status"], "MISSING");
+                data_access(&a, false).await;
+                data_access(&b, false).await;
+                call(&client, &a, Some(&grant_b), StatusCode::BAD_REQUEST).await;
+                let installed = call(&client, &b, Some(&grant_b), StatusCode::OK).await;
+                assert_eq!(installed["status"], "ACTIVE");
+                data_access(&a, false).await;
+                assert_eq!(call(&client, &a, None, StatusCode::OK).await, first);
+                data_access(&b, true).await;
+                call(&client, &b, Some(b"truncated"), StatusCode::BAD_REQUEST).await;
+                data_access(&b, true).await;
+                let grant_a = grant(&signer, first["deploymentId"].as_str().expect("A ID"), organization, expires);
+                call(&client, &a, Some(&grant_a), StatusCode::OK).await;
+                data_access(&a, true).await;
+                data_access(&b, true).await;
+                b.shutdown().await;
+                let restarted = second_server(directory).await;
+                // Exercise startup reload before an administrative GET could populate the cache.
+                data_access(&restarted, true).await;
+                assert_eq!(call(&client, &restarted, None, StatusCode::OK).await, installed);
+                restarted.shutdown().await;
+                data_access(&a, true).await;
+                a.shutdown().await;
+                return;
+            }
+            b.shutdown().await;
+            a.shutdown().await;
+        })
+        .await;
+    });
+}

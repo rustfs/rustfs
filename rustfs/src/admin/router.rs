@@ -22,6 +22,7 @@ use crate::admin::console::make_console_server;
 use crate::admin::handlers::oidc::{is_oidc_path, is_v5_oidc_path};
 use crate::admin::handlers::s3_extension;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation as OwnedOperation};
+use crate::admin::runtime_sources::license_check;
 use crate::admin::runtime_sources::{ServerContextSlot, current_object_store_handle, current_region, current_server_config};
 use crate::admin::storage_api::access::ReqInfo;
 use crate::admin::utils::{parse_query_pairs, query_value_exact, query_values_exact};
@@ -30,7 +31,6 @@ use crate::app::{Answered, RequestEnvelope};
 #[cfg(test)]
 use crate::app::{RequestCredentials, RequestHead};
 use crate::auth::{check_key_valid, constant_time_eq, get_session_token, reject_unsigned_amz_headers_on_sigv4_request};
-use crate::license::license_check;
 #[cfg(test)]
 use crate::server::is_table_catalog_path;
 use crate::server::{ADMIN_PREFIX, HEALTH_PREFIX, HEALTH_READY_PATH, is_control_plane_route, is_sts_query_request};
@@ -841,7 +841,7 @@ fn authorize_object_lambda_request<'a>(
             ..Default::default()
         });
 
-        license_check().map_err(|er| match er.kind() {
+        license_check(req).map_err(|er| match er.kind() {
             std::io::ErrorKind::PermissionDenied => S3Error::with_message(S3ErrorCode::AccessDenied, format!("{er}")),
             _ => {
                 error!(

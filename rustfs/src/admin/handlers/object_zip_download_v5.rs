@@ -447,7 +447,7 @@ impl Operation for CreateObjectZipDownloadV5Handler {
         let store = authenticate_settings_request(&mut req).await?;
         let identity_generation =
             download_identity_generation(&req, req.req_info().ok_or_else(|| s3_error!(AccessDenied))?).await?;
-        license_check().map_err(|e| {
+        license_check(req.envelope()).map_err(|e| {
             if e.kind() == io::ErrorKind::PermissionDenied {
                 s3_error!(AccessDenied)
             } else {

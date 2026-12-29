@@ -53,6 +53,7 @@ fn object_retention_admission_from_env() -> Option<Arc<AdaptiveAdmission>> {
 /// Application-layer context with explicit dependencies.
 #[derive(Clone)]
 pub struct AppContext {
+    pub(crate) server_license: Arc<crate::license::cluster::ServerLicense>,
     object_store: Arc<ECStore>,
     iam: Arc<dyn IamInterface>,
     federated_identity: Arc<dyn FederatedIdentityInterface>,
@@ -112,6 +113,7 @@ impl AppContext {
         let instance_id = object_store.id;
 
         Self {
+            server_license: Arc::default(),
             object_store,
             iam,
             federated_identity: default_federated_identity_interface(),
@@ -175,6 +177,10 @@ impl AppContext {
             next.iam.handle().rebind_store(object_store);
         }
         next
+    }
+
+    pub(crate) fn has_server_license(&self) -> bool {
+        self.server_license.active(self.object_store.id)
     }
 
     pub fn object_store(&self) -> Arc<ECStore> {
@@ -406,6 +412,7 @@ impl AppContext {
     pub(super) fn with_test_interfaces(object_store: Arc<ECStore>, interfaces: AppContextTestInterfaces) -> Self {
         let instance_id = object_store.id;
         Self {
+            server_license: Arc::default(),
             object_store,
             iam: interfaces.iam,
             federated_identity: interfaces.federated_identity,
