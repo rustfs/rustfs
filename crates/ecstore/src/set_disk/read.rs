@@ -9088,7 +9088,16 @@ mod tests {
     }
 
     fn codec_streaming_test_fileinfo(size: i64, part_count: usize) -> FileInfo {
-        let mut fi = FileInfo::new("object", 4, 2);
+        codec_streaming_test_fileinfo_with_layout(size, part_count, 4, 2)
+    }
+
+    fn codec_streaming_test_fileinfo_with_layout(
+        size: i64,
+        part_count: usize,
+        data_blocks: usize,
+        parity_blocks: usize,
+    ) -> FileInfo {
+        let mut fi = FileInfo::new("object", data_blocks, parity_blocks);
         fi.volume = "bucket".to_string();
         fi.name = "object".to_string();
         fi.size = size;
@@ -12772,11 +12781,12 @@ mod tests {
     }
 
     #[test]
-    fn codec_streaming_reader_gate_defaults_to_off() {
-        // With no env set the `..._ROLLOUT` switch defaults to `off`, so GET stays
-        // on the legacy duplex path. The compat kill-switches now default to
-        // confirmed (backlog#1183), so the fallback reason is the rollout switch,
-        // not the retired `Disabled`/`*Unconfirmed` reasons.
+    fn codec_streaming_reader_gate_defaults_to_auto_for_large_small_parity_objects() {
+        // With no env set the `..._ROLLOUT` switch defaults to `auto`: codec
+        // streaming is selected only on erasure layouts and object sizes where
+        // the legacy duplex reader is measurably slower. Everything else keeps
+        // the legacy duplex path with the rollout fallback reason. The compat
+        // kill-switches default to confirmed (backlog#1183).
         temp_env::with_vars(
             [
                 (ENV_RUSTFS_GET_CODEC_STREAMING_ENABLE, None::<&str>),
@@ -12786,15 +12796,53 @@ mod tests {
                 (ENV_RUSTFS_GET_CODEC_STREAMING_MIN_SIZE, None::<&str>),
             ],
             || {
-                let fi = codec_streaming_test_fileinfo(128 * 1024, 1);
-                let object_info = codec_streaming_test_object_info(&fi);
+                let decision_for = |size: i64, data_blocks: usize, parity_blocks: usize| {
+                    let fi = codec_streaming_test_fileinfo_with_layout(size, 1, data_blocks, parity_blocks);
+                    let object_info = codec_streaming_test_object_info(&fi);
+                    codec_streaming_reader_gate_for_test(&None, &object_info, &fi, true).decision
+                };
+                let large = 64 * 1024 * 1024;
 
+                for (data_blocks, parity_blocks) in [(1, 1), (2, 1), (2, 2)] {
+                    assert_eq!(
+                        decision_for(large, data_blocks, parity_blocks),
+                        GetCodecStreamingDecision::Use,
+                        "auto rollout should use codec streaming for a 64 MiB object on a {data_blocks}+{parity_blocks} layout"
+                    );
+                }
+                for (data_blocks, parity_blocks) in [(1, 0), (3, 1), (4, 4)] {
+                    assert_eq!(
+                        decision_for(large, data_blocks, parity_blocks),
+                        GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::RolloutNotOptedIn),
+                        "auto rollout should keep the legacy reader for a 64 MiB object on a {data_blocks}+{parity_blocks} layout"
+                    );
+                }
                 assert_eq!(
-                    codec_streaming_reader_gate_for_test(&None, &object_info, &fi, true).decision,
-                    GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::RolloutNotOptedIn)
+                    decision_for(16 * 1024 * 1024, 2, 2),
+                    GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::RolloutNotOptedIn),
+                    "auto rollout should keep the legacy reader below the 64 MiB large-object floor"
                 );
+
+                // Metadata early stop must treat the same candidates as opted in so
+                // their fanout completes before the codec streaming reader runs.
+                let selected = codec_streaming_test_fileinfo_with_layout(large, 1, 2, 2);
+                assert!(super::super::codec_streaming_auto_candidate(&selected));
+                let small = codec_streaming_test_fileinfo_with_layout(16 * 1024 * 1024, 1, 2, 2);
+                assert!(!super::super::codec_streaming_auto_candidate(&small));
+                let other_layout = codec_streaming_test_fileinfo_with_layout(large, 1, 4, 4);
+                assert!(!super::super::codec_streaming_auto_candidate(&other_layout));
             },
         );
+
+        // An explicit `off` still opts out even on layouts the auto rollout selects.
+        temp_env::with_var(ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, Some("off"), || {
+            let fi = codec_streaming_test_fileinfo_with_layout(64 * 1024 * 1024, 1, 2, 2);
+            let object_info = codec_streaming_test_object_info(&fi);
+            assert_eq!(
+                codec_streaming_reader_gate_for_test(&None, &object_info, &fi, true).decision,
+                GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::RolloutNotOptedIn)
+            );
+        });
     }
 
     #[test]

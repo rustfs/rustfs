@@ -1063,7 +1063,7 @@ const GET_OBJECT_METADATA_CACHE_FENCE_SHARDS: u16 = 16384;
 const ENV_RUSTFS_GET_CODEC_STREAMING_ENABLE: &str = "RUSTFS_GET_CODEC_STREAMING_ENABLE";
 // Emergency kill-switch, not the primary enablement knob. The single switch that
 // turns codec streaming on/off is `RUSTFS_GET_CODEC_STREAMING_ROLLOUT` (default
-// `off`). This flag defaults to `true` and only exists to force-disable the fast
+// `auto`). This flag defaults to `true` and only exists to force-disable the fast
 // path regardless of rollout (set to `false`). Body/header compatibility is
 // confirmed by the GET codec-streaming parity e2e net + bench A/B (backlog#1183),
 // so it no longer gates enablement. See `get_codec_streaming_reader_gate`.
@@ -1079,12 +1079,24 @@ const DEFAULT_RUSTFS_GET_CODEC_STREAMING_RUSTFS_MIN_SIZE: usize = DEFAULT_RUSTFS
 const ENV_RUSTFS_GET_CODEC_STREAMING_ENGINE: &str = "RUSTFS_GET_CODEC_STREAMING_ENGINE";
 const DEFAULT_RUSTFS_GET_CODEC_STREAMING_ENGINE: &str = GET_CODEC_STREAMING_ENGINE_LEGACY;
 
-// Primary single switch for the codec-streaming GET fast path. `off` (default)
-// keeps GET on the legacy duplex path; `on` (aliases `full`/`production`, plus
-// the legacy `internal`/`benchmark`) opts it in. Combine with
-// `..._ROLLOUT_PCT` for a partial (percentage-based) rollout.
+// Primary single switch for the codec-streaming GET fast path. `auto` (default)
+// selects codec streaming only on the small-parity erasure layouts and large
+// objects where the legacy duplex reader is slower (see
+// `codec_streaming_auto_preferred`); `off` keeps GET on the legacy duplex path;
+// `on` (aliases `full`/`production`, plus the legacy `internal`/`benchmark`)
+// opts it in for every eligible object. Combine with `..._ROLLOUT_PCT` for a
+// partial (percentage-based) rollout.
 const ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT: &str = "RUSTFS_GET_CODEC_STREAMING_ROLLOUT";
-const DEFAULT_RUSTFS_GET_CODEC_STREAMING_ROLLOUT: &str = "off";
+const DEFAULT_RUSTFS_GET_CODEC_STREAMING_ROLLOUT: &str = "auto";
+
+// Auto-rollout selection bounds. A single large-object stream through the
+// legacy duplex reader sustains only about 130-210 MiB/s on erasure sets with
+// at most two data shards and parity (1+1, 2+1 and 2+2 layouts), while codec
+// streaming sustains several times that rate. Sets with three or more data
+// shards and parity-free EC:0 already sustain 770-1350 MiB/s through the legacy
+// reader and were neutral-to-slower with codec streaming at low concurrency.
+const CODEC_STREAMING_AUTO_MAX_DATA_SHARDS: usize = 2;
+const CODEC_STREAMING_AUTO_MIN_OBJECT_BYTES: i64 = 64 * 1024 * 1024;
 
 const ENV_RUSTFS_GET_CODEC_STREAMING_BODY_COMPAT_CONFIRMED: &str = "RUSTFS_GET_CODEC_STREAMING_BODY_COMPAT_CONFIRMED";
 const ENV_RUSTFS_GET_CODEC_STREAMING_HEADER_COMPAT_CONFIRMED: &str = "RUSTFS_GET_CODEC_STREAMING_HEADER_COMPAT_CONFIRMED";
@@ -3941,6 +3953,37 @@ pub(in crate::set_disk) fn codec_streaming_rollout_applies(bucket: &str, object:
         && should_use_codec_streaming(config, bucket, object)
 }
 
+/// Whether the default `auto` rollout prefers codec streaming for this erasure
+/// layout and object size.
+///
+/// The legacy duplex reader sustains only about 130-210 MiB/s for a single
+/// 64 MiB or larger stream on erasure sets with at most two data shards and at
+/// least one parity shard (1+1, 2+1 and 2+2 layouts), while codec streaming
+/// sustains about 500-720 MiB/s and also uses less CPU per MiB. Sets with three
+/// or more data shards and parity-free EC:0 already sustain 770-1350 MiB/s
+/// through the legacy reader and were neutral-to-slower with codec streaming at
+/// low concurrency, so auto keeps the legacy reader for them.
+fn codec_streaming_auto_preferred(fi: &FileInfo, object_size: i64) -> bool {
+    fi.erasure.data_blocks <= CODEC_STREAMING_AUTO_MAX_DATA_SHARDS
+        && fi.erasure.parity_blocks > 0
+        && object_size >= CODEC_STREAMING_AUTO_MIN_OBJECT_BYTES
+}
+
+/// Whether the default `auto` rollout selects codec streaming for a metadata
+/// candidate.
+///
+/// Data-read metadata early-stop must not short-circuit a GET that will be
+/// served by the codec streaming reader, so metadata read callers treat a true
+/// result like an explicit rollout opt-in.
+pub(in crate::set_disk) fn codec_streaming_auto_candidate(candidate: &FileInfo) -> bool {
+    let config = get_codec_streaming_config();
+    config.enabled
+        && config.body_compat_confirmed
+        && config.header_compat_confirmed
+        && matches!(config.rollout, GetCodecStreamingRollout::Auto)
+        && codec_streaming_auto_preferred(candidate, candidate.size)
+}
+
 /// Should this specific request use metadata early-stop?
 #[allow(
     dead_code,
@@ -4089,8 +4132,11 @@ fn parse_get_codec_streaming_engine(engine: &str) -> GetCodecStreamingEngine {
 
 fn parse_get_codec_streaming_rollout(rollout: &str) -> GetCodecStreamingRollout {
     match rollout.trim() {
-        // Clean production token. `internal`/`benchmark` remain accepted aliases
-        // for backward compatibility; all three opt the fast path in.
+        // `auto` is the default and only selects the layouts and sizes where the
+        // legacy duplex reader is slower. `on`/`full`/`production` opt every
+        // eligible object in; `internal`/`benchmark` remain accepted aliases for
+        // backward compatibility. Anything else stays on the legacy reader.
+        value if value.eq_ignore_ascii_case("auto") => GetCodecStreamingRollout::Auto,
         value
             if value.eq_ignore_ascii_case("on")
                 || value.eq_ignore_ascii_case("full")
@@ -4188,7 +4234,10 @@ enum GetCodecStreamingDecision {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GetCodecStreamingRollout {
-    /// Default. Codec streaming disabled; GET uses the legacy duplex path.
+    /// Default. Codec streaming is used only where the legacy duplex reader is
+    /// slower: small-parity erasure layouts serving large objects.
+    Auto,
+    /// Explicit opt-out. GET uses the legacy duplex path.
     Off,
     /// Production enablement token (`on`/`full`/`production`).
     On,
@@ -4199,7 +4248,7 @@ enum GetCodecStreamingRollout {
 
 impl GetCodecStreamingRollout {
     const fn is_opted_in(self) -> bool {
-        !matches!(self, Self::Off)
+        matches!(self, Self::On | Self::Internal | Self::Benchmark)
     }
 }
 
@@ -4653,7 +4702,9 @@ fn get_codec_streaming_reader_gate_with_plan(
             prefer_data_blocks_first_reader_setup: false,
         };
     }
-    if !config.rollout.is_opted_in() {
+    let auto_selected =
+        matches!(config.rollout, GetCodecStreamingRollout::Auto) && codec_streaming_auto_preferred(fi, object_info.size);
+    if !config.rollout.is_opted_in() && !auto_selected {
         return GetCodecStreamingGate {
             object_class,
             decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::RolloutNotOptedIn),

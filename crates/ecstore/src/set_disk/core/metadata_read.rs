@@ -38,7 +38,7 @@ use crate::disk::{
 };
 use crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT;
 use crate::set_disk::{
-    DiskError, DiskStore, FileInfo, ReadOptions, SetDisks, codec_streaming_rollout_applies,
+    DiskError, DiskStore, FileInfo, ReadOptions, SetDisks, codec_streaming_auto_candidate, codec_streaming_rollout_applies,
     collect_inline_data_shard_fileinfos_from_observations, file_info_is_valid_for_metadata, get_metadata_slowtail_fault_request,
     inline_body_buffering_miss_reason, is_get_metadata_data_read_early_stop_enabled,
     is_get_metadata_early_stop_bounded_fanout_enabled, is_get_metadata_early_stop_enabled,
@@ -1046,6 +1046,7 @@ pub(in crate::set_disk) fn non_inline_data_read_candidate_is_safe(candidate: &Fi
 
 pub(in crate::set_disk) fn late_materialization_candidate_is_safe(candidate: &FileInfo) -> bool {
     non_inline_data_read_candidate_is_safe(candidate)
+        && !codec_streaming_auto_candidate(candidate)
         && candidate.size > 512 * 1024
         && object_fits_single_block(candidate.size, candidate.erasure.block_size)
 }
@@ -1963,8 +1964,9 @@ impl SetDisks {
                         };
                         slots[index].result = Some(Ok(file_info));
                         if allow_non_inline_data_read_early_stop && non_inline_candidate_eligible.is_none() {
-                            non_inline_candidate_eligible =
-                                accumulator.candidate.as_ref().map(non_inline_data_read_candidate_is_safe);
+                            non_inline_candidate_eligible = accumulator.candidate.as_ref().map(|candidate| {
+                                non_inline_data_read_candidate_is_safe(candidate) && !codec_streaming_auto_candidate(candidate)
+                            });
                         }
                         if bounded_fanout
                             && read_data
