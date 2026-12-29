@@ -8317,6 +8317,7 @@ fn test_parse_peer_join_response_tolerates_empty_minio_success_body() {
         initial_sync_error_message: "sync failed".to_string(),
         initial_sync_deferred: false,
         applied: Some(true),
+        refreshes_targets: false,
     })
     .expect("serialize join response");
     let response = parse_peer_join_response(&json, fallback.clone()).expect("parse join response body");
@@ -9257,6 +9258,7 @@ fn test_peer_join_response_error_summary_is_wire_compatible() {
         initial_sync_error_message: "bucket setup failed".to_string(),
         initial_sync_deferred: false,
         applied: Some(true),
+        refreshes_targets: false,
     })
     .expect("serialize peer join response");
     assert_eq!(value.get("initialSyncErrorMessage").and_then(Value::as_str), Some("bucket setup failed"));
@@ -9269,6 +9271,7 @@ fn test_peer_join_response_error_summary_is_wire_compatible() {
         initial_sync_error_message: String::new(),
         initial_sync_deferred: false,
         applied: None,
+        refreshes_targets: false,
     })
     .expect("serialize peer join response");
     assert!(value.get("applied").is_none(), "an unset verdict must be omitted: {value}");
@@ -10083,6 +10086,31 @@ async fn durable_iam_state_test_peer_join_admission_serializes_across_separate_n
         Some(now),
         "the persisted state must end on join B, matching the last IAM write"
     );
+}
+
+/// The answer to a rotation join can get lost after the peer installed the secret. The repetition is
+/// not newer than the topology it created there, and must still end the rotation.
+#[test]
+fn a_repeated_rotation_join_is_acknowledged_only_if_its_secret_is_installed() {
+    let peers =
+        |ids: &[&str]| -> BTreeMap<String, PeerInfo> { ids.iter().map(|id| (id.to_string(), PeerInfo::default())).collect() };
+    let join = SRPeerJoinReq {
+        svc_acct_access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_string(),
+        svc_acct_secret_key: "rotated-secret-key".to_string(),
+        svc_acct_parent: String::new(),
+        peers: peers(&["a", "b"]),
+        updated_at: Some(OffsetDateTime::UNIX_EPOCH),
+    };
+    let (same, grown) = (peers(&["a", "b"]), peers(&["a", "b", "c"]));
+    let installed = Some("rotated-secret-key");
+    assert!(rotation_join_already_applied(&join, true, &same, installed));
+    assert!(rotation_join_already_applied(&join, true, &grown, installed), "a site joined since");
+    for other in [None, Some("previous-secret-key")] {
+        assert!(!rotation_join_already_applied(&join, true, &same, other));
+    }
+    // Without the mark it may be `replicate add`, which has to learn that its topology was refused.
+    assert!(rotation_join_already_applied(&join, false, &same, installed));
+    assert!(!rotation_join_already_applied(&join, false, &grown, installed));
 }
 
 /// P1-15 PR2: the three-way contract of `finalize_pending_rotation_if_complete`
