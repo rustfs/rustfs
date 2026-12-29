@@ -269,7 +269,7 @@ fn configured_verifier_rejects_malformed_hmac_signature_lengths() {
                 .expect("parse configured provider metadata");
             let verifier = metadata.verifier(&config);
             assert!(
-                verify_id_token_claims(&valid, &verifier, |_: Option<&Nonce>| Ok(())).is_err(),
+                valid.claims(&verifier, |_: Option<&Nonce>| Ok(())).is_err(),
                 "caller-supplied HMAC tokens must be rejected"
             );
             // The authorization-code flow obtains tokens directly from the
@@ -282,11 +282,11 @@ fn configured_verifier_rejects_malformed_hmac_signature_lengths() {
             )
             .set_allowed_algs(vec![serde_json::from_value(serde_json::json!(name)).expect("parse signing algorithm")]);
             assert!(
-                verify_id_token_claims(&valid, &verifier, |_: Option<&Nonce>| Ok(())).is_ok(),
+                valid.claims(&verifier, |_: Option<&Nonce>| Ok(())).is_ok(),
                 "valid {name} token must pass for workload={workload}"
             );
-            assert!(verify_id_token_claims(&valid, &verifier, &Nonce::new("synthetic-nonce".into())).is_ok());
-            assert!(verify_id_token_claims(&valid, &verifier, &Nonce::new("wrong-nonce".into())).is_err());
+            assert!(valid.claims(&verifier, &Nonce::new("synthetic-nonce".into())).is_ok());
+            assert!(valid.claims(&verifier, &Nonce::new("wrong-nonce".into())).is_err());
 
             for length in [1, 0, signature_length - 1, signature_length, signature_length + 1, 128] {
                 let signature = base64_simd::URL_SAFE_NO_PAD.encode_to_string(vec![0_u8; length]);
@@ -294,16 +294,16 @@ fn configured_verifier_rejects_malformed_hmac_signature_lengths() {
                     .parse()
                     .expect("invalid signature length must remain parseable before verification");
                 assert!(
-                    verify_id_token_claims(&malformed, &verifier, |_: Option<&Nonce>| Ok(())).is_err(),
+                    malformed.claims(&verifier, |_: Option<&Nonce>| Ok(())).is_err(),
                     "{name} signature length {length} must return an error for workload={workload}"
                 );
                 assert!(
-                    verify_id_token_claims(&malformed, &verifier, &Nonce::new("synthetic-nonce".into())).is_err(),
+                    malformed.claims(&verifier, &Nonce::new("synthetic-nonce".into())).is_err(),
                     "{name} signature length {length} must return an error with a nonce for workload={workload}"
                 );
             }
             assert!(
-                verify_id_token_claims(&valid, &verifier, |_: Option<&Nonce>| Ok(())).is_ok(),
+                valid.claims(&verifier, |_: Option<&Nonce>| Ok(())).is_ok(),
                 "invalid inputs must not prevent later valid {name} verification"
             );
         }
