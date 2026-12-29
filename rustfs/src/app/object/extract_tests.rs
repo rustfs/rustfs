@@ -924,6 +924,19 @@ async fn snowball_member_mtime_requires_member_replication_authorization() {
             .append_data(&mut header, member, &b"x"[..])
             .await
             .expect("append member");
+        let folder = format!("{member}-folder/");
+        let mut header = Header::new_gnu();
+        header.set_entry_type(tokio_tar::EntryType::Directory);
+        header.set_size(0);
+        header.set_mode(0o755);
+        header.set_mtime(mtime);
+        header.set_cksum();
+        if !explicit_version {
+            builder
+                .append_data(&mut header, &folder, &b""[..])
+                .await
+                .expect("append folder");
+        }
         let archive = builder.into_inner().await.expect("finish archive");
         let before = OffsetDateTime::now_utc();
         let input = PutObjectWriteInput {
@@ -960,6 +973,14 @@ async fn snowball_member_mtime_requires_member_replication_authorization() {
                 actual >= before && actual <= OffsetDateTime::now_utc(),
                 "ordinary upload used archive time: {actual}"
             );
+        }
+        if !explicit_version {
+            // It replaces a folder of the same name, and has to be newer than that.
+            let info = store
+                .get_object_info(&bucket, &folder, &ObjectOptions::default())
+                .await
+                .expect("extracted folder");
+            assert!(info.mod_time >= Some(before), "folder used archive time: {:?}", info.mod_time);
         }
     }
 }

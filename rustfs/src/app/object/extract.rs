@@ -2825,7 +2825,10 @@ impl DefaultObjectUsecase {
             }
             if let Some(mod_time) = extract_try!(
                 authorized_extract_member_mod_time(&mut auth_req, iam_requirements.replication, archive_entry_mod_time,).await
-            ) {
+            ) && (!is_dir || opts.replication_request)
+            {
+                // The archive can be older than the folder that it replaces.
+                // Other sites would then keep the replaced one.
                 opts.mod_time = Some(mod_time);
             }
             if let Some(quota_check) = extract_quota_check.as_ref() {

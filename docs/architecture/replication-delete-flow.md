@@ -26,6 +26,20 @@ Everything below therefore applies to an operator-written bucket replication rul
 
 Until every target has completed a version delete, the source keeps that version in `xl.meta` in a purge-pending state that clients cannot see.
 
+### Folder keys
+
+A folder key, whose name ends in `/`, has only the null version. A delete without a version id removes it like a version delete, and a write replaces it. It can therefore be written again while its deletion is still on its way, and the version id does not tell the two folders apart. Every request carries the modification time of the version it is about, and the receiving store compares it with the one in place under the write lock of the key (`stored_null_version_age`):
+
+- A purge leaves a newer folder alone (`purges_replaced_null_version`) and is answered as done. The writeback of the site's own purge does the same, for the null version of any key.
+- A newer folder from another site replaces one whose purge is pending here (`replica_of_purged_version`). An older one changes nothing (`replica_of_replaced_folder`), and the sender is told that it was delivered.
+- A local write gets a later time than the null version it replaces, even if that one comes from a site whose clock runs ahead. A folder extracted from an archive does not take the time of the archive.
+
+A target that does not compare the times, such as MinIO, would still lose the new folder to a late purge. The worker therefore sends no purge to a target that gets the newer folder from this site (`targets_of_newer_null_version`), because that one replaces the deleted one there. If a target fails while a new folder takes the place of the deleted one here, nothing on the source records the failure any more, so the purge goes to `mrf.bin` for that target (`replaced_version_purge_entry`).
+
+A folder counts as delivered only once it was sent. The HEAD before an upload gives the time in whole seconds, so a folder that is made again within the same second looks like the deleted one (`target_may_hold_the_deleted_folder`).
+
+The null version of any other key dates from before versioning and is not written again in a versioned bucket. A newer one on the receiving site is an independent copy, and a purge removes it.
+
 ## Main path
 
 ```mermaid
@@ -224,10 +238,13 @@ A resync walks every version for one target and re-drives it for that target, in
 - The client is answered before replication. A delete acknowledged on one site is not yet visible on the others.
 - When a source delete marker is removed shortly after it was created, a detached task (`watch_and_purge_source_delete_marker`) removes the marker already delivered to the targets. Its intent is not durable across a process exit.
 - A site knows only the forced deletes that it accepted itself. If another site force-deletes a key while a marker for it is under way, and cannot reach the target yet, the marker can be taken back there before the versions below it are removed.
+- A new folder ends the pending purge of the old one of that name. A target that the new one does not reach, because no rule of the bucket sends it there, keeps the old folder if its purge had failed before the new one was written.
+- Folders are told apart by their time. One that was copied to a target independently of replication, at a later time, survives the deletion on the source. If the clock of the site that wrote a folder runs ahead, and another site has already removed that folder and writes it again before its own clock reaches that time, a repeated purge removes the new one.
+- A receiving site of an older release, and a MinIO target that another site writes to, removes whatever folder it holds.
 - Replay is a single pass at a time for the whole cluster. The catch-up rate of a large delete backlog is bounded by it.
 - A delete marker whose only recorded target is gone, in a bucket where no rule replicates that delete any more, keeps its `FAILED` status. A delete marker written back with no replication status is removed from the source, so the stale status is kept instead.
 - The replay of a prefix force delete from `mrf.bin` drives the targets recorded in the entry without consulting the owed-target rule.
-- A site that has applied a version delete keeps no trace of it, so a peer that has not heard of the delete can still send the version there. The site that accepted the delete refuses such a replica as long as the purge is pending. Once the last target confirms, it sends the purge again to the targets that confirmed in an earlier attempt or held no such version (`purges_to_confirm_again`). In between the version is visible on those targets. Neither applies to the null version, which folder keys and objects from before versioning have: every write replaces it, and its id does not tell the deleted one from one that was written since.
+- A site that has applied a version delete keeps no trace of it, so a peer that has not heard of the delete can still send the version there. The site that accepted the delete refuses such a replica as long as the purge is pending. Once the last target confirms, it sends the purge again to the targets that confirmed in an earlier attempt or held no such version (`purges_to_confirm_again`). In between the version is visible on those targets.
 - The removal of a delete marker by its version leaves no trace on the site that accepted it either, so that site does not refuse the marker. The entry in `mrf.bin` for the targets that did not confirm the removal has the shape of a marker creation. If a site that was away returns and delivers the marker to the accepting site before the entry is replayed, the replay finds the marker here and on the target, takes the entry for a finished creation and retires it. The marker is then back on every site and has to be removed again.
 - A target that assigns its own version ids rejects the id of the source. If the source recorded no assigned id for a delete marker, for example because the target was added later, the removal of that marker ends there with a warning (`gives_up_marker_without_known_version`). A marker that the target does hold stays there.
 - Scanner heal uses the current configuration. A `PENDING` or `FAILED` delete marker therefore also reaches a target that was added after the delete. A delete marker that is already `COMPLETED` on its recorded targets is not healed, so reaching a later target takes a resync.

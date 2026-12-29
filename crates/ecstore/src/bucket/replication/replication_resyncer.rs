@@ -20,11 +20,11 @@ use super::replication_error_boundary::{Error, Result, is_err_object_not_found, 
 use super::replication_event_sink::{EventArgs, send_event, send_local_event};
 use super::replication_filemeta_boundary::metadata_keys;
 use super::replication_filemeta_boundary::{
-    PendingReplicationStatusWriteback, REPLICATE_EXISTING, REPLICATE_INCOMING_DELETE, ReplicateDecision, ReplicateObjectInfo,
-    ReplicatedInfos, ReplicatedTargetInfo, ReplicationAction, ReplicationGenerationSnapshot, ReplicationState,
-    ReplicationStatusType, ReplicationType, ReplicationWorkerOperation as _, ResyncDecision, VersionPurgeStatusType,
-    get_replication_state, parse_replicate_decision, replicate_decision_for_admitted_targets, replication_statuses_map,
-    version_purge_statuses_map,
+    MrfReplicateEntry, PendingReplicationStatusWriteback, REPLICATE_EXISTING, REPLICATE_INCOMING_DELETE, ReplicateDecision,
+    ReplicateObjectInfo, ReplicatedInfos, ReplicatedTargetInfo, ReplicationAction, ReplicationGenerationSnapshot,
+    ReplicationState, ReplicationStatusType, ReplicationType, ReplicationWorkerOperation as _, ResyncDecision,
+    VersionPurgeStatusType, get_replication_state, parse_replicate_decision, replicate_decision_for_admitted_targets,
+    replication_statuses_map, version_purge_statuses_map,
 };
 use super::replication_lock_boundary::{ReplicationLockTiming, acquire_object_write_lock};
 use super::replication_logging::{EVENT_RESYNC_CONFIG_LOOKUP_SKIPPED, LOG_COMPONENT_ECSTORE, LOG_SUBSYSTEM_REPLICATION_RESYNC};
@@ -99,6 +99,7 @@ use rustfs_utils::http::{
     SUFFIX_REPLICATION_RESET_ARN_PREFIX, SUFFIX_REPLICATION_STATUS, SUFFIX_REPLICATION_TARGET_VERSION_ARN_PREFIX,
     contains_key_str, get_consistent_str, insert_str, replication_target_versions, strip_internal_prefix_preserving_case,
 };
+use rustfs_utils::path::is_dir_object;
 use rustfs_utils::{DEFAULT_SIP_HASH_KEY, get_env_usize, sip_hash};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -3409,6 +3410,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
     scoped: Option<DeleteReplayContext<'a>>,
     resync_marker: Option<&'a mut ResyncMarkerDelivery>,
 ) -> BoxFuture<'a, DeleteReplicationAttempt> {
+    let queued = retry_lock;
     Box::pin(async move {
         async move {
             if dobj.delete_object.force_delete {
@@ -3781,6 +3783,14 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 ),
             };
             let purge_source = purge_source.map(Arc::new);
+            let gets_newer = if scoped.is_none() {
+                match targets_of_newer_null_version(&*storage, dobj).await {
+                    Ok(targets) => targets,
+                    Err(_) => return DeleteReplicationAttempt::SourceDeferred,
+                }
+            } else {
+                HashSet::new()
+            };
 
             let mut join_set = JoinSet::new();
 
@@ -3814,6 +3824,11 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                     rinfos
                         .targets
                         .push(abandoned_purge_target_info(&bucket, dobj, &tgt_entry.arn));
+                    continue;
+                }
+
+                if gets_newer.contains(&tgt_entry.arn) {
+                    rinfos.targets.push(finished_purge_target_info(dobj, &tgt_entry.arn));
                     continue;
                 }
 
@@ -3919,7 +3934,8 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
             let is_version_purge = is_version_delete_replication(&dobj.delete_object);
             let expected_targets = if is_version_purge {
                 let from_journal = scoped.is_some();
-                expected_targets + confirm_purge_again(&bucket, delivered, &mut rinfos, purge_source.as_ref(), from_journal).await
+                let source = purge_source.as_ref();
+                expected_targets + confirm_purge_again(&bucket, delivered, &mut rinfos, source, &gets_newer, from_journal).await
             } else {
                 expected_targets
             };
@@ -4087,6 +4103,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
             } else {
                 None
             };
+            let mut replaced = false;
             let state_persisted = match storage
                 .delete_object(
                     &bucket,
@@ -4118,6 +4135,7 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                     // A batch purge or another worker may have removed this version
                     // already. Remote failures still control the final outcome below.
                     let source_already_purged = is_version_purge && (is_err_object_not_found(&e) || is_err_version_not_found(&e));
+                    replaced = matches!(e, Error::ObjectVersionPurged { .. });
                     if !source_already_purged {
                         error!(
                             event = EVENT_RESYNC_TARGET_OPERATION_FAILED,
@@ -4162,6 +4180,20 @@ fn replicate_delete_attempt_inner<'a, S: ReplicationStorage>(
                 let failed_arns = failed_purge_arns(&rinfos);
                 if !failed_arns.is_empty() {
                     enqueue_delete_marker_purge_mrf(dobj, failed_arns).await;
+                }
+            }
+            // Neither does it when a newer null version is in its place already.
+            // Only the queue worker comes without an entry of its own.
+            if replaced
+                && queued
+                && let Some(entry) = replaced_version_purge_entry(dobj, &rinfos)
+            {
+                let admission = match runtime_sources::replication_pool() {
+                    Some(pool) => pool.persist_mrf_entry(entry).await,
+                    None => ReplicationQueueAdmission::Missed,
+                };
+                if admission != ReplicationQueueAdmission::Queued {
+                    return DeleteReplicationAttempt::SourceDeferred;
                 }
             }
             DeleteReplicationAttempt::from_finished(replicate_delete_outcome(
@@ -4577,23 +4609,18 @@ fn purges_to_confirm_again(recorded: &HashMap<String, VersionPurgeStatusType>, r
 /// A replay `from_journal` does not wait for a copy that may be on its way: one pass replays the deletes
 /// of the whole cluster. It leaves the targets that had nothing to remove pending, and the next pass asks
 /// them.
-///
-/// The id of a null version does not tell the purged one from one that was written since, so that one is
-/// not purged again.
 fn confirm_purge_again<'a>(
     bucket: &'a str,
     dobj: &'a DeletedObjectReplicationInfo,
     rinfos: &'a mut ReplicatedInfos,
     purge_source: Option<&'a Arc<VersionPurgeSource>>,
+    gets_newer: &'a HashSet<String>,
     from_journal: bool,
 ) -> BoxFuture<'a, usize> {
     Box::pin(async move {
-        let version = dobj.delete_object.version_id.or(dobj.delete_object.delete_marker_version_id);
-        if version.is_none_or(|version| version.is_nil()) {
-            return 0;
-        }
         let mut state = dobj.delete_object.replication_state.clone().unwrap_or_default();
         let mut again = purges_to_confirm_again(&state.purge_targets, &rinfos.targets);
+        again.retain(|arn| !gets_newer.contains(arn));
         if again.is_empty() {
             return 0;
         }
@@ -4650,6 +4677,15 @@ fn failed_purge_arns(rinfos: &ReplicatedInfos) -> Vec<String> {
         .filter(|target| target.version_purge_status != VersionPurgeStatusType::Complete)
         .map(|target| target.arn.clone())
         .collect()
+}
+
+/// The purge of a version that was replaced meanwhile, for the targets that did not confirm it.
+fn replaced_version_purge_entry(dobj: &DeletedObjectReplicationInfo, rinfos: &ReplicatedInfos) -> Option<MrfReplicateEntry> {
+    let target_arns = failed_purge_arns(rinfos);
+    (!target_arns.is_empty()).then(|| MrfReplicateEntry {
+        target_arns,
+        ..dobj.to_mrf_entry()
+    })
 }
 
 fn enqueue_delete_marker_purge_mrf(dobj: &DeletedObjectReplicationInfo, failed_arns: Vec<String>) -> BoxFuture<'_, ()> {
@@ -5359,15 +5395,9 @@ pub(super) fn owed_replication_arns(bucket: &str) -> BoxFuture<'_, Option<HashSe
 /// writeback drop the version. The replica, if any, stays on the former
 /// target: that is the operator's data now, and this event is the record.
 fn abandoned_purge_target_info(bucket: &str, dobj: &DeletedObjectReplicationInfo, arn: &str) -> ReplicatedTargetInfo {
-    let mut rinfo = dobj
-        .delete_object
-        .replication_state
-        .clone()
-        .unwrap_or_default()
-        .target_state(arn);
-    rinfo.op_type = dobj.op_type;
-    if rinfo.version_purge_status == VersionPurgeStatusType::Complete {
-        return rinfo;
+    let state = dobj.delete_object.replication_state.as_ref();
+    if state.is_some_and(|state| state.target_state(arn).version_purge_status == VersionPurgeStatusType::Complete) {
+        return finished_purge_target_info(dobj, arn);
     }
     warn!(
         event = EVENT_REPLICATION_PURGE_ABANDONED,
@@ -5381,9 +5411,61 @@ fn abandoned_purge_target_info(bucket: &str, dobj: &DeletedObjectReplicationInfo
         "Replicated version purge abandoned: the bucket no longer replicates to this target, so the version is purged locally"
     );
     counter!(METRIC_VERSION_PURGE_ABANDONED_TOTAL).increment(1);
+    finished_purge_target_info(dobj, arn)
+}
+
+/// The result for a target that needs no request to be rid of the version.
+fn finished_purge_target_info(dobj: &DeletedObjectReplicationInfo, arn: &str) -> ReplicatedTargetInfo {
+    let mut rinfo = dobj
+        .delete_object
+        .replication_state
+        .clone()
+        .unwrap_or_default()
+        .target_state(arn);
+    rinfo.op_type = dobj.op_type;
     rinfo.version_purge_status = VersionPurgeStatusType::Complete;
     rinfo.error = None;
     rinfo
+}
+
+/// The targets of the write that has replaced the null version this delete is about. It replaces that
+/// version there as well. A purge that arrived after it would remove it from a target that does not
+/// compare their times, such as MinIO.
+fn targets_of_newer_null_version<'a, S: EcstoreObjectOperations + Send + 'a>(
+    storage: &'a S,
+    dobj: &'a DeletedObjectReplicationInfo,
+) -> BoxFuture<'a, Result<HashSet<String>>> {
+    Box::pin(async move {
+        let delete = &dobj.delete_object;
+        let is_null = delete.delete_marker_version_id.or(delete.version_id) == Some(Uuid::nil());
+        let Some(deleted) = delete
+            .delete_marker_mtime
+            .filter(|_| is_null && is_version_delete_replication(delete))
+        else {
+            return Ok(HashSet::new());
+        };
+        match read_source_delete_marker(storage, &dobj.bucket, &delete.object_name, Uuid::nil()).await {
+            // One that was deleted again is sent nowhere any more.
+            Ok(info) if info.version_purge_status.is_empty() && info.mod_time > Some(deleted) => {
+                Ok(info.replication_state().targets.into_keys().collect())
+            }
+            Ok(_) => Ok(HashSet::new()),
+            Err(error) if is_err_object_not_found(&error) || is_err_version_not_found(&error) => Ok(HashSet::new()),
+            Err(error) => {
+                warn!(
+                    event = EVENT_REPLICATION_DELETE_SKIPPED,
+                    component = LOG_COMPONENT_ECSTORE,
+                    subsystem = LOG_SUBSYSTEM_REPLICATION_RESYNC,
+                    bucket = %dobj.bucket,
+                    object = %delete.object_name,
+                    error = %error,
+                    reason = "source_state_reload_failed",
+                    "Leaving the purge of a null version for a later attempt"
+                );
+                Err(error)
+            }
+        }
+    })
 }
 
 /// What the source still knows about a data version being purged, read once
@@ -7973,6 +8055,11 @@ impl ReplicateObjectInfoExt for ReplicateObjectInfo {
             {
                 Ok(oi) => {
                     replication_action = replication_action_for_target_head(&object_info, &oi, self.op_type);
+                    if replication_action == ReplicationAction::None
+                        && target_may_hold_the_deleted_folder(self, &object_info, &tgt_client.arn, &oi)
+                    {
+                        replication_action = ReplicationAction::All;
+                    }
                     if replication_action == ReplicationAction::None {
                         // An SSE-C replica only counts as converged when the same
                         // HEAD proves its decryption material survived; a broken
@@ -8648,6 +8735,22 @@ struct ReplicateAllActionContext<'a> {
     ssec_audit_required: bool,
 }
 
+/// A HEAD gives the time in whole seconds. A folder that is made again within the same second looks
+/// like the deleted one there, and the purge of that one may still be on its way. A locked one can
+/// neither be purged nor replaced.
+fn target_may_hold_the_deleted_folder(
+    roi: &ReplicateObjectInfo,
+    object_info: &ObjectInfo,
+    arn: &str,
+    held: &HeadObjectOutput,
+) -> bool {
+    is_dir_object(&roi.name)
+        && matches!(roi.op_type, ReplicationType::Object | ReplicationType::Heal)
+        && object_info.target_replication_status(arn) != ReplicationStatusType::Completed
+        && held.object_lock_mode.is_none()
+        && held.object_lock_legal_hold_status != Some(ObjectLockLegalHoldStatus::On)
+}
+
 /// Compare the source object against the target via HEAD and decide which
 /// replication action is still required. Returns `None` after fully settling
 /// `rinfo` when replication must stop here — either because the target already
@@ -8669,11 +8772,16 @@ fn resolve_replicate_all_action<'a>(
             ssec_audit_required,
         } = ctx;
         let require_existing_target = metadata_requires_existing_target(roi.op_type, &object_info);
-        let replication_action;
+        let mut replication_action;
         match head_object_for_worker(tgt_client.as_ref(), &tgt_client.bucket, object, roi.version_id.map(|v| v.to_string())).await
         {
             Ok(oi) => {
                 replication_action = replication_action_for_target_head(&object_info, &oi, roi.op_type);
+                if replication_action == ReplicationAction::None
+                    && target_may_hold_the_deleted_folder(roi, &object_info, &tgt_client.arn, &oi)
+                {
+                    replication_action = ReplicationAction::All;
+                }
                 rinfo.replication_status = ReplicationStatusType::Completed;
                 if replication_action == ReplicationAction::None {
                     // An SSE-C replica only counts as converged when the same HEAD
@@ -10395,11 +10503,11 @@ mod tests {
                 last: (&[VERSION], &[], 1),
             },
             Case {
-                name: "the folder was made again on the first target",
+                name: "a folder, which has the null version",
                 object: "folder/",
                 version: Uuid::nil(),
                 minted: false,
-                first: (&["null"], 0),
+                first: (&[], 1),
                 last: (&["null"], &[], 1),
             },
             Case {
@@ -14818,7 +14926,7 @@ mod tests {
         assert_eq!(server.join().unwrap().len(), 2);
     }
 
-    use super::super::replication_filemeta_boundary::{MrfOpKind, MrfReplicateEntry};
+    use super::super::replication_filemeta_boundary::MrfOpKind;
     use super::super::replication_storage_boundary::{
         DeletedObject, FileInfo, ListOperations, ObjectIO, ObjectOperations, PutObjReader, ReplicationVersionHistory,
         StorageListObjectVersionsInfo, StorageListObjectsV2Info, StorageNamespaceLocking as NamespaceLocking,
@@ -15964,6 +16072,171 @@ mod tests {
         assert_eq!(kept.replication_state().purge_targets.get(ADDED), Some(&VersionPurgeStatusType::Pending));
         assert_eq!(lab.sent().len(), 1);
         lab.stop();
+    }
+
+    /// A folder key has only the null version. It is deleted and written again
+    /// before the purge of the first version is delivered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_folder_that_is_written_again_outlives_the_purge_of_the_old_one() {
+        async fn write(store: &Arc<ReplicationObjectStore>, object: &str, owed_to: Option<&str>) -> ObjectInfo {
+            let mut opts = ObjectOptions {
+                versioned: true,
+                version_id: Some(Uuid::nil().to_string()),
+                ..Default::default()
+            };
+            if let Some(arn) = owed_to {
+                insert_str(&mut opts.user_defined, SUFFIX_REPLICATION_STATUS, format!("{arn}=PENDING;"));
+            }
+            store
+                .put_object(ReplayLab::BUCKET, object, &mut PutObjReader::from_vec(b"body".to_vec()), &opts)
+                .await
+                .expect("write the folder")
+        }
+
+        let mut lab = ReplayLab::new().await;
+        use DeleteReplicationAttempt::{Completed, SourceDeferred};
+        for (object, again, owed, sent, outcome) in [
+            ("replaced/", true, true, false, Completed),
+            // It came from another site and is not passed on.
+            ("replaced-by-a-replica/", true, false, true, Completed),
+            ("replaced-while-sending/", false, true, true, Completed),
+            ("not-replaced/", false, false, true, Completed),
+            // The new folder keeps no record of what the old one is owed to.
+            ("refused/", true, false, true, SourceDeferred),
+            // The new one is on its way out as well, and goes nowhere.
+            ("deleted-again/", true, true, true, Completed),
+        ] {
+            lab.start(object, true, true).await;
+            let arn = lab.target.arn.clone();
+            let old = write(&lab.store, object, None).await;
+            let state = lab.state(&[&arn]);
+            lab.delete(Some(Uuid::nil()), Some(state.clone()))
+                .await
+                .expect("delete the folder");
+            let purge = DeletedObjectReplicationInfo {
+                bucket: ReplayLab::BUCKET.to_owned(),
+                delete_object: ReplicationDeletedObject {
+                    object_name: object.to_owned(),
+                    version_id: Some(Uuid::nil()),
+                    delete_marker_mtime: old.mod_time,
+                    replication_state: Some(ReplicationState {
+                        replicate_decision_str: replicate_decision_for_admitted_targets(std::slice::from_ref(&arn)).to_string(),
+                        ..state
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let written = Arc::new(StdMutex::new(None));
+            if again {
+                *written.lock().expect("time") = write(&lab.store, object, owed.then_some(&arn)).await.mod_time;
+                if object == "deleted-again/" {
+                    lab.delete(Some(Uuid::nil()), Some(lab.state(&[&arn])))
+                        .await
+                        .expect("delete the new folder");
+                }
+            } else if owed {
+                let (store, written) = (lab.store.clone(), written.clone());
+                lab.during("DELETE", async move {
+                    let info = write(&store, object, Some(&arn)).await;
+                    *written.lock().expect("time") = info.mod_time;
+                });
+            }
+            lab.refuses_deletes.store(object == "refused/", Ordering::SeqCst);
+            let done = replicate_delete_attempt(&purge, lab.store.clone(), true).await;
+            assert_eq!(done, outcome, "{object}");
+            assert_eq!(!lab.sent().is_empty(), sent, "{object}");
+
+            let kept = lab.read(Uuid::nil()).await.ok();
+            assert_eq!(kept.as_ref().and_then(|info| info.mod_time), *written.lock().expect("time"), "{object}");
+            let pending = kept.is_some_and(|info| info.version_purge_status.is_pending());
+            assert_eq!(pending, object == "deleted-again/", "{object}");
+        }
+        lab.stop();
+    }
+
+    /// The new folder says nothing about the targets that still have the old
+    /// one, so the journal keeps the purge for them, and for no other.
+    #[test]
+    fn a_replaced_folder_leaves_an_entry_for_the_targets_that_still_have_it() {
+        let deleted = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time");
+        let purge = DeletedObjectReplicationInfo {
+            bucket: "source".to_owned(),
+            delete_object: ReplicationDeletedObject {
+                object_name: "folder/".to_owned(),
+                version_id: Some(Uuid::nil()),
+                delete_marker_mtime: Some(deleted),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let target = |arn: &str, version_purge_status| ReplicatedTargetInfo {
+            arn: arn.to_owned(),
+            version_purge_status,
+            ..Default::default()
+        };
+        let mut results = ReplicatedInfos {
+            targets: vec![
+                target("arn:there", VersionPurgeStatusType::Complete),
+                target("arn:away", VersionPurgeStatusType::Failed),
+            ],
+            replication_timestamp: None,
+        };
+        let entry = replaced_version_purge_entry(&purge, &results).expect("an entry");
+        assert_eq!(entry.target_arns, ["arn:away"]);
+        assert_eq!((entry.object.as_str(), entry.version_id), ("folder/", Some(Uuid::nil())));
+        assert_eq!(entry.delete_marker_mtime.map(i128::from), Some(deleted.unix_timestamp_nanos()));
+
+        results.targets.pop();
+        assert!(replaced_version_purge_entry(&purge, &results).is_none());
+    }
+
+    /// The target answers a HEAD with a time in whole seconds. What looks like
+    /// the folder may be the deleted one that was made within the same second.
+    #[test]
+    fn a_folder_counts_as_delivered_only_once_it_was_sent() {
+        use ReplicationType::{ExistingObject, Heal, Metadata, Object};
+        use aws_sdk_s3::types::ObjectLockMode;
+        const ARN: &str = "arn:rustfs:replication:us-east-1:target:bucket";
+        for (name, op_type, status, sent) in [
+            ("folder/", Object, "PENDING", true),
+            ("folder/", Heal, "FAILED", true),
+            ("folder/", Heal, "COMPLETED", false),
+            // The target may hold a newer folder of its own.
+            ("folder/", ExistingObject, "PENDING", false),
+            ("folder/", Metadata, "PENDING", false),
+            ("object", Object, "PENDING", false),
+        ] {
+            let mut metadata = HashMap::new();
+            insert_str(&mut metadata, SUFFIX_REPLICATION_STATUS, format!("{ARN}={status};"));
+            let info = ObjectInfo {
+                replication_status_internal: Some(format!("{ARN}={status};")),
+                user_defined: Arc::new(metadata),
+                ..Default::default()
+            };
+            let roi = ReplicateObjectInfo {
+                name: name.to_owned(),
+                op_type,
+                ..Default::default()
+            };
+            for (held, sent) in [
+                (HeadObjectOutput::builder(), sent),
+                (HeadObjectOutput::builder().object_lock_mode(ObjectLockMode::Compliance), false),
+                (
+                    HeadObjectOutput::builder().object_lock_legal_hold_status(ObjectLockLegalHoldStatus::On),
+                    false,
+                ),
+            ] {
+                let held = held.build();
+                assert_eq!(
+                    target_may_hold_the_deleted_folder(&roi, &info, ARN, &held),
+                    sent,
+                    "{name} {op_type:?} {status} {held:?}"
+                );
+            }
+        }
     }
 
     /// Another site purges a marker here, and on the target before the marker

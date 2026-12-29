@@ -3883,6 +3883,7 @@ mod tests {
                 checksum: None,
                 multipart_completion_replayed: false,
                 put_usage: None,
+                deleted_version_time: None,
                 backfilled_old_current_size: None,
                 ec_block_size: None,
             }

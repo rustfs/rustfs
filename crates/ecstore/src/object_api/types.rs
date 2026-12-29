@@ -2280,6 +2280,9 @@ pub struct ObjectInfo {
     pub multipart_completion_replayed: bool,
     /// Logical usage observed under the object locks for this PUT.
     pub put_usage: Option<crate::data_usage::PutUsageReceipt>,
+    /// On the result of a delete, the time of the version that was deleted, read
+    /// under the object lock. `mod_time` is the time of the delete itself.
+    pub deleted_version_time: Option<OffsetDateTime>,
     /// Previous current version's size observed during `rename_data` commit.
     pub backfilled_old_current_size: Option<crate::disk::OldCurrentSize>,
     /// Persisted EC block size of a local version, projected from its erasure
@@ -2332,6 +2335,7 @@ impl Default for ObjectInfo {
             checksum: None,
             multipart_completion_replayed: false,
             put_usage: None,
+            deleted_version_time: None,
             backfilled_old_current_size: None,
             ec_block_size: None,
         }
@@ -2379,6 +2383,7 @@ impl Clone for ObjectInfo {
             checksum: self.checksum.clone(),
             multipart_completion_replayed: self.multipart_completion_replayed,
             put_usage: self.put_usage,
+            deleted_version_time: self.deleted_version_time,
             backfilled_old_current_size: self.backfilled_old_current_size,
             ec_block_size: self.ec_block_size,
             expires: self.expires,

@@ -123,7 +123,7 @@ use rustfs_utils::http::SSEC_ALGORITHM_HEADER;
 #[cfg(test)]
 use rustfs_utils::http::SUFFIX_COMPRESSION;
 use rustfs_utils::http::{SUFFIX_INLINE_DATA, SUFFIX_MAX_TOTAL_OBJECT_SIZE, get_consistent_str};
-use rustfs_utils::path::{decode_dir_object, encode_dir_object, encode_dir_object_ref};
+use rustfs_utils::path::{decode_dir_object, encode_dir_object, encode_dir_object_ref, is_dir_object};
 use std::future::Future;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
@@ -7285,7 +7285,10 @@ impl SetDisks {
             && !opts.restore_copyback
             && !crate::bucket::utils::is_meta_bucketname(bucket)
             && snapshot_state.is_some_and(|state| !matches!(state, ObjectLockConfigState::ConfirmedAbsent));
-        let target_version_id = fi.version_id.or_else(|| need_worm_lookup.then(Uuid::nil));
+        let replicates_folder = opts.replication_request && is_dir_object(object);
+        let target_version_id = fi
+            .version_id
+            .or_else(|| (need_worm_lookup || replicates_folder).then(Uuid::nil));
         if (need_worm_lookup || opts.replication_request)
             && let Some(version_id) = target_version_id
         {
@@ -7312,25 +7315,30 @@ impl SetDisks {
                     local.as_ref().map(Some).map_err(Clone::clone)
                 }
             };
-            if let Some(purged) = crate::set_disk::ops::object::replica_of_purged_version(Some(version_id), opts, &existing) {
+            if let Some(purged) = crate::set_disk::ops::object::replica_of_purged_version(object, opts, &existing) {
                 return Err(purged);
             }
             match existing {
                 Ok(Some(existing)) if !existing.delete_marker => {
                     if !opts.data_movement && !opts.restore_copyback && !crate::bucket::utils::is_meta_bucketname(bucket) {
                         let effective_state = snapshot_state.unwrap_or(&ObjectLockConfigState::ConfirmedAbsent);
-                        if check_object_lock_for_deletion_with_state(effective_state, existing, false)?.is_some() {
-                            if !replication_write_may_pass_worm_gate_with_inbound_metadata(
-                                effective_state,
-                                existing,
-                                opts,
-                                &fi.metadata,
-                            )? {
+                        let is_locked = check_object_lock_for_deletion_with_state(effective_state, existing, false)?.is_some();
+                        let is_older = crate::set_disk::ops::object::replica_of_replaced_folder(object, opts, existing);
+                        if is_locked || is_older {
+                            if !is_older
+                                && !replication_write_may_pass_worm_gate_with_inbound_metadata(
+                                    effective_state,
+                                    existing,
+                                    opts,
+                                    &fi.metadata,
+                                )?
+                            {
                                 return Err(StorageError::PrefixAccessDenied(bucket.to_string(), object.to_string()));
                             }
 
                             // A WORM-locked existing version's payload, `data_dir`,
-                            // ETag, and `mod_time` are immutable. Commit only the
+                            // ETag, and `mod_time` are immutable, and an older folder
+                            // changes nothing. Commit only the
                             // LWW-judged metadata categories via
                             // `update_object_meta_with_opts` instead of `rename_data`.
                             let metadata_lookup_opts = ObjectOptions {
@@ -7346,8 +7354,8 @@ impl SetDisks {
                                 .get_object_fileinfo_for_metadata_update(bucket, object, &metadata_lookup_opts)
                                 .await?
                                 .into_owned();
-                            let metadata_changed =
-                                crate::set_disk::ops::object::apply_replication_lww_categories_to_locked_metadata(
+                            let metadata_changed = !is_older
+                                && crate::set_disk::ops::object::apply_replication_lww_categories_to_locked_metadata(
                                     &mut existing_fi.metadata,
                                     &fi.metadata,
                                     opts,
@@ -7432,12 +7440,17 @@ impl SetDisks {
                             drop(upload_guard.take());
                             remove_capped_multipart_staging_semaphore(&upload_id_path);
 
-                            return Ok(ObjectInfo::from_owned_file_info(
+                            let mut committed_info = ObjectInfo::from_owned_file_info(
                                 existing_fi,
                                 bucket,
                                 object,
                                 opts.versioned || opts.version_suspended,
-                            ));
+                            );
+                            if is_older {
+                                // The sender compares it with what it sent.
+                                committed_info.etag = fi.metadata.get("etag").cloned();
+                            }
+                            return Ok(committed_info);
                         }
                     }
                     if opts.replication_request {

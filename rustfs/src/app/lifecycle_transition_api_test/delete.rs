@@ -632,6 +632,60 @@ async fn replica_delete_uses_authorized_source_version_and_its_tags() {
     assert_eq!(read_object_bytes(&ecstore, &bucket, object).await, b"latest replica version");
 }
 
+/// The folder is made again after the request has looked it up. The purge for the other sites is about
+/// the folder that was deleted in the end; with the time of the older one, they would keep it.
+#[tokio::test]
+#[serial]
+async fn folder_delete_replicates_the_time_of_the_version_that_it_deleted() {
+    use super::super::object_usecase::install_delete_source_test_hook;
+    use super::super::storage_api::test::bucket::replication::take_scheduled_replication_deletes;
+
+    let (_disk_paths, ecstore) = setup_test_env().await;
+    let usecase = DefaultObjectUsecase::from_global();
+    let bucket = format!("test-folder-again-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    create_test_bucket(&ecstore, &bucket).await;
+    install_delete_replication_config(&bucket, true, true, None).await;
+    let write = async || {
+        let opts = ObjectOptions {
+            versioned: true,
+            version_id: Some(Uuid::nil().to_string()),
+            ..Default::default()
+        };
+        ecstore
+            .put_object(&bucket, "folder/", &mut PutObjReader::from_vec(Vec::new()), &opts)
+            .await
+            .expect("folder should be written")
+            .mod_time
+    };
+    let old = write().await;
+    let _ = take_scheduled_replication_deletes();
+
+    let source_loaded = Arc::new(Barrier::new(2));
+    let resume_delete = Arc::new(Barrier::new(2));
+    install_delete_source_test_hook(bucket.clone(), Arc::clone(&source_loaded), Arc::clone(&resume_delete));
+    let write_again = async {
+        source_loaded.wait().await;
+        let new = write().await;
+        resume_delete.wait().await;
+        new
+    };
+    let (response, new) = tokio::join!(
+        Box::pin(usecase.execute_delete_object_fields(
+            owner_delete_envelope(HeaderMap::new()),
+            bucket.clone(),
+            "folder/".to_owned(),
+            Some("null".to_owned())
+        )),
+        write_again
+    );
+    response.expect("folder should be deleted");
+
+    let scheduled = take_scheduled_replication_deletes();
+    assert_eq!(scheduled.len(), 1);
+    assert!(new > old);
+    assert_eq!(scheduled[0].delete_marker_mtime, new);
+}
+
 #[tokio::test]
 #[serial]
 async fn force_delete_replication_config_failure_leaves_prefix_intact() {
