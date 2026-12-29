@@ -56,7 +56,11 @@ pub(crate) fn encode_resync_file(status: &BucketReplicationResyncStatus) -> Resu
 }
 
 pub(crate) fn decode_resync_file(data: &[u8]) -> Result<BucketReplicationResyncStatus> {
-    rustfs_replication::decode_resync_file(data).map_err(map_replication_error)
+    rustfs_replication::decode_resync_file(data).map_err(|error| {
+        // Whatever is wrong with the contents, reading them again does not help.
+        tracing::debug!(error = %map_replication_error(error), "resync status cannot be decoded");
+        Error::CorruptedFormat
+    })
 }
 
 pub(crate) fn encode_mrf_file(entries: &[MrfReplicateEntry]) -> Result<Vec<u8>> {
@@ -65,4 +69,20 @@ pub(crate) fn encode_mrf_file(entries: &[MrfReplicateEntry]) -> Result<Vec<u8>> 
 
 pub(crate) fn decode_mrf_file(data: &[u8]) -> Result<Vec<MrfReplicateEntry>> {
     rustfs_replication::decode_mrf_file(data).map_err(map_replication_error)
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    /// Whatever is wrong with the contents, a caller can tell a damaged file from a failed read.
+    #[test]
+    fn every_undecodable_resync_file_is_reported_as_corrupted() {
+        let file = encode_resync_file(&BucketReplicationResyncStatus::new()).expect("encode");
+        assert!(decode_resync_file(&file).is_ok());
+        for length in [1, 3, 4, file.len() - 1] {
+            let result = decode_resync_file(&file[..length]);
+            assert!(matches!(result, Err(Error::CorruptedFormat)), "{length} bytes: {result:?}");
+        }
+    }
 }

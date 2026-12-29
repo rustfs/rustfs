@@ -617,6 +617,7 @@ fn start_replication_resync<'a>(
         BucketTargetSys::get()
             .update_all_targets(bucket, Some(&committed_targets))
             .await;
+        crate::site_replication::reload_bucket_metadata_on_peers(bucket, "replication_resync_start", false).await;
 
         Ok(ReplicationResetTarget {
             arn: resolved_arn,

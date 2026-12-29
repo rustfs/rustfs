@@ -39,6 +39,7 @@ use super::replication_object_decision_boundary::{
     replication_multipart_part_plan, replication_single_put_size_error, resync_existing_delete_replication_info,
     should_retry_delete_marker_purge, single_part_replica_etag_mismatch,
 };
+use super::replication_pool::load_bucket_resync_metadata;
 use super::replication_queue_boundary::{DeletedObjectReplicationInfo, ReplicationQueueAdmission};
 use super::replication_resync_boundary::ResyncStatusType;
 #[cfg(test)]
@@ -103,7 +104,6 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::pin::Pin;
-#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::task::{Context, Poll};
@@ -170,6 +170,9 @@ const METRIC_VERSION_PURGE_REPLICA_TOTAL: &str = "rustfs_replication_version_pur
 
 #[allow(dead_code, reason = "interval for persisting resync state (backlog#1823)")]
 const RESYNC_TIME_INTERVAL: TokioDuration = TokioDuration::from_secs(60);
+
+/// How often the node that runs a resync looks whether another node has cancelled it.
+const RESYNC_WITHDRAWAL_CHECK_INTERVAL: TokioDuration = TokioDuration::from_secs(5);
 
 static WARNED_MONITOR_UNINIT: std::sync::Once = std::sync::Once::new();
 
@@ -1738,6 +1741,38 @@ pub struct ReplicationResyncer {
     resync_admission: Arc<Semaphore>,
 }
 
+/// Whether the saved state says that the run `opts` was cancelled or that another run took its place.
+fn resync_was_withdrawn<'a, S: ReplicationStorage>(storage: &'a Arc<S>, opts: &'a ResyncOpts) -> BoxFuture<'a, bool> {
+    Box::pin(async move {
+        // An unreadable state says nothing.
+        let Ok(status) = load_bucket_resync_metadata(&opts.bucket, storage.clone()).await else {
+            return false;
+        };
+        status
+            .targets_map
+            .get(&opts.arn)
+            .is_some_and(|run| run.resync_id != opts.resync_id || run.resync_status == ResyncStatusType::ResyncCanceled)
+    })
+}
+
+/// Whether the run `opts` still has to be done. Another node may have finished it while this one waited for its turn.
+/// A recovered run also waits for a later pass if the state cannot be read.
+fn resync_is_still_due<'a, S: ReplicationStorage>(
+    storage: &'a Arc<S>,
+    opts: &'a ResyncOpts,
+    recovering: bool,
+) -> BoxFuture<'a, bool> {
+    Box::pin(async move {
+        match load_bucket_resync_metadata(&opts.bucket, storage.clone()).await {
+            Ok(status) => status
+                .targets_map
+                .get(&opts.arn)
+                .is_none_or(|run| run.resync_id == opts.resync_id && should_auto_resume_resync(run.resync_status)),
+            Err(_) => !recovering,
+        }
+    })
+}
+
 impl ReplicationResyncer {
     pub fn new() -> BoxFuture<'static, Self> {
         Box::pin(async move {
@@ -2402,13 +2437,44 @@ impl ReplicationResyncer {
                     return;
                 }
 
-                let Some(_resync_leader_guard) = Self::acquire_resync_leader_lock(&storage, &opts).await else {
+                let Some(resync_leader_guard) = Self::acquire_resync_leader_lock(&storage, &opts).await else {
                     return;
                 };
 
                 let Some(_resync_admission_permit) = self.acquire_resync_admission(&cancellation_token).await else {
                     return;
                 };
+
+                // The wait can be long with many buckets.
+                if resync_leader_guard.is_lock_lost() || !resync_is_still_due(&storage, &opts, heal).await {
+                    return;
+                }
+                // An operator can cancel or replace the run through any node. This one learns it from the saved state.
+                // Without its lock the run belongs to the node that has it now.
+                let lock_lost = Arc::new(AtomicBool::new(false));
+                let mut watch = JoinSet::new();
+                watch.spawn({
+                    let (storage, opts, cancellation_token) = (storage.clone(), opts.clone(), cancellation_token.clone());
+                    let lock_lost = lock_lost.clone();
+                    async move {
+                        loop {
+                            tokio::select! {
+                                () = resync_leader_guard.lock_lost_notified() => {
+                                    lock_lost.store(true, Ordering::Release);
+                                    break;
+                                }
+                                () = tokio::time::sleep(RESYNC_WITHDRAWAL_CHECK_INTERVAL) => {
+                                    if resync_was_withdrawn(&storage, &opts).await {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        cancellation_token.cancel();
+                        // The guard has to live as long as the run, not only until it is told to stop.
+                        std::future::pending::<()>().await;
+                    }
+                });
 
                 let Some((rcfg, target_client)) = self.resolve_resync_target(&opts, &storage).await else {
                     return;
@@ -2448,11 +2514,13 @@ impl ReplicationResyncer {
                         walk_task,
                         target_client,
                         deferred_rx,
+                        lock_lost,
                     },
                     &opts,
                     &storage,
                 )
                 .await;
+                watch.shutdown().await;
             }
             .instrument(span),
         )
@@ -2482,6 +2550,7 @@ impl ReplicationResyncer {
                 mut walk_task,
                 target_client,
                 mut deferred_rx,
+                lock_lost,
             } = state;
 
             let completion_stamp_suffix = format!("{SUFFIX_REPLICATION_RESET_ARN_PREFIX}{}", opts.arn);
@@ -2602,6 +2671,10 @@ impl ReplicationResyncer {
                     .await;
             }
 
+            if lock_lost.load(Ordering::Acquire) {
+                // Any result would end the run for the node that goes on with it.
+                return;
+            }
             let update = if cancellation_token.is_cancelled() {
                 ResyncStatusUpdate::Explicit(ResyncStatusType::ResyncCanceled)
             } else if scan_failed {
@@ -2632,6 +2705,7 @@ struct ResyncRunState {
     walk_task: JoinHandle<bool>,
     target_client: Arc<TargetClient>,
     deferred_rx: tokio::sync::mpsc::Receiver<ReplicateObjectInfo>,
+    lock_lost: Arc<AtomicBool>,
 }
 
 /// Walk options for the resync bucket walk.
@@ -19663,6 +19737,7 @@ mod tests {
                     walk_task: walk,
                     target_client: client.clone(),
                     deferred_rx,
+                    lock_lost: Arc::new(AtomicBool::new(false)),
                 },
                 &opts,
                 &store,
@@ -19750,6 +19825,7 @@ mod tests {
                     walk_task: tokio::spawn(async { false }),
                     target_client: target_client.clone(),
                     deferred_rx,
+                    lock_lost: Arc::new(AtomicBool::new(false)),
                 },
                 &opts,
                 &store,
@@ -19829,6 +19905,7 @@ mod tests {
                 walk_task: tokio::spawn(async { false }),
                 target_client,
                 deferred_rx,
+                lock_lost: Arc::new(AtomicBool::new(false)),
             },
             &opts,
             &store,

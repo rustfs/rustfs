@@ -1457,39 +1457,56 @@ fn acquire_bucket_resync_transaction_lock<'a>(
     })
 }
 
+/// Brings the targets of each bucket in line with its saved resync runs. Returns the buckets for which that failed,
+/// with the reason; their runs must not be resumed yet.
 pub(crate) fn reconcile_bucket_resync_target_intents<'a>(
     buckets: &'a [String],
     shutdown: &'a CancellationToken,
-) -> BoxFuture<'a, Result<()>> {
+) -> BoxFuture<'a, Result<Vec<(String, Error)>>> {
     Box::pin(async move {
         let Some(pool) = ecstore_bucket::replication::get_global_replication_pool() else {
             return Err(Error::other("replication pool is not initialized"));
         };
 
+        let mut failed = Vec::new();
         for bucket in buckets {
-            let status = pool.read_durable_bucket_resync_status(bucket).await?;
-            if status.targets_map.is_empty() {
-                continue;
+            match reconcile_bucket_resync_target_intent(&pool, bucket, shutdown).await {
+                Ok(()) => {}
+                Err(Error::OperationCanceled) => return Err(Error::OperationCanceled),
+                Err(err) => failed.push((bucket.clone(), err)),
             }
-            let transaction_guard = acquire_bucket_resync_transaction_lock(bucket, shutdown).await?;
-            let status = pool.read_durable_bucket_resync_status(bucket).await?;
-            if status.targets_map.is_empty() {
-                continue;
-            }
-            let metadata = ecstore_bucket::metadata_sys::get_config_from_disk(bucket).await?;
-            let mut targets = if metadata.bucket_targets_config_json.is_empty() {
-                ecstore_bucket::target::BucketTargets::default()
-            } else {
-                serde_json::from_slice(&metadata.bucket_targets_config_json).map_err(Error::other)?
-            };
-            if !apply_active_resync_intents(bucket, &mut targets, &status) {
-                continue;
-            }
-            let encoded = serde_json::to_vec(&targets).map_err(Error::other)?;
-            ecstore_bucket::metadata_sys::update_bucket_targets_under_transaction_lock(&transaction_guard, bucket, encoded)
-                .await?;
         }
 
+        Ok(failed)
+    })
+}
+
+fn reconcile_bucket_resync_target_intent<'a>(
+    pool: &'a Arc<ecstore_bucket::replication::DynReplicationPool>,
+    bucket: &'a str,
+    shutdown: &'a CancellationToken,
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        let status = pool.read_durable_bucket_resync_status(bucket).await?;
+        if status.targets_map.is_empty() {
+            return Ok(());
+        }
+        let transaction_guard = acquire_bucket_resync_transaction_lock(bucket, shutdown).await?;
+        let status = pool.read_durable_bucket_resync_status(bucket).await?;
+        if status.targets_map.is_empty() {
+            return Ok(());
+        }
+        let metadata = ecstore_bucket::metadata_sys::get_config_from_disk(bucket).await?;
+        let mut targets = if metadata.bucket_targets_config_json.is_empty() {
+            ecstore_bucket::target::BucketTargets::default()
+        } else {
+            serde_json::from_slice(&metadata.bucket_targets_config_json).map_err(Error::other)?
+        };
+        if !apply_active_resync_intents(bucket, &mut targets, &status) {
+            return Ok(());
+        }
+        let encoded = serde_json::to_vec(&targets).map_err(Error::other)?;
+        ecstore_bucket::metadata_sys::update_bucket_targets_under_transaction_lock(&transaction_guard, bucket, encoded).await?;
         Ok(())
     })
 }

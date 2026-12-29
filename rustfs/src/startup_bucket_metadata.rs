@@ -363,11 +363,22 @@ fn record_bucket_resync_startup_background_finished(mode: &'static str, outcome:
 }
 
 async fn run_bucket_resync_startup_reconcile(
-    buckets: Vec<String>,
+    mut buckets: Vec<String>,
     ctx: CancellationToken,
     init_resync_after_reconcile: bool,
 ) -> StorageResult<()> {
-    reconcile_bucket_resync_target_intents(&buckets, &ctx).await?;
+    for (bucket, error) in reconcile_bucket_resync_target_intents(&buckets, &ctx).await? {
+        tracing::error!(
+            event = EVENT_REPLICATION_RESYNC_STARTUP_BACKGROUND_FAILED,
+            component = LOG_COMPONENT_STARTUP_BUCKET_METADATA,
+            subsystem = LOG_SUBSYSTEM_REPLICATION,
+            result = "bucket_skipped",
+            bucket,
+            error = %error,
+            "Bucket resync state could not be reconciled, its resync is not resumed"
+        );
+        buckets.retain(|name| *name != bucket);
+    }
 
     if init_resync_after_reconcile {
         let Some(pool) = get_global_replication_pool() else {

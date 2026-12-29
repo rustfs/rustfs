@@ -195,6 +195,8 @@ progressing.
 
 For bucket replication resync status, `Failed` with `Error: Bucket resync scan incomplete` means the source scan or its workers did not finish. A fatal dispatch error stops and joins local workers, including tasks waiting for a target response. The target may have accepted a request before its worker stopped. RustFS drains results it has received before saving the failure. The reported counts cover the progress available at that point. Resolve the underlying problem and start a new resync to revisit versions that may have been missed. A completed scan with failed versions retains its first available per-version error. Older records and failures before scanning may have no error detail.
 
+One node of a site runs a resync. A cancel is accepted by any node, and the running node stops within about 5 seconds. If the running node goes away, another node starts the scan again once the run has been silent for twice `RUSTFS_REPL_RESYNC_POLL_MAX_MS`, which is 2 minutes by default. If the saved resync state of one bucket cannot be read at startup, only that bucket's run is not resumed, and the error log names the bucket.
+
 ## Changing a site's address
 
 Every site stores each peer's endpoint, its own included. The local entry is
@@ -406,7 +408,7 @@ invalid values fall back to the default with a warning.
 |---|---:|---|
 | `RUSTFS_REPL_HEALTH_CHECK_INTERVAL_MS` | `5000` | Remote-target health probe interval. Lowering it increases outbound probes. |
 | `RUSTFS_REPL_MRF_FLUSH_INTERVAL_MS` | `10000` | Maximum periodic interval between MRF persistence flushes; 1,000 new entries also trigger a flush. |
-| `RUSTFS_REPL_RESYNC_POLL_MAX_MS` | `60000` | Upper bound for randomized resync retry-poll sleep. |
+| `RUSTFS_REPL_RESYNC_POLL_MAX_MS` | `60000` | Upper bound for randomized resync retry-poll sleep, and how often a node looks for a resync that no node runs any more. |
 | `RUSTFS_REPL_RESYNC_MAX_JOBS` | `2` | Concurrent resync jobs; values are bounded to `1..=32`. |
 
 Transport-specific controls and target behavior are documented in

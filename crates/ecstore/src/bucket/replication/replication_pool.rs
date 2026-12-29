@@ -528,6 +528,10 @@ pub fn complete_force_delete_intent<S: ReplicationStorage>(
 
 const FORCE_DELETE_INTENT_CAS_RETRIES: usize = 3;
 
+/// How many runs a node checks for a missing leader in one pass.
+const RESYNC_TAKEOVER_CHECKS_PER_PASS: usize = 64;
+const RESYNC_LEADER_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
+
 fn is_retryable_force_delete_error(error: &EcstoreError) -> bool {
     matches!(error, EcstoreError::PreconditionFailed) || error.to_string().contains("force-delete journal lock lost")
 }
@@ -2572,12 +2576,42 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
         Box::pin(async move { load_bucket_resync_metadata(bucket, self.storage.clone()).await })
     }
 
+    /// Cancels the run `opts`, wherever it runs. The saved state decides: this node may only know an earlier run.
+    ///
+    /// # Errors
+    /// Fails if the target has another run by now, or if the state cannot be saved.
     pub fn cancel_bucket_resync(&self, opts: ResyncOpts) -> BoxFuture<'_, Result<(), EcstoreError>> {
         Box::pin(async move {
+            let (saved, _) = update_resync_status_cas(&opts.bucket, self.storage.clone(), |persisted| {
+                let Some(run) = persisted.targets_map.get_mut(&opts.arn) else {
+                    return Ok(false);
+                };
+                if run.resync_id != opts.resync_id {
+                    return Err(EcstoreError::other(ResyncActiveConflictError {
+                        bucket: opts.bucket.clone(),
+                        arn: opts.arn.clone(),
+                        active_resync_id: run.resync_id.clone(),
+                    }));
+                }
+                if !should_auto_resume_resync(run.resync_status) {
+                    return Ok(false);
+                }
+                let now = Some(OffsetDateTime::now_utc());
+                run.resync_status = ResyncStatusType::ResyncCanceled;
+                run.last_update = now;
+                persisted.last_update = now;
+                Ok(true)
+            })
+            .await?;
+            if let Some(run) = saved.targets_map.get(&opts.arn) {
+                let mut status_map = self.resyncer.status_map.write().await;
+                let cached = status_map
+                    .entry(opts.bucket.clone())
+                    .or_insert_with(BucketReplicationResyncStatus::new);
+                cached.targets_map.insert(opts.arn.clone(), run.clone());
+                cached.last_update = saved.last_update.or(cached.last_update);
+            }
             self.resyncer.cancel(&opts).await;
-            self.resyncer
-                .mark_status(ResyncStatusType::ResyncCanceled, opts, self.storage.clone())
-                .await?;
             Ok(())
         })
     }
@@ -2880,7 +2914,7 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                     }
                     result = self_clone.load_resync(&buckets, ctx) => {
                         if result.is_ok() {
-                            return;
+                            break;
                         }
                     }
                 }
@@ -2896,6 +2930,107 @@ impl<S: ReplicationStorage> ReplicationPool<S> {
                 }
 
                 tokio::time::sleep(duration).await;
+            }
+
+            let mut settled = HashMap::new();
+            loop {
+                let pass = async {
+                    tokio::time::sleep(max_sleep.max(floor_sleep)).await;
+                    self.take_over_orphaned_resyncs(max_sleep * 2, &mut settled).await;
+                };
+                if cancellation_token.run_until_cancelled(pass).await.is_none() {
+                    return;
+                }
+            }
+        })
+    }
+
+    /// Resumes runs that no node works on. The node that ran one stopped, or the run was started while the lock was
+    /// still held by the one before it. The lock of a run keeps all but one node from resuming it.
+    ///
+    /// `settled` holds the last finished run of each target, so that its status is not read again.
+    fn take_over_orphaned_resyncs<'a>(
+        self: &'a Arc<Self>,
+        silent_for: Duration,
+        settled: &'a mut HashMap<(String, String), String>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let runs = ReplicationTargetStore::targets_with_resync().await;
+            settled.retain(|target, _| runs.contains_key(target));
+            // A resync of a whole site starts one run for each bucket, and they wait for their turn for a long time. The
+            // order of the map changes from pass to pass, so each run is looked at sooner or later.
+            let open = runs
+                .into_iter()
+                .filter(|(target, resync_id)| settled.get(target) != Some(resync_id))
+                .take(RESYNC_TAKEOVER_CHECKS_PER_PASS)
+                .collect::<Vec<_>>();
+            for (target, resync_id) in open {
+                let (bucket, arn) = &target;
+                let Ok(status) = load_bucket_resync_metadata(bucket, self.storage.clone()).await else {
+                    continue;
+                };
+                let Some(run) = status.targets_map.get(arn).filter(|run| run.resync_id == resync_id) else {
+                    continue;
+                };
+                if !should_auto_resume_resync(run.resync_status) {
+                    settled.insert(target, resync_id);
+                    continue;
+                }
+                // Its node may only just have started it.
+                if run
+                    .last_update
+                    .is_some_and(|updated| updated + silent_for > OffsetDateTime::now_utc())
+                {
+                    continue;
+                }
+                let opts = ResyncOpts {
+                    bucket: bucket.clone(),
+                    arn: arn.clone(),
+                    resync_id,
+                    resync_before: run.resync_before_date,
+                };
+                // Nothing records the progress of a run, so a healthy one looks like this as well.
+                if !self.resync_has_no_leader(&opts).await {
+                    continue;
+                }
+                let run = run.clone();
+                let cancel_token = CancellationToken::new();
+                if !self.resyncer.register_cancel_token(&opts, cancel_token.clone()).await {
+                    // It runs here.
+                    continue;
+                }
+                self.resyncer
+                    .status_map
+                    .write()
+                    .await
+                    .entry(bucket.clone())
+                    .or_insert_with(BucketReplicationResyncStatus::new)
+                    .targets_map
+                    .insert(arn.clone(), run);
+                let resyncer = self.resyncer.clone();
+                let storage = self.storage.clone();
+                tokio::spawn(async move {
+                    resyncer
+                        .clone()
+                        .resync_bucket(cancel_token, storage, true, opts.clone())
+                        .boxed()
+                        .await;
+                    resyncer.clear_cancel_token(&opts).await;
+                });
+            }
+        })
+    }
+
+    fn resync_has_no_leader<'a>(&'a self, opts: &'a ResyncOpts) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let key = ReplicationMetadataStore::resync_lock_key(&opts.bucket, &opts.arn);
+            match self
+                .storage
+                .new_ns_lock(ReplicationMetadataStore::rustfs_meta_bucket(), &key)
+                .await
+            {
+                Ok(lock) => lock.get_write_lock_quiet(RESYNC_LEADER_PROBE_TIMEOUT).await.is_ok(),
+                Err(_) => false,
             }
         })
     }
@@ -4144,7 +4279,7 @@ fn batch_result(arn: &str, previous: &TargetReplicationResyncStatus) -> BucketRe
 }
 
 /// Load bucket resync metadata from disk
-fn load_bucket_resync_metadata<S: ReplicationObjectIO>(
+pub(super) fn load_bucket_resync_metadata<S: ReplicationObjectIO>(
     bucket: &str,
     obj_api: Arc<S>,
 ) -> BoxFuture<'_, Result<BucketReplicationResyncStatus, EcstoreError>> {
@@ -5997,6 +6132,47 @@ mod tests {
 
         assert_eq!(admission, ReplicationQueueAdmission::Queued);
         wait_for_current_queue(&pool, "delete-drain-bucket", (0, 0)).await;
+    }
+
+    /// The node that ran a resync stopped. Another one has to go on with it, but not with a run that has just been
+    /// started or that has ended.
+    #[tokio::test]
+    async fn a_run_without_a_node_is_taken_over() {
+        let bucket = "orphaned-resync";
+        let now = OffsetDateTime::now_utc();
+        let saved = |resync_status, last_update| {
+            let mut status = BucketReplicationResyncStatus::new();
+            let run = TargetReplicationResyncStatus {
+                bucket: bucket.to_string(),
+                resync_id: "run".to_string(),
+                resync_status,
+                last_update: Some(last_update),
+                ..Default::default()
+            };
+            status.targets_map.insert("arn:test".to_string(), run);
+            encode_resync_file(&status).expect("test resync metadata should encode")
+        };
+        let shared = empty_resync_shared_state();
+        let pool = new_test_replication_pool(Arc::new(LoadResyncNodeStore::new("node-b", shared.clone()))).await;
+        ReplicationTargetStore::record_resync_for_test(bucket, "arn:test", "run").await;
+        let silent_for = Duration::from_secs(60);
+        let mut settled = HashMap::new();
+        let running = async || pool.resyncer.status_map.read().await.contains_key(bucket);
+
+        *shared.data.lock().expect("test data lock") = saved(ResyncStatusType::ResyncStarted, now);
+        pool.take_over_orphaned_resyncs(silent_for, &mut settled).await;
+        assert!(!running().await, "its node may still be at work");
+
+        *shared.data.lock().expect("test data lock") = saved(ResyncStatusType::ResyncStarted, now - silent_for * 2);
+        pool.take_over_orphaned_resyncs(silent_for, &mut settled).await;
+        assert!(running().await);
+
+        pool.resyncer.status_map.write().await.clear();
+        *shared.data.lock().expect("test data lock") = saved(ResyncStatusType::ResyncCompleted, now - silent_for * 2);
+        pool.take_over_orphaned_resyncs(silent_for, &mut settled).await;
+        assert!(!running().await);
+        let target = (bucket.to_string(), "arn:test".to_string());
+        assert_eq!(settled.get(&target).map(String::as_str), Some("run"));
     }
 
     fn load_resync_test_metadata() -> Vec<u8> {

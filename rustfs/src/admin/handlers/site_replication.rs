@@ -6214,6 +6214,13 @@ fn site_bucket_resync_persisted_wiring(
     })
 }
 
+/// Has the other nodes reload the bucket targets, without waiting for them: a node that does not answer would hold up
+/// every bucket of the site in turn.
+fn announce_site_bucket_resync(bucket: &str, operation: &'static str) {
+    let bucket = bucket.to_string();
+    tokio::spawn(async move { reload_bucket_metadata_on_peers(&bucket, operation, false).await });
+}
+
 fn start_site_bucket_resync<'a>(bucket: &'a str, target_arn: &'a str, resync_id: &'a str) -> BoxFuture<'a, ResyncBucketStatus> {
     Box::pin(async move {
         let mut bucket_status = ResyncBucketStatus {
@@ -6322,6 +6329,8 @@ fn start_site_bucket_resync<'a>(bucket: &'a str, target_arn: &'a str, resync_id:
             return bucket_status;
         }
     };
+        // Any node may be asked to cancel the run, or have to take it over.
+        announce_site_bucket_resync(bucket, "site_replication_resync_start");
         bucket_status
     })
 }
