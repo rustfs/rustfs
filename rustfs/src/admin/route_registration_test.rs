@@ -118,6 +118,8 @@ fn registered_admin_router() -> S3Router<AdminOperation> {
 fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
     vec![
         admin_route(Method::GET, "/v5/apiCapabilities"),
+        admin_route(Method::GET, "/v5/serverLicense"),
+        admin_route(Method::POST, "/v5/serverLicense:import"),
         admin_route(Method::POST, "/v5/uploads"),
         admin_route_sample(Method::GET, "/v5/uploads/{upload}", "/v5/uploads/example"),
         admin_route_sample(Method::DELETE, "/v5/uploads/{upload}", "/v5/uploads/example"),

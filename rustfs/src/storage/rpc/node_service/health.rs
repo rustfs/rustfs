@@ -15,7 +15,7 @@
 use super::NodeService;
 use crate::storage::rpc::encode_msgpack_map;
 use crate::storage::storage_api::rpc_consumer::node_service::contract::admin::StorageAdminApi;
-use crate::storage::storage_api::rpc_consumer::node_service::get_local_server_property;
+use crate::storage::storage_api::rpc_consumer::node_service::{get_local_server_property, supports_revisioned_writes};
 use crate::storage::storage_api::runtime_sources_consumer::runtime_sources;
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -229,8 +229,11 @@ impl NodeService {
         Box::pin(async move {
             if request.into_inner().admin_v5_capabilities_only {
                 let capabilities = self.server_ctx.as_ref().and_then(|slot| {
-                    slot.installed_app_context()?;
+                    let store = slot.installed_object_store()?;
                     let mut capabilities = slot.admin_v5_peer_capabilities.get()?.clone();
+                    if !supports_revisioned_writes(&store) {
+                        capabilities.methods.retain(|method| method != "ImportServerLicense");
+                    }
                     if slot.kms_reload_handler().is_none() {
                         capabilities.methods.retain(|method| method != "ReloadKms");
                     }

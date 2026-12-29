@@ -590,6 +590,13 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::Sensitive,
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/cluster", SERVER_INFO, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/serverLicense", SERVER_INFO, RouteRiskLevel::Sensitive),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/serverLicense:import",
+        CONFIG_UPDATE,
+        RouteRiskLevel::High,
+    ),
     admin(HttpMethod::Post, "/rustfs/admin/v5/pools:checkConfig", DECOMMISSION, RouteRiskLevel::High),
     admin(
         HttpMethod::Post,
@@ -4459,6 +4466,14 @@ mod tests {
         assert_not_action(HttpMethod::Get, "/rustfs/admin/v4/heal/delete-residue/inspect", SERVER_INFO);
         assert_action(HttpMethod::Post, "/rustfs/admin/v4/heal/delete-residue/discard", HEAL);
         assert_not_action(HttpMethod::Post, "/rustfs/admin/v4/heal/delete-residue/discard", SERVER_INFO);
+    }
+
+    #[test]
+    fn license_inspection_and_installation_have_distinct_permissions() {
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/serverLicense", SERVER_INFO);
+        assert_not_action(HttpMethod::Get, "/rustfs/admin/v5/serverLicense", CONFIG_UPDATE);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/serverLicense:import", CONFIG_UPDATE);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/serverLicense:import", SERVER_INFO);
     }
 
     #[test]

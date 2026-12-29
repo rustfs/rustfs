@@ -87,8 +87,8 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The handler already encoded any IAM denial in JSON. At this edge a
-/// rejected signature or expired session still has a gateway S3 error.
+/// Handlers return IAM denials in JSON. Before a handler runs, distinguish
+/// authenticated policy denials from rejected signatures and expired sessions.
 fn v5_gateway_status<B>(response: &Response<B>) -> http::StatusCode {
     use http::StatusCode;
     let code = response
@@ -100,7 +100,7 @@ fn v5_gateway_status<B>(response: &Response<B>) -> http::StatusCode {
     match response.status() {
         _ if code == Some(&rustfs_gateway::ErrorCode::EXPIRED_TOKEN) => StatusCode::UNAUTHORIZED,
         StatusCode::FORBIDDEN
-            if code.is_some_and(|code| code.as_str() == crate::admin::handlers::admin_v5::UPLOAD_PERMISSION_DENIED) =>
+            if code.is_some_and(|code| code.as_str() == crate::admin::handlers::admin_v5::PRE_BODY_PERMISSION_DENIED) =>
         {
             StatusCode::FORBIDDEN
         }
