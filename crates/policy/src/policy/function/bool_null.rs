@@ -70,22 +70,13 @@ impl BoolFunc {
         true
     }
 
-    #[cfg(test)]
-    pub fn evaluate_null(&self, values: &HashMap<String, Vec<String>>) -> bool {
-        self.evaluate_null_with_quantifier(false, values)
-    }
-
     /// `Null` explicitly tests key presence/absence in the request context rather
     /// than quantifying over element values: `ForAllValues:Null` with `"false"` must
     /// not vacuously pass when the key is missing, and `ForAnyValue:Null` with `"true"`
     /// must still match when the key is absent.
-    pub(crate) fn evaluate_null_with_quantifier(&self, if_exists: bool, values: &HashMap<String, Vec<String>>) -> bool {
+    pub(crate) fn evaluate_null(&self, values: &HashMap<String, Vec<String>>) -> bool {
         for inner in self.0.iter() {
-            let present = key_is_present(&inner.key, values);
-            if if_exists && !present {
-                continue;
-            }
-            if (!present) != inner.values.0 {
+            if (!key_is_present(&inner.key, values)) != inner.values.0 {
                 return false;
             }
         }

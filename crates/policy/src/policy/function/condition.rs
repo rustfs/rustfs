@@ -53,9 +53,9 @@ pub enum Condition {
     DateLessThanEquals(DateFunc),
     DateGreaterThan(DateFunc),
     DateGreaterThanEquals(DateFunc),
-    /// Wraps any condition with per-key IfExists semantics: each key absent from
-    /// the request context evaluates to true, while every present key is
-    /// evaluated normally by the inner operator.
+    /// Wraps any non-`Null` condition with per-key IfExists semantics: each key
+    /// absent from the request context evaluates to true, while every present key
+    /// is evaluated normally by the inner operator.
     IfExists(Box<Condition>),
 }
 
@@ -130,6 +130,10 @@ impl Condition {
             "DateGreaterThanEquals" => Self::DateGreaterThanEquals(d.next_value()?),
             _ if key.ends_with("IfExists") => {
                 let base = key.strip_suffix("IfExists").unwrap_or(key);
+                // AWS IAM forbids appending `IfExists` to the `Null` condition operator.
+                if base.trim_end_matches("IfExists") == "Null" {
+                    return Err(Error::custom(format!("unknown key: {key}")));
+                }
                 let inner = Self::from_deserializer(base, d)?;
                 Self::IfExists(Box::new(inner))
             }
@@ -296,7 +300,7 @@ impl Condition {
             BinaryEquals(s) => s.evaluate_with_quantifier(quantifier, if_exists, values),
             IpAddress(s) => s.evaluate_for_effect(quantifier, if_exists, false, deny, values),
             NotIpAddress(s) => s.evaluate_for_effect(quantifier, if_exists, true, deny, values),
-            Null(s) => s.evaluate_null_with_quantifier(if_exists, values),
+            Null(s) => s.evaluate_null(values),
             Bool(s) => s.evaluate_bool_with_quantifier(quantifier, if_exists, values),
             NumericEquals(s) => s.evaluate_with_quantifier(quantifier, i64::eq, if_exists, false, values),
             NumericNotEquals(s) => s.evaluate_with_quantifier(quantifier, i64::ne, if_exists, true, values),
@@ -625,21 +629,65 @@ mod tests {
 
     #[tokio::test]
     async fn test_if_exists_treats_only_empty_source_ip_as_absent() {
-        let source_ip: Functions = serde_json::from_slice(br#"{"NullIfExists":{"aws:SourceIp":"false"}}"#)
-            .expect("NullIfExists with aws:SourceIp parses");
+        let source_ip: Functions = serde_json::from_slice(br#"{"IpAddressIfExists":{"aws:SourceIp":"203.0.113.0/24"}}"#)
+            .expect("IpAddressIfExists with aws:SourceIp parses");
+        let source_ip_null: Functions =
+            serde_json::from_slice(br#"{"Null":{"aws:SourceIp":"true"}}"#).expect("Null with aws:SourceIp parses");
         let values = HashMap::from([("SourceIp".to_string(), vec![String::new()])]);
         assert!(
-            source_ip.evaluate(&values).await,
+            source_ip.evaluate(&values).await && source_ip_null.evaluate(&values).await,
             "empty aws:SourceIp must be absent for IfExists and Null consistently"
         );
 
-        let user_agent: Functions = serde_json::from_slice(br#"{"NullIfExists":{"aws:UserAgent":"true"}}"#)
-            .expect("NullIfExists with aws:UserAgent parses");
+        let user_agent: Functions = serde_json::from_slice(br#"{"StringEqualsIfExists":{"aws:UserAgent":"rustfs"}}"#)
+            .expect("StringEqualsIfExists with aws:UserAgent parses");
+        let user_agent_null: Functions =
+            serde_json::from_slice(br#"{"Null":{"aws:UserAgent":"true"}}"#).expect("Null with aws:UserAgent parses");
         let values = HashMap::from([("UserAgent".to_string(), vec![String::new()])]);
         assert!(
-            !user_agent.evaluate(&values).await,
+            !user_agent.evaluate(&values).await && !user_agent_null.evaluate(&values).await,
             "empty values for other keys remain present for IfExists and Null"
         );
+    }
+
+    #[test]
+    fn test_null_if_exists_is_rejected() {
+        for op in [
+            "NullIfExists",
+            "ForAnyValue:NullIfExists",
+            "ForAllValues:NullIfExists",
+            "NullIfExistsIfExists",
+            "ForAnyValue:NullIfExistsIfExists",
+            "ForAllValues:NullIfExistsIfExists",
+        ] {
+            let cond_json = format!(r#"{{"{op}":{{"s3:x-amz-server-side-encryption":"false"}}}}"#);
+            assert!(
+                serde_json::from_str::<Functions>(&cond_json).is_err(),
+                "{op} must be rejected when deserializing Functions"
+            );
+
+            let iam_json = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::corp-bucket/*"],"Condition":{cond_json}}}]}}"#
+            );
+            assert!(
+                serde_json::from_str::<crate::policy::Policy>(&iam_json).is_err(),
+                "{op} must be rejected when deserializing IAM Policy"
+            );
+
+            let bucket_json = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":["*"]}},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::corp-bucket/*"],"Condition":{cond_json}}}]}}"#
+            );
+            assert!(
+                serde_json::from_str::<crate::policy::BucketPolicy>(&bucket_json).is_err(),
+                "{op} must be rejected when deserializing BucketPolicy"
+            );
+        }
+
+        // Plain Null (including quantified forms) remains valid.
+        for op in ["Null", "ForAnyValue:Null", "ForAllValues:Null"] {
+            let cond_json = format!(r#"{{"{op}":{{"s3:x-amz-server-side-encryption":"false"}}}}"#);
+            assert!(serde_json::from_str::<Functions>(&cond_json).is_ok(), "{op} must continue to deserialize");
+        }
     }
 
     #[tokio::test]
@@ -852,24 +900,5 @@ mod tests {
                 case.operator
             );
         }
-
-        // NullIfExists with {"aws:SourceIp": "false", "aws:UserAgent": "true"}:
-        // SourceIp=[""] is absent (skipped -> true), UserAgent=[""] is present (is_null=false != true -> false).
-        let null_ctx = HashMap::from([
-            ("SourceIp".to_string(), vec![String::new()]),
-            ("UserAgent".to_string(), vec![String::new()]),
-        ]);
-        let null_mismatch: Functions =
-            serde_json::from_slice(br#"{"NullIfExists":{"aws:SourceIp":"false","aws:UserAgent":"true"}}"#).expect("parse");
-        assert!(
-            !null_mismatch.evaluate(&null_ctx).await,
-            "NullIfExists must still evaluate present aws:UserAgent even when aws:SourceIp is absent"
-        );
-        let null_match: Functions =
-            serde_json::from_slice(br#"{"NullIfExists":{"aws:SourceIp":"false","aws:UserAgent":"false"}}"#).expect("parse");
-        assert!(
-            null_match.evaluate(&null_ctx).await,
-            "NullIfExists must skip absent aws:SourceIp and pass when present aws:UserAgent matches"
-        );
     }
 }
