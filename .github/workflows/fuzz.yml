@@ -230,6 +230,9 @@ jobs:
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+      # 2026-12-29 nightly rejects asn1-rs 0.7.2 OID slice coercion (E0308).
+      # Advance after both instrumented profiles compile on a newer nightly.
+      FUZZ_TOOLCHAIN: nightly-2026-12-27
       # Fuzz targets build without the dial9 feature, so tokio_unstable is not needed.
       # Use lld with bounded linker threads so linking all instrumented harnesses stays within the pod memory budget.
       RUSTFLAGS: "-C target-feature=-crt-static -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=2"
@@ -242,8 +245,8 @@ jobs:
       - name: Setup Rust environment
         uses: ./.github/actions/setup
         with:
-          rust-version: nightly
-          cache-shared-key: fuzz-nightly-${{ matrix.profile }}-${{ env.CARGO_BUILD_TARGET }}-cgu16-${{ hashFiles('fuzz/Cargo.lock', 'fuzz/Cargo.toml', 'fuzz/fuzz_targets/**') }}
+          rust-version: ${{ env.FUZZ_TOOLCHAIN }}
+          cache-shared-key: fuzz-${{ env.FUZZ_TOOLCHAIN }}-${{ matrix.profile }}-${{ env.CARGO_BUILD_TARGET }}-cgu16-${{ hashFiles('fuzz/Cargo.lock', 'fuzz/Cargo.toml', 'fuzz/fuzz_targets/**') }}
           cache-save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'schedule' }}
 
       - name: Install cargo-fuzz
