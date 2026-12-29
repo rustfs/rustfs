@@ -124,7 +124,7 @@ fn validate_string(shape: &str, value: &str, path: &str, region: &str) -> Result
             validate_length(value.chars().count(), 0, 1011, path)?;
             return validate_arn(value, None, region, path);
         }
-        "VectorKey" => (1, 1024),
+        "VectorKey" => return validate_vector_key(value, path),
         "MetadataKey" | "ListIndexesPrefix" | "ListVectorBucketsPrefix" => (1, 63),
         "ListIndexesNextToken" | "ListVectorBucketsNextToken" => (1, 512),
         "ListVectorsNextToken" => (1, 2048),
@@ -141,6 +141,10 @@ fn validate_string(shape: &str, value: &str, path: &str, region: &str) -> Result
         return Err(ProtocolError::validation(path, "Value does not match the required pattern"));
     }
     Ok(())
+}
+
+fn validate_vector_key(value: &str, path: &str) -> Result<(), ProtocolError> {
+    validate_length(value.chars().count(), 1, 1024, path)
 }
 
 fn validate_bucket_selector(name: Option<&str>, arn: Option<&str>) -> Result<(), ProtocolError> {
@@ -392,6 +396,34 @@ impl Validate for GetVectorBucketPolicyInput {
     }
 }
 
+impl GetVectorsInput {
+    /// Build the key-only projection for an Admin import preview. This is not
+    /// a wire decoder. Native GetVectors requests retain their 100-key limit.
+    ///
+    /// # Errors
+    /// Rejects invalid resource names or keys, duplicate keys and batches outside 1..=500.
+    pub fn for_key_check(bucket: &str, index: &str, keys: Vec<String>) -> Result<Self, ProtocolError> {
+        validate_name(bucket, false, "vectorBucketName")?;
+        validate_name(index, true, "indexName")?;
+        validate_length(keys.len(), 1, 500, "keys")?;
+        let mut seen = HashSet::with_capacity(keys.len());
+        for key in &keys {
+            validate_vector_key(key, "keys")?;
+            if !seen.insert(key) {
+                return Err(ProtocolError::validation("keys", "Vector keys must be unique"));
+            }
+        }
+        Ok(Self {
+            vector_bucket_name: Some(bucket.to_owned()),
+            index_name: Some(index.to_owned()),
+            index_arn: None,
+            keys,
+            return_data: Some(false),
+            return_metadata: Some(false),
+        })
+    }
+}
+
 impl Validate for GetVectorsInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
         validate_index_fields(
@@ -636,6 +668,28 @@ impl Validate for PutVectorsInput {
 
 impl Validate for QueryVectorsInput {
     fn validate(&self, path: &str, region: &str) -> Result<(), ProtocolError> {
+        self.validate_query(path, region, None)
+    }
+}
+
+impl QueryVectorsInput {
+    /// Validate the internal query before reading its source from the named index.
+    /// The native request decoder still requires a vector, text, or both on the wire.
+    ///
+    /// # Errors
+    /// Rejects invalid keys, query parameters, conflicting sources and native continuations.
+    pub fn validate_key_query(&self, key: &str, region: &str) -> Result<(), ProtocolError> {
+        if self.query_vector.is_some()
+            || self.next_token.is_some()
+            || self.index_arn.is_some()
+            || self.query_texts.as_ref().is_some_and(|clauses| clauses.len() != 1)
+        {
+            return Err(ProtocolError::validation("query", "Invalid key query"));
+        }
+        self.validate_query("", region, Some(key))
+    }
+
+    fn validate_query(&self, path: &str, region: &str, source_key: Option<&str>) -> Result<(), ProtocolError> {
         validate_index_fields(
             self.vector_bucket_name.as_deref(),
             self.index_name.as_deref(),
@@ -648,7 +702,9 @@ impl Validate for QueryVectorsInput {
             let field_path = child_path(path, "topK");
             validate_range(i64::from(*value), 1, 10000, &field_path)?;
         }
-        if self.query_vector.is_none() && self.query_texts.is_none() {
+        if let Some(key) = source_key {
+            validate_vector_key(key, "key")?;
+        } else if self.query_vector.is_none() && self.query_texts.is_none() {
             return Err(ProtocolError::validation("queryVector", "Supply queryVector, queryTexts, or both"));
         }
         if let Some(fields) = &self.query_texts {
@@ -776,5 +832,106 @@ impl Validate for VectorData {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod key_check_tests {
+    use super::{GetVectorsInput, QueryText, QueryVectorsInput, VectorData};
+    use crate::Route;
+    use proptest::prelude::*;
+
+    #[test]
+    fn key_check_is_key_only_and_does_not_raise_the_native_limit() {
+        let route = Route::recognize(&http::Method::POST, "/GetVectors").expect("GetVectors route");
+        for count in [0, 1, 100, 101, 500, 501] {
+            let keys = (0..count).map(|i| format!("key-{i}")).collect::<Vec<_>>();
+            let input = GetVectorsInput::for_key_check("vectors", "a.b", keys.clone());
+            assert_eq!(input.is_ok(), (1..=500).contains(&count));
+            if let Ok(input) = input {
+                assert_eq!(input.keys, keys);
+                assert_eq!(input.return_metadata, Some(false));
+                assert_eq!(input.return_data, Some(false));
+                let body = serde_json::to_vec(&input).expect("encode key-only input");
+                assert_eq!(route.parse(None, &body, "us-east-1").is_ok(), count <= 100);
+            }
+        }
+    }
+
+    #[test]
+    fn key_check_rejects_duplicate_keys_and_noncanonical_resources() {
+        let check = |bucket, index, keys| GetVectorsInput::for_key_check(bucket, index, keys);
+        assert!(check("vectors", "a.b", vec!["a".into(), "b".into(), "a".into()]).is_err());
+        for (bucket, index) in [
+            ("bucket.name", "a.b"),
+            ("vectors", "a/b"),
+            ("vectors", "a%2Eb"),
+            ("vec", "-bad"),
+        ] {
+            assert!(check(bucket, index, vec!["key".into()]).is_err());
+        }
+        for length in [0, 1, 1024, 1025] {
+            assert_eq!(check("vectors", "a.b", vec!["🌊".repeat(length)]).is_ok(), (1..=1024).contains(&length));
+        }
+    }
+
+    fn by_key(top_k: i32) -> QueryVectorsInput {
+        serde_json::from_value(serde_json::json!({
+            "vectorBucketName": "vectors", "indexName": "a.b", "topK": top_k
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn key_query_retains_native_request_and_text_limits() {
+        let region = "us-east-1";
+        let native = Route::recognize(&http::Method::POST, "/QueryVectors").unwrap();
+        for k in [0, 1, 10_000, 10_001] {
+            let input = by_key(k);
+            assert_eq!(input.validate_key_query("雪 /+%", region).is_ok(), (1..=10_000).contains(&k));
+            assert!(native.parse(None, &serde_json::to_vec(&input).unwrap(), region).is_err());
+        }
+        let mut input = by_key(4);
+        input.query_vector = Some(VectorData { float32: vec![1.0, 2.0] });
+        assert!(input.validate_key_query("key", region).is_err());
+        assert!(native.parse(None, &serde_json::to_vec(&input).unwrap(), region).is_ok());
+        input.query_vector = None;
+        input.next_token = Some("native".into());
+        assert!(input.validate_key_query("key", region).is_err());
+        input.next_token = None;
+        for len in [0, 1, 1024, 1025] {
+            input.query_texts = Some(vec![QueryText {
+                metadata_key: "description".into(),
+                text: "雪".repeat(len),
+            }]);
+            assert_eq!(input.validate_key_query("key", region).is_ok(), (1..=1024).contains(&len));
+        }
+        input.query_texts = Some(
+            ["title", "body"]
+                .map(|field| QueryText {
+                    metadata_key: field.to_owned(),
+                    text: "rustfs".into(),
+                })
+                .to_vec(),
+        );
+        assert!(input.validate_key_query("key", region).is_err());
+        assert!(native.parse(None, &serde_json::to_vec(&input).unwrap(), region).is_ok());
+    }
+
+    proptest! {
+        #[test]
+        fn key_query_validates_literal_key_and_top_k(key in ".{0,1026}", k in -1i32..10_003) {
+            prop_assert_eq!(by_key(k).validate_key_query(&key, "us-east-1").is_ok(),
+                (1..=1024).contains(&key.chars().count()) && (1..=10_000).contains(&k));
+        }
+
+        #[test]
+        fn key_check_counts_characters_and_preserves_literal_keys(key in ".{0,1026}") {
+            let input = GetVectorsInput::for_key_check("vectors", "a.b", vec![key.clone()]);
+            prop_assert_eq!(input.is_ok(), (1..=1024).contains(&key.chars().count()));
+            if let Ok(input) = input {
+                prop_assert_eq!(input.keys, vec![key]);
+            }
+        }
     }
 }

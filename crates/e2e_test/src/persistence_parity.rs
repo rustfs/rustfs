@@ -401,11 +401,15 @@ async fn write_configs(env: &RustFSTestEnvironment, client: &Client, target: &Fa
         .await?;
     set_bucket_quota(env, CONFIGS, 16 * 1024 * 1024).await?;
     let migration = OdmSourceSpec::for_fake_source(target, "migration-source");
-    for (path, body) in [
-        ("/iceberg/v1/buckets/persistence-warehouse".to_owned(), None),
-        (format!("{ODM_ADMIN_ROUTE}/persistence-migration"), Some(migration.to_json().to_string())),
+    for (endpoint, path, body) in [
+        (env.url.as_str(), "/iceberg/v1/buckets/persistence-warehouse".to_owned(), None),
+        (
+            env.admin_url().as_str(),
+            format!("{ODM_ADMIN_ROUTE}/persistence-migration"),
+            Some(migration.to_json().to_string()),
+        ),
     ] {
-        let (status, _) = admin_request(&env.url, Method::PUT, &path, body, &env.access_key, &env.secret_key).await?;
+        let (status, _) = admin_request(endpoint, Method::PUT, &path, body, &env.access_key, &env.secret_key).await?;
         if !status.is_success() {
             return Err(format!("configuring {path} failed with {status}").into());
         }

@@ -36,13 +36,13 @@ struct ExtractQuotaFuzzInput {
 /// containment invariants.
 pub fn fuzz_extract_quota(data: &[u8]) {
     // 1. Raw wire JSON decoding must never panic and valid configs must round-trip.
-    if let Ok(decoded) = ecstore_bucket::quota::BucketQuota::unmarshal(data) {
-        if let Ok(encoded) = decoded.marshal_msg() {
-            let reparsed = ecstore_bucket::quota::BucketQuota::unmarshal(&encoded).expect("marshaled BucketQuota must unmarshal");
-            assert_eq!(reparsed.quota, decoded.quota);
-            assert_eq!(reparsed.reservation_protocol, decoded.reservation_protocol);
-            assert_eq!(reparsed.uses_durable_reservations(), decoded.uses_durable_reservations());
-        }
+    if let Ok(decoded) = ecstore_bucket::quota::BucketQuota::unmarshal(data)
+        && let Ok(encoded) = decoded.marshal_msg()
+    {
+        let reparsed = ecstore_bucket::quota::BucketQuota::unmarshal(&encoded).expect("marshaled BucketQuota must unmarshal");
+        assert_eq!(reparsed.quota, decoded.quota);
+        assert_eq!(reparsed.reservation_protocol, decoded.reservation_protocol);
+        assert_eq!(reparsed.uses_durable_reservations(), decoded.uses_durable_reservations());
     }
 
     let mut u = Unstructured::new(data);

@@ -3523,6 +3523,89 @@ async fn recoverable_upload_chunks_skips_drain_when_never_polled() {
     ));
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn put_extract_rejects_bucket_key_header_without_kms_algorithm() {
+    use crate::app::storage_api::test::ReqInfo;
+    use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, MakeBucketOptions};
+    use http::Method;
+
+    let (store, context) = real_store_test_context().await;
+    let bucket = format!("put-extract-bucket-key-{}", Uuid::new_v4());
+    store
+        .make_bucket(&bucket, &MakeBucketOptions::default())
+        .await
+        .expect("create extract bucket");
+    let usecase = DefaultObjectUsecase::with_context(Some(context));
+    let ssec_key = base64_simd::STANDARD.encode_to_string([0x22_u8; 32]);
+    let ssec_md5 = base64_simd::STANDARD.encode_to_string(Md5::digest([0x22_u8; 32]));
+    let cases: &[(&str, Vec<(&str, &str)>)] = &[
+        ("missing-algorithm", vec![("x-amz-server-side-encryption-bucket-key-enabled", "true")]),
+        (
+            "sse-s3",
+            vec![
+                ("x-amz-server-side-encryption", "AES256"),
+                ("x-amz-server-side-encryption-bucket-key-enabled", "true"),
+            ],
+        ),
+        (
+            "sse-c",
+            vec![
+                ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+                ("x-amz-server-side-encryption-customer-key", ssec_key.as_str()),
+                ("x-amz-server-side-encryption-customer-key-md5", ssec_md5.as_str()),
+                ("x-amz-server-side-encryption-bucket-key-enabled", "true"),
+            ],
+        ),
+    ];
+
+    for (label, extra_headers) in cases {
+        let member = format!("blocked-{label}.txt");
+        let mut builder = Builder::new(Vec::new());
+        let mut header = Header::new_gnu();
+        header.set_size(4);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, &member, &b"data"[..])
+            .await
+            .expect("append archive member");
+        let archive = builder.into_inner().await.expect("finish archive");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(AMZ_SNOWBALL_EXTRACT, HeaderValue::from_static("true"));
+        for (name, value) in extra_headers {
+            headers.insert(
+                http::HeaderName::from_bytes(name.as_bytes()).expect("header name"),
+                HeaderValue::from_str(value).expect("header value"),
+            );
+        }
+        let mut extensions = http::Extensions::new();
+        extensions.insert(ReqInfo::default());
+        let envelope = RequestEnvelope::from_parts(
+            crate::app::RequestHead {
+                method: Method::PUT,
+                uri: http::Uri::from_static("/"),
+                headers,
+                credentials: None,
+                region: None,
+                service: None,
+            },
+            extensions,
+        );
+        let input = archive_input(&bucket, "archive.tar", archive);
+        let error = Box::pin(usecase.execute_put_object_extract_inner(envelope, input))
+            .await
+            .expect_err("extract upload must reject an unbound bucket-key header");
+        assert_eq!(error.code(), &S3ErrorCode::InvalidArgument, "{label}");
+        let missing = store
+            .get_object_info(&bucket, &member, &ObjectOptions::default())
+            .await
+            .expect_err("rejected extract member must not be stored");
+        assert!(is_err_object_not_found(&missing), "{label}: {missing}");
+    }
+}
+
 #[test]
 fn resolve_extract_authoritative_size_prefers_decoded_length_for_aws_chunked() {
     let mut headers = HeaderMap::new();

@@ -18,7 +18,7 @@ use rustfs_lifecycle::parse_lifecycle_date;
 use rustfs_policy::policy::BucketPolicy;
 use rustfs_s3_types::s3_error;
 
-pub const SITE_REPLICATION_PEER_BUCKET_OPS_PATH: &str = "/rustfs/admin/v3/site-replication/peer/bucket-ops";
+pub const SITE_REPLICATION_PEER_BUCKET_OPS_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/bucketOperations";
 
 pub const SITE_REPLICATION_BUCKET_OP_MAKE_WITH_VERSIONING: &str = "make-with-versioning";
 
@@ -43,7 +43,7 @@ pub struct SiteReplicationBootstrapPlan {
 
 pub fn bootstrap_bucket_op_path(bucket: &str, operation: &str) -> String {
     format!(
-        "/rustfs/admin/v3/site-replication/peer/bucket-ops?{}",
+        "/rustfs/admin/peer/v5/siteReplication/bucketOperations?{}",
         form_urlencoded::Serializer::new(String::new())
             .append_pair("bucket", bucket)
             .append_pair("operation", operation)
@@ -556,24 +556,34 @@ pub fn site_replication_bucket_retry_plan<'a>(
     replicate_ilm_expiry: bool,
 ) -> BoxFuture<'a, S3Result<SiteReplicationBootstrapPlan>> {
     Box::pin(async move {
-        let Some(bucket_info) = host.get_bucket_info(bucket).await? else {
+        let Some(bucket_info) = site_replication_bucket_info(host, bucket).await? else {
             return Ok(SiteReplicationBootstrapPlan::default());
         };
-        let lock_enabled = bucket_info.object_locking;
-        let metadata = host.get_bucket_metadata(bucket).await?;
-        let mut bucket_info = SRBucketInfo {
-            bucket: bucket.to_string(),
-            created_at: bucket_info.created,
-            location: host.current_region().unwrap_or_default(),
-            api_version: Some(SITE_REPL_API_VERSION.to_string()),
-            ..Default::default()
-        };
-        populate_sr_bucket_info_from_metadata(host, &mut bucket_info, &metadata).await;
-        if lock_enabled && bucket_info.object_lock_config.is_none() {
-            bucket_info.object_lock_config = Some(String::new());
-        }
         site_replication_bucket_retry_plan_from_info(&bucket_info, replicate_ilm_expiry)
     })
+}
+
+pub(crate) async fn site_replication_bucket_info(
+    host: &'static dyn SiteReplicationHost,
+    bucket: &str,
+) -> S3Result<Option<SRBucketInfo>> {
+    let Some(bucket_info) = host.get_bucket_info(bucket).await? else {
+        return Ok(None);
+    };
+    let lock_enabled = bucket_info.object_locking;
+    let metadata = host.get_bucket_metadata(bucket).await?;
+    let mut bucket_info = SRBucketInfo {
+        bucket: bucket.to_string(),
+        created_at: bucket_info.created,
+        location: host.current_region().unwrap_or_default(),
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+        ..Default::default()
+    };
+    populate_sr_bucket_info_from_metadata(host, &mut bucket_info, &metadata).await;
+    if lock_enabled && bucket_info.object_lock_config.is_none() {
+        bucket_info.object_lock_config = Some(String::new());
+    }
+    Ok(Some(bucket_info))
 }
 
 pub fn site_replication_make_bucket_hook<'a>(
@@ -682,7 +692,7 @@ fn site_replication_delete_bucket_path(bucket: &str, force_delete: bool) -> Stri
         "delete-bucket"
     };
     format!(
-        "/rustfs/admin/v3/site-replication/peer/bucket-ops?{}",
+        "/rustfs/admin/peer/v5/siteReplication/bucketOperations?{}",
         form_urlencoded::Serializer::new(String::new())
             .append_pair("bucket", bucket)
             .append_pair("operation", operation)
@@ -974,7 +984,7 @@ pub fn site_replication_bucket_meta_hook(
         broadcast_site_replication_json_with_runtime(
             host,
             &runtime,
-            "/rustfs/admin/v3/site-replication/peer/bucket-meta",
+            "/rustfs/admin/peer/v5/siteReplication/bucketMetadata",
             &encode_bucket_meta_wire_item(item),
         )
         .await
@@ -1125,26 +1135,30 @@ fn populate_sr_bucket_info_from_metadata<'a>(
     })
 }
 
+/// Site identity and peer state without loading bucket or IAM inventories.
+pub fn build_sr_peer_state_info(state: &SiteReplicationState, local_peer: &PeerInfo) -> SRInfo {
+    SRInfo {
+        enabled: state.enabled(),
+        name: local_peer.name.clone(),
+        deployment_id: local_peer.deployment_id.clone(),
+        state: SRStateInfo {
+            name: local_peer.name.clone(),
+            peers: state.peers.clone(),
+            updated_at: state.updated_at,
+            api_version: Some(SITE_REPL_API_VERSION.to_string()),
+        },
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+        ..Default::default()
+    }
+}
+
 pub fn build_sr_info<'a>(
     host: &'static dyn SiteReplicationHost,
     state: &'a SiteReplicationState,
     local_peer: &'a PeerInfo,
 ) -> BoxFuture<'a, S3Result<SRInfo>> {
     Box::pin(async move {
-        let mut info = SRInfo {
-            enabled: state.enabled(),
-            name: local_peer.name.clone(),
-            deployment_id: local_peer.deployment_id.clone(),
-            state: SRStateInfo {
-                name: local_peer.name.clone(),
-                peers: state.peers.clone(),
-                updated_at: state.updated_at,
-                api_version: Some(SITE_REPL_API_VERSION.to_string()),
-            },
-            api_version: Some(SITE_REPL_API_VERSION.to_string()),
-            ..Default::default()
-        };
-
+        let mut info = build_sr_peer_state_info(state, local_peer);
         let buckets = host.list_buckets().await?;
         for bucket in buckets {
             let metadata = host.get_bucket_metadata(&bucket.name).await.ok();

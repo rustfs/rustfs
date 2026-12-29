@@ -1,0 +1,19 @@
+{
+  "activeTasks": "0",
+  "bitrotStartCycle": "4",
+  "bitrotStartTime": "2026-01-15T12:00:00Z",
+  "coverage": {
+    "expected": "4",
+    "reasons": [],
+    "responded": "4",
+    "unknown": "0"
+  },
+  "currentScanMode": "NORMAL",
+  "healedItems": "42",
+  "name": "backgroundHeal",
+  "partial": false,
+  "queueLength": "0",
+  "readRepairCount": "0",
+  "retryingTasks": "0",
+  "state": "IDLE"
+}

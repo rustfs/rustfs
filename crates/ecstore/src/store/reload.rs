@@ -38,7 +38,7 @@ use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::sleep;
@@ -1294,6 +1294,11 @@ impl ECStore {
     /// Returns true if `other` belongs to the exact same `InstanceContext` as `self`.
     pub fn same_instance_ctx(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.ctx, &other.ctx)
+    }
+
+    /// Identify the runtime across topology reloads without keeping it alive.
+    pub fn weak_instance_ctx(&self) -> Weak<InstanceContext> {
+        Arc::downgrade(&self.ctx)
     }
 
     /// Return a generation-aware handle that resolves this instance's live [`ECStore`]

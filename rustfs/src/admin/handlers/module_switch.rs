@@ -12,15 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod update_v5;
+
+pub struct UpdateModuleSwitchesV5Handler;
+
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{AppContext, app_context_from_envelope, default_admin_usecase};
 use crate::admin::service::config::{
     preflight_dynamic_config_reload_for_context, signal_dynamic_config_reload_checked_for_context,
 };
+use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::{
-    auth::authorize_admin_envelope,
+    auth::{
+        AdminResourceScope, authenticate_envelope_credentials_with_context, authorize_admin_envelope,
+        authorize_authenticated_admin_envelope_with_context_and_scope,
+    },
     handlers::supervise_admin_mutation,
     router::{AdminOperation, S3Router},
+    utils::owned_json_response,
 };
 use crate::server::{
     ADMIN_PREFIX, MODULE_SWITCHES_SIGNAL_SUBSYSTEM, ModuleSwitchSnapshot, ModuleSwitchSource, PersistedModuleSwitches,
@@ -36,8 +45,9 @@ use hyper::Method;
 use matchit::Params;
 use rustfs_config::MAX_ADMIN_REQUEST_BODY_SIZE;
 use rustfs_policy::policy::action::{Action, AdminAction};
-use rustfs_s3_types::{Body, S3Result, s3_error};
+use rustfs_s3_types::{Body, S3ErrorCode, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub fn register_module_switch_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
@@ -166,26 +176,8 @@ fn apply_module_switch_update(context: Arc<AppContext>, switches: PersistedModul
                 s3_error!(InternalError, "failed to save module switches")
             })?;
 
-            let mut failures = Vec::new();
-            let mut notify_converged = true;
-            if let Err(err) = notify_transition.wait().await {
-                tracing::warn!(error = %err, "Local notification runtime failed to apply module switch update");
-                notify_converged = false;
-                failures.push("local notify");
-            }
-            if !switches.notify_enabled
-                && let Err(err) = notification_system.reload_persisted_config_from_store(store).await
-            {
-                tracing::warn!(error = %err, "Local notification config cache failed to reload after module disable");
-                notify_converged = false;
-                failures.push("local notify config cache");
-            }
-            if notify_converged && notification_system.runtime_lifecycle_is_converged() {
-                mark_event_notifier_reconciled();
-            } else if notify_converged {
-                failures.push("local notify convergence");
-            }
-
+            let failures =
+                finish_notification_update(store, &notification_system, notify_transition, switches.notify_enabled).await;
             Ok::<_, rustfs_s3_types::S3Error>(failures)
         })
         .await?;
@@ -211,6 +203,188 @@ fn apply_module_switch_update(context: Arc<AppContext>, switches: PersistedModul
             ))
         }
     })
+}
+
+async fn finish_notification_update(
+    store: Arc<ECStore>,
+    notification_system: &rustfs_notify::NotificationSystem,
+    notify_transition: rustfs_notify::NotificationLifecycleTransition,
+    notify_enabled: bool,
+) -> Vec<&'static str> {
+    let mut failures = Vec::new();
+    let mut notify_converged = true;
+    if let Err(err) = notify_transition.wait().await {
+        tracing::warn!(error = %err, "Local notification runtime failed to apply module switch update");
+        notify_converged = false;
+        failures.push("local notify");
+    }
+    if !notify_enabled && let Err(err) = notification_system.reload_persisted_config_from_store(store).await {
+        tracing::warn!(error = %err, "Local notification config cache failed to reload after module disable");
+        notify_converged = false;
+        failures.push("local notify config cache");
+    }
+    if notify_converged && notification_system.runtime_lifecycle_is_converged() {
+        mark_event_notifier_reconciled();
+    } else if notify_converged {
+        failures.push("local notify convergence");
+    }
+
+    failures
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModuleSwitch {
+    module: &'static str,
+    enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    persisted_enabled: Option<bool>,
+    source: &'static str,
+    can_update: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+impl ModuleSwitch {
+    fn observe(
+        module: &'static str,
+        enabled: bool,
+        persisted_enabled: Option<bool>,
+        env_key: &str,
+        default_enabled: bool,
+        may_update: bool,
+    ) -> Self {
+        // Neither the desired state nor an environment override proves that a
+        // reload has reached this node. Never replace the published value.
+        let (source, blocked) = match std::env::var(env_key) {
+            Ok(value) => match rustfs_utils::parse_bool_str(&value) {
+                Some(expected) if expected == enabled => ("ENV", Some("ENVIRONMENT_OVERRIDE")),
+                Some(_) => ("UNKNOWN", Some("RUNTIME_MISMATCH")),
+                None => ("UNKNOWN", Some("INVALID_ENVIRONMENT")),
+            },
+            Err(std::env::VarError::NotUnicode(_)) => ("UNKNOWN", Some("INVALID_ENVIRONMENT")),
+            Err(std::env::VarError::NotPresent) => {
+                if persisted_enabled.unwrap_or(default_enabled) != enabled {
+                    ("UNKNOWN", Some("RUNTIME_MISMATCH"))
+                } else if persisted_enabled.is_some() {
+                    ("CONSOLE", None)
+                } else {
+                    ("DEFAULT", None)
+                }
+            }
+        };
+        let reason = blocked.or((!may_update).then_some("PERMISSION_DENIED"));
+        Self {
+            module,
+            enabled,
+            persisted_enabled,
+            source,
+            can_update: reason.is_none(),
+            reason,
+        }
+    }
+}
+
+fn observed_switches(
+    notify_enabled: bool,
+    audit_enabled: bool,
+    persisted: Option<PersistedModuleSwitches>,
+    may_update: bool,
+) -> [ModuleSwitch; 2] {
+    [
+        ModuleSwitch::observe(
+            "NOTIFY",
+            notify_enabled,
+            persisted.map(|config| config.notify_enabled),
+            rustfs_config::ENV_NOTIFY_ENABLE,
+            rustfs_config::DEFAULT_NOTIFY_ENABLE,
+            may_update,
+        ),
+        ModuleSwitch::observe(
+            "AUDIT",
+            audit_enabled,
+            persisted.map(|config| config.audit_enabled),
+            rustfs_config::ENV_AUDIT_ENABLE,
+            rustfs_config::DEFAULT_AUDIT_ENABLE,
+            may_update,
+        ),
+    ]
+}
+
+/// Enforce the original action independently from any extra response fields.
+async fn authorize_switches(req: &AdminRequest, required: AdminAction, optional: AdminAction) -> S3Result<([u8; 32], bool)> {
+    let credentials = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
+    let (caller, owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
+    let authorize = |action| {
+        authorize_authenticated_admin_envelope_with_context_and_scope(
+            req.envelope(),
+            &caller,
+            owner,
+            vec![Action::AdminAction(action)],
+            AdminResourceScope::bucket_object("", ""),
+        )
+    };
+    authorize(required).await?;
+    let extra = match authorize(optional).await {
+        Ok(()) => true,
+        Err(error) if error.code() == &S3ErrorCode::AccessDenied => false,
+        Err(error) => return Err(error),
+    };
+    Ok((super::operation_claims_v5::credential_digest(&caller), extra))
+}
+
+pub struct GetModuleSwitchesV5Handler;
+
+pub(super) fn module_switch_etag(store_id: uuid::Uuid, generation: Option<uuid::Uuid>) -> String {
+    let mut revision = Sha256::new();
+    revision.update(b"moduleSwitches");
+    revision.update(store_id.as_bytes());
+    if let Some(generation) = generation {
+        revision.update(generation.as_bytes());
+    } else {
+        // A conditional first write also requires the object to remain absent.
+        revision.update(b"unconfigured");
+    }
+    format!(r#""{}""#, faster_hex::hex_string(&revision.finalize()))
+}
+
+#[async_trait::async_trait]
+impl Operation for GetModuleSwitchesV5Handler {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.uri().query().is_some_and(|query| !query.is_empty()) {
+            return Err(s3_error!(InvalidArgument, "moduleSwitches takes no query parameters"));
+        }
+        let slot = req.envelope().server_context().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let context = slot.installed_app_context().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let (_, may_update) =
+            authorize_switches(&req, AdminAction::ServerInfoAdminAction, AdminAction::ConfigUpdateAdminAction).await?;
+        let same_context = || {
+            slot.installed_app_context()
+                .is_some_and(|current| Arc::ptr_eq(&current, &context))
+        };
+        let store = context.object_store();
+        if store.id.is_nil() || !same_context() {
+            return Err(s3_error!(ServiceUnavailable));
+        }
+        let store_id = store.id;
+        let state = PersistedModuleSwitches::observe_from(store)
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable))?;
+        if !same_context() {
+            return Err(s3_error!(ServiceUnavailable));
+        }
+        let etag = module_switch_etag(store_id, state.persisted.map(|(_, generation)| generation));
+        let switches = observed_switches(
+            state.notify_enabled,
+            state.audit_enabled,
+            state.persisted.map(|(config, _)| config),
+            may_update,
+        );
+        owned_json_response(
+            StatusCode::OK,
+            &serde_json::json!({"name": "moduleSwitches", "switches": switches, "etag": etag}),
+        )
+    }
 }
 
 pub struct GetModuleSwitchesHandler {}

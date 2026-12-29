@@ -1,0 +1,166 @@
+// Copyright 2026 RustFS Team
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
+    init_bucket_metadata_sys,
+    test_support::{isolated_store_over_temp_disks, open_store_over_temp_disks},
+};
+use proptest::prelude::*;
+use rustfs_madmin::ResyncBucketStatus;
+use serde_json::json;
+
+fn fixture() -> SRResyncOpStatus {
+    let mut status = SRResyncOpStatus {
+        op_type: SITE_REPL_RESYNC_START.to_owned(),
+        resync_id: Uuid::new_v4().to_string(),
+        generation: 17,
+        buckets: vec![ResyncBucketStatus {
+            bucket: "first-bucket".to_owned(),
+            target_arn: "private-target".to_owned(),
+            status: "running".to_owned(),
+            generation: 17,
+            err_detail: "private-error".to_owned(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    summarize_site_resync_status(&mut status, OffsetDateTime::UNIX_EPOCH);
+    status
+}
+
+#[test]
+fn exact_site_and_bucket_selection_is_unambiguous_and_canonical() {
+    let parse = |value| serde_json::from_value::<Create>(value).unwrap().command();
+    let full = parse(json!({"site":"replicationSites/west","buckets":["buckets/two","one"]})).unwrap();
+    let short = parse(json!({"site":"west","buckets":["one","two"]})).unwrap();
+    assert_eq!(digest(&full).unwrap(), digest(&short).unwrap());
+    assert_ne!(digest(&full).unwrap(), digest(&parse(json!({"site":"west"})).unwrap()).unwrap());
+    for value in [
+        json!({"site":"replicationSites/../west"}),
+        json!({"site":"replicationSites/"}),
+        json!({"site":"west","buckets":[]}),
+        json!({"site":"west","buckets":["one","buckets/one"]}),
+        json!({"site":"west","buckets":["one","bad/segment"]}),
+    ] {
+        assert!(parse(value).is_err());
+    }
+    assert!(serde_json::from_str::<Create>(r#"{"site":"west","buckets":null}"#).is_err());
+    assert!(serde_json::from_str::<Create>(r#"{"site":"west","site":"east"}"#).is_err());
+    assert!(serde_json::from_str::<Cancel>(r#"{"etag":"value","requestId":null}"#).is_err());
+    assert!(serde_json::from_str::<Cancel>(r#"{"etag":"value","site":"east"}"#).is_err());
+    assert!(parse_query::<CreateQuery>(Some("requestId=one&requestId=two")).is_err());
+    assert!(parse_query::<CreateQuery>(Some("bucket=one")).is_err());
+}
+
+#[test]
+fn cancellation_checks_the_read_revision_before_mutating_and_never_targets_a_replacement() {
+    let mut original = fixture();
+    let deployment = Uuid::new_v4();
+    let (_, response, _) = first_page(deployment, "west", &mut original).unwrap();
+    let tag = response["etag"].as_str().unwrap();
+    assert!(!response.to_string().contains("private-"));
+    for kind in 0..5 {
+        let mut changed = original.clone();
+        match kind {
+            0 => changed.generation += 1,
+            1 => changed.resync_id = Uuid::new_v4().to_string(),
+            2 => changed.buckets[0].target_arn.push('2'),
+            3 => changed.state = "completed".to_owned(),
+            _ => changed.buckets[0].bucket = "second-bucket".to_owned(),
+        }
+        let before = digest(&changed).unwrap();
+        let error = prepare_cancel(deployment, "west", &mut changed, tag).unwrap_err();
+        assert_eq!(error.code().as_str(), "EtagMismatch");
+        assert_eq!(digest(&changed).unwrap(), before);
+    }
+    assert!(prepare_cancel(deployment, "east", &mut original, tag).is_err());
+    assert!(prepare_cancel(Uuid::new_v4(), "west", &mut original, tag).is_err());
+    original.buckets[0].replicated_bytes += 1;
+    prepare_cancel(deployment, "west", &mut original, tag).unwrap();
+    assert_eq!(original.op_type, SITE_REPL_RESYNC_CANCEL);
+    assert_eq!(original.state, "canceling");
+    assert!(prepare_cancel(deployment, "west", &mut original, tag).is_err());
+    original.buckets[0].status = "completed".into();
+    original.state = "completed".into();
+    let (_, done, _) = first_page(deployment, "west", &mut original).unwrap();
+    assert!(prepare_cancel(deployment, "west", &mut original, done["etag"].as_str().unwrap()).is_err());
+}
+
+#[test]
+fn publication_is_bound_to_the_selected_peer_and_previous_run() {
+    let mut state = SiteReplicationState::default();
+    for id in ["local", "remote"] {
+        state.peers.insert(
+            id.into(),
+            PeerInfo {
+                deployment_id: id.into(),
+                ..Default::default()
+            },
+        );
+    }
+    assert!(snapshot(&state, "local", "local").is_err());
+    assert!(snapshot(&state, "local", "other").is_err());
+    let initial = snapshot(&state, "local", "remote").unwrap();
+    state.resync_status.insert("remote".to_owned(), fixture());
+    let active = snapshot(&state, "local", "remote").unwrap();
+    assert_ne!(active, initial);
+    state.resync_status.get_mut("remote").unwrap().generation += 1;
+    assert_ne!(snapshot(&state, "local", "remote").unwrap(), active);
+    state.peers.get_mut("remote").unwrap().deployment_id = "different".to_owned();
+    assert!(snapshot(&state, "local", "remote").is_err());
+}
+
+#[tokio::test]
+async fn request_admission_survives_reopen_and_never_overwrites_another_claim() {
+    let (dirs, store) = isolated_store_over_temp_disks().await;
+    init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+    let plan = Plan {
+        peer: "west".into(),
+        previous: [0; 32],
+        status: fixture(),
+    };
+    let id = Some(Uuid::new_v4());
+    let command = Command::Create {
+        peer: "west".into(),
+        buckets: None,
+    };
+    let key = Key::new(store.id, [1; 32], id, &command);
+    let a = Record::new(key, digest(&command).unwrap(), &plan).unwrap();
+    let b = Record::new(key, [3; 32], &plan).unwrap();
+    let (first, second) = tokio::join!(a.admit(&store), b.admit(&store));
+    assert_ne!(first.is_ok(), second.is_ok());
+    let winner = if first.is_ok() { a } else { b };
+    let reopened = open_store_over_temp_disks(&dirs).await;
+    init_bucket_metadata_sys(reopened.clone(), Vec::new()).await;
+    assert!(key.read(&reopened).await.unwrap() == Some(winner));
+    assert!(
+        Key::new(reopened.id, [2; 32], id, &command)
+            .read(&reopened)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let cancel = Command::Cancel {
+        run: plan.status.resync_id,
+        etag: "tag".to_owned(),
+    };
+    assert!(
+        Key::new(reopened.id, [1; 32], id, &cancel)
+            .read(&reopened)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+proptest! {
+    #[test]
+    fn selected_buckets_have_a_unique_stable_identity(raw in ".{0,82}") {
+        if let Ok(Command::Create{buckets:Some(names),..})=(Create{site:"west".into(),buckets:Some(vec![raw])}).command() {
+            prop_assert_eq!(names.len(),1);
+            prop_assert!(check_valid_bucket_name_strict(&names[0]).is_ok());
+            prop_assert!(!names[0].contains('/'));
+        }
+    }
+}

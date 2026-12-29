@@ -1,29 +1,17 @@
 --- a/s3tests/functional/test_s3.py
 +++ b/s3tests/functional/test_s3.py
-@@ -2219,7 +2219,7 @@
-     "conditions": [\
-     {"bUcKeT": bucket_name},\
--    ["StArTs-WiTh", "$KeY", "foo"],\
-+    ["starts-with", "$KeY", "foo"],\
-     {"AcL": "private"},\
--    ["StArTs-WiTh", "$CoNtEnT-TyPe", "text/plain"],\
-+    ["starts-with", "$CoNtEnT-TyPe", "text/plain"],\
-     ["content-length-range", 0, 1024]\
-     ]\
 @@ -2483,5 +2483,6 @@
 
      r = requests.post(url, files=payload, verify=get_config_ssl_verify())
--    assert r.status_code == 400
-+    assert r.status_code == 403
-+    assert ET.fromstring(r.content).findtext('{*}Code') == 'AccessDenied'
+     assert r.status_code == 400
++    assert ET.fromstring(r.content).findtext('{*}Code') == 'InvalidArgument'
 
  def test_post_object_missing_policy_condition():
 @@ -3519,5 +3520,6 @@
 
      res = requests.get(url, verify=get_config_ssl_verify()).__dict__
--    assert res['status_code'] == 403
-+    assert res['status_code'] == 400
-+    assert ET.fromstring(res['_content']).findtext('{*}Code') == 'AuthorizationQueryParametersError'
+     assert res['status_code'] == 403
++    assert ET.fromstring(res['_content']).findtext('{*}Code') == 'AccessDenied'
 
  def test_object_raw_get_x_amz_expires_out_max_range():
 @@ -7453,8 +7455,13 @@
@@ -64,7 +52,7 @@
 @@ -15010,4 +15022,9 @@
      status, error_code = _get_status_and_error_code(e.response)
      assert status == 400
-+    assert error_code == 'InvalidDigest'
++    assert error_code == 'BadDigest'
 +
 +    e = assert_raises(ClientError, client.put_object, Bucket=bucket, Key=key, Body=FakeWriteFile(size, 'A'), ChecksumAlgorithm='SHA256', ChecksumSHA256=base64.b64encode(bytes(32)).decode('ascii'))
 +    status, error_code = _get_status_and_error_code(e.response)
@@ -74,7 +62,7 @@
 @@ -15032,4 +15049,9 @@
      status, error_code = _get_status_and_error_code(e.response)
      assert status == 400
-+    assert error_code == 'InvalidDigest'
++    assert error_code == 'BadDigest'
 +
 +    e = assert_raises(ClientError, client.put_object, Bucket=bucket, Key=key, Body=FakeWriteFile(size, 'A'), ChecksumAlgorithm='CRC64NVME', ChecksumCRC64NVME=base64.b64encode(bytes(8)).decode('ascii'))
 +    status, error_code = _get_status_and_error_code(e.response)
@@ -87,7 +75,7 @@
 +        {'ETag': response['ETag'].strip('"'), 'ChecksumSHA256': response['ChecksumSHA256'], 'PartNumber': 1}]})
 +    status, error_code = _get_status_and_error_code(e.response)
 +    assert status == 400
-+    assert error_code == 'InvalidDigest'
++    assert error_code == 'BadDigest'
 +
 +    e = assert_raises(ClientError, client.complete_multipart_upload, Bucket=bucket, Key=key, UploadId=upload_id, ChecksumSHA256=base64.b64encode(bytes(32)).decode('ascii'), MultipartUpload={'Parts': [
          {'ETag': response['ETag'].strip('"'), 'ChecksumSHA256': response['ChecksumSHA256'], 'PartNumber': 1}]})

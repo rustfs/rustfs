@@ -25,7 +25,8 @@ use std::net::SocketAddr;
 pub struct AdminRequest {
     envelope: RequestEnvelope,
     body: Body,
-    console_enabled: bool,
+    management_listener: bool,
+    pub(super) disabled_v5_methods: Option<std::sync::Arc<[String]>>,
 }
 
 impl AdminRequest {
@@ -33,26 +34,27 @@ impl AdminRequest {
         Self {
             envelope,
             body,
-            console_enabled: false,
+            management_listener: false,
+            disabled_v5_methods: None,
         }
     }
 
-    pub(crate) fn with_console_enabled(mut self, console_enabled: bool) -> Self {
-        self.console_enabled = console_enabled;
+    pub(crate) fn with_management_listener(mut self, management_listener: bool) -> Self {
+        self.management_listener = management_listener;
         self
     }
 
-    /// Whether the admin route was dispatched by the Console listener.
-    pub(crate) fn console_enabled(&self) -> bool {
-        self.console_enabled
+    /// The listener role is independent of whether static assets are served.
+    pub(crate) fn management_listener(&self) -> bool {
+        self.management_listener
     }
 
     /// The console API prefix browser-facing URLs for this request must carry.
     ///
-    /// The Console listener serves the admin routes behind the configured prefix; the S3
+    /// The management listener serves admin routes behind the configured prefix. The S3
     /// listener serves them unprefixed.
     pub(crate) fn console_api_prefix(&self) -> &'static str {
-        if self.console_enabled() {
+        if self.management_listener() {
             crate::server::console_api_prefix().unwrap_or("")
         } else {
             ""
@@ -134,6 +136,10 @@ impl AdminRequest {
     /// second call yields an empty body.
     pub(crate) fn take_body(&mut self) -> Body {
         std::mem::take(&mut self.body)
+    }
+
+    pub(crate) fn body_is_known_empty(&self) -> bool {
+        http_body::Body::size_hint(&self.body).exact() == Some(0)
     }
 
     #[cfg_attr(
@@ -324,7 +330,7 @@ pub(crate) mod test_support {
                 service: self.service,
             };
             AdminRequest::new(RequestEnvelope::from_parts(head, self.extensions), self.body)
-                .with_console_enabled(self.console_enabled)
+                .with_management_listener(self.console_enabled)
         }
     }
 }

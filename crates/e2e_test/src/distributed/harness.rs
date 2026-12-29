@@ -83,12 +83,23 @@ pub(crate) struct DistCluster {
 
 impl DistCluster {
     pub async fn start(layout: DistLayout) -> TestResult<Self> {
+        if matches!(layout, DistLayout::SingleNodeFourDrive) {
+            return Self::start_with_management(layout, &[]).await;
+        }
         Self::start_with_env(layout, &[]).await
     }
 
     pub async fn start_with_env(layout: DistLayout, extra_env: &[(&str, &str)]) -> TestResult<Self> {
         let mut dist = Self::new_stopped_with_env(layout, extra_env).await?;
         dist.cluster.start().await?;
+        Ok(dist)
+    }
+
+    pub async fn start_with_management(layout: DistLayout, extra_env: &[(&str, &str)]) -> TestResult<Self> {
+        let mut dist = Self::new_stopped_with_env(layout, extra_env).await?;
+        dist.cluster.enable_management_listeners().await?;
+        dist.cluster.start().await?;
+        wait_for_ready(&dist.cluster).await?;
         Ok(dist)
     }
 
@@ -242,8 +253,8 @@ impl DistCluster {
         let mut extra: Vec<(&str, &str)> = replication_fast_env();
         extra.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
         extra.extend_from_slice(FAST_DATA_USAGE_SCANNER_ENV);
-        let source = Self::start_with_env(DistLayout::FourNodeFourDisk, &extra).await?;
-        let target = Self::start_with_env(DistLayout::FourNodeFourDisk, &extra).await?;
+        let source = Self::start_with_management(DistLayout::FourNodeFourDisk, &extra).await?;
+        let target = Self::start_with_management(DistLayout::FourNodeFourDisk, &extra).await?;
         Ok((source, target))
     }
 
@@ -541,7 +552,7 @@ pub(crate) async fn cluster_admin(
     body: Option<String>,
 ) -> TestResult<(StatusCode, String)> {
     admin_request(
-        &cluster.nodes[0].url,
+        &cluster.nodes[0].admin_url(),
         method,
         path_and_query,
         body,
@@ -567,22 +578,28 @@ pub(crate) async fn cluster_admin_ok(
 pub(crate) async fn wait_for_ready(cluster: &RustFSTestClusterEnvironment) -> TestResult {
     let client = local_http_client();
     for node in &cluster.nodes {
-        let url = format!("{}/health/ready", node.url);
-        wait_until(
-            Duration::from_secs(30),
-            || {
-                let client = client.clone();
-                let url = url.clone();
-                async move {
-                    match client.get(&url).send().await {
-                        Ok(response) if response.status().is_success() => Ok(true),
-                        _ => Ok(false),
-                    }
-                }
-            },
-            &format!("node {} ready", node.address),
-        )
-        .await?;
+        let management = node.admin_url();
+        let mut endpoints = vec![node.url.as_str()];
+        if management != node.url {
+            endpoints.push(&management);
+        }
+        for endpoint in endpoints {
+            for probe in ["/health", "/health/ready"] {
+                let url = format!("{endpoint}{probe}");
+                wait_until(
+                    Duration::from_secs(30),
+                    || async {
+                        Ok(client
+                            .get(&url)
+                            .send()
+                            .await
+                            .is_ok_and(|response| response.status() == StatusCode::OK))
+                    },
+                    &url,
+                )
+                .await?;
+            }
+        }
     }
     Ok(())
 }
@@ -605,7 +622,7 @@ pub(crate) async fn set_remote_target(
     });
     let url = format!(
         "{}/rustfs/admin/v3/set-remote-target?bucket={}",
-        source.nodes[0].url,
+        source.nodes[0].admin_url(),
         urlencoding::encode(source_bucket)
     );
     let response = signed_request(
@@ -706,12 +723,10 @@ pub(crate) async fn quota_stats_on_every_node(
     bucket: &str,
 ) -> TestResult<Vec<(StatusCode, String)>> {
     let path = format!("/rustfs/admin/v3/quota-stats/{bucket}");
-    try_join_all(
-        cluster
-            .nodes
-            .iter()
-            .map(|node| admin_request(&node.url, Method::GET, &path, None, &cluster.access_key, &cluster.secret_key)),
-    )
+    try_join_all(cluster.nodes.iter().map(|node| {
+        let path = path.as_str();
+        async move { admin_request(&node.admin_url(), Method::GET, path, None, &cluster.access_key, &cluster.secret_key).await }
+    }))
     .await
 }
 
@@ -1423,7 +1438,13 @@ async fn append_single_node_pool_extends_ellipses_volumes() {
         .expect("two-pool seed topology");
     assert_eq!(env.rustfs_volumes_arg().split(' ').count(), 2);
 
+    env.enable_management_listeners().await.expect("enable separate listeners");
+    let original = env.nodes.iter().map(|node| node.admin_url()).collect::<Vec<_>>();
     let added = env.append_single_node_pool().await.expect("append third pool");
+    let management = env.nodes.iter().map(|node| node.admin_url()).collect::<Vec<_>>();
+    assert_eq!(&management[..2], original);
+    assert!(!original.contains(&management[added]));
+    assert!(env.nodes.iter().all(|node| !management.contains(&node.url)));
     assert_eq!(added, 2);
     assert_eq!(env.nodes.len(), 3);
     assert_eq!(env.nodes[2].pool_idx, 2);
@@ -1439,11 +1460,14 @@ async fn remove_single_node_pools_drops_retired_pools_and_renumbers() {
         RustFSTestClusterEnvironment::with_topology(ClusterTopology::per_node_pools(2, vec![vec![0], vec![1], vec![2], vec![3]]))
             .await
             .expect("four-pool topology");
+    env.enable_management_listeners().await.expect("enable separate listeners");
     let kept: Vec<String> = env.nodes[2..].iter().map(|node| node.address.clone()).collect();
+    let management = env.nodes[2..].iter().map(|node| node.admin_url()).collect::<Vec<_>>();
 
     env.remove_single_node_pools(&[0, 1]).expect("remove two retired pools");
     assert_eq!(env.nodes.len(), 2);
     assert_eq!(env.nodes.iter().map(|node| node.address.clone()).collect::<Vec<_>>(), kept);
+    assert_eq!(env.nodes.iter().map(|node| node.admin_url()).collect::<Vec<_>>(), management);
     assert_eq!(env.nodes.iter().map(|node| node.pool_idx).collect::<Vec<_>>(), vec![0, 1]);
     let volumes = env.rustfs_volumes_arg();
     assert_eq!(volumes.split(' ').count(), 2, "expected two pool arguments, got: {volumes}");

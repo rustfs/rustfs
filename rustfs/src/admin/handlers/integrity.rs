@@ -8,6 +8,7 @@ use crate::admin::auth::{
     AdminResourceScope, authenticate_envelope_credentials, authorize_admin_envelope, authorize_admin_envelope_with_scope,
     validate_admin_request_with_bucket_object,
 };
+use crate::admin::handlers::recovery_identity;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
 use crate::admin::runtime_sources::object_store_from_envelope;
@@ -68,7 +69,7 @@ enum Control {
     Cancel,
 }
 
-fn map_error(error: service::IntegrityError) -> S3Error {
+pub(super) fn map_error(error: service::IntegrityError) -> S3Error {
     match error {
         service::IntegrityError::Invalid(message) => admin_s3_error(S3ErrorCode::InvalidArgument, message),
         service::IntegrityError::Conflict => admin_s3_error(S3ErrorCode::PreconditionFailed, "integrity job or target changed"),
@@ -118,6 +119,10 @@ impl Operation for Handler {
             authorize_admin_envelope_with_scope(req.envelope(), vec![Action::AdminAction(permission(self.0))], scope).await?;
         let store = object_store_from_envelope(req.envelope())
             .ok_or_else(|| admin_s3_error(S3ErrorCode::InternalError, "object store is not initialized"))?;
+        let deployment = store.id;
+        if matches!(self.0, Route::Create | Route::Status | Route::Control) {
+            recovery_identity::check(req.headers(), req.uri().query(), deployment)?;
+        }
         match self.0 {
             Route::Inventory => {
                 if query
@@ -169,7 +174,7 @@ impl Operation for Handler {
                 let request: service::JobRequest = serde_json::from_slice(&body)
                     .map_err(|_| admin_s3_error(S3ErrorCode::InvalidArgument, "invalid integrity job request"))?;
                 let job = service::create_job(store, bucket, request).await.map_err(map_error)?;
-                owned_json_response(StatusCode::CREATED, &job)
+                owned_json_response(StatusCode::CREATED, &job).map(|response| recovery_identity::attach(response, deployment))
             }
             Route::Status | Route::Control => {
                 let id = params
@@ -191,7 +196,7 @@ impl Operation for Handler {
                     }
                     .map_err(map_error)?
                 };
-                owned_json_response(StatusCode::OK, &job)
+                owned_json_response(StatusCode::OK, &job).map(|response| recovery_identity::attach(response, deployment))
             }
             Route::Readiness => owned_json_response(StatusCode::OK, &service::readiness()),
         }
@@ -340,6 +345,11 @@ mod ghsa_6277_tests {
             .credentials(user, secret, None)
             .build();
             let matched = router.at(bucket_path).expect("params");
+            if uri.starts_with("/rustfs/admin/v5/") {
+                return crate::admin::handlers::integrity_v5::GetBucketIntegrityInventoryV5Handler
+                    .call(request, matched.params)
+                    .await;
+            }
             Handler(Route::Inventory).call(request, matched.params).await
         }
 
@@ -356,6 +366,10 @@ mod ghsa_6277_tests {
                 ("/rustfs/admin/v3/integrity/shared/inventory?prefix=secret%2F", "/shared"),
                 ("/rustfs/admin/v3/integrity/shared/inventory?prefix=sec", "/shared"),
                 ("/rustfs/admin/v3/integrity/shared/inventory", "/shared"),
+                ("/rustfs/admin/v5/buckets/restricted/integrityInventory", "/restricted"),
+                ("/rustfs/admin/v5/buckets/shared/integrityInventory?prefix=secret%2F", "/shared"),
+                ("/rustfs/admin/v5/buckets/shared/integrityInventory?prefix=sec", "/shared"),
+                ("/rustfs/admin/v5/buckets/shared/integrityInventory", "/shared"),
             ] {
                 let error = call_inventory(&router, user, secret, uri, bucket_path)
                     .await
@@ -363,16 +377,15 @@ mod ghsa_6277_tests {
                 assert_eq!(error.code(), &S3ErrorCode::AccessDenied, "{uri}");
             }
 
-            let response = call_inventory(
-                &router,
-                user,
-                secret,
+            for uri in [
                 "/rustfs/admin/v3/integrity/shared/inventory?prefix=public%2F",
-                "/shared",
-            )
-            .await
-            .expect("allowed prefix inventory must succeed");
-            assert_eq!(response.into_parts().0, StatusCode::OK);
+                "/rustfs/admin/v5/buckets/shared/integrityInventory?prefix=public%2F",
+            ] {
+                let response = call_inventory(&router, user, secret, uri, "/shared")
+                    .await
+                    .expect("allowed prefix inventory must succeed");
+                assert_eq!(response.into_parts().0, StatusCode::OK);
+            }
         })
         .await;
     }

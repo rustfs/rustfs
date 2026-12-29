@@ -25,22 +25,30 @@
 //! absent from the report because this store refuses them on every write
 //! (`is_valid_object_prefix`), so no stored key can carry one.
 
-use crate::admin::auth::{AdminResourceScope, authenticate_envelope_credentials, validate_admin_request_with_bucket_object};
+use crate::admin::auth::{
+    AdminRequestOrigin, AdminResourceScope, action_credentials_from_envelope, authenticate_envelope_credentials,
+    authenticate_envelope_credentials_with_context, validate_admin_request_with_bucket_object,
+};
 use crate::admin::handlers::owned_admin_json_response;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
-use crate::admin::runtime_sources::current_object_store_handle;
+use crate::admin::runtime_sources::{current_object_store_handle, object_store_from_envelope};
 use crate::admin::storage_api::contract::bucket::{BucketOperations as _, BucketOptions};
 use crate::admin::storage_api::contract::list::ListOperations as _;
+use crate::admin::storage_api::runtime_sources::ECStore;
 use crate::admin::storage_api::s3::{self, S3ErrorCode, S3Result};
+use crate::admin::utils::owned_json_response;
 use crate::error::ApiError;
 use crate::server::ADMIN_PREFIX;
 use http::StatusCode;
 use hyper::Method;
 use matchit::Params;
 use rustfs_policy::policy::action::{Action, AdminAction};
+use rustfs_s3_types::s3_error;
 use serde::Serialize;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub const GATEWAY_KEY_INVENTORY_ROUTE_SUFFIX: &str = "/v3/gateway-key-inventory";
 
@@ -239,106 +247,205 @@ impl Operation for GatewayKeyInventoryHandler {
             .ok_or_else(|| s3::error(S3ErrorCode::InvalidRequest, "get cred failed"))?;
         let (cred, owner) = authenticate_envelope_credentials(input_cred).await?;
         let query = parse_inventory_query(req.uri().query())?;
-        let actions = gateway_key_inventory_gate_actions();
-
-        let (store, buckets) = match query.bucket {
-            Some(bucket) => {
-                validate_admin_request_with_bucket_object(
-                    req.headers(),
-                    &cred,
-                    owner,
-                    false,
-                    actions.clone(),
-                    req.envelope(),
-                    AdminResourceScope::bucket(&bucket),
-                )
-                .await?;
-                if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket) {
-                    return Err(s3::error(
-                        S3ErrorCode::InvalidRequest,
-                        "vector storage buckets are excluded from S3 gateway key inventory",
-                    ));
-                }
-                let store = current_object_store_handle()
-                    .ok_or_else(|| s3::error(S3ErrorCode::InternalError, "object store not initialized"))?;
-                (store, vec![bucket])
-            }
-            None => {
-                validate_admin_request_with_bucket_object(
-                    req.headers(),
-                    &cred,
-                    owner,
-                    false,
-                    actions.clone(),
-                    req.envelope(),
-                    AdminResourceScope::bucket_object("", ""),
-                )
-                .await?;
-                let store = current_object_store_handle()
-                    .ok_or_else(|| s3::error(S3ErrorCode::InternalError, "object store not initialized"))?;
-                let buckets: Vec<String> = store
-                    .list_bucket(&BucketOptions::default())
-                    .await
-                    .map_err(ApiError::from)?
-                    .into_iter()
-                    .map(|bucket| bucket.name)
-                    .filter(|name| {
-                        !crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(name)
-                    })
-                    .collect();
-                for bucket in &buckets {
-                    validate_admin_request_with_bucket_object(
-                        req.headers(),
-                        &cred,
-                        owner,
-                        false,
-                        actions.clone(),
-                        req.envelope(),
-                        AdminResourceScope::bucket(bucket),
-                    )
-                    .await?;
-                }
-                (store, buckets)
-            }
-        };
-
-        let mut report = GatewayKeyInventoryReport::new(query.max_findings);
-        for bucket in buckets {
-            report.begin_bucket();
-            let mut last_authorized_key: Option<String> = None;
-            let (mut marker, mut version_marker) = (None, None);
-            loop {
-                let page = store
-                    .clone()
-                    .list_object_versions(&bucket, "", marker, version_marker, None, LIST_PAGE_KEYS)
-                    .await
-                    .map_err(ApiError::from)?;
-                for object in &page.objects {
-                    if last_authorized_key.as_deref() != Some(object.name.as_str()) {
-                        validate_admin_request_with_bucket_object(
-                            req.headers(),
-                            &cred,
-                            owner,
-                            true,
-                            actions.clone(),
-                            req.envelope(),
-                            AdminResourceScope::bucket_object(&bucket, &object.name),
-                        )
-                        .await?;
-                        last_authorized_key = Some(object.name.clone());
-                    }
-                    report.record(&bucket, &object.name);
-                }
-                if !page.is_truncated || (page.next_marker.is_none() && page.next_version_idmarker.is_none()) {
-                    break;
-                }
-                marker = page.next_marker;
-                version_marker = page.next_version_idmarker;
-            }
-        }
-
+        let report = inventory(query, req.headers(), &cred, owner, req.envelope().into(), || {
+            current_object_store_handle().ok_or_else(|| s3::error(S3ErrorCode::InternalError, "object store not initialized"))
+        })
+        .await?;
         owned_admin_json_response(req.uri().path(), &cred.secret_key, StatusCode::OK, &report)
     }
+}
+
+fn v5_inventory_query(query: Option<&str>) -> S3Result<InventoryQuery> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Selectors {
+        bucket: Option<String>,
+        max_findings: Option<String>,
+    }
+
+    let selectors: Selectors = super::pagination_v5::parse_query(query)?;
+    if let Some(bucket) = &selectors.bucket {
+        crate::storage::ecstore_bucket::utils::check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidArgument))?;
+    }
+    let max_findings = match selectors.max_findings {
+        Some(raw) => raw
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=MAX_FINDINGS_LIMIT).contains(n) && raw.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| s3_error!(InvalidArgument))?,
+        None => DEFAULT_MAX_FINDINGS,
+    };
+    Ok(InventoryQuery {
+        bucket: selectors.bucket,
+        max_findings,
+    })
+}
+
+pub(super) struct GetGatewayKeyInventoryV5Handler;
+
+#[async_trait::async_trait]
+impl Operation for GetGatewayKeyInventoryV5Handler {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.method() != Method::GET {
+            return Err(s3_error!(MethodNotAllowed));
+        }
+        if !req.body_is_known_empty() {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let query = v5_inventory_query(req.uri().query())?;
+        let input_cred = req
+            .credentials()
+            .ok_or_else(|| s3_error!(InvalidRequest, "get cred failed"))?;
+        let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let generation = store.topology_generation();
+        let (cred, owner) = authenticate_envelope_credentials_with_context(input_cred, req.envelope()).await?;
+        let report = rustfs_iam::sys::with_scoped_root_credentials(
+            action_credentials_from_envelope(req.envelope()),
+            inventory(
+                query,
+                req.headers(),
+                &cred,
+                owner,
+                AdminRequestOrigin::with_server_context(req.envelope()),
+                || Ok(store.clone()),
+            ),
+        )
+        .await?;
+        if generation != store.topology_generation()
+            || !object_store_from_envelope(req.envelope()).is_some_and(|active| Arc::ptr_eq(&store, &active))
+        {
+            return Err(s3_error!(ServiceUnavailable));
+        }
+        owned_json_response(StatusCode::OK, &inventory_view(&report))
+    }
+}
+
+fn inventory_view(report: &GatewayKeyInventoryReport) -> Value {
+    let keys: Vec<_> = report
+        .findings
+        .iter()
+        .map(|finding| {
+            json!({
+                "name": format!("buckets/{}/objects/{}", urlencoding::encode(&finding.bucket), urlencoding::encode(&finding.key)),
+                "rule": finding.rule,
+            })
+        })
+        .collect();
+    json!({
+        "name": "gatewayKeyInventory",
+        "keys": keys,
+        "bucketsScanned": report.buckets_scanned.to_string(),
+        "keysScanned": report.keys_scanned.to_string(),
+        "refusedKeys": report.refused_keys.to_string(),
+        "keysTruncated": report.findings_truncated,
+    })
+}
+
+async fn inventory(
+    query: InventoryQuery,
+    headers: &http::HeaderMap,
+    cred: &rustfs_credentials::Credentials,
+    owner: bool,
+    origin: AdminRequestOrigin<'_>,
+    resolve_store: impl FnOnce() -> S3Result<Arc<ECStore>>,
+) -> S3Result<GatewayKeyInventoryReport> {
+    let actions = gateway_key_inventory_gate_actions();
+
+    let (store, buckets) = match query.bucket {
+        Some(bucket) => {
+            validate_admin_request_with_bucket_object(
+                headers,
+                cred,
+                owner,
+                false,
+                actions.clone(),
+                origin,
+                AdminResourceScope::bucket(&bucket),
+            )
+            .await?;
+            if crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket) {
+                return Err(s3::error(
+                    S3ErrorCode::InvalidRequest,
+                    "vector storage buckets are excluded from S3 gateway key inventory",
+                ));
+            }
+            let store = resolve_store()?;
+            (store, vec![bucket])
+        }
+        None => {
+            validate_admin_request_with_bucket_object(
+                headers,
+                cred,
+                owner,
+                false,
+                actions.clone(),
+                origin,
+                AdminResourceScope::bucket_object("", ""),
+            )
+            .await?;
+            let store = resolve_store()?;
+            let buckets: Vec<String> = store
+                .list_bucket(&BucketOptions::default())
+                .await
+                .map_err(ApiError::from)?
+                .into_iter()
+                .map(|bucket| bucket.name)
+                .filter(|name| {
+                    !crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(name)
+                })
+                .collect();
+            for bucket in &buckets {
+                validate_admin_request_with_bucket_object(
+                    headers,
+                    cred,
+                    owner,
+                    false,
+                    actions.clone(),
+                    origin,
+                    AdminResourceScope::bucket(bucket),
+                )
+                .await?;
+            }
+            (store, buckets)
+        }
+    };
+
+    let mut report = GatewayKeyInventoryReport::new(query.max_findings);
+    for bucket in buckets {
+        report.begin_bucket();
+        let mut last_authorized_key: Option<String> = None;
+        let (mut marker, mut version_marker) = (None, None);
+        loop {
+            let page = store
+                .clone()
+                .list_object_versions(&bucket, "", marker, version_marker, None, LIST_PAGE_KEYS)
+                .await
+                .map_err(ApiError::from)?;
+            for object in &page.objects {
+                if last_authorized_key.as_deref() != Some(object.name.as_str()) {
+                    validate_admin_request_with_bucket_object(
+                        headers,
+                        cred,
+                        owner,
+                        true,
+                        actions.clone(),
+                        origin,
+                        AdminResourceScope::bucket_object(&bucket, &object.name),
+                    )
+                    .await?;
+                    last_authorized_key = Some(object.name.clone());
+                }
+                report.record(&bucket, &object.name);
+            }
+            if !page.is_truncated || (page.next_marker.is_none() && page.next_version_idmarker.is_none()) {
+                break;
+            }
+            marker = page.next_marker;
+            version_marker = page.next_version_idmarker;
+        }
+    }
+
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -425,6 +532,95 @@ mod tests {
         assert_eq!(encoded["by_rule"]["control_character"], 2);
         assert_eq!(encoded["findings"][0]["key"], "a\tb");
         assert!(encoded.get("max_findings").is_none());
+    }
+
+    #[test]
+    fn v5_inventory_preserves_literal_object_names_and_counts_only_refused_keys_once() {
+        let mut report = GatewayKeyInventoryReport::new(1);
+        report.begin_bucket();
+        for key in ["readable", "a%2Fb/+ 雪", "a%2Fb/+ 雪", "C:/blocked"] {
+            report.record("photos", key);
+        }
+        assert_eq!(
+            inventory_view(&report),
+            json!({
+                "name": "gatewayKeyInventory",
+                "keys": [{"name": "buckets/photos/objects/a%252Fb%2F%2B%20%E9%9B%AA", "rule": GatewayKeyRefusal::EncodedSeparator.slug()}],
+                "bucketsScanned": "1", "keysScanned": "3", "refusedKeys": "2", "keysTruncated": true,
+            })
+        );
+    }
+
+    #[test]
+    fn v5_inventory_rejects_invalid_or_ambiguous_selectors() {
+        assert_eq!(
+            v5_inventory_query(None).unwrap(),
+            InventoryQuery {
+                bucket: None,
+                max_findings: DEFAULT_MAX_FINDINGS
+            }
+        );
+        assert_eq!(
+            v5_inventory_query(Some("maxFindings=10000&bucket=photos")).unwrap(),
+            InventoryQuery {
+                bucket: Some("photos".into()),
+                max_findings: MAX_FINDINGS_LIMIT
+            }
+        );
+        for raw in [
+            "bucket=",
+            "bucket=ab",
+            "bucket=photos&bucket=photos",
+            "bucket=photos&%62ucket=other",
+            "bucket=photos%2Fkey",
+            "bucket=photos&unknown=1",
+            "bucket=%FF",
+            "maxFindings=1&maxFindings=2",
+            "maxFindings=",
+            "maxFindings=0",
+            "maxFindings=10001",
+            "maxFindings=%2B1",
+            "maxFindings=1.0",
+            "max-findings=2",
+        ] {
+            assert_eq!(v5_inventory_query(Some(raw)).unwrap_err().code(), &S3ErrorCode::InvalidArgument, "{raw}");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn v5_inventory_never_broadens_invalid_limits(input in ".{0,64}") {
+            let query = format!("bucket=photos&maxFindings={}", urlencoding::encode(&input));
+            let limit = input.parse::<usize>().ok()
+                .filter(|n| (1..=MAX_FINDINGS_LIMIT).contains(n) && input.bytes().all(|b| b.is_ascii_digit()));
+            let expected = limit.map(|max_findings| InventoryQuery { bucket: Some("photos".into()), max_findings });
+            proptest::prop_assert_eq!(v5_inventory_query(Some(&query)).ok(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn v5_inventory_does_not_accept_legacy_queries_bodies_or_missing_credentials() {
+        let path = "/rustfs/admin/v5/gatewayKeyInventory";
+        use crate::admin::operation::test_support::TestRequest;
+        for (request, expected) in [
+            (
+                TestRequest::new(Method::GET, format!("{path}?max-findings=1")),
+                S3ErrorCode::InvalidArgument,
+            ),
+            (
+                TestRequest::new(Method::GET, format!("{path}?bucket=photos")),
+                S3ErrorCode::InvalidRequest,
+            ),
+            (TestRequest::new(Method::GET, path).body(b"{}".to_vec()), S3ErrorCode::InvalidArgument),
+            (TestRequest::new(Method::POST, path), S3ErrorCode::MethodNotAllowed),
+            (TestRequest::new(Method::GET, path), S3ErrorCode::InvalidRequest),
+        ] {
+            let error = GetGatewayKeyInventoryV5Handler
+                .call(request.build(), Params::new())
+                .await
+                .expect_err("inventory requires signed GET");
+            assert_eq!(error.code(), &expected);
+        }
     }
 
     #[test]
@@ -681,6 +877,34 @@ mod ghsa_6277_tests {
                 .call(inventory_request(&restricted, allow_user, allow_secret), Params::new())
                 .await
                 .expect("broad allow may scan restricted bucket");
+            assert_eq!(response.into_parts().0, StatusCode::OK);
+
+            let v5 = "/rustfs/admin/v5/gatewayKeyInventory";
+            let allowed = format!("{v5}?bucket=allowed&maxFindings=1");
+            let response = GetGatewayKeyInventoryV5Handler
+                .call(inventory_request(&allowed, scoped_user, scoped_secret), Params::new())
+                .await
+                .expect("bucket-scoped V5 reads do not require cluster-wide access");
+            assert_eq!(response.into_parts().0, StatusCode::OK);
+            for bucket in ["restricted", "shared"] {
+                let path = format!("{v5}?bucket={bucket}&maxFindings=1");
+                let error = GetGatewayKeyInventoryV5Handler
+                    .call(inventory_request(&path, deny_user, deny_secret), Params::new())
+                    .await
+                    .expect_err("a findings cap must not bypass any bucket or key authorization");
+                assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+            }
+            for (user, secret) in [(deny_user, deny_secret), (scoped_user, scoped_secret)] {
+                let error = GetGatewayKeyInventoryV5Handler
+                    .call(inventory_request(v5, user, secret), Params::new())
+                    .await
+                    .expect_err("V5 also requires permission to scan every bucket");
+                assert_eq!(error.code(), &S3ErrorCode::AccessDenied);
+            }
+            let response = GetGatewayKeyInventoryV5Handler
+                .call(inventory_request(v5, allow_user, allow_secret), Params::new())
+                .await
+                .expect("broad allow may scan all buckets through V5");
             assert_eq!(response.into_parts().0, StatusCode::OK);
         })
         .await;

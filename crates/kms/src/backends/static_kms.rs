@@ -401,6 +401,19 @@ impl KmsBackend for StaticKmsBackend {
         self.list_configured_key(&request)
     }
 
+    async fn list_keys_with_access(
+        &self,
+        request: ListKeysRequest,
+        access: Option<&dyn super::KeyListAccess>,
+    ) -> Result<ListKeysResponse> {
+        if let Some(access) = access
+            && (self.key_id.is_empty() || !access.allows(&self.key_id).await?)
+        {
+            return Ok(empty_key_page());
+        }
+        self.list_configured_key(&request)
+    }
+
     async fn delete_key(&self, request: DeleteKeyRequest) -> Result<DeleteKeyResponse> {
         if request.key_id != self.key_id {
             return Err(KmsError::key_not_found(&request.key_id));

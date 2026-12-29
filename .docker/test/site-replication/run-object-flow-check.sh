@@ -107,7 +107,8 @@ wait_for_bucket_delete() {
   attempt=1
 
   while [ "$attempt" -le "$WAIT_ATTEMPTS" ]; do
-    if result="$(mc stat --json "$site/$bucket" 2>&1)"; then
+    # The trailing slash keeps mc from replacing NoSuchBucket with a local error.
+    if result="$(mc stat --json "$site/$bucket/" 2>&1)"; then
       :
     else
       case "$result" in

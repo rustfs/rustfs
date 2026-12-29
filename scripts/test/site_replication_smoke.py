@@ -22,6 +22,8 @@ Standalone replacement for the "Site Replication: A + B" compound in
 .vscode/launch.json — it spawns site A (:9000) and site B (:9020) from
 target/debug/rustfs, waits for both to come up, then calls the admin API to
 configure site replication (idempotent: skipped when the pair already exists).
+The default management ports are 9001 and 9021, independent of the S3 ports.
+Pass --legacy-shared on every command for an old single-endpoint deployment.
 
 Usage:
     ./scripts/test/site_replication_smoke.py            # up: start both + pair
@@ -75,10 +77,15 @@ class Site:
     console_port: int
     access_key: str
     secret_key: str
+    legacy_shared: bool = False
 
     @property
     def endpoint(self) -> str:
         return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def admin_endpoint(self) -> str:
+        return self.endpoint if self.legacy_shared else f"http://127.0.0.1:{self.console_port}"
 
     @property
     def volume_dir(self) -> Path:
@@ -119,6 +126,14 @@ def _canonical_query(query: str) -> str:
     return "&".join(f"{k}={v}" for k, v in encoded)
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
 def signed_request(
     site: Site,
     method: str,
@@ -127,14 +142,17 @@ def signed_request(
     body: bytes | None = None,
     content_type: str | None = None,
     timeout: float = 15.0,
+    *,
+    management: bool = False,
 ) -> tuple[int, bytes]:
     """Send a SigV4-signed request; returns (status_code, body_bytes)."""
     now = datetime.datetime.now(datetime.timezone.utc)
     amz_date = now.strftime("%Y%m%dT%H%M%SZ")
     date_stamp = now.strftime("%Y%m%d")
 
+    origin = site.admin_endpoint if management else site.endpoint
     headers = {
-        "host": f"127.0.0.1:{site.port}",
+        "host": urllib.parse.urlsplit(origin).netloc,
         "x-amz-content-sha256": UNSIGNED_PAYLOAD,
         "x-amz-date": amz_date,
     }
@@ -169,7 +187,7 @@ def signed_request(
         f"AWS4-HMAC-SHA256 Credential={site.access_key}/{scope}, SignedHeaders={signed_names}, Signature={signature}"
     )
 
-    url = f"{site.endpoint}{urllib.parse.quote(path, safe='/-._~')}"
+    url = f"{origin}{urllib.parse.quote(path, safe='/-._~')}"
     if query:
         url += f"?{query}"
     request = urllib.request.Request(url, data=body, method=method)
@@ -177,7 +195,7 @@ def signed_request(
         if name != "host":
             request.add_header(name, value)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with LOCAL_HTTP.open(request, timeout=timeout) as response:
             return response.status, response.read()
     except urllib.error.HTTPError as err:
         return err.code, err.read()
@@ -189,7 +207,7 @@ def admin(site: Site, method: str, subpath: str, query: str = "", payload: objec
     if payload is not None:
         body = json.dumps(payload).encode()
         content_type = "application/json"
-    return signed_request(site, method, f"{ADMIN_PREFIX}/{subpath}", query, body, content_type)
+    return signed_request(site, method, f"{ADMIN_PREFIX}/{subpath}", query, body, content_type, management=True)
 
 
 # ---------------------------------------------------------------------------
@@ -220,11 +238,13 @@ def start_site(site: Site, binary: Path, console: bool) -> None:
     if (pid := read_pid(site)) is not None:
         print(f"[ok] {site.name} already running (pid {pid}, {site.endpoint})")
         return
-    if port_in_use(site.port):
-        raise SystemExit(
-            f"[fail] port {site.port} is in use but not managed by this script; "
-            f"stop the other process first (lsof -iTCP:{site.port} -sTCP:LISTEN)"
-        )
+    ports = (site.port,) if site.legacy_shared and not console else (site.port, site.console_port)
+    for port in ports:
+        if port_in_use(port):
+            raise SystemExit(
+                f"[fail] port {port} is in use but not managed by this script; "
+                f"stop the other process first (lsof -iTCP:{port} -sTCP:LISTEN)"
+            )
 
     for index in range(1, 5):
         (site.volume_dir / f"test{index}").mkdir(parents=True, exist_ok=True)
@@ -237,7 +257,7 @@ def start_site(site: Site, binary: Path, console: bool) -> None:
             "RUSTFS_ACCESS_KEY": site.access_key,
             "RUSTFS_SECRET_KEY": site.secret_key,
             "RUSTFS_VOLUMES": f"./target/volume/{site.name}/test{{1...4}}",
-            "RUSTFS_ADDRESS": f":{site.port}",
+            "RUSTFS_ADDRESS": f"127.0.0.1:{site.port}",
             "RUSTFS_SERVER_DOMAINS": f"127.0.0.1:{site.port}",
             "RUSTFS_CONSOLE_ENABLE": "true" if console else "false",
             "RUSTFS_CONSOLE_ADDRESS": f"127.0.0.1:{site.console_port}",
@@ -248,6 +268,9 @@ def start_site(site: Site, binary: Path, console: bool) -> None:
             "RUSTFS_CORS_ALLOWED_ORIGINS": "http://localhost:3000,http://127.0.0.1:3000",
         }
     )
+
+    if not site.legacy_shared:
+        env["RUSTFS_ADMIN_LEGACY_ON_S3"] = "false"
 
     with site.stdout_log.open("ab") as log:
         process = subprocess.Popen(
@@ -292,9 +315,10 @@ def wait_ready(sites: list[Site], timeout: float) -> None:
             if read_pid(site) is None:
                 raise SystemExit(f"[fail] {site.name} exited during startup; check {site.stdout_log.relative_to(REPO_ROOT)}")
             try:
-                status, _ = signed_request(site, "GET", "/", timeout=3.0)
-                if status < 500:
-                    print(f"[ok] {site.name} is ready at {site.endpoint}")
+                with LOCAL_HTTP.open(f"{site.admin_endpoint}/health/ready", timeout=3.0) as response:
+                    ready = response.status == 200
+                if ready and signed_request(site, "GET", "/", timeout=3.0)[0] == 200:
+                    print(f"[ok] {site.name} is ready at {site.endpoint} (admin {site.admin_endpoint})")
                     break
             except (urllib.error.URLError, OSError, TimeoutError):
                 pass
@@ -322,6 +346,61 @@ def ensure_pair(site_a: Site, site_b: Site) -> None:
         print(f"[ok] site replication already configured ({endpoints})")
         return
 
+    add_pair(site_a, site_b)
+
+
+def register_endpoints(sites: tuple[Site, Site]) -> None:
+    """Register each S3/admin pair on both owners before the legacy add request."""
+    deployments = {}
+    for site in sites:
+        status, body = admin(site, "GET", "site-replication/metainfo", "peer-state=true")
+        if status != 200:
+            raise SystemExit(f"[fail] {site.name} peer state: HTTP {status}")
+        try:
+            deployment_id = uuid.UUID(json.loads(body)["deploymentID"])
+        except (ValueError, KeyError, AttributeError, TypeError):
+            raise SystemExit(f"[fail] {site.name} did not provide a deployment ID") from None
+        if str(deployment_id) in deployments or not deployment_id.int:
+            raise SystemExit("[fail] expected two distinct, non-empty deployment IDs")
+        deployments[str(deployment_id)] = site
+
+    path = "site-replication/admin-endpoint"
+    missing = []
+    for owner in sites:
+        for deployment_id, peer in deployments.items():
+            status, body = admin(owner, "GET", path, f"deploymentId={deployment_id}")
+            if status == 404 and b"<Code>NoSuchKey</Code>" in body:
+                missing.append((owner, deployment_id, peer))
+                continue
+            if status != 200:
+                raise SystemExit(f"[fail] {owner.name} lookup for {peer.name}: HTTP {status}")
+            binding = json.loads(body)
+            if (
+                binding.get("deploymentId") != deployment_id
+                or binding.get("dataEndpoint") != peer.endpoint
+                or binding.get("adminEndpoint") != peer.admin_endpoint
+                or type(binding.get("revision")) is not int
+                or binding["revision"] < 1
+            ):
+                raise SystemExit(f"[fail] {owner.name} has a conflicting registration for {peer.name}")
+
+    for owner, deployment_id, peer in missing:
+        payload = {
+            "dataEndpoint": peer.endpoint,
+            "adminEndpoint": peer.admin_endpoint,
+            "accessKey": peer.access_key,
+            "secretKey": peer.secret_key,
+            "expectedDeploymentId": deployment_id,
+            "expectedRevision": 0,
+        }
+        status, body = admin(owner, "PUT", path, payload=payload)
+        if status != 200 or json.loads(body) != {"deploymentId": deployment_id, "revision": 1}:
+            raise SystemExit(f"[fail] {owner.name} registering {peer.name}: HTTP {status}")
+
+
+def add_pair(site_a: Site, site_b: Site) -> None:
+    if not site_a.legacy_shared:
+        register_endpoints((site_a, site_b))
     peers = [
         {"name": s.name, "endpoints": s.endpoint, "accessKey": s.access_key, "secretKey": s.secret_key}
         for s in (site_a, site_b)
@@ -515,14 +594,7 @@ def diverge(site_a: Site, site_b: Site, binary: Path, console: bool, timeout: fl
 
     # 6. Re-add. This is the operator's natural recovery move.
     print("[..] step 6: re-adding the pair from site-a")
-    peers = [
-        {"name": s.name, "endpoints": s.endpoint, "accessKey": s.access_key, "secretKey": s.secret_key}
-        for s in (site_a, site_b)
-    ]
-    add_status, add_body = admin(site_a, "PUT", "site-replication/add", "replicateILMExpiry=false", peers)
-    if add_status != 200:
-        raise SystemExit(f"[fail] re-add: HTTP {add_status} {add_body.decode(errors='replace')}")
-    print(f"[ok] re-add accepted: {add_body.decode(errors='replace')}")
+    add_pair(site_a, site_b)
 
     # 7. The join must have cleared site-b's pending_remove (P0-1). Without the
     #    fix this assertion is exactly what fails while everything above passes.
@@ -556,7 +628,7 @@ def cmd_up(sites: list[Site], binary: Path, console: bool, timeout: float) -> No
     ensure_pair(sites[0], sites[1])
     print("[ok] lab is up:")
     for site in sites:
-        print(f"      {site.name}: {site.endpoint}  (admin {site.access_key}/{site.secret_key})")
+        print(f"      {site.name}: {site.endpoint}  (admin {site.admin_endpoint})")
 
 
 def cmd_status(sites: list[Site]) -> None:
@@ -613,16 +685,22 @@ def main() -> None:
     )
     parser.add_argument("--port-a", type=int, default=9000, help="site A S3 port (default: %(default)s)")
     parser.add_argument("--port-b", type=int, default=9020, help="site B S3 port (default: %(default)s)")
+    parser.add_argument("--admin-port-a", type=int, default=9001, help="site A management/UI port (default: %(default)s)")
+    parser.add_argument("--admin-port-b", type=int, default=9021, help="site B management/UI port (default: %(default)s)")
+    parser.add_argument("--legacy-shared", action="store_true", help="use S3 for admin requests to pre-split servers")
     parser.add_argument("--access-key", default="rustfsadmin")
     parser.add_argument("--secret-key", default="rustfsadmin")
     parser.add_argument("--binary", type=Path, default=REPO_ROOT / "target" / "debug" / "rustfs")
-    parser.add_argument("--console", action="store_true", help="also start the web console (ports 9001/9021)")
+    parser.add_argument("--console", action="store_true", help="also serve the web console on the management ports")
     parser.add_argument("--timeout", type=float, default=60.0, help="per-step wait timeout in seconds")
     parser.add_argument("--lines", type=int, default=30, help="log lines per site for `logs`")
     args = parser.parse_args()
 
-    site_a = Site("site-a", args.port_a, args.port_a + 1, args.access_key, args.secret_key)
-    site_b = Site("site-b", args.port_b, args.port_b + 1, args.access_key, args.secret_key)
+    ports = (args.port_a, args.port_b, args.admin_port_a, args.admin_port_b)
+    if any(not 1 <= port <= 65535 for port in ports) or len(set(ports)) != len(ports):
+        parser.error("S3 and management/UI ports must be distinct and in the range 1..65535")
+    site_a = Site("site-a", args.port_a, args.admin_port_a, args.access_key, args.secret_key, args.legacy_shared)
+    site_b = Site("site-b", args.port_b, args.admin_port_b, args.access_key, args.secret_key, args.legacy_shared)
     sites = [site_a, site_b]
 
     if args.command == "up":

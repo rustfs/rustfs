@@ -69,7 +69,11 @@ pub(crate) async fn current_key_impact(key_id: &str, default_key_id: Option<&str
     collect_key_impact(key_id, default_key_id, current_object_store_handle()).await
 }
 
-async fn collect_key_impact(key_id: &str, default_key_id: Option<&str>, store: Option<Arc<ECStore>>) -> KeyImpactReport {
+pub(crate) async fn collect_key_impact(
+    key_id: &str,
+    default_key_id: Option<&str>,
+    store: Option<Arc<ECStore>>,
+) -> KeyImpactReport {
     let mut report = KeyImpactReport::configuration_layer(key_id);
 
     if default_key_id.is_some_and(|default_key_id| names_same_key(default_key_id, key_id)) {

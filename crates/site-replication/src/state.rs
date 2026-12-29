@@ -13,12 +13,13 @@
 // limitations under the License.
 
 use super::*;
+use crate::admin_endpoint::{ENDPOINTS_PATH, RegisteredDataOrigins};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rustfs_s3_types::s3_error;
 use std::any::Any;
 
-pub const SITE_REPLICATION_PEER_EDIT_PATH: &str = "/rustfs/admin/v3/site-replication/peer/edit";
+pub const SITE_REPLICATION_PEER_EDIT_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/edit";
 
 /// Peer-edit fencing token, carried as query parameters so a peer that predates
 /// the fence simply ignores them (unknown query keys are dropped) and keeps the
@@ -39,6 +40,17 @@ pub struct SiteReplicationState {
     pub resync_status: BTreeMap<String, SRResyncOpStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_rotation: Option<PendingRotation>,
+    /// v5 attribution and completion are committed with the rotation itself.
+    /// Neither this ledger nor public operation responses contain credentials.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rotation_receipts: BTreeMap<String, SiteRotationReceipt>,
+    /// Ordinary removals carry the caller's public result independently of
+    /// the bounded v2 protocol receipts shared with peer participants.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ordinary_removals: BTreeMap<String, OrdinaryRemovalReceipt>,
+    /// Kept even on an unconfigured site when a remote join may have applied.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub additions: BTreeMap<String, SiteAdditionReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_remove: Option<PendingRemove>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +97,11 @@ pub struct SiteReplicationState {
     /// exactly the window the marks exist to close.
     #[serde(default, with = "rfc3339_map", skip_serializing_if = "BTreeMap::is_empty")]
     pub iam_deletion_marks: BTreeMap<String, OffsetDateTime>,
+    /// Tracks whether `parse_site_replication_state` normalized legacy V3
+    /// retry-queue paths in memory so `migrate_collapsed_retry_queue_paths`
+    /// still persists the upgraded queue to storage.
+    #[serde(skip)]
+    pub retry_queue_normalized: bool,
 }
 
 /// How long an IAM deletion mark outlives the deletion it records.
@@ -183,6 +200,38 @@ pub struct PendingEndpointRefresh {
     pub acked_deployment_ids: BTreeSet<String>,
 }
 
+/// No join credentials or private transport material enter this ledger.
+/// The public topology snapshot and its commit flag change in one state write.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiteAdditionReceipt {
+    pub deployment: Uuid,
+    pub owner: [u8; 32],
+    pub request_id: Uuid,
+    pub digest: [u8; 32],
+    pub process: Uuid,
+    pub admitted_at: OffsetDateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<OffsetDateTime>,
+    pub service_account_ready: bool,
+    pub joined: u32,
+    pub synchronized: u32,
+    pub remote_count: u32,
+    pub topology_committed: bool,
+    pub succeeded: bool,
+    pub response: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiteRotationReceipt {
+    pub deployment: Uuid,
+    pub owner: [u8; 32],
+    pub request_id: Uuid,
+    pub digest: [u8; 32],
+    pub admitted_at: OffsetDateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<OffsetDateTime>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PendingRotation {
     pub id: String,
@@ -224,10 +273,12 @@ impl SiteReplicationState {
     }
 }
 
+/// Load legacy peers by their original data endpoints. Conflicting persisted
+/// identities fail the load before any delivery state can be pruned.
 pub fn parse_site_replication_state(data: &[u8]) -> S3Result<SiteReplicationState> {
     let mut state: SiteReplicationState = serde_json::from_slice(data)
         .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, format!("invalid site replication state: {e}")))?;
-    state.peers = normalize_peer_map_by_identity(state.peers);
+    state.peers = identity::normalize_persisted_peers(state.peers)?;
     if let Some(pending) = &state.pending_remove_v2 {
         validate_removal_plan(&pending.plan, &pending.plan.coordinator)
             .map_err(|_| s3_error!(InternalError, "invalid persisted decommission plan"))?;
@@ -239,6 +290,39 @@ pub fn parse_site_replication_state(data: &[u8]) -> S3Result<SiteReplicationStat
                 && (!pending.local_cleanup_complete || !required_removal_peers(&pending.plan).is_subset(&pending.cleaned_peers)))
         {
             return Err(s3_error!(InternalError, "inconsistent persisted decommission progress"));
+        }
+    }
+    let mut requests = BTreeSet::new();
+    for (id, receipt) in &state.rotation_receipts {
+        if !Uuid::try_parse(id).is_ok_and(|value| !value.is_nil() && value.to_string() == *id)
+            || receipt.deployment.is_nil()
+            || receipt.request_id.is_nil()
+            || !requests.insert((receipt.deployment, receipt.owner, receipt.request_id))
+            || receipt.completed_at.is_some_and(|finished| finished < receipt.admitted_at)
+            || (receipt.completed_at.is_some() && state.pending_rotation.as_ref().is_some_and(|pending| pending.id == *id))
+        {
+            return Err(s3_error!(InternalError, "invalid persisted rotation receipt"));
+        }
+    }
+    requests.clear();
+    for (id, receipt) in &state.additions {
+        if !Uuid::try_parse(id).is_ok_and(|value| !value.is_nil() && value.to_string() == *id)
+            || receipt.deployment.is_nil()
+            || receipt.process.is_nil()
+            || receipt.request_id.is_nil()
+            || !requests.insert((receipt.deployment, receipt.owner, receipt.request_id))
+            || receipt.completed_at.is_some_and(|finished| finished < receipt.admitted_at)
+            || receipt.remote_count == 0
+            || receipt.joined > receipt.remote_count
+            || receipt.synchronized > receipt.joined
+            || (receipt.joined > 0 && !receipt.service_account_ready)
+            || (receipt.topology_committed && receipt.joined != receipt.remote_count)
+            || (receipt.succeeded
+                && (!receipt.topology_committed
+                    || receipt.synchronized != receipt.remote_count
+                    || receipt.completed_at.is_none()))
+        {
+            return Err(s3_error!(InternalError, "invalid persisted site addition receipt"));
         }
     }
     for (id, receipt) in &state.remove_v2_receipts {
@@ -258,14 +342,18 @@ pub fn parse_site_replication_state(data: &[u8]) -> S3Result<SiteReplicationStat
     state
         .applied_edit_generations
         .retain(|origin, _| state.peers.contains_key(origin));
-    // Deletion replay records for a departed peer can never be replayed
-    // (remove_sites prunes them too; this covers any other membership
-    // change) — dropping them on load keeps the list bounded. Matching by
-    // id OR endpoint mirrors the retry queue, so identity re-keying does
-    // not orphan a live peer's records.
-    state
-        .iam_deletion_replays
-        .retain(|record| state.peers.values().any(|peer| iam_deletion_replay_matches(record, peer)));
+    state.retry_queue_normalized = crate::retry::normalize_collapsed_retry_queue_paths(&mut state.retry_queue);
+    // Keep deletion bodies with their pending IAM entries across identity
+    // changes. Only an explicit removal or settlement clears a queued body.
+    let queued: HashSet<_> = state
+        .retry_queue
+        .iter()
+        .filter(|event| collapsed_retry_queue_path(&event.path) == Some(SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH))
+        .map(|event| event.peer_deployment_id.as_str())
+        .collect();
+    state.iam_deletion_replays.retain(|record| {
+        state.peers.contains_key(&record.peer_deployment_id) || queued.contains(record.peer_deployment_id.as_str())
+    });
     if !state.sync_state_initialized {
         if state.enabled() {
             mark_unknown_peer_sync_enabled(&mut state.peers);
@@ -275,10 +363,32 @@ pub fn parse_site_replication_state(data: &[u8]) -> S3Result<SiteReplicationStat
     Ok(state)
 }
 
+// The registry read is lazy: an unconfigured site never needs it. Under a
+// topology lock the caller supplies a no-lock read, never a second lock.
+async fn load_registered_origins<E>(read: impl Future<Output = Result<Option<Vec<u8>>, E>>) -> S3Result<RegisteredDataOrigins> {
+    let bytes = read
+        .await
+        .map_err(|_| s3_error!(InternalError, "failed to read registered site data endpoints"))?;
+    RegisteredDataOrigins::from_config(bytes.as_deref())
+}
+
+async fn load_validated_state<E>(
+    data: &[u8],
+    read: impl Future<Output = Result<Option<Vec<u8>>, E>>,
+) -> S3Result<(SiteReplicationState, Option<RegisteredDataOrigins>)> {
+    let state = parse_site_replication_state(data)?;
+    if state.peers.is_empty() {
+        return Ok((state, None));
+    }
+    let origins = load_registered_origins(read).await?;
+    origins.validate(&state.peers)?;
+    Ok((state, Some(origins)))
+}
+
 pub fn load_site_replication_state(host: &'static dyn SiteReplicationHost) -> BoxFuture<'static, S3Result<SiteReplicationState>> {
     Box::pin(async move {
         match host.read_config(SITE_REPLICATION_STATE_PATH).await {
-            Ok(Some(data)) => parse_site_replication_state(&data),
+            Ok(Some(data)) => Ok(load_validated_state(&data, host.read_config(ENDPOINTS_PATH)).await?.0),
             Ok(None) => Ok(SiteReplicationState::default()),
             Err(ConfigLockError::NotInit) => Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string())),
             Err(ConfigLockError::Storage { detail, .. }) => Err(S3Error::with_message(
@@ -433,10 +543,16 @@ pub fn site_replication_remote_peer_deployment_ids(
 pub(crate) fn load_site_replication_state_no_lock<'a>(
     tx: &'a dyn ConfigObjectReadTx,
 ) -> BoxFuture<'a, S3Result<SiteReplicationState>> {
+    Box::pin(async move { Ok(load_state_with_origins_no_lock(tx).await?.0) })
+}
+
+pub(crate) fn load_state_with_origins_no_lock(
+    tx: &dyn ConfigObjectReadTx,
+) -> BoxFuture<'_, S3Result<(SiteReplicationState, Option<RegisteredDataOrigins>)>> {
     Box::pin(async move {
         match tx.read_no_lock(SITE_REPLICATION_STATE_PATH).await {
-            Ok(Some(data)) => parse_site_replication_state(&data),
-            Ok(None) => Ok(SiteReplicationState::default()),
+            Ok(Some(data)) => load_validated_state(&data, tx.read_no_lock(ENDPOINTS_PATH)).await,
+            Ok(None) => Ok((SiteReplicationState::default(), None)),
             Err(err) => Err(S3Error::with_message(
                 S3ErrorCode::InternalError,
                 format!("failed to load site replication state: {err}"),
@@ -447,11 +563,11 @@ pub(crate) fn load_site_replication_state_no_lock<'a>(
 
 pub(crate) fn load_site_replication_state_no_lock_write<'a>(
     tx: &'a dyn ConfigObjectWriteTx,
-) -> BoxFuture<'a, S3Result<SiteReplicationState>> {
+) -> BoxFuture<'a, S3Result<(SiteReplicationState, Option<RegisteredDataOrigins>)>> {
     Box::pin(async move {
         match tx.read_no_lock(SITE_REPLICATION_STATE_PATH).await {
-            Ok(Some(data)) => parse_site_replication_state(&data),
-            Ok(None) => Ok(SiteReplicationState::default()),
+            Ok(Some(data)) => load_validated_state(&data, tx.read_no_lock(ENDPOINTS_PATH)).await,
+            Ok(None) => Ok((SiteReplicationState::default(), None)),
             Err(err) => Err(S3Error::with_message(
                 S3ErrorCode::InternalError,
                 format!("failed to load site replication state: {err}"),
@@ -460,18 +576,34 @@ pub(crate) fn load_site_replication_state_no_lock_write<'a>(
     })
 }
 
-/// Persist-or-clear under an already-held state object lock. Normalizes the
-/// peer map exactly once (the historical persist path normalized twice with
-/// two full clones — P2-22).
+/// Persist or clear under an already-held state object lock. Reject identity
+/// conflicts before either operation, including a collapse to one peer.
 pub fn persist_site_replication_state_no_lock<'a>(
     tx: &'a dyn ConfigObjectWriteTx,
-    mut state: SiteReplicationState,
+    state: SiteReplicationState,
 ) -> BoxFuture<'a, S3Result<()>> {
+    persist_state_with_origins(tx, state, None)
+}
+
+fn persist_state_with_origins(
+    tx: &dyn ConfigObjectWriteTx,
+    mut state: SiteReplicationState,
+    origins: Option<RegisteredDataOrigins>,
+) -> BoxFuture<'_, S3Result<()>> {
     Box::pin(async move {
-        state.peers = normalize_peer_map_by_identity(state.peers);
+        state.peers = identity::normalize_persisted_peers(state.peers)?;
+        if !state.peers.is_empty() {
+            let origins = match origins {
+                Some(origins) => origins,
+                None => load_registered_origins(tx.read_no_lock(ENDPOINTS_PATH)).await?,
+            };
+            origins.validate(&state.peers)?;
+        }
         if state.peers.len() <= 1
             && state.pending_rotation.is_none()
             && !state.removal_pending()
+            && state.rotation_receipts.is_empty()
+            && state.additions.is_empty()
             && state.remove_v2_receipts.is_empty()
             && state.removal_v2_fence.is_none()
         {
@@ -509,15 +641,34 @@ fn downcast_state_value<T: Send + 'static>(boxed: BoxedStateValue) -> S3Result<T
         .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "site replication state update type mismatch"))
 }
 
+enum StateUpdate {
+    Operational(ErasedStateUpdate),
+    Topology(ErasedStateUpdate),
+}
+
 fn update_site_replication_state_when_changed_erased(
     host: &'static dyn SiteReplicationHost,
-    update: ErasedStateUpdate,
+    update: StateUpdate,
 ) -> BoxFuture<'static, S3Result<BoxedStateValue>> {
     with_site_replication_state_lock(host, move |tx| async move {
-        let mut state = load_site_replication_state_no_lock_write(tx.as_ref()).await?;
+        let (mut state, mut origins) = load_site_replication_state_no_lock_write(tx.as_ref()).await?;
+        let update = match update {
+            StateUpdate::Operational(update) => update,
+            StateUpdate::Topology(update) => {
+                // An empty peer map can still carry a pending removal. Check
+                // both objects before any mutation, including a state delete.
+                let registry = match origins {
+                    Some(loaded) => loaded,
+                    None => load_registered_origins(tx.read_no_lock(ENDPOINTS_PATH)).await?,
+                };
+                registry.check_revision_floors(tx.as_ref()).await?;
+                origins = Some(registry);
+                update
+            }
+        };
         match update(&mut state)? {
             StateCommit::Changed(result) => {
-                persist_site_replication_state_no_lock(tx.as_ref(), state).await?;
+                persist_state_with_origins(tx.as_ref(), state, origins).await?;
                 Ok(result)
             }
             StateCommit::Unchanged(result) => Ok(result),
@@ -539,7 +690,7 @@ where
     Box::pin(async move {
         let erased: ErasedStateUpdate =
             Box::new(move |state| update(state).map(|value| StateCommit::Changed(Box::new(value) as BoxedStateValue)));
-        let boxed = update_site_replication_state_when_changed_erased(host, erased).await?;
+        let boxed = update_site_replication_state_when_changed_erased(host, StateUpdate::Operational(erased)).await?;
         downcast_state_value(boxed)
     })
 }
@@ -563,10 +714,10 @@ where
 {
     Box::pin(async move {
         with_site_replication_state_lock(host, move |tx| async move {
-            let state = load_site_replication_state_no_lock_write(tx.as_ref()).await?;
+            let (state, origins) = load_site_replication_state_no_lock_write(tx.as_ref()).await?;
             let (result, changed) = transaction(state).await?;
             if let Some(state) = changed {
-                persist_site_replication_state_no_lock(tx.as_ref(), state).await?;
+                persist_state_with_origins(tx.as_ref(), state, origins).await?;
             }
             Ok(result)
         })
@@ -585,14 +736,40 @@ where
     F: FnOnce(&mut SiteReplicationState) -> S3Result<StateCommit<T>> + Send + 'static,
 {
     Box::pin(async move {
-        let erased: ErasedStateUpdate = Box::new(move |state| {
-            update(state).map(|commit| match commit {
-                StateCommit::Changed(value) => StateCommit::Changed(Box::new(value) as BoxedStateValue),
-                StateCommit::Unchanged(value) => StateCommit::Unchanged(Box::new(value) as BoxedStateValue),
-            })
-        });
-        let boxed = update_site_replication_state_when_changed_erased(host, erased).await?;
+        let boxed =
+            update_site_replication_state_when_changed_erased(host, StateUpdate::Operational(erase_state_update(update))).await?;
         downcast_state_value(boxed)
+    })
+}
+
+/// Admit a topology mutation only while every previously registered deployment
+/// has a current management binding. Ordinary data delivery and registration
+/// recovery deliberately do not depend on the health of unrelated bindings.
+pub fn update_site_replication_topology_when_changed<T, F>(
+    host: &'static dyn SiteReplicationHost,
+    update: F,
+) -> BoxFuture<'static, S3Result<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut SiteReplicationState) -> S3Result<StateCommit<T>> + Send + 'static,
+{
+    Box::pin(async move {
+        let boxed =
+            update_site_replication_state_when_changed_erased(host, StateUpdate::Topology(erase_state_update(update))).await?;
+        downcast_state_value(boxed)
+    })
+}
+
+fn erase_state_update<T, F>(update: F) -> ErasedStateUpdate
+where
+    T: Send + 'static,
+    F: FnOnce(&mut SiteReplicationState) -> S3Result<StateCommit<T>> + Send + 'static,
+{
+    Box::new(move |state| {
+        update(state).map(|commit| match commit {
+            StateCommit::Changed(value) => StateCommit::Changed(Box::new(value) as BoxedStateValue),
+            StateCommit::Unchanged(value) => StateCommit::Unchanged(Box::new(value) as BoxedStateValue),
+        })
     })
 }
 

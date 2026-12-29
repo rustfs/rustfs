@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(super) mod start_v5;
+
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::object_store_from_envelope;
 use crate::admin::storage_api::error::StorageError;
@@ -585,8 +587,22 @@ pub struct RebalanceStart {}
 impl Operation for RebalanceStart {
     #[tracing::instrument(skip_all)]
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let id = Self::activate(&req, None).await?;
+        let resp = RebalanceResp { id };
+        let data = serde_json::to_string(&resp)
+            .map_err(|e| s3_error!(InternalError, "failed to serialize rebalance start response: {}", e))?;
+
+        let mut header = HeaderMap::new();
+        header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
+    }
+}
+
+impl RebalanceStart {
+    async fn activate(req: &AdminRequest, request: Option<(uuid::Uuid, Option<String>)>) -> S3Result<String> {
         let request_id = admin_request_id(req.headers()).unwrap_or_default().to_string();
-        let remote_addr = admin_remote_addr(&req).unwrap_or_default();
+        let remote_addr = admin_remote_addr(req).unwrap_or_default();
         info!(
             event = EVENT_ADMIN_REBALANCE_STATE,
             component = LOG_COMPONENT_ADMIN,
@@ -625,12 +641,20 @@ impl Operation for RebalanceStart {
 
         if store.pools.len() == 1 {
             log_rebalance_request_rejected("start", "single_pool_not_supported", &request_id, &actor, &remote_addr);
-            return Err(s3_error!(NotImplemented));
+            return Err(if request.is_some() {
+                s3_error!(PreconditionFailed)
+            } else {
+                s3_error!(NotImplemented)
+            });
         }
 
         if store.is_decommission_running().await {
             log_rebalance_request_rejected("start", "decommission_in_progress", &request_id, &actor, &remote_addr);
-            return Err(s3_error!(InvalidRequest, "cannot start rebalance while decommission is in progress"));
+            return Err(if request.is_some() {
+                s3_error!(OperationAborted)
+            } else {
+                s3_error!(InvalidRequest, "cannot start rebalance while decommission is in progress")
+            });
         }
 
         if store.is_rebalance_conflicting_with_decommission().await {
@@ -648,11 +672,21 @@ impl Operation for RebalanceStart {
             &actor,
             &remote_addr,
             &mut fleet_proof_deadline,
-            || store.init_rebalance_start_from_inventory(),
+            || match &request {
+                None => store.init_rebalance_start_from_inventory(),
+                Some((id, previous)) => store.init_rebalance_start_for_request(
+                    *id,
+                    previous.clone(),
+                    crate::pool_reload::lock_maintenance_for_rebalance(store.clone()),
+                ),
+            },
         )
         .await
         {
             Ok(id) => id,
+            Err(StorageError::PreconditionFailed | StorageError::DecommissionAlreadyRunning) if request.is_some() => {
+                return Err(s3_error!(OperationAborted));
+            }
             Err(StorageError::DecommissionAlreadyRunning) => {
                 log_rebalance_request_rejected("start", "decommission_in_progress", &request_id, &actor, &remote_addr);
                 return Err(s3_error!(InvalidRequest, "cannot start rebalance while decommission is in progress"));
@@ -661,6 +695,7 @@ impl Operation for RebalanceStart {
                 log_rebalance_request_rejected("start", "rebalance_already_in_progress", &request_id, &actor, &remote_addr);
                 return Err(s3_error!(OperationAborted, "rebalance is already in progress"));
             }
+            Err(_) if request.is_some() => return Err(s3_error!(ServiceUnavailable)),
             Err(e) => {
                 return Err(rebalance_init_failure_error(&e));
             }
@@ -885,14 +920,7 @@ impl Operation for RebalanceStart {
             );
         }
 
-        let resp = RebalanceResp { id };
-        let data = serde_json::to_string(&resp)
-            .map_err(|e| s3_error!(InternalError, "failed to serialize rebalance start response: {}", e))?;
-
-        let mut header = HeaderMap::new();
-        header.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-
-        Ok(AdminResponse::with_headers(StatusCode::OK, Body::from(data), header))
+        Ok(id)
     }
 }
 

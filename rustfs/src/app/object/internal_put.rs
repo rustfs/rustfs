@@ -265,6 +265,20 @@ impl DefaultObjectUsecase {
     where
         B: Stream<Item = io::Result<Bytes>> + Send + Sync + 'static,
     {
+        self.internal_put_object_with_sse_s3(ctx, body, false).await
+    }
+
+    /// An inventory report may explicitly request SSE-S3. Otherwise retain
+    /// the destination bucket's ordinary encryption defaults.
+    pub(crate) async fn internal_put_object_with_sse_s3<B>(
+        &self,
+        ctx: InternalPutContext,
+        body: B,
+        request_sse_s3: bool,
+    ) -> Result<ObjectInfo, ApiError>
+    where
+        B: Stream<Item = io::Result<Bytes>> + Send + Sync + 'static,
+    {
         let start_time = Instant::now();
         let InternalPutContext {
             bucket,
@@ -310,7 +324,7 @@ impl DefaultObjectUsecase {
             max_content_length: None,
             version_id: None,
             sse: PutObjectSseInput {
-                server_side_encryption: None,
+                server_side_encryption: request_sse_s3.then(|| "AES256".to_owned()),
                 ssekms_key_id: None,
                 bucket_key_enabled: None,
                 sse_customer_algorithm: None,

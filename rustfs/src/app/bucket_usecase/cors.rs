@@ -18,6 +18,8 @@ use super::*;
 use rustfs_gateway_types::cors_tagging::parse_cors;
 use rustfs_gateway_types::persistence::serialize_cors_dto;
 
+const EVENT_SITE_REPLICATION_BUCKET_CORS_HOOK_FAILED: &str = "site_replication_bucket_cors_hook_failed";
+
 impl DefaultBucketUsecase {
     /// Removes the CORS document of `input.bucket`; audited as an audit-only operation.
     ///
@@ -48,16 +50,10 @@ impl DefaultBucketUsecase {
                         .await
                         .map_err(ApiError::from)?;
 
-                    delete_bucket_config_for_incarnation(bucket, BUCKET_CORS_CONFIG, expected_incarnation_id)
+                    let updated = delete_bucket_config_for_incarnation(bucket, BUCKET_CORS_CONFIG, expected_incarnation_id)
                         .await
                         .map_err(ApiError::from)?;
-
-                    notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket cors", request_context, false).await;
-
-                    let item = sr_bucket_meta_item(bucket.to_owned(), "cors-config");
-                    if let Err(err) = site_replication_bucket_meta_hook(item).await {
-                        warn!(bucket = %bucket, error = ?err, "site replication bucket cors delete hook failed");
-                    }
+                    publish_bucket_cors(bucket, None, updated, request_context).await;
 
                     Ok(gateway_dto::DeleteBucketCorsOutput::default())
                 }
@@ -148,25 +144,16 @@ impl DefaultBucketUsecase {
                         .await
                         .map_err(ApiError::from)?;
 
-                    rustfs_gateway::validate_cors(&input.cors_configuration).map_err(|rejection| {
-                        let Ok(code) = rejection.code().as_str().parse::<S3ErrorCode>();
-                        S3Error::with_message(code, rejection.reason())
-                    })?;
-
-                    let cors_configuration = parse_cors(&serialize_cors_dto(&input.cors_configuration))
-                        .map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))?;
-                    let data = serialize_config(&cors_configuration)?;
-                    update_bucket_config_for_incarnation(bucket, BUCKET_CORS_CONFIG, data.clone(), expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
-
-                    notify_bucket_metadata_reload(bucket.to_owned(), "put bucket cors", request_context, false).await;
-
-                    let mut item = sr_bucket_meta_item(bucket.to_owned(), "cors-config");
-                    item.cors = Some(String::from_utf8(data).map_err(to_internal_error)?);
-                    if let Err(err) = site_replication_bucket_meta_hook(item).await {
-                        warn!(bucket = %bucket, error = ?err, "site replication bucket cors hook failed");
-                    }
+                    let document = encode_bucket_cors(&input.cors_configuration)?;
+                    let updated = update_bucket_config_for_incarnation(
+                        bucket,
+                        BUCKET_CORS_CONFIG,
+                        document.as_bytes().to_vec(),
+                        expected_incarnation_id,
+                    )
+                    .await
+                    .map_err(ApiError::from)?;
+                    publish_bucket_cors(bucket, Some(document), updated, request_context).await;
 
                     Ok(gateway_dto::PutBucketCorsOutput::default())
                 }
@@ -176,6 +163,63 @@ impl DefaultBucketUsecase {
         }
         .boxed()
         .await
+    }
+}
+
+fn encode_bucket_cors(configuration: &gateway_dto::CorsConfiguration) -> rustfs_s3_types::S3Result<String> {
+    rustfs_gateway::validate_cors(configuration).map_err(|rejection| {
+        let Ok(code) = rejection.code().as_str().parse::<S3ErrorCode>();
+        S3Error::with_message(code, rejection.reason())
+    })?;
+    let configuration =
+        parse_cors(&serialize_cors_dto(configuration)).map_err(|err| rustfs_s3_types::s3_error!(MalformedXML, "{err}"))?;
+    String::from_utf8(serialize_config(&configuration)?).map_err(to_internal_error)
+}
+
+pub(crate) async fn replace_bucket_cors(
+    envelope: &RequestEnvelope,
+    bucket: &str,
+    snapshot: &metadata_sys::BucketSettingsSnapshot,
+    configuration: Option<gateway_dto::CorsConfiguration>,
+) -> rustfs_s3_types::S3Result<time::OffsetDateTime> {
+    let document = configuration.as_ref().map(encode_bucket_cors).transpose()?;
+    let data = document.as_deref().unwrap_or_default().as_bytes().to_vec();
+    let updated = snapshot.replace_cors(data).await.map_err(|error| match error {
+        StorageError::PreconditionFailed | StorageError::BucketNotFound(_) => {
+            let mut error = S3Error::new(S3ErrorCode::Custom("EtagMismatch".into()));
+            error.set_status_code(StatusCode::CONFLICT);
+            error
+        }
+        StorageError::InvalidArgument(_, _, message) => rustfs_s3_types::s3_error!(InvalidArgument, "{message}"),
+        _ => rustfs_s3_types::s3_error!(ServiceUnavailable, "bucket CORS update could not be confirmed"),
+    })?;
+    publish_bucket_cors(bucket, document, updated, envelope.request_context().cloned()).await;
+    Ok(updated)
+}
+
+async fn publish_bucket_cors(
+    bucket: &str,
+    document: Option<String>,
+    updated: time::OffsetDateTime,
+    request_context: Option<request_context::RequestContext>,
+) {
+    let operation = if document.is_some() {
+        "put bucket cors"
+    } else {
+        "delete bucket cors"
+    };
+    notify_bucket_metadata_reload(bucket.to_owned(), operation, request_context, false).await;
+    let mut item = sr_bucket_meta_item(bucket.to_owned(), "cors-config");
+    item.cors = document;
+    item.updated_at = Some(updated);
+    if site_replication_bucket_meta_hook(item).await.is_err() {
+        warn!(
+            event = EVENT_SITE_REPLICATION_BUCKET_CORS_HOOK_FAILED,
+            component = LOG_COMPONENT_APP,
+            subsystem = LOG_SUBSYSTEM_BUCKET,
+            bucket = %bucket,
+            "Site replication bucket CORS hook failed"
+        );
     }
 }
 

@@ -19,6 +19,7 @@ use super::request_body::UploadChunks;
 use super::*;
 use crate::app::RequestEnvelope;
 use crate::app::storage_api::object_usecase::contract::http::HTTPPreconditions;
+use crate::app::storage_api::object_usecase::sse::resolve_bucket_object_lock_config_state;
 use futures::FutureExt;
 use rustfs_gateway_stream::Body as NativeBody;
 use rustfs_rio::SharedTrailerSource;
@@ -1323,6 +1324,9 @@ fn apply_hoisted_put_headers(input: &mut PutObjectWriteInput, headers: &HeaderMa
     if input.ssekms_key_id.is_none() {
         input.ssekms_key_id = super::shared::optional_header_string(headers, "x-amz-server-side-encryption-aws-kms-key-id")?;
     }
+    if input.bucket_key_enabled.is_none() {
+        input.bucket_key_enabled = super::shared::optional_header_bool(headers, rustfs_sse::BUCKET_KEY_HEADER)?;
+    }
     if input.checksum_crc32.is_none() {
         input.checksum_crc32 = super::shared::optional_header_string(headers, "x-amz-checksum-crc32")?;
     }
@@ -1486,6 +1490,7 @@ impl DefaultObjectUsecase {
             expires,
             tagging,
             metadata,
+            ignore_ec_block_size_hint,
             version_id,
             server_side_encryption,
             sse_customer_algorithm,
@@ -1503,9 +1508,9 @@ impl DefaultObjectUsecase {
         } = input;
 
         // POST form uploads share the storage path but are a distinct S3
-        // operation.  The V1 hint is defined for direct PutObject only, so a
-        // POST field remains ordinary user metadata and never selects layout.
-        let ec_block_size_hint = if is_post_object {
+        // operation. The V1 hint is defined for direct PutObject only. POST and
+        // protocol metadata remain ordinary user metadata and never select layout.
+        let ec_block_size_hint = if is_post_object || ignore_ec_block_size_hint {
             None
         } else {
             extract_ec_block_size_hint(envelope.headers(), metadata.as_ref())?
@@ -1913,10 +1918,16 @@ impl DefaultObjectUsecase {
         };
 
         let sse_config_stage_start = put_stage_metrics_enabled.then(Instant::now);
-        let bucket_sse_config = match &origin {
+        let bucket_metadata = match &origin {
             PutObjectOrigin::Managed { .. } => None,
             PutObjectOrigin::S3 { .. } | PutObjectOrigin::Internal { .. } => {
-                let config = load_bucket_default_sse_config(&bucket).await;
+                Some(store.instance_bucket_metadata_sys().await.map_err(ApiError::from)?)
+            }
+        };
+        let bucket_sse_config = match &bucket_metadata {
+            None => None,
+            Some(metadata) => {
+                let config = super::shared::classify_bucket_default_sse_lookup(&bucket, metadata.get_sse_config(&bucket).await);
                 #[cfg(test)]
                 let config = injected_put_storage_failure(PutStorageTestStage::DefaultSse)
                     .map_or(config, |err| Err(ApiError::from(err).into()));
@@ -1933,6 +1944,21 @@ impl DefaultObjectUsecase {
             found = bucket_sse_config.is_some(),
             "Bucket SSE configuration lookup completed"
         );
+
+        // Validate the request's own SSE headers before a bucket default can fill in
+        // the algorithm, matching the gateway's wire-header validation for presigned
+        // requests whose headers were hoisted from the query string.
+        let ssekms_context = extract_ssekms_context_from_headers(headers)?;
+        validate_sse_headers_for_write(
+            server_side_encryption.as_deref(),
+            ssekms_key_id.as_ref(),
+            ssekms_context.as_ref(),
+            sse_customer_algorithm.as_ref(),
+            sse_customer_key.as_ref(),
+            sse_customer_key_md5.as_ref(),
+            true, // PutObject requires all three: algorithm, key, key_md5
+            bucket_key_enabled,
+        )?;
 
         let original_sse = server_side_encryption.clone();
         let (mut effective_sse, mut effective_kms_key_id) = match &origin {
@@ -1992,27 +2018,16 @@ impl DefaultObjectUsecase {
             );
         }
 
-        // Validate SSE-C headers early: reject partial/invalid combinations per S3 spec
-        validate_sse_headers_for_write(
-            effective_sse.as_deref(),
-            effective_kms_key_id.as_ref(),
-            extract_ssekms_context_from_headers(headers)?.as_ref(),
-            sse_customer_algorithm.as_ref(),
-            sse_customer_key.as_ref(),
-            sse_customer_key_md5.as_ref(),
-            true, // PutObject requires all three: algorithm, key, key_md5
-        )?;
-
         let mut metadata = user_metadata;
         let has_explicit_object_lock_retention = object_lock.mode.is_some()
             || object_lock.retain_until_date.is_some()
             || has_replication_retention_update(headers, inbound_replication_put);
         let object_lock_config_stage_start = put_stage_metrics_enabled.then(Instant::now);
-        let object_lock_config_state = match &origin {
+        let object_lock_config_state = match &bucket_metadata {
             // Managed admission verified persisted configuration under its retained lifecycle guard.
-            PutObjectOrigin::Managed { .. } => metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
-            PutObjectOrigin::S3 { .. } | PutObjectOrigin::Internal { .. } => {
-                load_bucket_object_lock_config_state(&bucket).await?
+            None => metadata_sys::ObjectLockConfigState::ConfirmedAbsent,
+            Some(metadata) => {
+                resolve_bucket_object_lock_config_state(&bucket, metadata.find_object_lock_config_state(&bucket).await)?
             }
         };
         rustfs_io_metrics::record_put_object_stage_duration_from("app_object_lock_config_lookup", object_lock_config_stage_start);
@@ -2035,13 +2050,14 @@ impl DefaultObjectUsecase {
                 }),
                 ..Default::default()
             },
-            PutObjectOrigin::S3 { .. } | PutObjectOrigin::Internal { .. } => put_opts_with_replication_authorization(
+            PutObjectOrigin::S3 { .. } | PutObjectOrigin::Internal { .. } => put_opts_with_bucket_metadata(
                 &bucket,
                 &key,
                 version_id.clone(),
                 headers,
                 metadata.clone(),
                 origin.replication_request_authorized(),
+                bucket_metadata.as_ref(),
             )
             .await
             .map_err(ApiError::from)?,
@@ -2398,8 +2414,6 @@ impl DefaultObjectUsecase {
                 (PutObjectCompletion::Internal(event.flatten().map(Box::new)), Some(request_context))
             }
         };
-        let ssekms_context = extract_ssekms_context_from_headers(headers)?;
-
         // Apply encryption using unified SSE API.
         let encryption_stage_start = put_stage_metrics_enabled.then(Instant::now);
         let write_principal = origin.sse_principal();

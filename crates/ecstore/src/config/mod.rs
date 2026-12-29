@@ -71,7 +71,11 @@ impl ConfigSys {
         let resolved_sc = storageclass::lookup_config_for_pools(&sc_kvs, &set_drive_counts)?;
         api.enforce_and_persist_erasure_policy_lock(&resolved_sc).await?;
 
+        let instance = api.weak_instance_ctx();
         lookup_configs(&mut cfg, api).await?;
+        if let Some(instance) = instance.upgrade() {
+            instance.record_startup_config(&cfg);
+        }
 
         set_global_server_config(cfg);
 

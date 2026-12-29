@@ -16,32 +16,41 @@
 //!
 //! Responsible for: [`assemble`], a gateway service that decides each claimed request, once its
 //! signature is verified and before any of its body is read, by the admin router's own access rule
-//! (`S3Router::admit`), and then answers it by the router's route table (`dispatch`), holding at
-//! most legacy RustFS's 1 MiB of its body — the admin, table-catalog and profiling prefixes
-//! as one claimed operation, the STS form at `/`, and the query-discriminated extension and
-//! Object Lambda rows the gateway's RustFS dialect declares.
+//! (`S3Router::admit`), and then answers it by the router's route table (`dispatch`). The legacy
+//! claimed operation, STS form at `/`, and dialect extension and Object Lambda rows use the
+//! legacy 1 MiB body limit. Signed v5 JSON reads use the per-operation bounds.
 //! NOT responsible for: which requests reach it (`server/stack.rs`), any access decision or route
 //! (the admin router), or the ten system reads `admin.rs` serves natively.
 //! Upstream: `server/stack.rs`. Downstream: the gateway signature verifier and the admin router.
 
 mod native_authority;
 mod native_routes;
+mod speed_tests;
+
+use self::speed_tests::{ClientSpeedTest, PeerSpeedTest};
 
 use super::{GatewayAssembly, GatewayAssemblyError, GatewayStack};
 use crate::admin::operation::AdminResponse;
-use crate::admin::router::{AdminOperation, S3Router, dispatch, object_lambda_target, serve_object_lambda};
+use crate::admin::router::{AdminOperation, S3Router, dispatch, dispatch_streamed_v5, object_lambda_target, serve_object_lambda};
 use crate::app::RequestEnvelope;
+use crate::module_switches::is_audit_module_enabled;
 use crate::runtime_sources::ServerContextSlot;
 use crate::server::gateway_handlers::handler_error;
-use crate::storage_api::server::http::access::{ReqInfo, VerifiedSignature};
+use crate::storage_api::server::event::spawn_delivery;
+use crate::storage_api::server::http::access::{DenialAuditor, ReqInfo, VerifiedSignature};
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Uri};
 use http_body::Body as _;
 use pin_project_lite::pin_project;
+use rustfs_audit::{
+    AuditLogger,
+    entity::{ApiDetailsBuilder, AuditEntryBuilder},
+};
 use rustfs_gateway::sig::SigService;
 use rustfs_gateway::{
     Authorizer, AuthzRequest, BoxFuture, Decision, Handler, HandlerError, HandlerResult, InputAuthzRequest, InputDecisions,
-    OWNED_RESPONSE_HEADERS, Operation, OperationFloor, Req, RequestContext as AuthzContext, Resp, SigV4Authenticator,
+    OWNED_RESPONSE_HEADERS, Operation, OperationFloor, Req, RequestContext as AuthzContext, RequestEvent, Resp,
+    SigV4Authenticator,
 };
 use rustfs_gateway_adapter::{IamKeyLookup, RootSource};
 use rustfs_gateway_core::codec::{CodecError, EncodedResponse, MetaView, OperationCodec, RequestBody, RequestBodyMode};
@@ -53,6 +62,9 @@ use rustfs_gateway_core::registry::{HandlerDeadlineClass, OperationSpec};
 use rustfs_gateway_core::route::{FormClaim, ShadowingDecl};
 use rustfs_gateway_core::{DerivedResourceError, NoDerived};
 use rustfs_gateway_dialect_rustfs_admin::native::extensions::control_plane;
+use rustfs_gateway_dialect_rustfs_admin::native::ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_check_keys as vector_keys;
+use rustfs_gateway_dialect_rustfs_admin::native::ops::post_v5_vector_buckets_by_vector_bucket_indexes_by_index_vectors_query_by_key as vector_query;
+use rustfs_gateway_dialect_rustfs_admin::native::ops::put_media_v5_uploads_by_upload as write_upload;
 // Keep codec-only operations out of the grouped `ops::{...}` import: the pinned gateway
 // admin-route inventory collector reads that group as the borrowed control-plane table.
 use rustfs_gateway_dialect_rustfs_admin::ops::sts_form_post::StsFormPost;
@@ -67,8 +79,9 @@ use rustfs_gateway_dialect_rustfs_admin::{
     AdminOperation as DialectAdminOperation, AdminResponse as WireResponse, CLAIMS, OVERLAY, TABLE_CATALOG_PREFIXES, admin,
 };
 use rustfs_gateway_stream::{ByteStream, PayloadCaps, PayloadRead, PayloadStream, StreamError, TrailingHeaders};
-use rustfs_s3_types::{Body, s3_error};
+use rustfs_s3_types::{Body, EventName, s3_error};
 use rustfs_utils::hash::EMPTY_STRING_SHA256_HASH;
+use rustfs_utils::logging::MaskedAccessKey;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
@@ -274,6 +287,7 @@ fn dialect() -> Result<Dialect, GatewayAssemblyError> {
             .copied()
             .ok_or(GatewayAssemblyError::AdminOverlayMissing)?,
     );
+    rows.extend([ClientSpeedTest::row(), PeerSpeedTest::row()]);
     rows.extend_from_slice(control_plane::ROWS);
     native_routes::append_rows(&mut rows);
     let record = RECORD.get_or_init(|| DialectOverlay {
@@ -290,7 +304,9 @@ fn dialect() -> Result<Dialect, GatewayAssemblyError> {
             shadows: SPEEDTEST_SHADOWS,
             bucket_param: PostV3SpeedtestClientDevnull::BUCKET,
         })
-        .declare_form::<StsForm>(STS_ROUTE);
+        .declare_form::<StsForm>(STS_ROUTE)
+        .declare_claimed::<ClientSpeedTest>(ClientSpeedTest::ROUTE)
+        .declare_claimed::<PeerSpeedTest>(PeerSpeedTest::ROUTE);
     let builder = control_plane::declare(builder);
     native_routes::declare(builder)
         .build()
@@ -330,6 +346,7 @@ fn object_lambda_dialect() -> Result<Dialect, GatewayAssemblyError> {
             .copied()
             .ok_or(GatewayAssemblyError::AdminOverlayMissing)?,
     );
+    rows.extend([ClientSpeedTest::row(), PeerSpeedTest::row()]);
     rows.extend_from_slice(control_plane::ROWS);
     let record = RECORD.get_or_init(|| DialectOverlay {
         name: "rustfs-control-plane-object-lambda",
@@ -345,7 +362,9 @@ fn object_lambda_dialect() -> Result<Dialect, GatewayAssemblyError> {
             shadows: SPEEDTEST_SHADOWS,
             bucket_param: PostV3SpeedtestClientDevnull::BUCKET,
         })
-        .declare_form::<StsForm>(STS_ROUTE);
+        .declare_form::<StsForm>(STS_ROUTE)
+        .declare_claimed::<ClientSpeedTest>(ClientSpeedTest::ROUTE)
+        .declare_claimed::<PeerSpeedTest>(PeerSpeedTest::ROUTE);
     control_plane::declare(builder)
         .build()
         .map_err(GatewayAssemblyError::AdminDialect)
@@ -374,6 +393,8 @@ fn assemble_object_lambda_fallback(
         .dialect(&object_lambda_dialect()?)
         .register::<ControlPlane, _>(Arc::clone(&host))
         .register::<PostV3SpeedtestClientDevnull, _>(Arc::clone(&host))
+        .register::<ClientSpeedTest, _>(Arc::clone(&host))
+        .register::<PeerSpeedTest, _>(Arc::clone(&host))
         .register::<StsForm, _>(Arc::clone(&host))
         .register::<ResetBucketReplication, _>(Arc::clone(&host))
         .register::<GetReplicationResetStatus, _>(Arc::clone(&host))
@@ -385,6 +406,51 @@ fn assemble_object_lambda_fallback(
         .register::<ListenBucketNotification, _>(host)
         .build()
         .map_err(GatewayAssemblyError::Service)
+}
+
+pub(super) fn audit_bucket_mutation(event: &RequestEvent<'_>) {
+    use rustfs_gateway_dialect_rustfs_admin::native::ops;
+    let (operation, template) = match event.operation {
+        Some(ops::patch_v5_buckets_by_bucket_quota::NAME) => {
+            ("UpdateBucketQuota", ops::patch_v5_buckets_by_bucket_quota::ROWS[0].template)
+        }
+        Some(ops::post_v5_buckets_by_bucket_quota_clear::NAME) => {
+            ("ClearBucketQuota", ops::post_v5_buckets_by_bucket_quota_clear::ROWS[0].template)
+        }
+        Some(ops::patch_v5_buckets_by_bucket_settings::NAME) => {
+            ("UpdateBucketSettings", ops::patch_v5_buckets_by_bucket_settings::ROWS[0].template)
+        }
+        Some(ops::post_v5_buckets_by_bucket_settings_clear::NAME) => {
+            ("ClearBucketSetting", ops::post_v5_buckets_by_bucket_settings_clear::ROWS[0].template)
+        }
+        _ => return,
+    };
+    if !is_audit_module_enabled() {
+        return;
+    }
+    let Some(identity) = event.identity else {
+        return;
+    };
+    let access_key = identity.access_key_id();
+    let success = (200..300).contains(&event.status);
+    let entry = || {
+        let api = ApiDetailsBuilder::new()
+            .name(operation)
+            .status(if success { "success" } else { "failure" })
+            .status_code(i32::from(event.status))
+            .build();
+        AuditEntryBuilder::new("1.0", EventName::AuditS3Operation, operation, api)
+            .request_id(event.request_id.as_str())
+            .req_path(template)
+            .access_key(MaskedAccessKey(access_key).to_string())
+            .build()
+    };
+    if (400..500).contains(&event.status) {
+        DenialAuditor::global().audit_if_admitted(false, Some(access_key), || (None, entry()));
+    } else {
+        let entry = entry();
+        spawn_delivery(async move { AuditLogger::log(entry).await });
+    }
 }
 
 /// Assembles the host over `router`, the admin router the legacy stack mounts.
@@ -418,6 +484,8 @@ pub(super) fn assemble(
         .dialect(&dialect()?)
         .register::<ControlPlane, _>(Arc::clone(&host))
         .register::<PostV3SpeedtestClientDevnull, _>(Arc::clone(&host))
+        .register::<ClientSpeedTest, _>(Arc::clone(&host))
+        .register::<PeerSpeedTest, _>(Arc::clone(&host))
         .register::<StsForm, _>(Arc::clone(&host))
         .register::<ResetBucketReplication, _>(Arc::clone(&host))
         .register::<GetReplicationResetStatus, _>(Arc::clone(&host))
@@ -581,7 +649,9 @@ struct Admission {
 
 /// Whether this host has a handler for `operation`.
 fn served(operation: &str) -> bool {
-    [NAME, STS_NAME].contains(&operation) || BORROWED.contains(&operation) || native_routes::contains(operation)
+    [NAME, STS_NAME, ClientSpeedTest::NAME, PeerSpeedTest::NAME].contains(&operation)
+        || BORROWED.contains(&operation)
+        || native_routes::contains(operation)
 }
 
 /// The decision once the rule has admitted a request: a served operation, or any signed request,
@@ -620,6 +690,9 @@ impl Admission {
                     .map_err(handler_error)?;
             }
             if let Err(error) = native_authority::authorize(context, request, head, &self.server_ctx).await {
+                if request.operation == write_upload::NAME {
+                    return Err(upload_handler_error(error));
+                }
                 if error.code() == &rustfs_s3_types::S3ErrorCode::AccessDenied {
                     return Ok(Decision::Deny);
                 }
@@ -690,9 +763,15 @@ where
 {
     async fn call(&self, request: Req<O>) -> HandlerResult<O> {
         let router = &self.router;
-        // The legacy stack marks no custom-route request as SigV4-verified, so neither does this.
-        let mut envelope = RequestEnvelope::from_gateway(request.context(), &self.server_ctx, VerifiedSignature::default())
-            .map_err(handler_error)?;
+        // Preserve legacy custom-route semantics. Only the signed vector reads
+        // carry Gateway's verification evidence into native vector admission.
+        let signature = if matches!(O::NAME, vector_keys::NAME | vector_query::NAME) {
+            super::super::gateway_handlers::verified_signature(request.context())
+        } else {
+            VerifiedSignature::default()
+        };
+        let mut envelope =
+            RequestEnvelope::from_gateway(request.context(), &self.server_ctx, signature).map_err(handler_error)?;
         if let Some(info) = request.context().transport_extensions().get::<ReqInfo>() {
             envelope.install_req_info(info.clone());
         }
@@ -711,6 +790,12 @@ where
         }
         // `Admission` ran `S3Router::admit` on this request before its body was read.
         let body = request.into_input().into_admin_body();
+        if matches!(O::NAME, write_upload::NAME | ClientSpeedTest::NAME | PeerSpeedTest::NAME) {
+            let response = dispatch_streamed_v5(router, envelope, body)
+                .await
+                .map_err(upload_handler_error)?;
+            return respond(response, false);
+        }
         let object_lambda = object_lambda_target(envelope.method(), envelope.uri());
         let protect_lambda = router.console_enabled() && object_lambda.is_some();
         let response = match object_lambda {
@@ -720,6 +805,23 @@ where
         .map_err(handler_error)?;
         respond(response, protect_lambda)
     }
+}
+
+fn upload_handler_error(error: rustfs_s3_types::S3Error) -> HandlerError {
+    let error = if error.code() == &rustfs_s3_types::S3ErrorCode::AccessDenied {
+        // A valid signature reached the upload permission check. Keep it distinct
+        // from the gateway's unauthenticated refusal.
+        HandlerError::new(
+            rustfs_gateway::ErrorCode::custom(
+                crate::admin::handlers::admin_v5::UPLOAD_PERMISSION_DENIED.to_owned(),
+                http::StatusCode::FORBIDDEN,
+            ),
+            "The caller does not have permission.",
+        )
+    } else {
+        handler_error(error)
+    };
+    error.with_partial_body_refusal()
 }
 
 /// The handler's answer as the gateway writes it: its status, its headers except those the

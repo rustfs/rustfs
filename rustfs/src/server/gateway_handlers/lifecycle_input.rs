@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! Checks incoming lifecycle rules and converts them to the native persisted shape.
-//! It preserves request-local dates and their precision for validation in the use case.
+//! Request dates keep their written precision but are normalized to the UTC instant, so the gateway
+//! and persisted validators both apply the S3 midnight-UTC rule and the stored date is that instant.
 
 use crate::app::bucket_usecase::{PreparedLifecycleConfiguration, validate_lifecycle_rule_status};
 use rustfs_gateway::LifecycleRequestDates;
@@ -29,12 +30,14 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 fn date_from_gateway(value: Option<Timestamp>, source_date: Option<&str>) -> std::io::Result<Option<String>> {
     value
         .map(|value| {
-            if let Some(source_date) = source_date {
-                return Ok(source_date.to_owned());
-            }
-            let nanos = i128::from(value.secs()) * 1_000_000_000 + i128::from(value.subsec_nanos());
-            OffsetDateTime::from_unix_timestamp_nanos(nanos)
-                .map_err(std::io::Error::other)?
+            let date = match source_date.map(|source_date| OffsetDateTime::parse(source_date, &Rfc3339)) {
+                Some(Ok(source_date)) => source_date,
+                _ => {
+                    let nanos = i128::from(value.secs()) * 1_000_000_000 + i128::from(value.subsec_nanos());
+                    OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(std::io::Error::other)?
+                }
+            };
+            date.to_offset(time::UtcOffset::UTC)
                 .format(&Rfc3339)
                 .map_err(std::io::Error::other)
         })
@@ -46,7 +49,7 @@ pub(crate) fn prepare_lifecycle_configuration(
     dates: Option<&LifecycleRequestDates>,
     minimum: Option<&dto::TransitionDefaultMinimumObjectSize>,
 ) -> PreparedLifecycleConfiguration {
-    let Some(mut configuration) = configuration else {
+    let Some(configuration) = configuration else {
         return PreparedLifecycleConfiguration::Missing;
     };
     if validate_lifecycle_rule_status(configuration.rules.iter().map(|rule| rule.status.as_str())).is_err() {
@@ -55,32 +58,9 @@ pub(crate) fn prepare_lifecycle_configuration(
     let Ok(minimum) = minimum.map(|value| value.as_str().parse()).transpose() else {
         return PreparedLifecycleConfiguration::InvalidTransitionMinimum;
     };
-    if let Some(dates) = dates {
-        for (index, rule) in configuration.rules.iter_mut().enumerate() {
-            if let Some(expiration) = &mut rule.expiration {
-                use_local_clock(&mut expiration.date, dates.expiration(index));
-            }
-            for (position, transition) in rule.transitions.iter_mut().enumerate() {
-                use_local_clock(&mut transition.date, dates.transition(index, position));
-            }
-        }
-    }
     let validation = rustfs_gateway::validate_lifecycle(&configuration);
     let converted = lifecycle_configuration_from_gateway(configuration, dates, minimum);
     PreparedLifecycleConfiguration::Prepared(converted.map(|config| (config, validation)))
-}
-
-// RustFS checks midnight in the supplied offset. The gateway checks the UTC clock,
-// so project the same wall time for that check only. Conversion uses the source text.
-fn use_local_clock(date: &mut Option<Timestamp>, source: Option<&str>) {
-    if let (Some(date), Some(source)) = (date, source)
-        && !source.ends_with('Z')
-        && let Ok(local) = OffsetDateTime::parse(source, &Rfc3339)
-        && let Ok(clock) =
-            Timestamp::from_secs_nanos(local.replace_offset(time::UtcOffset::UTC).unix_timestamp(), local.nanosecond())
-    {
-        *date = clock;
-    }
 }
 
 fn lifecycle_configuration_from_gateway(

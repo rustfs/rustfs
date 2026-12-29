@@ -1,0 +1,1 @@
+for="198.51.100.42:4711";proto=https;host="s3.example.com", for="[2001:db8::9]";proto=http

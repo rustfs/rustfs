@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::reservation::{LedgerView, read_durable_usage};
 use super::{
     BucketQuota, QUOTA_RESERVATION_PROTOCOL_V2, QuotaCheckResult, QuotaError, QuotaMigrationSkipReason, QuotaOperation,
     QuotaProtocolMigration,
@@ -43,6 +44,143 @@ const LAZY_MIGRATION_RETRY_INTERVAL: Duration = Duration::from_secs(300);
 
 pub struct QuotaChecker {
     metadata_sys: Arc<RwLock<BucketMetadataSys>>,
+}
+
+/// A read-only observation of a bucket's quota and its persisted version.
+#[derive(Debug)]
+pub struct BucketQuotaSnapshot {
+    pub config: BucketQuota,
+    pub bucket_incarnation: uuid::Uuid,
+    pub quota_revision: OffsetDateTime,
+    pub used_bytes: Option<u64>,
+    /// Outstanding growth, available only for statistics with a verified ledger.
+    pub reserved_bytes: Option<u64>,
+}
+
+impl BucketQuotaSnapshot {
+    /// Read a quota without scheduling a reservation protocol migration. Usage is
+    /// optional and must belong to the same bucket generation as the configuration.
+    ///
+    /// # Errors
+    /// Returns the storage error for a missing bucket, unreadable identity or
+    /// configuration, or loss of the metadata transaction lock.
+    pub async fn read(store: Arc<crate::store::ECStore>, bucket: &str, include_usage: bool) -> Result<Self, StorageError> {
+        Self::read_projection(store, bucket, include_usage.then_some(LedgerView::Settled)).await
+    }
+
+    /// Replace the quota from this snapshot, preserving its bucket binding.
+    ///
+    /// # Errors
+    /// Returns a precondition or missing bucket error when the snapshot is stale
+    /// and a storage error when the new quota cannot be durably committed.
+    pub async fn replace_if_current(
+        &self,
+        store: &Arc<crate::store::ECStore>,
+        bucket: &str,
+        quota: &BucketQuota,
+    ) -> Result<OffsetDateTime, StorageError> {
+        crate::bucket::metadata_sys::replace_quota_if_current(store, bucket, self, quota, None).await
+    }
+
+    /// Save the quota and its opaque write marker in the same metadata transaction.
+    ///
+    /// # Errors
+    /// Returns the same errors as [Self::replace_if_current] or a failed precondition
+    /// if the writer lost its request lock.
+    pub async fn replace_with_receipt(
+        &self,
+        store: &Arc<crate::store::ECStore>,
+        bucket: &str,
+        quota: &BucketQuota,
+        marker: uuid::Uuid,
+        attempt: &crate::object_api::WriteCommitGuard,
+    ) -> Result<OffsetDateTime, StorageError> {
+        crate::bucket::metadata_sys::replace_quota_if_current(store, bucket, self, quota, Some((marker, attempt))).await
+    }
+
+    /// Check an interrupted write against this exact revision, never by comparing limits alone.
+    ///
+    /// # Errors
+    /// Returns a storage error if the authoritative bucket metadata cannot be read.
+    pub async fn matches_receipt(
+        &self,
+        store: &Arc<crate::store::ECStore>,
+        bucket: &str,
+        marker: uuid::Uuid,
+    ) -> Result<bool, StorageError> {
+        crate::bucket::metadata_sys::quota_matches_receipt(store, bucket, self, marker).await
+    }
+
+    /// Project a write using the accounted ledger (including pending growth)
+    /// before falling back to scanner data from the same bucket incarnation.
+    /// This does not reserve space, initialize a ledger, or migrate a quota.
+    ///
+    /// # Errors
+    /// Returns the same identity and configuration errors as [Self::read].
+    pub async fn read_for_check(store: Arc<crate::store::ECStore>, bucket: &str) -> Result<Self, StorageError> {
+        Self::read_projection(store, bucket, Some(LedgerView::Accounted)).await
+    }
+
+    /// Read measurements and reservations separately without initializing a
+    /// ledger or migrating the bucket's reservation protocol.
+    ///
+    /// # Errors
+    /// Returns the same identity and configuration errors as [Self::read].
+    pub async fn read_stats(store: Arc<crate::store::ECStore>, bucket: &str) -> Result<Self, StorageError> {
+        Self::read_projection(store, bucket, Some(LedgerView::Stats)).await
+    }
+
+    async fn read_projection(
+        store: Arc<crate::store::ECStore>,
+        bucket: &str,
+        view: Option<LedgerView>,
+    ) -> Result<Self, StorageError> {
+        // Release the metadata locks before consulting the scanner or ledgers.
+        let config = crate::bucket::metadata_sys::read_scoped_quota_snapshot(&store, bucket).await?;
+        Ok(Self::project(store, bucket, config, view).await.0)
+    }
+
+    pub(crate) async fn from_settings(
+        store: Arc<crate::store::ECStore>,
+        bucket: &str,
+        config: (Option<BucketQuota>, uuid::Uuid, OffsetDateTime),
+    ) -> (Self, Option<std::time::SystemTime>) {
+        Self::project(store, bucket, config, Some(LedgerView::Settled)).await
+    }
+
+    async fn project(
+        store: Arc<crate::store::ECStore>,
+        bucket: &str,
+        (config, bucket_incarnation, quota_revision): (Option<BucketQuota>, uuid::Uuid, OffsetDateTime),
+        view: Option<LedgerView>,
+    ) -> (Self, Option<std::time::SystemTime>) {
+        let mut snapshot = Self {
+            config: config.unwrap_or_default(),
+            bucket_incarnation,
+            quota_revision,
+            used_bytes: None,
+            reserved_bytes: None,
+        };
+        let mut sample_time = None;
+        if let Some(view) = view {
+            if let Some((bytes, time)) = crate::data_usage::quota_usage_sample(&store, bucket, bucket_incarnation).await {
+                snapshot.used_bytes = Some(bytes);
+                sample_time = time;
+            }
+            if (view != LedgerView::Settled || snapshot.used_bytes.is_none())
+                && let Some(ledger) =
+                    read_durable_usage(store, bucket, bucket_incarnation, quota_revision, &snapshot.config, view).await
+            {
+                snapshot.used_bytes = if view == LedgerView::Accounted {
+                    ledger.used_bytes.or(snapshot.used_bytes)
+                } else {
+                    snapshot.used_bytes.or(ledger.used_bytes)
+                };
+                snapshot.reserved_bytes = ledger.reserved_bytes;
+            }
+        }
+        (snapshot, sample_time)
+    }
 }
 
 impl QuotaChecker {
@@ -682,10 +820,10 @@ fn reservation_protocol_migration_noop(quota: &BucketQuota) -> QuotaProtocolMigr
         Some(reservation_protocol) if quota.uses_durable_reservations() => {
             QuotaProtocolMigration::AlreadyDurable { reservation_protocol }
         }
-        Some(_) => QuotaProtocolMigration::Skipped {
+        Some(_) if quota.has_unsupported_reservation_protocol() => QuotaProtocolMigration::Skipped {
             reason: QuotaMigrationSkipReason::UnsupportedReservationProtocol,
         },
-        None => QuotaProtocolMigration::NoQuota,
+        _ => QuotaProtocolMigration::NoQuota,
     }
 }
 
@@ -929,6 +1067,53 @@ mod tests {
             .expect("persist quota config");
     }
 
+    #[tokio::test]
+    #[serial]
+    async fn quota_snapshot_rejects_ambient_or_rebound_metadata() {
+        use crate::runtime::global::GLOBAL_OBJECT_API;
+        use crate::store::ECStore;
+
+        struct RestoreStore(Option<Arc<ECStore>>);
+        impl Drop for RestoreStore {
+            fn drop(&mut self) {
+                GLOBAL_OBJECT_API.store(self.0.take());
+            }
+        }
+
+        let (_ambient_dirs, ambient, _) = isolated_durable_quota_store().await;
+        let (_dirs, scoped) = isolated_store_over_temp_disks().await;
+        let bucket = format!("quota-scoped-{}", Uuid::new_v4().simple());
+        let quota_json = |limit| serde_json::to_vec(&BucketQuota::new(Some(limit))).expect("encode quota");
+        create_bucket_with_quota_json(&ambient, &bucket, quota_json(4096)).await;
+        {
+            let _restore = RestoreStore(GLOBAL_OBJECT_API.swap(Some(Arc::clone(&ambient))));
+            assert!(Arc::ptr_eq(&crate::runtime::global::current_ctx(), &ambient.ctx));
+            let published = BucketQuotaSnapshot::read(Arc::clone(&ambient), &bucket, false)
+                .await
+                .expect("the ambient bucket has a readable quota");
+            assert_eq!(published.config.quota, Some(4096));
+            assert!(scoped.ctx.bucket_metadata_sys().is_none());
+            for include_usage in [false, true] {
+                BucketQuotaSnapshot::read(Arc::clone(&scoped), &bucket, include_usage)
+                    .await
+                    .expect_err("admin reads must not inherit the ambient quota");
+            }
+        }
+
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(Arc::clone(&scoped), Vec::new()).await;
+        create_bucket_with_quota_json(&scoped, &bucket, quota_json(8192)).await;
+        let own = BucketQuotaSnapshot::read(Arc::clone(&scoped), &bucket, false)
+            .await
+            .expect("the initialized instance must read its own quota");
+        assert_eq!(own.config.quota, Some(8192));
+
+        scoped.ctx.rebind_bucket_metadata_store_sync(&ambient);
+        assert!(matches!(
+            BucketQuotaSnapshot::read(scoped, &bucket, false).await,
+            Err(StorageError::PreconditionFailed)
+        ));
+    }
+
     /// Regression (rustfs/backlog#2904, decision D3 in rustfs/backlog#2872): a
     /// bucket whose quota is admitted by the durable reservation ledger must
     /// not fail its write because scanner usage is unavailable. The checker
@@ -985,6 +1170,22 @@ mod tests {
 
         let accounted = checker.get_durable_accounted_usage(&bucket).await;
         assert_eq!(accounted, Some(0), "a denied first write must leave the counted baseline initialized");
+        let full = BucketQuotaSnapshot::read(Arc::clone(&store), &bucket, true)
+            .await
+            .expect("read durable quota before the first scanner snapshot");
+        assert_eq!(full.used_bytes, Some(0));
+        let check = BucketQuotaSnapshot::read_for_check(store.clone(), &bucket)
+            .await
+            .expect("accounted usage");
+        assert_eq!(check.used_bytes, accounted);
+        assert_eq!(check.bucket_incarnation, full.bucket_incarnation);
+        let config = BucketQuotaSnapshot::read(Arc::clone(&store), &bucket, false)
+            .await
+            .expect("read configuration without sampling usage");
+        assert_eq!(config.used_bytes, None);
+        assert_eq!(config.config, full.config);
+        assert_eq!(config.quota_revision, full.quota_revision);
+        assert_eq!(config.bucket_incarnation, full.bucket_incarnation);
 
         let mut fits = PutObjReader::from_vec(vec![0x5a; 512]);
         store
@@ -1045,6 +1246,10 @@ mod tests {
         let bucket = format!("quota-migrate-{}", Uuid::new_v4().simple());
         create_bucket_with_quota_json(&store, &bucket, legacy_quota_json(4096)).await;
 
+        let snapshot = BucketQuotaSnapshot::read_for_check(store.clone(), &bucket)
+            .await
+            .expect("legacy preflight");
+        assert!(snapshot.config.needs_reservation_protocol_migration());
         let outcome = checker
             .migrate_reservation_protocol(&bucket)
             .await
@@ -1436,6 +1641,114 @@ mod tests {
         assert!(persisted_quota(&store, &bucket).await.uses_sharded_reservations());
     }
 
+    #[tokio::test]
+    #[serial]
+    async fn quota_clear_retains_v2_and_prevents_downgrade_when_setting_a_new_limit() {
+        use super::super::QUOTA_RESERVATION_PROTOCOL_V1;
+
+        let (_dirs, store, sys) = isolated_durable_quota_store().await;
+        crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+        let bucket = format!("quota-retain-{}", Uuid::new_v4().simple());
+        create_bucket_with_quota_json(&store, &bucket, legacy_quota_json(4096)).await;
+        let checker = QuotaChecker::new(Arc::clone(&sys));
+        checker
+            .migrate_reservation_protocol(&bucket)
+            .await
+            .expect("start with an active v2 quota");
+        let snapshot = BucketQuotaSnapshot::read(Arc::clone(&store), &bucket, false)
+            .await
+            .expect("read the revision from disk");
+        assert!(snapshot.config.uses_sharded_reservations());
+        let proof = crate::services::notification_sys::acquire_cross_pool_fence_fleet_proof().expect("fleet proof");
+        let mut unlimited = snapshot.config;
+        unlimited.quota = None;
+        let data = unlimited.marshal_msg().expect("encode the unlimited quota");
+        update_quota_with_sys_if_incarnation_and_revision(
+            sys,
+            &bucket,
+            data,
+            snapshot.bucket_incarnation,
+            snapshot.quota_revision,
+            &proof,
+        )
+        .await
+        .expect("commit the conditional clear");
+        let current = persisted_quota(&store, &bucket).await;
+        assert_eq!(current.quota, None);
+        assert_eq!(current.reservation_protocol, Some(QUOTA_RESERVATION_PROTOCOL_V2));
+        assert_eq!(
+            checker
+                .migrate_reservation_protocol(&bucket)
+                .await
+                .expect("read unlimited state"),
+            QuotaProtocolMigration::NoQuota
+        );
+
+        let attempt = checker
+            .set_quota_limit_if_incarnation(
+                &bucket,
+                8192,
+                Some(QUOTA_RESERVATION_PROTOCOL_V1),
+                QUOTA_RESERVATION_PROTOCOL_V1,
+                snapshot.bucket_incarnation,
+                &proof,
+            )
+            .await;
+        assert!(matches!(attempt, Err(QuotaError::StorageError(StorageError::PreconditionFailed))));
+        assert_eq!(persisted_quota(&store, &bucket).await, current);
+
+        let (_, quota) = checker
+            .set_quota_limit_if_incarnation(
+                &bucket,
+                8192,
+                None,
+                QUOTA_RESERVATION_PROTOCOL_V1,
+                snapshot.bucket_incarnation,
+                &proof,
+            )
+            .await
+            .expect("restore the quota with its retained v2 protocol");
+        assert_eq!(quota.quota, Some(8192));
+        assert!(quota.uses_sharded_reservations());
+        assert_eq!(persisted_quota(&store, &bucket).await, quota);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn competing_quota_updates_commit_only_one_write_per_revision() {
+        let (_dirs, store, sys) = isolated_durable_quota_store().await;
+        crate::services::notification_sys::install_cross_pool_fence_fleet_proof_for_test();
+        let bucket = format!("quota-competing-{}", Uuid::new_v4().simple());
+        create_bucket_with_quota_json(&store, &bucket, legacy_quota_json(4096)).await;
+        let snapshot = BucketQuotaSnapshot::read(Arc::clone(&store), &bucket, false)
+            .await
+            .expect("observe the shared revision");
+        let proof = crate::services::notification_sys::acquire_cross_pool_fence_fleet_proof().expect("fleet proof");
+        let update = |limit| {
+            update_quota_with_sys_if_incarnation_and_revision(
+                Arc::clone(&sys),
+                &bucket,
+                BucketQuota::new(Some(limit)).marshal_msg().expect("encode candidate quota"),
+                snapshot.bucket_incarnation,
+                snapshot.quota_revision,
+                &proof,
+            )
+        };
+        let replacement = BucketQuota::new(Some(8192));
+        let (left, right) = tokio::join!(snapshot.replace_if_current(&store, &bucket, &replacement), update(16384));
+        let (expected_limit, expected_revision) = match (left, right) {
+            (Ok(revision), Err(StorageError::PreconditionFailed)) => (8192, revision),
+            (Err(StorageError::PreconditionFailed), Ok(revision)) => (16384, revision),
+            verdicts => panic!("expected one success and one conflict: {verdicts:?}"),
+        };
+        let persisted = BucketQuotaSnapshot::read(store, &bucket, false)
+            .await
+            .expect("read winning quota");
+        assert_eq!(persisted.config.quota, Some(expected_limit));
+        assert_eq!(persisted.quota_revision, expected_revision);
+        assert_ne!(persisted.quota_revision, snapshot.quota_revision);
+    }
+
     /// The first quota read through the instance's registered metadata
     /// system migrates the bucket in the background and still answers with
     /// the configuration it found; a checker over an ad-hoc system only reads.
@@ -1447,6 +1760,14 @@ mod tests {
         let checker = QuotaChecker::new(Arc::clone(&sys));
         let bucket = format!("quota-lazy-{}", Uuid::new_v4().simple());
         create_bucket_with_quota_json(&store, &bucket, legacy_quota_json(4096)).await;
+
+        let snapshot = BucketQuotaSnapshot::read(Arc::clone(&store), &bucket, true)
+            .await
+            .expect("read quota without migration");
+        assert_eq!(snapshot.config.quota, Some(4096));
+        assert!(snapshot.config.needs_reservation_protocol_migration());
+        assert!(!lazy_migration_attempt_pending(&bucket), "polling must never schedule a migration");
+        assert!(persisted_quota(&store, &bucket).await.needs_reservation_protocol_migration());
 
         let first = checker.get_quota_config(&bucket).await.expect("legacy quota should load");
         assert!(

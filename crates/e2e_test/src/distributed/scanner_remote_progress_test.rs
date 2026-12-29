@@ -112,7 +112,7 @@ async fn coordinator(cluster: &DistCluster) -> TestResult<Option<usize>> {
     let mut nodes = Vec::new();
     for (index, node) in cluster.cluster.nodes.iter().enumerate() {
         let (status, body) = admin_request(
-            &node.url,
+            &node.admin_url(),
             http::Method::GET,
             "/rustfs/admin/v3/scanner/status",
             None,

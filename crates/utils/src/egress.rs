@@ -270,18 +270,32 @@ impl std::error::Error for OutboundUrlError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutboundPolicyError {
     NonUnicodeEnvironment,
-    InvalidAllowedOrigin { position: usize },
+    InvalidAllowedOrigin {
+        position: usize,
+    },
     MissingHost,
-    UnsupportedScheme { scheme: String },
+    UnsupportedScheme {
+        scheme: String,
+    },
     UserInfoNotAllowed,
-    ForbiddenHost { host: String, reason: &'static str },
+    ForbiddenHost {
+        host: String,
+        reason: &'static str,
+        origin_allowlist_can_recover: bool,
+    },
 }
 
 impl OutboundPolicyError {
     /// Whether adding the destination's exact origin to [`ENV_OUTBOUND_ALLOW_ORIGINS`]
     /// could permit this request.
     pub fn allow_origin_can_recover(&self) -> bool {
-        matches!(self, Self::ForbiddenHost { reason, .. } if restricted_reason_can_be_overridden(reason))
+        matches!(
+            self,
+            Self::ForbiddenHost {
+                origin_allowlist_can_recover: true,
+                ..
+            }
+        )
     }
 }
 
@@ -299,7 +313,7 @@ impl fmt::Display for OutboundPolicyError {
                 write!(f, "outbound URL scheme '{scheme}' is not allowed")
             }
             OutboundPolicyError::UserInfoNotAllowed => write!(f, "outbound URL userinfo is not allowed"),
-            OutboundPolicyError::ForbiddenHost { host, reason } => {
+            OutboundPolicyError::ForbiddenHost { host, reason, .. } => {
                 write!(f, "outbound URL host '{host}' is not allowed: {reason}")
             }
         }
@@ -708,6 +722,7 @@ impl OutboundPolicy {
         let canonical = canonicalize_outbound_host(host).map_err(|reason| OutboundPolicyError::ForbiddenHost {
             host: host.to_string(),
             reason,
+            origin_allowlist_can_recover: restricted_reason_can_be_overridden(reason),
         })?;
         let classification = if is_localhost_hostname(&canonical.host) {
             Err("loopback host")
@@ -726,6 +741,7 @@ impl OutboundPolicy {
             Err(reason) => Err(OutboundPolicyError::ForbiddenHost {
                 host: host.to_string(),
                 reason,
+                origin_allowlist_can_recover: restricted_reason_can_be_overridden(reason),
             }),
         }
     }
@@ -745,7 +761,8 @@ impl OutboundPolicy {
     /// loopback opt-ins. Link-local, metadata, unspecified, and translation ranges
     /// remain unconditionally forbidden.
     pub fn validate_storage_url(&self, url: &Url, allow_private: bool, allow_loopback: bool) -> Result<(), OutboundPolicyError> {
-        self.validate_target(url, allow_private, allow_loopback).map(|_| ())
+        self.validate_target_with_options(url, allow_private, allow_loopback, false)
+            .map(|_| ())
     }
 
     /// Virtual-hosted S3 requests may connect to the endpoint or its bucket subdomain.
@@ -757,6 +774,7 @@ impl OutboundPolicy {
         target.set_host(Some(&host)).map_err(|_| OutboundPolicyError::ForbiddenHost {
             host,
             reason: "invalid tier bucket hostname",
+            origin_allowlist_can_recover: false,
         })?;
         let target = self.validate_target(&target, false, false)?;
         if target.allow_restricted {
@@ -773,14 +791,17 @@ impl OutboundPolicy {
     }
 
     /// Validate a storage endpoint URL and construct a connection-time DNS resolver with
-    /// explicit private-network and loopback opt-ins.
+    /// explicit private-network and loopback opt-ins. An exact origin in
+    /// [`ENV_OUTBOUND_ALLOW_ORIGINS`] may authorize shared and reserved addresses for the host,
+    /// but loopback is governed only by `allow_loopback`; storage endpoint policies keep their own
+    /// loopback rules independently of the allowlist.
     pub fn resolver_for_storage_endpoint(
         &self,
         url: &Url,
         allow_private: bool,
         allow_loopback: bool,
     ) -> Result<OutboundDnsResolver, OutboundPolicyError> {
-        let target = self.validate_target(url, allow_private, allow_loopback)?;
+        let target = self.validate_target_with_options(url, allow_private, allow_loopback, false)?;
         Ok(OutboundDnsResolver::with_options(
             target.host,
             target.allow_restricted,
@@ -889,6 +910,16 @@ impl OutboundPolicy {
         allow_private: bool,
         allow_loopback: bool,
     ) -> Result<ValidatedTarget, OutboundPolicyError> {
+        self.validate_target_with_options(url, allow_private, allow_loopback, true)
+    }
+
+    fn validate_target_with_options(
+        &self,
+        url: &Url,
+        allow_private: bool,
+        allow_loopback: bool,
+        allow_loopback_origin_override: bool,
+    ) -> Result<ValidatedTarget, OutboundPolicyError> {
         validate_http_url_shape(url)?;
         let raw_host = url.host_str().ok_or(OutboundPolicyError::MissingHost)?;
         let normalized = normalize_host_str(raw_host);
@@ -918,11 +949,17 @@ impl OutboundPolicy {
 
         match classification {
             Ok(()) => {}
-            Err(reason) if allow_restricted && restricted_reason_can_be_overridden(reason) => {}
+            Err(reason)
+                if allow_restricted && restricted_reason_can_be_overridden_for_target(reason, allow_loopback_origin_override) => {
+            }
             Err(reason) => {
                 return Err(OutboundPolicyError::ForbiddenHost {
                     host: raw_host.to_string(),
                     reason,
+                    origin_allowlist_can_recover: restricted_reason_can_be_overridden_for_target(
+                        reason,
+                        allow_loopback_origin_override,
+                    ),
                 });
             }
         }
@@ -942,6 +979,7 @@ pub struct OutboundDnsResolver {
     allowed_restricted_hosts: Vec<String>,
     allow_private: bool,
     allow_loopback_host: Option<String>,
+    allow_loopback_origin_override: bool,
     lookup_override: Option<OutboundDnsLookup>,
 }
 
@@ -952,6 +990,7 @@ impl fmt::Debug for OutboundDnsResolver {
             .field("allowed_restricted_hosts", &self.allowed_restricted_hosts)
             .field("allow_private", &self.allow_private)
             .field("allow_loopback_host", &self.allow_loopback_host)
+            .field("allow_loopback_origin_override", &self.allow_loopback_origin_override)
             .field("has_lookup_override", &self.lookup_override.is_some())
             .finish()
     }
@@ -959,15 +998,26 @@ impl fmt::Debug for OutboundDnsResolver {
 
 impl OutboundDnsResolver {
     fn new(host: String, allow_restricted: bool) -> Self {
-        Self::with_options(host, allow_restricted, false, false)
+        Self::with_policy_options(host, allow_restricted, false, false, true)
     }
 
     fn with_options(host: String, allow_restricted: bool, allow_private: bool, allow_loopback: bool) -> Self {
+        Self::with_policy_options(host, allow_restricted, allow_private, allow_loopback, false)
+    }
+
+    fn with_policy_options(
+        host: String,
+        allow_restricted: bool,
+        allow_private: bool,
+        allow_loopback: bool,
+        allow_loopback_origin_override: bool,
+    ) -> Self {
         Self {
             peer_kind: OutboundPeerKind::Target,
             allowed_restricted_hosts: if allow_restricted { vec![host.clone()] } else { Vec::new() },
             allow_private,
             allow_loopback_host: allow_loopback.then_some(host),
+            allow_loopback_origin_override,
             lookup_override: None,
         }
     }
@@ -983,6 +1033,7 @@ impl OutboundDnsResolver {
             allowed_restricted_hosts: Vec::new(),
             allow_private: false,
             allow_loopback_host: None,
+            allow_loopback_origin_override: false,
             lookup_override: None,
         }
     }
@@ -1052,7 +1103,8 @@ impl OutboundDnsResolver {
                     match validate_policy_ip_with_options(address.ip(), self.allow_private, allow_loopback) {
                         Ok(()) => true,
                         Err(reason) => {
-                            let can_override = restricted_reason_can_be_overridden(reason);
+                            let can_override =
+                                restricted_reason_can_be_overridden_for_target(reason, self.allow_loopback_origin_override);
                             recoverable |= can_override;
                             allow_restricted && can_override
                         }
@@ -1219,6 +1271,14 @@ fn restricted_reason_can_be_overridden(reason: &str) -> bool {
         reason,
         "loopback host" | "loopback address" | "private address" | "shared address" | "reserved address"
     )
+}
+
+fn is_loopback_reason(reason: &str) -> bool {
+    matches!(reason, "loopback host" | "loopback address")
+}
+
+fn restricted_reason_can_be_overridden_for_target(reason: &str, allow_loopback_origin_override: bool) -> bool {
+    restricted_reason_can_be_overridden(reason) && (allow_loopback_origin_override || !is_loopback_reason(reason))
 }
 
 fn proxy_restricted_reason_allowed(reason: &str) -> bool {
@@ -2793,6 +2853,66 @@ mod tests {
         assert_eq!(metadata_err.kind(), std::io::ErrorKind::PermissionDenied);
         let rejection = find_outbound_dns_policy_rejection(&metadata_err).expect("typed metadata rejection");
         assert!(!rejection.allow_origin_can_recover());
+    }
+
+    #[test]
+    fn storage_resolver_admits_allowlisted_shared_but_keeps_loopback_independent() {
+        let policy = OutboundPolicy::from_allowed_origins("https://tier.internal,https://127.0.0.1:9000,https://localhost:9000")
+            .expect("tier origins should parse");
+        let endpoint = Url::parse("https://tier.internal").expect("tier endpoint should parse");
+        let resolver = policy
+            .resolver_for_storage_endpoint(&endpoint, true, false)
+            .expect("tier hostname should construct a resolver");
+        let shared: SocketAddr = "100.64.0.40:443".parse().expect("shared socket address");
+        let loopback: SocketAddr = "127.0.0.1:443".parse().expect("loopback socket address");
+        let private: SocketAddr = "10.20.30.40:443".parse().expect("private socket address");
+
+        assert_eq!(
+            resolver
+                .filter_resolved_addresses("tier.internal", vec![shared, private])
+                .expect("allowlisted shared and private answers should pass"),
+            vec![shared, private]
+        );
+        for forbidden in [
+            loopback,
+            "169.254.169.254:443".parse().expect("metadata socket address"),
+            "[fe80::1]:443".parse().expect("link-local socket address"),
+            "0.0.0.0:443".parse().expect("unspecified socket address"),
+        ] {
+            let err = resolver
+                .filter_resolved_addresses("tier.internal", vec![forbidden])
+                .expect_err("forbidden DNS answer must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            let rejection = find_outbound_dns_policy_rejection(&err).expect("typed DNS rejection");
+            assert!(
+                !rejection.allow_origin_can_recover(),
+                "tier resolver must not claim an origin can recover {forbidden}"
+            );
+        }
+        for literal in ["https://127.0.0.1:9000", "https://localhost:9000"] {
+            let url = Url::parse(literal).expect("loopback URL should parse");
+            let err = policy
+                .resolver_for_storage_endpoint(&url, true, false)
+                .expect_err("tier allowlist must not override loopback");
+            assert!(!err.allow_origin_can_recover(), "unexpected recoverable loopback error: {err}");
+        }
+        let loopback_url = Url::parse("https://127.0.0.1:9000").expect("loopback URL should parse");
+        assert!(
+            policy
+                .resolver_for_storage_endpoint(&loopback_url, true, true)
+                .expect("explicit loopback opt-in should allow the literal")
+                .filter_resolved_addresses("127.0.0.1", vec![loopback])
+                .is_ok(),
+            "explicit loopback opt-in should allow loopback answers"
+        );
+        assert!(
+            policy
+                .resolver_for(&loopback_url)
+                .expect("full policy still permits an explicitly allowlisted loopback origin")
+                .filter_resolved_addresses("127.0.0.1", vec![loopback])
+                .is_ok(),
+            "the full policy retains its allowlist loopback behavior"
+        );
     }
 
     #[tokio::test]

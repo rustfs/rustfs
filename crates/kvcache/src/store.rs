@@ -59,6 +59,15 @@ struct Location {
     write_time_ms: u64,
 }
 
+/// A process-local selection. Reopening, evicting or replacing the segment
+/// invalidates the selection, even for identical values written in one tick.
+pub struct DeleteSelection {
+    key: String,
+    drive: u16,
+    segment: std::sync::Weak<SegmentFile>,
+    offset: u64,
+}
+
 /// What a lookup reports about an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryInfo {
@@ -717,6 +726,33 @@ impl KvStore {
         }
     }
 
+    /// Verify the indexed entry on disk, returning its exact length or a confirmed miss.
+    /// Unlike a cache GET, verification never evicts or hides a damaged entry.
+    ///
+    /// # Errors
+    /// Fails on an invalid key, an over-budget read, cancellation, I/O or corrupted data.
+    pub fn verify_read(&self, key: &str, max_bytes: u64, cancelled: impl Fn() -> bool) -> KvResult<Option<u64>> {
+        check_key(key)?;
+        let Some(location) = self.locate(key) else {
+            return Ok(None);
+        };
+        if location.value_len > max_bytes {
+            return Err(KvError::ValueTooLarge {
+                len: location.value_len,
+                segment_bytes: max_bytes,
+            });
+        }
+        let expected = crate::format::EntryMeta {
+            key: key.to_owned(),
+            value_len: location.value_len,
+            value_crc: location.value_crc,
+            write_time_ms: location.write_time_ms,
+            tombstone: false,
+        };
+        location.segment.verify_entry(location.offset, &expected, cancelled)?;
+        Ok(Some(location.value_len))
+    }
+
     fn forget(&self, key: &str, location: &Location) {
         let mut shard = self.index[shard_of(key)].write();
         if shard
@@ -725,13 +761,17 @@ impl KvStore {
         {
             shard.remove(key);
             drop(shard);
-            if let Some(info) = self.drives[usize::from(location.drive)]
-                .segments
-                .write()
-                .get_mut(&location.segment.id())
-            {
-                info.live_bytes = info.live_bytes.saturating_sub(entry_footprint(location.value_len));
-            }
+            self.remove_live_bytes(location);
+        }
+    }
+
+    fn remove_live_bytes(&self, location: &Location) {
+        if let Some(info) = self.drives[usize::from(location.drive)]
+            .segments
+            .write()
+            .get_mut(&location.segment.id())
+        {
+            info.live_bytes = info.live_bytes.saturating_sub(entry_footprint(location.value_len));
         }
     }
 
@@ -739,6 +779,48 @@ impl KvStore {
     /// concurrent lookups of entries in the same segment do not contend.
     pub fn head(&self, key: &str) -> Option<EntryInfo> {
         self.index[shard_of(key)].read().get(key).map(entry_info)
+    }
+
+    /// Capture only a key physically mapped to its expected owner drive.
+    pub fn select_for_delete(&self, drive: u16, key: &str) -> Option<DeleteSelection> {
+        let location = self.locate(key).filter(|entry| entry.drive == drive)?;
+        Some(DeleteSelection {
+            key: key.to_owned(),
+            drive,
+            segment: Arc::downgrade(&location.segment),
+            offset: location.offset,
+        })
+    }
+
+    /// Delete only the selected entry. A stale selection writes no tombstone.
+    ///
+    /// # Errors
+    /// Returns the underlying storage error if the tombstone cannot be appended.
+    pub fn delete_selected(&self, selected: DeleteSelection, now_ms: u64) -> KvResult<bool> {
+        let Some(state) = self.drives.get(usize::from(selected.drive)) else {
+            return Ok(false);
+        };
+        // Drive writer -> index shard -> segment accounting. An evictor releases
+        // the segment map before taking a shard. Keep the shard until the
+        // tombstone is durable in the same sense as a normal cache deletion.
+        let mut writer = state.writer.lock();
+        let mut shard = self.index[shard_of(&selected.key)].write();
+        let Some(location) = shard
+            .get(&selected.key)
+            .filter(|entry| {
+                entry.drive == selected.drive
+                    && entry.offset == selected.offset
+                    && selected.segment.ptr_eq(&Arc::downgrade(&entry.segment))
+            })
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        self.append_locked(selected.drive, &mut writer, &selected.key, &[], now_ms, true)?;
+        shard.remove(&selected.key);
+        drop(shard);
+        self.remove_live_bytes(&location);
+        Ok(true)
     }
 
     /// Deletes `key`: a tombstone is appended to its drive so the delete
@@ -1041,6 +1123,36 @@ mod tests {
     }
 
     #[test]
+    fn conditional_delete_never_appends_a_tombstone_for_a_replaced_entry() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 2);
+        let stale_after_reopen = {
+            let (store, _) = open(&dirs);
+            store.put(0, "key", b"same", 10).unwrap();
+            let old = store.select_for_delete(0, "key").unwrap();
+            assert!(store.select_for_delete(1, "key").is_none());
+            assert!(store.select_for_delete(0, "absent").is_none());
+            assert!(store.delete("key", 10).unwrap());
+            assert_eq!(store.put(0, "key", b"same", 10).unwrap(), PutOutcome::Written);
+            assert!(!store.delete_selected(old, 11).unwrap());
+            assert_eq!(store.get("key").unwrap().unwrap().as_slice(), b"same");
+            store.select_for_delete(0, "key").unwrap()
+        };
+        {
+            let (store, report) = open(&dirs);
+            assert_eq!(report.tombstones, 1);
+            assert!(!store.delete_selected(stale_after_reopen, 12).unwrap());
+            let first = store.select_for_delete(0, "key").unwrap();
+            let second = store.select_for_delete(0, "key").unwrap();
+            assert!(store.delete_selected(first, 13).unwrap());
+            assert!(!store.delete_selected(second, 14).unwrap());
+        }
+        let (store, report) = open(&dirs);
+        assert_eq!(report.tombstones, 2);
+        assert!(!store.contains("key"));
+    }
+
+    #[test]
     fn deletes_survive_reopen_and_a_later_put_wins_over_the_delete() {
         let root = tempfile::tempdir().expect("tempdir");
         let dirs = drives(root.path(), 1);
@@ -1074,6 +1186,51 @@ mod tests {
     }
 
     #[test]
+    fn verify_read_is_bounded_cancellable_and_checks_the_final_partial_block() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, _) = open(&drives(root.path(), 1));
+        assert_eq!(store.verify_read("absent", 1, || false).unwrap(), None);
+        assert!(store.verify_read("", 0, || false).is_err());
+        store.put(0, "empty", b"", 1).unwrap();
+        assert_eq!(store.verify_read("empty", 0, || false).unwrap(), Some(0));
+        let key = "nested/数据 +%";
+        let len = 2 * 65536 + 7;
+        store.put(0, key, &value(8, len), 2).unwrap();
+        assert!(matches!(
+            store.verify_read(key, len as u64 - 1, || false),
+            Err(KvError::ValueTooLarge { .. })
+        ));
+        let checks = std::cell::Cell::new(0);
+        let cancelled = store.verify_read(key, len as u64, || {
+            checks.set(checks.get() + 1);
+            checks.get() == 3
+        });
+        assert!(matches!(cancelled, Err(KvError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted));
+        assert_eq!(store.verify_read(key, len as u64, || false).unwrap(), Some(len as u64));
+        let location = store.locate(key).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(location.segment.path()).unwrap();
+        file.set_len(location.offset + crate::BLOCK_SIZE as u64 + len as u64 - 1)
+            .unwrap();
+        assert!(matches!(
+            store.verify_read(key, len as u64, || false),
+            Err(KvError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        assert!(store.contains(key));
+    }
+
+    #[test]
+    fn verify_read_rejects_a_damaged_empty_value_header() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, _) = open(&drives(root.path(), 1));
+        store.put(0, "empty", b"", 1).unwrap();
+        let location = store.locate("empty").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(location.segment.path()).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&file, b"!", location.offset).unwrap();
+        assert!(matches!(store.verify_read("empty", 0, || false), Err(KvError::Corrupt(_))));
+        assert!(store.contains("empty"));
+    }
+
+    #[test]
     fn a_corrupt_value_becomes_a_miss_and_leaves_the_index() {
         let root = tempfile::tempdir().expect("tempdir");
         let (store, _) = open(&drives(root.path(), 1));
@@ -1085,6 +1242,10 @@ mod tests {
             .expect("open");
         std::os::unix::fs::FileExt::write_all_at(&file, &[0x11], location.offset + 4096 + 777).expect("flip");
 
+        for _ in 0..2 {
+            assert!(matches!(store.verify_read("k", 20_000, || false), Err(KvError::ChecksumMismatch)));
+            assert!(store.contains("k"));
+        }
         assert!(store.get("k").expect("get").is_none());
         assert!(!store.contains("k"));
     }

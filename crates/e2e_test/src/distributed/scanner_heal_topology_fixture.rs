@@ -533,6 +533,13 @@ fn retention_deadline() -> TestResult<Timestamp> {
 
 /// Seed the deterministic inventory into the seed pool and record it.
 pub(crate) async fn seed_manifest(run: &TopologyRun) -> TestResult<TopologyManifest> {
+    seed_manifest_with_first_external_size(run, EXTERNAL_SIZE).await
+}
+
+pub(super) async fn seed_manifest_with_first_external_size(
+    run: &TopologyRun,
+    first_external_size: usize,
+) -> TestResult<TopologyManifest> {
     let client = run.dist.client(0)?;
     let plain = unique_bucket("sht-plain");
     let versioned = unique_bucket("sht-ver");
@@ -560,7 +567,8 @@ pub(crate) async fn seed_manifest(run: &TopologyRun) -> TestResult<TopologyManif
     }
     for index in 0..EXTERNAL_COUNT {
         let key = format!("external/{index:03}.bin");
-        let body = payload_for(&key, EXTERNAL_SIZE);
+        let size = if index == 0 { first_external_size } else { EXTERNAL_SIZE };
+        let body = payload_for(&key, size);
         put_object(&client, &plain, &key, body.clone()).await?;
         entries.push(ManifestEntry::body(&plain, &key, "external", None, None, &body));
     }

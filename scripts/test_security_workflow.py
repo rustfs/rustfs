@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/rustfs-security-test.yml"
 CASE_ROW = "| IAM-101 | user CRUD lifecycle | PASS |"
 PERFORMANCE_REPORT_STEP = "Upload report to performance (reports/YYYY-MM-DD.md)"
+DATA_ORIGIN = "secrets.RUSTFS_API_ENDPOINT || vars.RUSTFS_API_ENDPOINT || 'http://rustfs-node1:9000'"
+ADMIN_ORIGIN = "secrets.RUSTFS_ADMIN_ENDPOINT || vars.RUSTFS_ADMIN_ENDPOINT || 'http://rustfs-node1:9001'"
 
 
 def named_steps(job: list[str]) -> dict[str, list[str]]:
@@ -104,6 +106,8 @@ class SecurityWorkflowTests(WorkflowSteps, unittest.TestCase):
             "inputs.rustfs_version": "test-version",
             "inputs.topology": "all",
             "inputs.oidc_live": "false",
+            DATA_ORIGIN: "http://rustfs-node1:9000",
+            ADMIN_ORIGIN: "http://rustfs-node1:9001",
             "steps.evidence.outcome": "skipped",
             "steps.test.outcome": "skipped",
             "steps.report.outcome": "skipped",
@@ -156,6 +160,28 @@ class SecurityWorkflowTests(WorkflowSteps, unittest.TestCase):
         artifact_settings = yaml_block(self.steps["Upload report and logs"], "with", 8)
         self.assertIn("          path: |", artifact_settings)
         self.assertIn("          if-no-files-found: error", artifact_settings)
+
+    def test_security_and_upgrade_pass_distinct_trusted_origins_to_the_suite(self) -> None:
+        self.assertEqual(self.run_step("Initialize security evidence").returncode, 0)
+        self.env.update(LOG_FILE=str(self.artifacts / "upgrade.log"), RUSTFS_API_ENDPOINT="", RUSTFS_ADMIN_ENDPOINT="")
+        self.context.update({
+            "inputs.from_url": "https://example.invalid/old.deb", "inputs.from_version": "",
+            "inputs.to_url": "https://example.invalid/new.deb", "inputs.to_version": "",
+            "inputs.backends": "local", "secrets.PF_TESTING_GH_TOKEN": "",
+        })
+        for suite, step in (("security", "Run security suite"), ("upgrade", "Run upgrade compatibility suite")):
+            source = (ROOT / f".github/workflows/rustfs-{suite}-test.yml").read_text().splitlines()
+            self.steps = named_steps(yaml_block(source, f"{suite}-test", 2))
+            script = self.directory / f"auto-testing/rustfs-{suite}-test.sh"
+            script.write_text('#!/usr/bin/env bash\nset -eu\nprintf "%s\\n" "$RUSTFS_API_ENDPOINT" "$RUSTFS_ADMIN_ENDPOINT"\n')
+            for data, admin in (("http://rustfs-node1:9000", "http://rustfs-node1:9001"),
+                                ("https://data.example:9444", "https://admin.example:9443"),
+                                ("http://legacy.example:9000", "http://legacy.example:9000")):
+                with self.subTest(suite=suite, admin=admin):
+                    self.context.update({DATA_ORIGIN: data, ADMIN_ORIGIN: admin})
+                    result = self.run_step(step)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), [data, admin])
 
     def test_suite_report_and_result_matrix(self) -> None:
         for outcome, mode, exit_code in (
@@ -261,6 +287,32 @@ class SecurityWorkflowTests(WorkflowSteps, unittest.TestCase):
                     self.assertNotIn(canary, result.stdout + result.stderr)
                 if missing:
                     self.assertIn(f"missing required STS field: {missing}", result.stderr)
+
+    def test_oidc_revocation_requires_an_unknown_key_before_expiration(self):
+        source = (ROOT / "scripts/test/oidc_keycloak_live.sh").read_text()
+        start = source.index("assert_session_revoked() {")
+        guard = source[start:source.index("\n}", start) + 2]
+        script = guard + """
+s3_list_buckets() {
+  printf 'An error occurred (%s) when calling the ListBuckets operation\\n' "$ERROR_CODE" >"$5.err"
+  return 1
+}
+date() { echo 100; }
+assert_session_revoked localhost access secret token "$EXPIRATION" console
+"""
+        for code, expiration, expected in (
+            ("InvalidAccessKeyId", 101, 0),
+            ("InvalidAccessKeyId", 100, 1),
+            ("ExpiredToken", 101, 1),
+            ("AccessDenied", 101, 1),
+        ):
+            with self.subTest(code=code, expiration=expiration):
+                result = subprocess.run(
+                    ["bash", "-eu", "-c", script],
+                    env={**self.env, "WORK_DIR": str(self.directory), "ERROR_CODE": code, "EXPIRATION": str(expiration)},
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_oidc_docker_access_and_cleanup_use_the_same_privileges(self):
         tools = self.directory / "docker-tools"

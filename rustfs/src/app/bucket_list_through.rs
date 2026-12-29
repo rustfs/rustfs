@@ -22,12 +22,13 @@
 //! version listing has no meaning for a source whose versions were never
 //! pulled.
 
+use super::bucket_usecase::list_objects::LocalListing;
 use super::storage_api::bucket_usecase::ECStore;
 use super::storage_api::bucket_usecase::StorageObjectInfo as ObjectInfo;
 use super::storage_api::bucket_usecase::StorageObjectOptions;
 use super::storage_api::bucket_usecase::access::AuthorizationRequest;
 use super::storage_api::bucket_usecase::bucket::versioning_sys::BucketVersioningSys;
-use super::storage_api::bucket_usecase::contract::list::{ListObjectsV2Info as StorageListObjectsV2Info, ListOperations as _};
+use super::storage_api::bucket_usecase::contract::list::ListObjectsV2Info as StorageListObjectsV2Info;
 use super::storage_api::bucket_usecase::contract::object::ObjectOperations as _;
 use super::storage_api::bucket_usecase::s3_api::bucket::ListObjectsV2Params;
 use crate::app::object::shared::{odm_source_unavailable_error, odm_state_error_class};
@@ -205,8 +206,7 @@ pub(crate) async fn merged_list_objects_v2(
     state: Option<&Arc<BucketOdmState>>,
     bucket: &str,
     params: &ListObjectsV2Params,
-    fetch_owner: bool,
-    incl_deleted: bool,
+    projection: LocalListing,
     token: Option<&ListThroughToken>,
 ) -> S3Result<ListThroughOutcome> {
     let max_keys = usize::try_from(params.page_size).unwrap_or(0);
@@ -235,19 +235,15 @@ pub(crate) async fn merged_list_objects_v2(
     while let Some(fetch) = merger.next_fetch() {
         let page = match fetch.side {
             MergeSide::Local => {
-                let info = Arc::clone(store)
-                    .list_objects_v2(
+                let info = projection
+                    .read(
+                        Arc::clone(store),
                         bucket,
-                        &params.prefix,
+                        params,
                         fetch.token.clone(),
-                        params.delimiter.clone(),
-                        params.page_size,
-                        fetch_owner,
                         params.start_after_for_query.clone(),
-                        incl_deleted,
                     )
-                    .await
-                    .map_err(ApiError::from)?;
+                    .await?;
                 let objects = info.objects.into_iter().filter(|object| !object.name.is_empty()).collect();
                 (interleave(objects, info.prefixes), info.is_truncated, info.next_continuation_token)
             }
@@ -473,6 +469,7 @@ mod tests {
     use crate::app::gating_test_env::{run_large_stack_test, shared_gating_ecstore};
     use crate::app::storage_api::test::StoragePutObjReader;
     use crate::app::storage_api::test::contract::bucket::{BucketOperations as _, DeleteBucketOptions, MakeBucketOptions};
+    use crate::app::storage_api::test::contract::list::ListOperations as _;
     use crate::app::storage_api::test::contract::object::ObjectIO as _;
     use crate::on_demand_migration::{
         FilterConfig, MAX_LIST_NO_PROGRESS_PAGES, OnDemandMigrationConfig, PathStyle, PolicyConfig, Provider, SourceConfig,
@@ -1802,8 +1799,10 @@ mod tests {
                 Some(&state),
                 input.bucket.as_str(),
                 &params,
-                input.fetch_owner.unwrap_or_default(),
-                false,
+                LocalListing::Native {
+                    fetch_owner: input.fetch_owner.unwrap_or_default(),
+                    incl_deleted: false,
+                },
                 token.as_ref(),
             ),
         )

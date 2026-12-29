@@ -70,6 +70,15 @@ impl Served for dto::PutObject {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
+                return Box::pin(super::s3_express::execute_put_object(
+                    context.as_deref(),
+                    envelope,
+                    &target,
+                    request.into_input(),
+                ))
+                .await;
+            }
             if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
                 return bucket_engine::put_object(&bound, &envelope, request.into_input()).await;
             }
@@ -110,6 +119,15 @@ impl Served for dto::UploadPart {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), request.input().bucket.as_str()).await? {
+                return Box::pin(super::s3_express::execute_upload_part(
+                    context.as_deref(),
+                    envelope,
+                    &target,
+                    request.into_input(),
+                ))
+                .await;
+            }
             let input = native_part_input(request.into_input(), trailer_checksum_algorithm(&envelope)?);
             let output = DefaultMultipartUsecase::with_context(context)
                 .execute_upload_part_with_audit(envelope, input)
@@ -254,6 +272,7 @@ fn native_input(input: dto::PutObjectInput, retain_until: Option<time::OffsetDat
         frame_trailers: None,
         content_length: Some(input.content_length),
         metadata: Some(input.metadata.into_iter().collect()),
+        ignore_ec_block_size_hint: false,
         metadata_headers: None,
         checksum_headers: None,
         specific_if_none_match: input.if_none_match.as_deref().is_some_and(|value| value.trim() != "*"),

@@ -35,6 +35,9 @@ use crate::store::{GroupInfo, MappedPolicy};
 /// must go through `Cache`/`LockedCache` so multi-map updates publish as one state.
 #[derive(Clone)]
 pub(crate) struct CacheState {
+    // Legacy group refresh and archive reads span independent objects. Their
+    // observations must not straddle publication of a new user's access.
+    pub(crate) activation_epoch: u64,
     pub(crate) policy_docs: Arc<CacheEntity<PolicyDoc>>,
     pub(crate) users: Arc<CacheEntity<UserIdentity>>,
     pub(crate) user_policies: Arc<CacheEntity<MappedPolicy>>,
@@ -48,6 +51,7 @@ pub(crate) struct CacheState {
 impl Default for CacheState {
     fn default() -> Self {
         Self {
+            activation_epoch: 0,
             policy_docs: Arc::new(CacheEntity::default()),
             users: Arc::new(CacheEntity::default()),
             user_policies: Arc::new(CacheEntity::default()),
@@ -64,6 +68,12 @@ pub struct Cache {
     state: ArcSwap<CacheState>,
     write_lock: Mutex<()>,
     reload_lock: AsyncMutex<()>,
+    // Ordinary mapping and document writers may run concurrently. A local
+    // conditional policy edit must exclude them through cache publication.
+    pub(crate) policy_edit: tokio::sync::RwLock<()>,
+    // Full reloads and peer refreshes bypass the namespace locks. A user
+    // activation excludes those projections through its sole cache swap.
+    pub(crate) initial_access: tokio::sync::RwLock<Option<crate::store::object::initial_access::Activation>>,
     reload_changes: Mutex<Weak<Mutex<ReloadChanges>>>,
     service_account_mutation_lock: AsyncMutex<()>,
     sts_account_mutation_locks: Arc<MutationLockRegistry>,
@@ -120,6 +130,8 @@ impl Default for Cache {
             state: ArcSwap::new(Arc::new(CacheState::default())),
             write_lock: Mutex::new(()),
             reload_lock: AsyncMutex::new(()),
+            policy_edit: tokio::sync::RwLock::new(()),
+            initial_access: tokio::sync::RwLock::new(None),
             reload_changes: Mutex::new(Weak::new()),
             service_account_mutation_lock: AsyncMutex::new(()),
             sts_account_mutation_locks: Arc::new(MutationLockRegistry::default()),
@@ -172,6 +184,18 @@ impl CacheReload<'_> {
 pub(crate) type CacheSnapshot = Guard<Arc<CacheState>>;
 
 impl Cache {
+    pub(crate) async fn initial_access_projection(&self) -> crate::error::Result<impl Drop + '_> {
+        let guard = self.initial_access.read().await;
+        if guard.is_some() {
+            return Err(crate::error::Error::other("user activation recovery pending"));
+        }
+        Ok(guard)
+    }
+
+    pub(crate) async fn pause_reload(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.reload_lock.lock().await
+    }
+
     pub(crate) async fn begin_reload(&self) -> CacheReload<'_> {
         // Registration and publication both take write_lock before the journal
         // lock, so no mutation can fall between the reload and its journal.
@@ -290,6 +314,11 @@ pub(crate) struct LockedCache {
 }
 
 impl LockedCache {
+    pub(crate) fn record_activation(&mut self) {
+        self.state.activation_epoch = self.state.activation_epoch.wrapping_add(1);
+        self.dirty = true;
+    }
+
     pub(crate) fn state(&self) -> &CacheState {
         &self.state
     }
@@ -446,7 +475,16 @@ impl LockedCache {
         );
     }
 
-    pub(crate) fn add_or_update_user(&mut self, key: &str, value: &UserIdentity, _t: OffsetDateTime) {
+    pub(crate) fn add_or_update_user(&mut self, key: &str, value: &UserIdentity, t: OffsetDateTime) {
+        // STS grants can be cached without their parent. When publishing a
+        // newly seen regular user, resolve any fallback from storage again.
+        if value.credentials.parent_user.is_empty()
+            && value.credentials.session_token.is_empty()
+            && !self.state.users.contains_key(key)
+            && (self.reload_changes.is_some() || self.state.sts_policies.contains_key(key))
+        {
+            self.delete_sts_policy(key, t);
+        }
         self.dirty |= Self::exec(&mut self.state.users, self.reload_changes.as_ref(), CachePartition::Users, key, |map| {
             map.insert(key.to_string(), value.clone());
         });

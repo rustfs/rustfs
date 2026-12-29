@@ -14,24 +14,15 @@
 
 //! Admin API HTTP client for heal and scanner management (rustfs/backlog#1869).
 //!
-//! [`AdminClient`] speaks the `/rustfs/admin/v3` surface with S3 SigV4
-//! request signing (the same scheme the server's admin router authenticates),
-//! so `mc`-style tooling and automation can drive heal start/query/cancel and
-//! read background-heal / scanner status without hand-rolling HTTP.
-//!
-//! Wire structs in this module mirror the server-side shapes
-//! (`rustfs/src/admin/handlers/heal.rs`, `handlers/scanner.rs`,
-//! `rustfs-common/src/heal_channel.rs`), following the madmin-go model where
-//! the SDK owns its own copies and round-trip tests pin the encoding. Deeply
-//! nested status payloads that the server composes from runtime types are
-//! carried through as `serde_json::Value` and flattened maps rather than
-//! duplicated field-for-field, so the client cannot silently drift on fields
-//! it never interprets.
+//! Management requests are signed for the dedicated RustFS Admin API v5 listener.
+//! The standalone wire structs also decode stored administrative reports.
 
 use crate::heal_commands::HealResultItem;
 use http::Method;
 use serde::{Deserialize, Serialize, de};
 use std::time::Duration;
+
+pub mod v5;
 
 /// Default admin API path prefix on a RustFS endpoint.
 pub const DEFAULT_ADMIN_API_PREFIX: &str = "/rustfs/admin";
@@ -176,7 +167,7 @@ pub struct HealTaskStatus {
     pub min_seq: Option<u64>,
 }
 
-/// `POST /v3/background-heal/status` response. Known top-level fields are
+/// Background heal report. Known top-level fields are
 /// typed; the flattened heal info and operations matrix pass through verbatim.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -216,7 +207,7 @@ pub struct BackgroundHealCoverage {
     pub reasons: Vec<String>,
 }
 
-/// `GET /v3/scanner/status` response, typed at the fields operators branch
+/// Archived scanner report, typed at the fields operators branch
 /// on; everything else passes through verbatim.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -230,7 +221,7 @@ pub struct ScannerStatus {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// `POST /v3/scanner/cycle-state/reset` response for the legacy synchronous
+/// Archived response for the synchronous
 /// full-rescan reset path.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ScannerCycleResetResponse {
@@ -240,7 +231,7 @@ pub struct ScannerCycleResetResponse {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// `POST /v3/scanner/usage-state/reset` response for the legacy synchronous
+/// Archived response for the synchronous
 /// full-rebuild reset path.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ScannerUsageStateResetResponse {
@@ -273,24 +264,6 @@ pub struct ScannerUsageRecoveryIntentResponse {
     pub accepted_at_unix_secs: Option<u64>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-#[derive(Debug, Serialize)]
-struct ScannerCycleResetRequest<'a> {
-    mode: &'a str,
-}
-
-#[derive(Debug, Serialize)]
-struct ScannerUsageStateResetRequest<'a> {
-    mode: &'a str,
-}
-
-#[derive(Debug, Serialize)]
-struct ScannerUsageStateAsyncResetRequest<'a> {
-    mode: &'a str,
-    #[serde(rename = "async")]
-    async_intent: bool,
-    idempotency_key: &'a str,
 }
 
 /// Freshness block of the scanner status response.
@@ -356,17 +329,52 @@ pub struct AdminClient {
 }
 
 impl AdminClient {
-    /// Build a client for `endpoint` (e.g. `http://127.0.0.1:9000`) using root
-    /// or admin credentials. Requests are SigV4-signed with the same scheme
-    /// the server's admin router authenticates.
+    /// Build a client for the management origin (e.g. `http://127.0.0.1:9001`)
+    /// using root or admin credentials. Configure a reverse proxy's full
+    /// path prefix with [`Self::with_api_prefix`]. Requests are SigV4-signed
+    /// for that origin and redirects are rejected.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rustfs_madmin::{AdminClient, AdminClientError};
+    ///
+    /// async fn server_info(
+    ///     management_origin: &str,
+    ///     access_key: &str,
+    ///     secret_key: &str,
+    /// ) -> Result<serde_json::Value, AdminClientError> {
+    ///     let client = AdminClient::new(management_origin, access_key, secret_key)?
+    ///         .with_api_prefix("/proxy/rustfs/admin");
+    ///     client.get_json("/v5/clusterSnapshot").await
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the endpoint is not an HTTP(S) origin or the HTTP
+    /// client cannot be initialized.
     pub fn new(endpoint: &str, access_key: &str, secret_key: &str) -> Result<Self, AdminClientError> {
         let url = reqwest::Url::parse(endpoint).map_err(|err| AdminClientError::InvalidEndpoint(err.to_string()))?;
-        if url.host_str().is_none() {
-            return Err(AdminClientError::InvalidEndpoint("endpoint has no host".to_string()));
+        let has_origin_shape = endpoint.split_once("://").is_some_and(|(_, authority)| {
+            let authority = authority.strip_suffix('/').unwrap_or(authority);
+            !authority.is_empty() && !authority.contains(['/', '\\', '@'])
+        });
+        if !has_origin_shape
+            || !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(AdminClientError::InvalidEndpoint(
+                "expected an HTTP(S) management origin; configure the API path separately".to_string(),
+            ));
         }
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(AdminClientError::Transport)?;
         Ok(Self {
@@ -393,184 +401,147 @@ impl AdminClient {
         self
     }
 
-    /// Override the admin API path prefix (defaults to `/rustfs/admin`).
+    /// Configure a trusted reverse proxy prefix ending in `/rustfs/admin`.
+    /// The proxy removes the outer path before authentication.
     pub fn with_api_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.api_prefix = prefix.into();
         self
     }
 
-    /// Start a heal. `bucket` empty and `prefix` empty heals the whole
-    /// deployment (requires `recursive` or a `pool`/`set` pair in `opts`,
-    /// enforced server-side); a bucket alone heals the bucket (the server
-    /// forces `recursive` for bucket heals).
+    /// Submit a heal and use its full resource name for subsequent reads.
     pub async fn heal_start(
         &self,
         bucket: Option<&str>,
         prefix: Option<&str>,
         opts: &HealOpts,
         force_start: bool,
-    ) -> Result<HealStartSuccess, AdminClientError> {
-        let body = serde_json::to_vec(opts).map_err(|err| AdminClientError::Decode {
-            message: err.to_string(),
-        })?;
-        let mut query = Vec::new();
-        if force_start {
-            query.push(("forceStart", "true".to_string()));
-        }
-        self.post_json(&heal_path(bucket, prefix), &query, body).await
+    ) -> Result<v5::HealJob, AdminClientError> {
+        self.create_heal_job_v5(bucket, prefix, opts, force_start, Some(&uuid::Uuid::new_v4().to_string()))
+            .await
     }
 
-    /// Query the status of the heal identified by `client_token` (the token
-    /// returned by [`Self::heal_start`]) at the path it was started on.
+    /// Read job progress and ensure it still refers to the selected target.
     pub async fn heal_status(
         &self,
         bucket: Option<&str>,
         prefix: Option<&str>,
-        client_token: &str,
-    ) -> Result<HealTaskStatus, AdminClientError> {
-        self.heal_status_since(bucket, prefix, client_token, None).await
+        name: &str,
+    ) -> Result<v5::HealJob, AdminClientError> {
+        let job = self.get_heal_job_v5(name, None, None).await?;
+        checked_target(job, bucket, prefix)
     }
 
-    /// Query a retained result window. Missing cursors and outcome remain unknown.
+    /// Read the first page or continue using the server's opaque page token.
     pub async fn heal_status_since(
         &self,
         bucket: Option<&str>,
         prefix: Option<&str>,
-        client_token: &str,
-        since_seq: Option<u64>,
-    ) -> Result<HealTaskStatus, AdminClientError> {
-        let mut query = vec![("clientToken", client_token.to_string())];
-        if let Some(since_seq) = since_seq {
-            query.push(("sinceSeq", since_seq.to_string()));
-        }
-        self.post_json(&heal_path(bucket, prefix), &query, Vec::new()).await
+        name: &str,
+        page_token: Option<&str>,
+    ) -> Result<v5::HealJob, AdminClientError> {
+        let job = self.get_heal_job_v5(name, Some(100), page_token).await?;
+        checked_target(job, bucket, prefix)
     }
 
-    /// Stop a heal: with a `client_token` only that task is cancelled and its
-    /// final status returned; without one, every heal task at the path is
-    /// cancelled (the server answers with a start-success-shaped receipt).
+    /// Cancel only a named generation. A path alone cannot identify a job.
     pub async fn heal_stop(
         &self,
         bucket: Option<&str>,
         prefix: Option<&str>,
-        client_token: Option<&str>,
-    ) -> Result<HealStopOutcome, AdminClientError> {
-        let mut query = vec![("forceStop", "true".to_string())];
-        if let Some(token) = client_token {
-            query.push(("clientToken", token.to_string()));
-        }
-        match client_token {
-            Some(_) => {
-                let status: HealTaskStatus = self.post_json(&heal_path(bucket, prefix), &query, Vec::new()).await?;
-                Ok(HealStopOutcome::Stopped(Box::new(status)))
-            }
-            None => {
-                let success: HealStartSuccess = self.post_json(&heal_path(bucket, prefix), &query, Vec::new()).await?;
-                Ok(HealStopOutcome::PathStopped(success))
-            }
-        }
+        name: Option<&str>,
+    ) -> Result<v5::Receipt, AdminClientError> {
+        let name = name.ok_or_else(|| AdminClientError::InvalidEndpoint("expected a healJobs resource name".into()))?;
+        let job = self.heal_status(bucket, prefix, name).await?;
+        self.cancel_heal_job_v5(name, &job.etag, Some(&uuid::Uuid::new_v4().to_string()))
+            .await
     }
 
-    /// Cluster-aggregated background heal status. The route is registered
-    /// POST-only on the server, so this must not go out as a GET.
-    pub async fn background_heal_status(&self) -> Result<BackgroundHealStatus, AdminClientError> {
-        self.post_json("/v3/background-heal/status", &[], Vec::new()).await
+    pub async fn background_heal_status(&self) -> Result<v5::BackgroundHeal, AdminClientError> {
+        self.get_background_heal_v5().await
     }
 
-    /// Data scanner status (enabled state, freshness, runtime config).
-    pub async fn scanner_status(&self) -> Result<ScannerStatus, AdminClientError> {
-        self.get_json("/v3/scanner/status").await
+    pub async fn scanner_status(&self) -> Result<v5::Scanner, AdminClientError> {
+        self.get_scanner_v5().await
     }
 
-    /// Request a legacy synchronous scanner cycle reset (`full-rescan`).
-    pub async fn scanner_cycle_state_reset_full_rescan(&self) -> Result<ScannerCycleResetResponse, AdminClientError> {
-        let body =
-            serde_json::to_vec(&ScannerCycleResetRequest { mode: "full-rescan" }).map_err(|err| AdminClientError::Decode {
-                message: err.to_string(),
-            })?;
-        self.post_json("/v3/scanner/cycle-state/reset", &[], body).await
+    /// Submit once. Poll the returned name with [`Self::get_scanner_reset_operation_v5`].
+    pub async fn scanner_cycle_state_reset_full_rescan(&self) -> Result<v5::ScannerResetOperation, AdminClientError> {
+        let observed = self.get_scanner_v5().await?;
+        self.reset_scanner_cycle_v5(&observed.etag, "Requested full scanner rescan", Some(&uuid::Uuid::new_v4().to_string()))
+            .await
     }
 
-    /// Request a legacy synchronous scanner usage reset (`full-rebuild`).
-    pub async fn scanner_usage_state_reset_full_rebuild(&self) -> Result<ScannerUsageStateResetResponse, AdminClientError> {
-        let body = serde_json::to_vec(&ScannerUsageStateResetRequest { mode: "full-rebuild" }).map_err(|err| {
-            AdminClientError::Decode {
-                message: err.to_string(),
-            }
-        })?;
-        self.post_json("/v3/scanner/usage-state/reset", &[], body).await
+    /// Submit a usage rebuild and return its operation without waiting for completion.
+    pub async fn scanner_usage_state_reset_full_rebuild(&self) -> Result<v5::ScannerResetOperation, AdminClientError> {
+        self.scanner_usage_state_accept_full_rebuild_intent(&uuid::Uuid::new_v4().to_string())
+            .await
     }
 
-    /// Accept a durable asynchronous scanner usage-state full-rebuild intent.
-    ///
-    /// The caller owns `idempotency_key`; replaying the same key on the same
-    /// server-side actor returns the same accepted intent instead of starting
-    /// the legacy synchronous reset path.
+    /// Supply a canonical UUIDv4. A committed operation contains the recovery intent ID.
     pub async fn scanner_usage_state_accept_full_rebuild_intent(
         &self,
-        idempotency_key: &str,
-    ) -> Result<ScannerUsageRecoveryIntentResponse, AdminClientError> {
-        let body = serde_json::to_vec(&ScannerUsageStateAsyncResetRequest {
-            mode: "full-rebuild",
-            async_intent: true,
-            idempotency_key,
-        })
-        .map_err(|err| AdminClientError::Decode {
-            message: err.to_string(),
-        })?;
-        self.post_json("/v3/scanner/usage-state/reset", &[], body).await
+        request_id: &str,
+    ) -> Result<v5::ScannerResetOperation, AdminClientError> {
+        if !v5::uuid_v4(request_id) {
+            return Err(AdminClientError::InvalidEndpoint("expected a UUIDv4 request ID".into()));
+        }
+        let observed = self.get_scanner_v5().await?;
+        self.reset_scanner_usage_v5(&observed.etag, "Requested full usage rebuild", false, Some(request_id))
+            .await
     }
 
-    /// Query a durable asynchronous scanner usage-state recovery intent.
     pub async fn scanner_usage_state_recovery_intent_status(
         &self,
         intent_id: &str,
-    ) -> Result<ScannerUsageRecoveryIntentResponse, AdminClientError> {
-        self.get_json(&format!(
-            "/v3/scanner/usage-state/recovery-intents/{}",
-            percent_encode_path_segment(intent_id)
-        ))
-        .await
+    ) -> Result<v5::RecoveryIntent, AdminClientError> {
+        self.get_usage_recovery_intent_v5(intent_id).await
     }
 
-    /// ILM expiry worker status. The payload is owned by the expiry
-    /// subsystem and still evolving; returned verbatim.
     pub async fn ilm_expiry_status(&self) -> Result<serde_json::Value, AdminClientError> {
-        self.get_json("/v3/ilm/expiry/status").await
+        self.get_json("/v5/expiryStatus").await
     }
 
-    /// Durable replacement-recovery status (admin v4). The payload is owned
-    /// by the heal runtime; returned verbatim.
     pub async fn replacement_recovery_status(&self) -> Result<serde_json::Value, AdminClientError> {
-        self.get_json("/v4/heal/replacement-recovery").await
+        self.get_json("/v5/replacementRecovery").await
     }
 
     /// Signed GET returning a decoded JSON body; escape hatch for endpoints
-    /// this client does not wrap yet.
+    /// this client does not wrap yet. Pass a path under the configured API
+    /// prefix, such as `/v5/scanner`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid path, a transport failure, an HTTP
+    /// error or redirect, or an invalid JSON response.
     pub async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, AdminClientError> {
         let url = self.url_for(path, &[])?;
         let request = self.sign_and_build(Method::GET, url, Vec::new(), None).await?;
         self.execute(request).await
     }
 
-    /// Signed POST returning a decoded JSON body.
-    pub(crate) async fn post_json<T: for<'de> Deserialize<'de>>(
-        &self,
-        path: &str,
-        query: &[(&str, String)],
-        body: Vec<u8>,
-    ) -> Result<T, AdminClientError> {
-        let content_type = if body.is_empty() { None } else { Some("application/json") };
-        let url = self.url_for(path, query)?;
-        let request = self.sign_and_build(Method::POST, url, body, content_type).await?;
-        self.execute(request).await
-    }
-
     pub(crate) fn url_for(&self, path: &str, query: &[(&str, String)]) -> Result<reqwest::Url, AdminClientError> {
+        let invalid_path = || AdminClientError::InvalidEndpoint("expected a path under the configured API prefix".to_string());
+        let prefix = self.api_prefix.trim_end_matches('/');
+        let route = path.split_once('?').map_or(path, |(route, _)| route);
+        if !prefix.starts_with('/')
+            || !prefix.ends_with(DEFAULT_ADMIN_API_PREFIX)
+            || prefix.contains("//")
+            || prefix.contains(['?', '#'])
+            || !route
+                .strip_prefix("/v5/")
+                .is_some_and(|name| !name.is_empty() && !name.starts_with('/'))
+            || path.contains('#')
+        {
+            return Err(invalid_path());
+        }
         let mut url = self
             .endpoint
-            .join(&format!("{}{}", self.api_prefix.trim_end_matches('/'), path))
+            .join(&format!("{prefix}{path}"))
             .map_err(|err| AdminClientError::InvalidEndpoint(err.to_string()))?;
+        // Refuse paths that URL parsing would normalize before signing.
+        if url.path() != format!("{prefix}{route}") {
+            return Err(invalid_path());
+        }
         if !query.is_empty() {
             let mut pairs = url.query_pairs_mut();
             for (key, value) in query {
@@ -578,6 +549,22 @@ impl AdminClient {
             }
         }
         Ok(url)
+    }
+
+    fn signing_uri(&self, url: &reqwest::Url) -> Result<String, AdminClientError> {
+        let api_prefix = self.api_prefix.trim_end_matches('/');
+        let route = url
+            .path()
+            .strip_prefix(api_prefix)
+            .ok_or_else(|| AdminClientError::InvalidEndpoint("request is outside the configured API prefix".to_string()))?;
+        let mut uri = url.origin().ascii_serialization();
+        uri.push_str(DEFAULT_ADMIN_API_PREFIX);
+        uri.push_str(route);
+        if let Some(query) = url.query() {
+            uri.push('?');
+            uri.push_str(query);
+        }
+        Ok(uri)
     }
 
     /// Build a SigV4-signed request via the same signer the server trusts,
@@ -591,15 +578,27 @@ impl AdminClient {
         body: Vec<u8>,
         content_type: Option<&str>,
     ) -> Result<reqwest::Request, AdminClientError> {
-        let authority = match (url.host_str(), url.port_or_known_default()) {
+        self.signed_request(method, url, body, content_type, rustfs_signer::constants::UNSIGNED_PAYLOAD)
+    }
+
+    fn signed_request(
+        &self,
+        method: Method,
+        url: reqwest::Url,
+        body: Vec<u8>,
+        content_type: Option<&str>,
+        payload_hash: &str,
+    ) -> Result<reqwest::Request, AdminClientError> {
+        let authority = match (url.host_str(), url.port()) {
             (Some(host), Some(port)) => format!("{host}:{port}"),
+            (Some(host), None) => host.to_string(),
             _ => return Err(AdminClientError::InvalidEndpoint("endpoint has no authority".to_string())),
         };
         let mut builder = http::Request::builder()
             .method(method.clone())
-            .uri(url.as_str())
+            .uri(self.signing_uri(&url)?)
             .header(http::header::HOST, &authority)
-            .header("x-amz-content-sha256", rustfs_signer::constants::UNSIGNED_PAYLOAD);
+            .header("x-amz-content-sha256", payload_hash);
         if let Some(content_type) = content_type {
             builder = builder.header(http::header::CONTENT_TYPE, content_type);
         }
@@ -608,14 +607,15 @@ impl AdminClient {
         let unsigned = builder
             .body(())
             .map_err(|err| AdminClientError::InvalidEndpoint(format!("build request failed: {err}")))?;
-        let signed = rustfs_signer::sign_v4(
+        let signed = rustfs_signer::try_sign_v4(
             unsigned,
-            body.len() as i64,
+            i64::try_from(body.len()).map_err(|_| AdminClientError::InvalidEndpoint("admin request too large".into()))?,
             &self.access_key,
             &self.secret_key,
             &self.session_token,
             &self.region,
-        );
+        )
+        .map_err(|_| AdminClientError::InvalidEndpoint("unable to sign admin request".into()))?;
 
         let mut request = self
             .http
@@ -625,11 +625,6 @@ impl AdminClient {
             .map_err(AdminClientError::Transport)?;
         let headers = request.headers_mut();
         for (name, value) in signed.headers().iter() {
-            // HOST is owned by the HTTP client; the signed value above was
-            // built from the same URL authority, so they always agree.
-            if name == http::header::HOST {
-                continue;
-            }
             headers.insert(name, value.clone());
         }
         Ok(request)
@@ -649,41 +644,13 @@ impl AdminClient {
             message: err.to_string(),
         })
     }
-
-    /// Execute a request whose success answer carries no body (`204`).
-    pub(crate) async fn execute_no_content(&self, request: reqwest::Request) -> Result<(), AdminClientError> {
-        let response = self.http.execute(request).await?;
-        let status = response.status();
-        if !status.is_success() {
-            let bytes = response.bytes().await?;
-            return Err(AdminClientError::HttpStatus {
-                status: status.as_u16(),
-                body: String::from_utf8_lossy(&bytes).into_owned(),
-            });
-        }
-        Ok(())
-    }
 }
 
-/// Response of [`AdminClient::heal_stop`]: cancelling a single tokened task
-/// answers with that task's status, cancelling a whole path answers with a
-/// start-success-shaped receipt.
-#[derive(Debug, Clone)]
-pub enum HealStopOutcome {
-    Stopped(Box<HealTaskStatus>),
-    PathStopped(HealStartSuccess),
-}
-
-fn heal_path(bucket: Option<&str>, prefix: Option<&str>) -> String {
-    match (bucket, prefix) {
-        (Some(bucket), Some(prefix)) if !bucket.is_empty() && !prefix.is_empty() => {
-            format!("/v3/heal/{}/{}", percent_encode_path_segment(bucket), percent_encode_path_segment(prefix))
-        }
-        (Some(bucket), Some(_)) | (Some(bucket), None) if !bucket.is_empty() => {
-            format!("/v3/heal/{}", percent_encode_path_segment(bucket))
-        }
-        _ => "/v3/heal/".to_string(),
+fn checked_target(job: v5::HealJob, bucket: Option<&str>, prefix: Option<&str>) -> Result<v5::HealJob, AdminClientError> {
+    if job.bucket.as_deref() != bucket || job.prefix.as_deref() != prefix {
+        return Err(v5::invalid_resource());
     }
+    Ok(job)
 }
 
 /// Encode a single path segment (slashes are content, not separators, inside
@@ -702,20 +669,11 @@ pub(crate) fn percent_encode_path_segment(segment: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AdminClient, AdminClientError, BackgroundHealStatus, HealOpts, HealScanMode, HealStartSuccess, HealTaskStatus,
-        ScannerCycleResetResponse, ScannerStatus, ScannerUsageRecoveryIntentResponse, ScannerUsageStateResetResponse, heal_path,
-        percent_encode_path_segment,
+        AdminClient, AdminClientError, BackgroundHealStatus, HealOpts, HealScanMode, HealTaskStatus, ScannerCycleResetResponse,
+        ScannerStatus, ScannerUsageRecoveryIntentResponse, ScannerUsageStateResetResponse, percent_encode_path_segment,
     };
     use crate::test_support::TestServer;
     use serde_json::json;
-
-    #[test]
-    fn heal_paths_cover_root_bucket_and_prefix() {
-        assert_eq!(heal_path(None, None), "/v3/heal/");
-        assert_eq!(heal_path(Some(""), Some("")), "/v3/heal/");
-        assert_eq!(heal_path(Some("bucket"), None), "/v3/heal/bucket");
-        assert_eq!(heal_path(Some("bucket"), Some("pre/fix")), "/v3/heal/bucket/pre%2Ffix");
-    }
 
     #[test]
     fn path_segments_percent_encode_reserved_characters() {
@@ -922,246 +880,111 @@ mod tests {
 
     #[test]
     fn invalid_endpoint_is_rejected_without_io() {
-        let err = AdminClient::new("not a url", "ak", "sk").unwrap_err();
-        assert!(matches!(err, AdminClientError::InvalidEndpoint(_)));
+        for endpoint in [
+            "not a url",
+            "ftp://localhost",
+            "http://localhost/proxy",
+            "http://localhost/proxy/..",
+            "http://localhost/?query",
+            "http://localhost/#fragment",
+            "http://user@localhost",
+        ] {
+            assert!(
+                matches!(AdminClient::new(endpoint, "ak", "sk"), Err(AdminClientError::InvalidEndpoint(_))),
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_admin_paths_are_rejected_before_request() {
+        let client = AdminClient::new("http://localhost:9001", "ak", "sk").expect("valid origin");
+        for prefix in [
+            "https://other.example/admin",
+            "//other.example",
+            "/a/../admin",
+            "/admin?x",
+            "/admin#x",
+        ] {
+            let client = client.clone().with_api_prefix(prefix);
+            assert!(
+                matches!(client.url_for("/v5/clusterSnapshot", &[]), Err(AdminClientError::InvalidEndpoint(_))),
+                "{prefix}"
+            );
+        }
+        let client = client.with_api_prefix("/proxy/rustfs/admin/");
+        for path in [
+            "https://other.example/admin",
+            "//other.example/admin",
+            "/../../info",
+            "/v3/info",
+            "/v4/heal/replacement-recovery",
+            "/v5/../v3/info",
+            "/%2e%2e/info",
+            "/rustfs/admin/v5/clusterSnapshot",
+            "/proxy/rustfs/admin/v5/clusterSnapshot",
+        ] {
+            assert!(matches!(client.url_for(path, &[]), Err(AdminClientError::InvalidEndpoint(_))), "{path}");
+        }
     }
 
     #[tokio::test]
-    async fn signed_requests_carry_sigv4_authorization_and_correct_target() {
-        let server = TestServer::spawn(r#"{"clientToken":"token-1","clientAddress":"127.0.0.1:9","startTime":"t"}"#, 200).await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "minioadmin", "minioadmin")
-            .expect("client builds against the test server");
+    async fn signed_request_uses_canonical_host() {
+        for (origin, host) in [
+            ("https://example.com:443", "example.com"),
+            ("http://[::1]:9001", "[::1]:9001"),
+            ("http://[::1]:80", "[::1]"),
+        ] {
+            let client = AdminClient::new(origin, "ak", "sk").expect("valid origin");
+            let url = client.url_for("/v5/clusterSnapshot", &[]).expect("valid route");
+            let request = client
+                .sign_and_build(http::Method::GET, url, Vec::new(), None)
+                .await
+                .expect("signed request");
+            assert_eq!(request.headers()[http::header::HOST], host);
+        }
+    }
 
-        let start: HealStartSuccess = client
-            .heal_start(
-                Some("bucket"),
-                None,
-                &HealOpts {
-                    recursive: true,
-                    ..Default::default()
-                },
-                false,
-            )
+    #[tokio::test]
+    async fn sends_signed_requests_to_the_configured_admin_prefix() {
+        let server = TestServer::spawn("{}", 200).await;
+        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk")
+            .expect("valid management origin")
+            .with_api_prefix("/proxy%20prefix/rustfs/admin/")
+            .with_region("us-west-2")
+            .with_session_token("test-token");
+
+        let _: serde_json::Value = client
+            .get_json("/v5/clusterSnapshot?limit=1")
             .await
-            .expect("signed heal start decodes");
-
-        assert_eq!(start.client_token, "token-1");
+            .expect("management response");
         let request = server.recorded();
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.path, "/rustfs/admin/v3/heal/bucket");
-        assert!(!request.query.contains("forceStart"), "absent flags must not be sent");
-        let auth = request.header("authorization").expect("request must be signed");
-        assert!(auth.starts_with("AWS4-HMAC-SHA256"), "SigV4 scheme, got: {auth}");
-        assert!(auth.contains("Credential=minioadmin/"), "credentials must be in the Authorization header");
-        assert_eq!(
-            request.header("x-amz-content-sha256").as_deref(),
-            Some("UNSIGNED-PAYLOAD"),
-            "the client signs the same payload marker RustFS peer calls use"
-        );
-        assert_eq!(request.header("content-type").as_deref(), Some("application/json"));
-        assert!(request.body.contains("\"recursive\":true"));
+        assert_eq!(request.path, "/proxy%20prefix/rustfs/admin/v5/clusterSnapshot");
+        assert_eq!(request.query, "limit=1");
+        assert_eq!(request.header("host"), Some(server.addr.to_string()));
+        assert_eq!(request.header("x-amz-security-token").as_deref(), Some("test-token"));
+        let authorization = request.header("authorization").expect("signed authorization");
+        assert!(authorization.contains("/us-west-2/s3/aws4_request"));
+        assert!(authorization.contains("x-amz-security-token"));
     }
 
     #[tokio::test]
-    async fn scanner_cycle_reset_posts_legacy_full_rescan_request() {
-        let server = TestServer::spawn(r#"{"status":"reset","mode":"full-rescan"}"#, 200).await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
+    async fn does_not_follow_redirects_and_rejects_html_before_reset() {
+        let target = TestServer::spawn("{}", 200).await;
+        let redirect = TestServer::spawn_with_headers("", 307, &format!("location: http://{}/\r\n", target.addr)).await;
+        let client = AdminClient::new(&format!("http://{}", redirect.addr), "ak", "sk").expect("valid management origin");
+        assert!(matches!(
+            client.get_json::<serde_json::Value>("/v5/clusterSnapshot").await,
+            Err(AdminClientError::HttpStatus { status: 307, .. })
+        ));
+        assert_eq!(target.request_count(), 0);
 
-        let reset = client
-            .scanner_cycle_state_reset_full_rescan()
-            .await
-            .expect("cycle reset response decodes");
-
-        assert_eq!(reset.status, "reset");
-        assert_eq!(reset.mode, "full-rescan");
-        let request = server.recorded();
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.path, "/rustfs/admin/v3/scanner/cycle-state/reset");
-        assert_eq!(request.query, "");
-        assert!(request.body.contains("\"mode\":\"full-rescan\""));
-    }
-
-    #[tokio::test]
-    async fn scanner_usage_reset_posts_legacy_full_rebuild_request() {
-        let server = TestServer::spawn(
-            r#"{"status":"reset","mode":"full-rebuild","usage_state":"bootstrap-pending","leader_epoch":11,"next_cycle":42,"reset_paths":[".usage.json"]}"#,
-            200,
-        )
-        .await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
-
-        let reset = client
-            .scanner_usage_state_reset_full_rebuild()
-            .await
-            .expect("usage reset response decodes");
-
-        assert_eq!(reset.status, "reset");
-        assert_eq!(reset.mode, "full-rebuild");
-        assert_eq!(reset.usage_state, "bootstrap-pending");
-        assert_eq!(reset.leader_epoch, 11);
-        assert_eq!(reset.next_cycle, 42);
-        assert_eq!(reset.reset_paths, [".usage.json"]);
-        let request = server.recorded();
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.path, "/rustfs/admin/v3/scanner/usage-state/reset");
-        assert_eq!(request.query, "");
-        assert!(request.body.contains("\"mode\":\"full-rebuild\""));
-    }
-
-    #[tokio::test]
-    async fn scanner_usage_async_reset_posts_explicit_intent_contract() {
-        let server = TestServer::spawn(
-            r#"{"status":"accepted","action":"usage-full-rebuild","mode":"full-rebuild","intent_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"accepted","actor_sha256":"1111111111111111111111111111111111111111111111111111111111111111","idempotency_key_sha256":"2222222222222222222222222222222222222222222222222222222222222222","request_sha256":"3333333333333333333333333333333333333333333333333333333333333333","accepted_at_unix_secs":7}"#,
-            202,
-        )
-        .await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
-
-        let accepted = client
-            .scanner_usage_state_accept_full_rebuild_intent("intent-key-1")
-            .await
-            .expect("async recovery intent response decodes");
-
-        assert_eq!(accepted.status, "accepted");
-        assert_eq!(accepted.mode, "full-rebuild");
-        assert_eq!(accepted.state, "accepted");
-        assert_eq!(accepted.accepted_at_unix_secs, Some(7));
-        let request = server.recorded();
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.path, "/rustfs/admin/v3/scanner/usage-state/reset");
-        assert_eq!(request.query, "");
-        assert!(request.body.contains("\"mode\":\"full-rebuild\""));
-        assert!(request.body.contains("\"async\":true"));
-        assert!(request.body.contains("\"idempotency_key\":\"intent-key-1\""));
-    }
-
-    #[tokio::test]
-    async fn scanner_usage_recovery_intent_status_gets_encoded_intent_id() {
-        let server = TestServer::spawn(
-            r#"{"status":"found","action":"usage-full-rebuild","mode":"full-rebuild","intent_id":"id%2Fwith%20space","state":"accepted"}"#,
-            200,
-        )
-        .await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
-
-        let status = client
-            .scanner_usage_state_recovery_intent_status("id/with space")
-            .await
-            .expect("recovery intent status response decodes");
-
-        assert_eq!(status.status, "found");
-        assert_eq!(status.action, "usage-full-rebuild");
-        let request = server.recorded();
-        assert_eq!(request.method, "GET");
-        assert_eq!(request.path, "/rustfs/admin/v3/scanner/usage-state/recovery-intents/id%2Fwith%20space");
-        assert_eq!(request.query, "");
-        assert_eq!(request.body, "");
-    }
-
-    #[tokio::test]
-    async fn query_sends_client_token_on_the_same_path() {
-        let body = r#"{"summary":"running","detail":"","settings":{"recursive":false},"items":[],"truncated":false}"#;
-        let server = TestServer::spawn(body, 200).await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
-
-        let status = client
-            .heal_status(Some("bucket"), None, "token-1")
-            .await
-            .expect("status decodes");
-        assert_eq!(status.summary, "running");
-        let request = server.recorded();
-        assert_eq!(request.path, "/rustfs/admin/v3/heal/bucket");
-        assert!(request.query.contains("clientToken=token-1"));
-        assert!(!request.query.contains("forceStop"));
-    }
-
-    #[tokio::test]
-    async fn outcome_v3_since_query_preserves_cursor_and_never_sends_force_start() {
-        let server = TestServer::spawn(
-            r#"{"summary":"running","nextSeq":9,"minSeq":4,"truncated":true,"outcome":{"execution":{"state":"future_state"}}}"#,
-            200,
-        )
-        .await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").expect("test client");
-        let status = client
-            .heal_status_since(Some("bucket"), None, "token-1", Some(3))
-            .await
-            .expect("window response");
-        assert_eq!((status.next_seq, status.min_seq), (Some(9), Some(4)));
-        assert!(status.truncated);
-        assert_eq!(status.outcome.expect("future state is preserved")["execution"]["state"], "future_state");
-        let request = server.recorded();
-        assert!(request.query.contains("sinceSeq=3") && request.query.contains("clientToken=token-1"));
-        assert!(!request.query.contains("forceStart") && !request.query.contains("forceStop"));
-    }
-
-    #[tokio::test]
-    async fn stop_without_token_takes_the_path_cancel_branch() {
-        let server = TestServer::spawn(r#"{"clientToken":"path","clientAddress":"c","startTime":"t"}"#, 200).await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
-
-        let outcome = client.heal_stop(Some("bucket"), None, None).await.expect("path stop decodes");
-        assert!(matches!(outcome, super::HealStopOutcome::PathStopped(_)));
-        let request = server.recorded();
-        assert!(request.query.contains("forceStop=true"));
-        assert!(!request.query.contains("clientToken"));
-    }
-
-    #[tokio::test]
-    async fn stop_with_token_decodes_boxed_task_status() {
-        let body = r#"{"summary":"stopped","detail":"","settings":{"recursive":false},"items":[],"truncated":false}"#;
-        let server = TestServer::spawn(body, 200).await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
-
-        let outcome = client
-            .heal_stop(Some("bucket"), None, Some("token-1"))
-            .await
-            .expect("token stop decodes");
-        let super::HealStopOutcome::Stopped(status) = outcome else {
-            panic!("token stop should return task status");
-        };
-        assert_eq!(status.summary, "stopped");
-        let request = server.recorded();
-        assert!(request.query.contains("forceStop=true"));
-        assert!(request.query.contains("clientToken=token-1"));
-    }
-
-    #[tokio::test]
-    async fn background_heal_status_posts_to_the_registered_route() {
-        let body = r#"{"state":"idle","healQueueLength":0,"healActiveTasks":0,"clusterStatusComplete":true}"#;
-        let server = TestServer::spawn(body, 200).await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
-
-        let status = client.background_heal_status().await.expect("status decodes");
-        assert_eq!(status.state, "idle");
-        assert!(status.coverage.is_none(), "older HTTP responses retain unknown coverage");
-        let request = server.recorded();
-        // The server registers this route POST-only; a GET here answers 405.
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.path, "/rustfs/admin/v3/background-heal/status");
-        assert_eq!(request.query, "");
-    }
-
-    #[tokio::test]
-    async fn background_heal_status_decodes_partial_coverage_over_http() {
-        let body = r#"{"state":"degraded","healQueueLength":0,"healActiveTasks":0,"clusterStatusComplete":false,"coverage":{"expected":3,"responded":1,"unknown":2,"reasons":["notification_system_unavailable"]},"futureStatus":true}"#;
-        let server = TestServer::spawn(body, 200).await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").expect("client builds");
-        let status = client
-            .background_heal_status()
-            .await
-            .expect("partial status is a successful response");
-        assert_eq!(status.state, "degraded");
-        assert!(!status.cluster_status_complete);
-        assert_eq!(status.extra["futureStatus"], true);
-        let coverage = status.coverage.expect("partial coverage supplied");
-        assert_eq!(coverage.expected, Some(3));
-        assert_eq!(coverage.responded, Some(1));
-        assert_eq!(coverage.unknown, Some(2));
-        assert_eq!(coverage.reasons, ["notification_system_unavailable"]);
-        let request = server.recorded();
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.query, "", "reading status must not send heal control parameters");
+        let static_site = TestServer::spawn("<html>Console</html>", 200).await;
+        let client = AdminClient::new(&format!("http://{}", static_site.addr), "ak", "sk").expect("valid management origin");
+        assert!(matches!(
+            client.delete_on_demand_migration("bucket").await,
+            Err(AdminClientError::Decode { .. })
+        ));
     }
 
     #[tokio::test]

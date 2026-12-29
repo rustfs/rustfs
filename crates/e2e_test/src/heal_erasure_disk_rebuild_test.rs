@@ -1023,7 +1023,7 @@ mod tests {
         cluster: &RustFSTestClusterEnvironment,
     ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
         let (status, body) = admin_request(
-            &cluster.nodes[0].url,
+            &cluster.nodes[0].admin_url(),
             Method::GET,
             "/rustfs/admin/v4/heal/replacement-recovery",
             None,
@@ -1278,7 +1278,7 @@ mod tests {
         env.temp_dir = root.to_string_lossy().to_string();
 
         let heal_body = r#"{"recursive":true,"dryRun":false,"remove":false,"recreate":true,"scanMode":2,"updateParity":false,"nolock":false}"#;
-        let heal_url = format!("{}/rustfs/admin/v3/heal/{}?forceStart=true", env.url, bucket);
+        let heal_url = format!("{}/rustfs/admin/v3/heal/{}?forceStart=true", env.admin_url(), bucket);
         start_root_heal_when_control_ready(&heal_url, heal_body, &env.access_key, &env.secret_key)
             .await
             .expect("admin deep heal should be accepted");
@@ -1375,7 +1375,7 @@ mod tests {
 
         cluster.start_node(1).await?;
 
-        let status_url = format!("{}/rustfs/admin/v3/background-heal/status", cluster.nodes[0].url);
+        let status_url = format!("{}/rustfs/admin/v3/background-heal/status", cluster.nodes[0].admin_url());
         let mut recovered = serde_json::Value::Null;
         for _ in 0..60 {
             let status_body = signed_admin_post(&status_url, None, &cluster.access_key, &cluster.secret_key).await?;
@@ -1397,7 +1397,7 @@ mod tests {
         );
 
         let heal_body = r#"{"recursive":true,"dryRun":false,"remove":false,"recreate":true,"scanMode":2,"updateParity":false,"nolock":false}"#;
-        let heal_url = format!("{}/rustfs/admin/v3/heal/?forceStart=true", cluster.nodes[0].url);
+        let heal_url = format!("{}/rustfs/admin/v3/heal/?forceStart=true", cluster.nodes[0].admin_url());
         start_root_heal_when_control_ready(&heal_url, heal_body, &cluster.access_key, &cluster.secret_key).await?;
 
         let expected_objects = [(online_key, online_body.as_slice()), (outage_key, outage_body.as_slice())];
@@ -1528,7 +1528,7 @@ mod tests {
                 let response = timeout(
                     Duration::from_secs(5),
                     admin_request(
-                        &node.url,
+                        &node.admin_url(),
                         Method::GET,
                         "/rustfs/admin/v3/scanner/status",
                         None,
@@ -2215,7 +2215,7 @@ mod tests {
             }
         }
 
-        let status_url = format!("{}/rustfs/admin/v3/background-heal/status", cluster.nodes[0].url);
+        let status_url = format!("{}/rustfs/admin/v3/background-heal/status", cluster.nodes[0].admin_url());
         let recovery_deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let status_body = signed_admin_post(&status_url, None, &cluster.access_key, &cluster.secret_key).await?;
@@ -2267,7 +2267,7 @@ mod tests {
         }
 
         let background_rejoin_heal_evidence = background_enabled && outage_write_deferred_until_rejoin;
-        let heal_url = format!("{}/rustfs/admin/v3/heal/?forceStart=true", cluster.nodes[0].url);
+        let heal_url = format!("{}/rustfs/admin/v3/heal/?forceStart=true", cluster.nodes[0].admin_url());
         let (mut client_token, mut task_status_url) = if background_rejoin_heal_evidence {
             (String::new(), String::new())
         } else {
@@ -2280,7 +2280,7 @@ mod tests {
                 .filter(|token| !token.is_empty())
                 .ok_or_else(|| format!("heal start response has no client token: {heal_start}"))?
                 .to_string();
-            let task_status_url = format!("{}/rustfs/admin/v3/heal/?clientToken={client_token}", cluster.nodes[0].url);
+            let task_status_url = format!("{}/rustfs/admin/v3/heal/?clientToken={client_token}", cluster.nodes[0].admin_url());
             (client_token, task_status_url)
         };
         let restart_recovery_admin_after_failure =
@@ -2644,7 +2644,8 @@ mod tests {
                         .filter(|token| !token.is_empty())
                         .ok_or_else(|| format!("recovery heal start response has no client token: {heal_start}"))?
                         .to_string();
-                    task_status_url = format!("{}/rustfs/admin/v3/heal/?clientToken={client_token}", cluster.nodes[0].url);
+                    task_status_url =
+                        format!("{}/rustfs/admin/v3/heal/?clientToken={client_token}", cluster.nodes[0].admin_url());
                     recovery_admin_task_restarted = true;
                     info!(
                         event = "heal_interruption_recovery_task_restarted",
@@ -2970,7 +2971,7 @@ mod tests {
         cluster.set_env("RUSTFS_UNSAFE_BYPASS_DISK_CHECK", "true");
         cluster.start().await?;
 
-        let status_url = format!("{}/rustfs/admin/v3/background-heal/status", cluster.nodes[0].url);
+        let status_url = format!("{}/rustfs/admin/v3/background-heal/status", cluster.nodes[0].admin_url());
         // Owned copies: the closure must not borrow `cluster`, which
         // stop_node/start_node need mutably between polls.
         let access_key = cluster.access_key.clone();
@@ -3077,7 +3078,7 @@ mod tests {
         recreate: bool,
         scan_mode: u8,
     ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
-        let url = format!("{}/rustfs/admin/v3/heal/{}", cluster.nodes[0].url, bucket.unwrap_or_default());
+        let url = format!("{}/rustfs/admin/v3/heal/{}", cluster.nodes[0].admin_url(), bucket.unwrap_or_default());
         let options = serde_json::json!({
             "recursive": true, "dryRun": false, "remove": false,
             "recreate": recreate, "scanMode": scan_mode, "updateParity": false, "nolock": false,

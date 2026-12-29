@@ -138,7 +138,8 @@ impl Operation for KmsRekeyStatusHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize_kms_rekey_request(&req).await?;
 
-        match kms_rekey::status() {
+        let snapshot = current_object_store_handle().and_then(|store| kms_rekey::status(&store, None));
+        match snapshot {
             Some(snapshot) => snapshot_response(StatusCode::OK, &snapshot),
             None => Ok(json_response(
                 StatusCode::NOT_FOUND,
@@ -158,7 +159,8 @@ impl Operation for CancelKmsRekeyHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         authorize_kms_rekey_request(&req).await?;
 
-        match kms_rekey::cancel() {
+        let snapshot = current_object_store_handle().and_then(|store| kms_rekey::cancel(&store, None));
+        match snapshot {
             Some(snapshot) => snapshot_response(StatusCode::OK, &snapshot),
             None => Ok(json_response(
                 StatusCode::NOT_FOUND,
