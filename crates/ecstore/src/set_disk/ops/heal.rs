@@ -4096,6 +4096,11 @@ impl SetDisks {
         if !has_metadata {
             return Ok(None);
         }
+        // System bucket data directories do not use the retired-generation
+        // path in `delete_data_dir`; never fall back to recursive removal there.
+        if crate::bucket::utils::is_meta_bucketname(bucket) && !data_dir_paths.is_empty() {
+            return Ok(None);
+        }
 
         let metadata_path = format!("{object}{SLASH_SEPARATOR}{}", crate::disk::STORAGE_FORMAT_FILE);
         let raw_metadata = match disk.read_all(bucket, &metadata_path).await {
@@ -4103,7 +4108,7 @@ impl SetDisks {
             Err(DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) => return Ok(None),
             Err(err) => return Err(err),
         };
-        if let Ok(file_meta) = rustfs_filemeta::FileMeta::load(&raw_metadata)
+        if let Ok(file_meta) = rustfs_filemeta::FileMeta::load_without_inline_validation(&raw_metadata)
             && file_meta
                 .versions
                 .iter()
@@ -4122,12 +4127,52 @@ impl SetDisks {
             delete_errs: vec![None; disks.len()],
             touched_disks: vec![true; disks.len()],
         };
+        // Remove only the corrupt index file non-recursively. A populated object
+        // directory stays on disk (ENOTEMPTY is tolerated), so a concurrent
+        // child key cannot be moved into trash with it.
+        if !can_commit() {
+            return Err(DiskError::DiskOngoingReq);
+        }
+        match disk
+            .delete(
+                bucket,
+                &metadata_path,
+                DeleteOptions {
+                    recursive: false,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(()) | Err(DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) => {}
+            Err(err) => return Err(err),
+        }
+
         for data_dir_path in data_dir_paths {
             if !can_commit() {
                 return Err(DiskError::DiskOngoingReq);
             }
-            match disk.delete_paths(bucket, std::slice::from_ref(&data_dir_path)).await {
-                Ok(()) | Err(DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) => {
+            match disk
+                .delete_data_dir(
+                    bucket,
+                    &data_dir_path,
+                    DeleteOptions {
+                        recursive: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(DataDirDeleteStatus::Deleted) => {
+                    cleanup.removed = cleanup.removed.saturating_add(1);
+                }
+                Ok(DataDirDeleteStatus::Deferred) => {
+                    let err = DiskError::FileAccessDenied;
+                    cleanup.first_error.get_or_insert_with(|| err.clone());
+                    cleanup.delete_errs[0] = Some(err);
+                    return Ok(Some(cleanup));
+                }
+                Err(DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) => {
                     cleanup.removed = cleanup.removed.saturating_add(1);
                 }
                 Err(err) => {
@@ -4141,23 +4186,19 @@ impl SetDisks {
         if !can_commit() {
             return Err(DiskError::DiskOngoingReq);
         }
-        match disk.delete_paths(bucket, std::slice::from_ref(&metadata_path)).await {
-            Ok(()) => {}
-            Err(DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) => {}
-            Err(err) => return Err(err),
-        }
-        if !can_commit() {
-            return Err(DiskError::DiskOngoingReq);
-        }
-        // Inline objects have no data directories. Prune the now-empty object
-        // directory without touching any nested child key.
-        match disk.list_dir("", bucket, object, -1).await {
-            Ok(remaining) if remaining.is_empty() => match disk.delete_paths(bucket, &[object.to_owned()]).await {
-                Ok(()) | Err(DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) => {}
-                Err(err) => return Err(err),
-            },
-            Ok(_) => {}
-            Err(DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) => {}
+        // Prune the now-empty object directory without touching any nested child key.
+        match disk
+            .delete(
+                bucket,
+                object,
+                DeleteOptions {
+                    recursive: false,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(()) | Err(DiskError::FileNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound) => {}
             Err(err) => return Err(err),
         }
         Ok(Some(cleanup))

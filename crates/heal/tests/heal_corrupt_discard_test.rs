@@ -213,6 +213,44 @@ async fn assert_admin_prefix_remove_discards_corrupt_index() {
     assert_eq!(read_object(&fixture.env, bucket, key).await, replacement);
 }
 
+async fn assert_corrupt_trailing_inline_preserves_healthy_index() {
+    let bucket = "admin-discard-inline";
+    let key = "target/object.bin";
+    let fixture = single_disk_fixture(bucket).await;
+    put_versioned(&fixture.env, bucket, key, &vec![b'e'; 50_000]).await;
+    let object_dir = fixture.env.disk_paths[0].join(bucket).join(key);
+    let meta_path = object_dir.join("xl.meta");
+    let mut damaged = tokio::fs::read(&meta_path).await.expect("read external xl.meta");
+    damaged.extend_from_slice(&[1, 0xff]);
+    tokio::fs::write(&meta_path, &damaged)
+        .await
+        .expect("append damaged inline data to xl.meta");
+
+    let task = admin_task(
+        &fixture.storage,
+        HealType::Object {
+            bucket: bucket.to_string(),
+            object: key.to_string(),
+            version_id: None,
+        },
+        true,
+        false,
+    );
+    let result = task.execute().await;
+    if result.is_ok() {
+        assert!(
+            task.get_outcome().await.counters.failed > 0,
+            "a healthy version in the CRC-checked meta block must block whole-index discard"
+        );
+    }
+    assert_eq!(
+        tokio::fs::read(&meta_path).await.expect("read preserved xl.meta"),
+        damaged,
+        "the healthy external version must keep its xl.meta"
+    );
+    assert!(object_dir.exists(), "the healthy version's object directory must remain");
+}
+
 #[test]
 #[serial]
 fn admin_object_heal_remove_discards_corrupt_single_drive_index() {
@@ -228,5 +266,14 @@ fn admin_prefix_heal_remove_discards_corrupt_single_drive_index() {
     run_with_large_stack(
         "admin-prefix-heal-discard-corrupt-index",
         assert_admin_prefix_remove_discards_corrupt_index,
+    );
+}
+
+#[test]
+#[serial]
+fn admin_heal_remove_preserves_healthy_index_with_corrupt_trailing_inline_data() {
+    run_with_large_stack(
+        "admin-heal-preserves-corrupt-trailing-inline",
+        assert_corrupt_trailing_inline_preserves_healthy_index,
     );
 }

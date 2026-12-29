@@ -4454,6 +4454,33 @@ mod test {
     }
 
     #[test]
+    fn load_without_inline_validation_reads_healthy_meta_beside_corrupt_trailing_inline_data() {
+        let mut fm = FileMeta::new();
+        let mut fi = FileInfo::new("bucket/object", 2, 2);
+        fi.version_id = Some(Uuid::from_u128(1));
+        fi.mod_time = Some(OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid timestamp"));
+        fm.add_version(fi).expect("healthy version");
+        let raw = fm.marshal_msg().expect("serialize metadata");
+        let mut damaged = raw.clone();
+        damaged.extend_from_slice(&[1, 0xff]);
+
+        assert!(FileMeta::load(&damaged).is_err(), "damaged trailing inline data must fail validated load");
+        let decoded = FileMeta::load_without_inline_validation(&damaged).expect("meta block stays decodable");
+        assert_eq!(decoded.versions.len(), 1);
+        assert!(
+            decoded.versions[0].into_fileinfo("bucket", "object", true).is_ok(),
+            "healthy version metadata must remain visible to the corrupt-index check"
+        );
+
+        let mut bad_crc = raw;
+        bad_crc[8 + 5] ^= 0xff;
+        assert!(
+            FileMeta::load_without_inline_validation(&bad_crc).is_err(),
+            "a CRC mismatch must still fail the meta block check"
+        );
+    }
+
+    #[test]
     fn inline_replacement_load_skips_only_the_canonical_replaced_entry() {
         let time = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid timestamp");
         let mut original = FileInfo::new("bucket/object", 2, 2);
