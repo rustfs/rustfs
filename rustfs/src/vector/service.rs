@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     num::{NonZeroU8, NonZeroU32, NonZeroUsize},
-    sync::{Arc, LazyLock, Mutex as StdMutex, Weak},
+    sync::{Arc, Mutex as StdMutex, Weak},
     time::Duration,
 };
 
@@ -150,15 +150,29 @@ pub(crate) trait VectorRequestAccess: Send + Sync {
     ) -> Result<ManagedDatasetAccess, VectorServiceError>;
 }
 
-type LocalIndexMutationKey = (String, Uuid, String);
+type LocalIndexMutationKey = (String, Uuid, String, &'static str);
 
+/// Serializes local retries that target one catalog resource identity.
+///
+/// Each server/usecase/service instance owns its registry, so parallel tests
+/// and simulated nodes never share locks. A recreated index has a new table id
+/// and therefore cannot collide with an in-flight retry on the deleted index.
 #[derive(Default)]
-struct LocalIndexMutationLocks {
+pub(crate) struct LocalIndexMutationLocks {
     entries: StdMutex<HashMap<LocalIndexMutationKey, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl LocalIndexMutationLocks {
-    async fn lock(&self, key: LocalIndexMutationKey) -> tokio::sync::OwnedMutexGuard<()> {
+    fn resource_key(resource: &CatalogResourceIdentity) -> LocalIndexMutationKey {
+        (
+            resource.storage_bucket_id().to_owned(),
+            resource.incarnation(),
+            resource.table_id().as_str().to_owned(),
+            resource.format().as_str(),
+        )
+    }
+
+    async fn lock_key(&self, key: LocalIndexMutationKey) -> tokio::sync::OwnedMutexGuard<()> {
         let mutex = {
             let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             entries.retain(|_, weak| weak.strong_count() > 0);
@@ -172,17 +186,10 @@ impl LocalIndexMutationLocks {
         };
         mutex.lock_owned().await
     }
-}
 
-static LOCAL_INDEX_MUTATION_LOCKS: LazyLock<LocalIndexMutationLocks> = LazyLock::new(LocalIndexMutationLocks::default);
-
-fn local_index_mutation_key(context: &dyn VectorRequestAccess) -> LocalIndexMutationKey {
-    let bucket = context.bucket();
-    (
-        bucket.storage_bucket_id().as_str().to_owned(),
-        bucket.incarnation().as_uuid(),
-        context.index_name().as_str().to_owned(),
-    )
+    pub(crate) async fn lock(&self, resource: &CatalogResourceIdentity) -> tokio::sync::OwnedMutexGuard<()> {
+        self.lock_key(Self::resource_key(resource)).await
+    }
 }
 
 pub(crate) struct VectorService<B: TableCatalogObjectBackend> {
@@ -192,6 +199,7 @@ pub(crate) struct VectorService<B: TableCatalogObjectBackend> {
     numeric_proof_cache: Arc<VectorEngineCache>,
     list_budget: Option<Arc<ListVectorsMemoryBudget>>,
     diagnostics: Arc<crate::table_catalog::VectorDiagnostics>,
+    local_mutation_locks: Arc<LocalIndexMutationLocks>,
 }
 
 pub(crate) enum VectorExecution<B: TableCatalogObjectBackend> {
@@ -288,6 +296,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             numeric_proof_cache: Arc::new(VectorEngineCache::default()),
             list_budget: None,
             diagnostics: crate::table_catalog::global_vector_diagnostics(),
+            local_mutation_locks: Arc::new(LocalIndexMutationLocks::default()),
         }
     }
 
@@ -304,6 +313,11 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
 
     pub(crate) fn with_diagnostics(mut self, diagnostics: Arc<crate::table_catalog::VectorDiagnostics>) -> Self {
         self.diagnostics = diagnostics;
+        self
+    }
+
+    pub(crate) fn with_local_mutation_locks(mut self, locks: Arc<LocalIndexMutationLocks>) -> Self {
+        self.local_mutation_locks = locks;
         self
     }
 
@@ -694,14 +708,25 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         mutation: IndexMutation<'a>,
     ) -> BoxFuture<'a, Result<(), VectorServiceError>> {
         Box::pin(async move {
-            // Serialize local writers for the same index before they read the
-            // committed head or write speculative fragments. Cross-node writers
-            // still converge through the catalog CAS retry loop below.
-            let _local_mutation_guard = LOCAL_INDEX_MUTATION_LOCKS.lock(local_index_mutation_key(context)).await;
             let mut expected_resource = None;
             for attempt in 0..self.max_write_attempts.get() {
+                // Initial attempts remain optimistic CAS racers. Contended
+                // retries serialize per catalog resource identity so each local
+                // writer rebounds from the latest committed head and writes
+                // once instead of amplifying writes on every conflict.
+                let local_guard = match expected_resource.as_ref() {
+                    Some(resource) => Some(self.local_mutation_locks.lock(resource).await),
+                    None => None,
+                };
                 let begun = self.begin_index(context, expected_resource.as_ref()).await?;
-                let resource = expected_resource.get_or_insert_with(|| begun.0.resource_identity().clone());
+                let resource = match expected_resource.as_ref() {
+                    Some(resource) => resource.clone(),
+                    None => {
+                        let resource = begun.0.resource_identity().clone();
+                        expected_resource = Some(resource.clone());
+                        resource
+                    }
+                };
                 let index = index_from_catalog::<B>(&begun.1)?;
                 let result = {
                     // Batch admission precedes lifecycle and GC locks. Rebind after waiting:
@@ -710,8 +735,8 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                     let (begun, index) = if index.search.build.is_some() && !matches!(mutation, IndexMutation::UpdateMetadata(_))
                     {
                         drop(begun);
-                        _text_write = self.catalog.begin_vector_text_write(resource).await?;
-                        let fresh = self.begin_index(context, Some(resource)).await?;
+                        _text_write = self.catalog.begin_vector_text_write(&resource).await?;
+                        let fresh = self.begin_index(context, Some(&resource)).await?;
                         let index = index_from_catalog::<B>(&fresh.1)?;
                         (fresh, index)
                     } else {
@@ -747,6 +772,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                         }
                     }
                 };
+                drop(local_guard);
                 match result {
                     Ok(()) => return Ok(()),
                     Err(error) if error.is_definite_conflict() && attempt + 1 < self.max_write_attempts.get() => {
@@ -1446,22 +1472,22 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn local_index_mutation_locks_serialize_same_key_and_allow_distinct_keys() {
         let locks = LocalIndexMutationLocks::default();
-        let key = ("bucket".to_string(), Uuid::new_v4(), "index".to_string());
-        let other = ("bucket".to_string(), Uuid::new_v4(), "index".to_string());
+        let key = ("bucket".to_string(), Uuid::new_v4(), "index".to_string(), "lance");
+        let other = ("bucket".to_string(), Uuid::new_v4(), "index".to_string(), "lance");
 
-        let held = locks.lock(key.clone()).await;
+        let held = locks.lock_key(key.clone()).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(25), locks.lock(key.clone()))
+            tokio::time::timeout(Duration::from_millis(25), locks.lock_key(key.clone()))
                 .await
                 .is_err(),
             "a second local writer for the same index must wait"
         );
-        let other_guard = tokio::time::timeout(Duration::from_secs(1), locks.lock(other))
+        let other_guard = tokio::time::timeout(Duration::from_secs(1), locks.lock_key(other))
             .await
             .expect("a distinct index must not wait behind another index");
         drop(other_guard);
         drop(held);
-        let _reacquired = tokio::time::timeout(Duration::from_secs(1), locks.lock(key))
+        let _reacquired = tokio::time::timeout(Duration::from_secs(1), locks.lock_key(key))
             .await
             .expect("dropping the local writer guard must release the key");
     }

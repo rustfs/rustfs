@@ -67,6 +67,7 @@ pub(crate) struct DefaultVectorUsecase {
     max_write_attempts: NonZeroUsize,
     numeric_proof_cache: Arc<crate::vector::lance::LanceNumericProofCache>,
     diagnostics: Arc<crate::table_catalog::VectorDiagnostics>,
+    local_mutation_locks: Arc<crate::vector::service::LocalIndexMutationLocks>,
 }
 
 pub(crate) struct AuthorizedVectorRequest {
@@ -100,7 +101,13 @@ impl DefaultVectorUsecase {
             max_write_attempts,
             numeric_proof_cache: app.vector_numeric_proof_cache(),
             diagnostics: app.vector_diagnostics(),
+            local_mutation_locks: Arc::new(crate::vector::service::LocalIndexMutationLocks::default()),
         })
+    }
+
+    pub(crate) fn with_local_mutation_locks(mut self, locks: Arc<crate::vector::service::LocalIndexMutationLocks>) -> Self {
+        self.local_mutation_locks = locks;
+        self
     }
 
     #[cfg(test)]
@@ -548,7 +555,8 @@ impl DefaultVectorUsecase {
         let catalog = authorization.catalog.as_ref().ok_or_else(unavailable)?.clone();
         Ok(VectorService::new(catalog, self.limits, self.max_write_attempts)
             .with_numeric_proof_cache(self.numeric_proof_cache.clone())
-            .with_diagnostics(self.diagnostics.clone()))
+            .with_diagnostics(self.diagnostics.clone())
+            .with_local_mutation_locks(self.local_mutation_locks.clone()))
     }
 
     fn execute_owned_with_permit<'a>(
