@@ -14,17 +14,12 @@
 
 //! Regression tests for e2e harness server-startup behavior.
 //!
-//! The harness spawns servers with the embedded console disabled so they never
-//! contend for its fixed default port :9001 (often held by unrelated local
-//! services such as Docker Desktop), and `wait_for_server_ready` must report a
-//! server that dies during startup immediately instead of polling out the full
-//! readiness timeout.
+//! Force a listener conflict so the harness must report a child that exits
+//! during startup instead of polling until the readiness timeout.
 
 #[cfg(test)]
 mod tests {
     use crate::common::{RustFSTestEnvironment, init_logging, rustfs_binary_path};
-    #[cfg(not(windows))]
-    use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
     /// A console address conflict must surface as a prompt child exit
@@ -33,24 +28,15 @@ mod tests {
     async fn test_start_fails_fast_when_server_exits_during_startup() {
         init_logging();
 
-        // Occupy :9001 on both stacks; a failed bind means another local
-        // process already holds the port, which serves equally well.
-        #[cfg(not(windows))]
-        let _guard_v6 = TcpListener::bind(("::", 9001)).ok();
-        #[cfg(not(windows))]
-        let _guard_v4 = TcpListener::bind(("0.0.0.0", 9001)).ok();
-
         // Resolve (and possibly build) the binary before starting the timer.
         let _ = rustfs_binary_path();
 
         let mut env = RustFSTestEnvironment::new().await.expect("Failed to create test environment");
-        // An occupied wildcard listener does not reliably prevent a second
-        // Windows bind. Force the console and S3 addresses to overlap instead.
-        #[cfg(windows)]
+        // The harness allocates a free management port unless the test supplies one.
+        // Overlap the two listeners explicitly on every platform.
         let console_address = env.address.clone();
         let extra_env = [
             ("RUSTFS_CONSOLE_ENABLE", "true"),
-            #[cfg(windows)]
             ("RUSTFS_CONSOLE_ADDRESS", console_address.as_str()),
         ];
         let started = Instant::now();
