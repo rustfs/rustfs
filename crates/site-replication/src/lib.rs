@@ -43,7 +43,8 @@ pub use self::repair::*;
 pub use self::retry::*;
 pub use self::state::*;
 pub use self::state_lock::{
-    SITE_REPLICATION_STATE_PATH, with_site_replication_state_lock, with_site_replication_state_read_lock,
+    SITE_REPLICATION_INITIAL_SYNC_LOCK_PATH, SITE_REPLICATION_STATE_PATH, with_site_replication_state_lock,
+    with_site_replication_state_read_lock,
 };
 pub use self::target::*;
 pub use self::transport::*;

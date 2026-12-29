@@ -102,6 +102,31 @@ pub struct SiteReplicationState {
     /// still persists the upgraded queue to storage.
     #[serde(skip)]
     pub retry_queue_normalized: bool,
+    /// Set from the moment this site is part of a group until it has sent the others what it had before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_initial_sync: Option<PendingInitialSync>,
+}
+
+/// An initial sync that has not come to its end. The reconciler takes it up once no node of this site runs one, see
+/// [`crate::state_lock::SITE_REPLICATION_INITIAL_SYNC_LOCK_PATH`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingInitialSync {
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    /// This site ran the add. It sends its users and bucket settings as well.
+    #[serde(default)]
+    pub ran_add: bool,
+    /// How often it was taken up and could not be finished.
+    #[serde(default)]
+    pub attempts: u32,
+}
+
+impl PendingInitialSync {
+    /// Whether both are records of one sync, however often it was taken up in between.
+    pub fn is_same_sync(&self, other: &Self) -> bool {
+        self.started_at == other.started_at && self.ran_add == other.ran_add
+    }
 }
 
 /// How long an IAM deletion mark outlives the deletion it records.
@@ -598,6 +623,9 @@ fn persist_state_with_origins(
                 None => load_registered_origins(tx.read_no_lock(ENDPOINTS_PATH)).await?,
             };
             origins.validate(&state.peers)?;
+        }
+        if !state.enabled() {
+            state.pending_initial_sync = None;
         }
         if state.peers.len() <= 1
             && state.pending_rotation.is_none()

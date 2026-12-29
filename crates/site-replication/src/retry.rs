@@ -14,6 +14,7 @@
 
 use super::*;
 use futures::{FutureExt as _, StreamExt, stream};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const SITE_REPLICATION_RETRY_QUEUE_LIMIT: usize = 256;
 
@@ -554,6 +555,14 @@ pub fn enqueue_site_replication_retry_event<'a>(
     enqueue_site_replication_retry_event_for_generation(host, peer, path, error, None)
 }
 
+static LOST_RETRY_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+/// How many failed deliveries this process could not put into the retry queue. Work that relies on the queue for what
+/// has failed is unfinished if the number has moved meanwhile.
+pub fn lost_retry_entries() -> u64 {
+    LOST_RETRY_ENTRIES.load(Ordering::Relaxed)
+}
+
 pub fn enqueue_site_replication_retry_event_for_generation<'a>(
     host: &'static dyn SiteReplicationHost,
     peer: &'a PeerInfo,
@@ -577,6 +586,7 @@ pub fn enqueue_site_replication_retry_event_for_generation<'a>(
         .await;
 
         if let Err(err) = result {
+            LOST_RETRY_ENTRIES.fetch_add(1, Ordering::Relaxed);
             warn!(
                 component = LOG_COMPONENT_ADMIN,
                 subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
@@ -622,6 +632,7 @@ pub fn enqueue_site_replication_full_snapshot<'a>(
         })
         .await;
         if let Err(err) = result {
+            LOST_RETRY_ENTRIES.fetch_add(1, Ordering::Relaxed);
             warn!(
                 component = LOG_COMPONENT_ADMIN,
                 subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,

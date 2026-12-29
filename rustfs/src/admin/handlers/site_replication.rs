@@ -292,8 +292,9 @@ fn site_replicator_policy_is_current(policy: Option<&Policy>) -> BoxFuture<'_, b
     })
 }
 
-// Lock order: lifecycle -> bucket-mutation admission -> per-bucket mutation
-// -> bucket operation -> repair admission -> state -> per-bucket metadata.
+// Lock order: lifecycle -> initial sync -> bucket-mutation admission ->
+// per-bucket mutation -> bucket operation -> repair admission -> state ->
+// per-bucket metadata.
 // "state" is the distributed state-object lock in
 // crate::site_replication::state_lock, entered through
 // update_site_replication_state (P1-15). There is no process-local state
@@ -429,6 +430,9 @@ struct SRPeerJoinResponse {
     /// used to be indistinguishable from success (rustfs/rustfs#5963).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     applied: Option<bool>,
+    /// The peer finishes the initial sync also if the request for it ends early.
+    #[serde(rename = "detachesInitialSync", default, skip_serializing_if = "std::ops::Not::not")]
+    detaches_initial_sync: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -445,10 +449,25 @@ struct SRPeerJoinEnvelope {
 struct SiteReplicationErrorSummary {
     entries: Vec<String>,
     total: usize,
+    /// Those that no retry entry makes up for.
+    unfinished: usize,
 }
 
 impl SiteReplicationErrorSummary {
     fn push(&mut self, error: impl AsRef<str>) {
+        self.unfinished = self.unfinished.saturating_add(1);
+        self.push_queued(error);
+    }
+
+    /// `lost_before` is what [`lost_retry_entries`] said before the deliveries that were pushed as queued.
+    fn check_queued(&mut self, lost_before: u64) {
+        if lost_retry_entries() != lost_before {
+            self.push("a failed delivery could not be put into the retry queue");
+        }
+    }
+
+    /// A delivery that has failed and waits in the retry queue.
+    fn push_queued(&mut self, error: impl AsRef<str>) {
         self.total = self.total.saturating_add(1);
         if self.entries.len() < SITE_REPLICATION_INITIAL_SYNC_ERROR_LIMIT {
             self.entries.push(summarize_peer_error_detail(error.as_ref()));
@@ -457,6 +476,7 @@ impl SiteReplicationErrorSummary {
 
     fn extend(&mut self, other: Self) {
         self.total = self.total.saturating_add(other.total);
+        self.unfinished = self.unfinished.saturating_add(other.unfinished);
         let remaining = SITE_REPLICATION_INITIAL_SYNC_ERROR_LIMIT.saturating_sub(self.entries.len());
         self.entries.extend(other.entries.into_iter().take(remaining));
     }
@@ -2445,6 +2465,159 @@ fn reconcile_site_replication_retry_drain(_shutdown: CancellationToken) -> BoxFu
     })
 }
 
+/// Runs `sync` while no other initial sync of this site runs, on whichever node. If this fails, `sync` has not run to its end.
+fn with_initial_sync_lock<F, Fut, T>(sync: F) -> BoxFuture<'static, S3Result<T>>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    Box::pin(async move {
+        let store = current_object_store_handle().ok_or_else(|| s3_error!(InternalError, "object store is unavailable"))?;
+        let lock = rustfs_site_replication::SITE_REPLICATION_INITIAL_SYNC_LOCK_PATH.to_string();
+        with_config_object_write_lock(store, lock, move |_guard| sync())
+            .await
+            .map_err(|err| S3Error::from(ApiError::from(err)))
+    })
+}
+
+/// Runs `sync`, which is on record as `on_record`, and settles the record. It fails if another initial sync of this site is
+/// still running. The reconciler does this one later, provided that it is on record.
+fn run_initial_sync<F, Fut>(
+    on_record: Option<PendingInitialSync>,
+    sync: F,
+) -> BoxFuture<'static, S3Result<SiteReplicationErrorSummary>>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = SiteReplicationErrorSummary> + Send + 'static,
+{
+    with_initial_sync_lock(move || async move {
+        let lost_before = lost_retry_entries();
+        let mut errors = sync().await;
+        errors.check_queued(lost_before);
+        settle_initial_sync(&on_record, &errors).await;
+        errors
+    })
+}
+
+/// Puts the initial sync that this site owes the others after a join on record.
+fn record_initial_sync_of_join() -> BoxFuture<'static, S3Result<()>> {
+    Box::pin(async move {
+        update_site_replication_state(|state| {
+            state.pending_initial_sync = Some(PendingInitialSync {
+                // Always a new record: one that is running has already passed some buckets, and the sites that have joined
+                // now may lack those.
+                started_at: OffsetDateTime::now_utc(),
+                // An add that this site ran and has not finished sends more than the sync of a join.
+                ran_add: state.pending_initial_sync.as_ref().is_some_and(|sync| sync.ran_add),
+                attempts: 0,
+            });
+            Ok(())
+        })
+        .await
+    })
+}
+
+/// The initial sync on record as `observed` has come to its end with `errors`. What is unfinished stays on record.
+fn settle_initial_sync<'a>(observed: &'a Option<PendingInitialSync>, errors: &SiteReplicationErrorSummary) -> BoxFuture<'a, ()> {
+    let unfinished = errors.unfinished > 0;
+    Box::pin(async move {
+        if observed.is_none() || unfinished {
+            return;
+        }
+        let observed = observed.clone();
+        let settled = update_site_replication_state_when_changed(move |state| {
+            let ended = state
+                .pending_initial_sync
+                .as_ref()
+                .zip(observed.as_ref())
+                .is_some_and(|(current, observed)| current.is_same_sync(observed));
+            if !ended {
+                return Ok(StateCommit::Unchanged(()));
+            }
+            state.pending_initial_sync = None;
+            Ok(StateCommit::Changed(()))
+        });
+        // It stays on record otherwise and is done once more.
+        let _ = settled.await;
+    })
+}
+
+/// Sends the other sites what this one had before it joined, if the node that did so went away before the end. Nothing
+/// else would: they do not know of these buckets, and no delivery has failed.
+///
+/// It asks every peer about every bucket. With a peer that is away that takes long, so nothing waits for it.
+fn resume_initial_sync() -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        // Most passes find nothing to do and need no lock for that.
+        if initial_sync_to_resume().await.is_none() {
+            return;
+        }
+        // Without the lock another node is still at it.
+        let _ = with_initial_sync_lock(resume_initial_sync_locked).await;
+    })
+}
+
+/// The state with the initial sync on record in it, if it is time to take that up.
+fn initial_sync_to_resume() -> BoxFuture<'static, Option<(SiteReplicationState, PendingInitialSync)>> {
+    // Between the record and its sync the other sites still have to join, so a young record is left alone. One that is
+    // older than this process is not: the node may have been restarted before the sync.
+    const LEFT_ALONE_FOR: time::Duration = time::Duration::minutes(5);
+    static FIRST_PASS: LazyLock<OffsetDateTime> = LazyLock::new(OffsetDateTime::now_utc);
+    Box::pin(async move {
+        let first_pass = *FIRST_PASS;
+        let state = load_site_replication_state().await.ok()?;
+        let pending = state.pending_initial_sync.clone().filter(|pending| {
+            state.enabled()
+                && (pending.started_at < first_pass || pending.started_at + LEFT_ALONE_FOR < OffsetDateTime::now_utc())
+        })?;
+        Some((state, pending))
+    })
+}
+
+fn resume_initial_sync_locked() -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        // The node that held the lock may have finished it.
+        let Some((state, pending)) = initial_sync_to_resume().await else {
+            return;
+        };
+        let local_peer = current_local_runtime_peer(&state);
+        let lost_before = lost_retry_entries();
+        let mut errors = SiteReplicationErrorSummary::default();
+        if pending.ran_add {
+            match site_replicator_service_account_secret(SITE_REPLICATOR_SERVICE_ACCOUNT).await {
+                Ok(secret) => errors.extend(bootstrap_existing_metadata_after_add(&state, &local_peer, &secret).await),
+                Err(err) => errors.push(format!("service account secret: {err}")),
+            }
+        }
+        errors.extend(backfill_existing_buckets_after_add(&local_peer, None).await);
+        errors.check_queued(lost_before);
+        warn!(
+            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+            component = LOG_COMPONENT_ADMIN,
+            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+            result = "initial_sync_resumed",
+            error_count = errors.total,
+            "admin site replication state"
+        );
+        // Something that never works must not repeat the whole sync for ever.
+        if errors.unfinished == 0 || pending.attempts >= 11 {
+            settle_initial_sync(&state.pending_initial_sync, &SiteReplicationErrorSummary::default()).await;
+            return;
+        }
+        let _ = update_site_replication_state_when_changed(move |state| {
+            match state.pending_initial_sync.as_mut().filter(|sync| sync.is_same_sync(&pending)) {
+                Some(sync) => {
+                    sync.attempts += 1;
+                    Ok(StateCommit::Changed(()))
+                }
+                None => Ok(StateCommit::Unchanged(())),
+            }
+        })
+        .await;
+    })
+}
+
 fn reconcile_site_replication_wiring(shutdown: CancellationToken) -> BoxFuture<'static, ()> {
     Box::pin(async move {
         // The lightweight drain can take the same lock on this tick. Wait for
@@ -2538,6 +2711,7 @@ fn reconcile_site_replication_wiring(shutdown: CancellationToken) -> BoxFuture<'
         // each request; release lifecycle before a potentially large replay.
         drop(lifecycle);
         drain_site_replication_retry_queue().await;
+        tokio::spawn(resume_initial_sync());
     })
 }
 
@@ -2574,6 +2748,23 @@ fn send_site_replication_bootstrap_plan<'a>(
 
         let mut rejection = None;
         for (path, body) in &requests {
+            // A removal waits for the request that is under way. A site that has left is not sent the rest.
+            let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.read().await;
+            let state = match load_site_replication_state().await {
+                Ok(state) => state,
+                Err(err) => {
+                    enqueue_site_replication_full_snapshot(peer, &err).await;
+                    return Err(err);
+                }
+            };
+            let Some(current) = state.peers.get(&peer.deployment_id) else {
+                return Ok(());
+            };
+            if !same_identity_endpoint(&current.endpoint, &peer.endpoint) {
+                let err = S3Error::with_message(S3ErrorCode::InternalError, "the address of the peer has changed".to_string());
+                enqueue_site_replication_full_snapshot(current, &err).await;
+                return Err(err);
+            }
             let sent = PeerAdminRequest::put(&transport.connection, path, service_account_access_key)
                 .with_client(&transport.client)
                 .send_with_retry_event(peer, service_account_secret_key, body)
@@ -2638,7 +2829,7 @@ fn bootstrap_existing_metadata_after_add<'a>(
                     error = %detail,
                     "site replication bootstrap metadata sync failed"
                 );
-                errors.push(format!("{}: {detail}", peer.endpoint));
+                errors.push_queued(format!("{}: {detail}", peer.endpoint));
             }
         }
 
@@ -5850,7 +6041,6 @@ pub(crate) fn devnull_probe_request<'a>(connection: &'a PeerConnection, access_k
 }
 
 fn backfill_existing_buckets_after_add<'a>(
-    state: &'a SiteReplicationState,
     local_peer: &'a PeerInfo,
     bootstrap_token: Option<&'a str>,
 ) -> BoxFuture<'a, SiteReplicationErrorSummary> {
@@ -5883,7 +6073,6 @@ fn backfill_existing_buckets_after_add<'a>(
             }
             let operation_name = bucket.name.clone();
             let lock_bucket = operation_name.clone();
-            let operation_state = state.clone();
             let operation_local_peer = local_peer.clone();
             let operation_resync_id = resync_id.clone();
             let operation_bootstrap_token = bootstrap_token.map(str::to_owned);
@@ -5891,7 +6080,21 @@ fn backfill_existing_buckets_after_add<'a>(
                 let mut errors = SiteReplicationErrorSummary::default();
                 let name = &operation_name;
 
+                // A removal waits for the bucket that is under way, and the next one is done for the sites that are left.
+                let _bucket_op_guard = SITE_REPLICATION_BUCKET_OP_LOCK.read().await;
+                let operation_state = match load_site_replication_state().await {
+                    Ok(state) if state.enabled() => state,
+                    Ok(_) => return None,
+                    Err(err) => {
+                        errors.push(format!("{name}: the site replication state could not be read: {err}"));
+                        return Some(errors);
+                    }
+                };
                 if let Err(err) = ensure_site_replication_bucket_versioning(name).await {
+                    if *err.code() == S3ErrorCode::NoSuchBucket {
+                        // Deleted since the buckets were listed.
+                        return Some(errors);
+                    }
                     warn!(
                         event = EVENT_ADMIN_SITE_REPLICATION_STATE,
                         component = LOG_COMPONENT_ADMIN,
@@ -5902,7 +6105,7 @@ fn backfill_existing_buckets_after_add<'a>(
                         "admin site replication state"
                     );
                     errors.push(format!("{name}: versioning setup failed: {err}"));
-                    return errors;
+                    return Some(errors);
                 }
                 match ensure_site_replication_bucket_setup(name).await {
                     Ok(true) => {}
@@ -5919,7 +6122,7 @@ fn backfill_existing_buckets_after_add<'a>(
                             "admin site replication state"
                         );
                         errors.push(format!("{name}: replication setup skipped (site replication runtime unavailable)"));
-                        return errors;
+                        return Some(errors);
                     }
                     Err(err) => {
                         warn!(
@@ -5965,7 +6168,12 @@ fn backfill_existing_buckets_after_add<'a>(
                         error = ?err,
                         "admin site replication state"
                     );
-                    errors.push(format!("{name}: make-bucket broadcast failed: {err}"));
+                    let detail = format!("{name}: make-bucket broadcast failed: {err}");
+                    if detail.contains("peer request to ") {
+                        errors.push_queued(detail);
+                    } else {
+                        errors.push(detail);
+                    }
                 }
                 // Kick a resync toward every remote peer so existing objects travel across.
                 for peer in operation_state.peers.values() {
@@ -5994,11 +6202,13 @@ fn backfill_existing_buckets_after_add<'a>(
                         errors.push(format!("{name} -> {}: resync kick failed: {}", peer.endpoint, result.err_detail));
                     }
                 }
-                errors
+                Some(errors)
             })
             .await;
             match bucket_errors {
-                Ok(bucket_errors) => errors.extend(bucket_errors),
+                Ok(Some(bucket_errors)) => errors.extend(bucket_errors),
+                // This site has left its group.
+                Ok(None) => break,
                 Err(err) => {
                     warn!(
                         event = EVENT_ADMIN_SITE_REPLICATION_STATE,
@@ -7677,6 +7887,7 @@ fn adopt_add_commit_state(state: &mut SiteReplicationState, next_state: SiteRepl
         edit_generation: _,
         applied_edit_generations: _,
         iam_deletion_marks: _,
+        pending_initial_sync: _,
     } = next_state;
     state.name = name;
     state.service_account_access_key = service_account_access_key;
@@ -7685,6 +7896,11 @@ fn adopt_add_commit_state(state: &mut SiteReplicationState, next_state: SiteRepl
     state.updated_at = updated_at;
     state.sync_state_initialized = sync_state_initialized;
     state.pending_remove = None;
+    state.pending_initial_sync = Some(PendingInitialSync {
+        started_at: OffsetDateTime::now_utc(),
+        ran_add: true,
+        attempts: 0,
+    });
 }
 
 pub struct SiteReplicationAddHandler {}
@@ -7700,13 +7916,24 @@ fn parse_peer_join_response(body: &[u8], fallback_peer: PeerInfo) -> Result<SRPe
             initial_sync_error_message: String::new(),
             initial_sync_deferred: false,
             applied: None,
+            detaches_initial_sync: false,
         });
     }
     serde_json::from_slice(body)
 }
 
-fn ensure_add_bucket_set_matches_preflight(expected: &HashSet<String>, present: &HashSet<String>) -> S3Result<()> {
-    let mut missing = expected.difference(present).cloned().collect::<Vec<_>>();
+/// `expected` are the buckets that the sites had before the add. Those in `on_their_way` may still be missing here: only a
+/// site that has not finished its initial sync has them.
+fn ensure_add_bucket_set_matches_preflight(
+    expected: &HashSet<String>,
+    on_their_way: &HashSet<String>,
+    present: &HashSet<String>,
+) -> S3Result<()> {
+    let mut missing = expected
+        .difference(present)
+        .filter(|bucket| !on_their_way.contains(*bucket))
+        .cloned()
+        .collect::<Vec<_>>();
     if !missing.is_empty() {
         missing.sort_unstable();
         return Err(S3Error::with_message(
@@ -7749,7 +7976,9 @@ impl Operation for SiteReplicationAddHandler {
         let local_endpoint = local_registration.map_or(local_endpoint, |binding| binding.data_origin().to_owned());
         let sites: Vec<PeerSite> = read_site_replication_json(req, &cred.secret_key, true).await?;
         let admin_access_key = cred.access_key.clone();
-        let initial_sync_errors = execute_site_add(
+        // The peers join one after another, and the initial sync takes long with many buckets. Nothing else would go on with
+        // it if it ended with the connection of the client.
+        let initial_sync_errors = tokio::spawn(execute_site_add(
             sites,
             admin_access_key,
             local_endpoint,
@@ -7757,8 +7986,9 @@ impl Operation for SiteReplicationAddHandler {
             replicate_ilm_expiry,
             lifecycle_guard,
             None,
-        )
-        .await?;
+        ))
+        .await
+        .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("replicate add stopped: {err}")))??;
         owned_json_response(
             StatusCode::OK,
             &ReplicateAddStatus {
@@ -7833,8 +8063,6 @@ async fn execute_site_add(
                 if let Some(add) = &admission {
                     add.service_account_ready().await?;
                 }
-                let expected_buckets: HashSet<String> =
-                    preflight_infos.iter().flat_map(|info| info.buckets.keys().cloned()).collect();
                 let bootstrap_buckets: HashSet<String> = preflight_infos
                     .iter()
                     .filter(|info| !same_identity_endpoint(&info.endpoint, &local_peer.endpoint))
@@ -7879,6 +8107,8 @@ async fn execute_site_add(
                 let initial_sync_path = format!("{peer_join_path}&initial-sync=true");
                 let mut initial_sync_errors = SiteReplicationErrorSummary::default();
                 let mut deferred_endpoints = HashSet::new();
+                let mut detached_endpoints = HashSet::new();
+                let mut still_syncing = HashSet::new();
                 for (path, defer_initial_sync) in [(&peer_join_path, true), (&initial_sync_path, false)] {
                     let mut joined_endpoints = HashSet::new();
                     for (site, preflight) in sites.iter().zip(preflight_infos.iter()) {
@@ -7895,9 +8125,24 @@ async fn execute_site_add(
                         let (connection, registered_deployment) = add_management_connection(site, admission.as_deref(), false).await?;
                         admin_endpoint::require_same_deployment(registered_deployment, &preflight.deployment_id)?;
                         let pinned_path = format!("{path}&expectedDeploymentId={registered_deployment}");
-                        let body = PeerAdminRequest::put(&connection, &pinned_path, &site.access_key)
+                        let body = match PeerAdminRequest::put(&connection, &pinned_path, &site.access_key)
                             .send(&site.secret_key, &peer_join_req)
-                            .await?;
+                            .await
+                        {
+                            Ok(body) => body,
+                            // Every site has joined by now. With many buckets the peer needs longer than
+                            // the request may take, and it goes on without it.
+                            Err(err) if !defer_initial_sync && !peer_answered_request(&err.to_string()) => {
+                                initial_sync_errors
+                                    .push(format!("{}: no answer to the initial sync request yet: {err}", site.endpoint));
+                                let endpoint = site_identity_key(&site.endpoint);
+                                if detached_endpoints.contains(&endpoint) && err.to_string().contains("failed (timeout)") {
+                                    still_syncing.insert(endpoint);
+                                }
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        };
 
                         let mut fallback_peer = existing_peer_for_endpoint(&state, &site.endpoint)
                             .unwrap_or_else(|| normalize_peer_site(site.clone(), replicate_ilm_expiry));
@@ -7912,11 +8157,15 @@ async fn execute_site_add(
                         if let Some(add) = &admission {
                             add.acknowledge(&join_response, defer_initial_sync).await?;
                         }
+                        if join_response.detaches_initial_sync {
+                            detached_endpoints.insert(site_identity_key(&site.endpoint));
+                        }
                         if join_response.initial_sync_deferred {
                             if defer_initial_sync {
                                 deferred_endpoints.insert(site_identity_key(&site.endpoint));
                             } else {
                                 initial_sync_errors.push(format!("{}: peer did not complete initial sync", site.endpoint));
+                                still_syncing.insert(site_identity_key(&site.endpoint));
                             }
                         }
                         if !join_response.initial_sync_error_message.is_empty() {
@@ -7969,7 +8218,18 @@ async fn execute_site_add(
                         !crate::admin::storage_api::bucket::metadata::BucketMetadata::is_canonical_vector_storage_bucket_id(name)
                     })
                     .collect::<HashSet<_>>();
-                ensure_add_bucket_set_matches_preflight(&expected_buckets, &present)?;
+                let buckets_of = |syncing: bool| -> HashSet<String> {
+                    sites
+                        .iter()
+                        .zip(&preflight_infos)
+                        .filter(|(site, _)| still_syncing.contains(&site_identity_key(&site.endpoint)) == syncing)
+                        .flat_map(|(_, info)| info.buckets.keys().cloned())
+                        .collect()
+                };
+                let (synced, syncing) = (buckets_of(false), buckets_of(true));
+                let expected_buckets = synced.union(&syncing).cloned().collect();
+                let on_their_way = syncing.difference(&synced).cloned().collect();
+                ensure_add_bucket_set_matches_preflight(&expected_buckets, &on_their_way, &present)?;
                 let commit = move |state: &mut SiteReplicationState| {
                     if state.updated_at != expected_updated_at || pending_endpoint_refresh(state).is_some() || state.pending_remove_v2.is_some() {
                         return Err(s3_error!(
@@ -8016,6 +8276,13 @@ async fn execute_site_add(
             Ok(transport) => transport,
             Err(err) => {
                 initial_sync_errors.push(format!("{}: finalize peer sync state failed: {err}", target.endpoint));
+                enqueue_site_replication_retry_event_for_generation(
+                    target,
+                    SITE_REPLICATION_PEER_EDIT_PATH,
+                    &err,
+                    Some(edit_generation),
+                )
+                .await;
                 continue;
             }
         };
@@ -8026,16 +8293,30 @@ async fn execute_site_add(
                 .await
             {
                 initial_sync_errors.push(format!("{}: finalize sync state for {} failed: {err}", target.endpoint, peer.endpoint));
+                enqueue_site_replication_retry_event_for_generation(
+                    target,
+                    SITE_REPLICATION_PEER_EDIT_PATH,
+                    &err,
+                    Some(edit_generation),
+                )
+                .await;
             }
         }
     }
 
-    initial_sync_errors.extend(bootstrap_existing_metadata_after_add(&state, &local_peer, &service_account_secret_key).await);
+    let sync = run_initial_sync(state.pending_initial_sync.clone(), move || async move {
+        let mut errors = bootstrap_existing_metadata_after_add(&state, &local_peer, &service_account_secret_key).await;
 
-    // Fix 1: back-fill pre-existing buckets so objects created before `replicate add`
-    // are not silently left out of replication. Per-bucket failures are surfaced in the add
-    // response below (BUG2) rather than swallowed; they do not abort the overall add.
-    initial_sync_errors.extend(backfill_existing_buckets_after_add(&state, &local_peer, None).await);
+        // Fix 1: back-fill pre-existing buckets so objects created before `replicate add`
+        // are not silently left out of replication. Per-bucket failures are surfaced in the add
+        // response below (BUG2) rather than swallowed; they do not abort the overall add.
+        errors.extend(backfill_existing_buckets_after_add(&local_peer, None).await);
+        errors
+    });
+    match sync.await {
+        Ok(errors) => initial_sync_errors.extend(errors),
+        Err(err) => initial_sync_errors.push(format!("the initial sync has to wait, a reconcile pass does it later: {err}")),
+    }
 
     Ok(initial_sync_errors)
 }
@@ -8539,6 +8820,7 @@ fn superseded_join_response(peer: PeerInfo) -> SRPeerJoinResponse {
         initial_sync_error_message: String::new(),
         initial_sync_deferred: false,
         applied: Some(false),
+        detaches_initial_sync: false,
     }
 }
 
@@ -8549,6 +8831,7 @@ fn applied_join_response(peer: PeerInfo, initial_sync_error_message: String) -> 
         initial_sync_error_message,
         initial_sync_deferred: false,
         applied: Some(true),
+        detaches_initial_sync: false,
     }
 }
 
@@ -8583,69 +8866,96 @@ impl Operation for SRPeerJoinHandler {
         validate_join_peer_snapshot(&join_req.peers)?;
         let local_endpoint = admin_endpoint::registered_local_data_origin(local_endpoint).await?;
         admin_endpoint::validate_registered_join_peers(&join_req.peers, require_registered).await?;
-
-        let _initial_sync_guard = if initial_sync_only {
-            Some(SiteReplicationLifecycleGuard::acquire().await?)
-        } else {
-            None
-        };
-        let committed = if initial_sync_only {
-            let state = load_site_replication_state().await?;
-            authorize_peer_join_caller(&caller, &state)?;
-            ensure_initial_sync_join_current(&state, &join_req)?;
-            let local_peer = local_peer_at_endpoint(local_endpoint, &state);
-            PeerJoinOutcome::Applied(Box::new(state), local_peer)
-        } else {
-            admit_peer_join(local_endpoint, join_req, defer_sync_state_enable, move |join_req, state| {
-                apply_peer_join_service_account(join_req, state, caller)
-            })
-            .await?
-        };
-        // Committed; the reverse-reachability probe and the bucket back-fill
-        // run outside the transaction — their transport helpers' retry-event
-        // bookkeeping re-enters it (P1-15).
-        let (state, local_peer) = match committed {
-            PeerJoinOutcome::Applied(state, local_peer) => (*state, local_peer),
-            PeerJoinOutcome::Superseded(peer) => {
+        // The sender waits only for a short time, also for the lifecycle guard, and its giving up must not end this.
+        let join = async move {
+            let initial_sync_guard = if initial_sync_only {
+                Some(SiteReplicationLifecycleGuard::acquire().await?)
+            } else {
+                None
+            };
+            let committed = if initial_sync_only {
+                let state = load_site_replication_state().await?;
+                authorize_peer_join_caller(&caller, &state)?;
+                ensure_initial_sync_join_current(&state, &join_req)?;
+                let local_peer = local_peer_at_endpoint(local_endpoint, &state);
+                PeerJoinOutcome::Applied(Box::new(state), local_peer)
+            } else {
+                admit_peer_join(local_endpoint, join_req, defer_sync_state_enable, move |join_req, state| {
+                    apply_peer_join_service_account(join_req, state, caller)
+                })
+                .await?
+            };
+            // Committed; the reverse-reachability probe and the bucket back-fill
+            // run outside the transaction — their transport helpers' retry-event
+            // bookkeeping re-enters it (P1-15).
+            let (state, local_peer) = match committed {
+                PeerJoinOutcome::Applied(state, local_peer) => (*state, local_peer),
+                PeerJoinOutcome::Superseded(peer) => {
+                    warn!(
+                        event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                        component = LOG_COMPONENT_ADMIN,
+                        subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                        result = "join_superseded",
+                        "admin site replication state"
+                    );
+                    return owned_json_response(StatusCode::OK, &superseded_join_response(peer));
+                }
+            };
+            if defer_initial_sync && !initial_sync_only {
+                // The sender relies on the sync that it asks for next, and does not look after it.
+                record_initial_sync_of_join().await?;
+                let mut response = applied_join_response(
+                    state.peers.get(&local_peer.deployment_id).cloned().unwrap_or(local_peer),
+                    String::new(),
+                );
+                response.initial_sync_deferred = true;
+                response.detaches_initial_sync = true;
+                return owned_json_response(StatusCode::OK, &response);
+            }
+            // Fix 1 (receiving side): ensure the joining peer also sets up replication for any
+            // buckets it already owns so the reverse direction works from the start. Per-bucket
+            // failures are logged (BUG2) so a reverse-direction back-fill gap is observable.
+            let mut backfill_errors = probe_reverse_peer_reachability(&state, &local_peer).await;
+            let on_record = state.pending_initial_sync.clone().filter(|sync| !sync.ran_add);
+            let sync_peer = local_peer.clone();
+            let sync = run_initial_sync(on_record, move || async move {
+                backfill_existing_buckets_after_add(&sync_peer, bootstrap_token.as_deref()).await
+            });
+            let mut deferred = false;
+            match sync.await {
+                Ok(errors) => backfill_errors.extend(errors),
+                Err(err) => {
+                    // The sender must not take the buckets of this site for delivered.
+                    deferred = initial_sync_only;
+                    if !initial_sync_only {
+                        // The sender did not defer it, so it is not on record yet.
+                        record_initial_sync_of_join().await?;
+                    }
+                    backfill_errors.push(format!("the initial sync has to wait, a reconcile pass does it later: {err}"));
+                }
+            }
+            drop(initial_sync_guard);
+            if !backfill_errors.is_empty() {
                 warn!(
                     event = EVENT_ADMIN_SITE_REPLICATION_STATE,
                     component = LOG_COMPONENT_ADMIN,
                     subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                    result = "join_superseded",
+                    result = "join_backfill_incomplete",
+                    error_count = backfill_errors.total,
+                    reported_error_count = backfill_errors.reported(),
                     "admin site replication state"
                 );
-                return owned_json_response(StatusCode::OK, &superseded_join_response(peer));
             }
-        };
-        if defer_initial_sync && !initial_sync_only {
-            let mut response =
-                applied_join_response(state.peers.get(&local_peer.deployment_id).cloned().unwrap_or(local_peer), String::new());
-            response.initial_sync_deferred = true;
-            return owned_json_response(StatusCode::OK, &response);
-        }
-        // Fix 1 (receiving side): ensure the joining peer also sets up replication for any
-        // buckets it already owns so the reverse direction works from the start. Per-bucket
-        // failures are logged (BUG2) so a reverse-direction back-fill gap is observable.
-        let mut backfill_errors = probe_reverse_peer_reachability(&state, &local_peer).await;
-        backfill_errors.extend(backfill_existing_buckets_after_add(&state, &local_peer, bootstrap_token.as_deref()).await);
-        if !backfill_errors.is_empty() {
-            warn!(
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                result = "join_backfill_incomplete",
-                error_count = backfill_errors.total,
-                reported_error_count = backfill_errors.reported(),
-                "admin site replication state"
-            );
-        }
-        owned_json_response(
-            StatusCode::OK,
-            &applied_join_response(
+            let mut response = applied_join_response(
                 state.peers.get(&local_peer.deployment_id).cloned().unwrap_or(local_peer),
                 backfill_errors.render(),
-            ),
-        )
+            );
+            response.initial_sync_deferred = deferred;
+            owned_json_response(StatusCode::OK, &response)
+        };
+        tokio::spawn(join)
+            .await
+            .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("the join stopped: {err}")))?
     }
 }
 
