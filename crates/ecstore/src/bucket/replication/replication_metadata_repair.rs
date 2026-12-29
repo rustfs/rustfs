@@ -36,7 +36,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 /// The repair uses a dedicated POST route. Older targets cannot treat it as a data or tag PUT.
-pub const REPLICA_TAG_REPAIR_PATH: &str = "/rustfs/admin/v3/replication/replica-tags";
+pub const REPLICA_TAG_REPAIR_PATH: &str = "/rustfs/admin/peer/v5/replicaRepair/tags";
 pub const REPLICA_REPAIR_DEPLOYMENT_HEADER: &str = "x-rustfs-replica-repair-deployment-id";
 pub const REPLICA_REPAIR_GUARDED_DIGEST_HEADER: &str = "x-rustfs-replica-repair-evidence-sha256";
 

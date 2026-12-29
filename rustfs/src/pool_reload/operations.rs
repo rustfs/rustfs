@@ -293,7 +293,7 @@ pub(super) async fn orchestrate(
     // coordinator during startup-file preparation. Do not hold the maintenance
     // object's own lock across peer RPCs or the topology swap.
     let store = resolve_store(&runtime)?;
-    let key = format!("{POOL_MAINTENANCE_CONFIG_FILE}:reload");
+    let key = pool_coordinator_key();
     with_config_object_write_lock(store, key, move |lock| async move {
         let attempt = Attempt { approval, lock };
         execute_locked_reload(&runtime, request, &actor, &attempt).await

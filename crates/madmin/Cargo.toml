@@ -38,6 +38,7 @@ hotpath-cpu = []
 
 [dependencies]
 http.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 hyper = { workspace = true, features = ["http2", "http1", "server"] }
 reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "json"] }
 rustfs-signer.workspace = true

@@ -50,7 +50,7 @@
 use super::record::MfaRecord;
 use crate::error::{Error, Result, is_err_config_not_found};
 use crate::storage_api::object_store::{HTTPPreconditions, read_config_limited_preserve_empty_with_metadata_opts};
-use crate::store::object::{decrypt_iam_blob, decrypt_mfa_summary_blob, encrypt_iam_blob};
+use crate::store::object::{ObjectStore, decrypt_iam_blob, decrypt_mfa_summary_blob, encrypt_iam_blob, references};
 use crate::{
     IAM_CONFIG_ROOT_PREFIX, IamStorageError, IamStore, delete_iam_config, keyring, read_iam_config_with_metadata,
     save_iam_config_with_opts,
@@ -300,10 +300,45 @@ pub async fn is_enabled(api: Arc<IamStore>, access_key: &str, now: OffsetDateTim
 /// that changes the record is therefore written through the compare-and-set
 /// loop before returning `outcome`; an `Err` that leaves the record untouched
 /// (such as not enrolled or already locked) returns immediately without writing.
-pub async fn update<T, E, F>(
+pub async fn update<T, E, F>(api: Arc<IamStore>, access_key: &str, now: OffsetDateTime, mutate: F) -> std::result::Result<T, E>
+where
+    F: FnMut(&mut MfaRecord) -> std::result::Result<T, E>,
+    E: From<Error>,
+{
+    update_inner(api, access_key, now, None, mutate).await
+}
+
+pub(super) async fn update_for_owner<T, E, F>(
     api: Arc<IamStore>,
     access_key: &str,
     now: OffsetDateTime,
+    owner: Option<[u8; 16]>,
+    mutate: F,
+) -> std::result::Result<T, E>
+where
+    F: FnMut(&mut MfaRecord) -> std::result::Result<T, E>,
+    E: From<Error>,
+{
+    // The request layer requires a revision for shared IAM principals.
+    // Other authentication sources do not own a regular IAM record.
+    let owner = if let Some(expected) = owner.filter(|_| references::distributed(&api)) {
+        let edit = ObjectStore::new(api.clone()).lock_user(access_key).await.map_err(E::from)?;
+        let (identity, revision) = edit.current(access_key).await.map_err(E::from)?;
+        if revision != expected || !identity.credentials.is_valid() {
+            return Err(E::from(Error::UserRevisionMismatch));
+        }
+        Some(edit)
+    } else {
+        None
+    };
+    update_inner(api, access_key, now, owner.as_ref(), mutate).await
+}
+
+async fn update_inner<T, E, F>(
+    api: Arc<IamStore>,
+    access_key: &str,
+    now: OffsetDateTime,
+    owner: Option<&crate::store::object::user_edit::UserEdit>,
     mut mutate: F,
 ) -> std::result::Result<T, E>
 where
@@ -328,6 +363,9 @@ where
             max_parity: true,
             ..Default::default()
         };
+        if let Some(owner) = owner {
+            owner.fence(&mut opts).map_err(E::from)?;
+        }
         // A new record must not overwrite one another request created between
         // our read and our write, so an absent ETag becomes `If-None-Match: *`
         // rather than an unconditional put.

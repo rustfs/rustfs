@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
 
+mod configure;
 mod keys;
 mod lifecycle;
 mod metadata;
@@ -32,6 +33,7 @@ mod rekey;
 mod rotate;
 mod service;
 mod write;
+pub(super) use configure::KmsConfigurationV5Handler;
 pub(super) use keys::{GetKmsKeyV5Handler, ListKmsKeysV5Handler};
 pub(super) use lifecycle::KeyLifecycleV5Handler;
 pub(super) use metadata::{KmsMetadataV5Handler, conditional_writes_available};
@@ -45,6 +47,7 @@ pub(super) struct GetKmsV5Handler;
 pub(super) struct GetKmsStatusV5Handler;
 pub(super) struct GetKmsConfigV5Handler;
 pub(super) struct GetKmsBackupStatusV5Handler;
+pub(super) struct GetKmsLocalBackupStatusV5Handler;
 
 enum Access {
     Overview,
@@ -58,7 +61,8 @@ enum Access {
 async fn authorize(req: &mut AdminRequest, access: Access) -> S3Result<(Arc<AppContext>, bool, KmsAdminAudit)> {
     authenticate_settings_request(req).await?;
     if !matches!(access, Access::CreateKey | Access::SetDefault)
-        && (!req.body_is_known_empty() || req.uri().query().is_some_and(|query| !query.is_empty()))
+        && (!req.body_is_known_empty()
+            || (!matches!(access, Access::Configuration) && req.uri().query().is_some_and(|query| !query.is_empty())))
     {
         return Err(s3_error!(InvalidArgument));
     }
@@ -293,16 +297,52 @@ fn config_view(summary: &KmsConfigSummary, revision: Uuid, default_key: Option<&
     value
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigQuery {
+    view: Option<ConfigView>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum ConfigView {
+    RevisionOnly,
+}
+
+fn revision_only(query: Option<&str>) -> S3Result<bool> {
+    let query: ConfigQuery = super::pagination_v5::parse_query(query)?;
+    Ok(matches!(query.view, Some(ConfigView::RevisionOnly)))
+}
+
+fn revision_view(snapshot: &KmsAdminSnapshot) -> Value {
+    json!({"etag":etag(snapshot.revision)})
+}
+
 #[async_trait::async_trait]
 impl Operation for GetKmsConfigV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let (app, _, _) = authorize(&mut req, Access::Configuration).await?;
+        // A configure-only principal cannot read the service overview. The
+        // service revision exists even before the first provider is configured.
+        if revision_only(req.uri().query())? {
+            return owned_json_response(StatusCode::OK, &revision_view(&app.kms().handle().admin_snapshot(false)));
+        }
         let snapshot = app.kms().handle().admin_snapshot(true);
         // Match the existing configuration read, which requires a running service.
         let service = snapshot.service.as_ref().ok_or_else(|| s3_error!(InternalError))?;
         let summary = snapshot.configuration.as_ref().ok_or_else(|| s3_error!(InternalError))?;
         let value = config_view(summary, snapshot.config_revision, service.get_default_key_id().map(String::as_str));
         owned_json_response(StatusCode::OK, &value)
+    }
+}
+
+#[async_trait::async_trait]
+impl Operation for GetKmsLocalBackupStatusV5Handler {
+    async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let (app, _, audit) = authorize(&mut req, Access::BackupStatus).await?;
+        let view = super::kms_backup::v5::local_status(&req, &app).await;
+        audit.finish_with_class(KmsAdminOperation::BackupStatus, view.as_ref().err().map(|_| "operation_failed"));
+        owned_json_response(StatusCode::OK, &view?)
     }
 }
 
@@ -422,6 +462,19 @@ mod tests {
             configuration: legacy.config_summary,
             cache_enabled: true,
             service: None,
+        }
+    }
+
+    #[test]
+    fn configuration_revision_view_needs_no_active_service_and_contains_only_the_publication_etag() {
+        assert!(!revision_only(None).expect("default config view"));
+        assert!(revision_only(Some("view=REVISION_ONLY")).expect("revision view"));
+        for invalid in ["view=DETAIL", "view=", "view=REVISION_ONLY&view=REVISION_ONLY", "other=1"] {
+            assert!(revision_only(Some(invalid)).is_err());
+        }
+        let empty = KmsServiceManager::new().admin_snapshot(false);
+        for snapshot in [empty, vault_overview()] {
+            assert_eq!(revision_view(&snapshot), json!({"etag":publication(&snapshot)["etag"]}));
         }
     }
 

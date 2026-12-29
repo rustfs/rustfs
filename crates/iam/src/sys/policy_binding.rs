@@ -4,10 +4,11 @@
 //! Direct assignments only. A user never inherits an editable binding from a
 //! group, a service account or an external identity with a matching name.
 
-use super::{Error, IamSys, MappedPolicy, OffsetDateTime, Result};
+use super::{Error, IamSys, MappedPolicy, OffsetDateTime, Result, UserAccessRecord, user_edit::access::local_user};
 use crate::cache::MutationLockState;
 use crate::storage_api::object_store::WriteCommitGuard;
 use crate::store::object::{ObjectStore, policy_binding::BindingEdit, validate_iam_record_name};
+use rustfs_madmin::AccountStatus;
 use rustfs_policy::policy::default::DEFAULT_POLICIES;
 use std::collections::BTreeSet;
 use tokio::sync::{OwnedMutexGuard, RwLockWriteGuard};
@@ -165,6 +166,7 @@ impl PreparedBindingChange<'_> {
     /// Returns the same errors as `commit`. A failed readback does not undo a write.
     pub async fn commit_tracked(self, changed: &mut bool) -> Result<PolicyBindingRecord> {
         *changed = false;
+        self.edit.ensure_live()?;
         if self.current.policies == self.next {
             return Ok(self.current);
         }
@@ -183,6 +185,7 @@ impl PreparedBindingChange<'_> {
             (false, false) => store.cache.add_or_update_user_policy(name, &mapping, now),
         }
         let result = store.api.binding_record(name, group, Some(&self.edit), transaction).await?;
+        self.edit.ensure_live()?;
         if result.principal_revision != self.current.principal_revision
             || result.mapping_revision == self.current.mapping_revision
             || result.mapping_revision.is_none()
@@ -191,5 +194,103 @@ impl PreparedBindingChange<'_> {
             return Err(Error::other("unconfirmed direct policy binding"));
         }
         Ok(result)
+    }
+}
+
+/// A policy-only replacement holds the owner, mapping, and every selected
+/// document until publication. Group edits also lock the owner before saving.
+#[must_use]
+pub struct PreparedUserPolicyReplacement<'a> {
+    change: PreparedBindingChange<'a>,
+    status: AccountStatus,
+    groups: Vec<String>,
+}
+
+impl IamSys<ObjectStore> {
+    async fn locked_access_details(&self, name: &str, edit: &BindingEdit) -> Result<(AccountStatus, Vec<String>)> {
+        let api = &self.store.api;
+        let (identity, _) = api.locked_regular_user(name, edit).await?;
+        let status = if identity.credentials.is_valid() {
+            AccountStatus::Enabled
+        } else {
+            AccountStatus::Disabled
+        };
+        let groups = api.durable_memberships(name).await?;
+        edit.ensure_live()?;
+        Ok((status, groups))
+    }
+
+    /// Read a regular account's identity, direct policy set and persisted
+    /// group membership while holding the shared parent mutation fence.
+    ///
+    /// # Errors
+    /// Rejects nonlocal, absent, unversioned or unreadable principals.
+    pub async fn distributed_user_access_record(&self, name: &str) -> Result<UserAccessRecord> {
+        local_user(name)?;
+        let api = &self.store.api;
+        let _parent = self.store.cache.parent_mutation_lock(name).lock_owned().await;
+        let _documents = self.store.cache.policy_edit.read().await;
+        let edit = api.lock_binding(name, false).await?;
+        let direct = api.binding_record(name, false, Some(&edit), None).await?;
+        let (status, groups) = self.locked_access_details(name, &edit).await?;
+        Ok(UserAccessRecord { status, direct, groups })
+    }
+
+    /// Check the complete access revision but replace only the direct policies.
+    ///
+    /// # Errors
+    /// Fails for stale access, invalid references or missing durable documents.
+    pub async fn prepare_user_policy_replacement<'a>(
+        &'a self,
+        name: &str,
+        policies: &[String],
+        matches: impl FnOnce(&UserAccessRecord) -> bool + Send,
+    ) -> Result<PreparedUserPolicyReplacement<'a>> {
+        local_user(name)?;
+        let mut change = self
+            .lock_binding_target(name, false)
+            .await?
+            .prepare(BindingChange::Replace, policies, |_| true)
+            .await?;
+        let (status, groups) = self.locked_access_details(name, &change.edit).await?;
+        let record = UserAccessRecord {
+            status,
+            direct: change.current,
+            groups,
+        };
+        if !matches(&record) {
+            return Err(Error::UserRevisionMismatch);
+        }
+        change.current = record.direct;
+        change.edit.fences = self.store.api.lock_policy_references(&change.next).await?;
+        Ok(PreparedUserPolicyReplacement {
+            change,
+            status: record.status,
+            groups: record.groups,
+        })
+    }
+}
+
+impl PreparedUserPolicyReplacement<'_> {
+    /// Commit only the direct mapping, keeping the account generation intact.
+    ///
+    /// # Errors
+    /// Refuses a missing site lease or a failed or unconfirmed publication.
+    pub async fn commit_fenced(mut self, changed: &mut bool, site: &WriteCommitGuard) -> Result<UserAccessRecord> {
+        *changed = false;
+        if site.is_lock_lost() || site.lock_lost_signal().is_none() {
+            return Err(Error::other("missing site fence"));
+        }
+        self.change.edit.ensure_live()?;
+        self.change.edit.fences.push(site.clone());
+        let direct = self.change.commit_tracked(changed).await?;
+        if site.is_lock_lost() {
+            return Err(Error::other("site lock lost"));
+        }
+        Ok(UserAccessRecord {
+            status: self.status,
+            direct,
+            groups: self.groups,
+        })
     }
 }

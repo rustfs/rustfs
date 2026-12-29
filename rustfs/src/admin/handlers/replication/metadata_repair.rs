@@ -56,8 +56,18 @@ pub(super) fn register_routes(router: &mut S3Router<AdminOperation>) -> std::io:
     router.insert(Method::POST, LEGACY_REPLICA_METADATA_PATH, AdminOperation(&RepairLegacyReplicaMetadata))?;
     router.insert(
         Method::POST,
+        "/rustfs/admin/peer/v5/replicaRepair/tags/{bucket}",
+        AdminOperation(&ApplyReplicaTags),
+    )?;
+    router.insert(
+        Method::POST,
         "/rustfs/admin/v3/replication/replica-tags/{bucket}",
         AdminOperation(&ApplyReplicaTags),
+    )?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/peer/v5/replicaRepair/metadata/{bucket}",
+        AdminOperation(&ApplyAuditedReplicaMetadata),
     )?;
     router.insert(
         Method::POST,
@@ -328,6 +338,27 @@ fn check_destination_evidence(req: &AdminRequest, body: &[u8], expected: Option<
     check_signed_evidence_with_header(req.headers(), body, header)
 }
 
+fn destination_deployment(uri: &Uri) -> S3Result<Option<Uuid>> {
+    let expected = expected_repair_deployment(uri, "destinationDeploymentId")?;
+    if uri.path().starts_with("/rustfs/admin/peer/v5/") && expected.is_none() {
+        return Err(s3_error!(InvalidRequest, "destinationDeploymentId is required"));
+    }
+    Ok(expected)
+}
+
+#[cfg(test)]
+#[test]
+fn peer_repair_requires_a_destination_for_both_actions() {
+    let id = Uuid::new_v4();
+    for action in ["tags", "metadata"] {
+        let path = format!("/rustfs/admin/peer/v5/replicaRepair/{action}/destination");
+        assert!(destination_deployment(&path.parse().unwrap()).is_err());
+        assert!(destination_deployment(&format!("{path}?destinationDeploymentId={}", Uuid::nil()).parse().unwrap()).is_err());
+        let uri = format!("{path}?destinationDeploymentId={id}").parse().unwrap();
+        assert_eq!(destination_deployment(&uri).unwrap(), Some(id));
+    }
+}
+
 struct ApplyReplicaTags;
 
 #[async_trait::async_trait]
@@ -336,7 +367,7 @@ impl Operation for ApplyReplicaTags {
         let bucket = params
             .get("bucket")
             .ok_or_else(|| s3_error!(InvalidRequest, "bucket is required"))?;
-        let expected = expected_repair_deployment(req.uri(), "destinationDeploymentId")?;
+        let expected = destination_deployment(req.uri())?;
         if query_value_exact(req.uri(), "verifyDestination").as_deref() == Some("true") {
             return confirm_replica_repair_destination(&req, bucket, expected).await;
         }
@@ -371,7 +402,7 @@ impl Operation for ApplyAuditedReplicaMetadata {
         let bucket = params
             .get("bucket")
             .ok_or_else(|| s3_error!(InvalidRequest, "bucket is required"))?;
-        let expected = expected_repair_deployment(req.uri(), "destinationDeploymentId")?;
+        let expected = destination_deployment(req.uri())?;
         let credentials = req
             .credentials()
             .ok_or_else(|| s3_error!(AccessDenied, "signature is required"))?;

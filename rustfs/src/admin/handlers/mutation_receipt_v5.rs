@@ -13,6 +13,7 @@ use crate::admin::runtime_sources::app_context_from_envelope;
 use crate::storage::storage_api::{
     ECStore, StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com, ecstore_error::Error as StorageError,
 };
+use rustfs_protos::IamCacheRevision;
 use rustfs_s3_types::{S3Error, S3Result, s3_error};
 use rustfs_utils::{base64_decode_url_safe_no_pad, base64_encode_url_safe_no_pad};
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,8 @@ struct Record {
     binding: [u8; 32],
     attempt: Uuid,
     result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    awaiting_publication: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -56,6 +59,22 @@ struct Response {
     binding: [u8; 32],
     finished: OffsetDateTime,
     value: Value,
+}
+
+// Only a completed, durably versioned IAM edit can reach this state. It
+// must never be treated as a successful reply by an ordinary receipt reader.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Publication {
+    binding: [u8; 32],
+    attempt: Uuid,
+    revision: IamCacheRevision,
+    value: Value,
+}
+
+pub(super) enum IamReplay {
+    Complete(Value),
+    Awaiting(Permit, IamCacheRevision, Value),
 }
 
 pub(super) enum Admission {
@@ -106,20 +125,42 @@ impl Request {
         key.replay(row).await.map(Some)
     }
 
+    pub(super) async fn lookup_iam(&self, store: &Arc<ECStore>) -> S3Result<Option<IamReplay>> {
+        let Some(key) = &self.0 else { return Ok(None) };
+        let path = key.path(store)?;
+        let Some((row, revision)) = read(store, &path).await? else { return Ok(None) };
+        if row.binding != key.binding {
+            return Err(request_id_reused());
+        }
+        let Some(sealed) = &row.awaiting_publication else {
+            return key.replay(row).await.map(|value| Some(IamReplay::Complete(value)));
+        };
+        let saved: Publication = open_record(sealed, key.fallback.clone()).await?;
+        if saved.binding != key.binding || saved.attempt != row.attempt || !saved.value.is_object() {
+            return Err(unavailable());
+        }
+        let pending = Pending {
+            store: store.clone(),
+            path,
+            revision,
+            row,
+            key: key.encryption_key()?,
+        };
+        Ok(Some(IamReplay::Awaiting(Permit(Some(Box::new(pending))), saved.revision, saved.value)))
+    }
+
     /// Call only after preflight. A pending claim is never retried as a
     /// fresh mutation: the response may have been lost after the commit.
     pub(super) async fn begin(self, store: &Arc<ECStore>) -> S3Result<Admission> {
         let Some(key) = self.0 else { return Ok(Admission::Fresh(Permit(None))) };
         let path = key.path(store)?;
-        let secret = rustfs_iam::keyring::encrypt_key()
-            .map(Zeroizing::new)
-            .or_else(|| key.fallback.clone())
-            .ok_or_else(unavailable)?;
+        let secret = key.encryption_key()?;
         let row = Record {
             version: 1,
             binding: key.binding,
             attempt: Uuid::new_v4(),
             result: None,
+            awaiting_publication: None,
         };
         let options = HTTPPreconditions {
             if_none_match: Some("*".to_owned()),
@@ -143,6 +184,13 @@ impl Request {
 }
 
 impl Key {
+    fn encryption_key(&self) -> S3Result<Zeroizing<Vec<u8>>> {
+        rustfs_iam::keyring::encrypt_key()
+            .map(Zeroizing::new)
+            .or_else(|| self.fallback.clone())
+            .ok_or_else(unavailable)
+    }
+
     fn path(&self, store: &ECStore) -> S3Result<String> {
         if self.deployment.is_nil() || self.deployment != store.id {
             return Err(unavailable());
@@ -185,7 +233,7 @@ async fn read(store: &Arc<ECStore>, path: &str) -> S3Result<Option<(Record, Stri
         Err(_) => return Err(unavailable()),
     };
     let row: Record = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-    if row.version != 1 || row.attempt.is_nil() {
+    if row.version != 1 || row.attempt.is_nil() || (row.result.is_some() && row.awaiting_publication.is_some()) {
         return Err(unavailable());
     }
     let revision = info.etag.filter(|tag| !tag.is_empty()).ok_or_else(unavailable)?;
@@ -193,6 +241,38 @@ async fn read(store: &Arc<ECStore>, path: &str) -> S3Result<Option<(Record, Stri
 }
 
 impl Permit {
+    /// Checkpoint the committed generation before asking peers to refresh.
+    /// A retry must confirm that exact generation, never execute a second edit.
+    pub(super) async fn stage_iam(&mut self, revision: IamCacheRevision, value: &Value) -> S3Result<()> {
+        let Some(pending) = &mut self.0 else { return Ok(()) };
+        if !value.is_object() || pending.row.result.is_some() || pending.row.awaiting_publication.is_some() {
+            return Err(unavailable());
+        }
+        let publication = Publication {
+            binding: pending.row.binding,
+            attempt: pending.row.attempt,
+            revision,
+            value: value.clone(),
+        };
+        pending.row.awaiting_publication = Some(seal_record(pending.key.clone(), publication).await?);
+        let conditions = HTTPPreconditions {
+            if_match: Some(pending.revision.clone()),
+            ..Default::default()
+        };
+        write_bounded_operation_record(pending.store.clone(), &pending.path, &pending.row, conditions, MAX_BYTES)
+            .await
+            .map_err(|_| unavailable())?;
+        let (saved, tag) = read(&pending.store, &pending.path).await?.ok_or_else(unavailable)?;
+        if saved.attempt != pending.row.attempt
+            || saved.binding != pending.row.binding
+            || saved.awaiting_publication != pending.row.awaiting_publication
+        {
+            return Err(unavailable());
+        }
+        pending.revision = tag;
+        Ok(())
+    }
+
     pub(super) async fn finish(self, value: &Value) -> S3Result<()> {
         let Some(pending) = self.0 else { return Ok(()) };
         if !value.is_object() {
@@ -210,6 +290,7 @@ impl Permit {
             finished: OffsetDateTime::now_utc(),
             value: value.clone(),
         };
+        row.awaiting_publication = None;
         row.result = Some(seal_record(key, response).await?);
         let options = HTTPPreconditions {
             if_match: Some(revision),
@@ -296,6 +377,46 @@ mod tests {
         let mut rebound = row;
         rebound.binding = [4; 32];
         assert!(changed.0.unwrap().replay(rebound).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pending_iam_publication_replays_only_the_confirmed_revision_and_never_reopens_an_edit() {
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let id = Uuid::new_v4();
+        let same = || request(&store, 1, id, 2);
+        let path = same().0.unwrap().path(&store).unwrap();
+        let revision = IamCacheRevision::UserAccess {
+            principal: [4; 16],
+            mapping: Some([5; 16]),
+        };
+        let value = json!({"accessEtag": "confirmed-generation"});
+        let Admission::Fresh(mut permit) = same().begin(&store).await.unwrap() else {
+            panic!("fresh mutation expected")
+        };
+        assert!(same().lookup_iam(&store).await.is_err());
+        permit.stage_iam(revision, &value).await.unwrap();
+        drop(permit);
+
+        let (row, _) = read(&store, &path).await.unwrap().unwrap();
+        assert!(row.result.is_none());
+        assert!(!serde_json::to_string(&row).unwrap().contains("confirmed-generation"));
+        assert!(same().lookup(&store).await.is_err());
+        assert!(same().begin(&store).await.is_err());
+        assert!(request(&store, 1, id, 9).lookup_iam(&store).await.is_err());
+        assert!(request(&store, 2, id, 2).lookup_iam(&store).await.unwrap().is_none());
+
+        let Some(IamReplay::Awaiting(permit, expected, response)) = same().lookup_iam(&store).await.unwrap() else {
+            panic!("a peer acknowledgement is still required")
+        };
+        assert_eq!(expected, revision);
+        assert_eq!(response, value);
+        let Some(IamReplay::Awaiting(late, ..)) = same().lookup_iam(&store).await.unwrap() else {
+            panic!("restarting the reader must not change a pending acknowledgement")
+        };
+        permit.finish(&response).await.unwrap();
+        assert!(late.finish(&json!({"accessEtag":"stale"})).await.is_err());
+        assert!(matches!(same().lookup_iam(&store).await.unwrap(), Some(IamReplay::Complete(saved)) if saved == value));
+        assert_eq!(same().lookup(&store).await.unwrap(), Some(value));
     }
 
     #[tokio::test]

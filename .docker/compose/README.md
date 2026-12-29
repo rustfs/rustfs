@@ -45,6 +45,8 @@ The cluster examples publish S3 on their existing host ports and publish each ma
 | Local build and profiling | `node1`–`node4` | `9000`, `9001`, `9002`, `9003` | `http://127.0.0.1:19001`, `http://127.0.0.1:19002`, `http://127.0.0.1:19003`, `http://127.0.0.1:19004` |
 | `docker-compose.observability.yaml` | `node1`–`node4` | `9001`, `9002`, `9003`, `9004` | `http://127.0.0.1:19001`, `http://127.0.0.1:19002`, `http://127.0.0.1:19003`, `http://127.0.0.1:19004` |
 
+For the cluster, local build and profiling examples, open `/rustfs/console/` on the listed management URL. Each node uses its own published S3 port for browser requests to S3 and STS and allows the matching `127.0.0.1` Console origin. For remote access or TLS, set both [browser endpoints](../../crates/config/README.md#browser-endpoints-for-the-embedded-console) and `RUSTFS_CORS_ALLOWED_ORIGINS` to match the actual URLs.
+
 Set the corresponding `RUSTFS_NODE0_MANAGEMENT_PORT` through `RUSTFS_NODE4_MANAGEMENT_PORT` variable if a loopback port is in use. Apply a port change with `docker compose up -d` and keep the existing volumes. For remote administration, put a trusted proxy on the private network and point clients at the proxy's explicit management URL.
 
 ### Script-Based 4-Node Validation (Recommended)

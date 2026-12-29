@@ -118,7 +118,7 @@ pub(crate) struct ExtensionInstancesResponse {
     pub next_marker: Option<String>,
 }
 
-fn build_extension_catalog_response()
+pub(super) fn build_extension_catalog_response()
 -> BoxFuture<'static, Result<ExtensionCatalogResponse, crate::admin::storage_api::cluster::CapabilitySnapshotError>> {
     Box::pin(async move {
         let mut extensions = builtin_extension_schemas();

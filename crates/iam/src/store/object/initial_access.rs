@@ -45,7 +45,7 @@ fn digest(group: &GroupInfo) -> Result<[u8; 32]> {
     Ok(Sha256::digest(serde_json::to_vec(group)?).into())
 }
 
-pub(crate) struct GroupTransactions(Vec<(String, ObjectGroupEdit)>);
+pub(crate) struct GroupTransactions(pub(super) Vec<(String, ObjectGroupEdit)>);
 
 struct Assignment {
     edit: ObjectGroupEdit,
@@ -529,7 +529,7 @@ mod tests {
                 .policies,
             "readonly"
         );
-        plan.user.delete().await.unwrap();
+        plan.user.delete(None).await.unwrap();
         let mut changed = plan.groups[0].group.clone();
         changed.status = "enabled".to_owned();
         plan.groups[0].edit.save(&changed).await.unwrap();

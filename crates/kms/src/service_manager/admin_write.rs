@@ -56,10 +56,39 @@ impl KmsAdminWriteGuard<'_> {
         self.owner.start_internal().await
     }
 
+    /// Replace the running publication under the same lock as the revision check.
+    pub async fn restart(&mut self) -> Result<()> {
+        running(&self.owner.state.load())?;
+        self.owner.start_internal().await
+    }
+
     /// Remove the publication. Operations holding a service Arc finish on it.
     pub async fn stop(&mut self) -> Result<()> {
         running(&self.owner.state.load())?;
         self.owner.stop_internal().await
+    }
+
+    /// Persist and publish a validated configuration under the revision check's lock.
+    /// The caller must drive the future to completion and never re-enter this manager
+    /// from the persistence callback. A running replacement is checked before persistence.
+    ///
+    /// # Errors
+    /// Returns a configuration, backend or persistence error without publishing the candidate.
+    pub async fn configure_with_persistence<Persist, PersistFuture>(
+        &mut self,
+        config: KmsConfig,
+        start: bool,
+        persist: Persist,
+    ) -> Result<()>
+    where
+        Persist: FnOnce() -> PersistFuture,
+        PersistFuture: Future<Output = Result<()>>,
+    {
+        if start {
+            self.owner.reconfigure_locked(config, persist).await
+        } else {
+            self.owner.configure_locked(config, persist).await
+        }
     }
 
     /// Adopt an already persisted configuration without writing it back.

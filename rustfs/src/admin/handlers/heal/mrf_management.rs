@@ -267,26 +267,27 @@ struct SummaryHandler;
 impl Operation for SummaryHandler {
     async fn call(&self, req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
         validate_heal_admin_request(&req).await?;
-        let started = mrf::now_ms();
         let route = Route::prepare_v4(&req)?;
-        let (index, _, limit) = parse_query(req.uri(), &route, CursorKind::Summary)?;
-        let deadline = tokio::time::Instant::now() + QUERY_TIMEOUT;
-        let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
-        let mut nodes = loop {
-            let observed = observe_summaries(&route, index, limit, deadline).await;
-            let all_ok = !observed.is_empty() && observed.iter().all(|node| node.state == "ok");
-            if index != 0
-                || !all_ok
-                || unparked_cluster_mrf_pending(&observed) == 0
-                || tokio::time::Instant::now() >= drain_deadline
-            {
-                break observed;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        };
-        let next_cursor = summary_continuation(&route, index, &mut nodes)?;
-        response(&route, started, nodes, next_cursor)
+        summary_observation(route, req.uri()).await
     }
+}
+
+async fn summary_observation(route: Route, uri: &Uri) -> S3Result<AdminResponse> {
+    let started = mrf::now_ms();
+    let (index, _, limit) = parse_query(uri, &route, CursorKind::Summary)?;
+    let deadline = tokio::time::Instant::now() + QUERY_TIMEOUT;
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
+    let mut nodes = loop {
+        let observed = observe_summaries(&route, index, limit, deadline).await;
+        let all_ok = !observed.is_empty() && observed.iter().all(|node| node.state == "ok");
+        if index != 0 || !all_ok || unparked_cluster_mrf_pending(&observed) == 0 || tokio::time::Instant::now() >= drain_deadline
+        {
+            break observed;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let next_cursor = summary_continuation(&route, index, &mut nodes)?;
+    response(&route, started, nodes, next_cursor)
 }
 
 fn summary_continuation(route: &Route, index: usize, nodes: &mut Vec<NodeObservation>) -> S3Result<Option<String>> {
@@ -339,6 +340,14 @@ fn parse_query(uri: &Uri, route: &Route, kind: CursorKind) -> S3Result<(usize, O
         }
         match key.as_ref() {
             "view" if kind == CursorKind::Active && value == "active" => {}
+            "view"
+                if uri.path() == "/rustfs/admin/v5/healResponsibilities"
+                    && matches!(
+                        (kind, value.as_ref()),
+                        (CursorKind::Summary, "SUMMARY") | (CursorKind::Active | CursorKind::Responsibilities, "DETAIL")
+                    ) => {}
+            "active"
+                if uri.path() == "/rustfs/admin/v5/healResponsibilities" && kind == CursorKind::Active && value == "true" => {}
             "limit" => {
                 limit = value.parse().map_err(|_| invalid_cursor())?;
                 if !(1..=maximum).contains(&limit) {
@@ -409,54 +418,53 @@ struct ListHandler;
 impl Operation for ListHandler {
     async fn call(&self, req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
         validate_heal_admin_request(&req).await?;
-        let started = mrf::now_ms();
         let route = Route::prepare_v4(&req)?;
-        let kind = list_kind(req.uri());
-        let (mut index, mut after, limit) = parse_query(req.uri(), &route, kind)?;
-        let deadline = tokio::time::Instant::now() + QUERY_TIMEOUT;
-        let mut remaining = limit;
-        let mut nodes = Vec::new();
-        while index < route.nodes.len()
-            && nodes.len() < PAGE_NODE_BUDGET
-            && remaining > 0
-            && tokio::time::Instant::now() < deadline
-        {
-            let operation = if kind == CursorKind::Active {
-                MrfOperation::ListActive {
-                    cursor: after,
-                    limit: remaining,
-                }
-            } else {
-                MrfOperation::List {
-                    cursor: after,
-                    limit: remaining,
-                }
-            };
-            let mut node = route
-                .observe(
-                    &route.nodes[index],
-                    operation,
-                    deadline.saturating_duration_since(tokio::time::Instant::now()),
-                )
-                .await;
-            if let Some(MrfReply::List { snapshot, .. }) = &node.reply {
-                remaining -= snapshot.responsibilities.len();
-                if let Some(next) = snapshot.next_cursor {
-                    after = Some(next);
-                    nodes.push(node);
-                    break;
-                }
-            } else if node.state == "ok" {
-                node.state = "invalid_peer_page".into();
-                node.reply = None;
-            }
-            nodes.push(node);
-            index += 1;
-            after = None;
-        }
-        let next_cursor = continuation(&route, index, after, kind)?;
-        response(&route, started, nodes, next_cursor)
+        page_observation(route, req.uri(), list_kind(req.uri())).await
     }
+}
+
+async fn page_observation(route: Route, uri: &Uri, kind: CursorKind) -> S3Result<AdminResponse> {
+    let started = mrf::now_ms();
+    let (mut index, mut after, limit) = parse_query(uri, &route, kind)?;
+    let deadline = tokio::time::Instant::now() + QUERY_TIMEOUT;
+    let mut remaining = limit;
+    let mut nodes = Vec::new();
+    while index < route.nodes.len() && nodes.len() < PAGE_NODE_BUDGET && remaining > 0 && tokio::time::Instant::now() < deadline {
+        let operation = if kind == CursorKind::Active {
+            MrfOperation::ListActive {
+                cursor: after,
+                limit: remaining,
+            }
+        } else {
+            MrfOperation::List {
+                cursor: after,
+                limit: remaining,
+            }
+        };
+        let mut node = route
+            .observe(
+                &route.nodes[index],
+                operation,
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            )
+            .await;
+        if let Some(MrfReply::List { snapshot, .. }) = &node.reply {
+            remaining -= snapshot.responsibilities.len();
+            if let Some(next) = snapshot.next_cursor {
+                after = Some(next);
+                nodes.push(node);
+                break;
+            }
+        } else if node.state == "ok" {
+            node.state = "invalid_peer_page".into();
+            node.reply = None;
+        }
+        nodes.push(node);
+        index += 1;
+        after = None;
+    }
+    let next_cursor = continuation(&route, index, after, kind)?;
+    response(&route, started, nodes, next_cursor)
 }
 
 fn valid_reply(operation: &MrfOperation, reply: &MrfReply) -> bool {

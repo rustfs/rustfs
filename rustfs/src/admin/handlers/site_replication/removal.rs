@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use super::*;
-use crate::runtime_sources::current_endpoints_handle;
 use rustfs_madmin::SRRemoveV2Req;
 use rustfs_s3_types::s3_error;
 
@@ -54,7 +53,7 @@ where
 #[async_trait::async_trait]
 impl Operation for SiteRemovalV2CapabilitiesHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationRemoveAction).await?;
+        validate_site_replication_admin_request(&req, AdminAction::SiteReplicationRemoveAction).await?;
         // Legacy capability requests retain their exact response. An ordinary
         // removal needs a cleanup acknowledgement from the departing peer too.
         if req.uri().query() == Some("all-peers=true") {
@@ -66,50 +65,26 @@ impl Operation for SiteRemovalV2CapabilitiesHandler {
                 &serde_json::json!({"contractVersion":2,"durableCleanup":true,"allPeers":ready}),
             );
         }
-        if !req
-            .uri()
-            .query()
-            .is_some_and(|query| form_urlencoded::parse(query.as_bytes()).any(|(key, value)| key == "local" && value == "true"))
-        {
-            require_local_removal_nodes(&cred).await?;
+        // A local capability read describes this handler only. Executing a
+        // removal still requires the authenticated cluster roster.
+        if req.uri().query() != Some("local=true") {
+            require_local_removal_nodes(&req).await?;
         }
         owned_json_response(StatusCode::OK, &serde_json::json!({"contractVersion": 2, "durableCleanup": true}))
     }
 }
 
-/// Probe every node directly; a load balancer hitting one upgraded node cannot
-/// authorize a mixed-version site's destructive operation.
-fn require_local_removal_nodes(cred: &rustfs_credentials::Credentials) -> BoxFuture<'_, S3Result<()>> {
-    Box::pin(async move {
-        let Some(endpoints) = current_endpoints_handle() else {
-            return Err(s3_error!(InternalError, "site topology is unavailable"));
-        };
-        let (nodes, local_host) = endpoints.peers();
-        let state = load_site_replication_state().await?;
-        let local = current_local_runtime_peer(&state);
-        let scheme = if is_https_endpoint(&local.endpoint) { "https" } else { "http" };
-        for node in nodes.into_iter().filter(|node| *node != local_host) {
-            let peer = PeerInfo {
-                endpoint: format!("{scheme}://{node}"),
-                ..local.clone()
-            };
-            let connection = runtime_peer_connection(&peer)?;
-            let body = PeerAdminRequest::get(
-                &connection,
-                "/rustfs/admin/v3/site-replication/remove-v2/capabilities?local=true",
-                &cred.access_key,
-            )
-            .with_session_token(&cred.session_token)
-            .send_get(&cred.secret_key)
-            .await?;
-            let capability: Value = serde_json::from_slice(&body)
-                .map_err(|_| s3_error!(NotImplemented, "a node does not advertise durable removal"))?;
-            if capability["contractVersion"] != 2 || capability["durableCleanup"] != true {
-                return Err(s3_error!(NotImplemented, "all nodes must support durable removal v2"));
-            }
-        }
-        Ok(())
-    })
+/// The capability exchange uses the authenticated cluster RPC roster.
+/// Storage endpoints identify the nodes but cannot accept admin traffic.
+async fn require_local_removal_nodes(req: &AdminRequest) -> S3Result<()> {
+    let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    if !super::super::admin_v5::deployment_methods(req, &store)
+        .await
+        .contains(&"GetSiteRemovalCapabilities")
+    {
+        return Err(s3_error!(NotImplemented, "all nodes must support durable site removal"));
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -118,12 +93,13 @@ impl Operation for SiteRemovalV2Handler {
         let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationRemoveAction).await?;
         reject_site_replicator_on_public_admin(&cred)?;
         let endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
+        let readiness = require_local_removal_nodes(&req).await;
         let input: SRRemoveV2Req = read_site_replication_json(req, "", false).await?;
         if input.mode == "dry-run" && input.preflight_token.is_some() {
             return Err(s3_error!(InvalidRequest, "dry-run does not accept preflightToken"));
         }
         if input.mode == "execute" {
-            require_local_removal_nodes(&cred).await?;
+            readiness?;
         }
         let signing_key =
             current_token_signing_key().ok_or_else(|| s3_error!(InternalError, "token signing key is unavailable"))?;

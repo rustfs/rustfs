@@ -51,6 +51,10 @@ impl TestServer {
     }
 
     pub(crate) async fn spawn_with_headers(response_body: &'static str, status: u16, headers: &str) -> Self {
+        Self::sequence(vec![(response_body.to_owned(), status, headers.to_owned())]).await
+    }
+
+    pub(crate) async fn sequence(mut replies: Vec<(String, u16, String)>) -> Self {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -59,10 +63,6 @@ impl TestServer {
         let addr = listener.local_addr().expect("local addr");
         let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
 
-        let response = format!(
-            "HTTP/1.1 {status} Test\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{headers}connection: close\r\n\r\n{response_body}",
-            response_body.len()
-        );
         let recorded = requests.clone();
         tokio::spawn(async move {
             // Each request is a fresh connection (connection: close); a
@@ -94,6 +94,15 @@ impl TestServer {
                 if let Some(request) = parse_request(&buffer) {
                     recorded.lock().expect("recorded lock").push(request);
                 }
+                let (response_body, status, headers) = if replies.len() == 1 {
+                    replies[0].clone()
+                } else {
+                    replies.remove(0)
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{headers}connection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                );
                 let _ = stream.write_all(response.as_bytes()).await;
                 let _ = stream.shutdown().await;
             }

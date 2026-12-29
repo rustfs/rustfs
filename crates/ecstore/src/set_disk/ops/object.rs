@@ -6094,7 +6094,7 @@ impl SetDisks {
         // Data movement skips the advisory read: its staleness predicate is
         // only meaningful at commit time. Multi-pool conditional
         // PUTs run a cross-pool advisory check in ECStore before pool selection.
-        if opts.http_preconditions.is_some()
+        if opts.should_preflight_put()
             && !opts.data_movement
             && multipool_store.is_none()
             && let Some(err) = self.check_write_precondition(bucket, object, opts).await
@@ -6707,6 +6707,15 @@ impl SetDisks {
                 false
             };
             fi.add_object_part(1, etag, w_size, mod_time, actual_size, index_op, None);
+            if let Some(source) = &opts.data_movement_part_etags {
+                if !opts.data_movement {
+                    return Err(Error::PartMissingOrCorrupt);
+                }
+                source.restore_single_put(&mut fi.parts[0])?;
+                if opts.preserve_etag.is_none() {
+                    fi.metadata.remove("etag");
+                }
+            }
             fi.parts[0].integrity = part_integrity;
             fi.persist_shard_integrity()?;
             if opts.data_movement {
