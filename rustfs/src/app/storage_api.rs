@@ -1141,6 +1141,16 @@ pub(crate) mod bucket {
         /// Await a proxied request no longer than its target is online.
         pub(crate) use replication_contracts::proxied_request;
 
+        /// Replication targets for a proxied tag change; empty unless all of
+        /// them can be asked and are told about version deletes.
+        pub(crate) fn get_proxy_write_targets<'a>(
+            bucket: &'a str,
+            object: &'a str,
+            opts: &'a crate::storage::storage_api::StorageObjectOptions,
+        ) -> super::super::BoxFuture<'a, Vec<Arc<ProxyTargetClient>>> {
+            Box::pin(async move { replication_contracts::get_proxy_write_targets(bucket, object, opts).await })
+        }
+
         pub(crate) fn persist_force_delete_intent(
             store: Arc<crate::storage::storage_api::ECStore>,
             bucket: String,

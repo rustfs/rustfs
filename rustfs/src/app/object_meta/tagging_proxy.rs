@@ -16,23 +16,48 @@
 //! it (MinIO `proxyGetTaggingToRepTarget` / `proxyTaggingToRepTarget`, backlog#1675 P1-5).
 //!
 //! Responsible for: re-sending the tagging read, write or delete to each eligible replication
-//! target through the AWS SDK until one has the object, and the proxy metrics.
+//! target through the AWS SDK until one has the object, and the proxy metrics. A change goes to a
+//! target only while all targets have the object.
 //! NOT responsible for: deciding whether proxying is allowed for the request (the caller checks
 //! that no tag-conditioned authorization ran), or any local tagging.
 //! Upstream: the tagging use cases.
 //! Downstream: the replication target clients.
 
-use crate::app::object::shared::{ReplicationProxyBlocked, replication_proxy_targets_for_miss};
-use crate::app::storage_api::object_usecase::bucket::replication::{proxied_request, record_replication_proxy};
+use crate::app::object::shared::{
+    ReplicationProxyBlocked, replication_proxy_targets_for_miss, replication_proxy_write_targets_for_miss,
+};
+use crate::app::storage_api::object_usecase::bucket::replication::{
+    ProxyTargetClient, proxied_request, record_replication_proxy,
+};
 use crate::app::storage_api::object_usecase::options::get_opts;
 use crate::app::storage_api::object_usecase::{ECStore, StorageObjectOptions as ObjectOptions};
 use http::HeaderMap;
 use rustfs_gateway_types::dto::{GetObjectTaggingOutput, Tag};
+use std::sync::Arc;
 use tracing::{debug, warn};
 
 /// A raw 404 covers NoSuchKey and NoSuchVersion alike; the caller then tries the next target.
 fn is_not_found<E>(err: &aws_sdk_s3::error::SdkError<E>) -> bool {
     err.raw_response().is_some_and(|resp| resp.status().as_u16() == 404)
+}
+
+/// The targets to apply a tag change on, or none unless every target has the object: one that does
+/// not may already have applied the deletion that the others are still waiting for.
+async fn targets_with_object(
+    store: &ECStore,
+    bucket: &str,
+    object: &str,
+    opts: &ObjectOptions,
+) -> Result<Vec<Arc<ProxyTargetClient>>, ReplicationProxyBlocked> {
+    let targets = replication_proxy_write_targets_for_miss(store, bucket, object, opts).await?;
+    for target in &targets {
+        let answer = proxied_request(target, target.get_object_tagging(&target.bucket, object, opts.version_id.clone())).await;
+        if !matches!(answer, Some(Ok(_))) {
+            debug!(bucket, object, arn = %target.arn, "tagging proxy: not every target has the object");
+            return Ok(Vec::new());
+        }
+    }
+    Ok(targets)
 }
 
 /// The tag set of `object` from the first replication target that has it; `None` when none does.
@@ -87,7 +112,7 @@ pub(crate) async fn proxy_get_object_tagging(
     Ok(None)
 }
 
-/// Applies `tag_set` to `object` on the first replication target that has it.
+/// Applies `tag_set` to `object` on a replication target if all of them have it.
 pub(crate) async fn proxy_put_object_tagging(
     store: &ECStore,
     bucket: &str,
@@ -95,7 +120,7 @@ pub(crate) async fn proxy_put_object_tagging(
     opts: &ObjectOptions,
     tag_set: &[Tag],
 ) -> Result<Option<()>, ReplicationProxyBlocked> {
-    let targets = replication_proxy_targets_for_miss(store, bucket, object, opts).await?;
+    let targets = targets_with_object(store, bucket, object, opts).await?;
     if targets.is_empty() {
         return Ok(None);
     }
@@ -140,14 +165,14 @@ pub(crate) async fn proxy_put_object_tagging(
     Ok(None)
 }
 
-/// Deletes the tags of `object` on the first replication target that has it.
+/// Deletes the tags of `object` on a replication target if all of them have it.
 pub(crate) async fn proxy_delete_object_tagging(
     store: &ECStore,
     bucket: &str,
     object: &str,
     opts: &ObjectOptions,
 ) -> Result<Option<()>, ReplicationProxyBlocked> {
-    let targets = replication_proxy_targets_for_miss(store, bucket, object, opts).await?;
+    let targets = targets_with_object(store, bucket, object, opts).await?;
     if targets.is_empty() {
         return Ok(None);
     }
