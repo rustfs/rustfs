@@ -835,6 +835,9 @@ impl HealWriterFailures {
 }
 
 impl SetDisks {
+    /// Explicit selector for the unversioned write recorded by a durable MRF intent.
+    pub(crate) const MRF_NULL_VERSION: &str = "00000000-0000-0000-0000-000000000000";
+
     pub(crate) async fn purge_delete_marker_exact(
         &self,
         bucket: &str,
@@ -3163,7 +3166,7 @@ impl SetDisks {
                     }
                     return Ok((item, cleanup.err()));
                 }
-                if !opts.dry_run && allow_explicit_version_regen && !version_id.is_empty() {
+                if !opts.dry_run && allow_explicit_version_regen && !Self::is_null_version_request(version_id) {
                     if uses_shared_lock && upgraded_write_guard.is_none() {
                         drop(_read_repair_read_lock_guard.take());
                         let (guard, fresh_meta, fresh_errs) = self
@@ -4390,7 +4393,7 @@ impl SetDisks {
 
             let mut drive_state = DriveState::Corrupt;
             if let Some(err) = &errs[index] {
-                if err == &DiskError::FileNotFound || err == &DiskError::VolumeNotFound {
+                if matches!(err, DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound) {
                     drive_state = DriveState::Missing;
                 }
             } else {
@@ -9456,6 +9459,14 @@ mod heal_result_report_tests {
                 "after endpoint aligned at {i}"
             );
         }
+
+        let mut version_errs = errs;
+        version_errs[2] = Some(DiskError::FileVersionNotFound);
+        let missing = set
+            .default_heal_result(FileInfo::default(), &version_errs, "bucket", "object", SetDisks::MRF_NULL_VERSION)
+            .await;
+        assert_eq!(missing.before.drives[2].state, DriveState::Missing.to_string());
+        assert_eq!(missing.after.drives[2].state, DriveState::Missing.to_string());
 
         // The offline endpoint appears exactly once, never as a second Corrupt row.
         let offline_ep = set.set_endpoints[1].to_string();
