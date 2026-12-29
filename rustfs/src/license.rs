@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod cluster;
+
 use rustfs_crypto::{Token, parse_license_with_public_key};
 pub use rustfs_license::{
     LicenseError, LicenseMetadata, LicenseProvider, LicenseResult, LicenseStatus, SERVER_ENTITLEMENT, SharedLicenseProvider,
@@ -354,6 +356,9 @@ pub fn license_check() -> Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::appauth_for_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rsa::{
@@ -429,9 +434,7 @@ mod tests {
         });
     }
 
-    #[test]
-    #[serial]
-    fn appauth_verifier_accepts_signed_license_with_trimmed_public_key() {
+    fn signed_appauth_fixture(token: &Token) -> (String, String) {
         let mut rng = rand::rng();
         let private_key = PrivateKey::new(&mut rng, 2048).expect("private key should be generated");
         let public_key = PublicKey::from(&private_key);
@@ -439,11 +442,36 @@ mod tests {
         let public_key_pem = public_key
             .to_public_key_pem(LineEnding::LF)
             .expect("public key should encode");
+        let signed_license = sign_license_token(token, &private_key_pem).expect("license should sign");
+        (public_key_pem, signed_license)
+    }
+
+    pub(crate) fn appauth_for_test() -> impl Drop {
+        struct Restore(LicenseState);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *license_state().write().expect("license state") = std::mem::take(&mut self.0);
+            }
+        }
+        let previous = Restore(license_state().read().expect("license state").clone());
+        let (key, token) = signed_appauth_fixture(&Token {
+            name: "typed-admin-test".to_owned(),
+            expired: now_epoch_secs().expect("clock") + 3600,
+        });
+        temp_env::with_var(rustfs_config::ENV_RUSTFS_LICENSE_PUBLIC_KEY, Some(key), || {
+            initialize_license_result(Some(token)).expect("valid AppAuth license");
+        });
+        previous
+    }
+
+    #[test]
+    #[serial]
+    fn appauth_verifier_accepts_signed_license_with_trimmed_public_key() {
         let expected = Token {
             name: "test_app".to_string(),
             expired: 100,
         };
-        let signed_license = sign_license_token(&expected, &private_key_pem).expect("license should sign");
+        let (public_key_pem, signed_license) = signed_appauth_fixture(&expected);
         let public_key_env = format!(" \n{public_key_pem}\t ");
 
         let actual = temp_env::with_var(rustfs_config::ENV_RUSTFS_LICENSE_PUBLIC_KEY, Some(public_key_env), || {

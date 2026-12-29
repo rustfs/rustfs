@@ -56,6 +56,8 @@ runs:
         ref: ${{ steps.gateway-pin.outputs.rev }}
         # The collector requires a clean RustFS checkout.
         path: target/gateway-admin-census
+        # The collector needs the pinned commit's history to trace extension files across merges.
+        fetch-depth: 0
         persist-credentials: false
         sparse-checkout-cone-mode: false
         sparse-checkout: |
@@ -71,6 +73,7 @@ runs:
       shell: bash
       run: |
         python3 -B target/gateway-admin-census/scripts/test_metadata_listing_routes.py \
+          NativeMetadataTests.test_extension_links_follow_the_locked_operation_history \
           NativeMetadataTests.test_counted_listing_rechecks_authorization_before_metrics_and_answer \
           NativeMetadataTests.test_http_services_accepts_returned_stateless_stack \
           NativeMetadataTests.test_shared_edge_keeps_claimed_routes_out_of_s3

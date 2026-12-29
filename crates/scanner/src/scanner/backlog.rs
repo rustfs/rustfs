@@ -28,7 +28,7 @@ use crate::storage_api::owner::{
     ScannerPauseBacklogRetirementReplica, register_scanner_maintenance_change_hook,
     register_scanner_pause_backlog_retirement_planner,
 };
-use crate::{BUCKET_META_PREFIX, ECStore, EcstoreError, RUSTFS_META_BUCKET, ScannerObjectOptions, SetDisks};
+use crate::{BUCKET_META_PREFIX, ECStore, EcstoreError, RUSTFS_META_BUCKET, SetDisks};
 use futures::stream::{self, StreamExt as _};
 use http::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -959,10 +959,7 @@ async fn read_scanner_pause_backlog_replica(store: Arc<SetDisks>) -> ScannerPaus
             SCANNER_PAUSE_BACKLOG_PATH.as_str(),
             None,
             HeaderMap::new(),
-            &ScannerObjectOptions {
-                no_lock: true,
-                ..Default::default()
-            },
+            &crate::scanner_internal_control_read_options(),
         )
         .await
     {
@@ -2545,6 +2542,7 @@ pub(super) fn scanner_pause_backlog_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ScannerObjectOptions;
 
     const NATIVE_RETIREMENT_DRIVES_PER_SET: usize = 2;
 

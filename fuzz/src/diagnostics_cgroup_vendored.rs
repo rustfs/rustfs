@@ -48,6 +48,18 @@ pub fn fuzz_diagnostics_cgroup_and_vendored(data: &[u8]) {
     exercise_zip_sniffer_and_decoders(capped, text);
 
     // 4. `vendor/nkeys` & `crates/zstd-compat`: cryptographic round-trips & zero cross-tenant context leakage.
+    if let Ok((limit, bytes, current, p)) = Unstructured::new(capped).arbitrary::<(u64, u64, u64, u8)>() {
+        use rustfs_cgroup_resources::memory::{MemoryPressure, MemoryTarget};
+        let percent = u64::from(p % 100) + 1;
+        if let Some(target) = MemoryTarget::new(Some(percent), Some(bytes)) {
+            let expected = (u128::from(limit) * u128::from(percent) / 100).min(u128::from(bytes));
+            let effective = target.effective(Some(limit));
+            assert_eq!(u128::from(effective.unwrap_or(0)), expected);
+            if let Some(bound) = effective {
+                assert_eq!(MemoryPressure::Normal.next(current, bound) == MemoryPressure::High, current >= bound);
+            }
+        }
+    }
     let mut u = Unstructured::new(capped);
     exercise_nkeys(text, &mut u);
     exercise_zstd_compat(capped, &mut u);

@@ -112,6 +112,13 @@ pub(crate) mod error {
     pub(crate) use crate::storage::storage_api::{QuotaError, StorageError};
 }
 
+pub(crate) mod license {
+    pub(crate) use crate::storage::storage_api::{
+        ECStore, StorageError, ecstore_config::com::read_config_limited_no_lock, save_config_no_lock, supports_revisioned_writes,
+        with_config_object_read_lock, with_config_object_write_lock,
+    };
+}
+
 pub(crate) mod kms {
     pub(crate) mod contract {
         pub(crate) mod bucket {
@@ -525,6 +532,7 @@ pub(crate) mod startup {
 
     pub(crate) mod shutdown {
         pub(crate) use crate::storage::storage_api::helper_consumer::drain_background_deliveries;
+        pub(crate) use crate::storage::storage_api::scanner_journal_consumer::flush_durable_dirty_usage_journal_on_shutdown;
         pub(crate) use crate::storage::storage_api::{
             mark_get_metadata_read_version_coalescing_service_ready, shutdown_background_monitors, shutdown_background_services,
             store_compression_total_in_backend, wait_for_detached_mutations,
