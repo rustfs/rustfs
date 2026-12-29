@@ -27929,11 +27929,135 @@ fn resident_pages(path: &std::path::Path) -> usize {
     vec.iter().filter(|b| *b & 1 == 1).count()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial]
+fn memory_target_reclaims_small_synced_files_and_preserves_reads() {
+    let dir = tempfile::tempdir().expect("temporary volume");
+    let path = dir.path().join("xl.meta");
+    let bytes = vec![23; 32 * 1024];
+    std::fs::write(&path, &bytes).expect("write inline metadata");
+    os::sync_file(&path).expect("control sync");
+    assert!(resident_pages(&path) > 0, "control must observe cache residency");
+
+    MemoryPressure::Cold.publish();
+    let sync = os::sync_file(&path);
+    let after_write = resident_pages(&path);
+    MemoryPressure::High.publish();
+    let read = read_all_data_std(std::fs::File::open(&path));
+    MemoryPressure::Normal.publish();
+    sync.expect("sync succeeded under pressure");
+    assert_eq!(after_write, 0);
+    assert_eq!(read.ok().expect("read under pressure").0, bytes);
+    assert_eq!(resident_pages(&path), 0);
+    assert_eq!(std::fs::read(&path).expect("reread durable data"), bytes);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial]
+fn memory_target_advises_the_read_page_not_just_the_inline_envelope() {
+    let mut info = FileInfo::new("inline", 1, 1);
+    info.size = 32768;
+    info.data_dir = Some(Uuid::new_v4());
+    info.mod_time = Some(OffsetDateTime::now_utc());
+    info.data = Some(Bytes::from(vec![7; 32768]));
+    info.set_inline_data();
+    let mut meta = FileMeta::default();
+    meta.add_version(info).expect("inline version");
+    let full = meta.marshal_msg().expect("inline metadata");
+    let expected = read_xl_meta_no_data_sync(&mut std::io::Cursor::new(&full), full.len()).expect("envelope");
+    assert!(expected.len() < LISTING_META_INITIAL_READ_BYTES);
+    let file = tempfile::NamedTempFile::new().expect("metadata file");
+    std::fs::write(file.path(), full).expect("write metadata");
+    let recorder = crate::test_metrics::CapturingRecorder::default();
+    let previous = rustfs_io_metrics::metrics_enabled();
+    rustfs_io_metrics::set_metrics_enabled(true);
+    MemoryPressure::High.publish();
+    let (read, listing) = metrics::with_local_recorder(&recorder, || {
+        (read_metadata_only_std(file.reopen()), read_listing_metadata_bytes_std(file.reopen()))
+    });
+    MemoryPressure::Normal.publish();
+    rustfs_io_metrics::set_metrics_enabled(previous);
+    assert_eq!(read.expect("metadata").0, expected);
+    assert_eq!(listing.ok().expect("listing").0, expected);
+    assert_eq!(
+        recorder.counter_value("rustfs_page_cache_reclaim_bytes_total", &[("kind", "read")]),
+        2 * LISTING_META_INITIAL_READ_BYTES as u64
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial]
+async fn memory_target_full_verification_read_does_not_repopulate_synced_shards() {
+    let dir = tempfile::tempdir().expect("volume");
+    let path = dir.path().join("bucket/part.1");
+    std::fs::create_dir(dir.path().join("bucket")).expect("bucket");
+    let payload = vec![31; 32768];
+    std::fs::write(&path, &payload).expect("staged shard");
+    let backend = StdBackend::new(dir.path().to_owned());
+    MemoryPressure::High.publish();
+    os::sync_file(&path).expect("sync staged shard");
+    let mut reader = backend
+        .open_full_read("bucket", "part.1")
+        .await
+        .expect("open for verification");
+    let mut actual = Vec::new();
+    reader.read_to_end(&mut actual).await.expect("read back shard");
+    drop(reader);
+    MemoryPressure::Normal.publish();
+    assert_eq!(actual, payload);
+    assert_eq!(resident_pages(&path), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial]
+async fn memory_target_background_subpage_reads_release_completed_pages() {
+    let file = tempfile::NamedTempFile::new().expect("background file");
+    let len = usize::try_from(mmap_page_size().expect("page size")).expect("representable page") * 4;
+    std::fs::write(file.path(), vec![13; len]).expect("write pages");
+    file.as_file().sync_data().expect("clean pages");
+    assert_eq!(resident_pages(file.path()), 4);
+    let (resources, _gates) = crate::disk::io_admission::test_resource_units(1);
+    let mut reader = ResourceFileReader::new(file.reopen().expect("read file"), resources, None);
+    let mut output = vec![0; len];
+    MemoryPressure::Cold.publish();
+    for chunk in output.chunks_mut(len / 8) {
+        reader.read_exact(chunk).await.expect("read half a page");
+    }
+    drop(reader);
+    MemoryPressure::Normal.publish();
+    assert_eq!(output, vec![13; len]);
+    assert_eq!(resident_pages(file.path()), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial]
+fn memory_target_rejected_advice_is_counted_without_a_read_error() {
+    let (reader, _writer) = std::io::pipe().expect("pipe");
+    let file = std::fs::File::from(std::os::fd::OwnedFd::from(reader));
+    let recorder = crate::test_metrics::CapturingRecorder::default();
+    let previous = rustfs_io_metrics::metrics_enabled();
+    rustfs_io_metrics::set_metrics_enabled(true);
+    metrics::with_local_recorder(&recorder, || {
+        reclaim_read_range(&file, 0, 0);
+        reclaim_read_range(&file, 1, 8192);
+    });
+    rustfs_io_metrics::set_metrics_enabled(previous);
+    assert_eq!(
+        recorder.counter_value("rustfs_page_cache_reclaim_requests_total", &[("kind", "read"), ("result", "err")]),
+        1
+    );
+}
+
 /// Enabling io_uring must not silently disable the page-cache reclaim policy
 /// (backlog#1145).
 ///
 /// `StdBackend::pread_bytes` calls `fadvise(DONTNEED)` after a read at or
-/// above `RUSTFS_OBJECT_FILE_CACHE_RECLAIM_THRESHOLD` (4 MiB, on by default):
+/// above `RUSTFS_OBJECT_FILE_CACHE_RECLAIM_THRESHOLD` (4 MiB, opt-in):
 /// large object reads are usually cold, and leaving them resident evicts
 /// everything else. That is a deliberate policy, not a side effect of how
 /// StdBackend reads — so the io_uring path owes the same behavior.
@@ -27988,7 +28112,7 @@ async fn io_uring_reclaims_page_cache_exactly_like_std() {
         .into_iter()
         .flatten()
     {
-        // Policy ON (the default): the range must not stay resident.
+        // Explicit opt-in must evict the range.
         let resident = temp_env::async_with_vars(
             [(rustfs_config::ENV_OBJECT_FILE_CACHE_RECLAIM_READ_ENABLE, Some("true"))],
             residency_after(backend, &file_path, volume, object),

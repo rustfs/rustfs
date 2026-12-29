@@ -746,6 +746,60 @@ fn read_limits(scope: &Scope, mut cpus: u64, mut memory: u64, mut headroom: u64)
     })
 }
 
+/// Leaf usage and the tightest finite memory.max visible to this process.
+/// A delegated namespace can hide ancestors. This is sufficient for a cache
+/// hint, never for granting admission or increasing a resource budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryUsage {
+    pub current: u64,
+    pub limit: Option<u64>,
+    pub working_set: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub fn memory_usage() -> io::Result<MemoryUsage> {
+    let pid = std::process::id();
+    let process = open_proc_process(&open_proc_root(Path::new("/proc"))?, pid)?;
+    sample_memory(&process, pid, &|path| {
+        let dir = fs::File::open(path)?;
+        if rustix::fs::fstatfs(&dir)?.f_type as u64 != 0x6367_7270 {
+            return Err(invalid());
+        }
+        Ok(dir)
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn sample_memory(process: &fs::File, pid: u32, open_root: &impl Fn(&Path) -> io::Result<fs::File>) -> io::Result<MemoryUsage> {
+    let membership = resource_text_at(process, "cgroup")?;
+    let mounts = bounded_file(open_relative(process, OsStr::new("mountinfo"), false)?, 4 * 1024 * 1024)?;
+    let scope = resolve_scope_with_root(&membership, &mounts, pid, open_root)?;
+    let leaf = scope.leaf_directory()?;
+    let mut limit = None;
+    for (index, dir) in scope.directories.iter().enumerate() {
+        match resource_text_at(dir, "memory.max") {
+            Ok(value) => {
+                if let Some(bytes) = memory_limit(&value)? {
+                    limit = Some(limit.map_or(bytes, |prior: u64| prior.min(bytes)));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound && (index == 0 || controller_disabled(&scope, dir, "memory")?) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let current = scalar(leaf, "memory.current")?;
+    let inactive = counter(&resource_text_at(leaf, "memory.stat")?, "inactive_file").ok_or_else(invalid)?;
+    scope.revalidate(open_root)?;
+    if resource_text_at(process, "cgroup")? != membership || !contains_process(leaf, pid) {
+        return Err(invalid());
+    }
+    Ok(MemoryUsage {
+        current,
+        limit,
+        working_set: current.saturating_sub(inactive),
+    })
+}
+
 pub fn sample() -> io::Result<ResourceSample> {
     sample_at_with_roots(
         Path::new("/proc"),
@@ -1305,6 +1359,58 @@ mod tests {
         let (_, restricted, _) = fixture.parser_admission_sample().expect("restricted affinity observation");
         assert_eq!(restricted[0].quota, 400000);
         assert_eq!(restricted[0].cpu_millis, 1000, "a wider quota cannot hide the thread affinity");
+    }
+
+    #[test]
+    fn memory_target_uses_leaf_charge_not_sibling_usage_and_tracks_resize() {
+        let f = Fixture::new();
+        let process = fs::File::open(f.proc.join("42")).expect("process");
+        let sample = || sample_memory(&process, 42, &|path| fs::File::open(path));
+        fs::write(f.leaf.join("memory.stat"), "anon 1024\nfile 8192\ninactive_file 4096\n").expect("stat");
+        assert_eq!(
+            sample().expect("nested cgroup"),
+            MemoryUsage {
+                current: 1 << 30,
+                limit: Some(3 << 30),
+                working_set: (1 << 30) - 4096
+            }
+        );
+        f.limits("parent", "max 100000", "512", "511");
+        f.limits("parent/worker", "max 100000", "max", "12");
+        assert_eq!(
+            sample().expect("live shrink"),
+            MemoryUsage {
+                current: 12,
+                limit: Some(512),
+                working_set: 0
+            }
+        );
+        f.limits("parent", "max 100000", "max", "512");
+        assert_eq!(sample().expect("unbounded").limit, None);
+        fs::write(f.leaf.join("memory.stat"), "inactive_file invalid").expect("bad stat");
+        assert!(sample().is_err());
+    }
+
+    #[test]
+    fn memory_target_accepts_verified_namespace_root_but_rejects_wrong_pid() {
+        let f = Fixture::new();
+        f.mountinfo("/host/container");
+        fs::write(f.proc.join("42/cgroup"), "0::/\n").expect("namespace");
+        f.limits("", "max 100000", "1000", "920");
+        fs::write(f.mount.join("memory.stat"), "inactive_file 100\n").expect("stat");
+        fs::write(f.mount.join("cgroup.procs"), "42\n").expect("membership");
+        let process = fs::File::open(f.proc.join("42")).expect("process");
+        let sample = || sample_memory(&process, 42, &|path| fs::File::open(path));
+        assert_eq!(
+            sample().expect("namespace"),
+            MemoryUsage {
+                current: 920,
+                limit: Some(1000),
+                working_set: 820
+            }
+        );
+        fs::write(f.mount.join("cgroup.procs"), "24\n").expect("moved");
+        assert!(sample().is_err());
     }
 
     #[test]

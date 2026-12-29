@@ -33,6 +33,7 @@ use std::sync::OnceLock;
 
 #[cfg(unix)]
 pub mod live;
+pub mod memory;
 
 // ============================================================================
 // Environment variable constants

@@ -29,6 +29,7 @@ pub(crate) async fn init_observability_runtime(store: Arc<ECStore>, ctx: Cancell
 
     let metrics_enabled = startup_runtime_sources::observability_metric_enabled();
     configure_metric_gates(metrics_enabled);
+    crate::memory_target::start(ctx.clone());
 
     if rustfs_io_metrics::get_stage_local_summary_enabled() {
         init_get_stage_local_summary_runtime(ctx.clone());

@@ -1,7 +1,7 @@
 # Container resource detection
 
 **Use this when:** RustFS runs under a cgroup CPU or memory limit (Kubernetes, Docker) and you need to know which limit it detected, how to override it, or which log line and metrics expose it.
-**Source of truth:** `rustfs/src/cgroup_resources.rs` (detection, `ContainerResources`, `container_resources()`), `rustfs/src/memory_observability.rs` (metrics), `rustfs/src/server/runtime.rs` (Tokio thread sizing consumer), `rustfs/src/startup_entrypoint.rs` (startup log call).
+Detection lives in `crates/cgroup-resources/src/lib.rs`. The server samples memory in `rustfs/src/memory_observability.rs` and manages optional cache pressure in `rustfs/src/memory_target.rs`.
 
 RustFS resolves the CPU core count and the memory limit once at startup (cached in a `OnceLock`) and uses them for Tokio worker/blocking-thread sizing, the memory budget, and memory metrics. Precedence is override env var, then cgroup limit, then host value from `sysinfo`.
 
@@ -20,7 +20,7 @@ cgroup reads are compiled only for Linux; other platforms always take the host b
 
 ## Environment variables
 
-Names are the constants `ENV_DISABLE_CGROUP_DETECTION`, `ENV_OVERRIDE_CPU_CORES`, and `ENV_OVERRIDE_MEMORY_BYTES` in `rustfs/src/cgroup_resources.rs`.
+Startup detection uses the constants in `crates/cgroup-resources/src/lib.rs`.
 
 | Variable | Accepted values | Effect |
 | --- | --- | --- |
@@ -29,6 +29,18 @@ Names are the constants `ENV_DISABLE_CGROUP_DETECTION`, `ENV_OVERRIDE_CPU_CORES`
 | `RUSTFS_OVERRIDE_MEMORY_BYTES` | integer `> 0`, bytes | Replaces the memory limit regardless of cgroup or host. |
 
 Non-positive or unparsable override values are ignored. Changes take effect on process restart.
+
+## Optional memory usage target on Linux cgroup v2
+
+Set `RUSTFS_MEMORY_USAGE_LIMIT_PERCENT=90` to start reclaiming file cache before the container reaches its hard limit. A 16 GiB container then has a 14.4 GiB soft target. Alternatively, set `RUSTFS_MEMORY_USAGE_LIMIT_BYTES` to a positive decimal byte count. Percentages accept integers from 1 through 100. When both are present the lower target wins. Invalid settings disable the pair with a warning. Remove both settings and restart to restore the default policy. The existing read and write reclaim switches remain independent.
+
+The controller samples the process cgroup once per second, even with metrics export disabled. It computes percentages from the smallest finite visible `memory.max` and clamps an absolute target to that limit. A percentage alone is inactive without a finite limit. An absolute target still works in an unlimited leaf with readable accounting. Ancestors outside the container namespace are invisible. The controller never writes cgroup controls or uses `RUSTFS_OVERRIDE_MEMORY_BYTES` as a usage limit.
+
+At 98% of the target RustFS pauses new object-cache fills, advises eviction of synced writes including inline metadata, and starts reclaiming background stream reads. At the target it also advises eviction of foreground file reads. The early actions stop at 95% of the target. This preserves existing durability checks and allows reads to succeed if the kernel declines a hint. Repeated reads can incur additional disk I/O. Monitor GET and PUT tail latency and disk reads when tuning the target.
+
+The signal is `memory.current`, including inactive file pages and other tasks in the same cgroup. A common Kubernetes working-set estimate subtracts `inactive_file` with a floor of zero. Evicting inactive pages alone can lower total usage without changing that estimate. Compare both series with the platform alert and the rate of increase of `memory.events.max`. RustFS cannot evict arbitrary closed files, force writeback of dirty pages, release live allocations, or guarantee a ceiling during bursts or idle periods. No extra synchronization or request rejection is added to enforce the target.
+
+With metrics export enabled, compare `rustfs_memory_usage_current_bytes` with `rustfs_memory_usage_limit_bytes` and `rustfs_memory_working_set_bytes`. All three come from the same process cgroup sample. A zero target means the configured limit could not be resolved. Check `rustfs_memory_reclaim_active` and `rustfs_memory_usage_over_limit_samples_total` for activity. The existing `rustfs_page_cache_reclaim_requests_total` reports advice outcomes and `rustfs_page_cache_reclaim_bytes_total` counts requested bytes. Inspect subsequent samples to measure the actual effect. Missing samples suspend the policy. Warnings for unavailable samples or sustained excess (five seconds) are rate limited to one per minute.
 
 ## Startup log
 

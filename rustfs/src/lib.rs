@@ -99,6 +99,7 @@ pub(crate) mod kms_rekey;
 pub mod kvcache_engine;
 pub mod license;
 pub mod memory_observability;
+mod memory_target;
 pub mod module_switches;
 pub mod on_demand_migration;
 pub(crate) mod pool_reload;

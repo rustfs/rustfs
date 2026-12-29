@@ -244,6 +244,7 @@ metrics = { workspace = true }
 # The guard scripts/check_no_tokio_io_uring.sh allows an explicit
 # io-uring integration; only the tokio "io-uring" runtime feature is banned.
 [target.'cfg(target_os = "linux")'.dependencies]
+rustfs-cgroup-resources.workspace = true
 # Native completion owners keep physical I/O leases alive after cancellation.
 rustfs-uring = "0.4.0"
 
