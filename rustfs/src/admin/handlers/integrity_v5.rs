@@ -184,6 +184,16 @@ fn job_id(raw: &str) -> S3Result<Uuid> {
         .ok_or_else(|| s3_error!(InvalidArgument))
 }
 
+fn public_bucket_incarnation(deployment: Uuid, bucket: &str, generation: Uuid) -> Uuid {
+    let name = format!("rustfs.admin.v5.integrityBucket/{bucket}/{generation}");
+    Uuid::new_v5(&deployment, name.as_bytes())
+}
+
+fn inventory_detail(deployment: Uuid, bucket: &str, mut page: service::InventoryPage) -> service::InventoryPage {
+    page.bucket_incarnation = public_bucket_incarnation(deployment, bucket, page.bucket_incarnation);
+    page
+}
+
 fn job_etag(deployment: Uuid, job: &service::Job) -> S3Result<String> {
     let revision = serde_json::to_vec(&(
         "rustfs.admin.v5.integrityJob",
@@ -212,6 +222,7 @@ struct IntegrityJobDetail<'a> {
     format_version: u32,
     id: Uuid,
     bucket: &'a str,
+    bucket_incarnation: Uuid,
     request: &'a service::JobRequest,
     state: service::JobState,
     revision: u64,
@@ -227,6 +238,7 @@ fn job_detail(deployment: Uuid, bucket: &str, id: Uuid, job: &service::Job) -> S
         format_version: job.format_version,
         id: job.id,
         bucket: &job.bucket,
+        bucket_incarnation: public_bucket_incarnation(deployment, &job.bucket, job.bucket_incarnation),
         request: &job.request,
         state: job.state,
         revision: job.revision,
@@ -314,7 +326,9 @@ impl Operation for GetBucketIntegrityInventoryV5Handler {
             version_marker,
             limit,
         } = query?;
-        let page = service::inventory(app.object_store(), bucket, &prefix, key_marker, version_marker, limit.unwrap_or(100))
+        let store = app.object_store();
+        let deployment = store.id;
+        let page = service::inventory(store, bucket, &prefix, key_marker, version_marker, limit.unwrap_or(100))
             .await
             .map_err(map_error)?;
         // A permitted prefix may still contain objects covered by a more specific deny.
@@ -322,7 +336,7 @@ impl Operation for GetBucketIntegrityInventoryV5Handler {
         authorize_objects(&req, AdminAction::InspectDataAction, bucket, keys).await?;
         recovery_identity::require_active(&req, &app)?;
         if view.is_some() {
-            return owned_json_response(StatusCode::OK, &page);
+            return owned_json_response(StatusCode::OK, &inventory_detail(deployment, bucket, page));
         }
         let view = inventory(bucket, &prefix, page.is_truncated, page.items.iter().map(|item| item.protection));
         owned_json_response(StatusCode::OK, &view)

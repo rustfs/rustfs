@@ -63,7 +63,8 @@ enum Change {
 
 impl Create {
     fn change(self) -> S3Result<Change> {
-        if self.mode != "AUDIT" || self.prefix.len() > 1024 || self.prefix.contains('\0') {
+        if self.mode != "AUDIT" || self.prefix.len() > 1024 || self.prefix.contains('\0') || has_bad_path_component(&self.prefix)
+        {
             return Err(s3_error!(InvalidArgument));
         }
         if let Some(version) = &self.version_id
@@ -76,6 +77,26 @@ impl Create {
             version: self.version_id,
         })
     }
+}
+
+fn validate_manifest_key(key: &str) -> S3Result<()> {
+    if key.is_empty() || key.len() > 1024 || key.ends_with('/') || key.contains('\0') || has_bad_path_component(key) {
+        return Err(s3_error!(InvalidArgument));
+    }
+    Ok(())
+}
+
+fn validate_manifest_admission(request: &service::JobRequest) -> S3Result<()> {
+    if request.items.is_empty() || request.items.len() > service::MAX_ITEMS {
+        return Err(s3_error!(InvalidArgument));
+    }
+    for item in &request.items {
+        validate_manifest_key(&item.key)?;
+        if let Some(target) = item.target_key.as_deref() {
+            validate_manifest_key(target)?;
+        }
+    }
+    Ok(())
 }
 
 fn unavailable() -> S3Error {
@@ -114,6 +135,7 @@ impl Operation for CreateIntegrityJobFromManifestV5Handler {
         if authorize(&req, bucket).await? != caller {
             return Err(s3_error!(AccessDenied));
         }
+        validate_manifest_admission(&request)?;
         authorize_objects(&req, AdminAction::StartBatchJobAction, bucket, request_object_keys(&request)).await?;
         recovery_identity::require_active(&req, &app)?;
         // The manifest names exact versions. Never substitute a prefix-based audit.

@@ -30,8 +30,9 @@ use rustfs_storage_api as storage_contracts;
 
 pub(crate) mod ecstore_integrity {
     pub(crate) use rustfs_ecstore::api::integrity::{
-        AuditPlan, IntegrityError, ItemState, Job, JobControl, JobMode, JobRequest, JobState, Protection, Readiness,
-        control_if_current, control_job, create_job, get_job, inventory, plan_audit, readiness, resume_job,
+        AuditPlan, IntegrityError, InventoryPage, ItemState, Job, JobControl, JobMode, JobRequest, JobState, MAX_ITEMS,
+        Protection, Readiness, control_if_current, control_job, create_job, get_job, inventory, plan_audit, readiness,
+        resume_job,
     };
 }
 

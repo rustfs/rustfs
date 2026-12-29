@@ -465,14 +465,31 @@ fn job_request_validation_and_protection_classification_cover_all_negative_branc
     let err = huge_max.validate().expect_err("huge max_object_bytes must fail");
     assert!(err.to_string().contains("invalid byte rate or staging limit"), "unexpected error: {err}");
 
-    // 3. Invalid keys (empty, trailing '/', embedded '\0', > 1024 chars).
-    for bad_key in ["", "trailing/", "null\0byte", &"x".repeat(1025)] {
+    // 3. Invalid keys (empty, trailing '/', embedded '\0', > 1024 chars, traversal segments).
+    for bad_key in [
+        "",
+        "trailing/",
+        "null\0byte",
+        &"x".repeat(1025),
+        "public/../private/secret",
+        "../secret",
+        "public/./ok",
+        "public\\..\\private",
+    ] {
         let mut req = request(JobMode::Audit, valid_digest.clone());
         req.items[0].key = bad_key.to_string();
         let err = req.validate().expect_err("invalid key must fail");
         assert!(
             err.to_string().contains("invalid object key"),
             "expected 'invalid object key' for {bad_key:?}, got {err}"
+        );
+
+        let mut migrate_req = request(JobMode::Migrate, valid_digest.clone());
+        migrate_req.items[0].target_key = Some(bad_key.to_string());
+        let err = migrate_req.validate().expect_err("invalid target_key must fail");
+        assert!(
+            err.to_string().contains("invalid object key"),
+            "expected 'invalid object key' for target {bad_key:?}, got {err}"
         );
     }
 

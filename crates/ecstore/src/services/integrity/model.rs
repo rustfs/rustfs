@@ -79,7 +79,12 @@ impl JobRequest {
 }
 
 pub(super) fn validate_key(key: &str) -> Result<()> {
-    if key.is_empty() || key.len() > 1024 || key.ends_with('/') || key.contains('\0') {
+    if key.is_empty()
+        || key.len() > 1024
+        || key.ends_with('/')
+        || key.contains('\0')
+        || crate::bucket::utils::has_bad_path_component(key)
+    {
         return Err(IntegrityError::Invalid("invalid object key"));
     }
     Ok(())
