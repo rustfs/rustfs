@@ -194,7 +194,8 @@ const SIGNATURE_VALID_DURATION: i64 = 300; // 5 minutes
 // Advance test clocks past the inclusive validity window.
 #[cfg(test)]
 const REPLAY_CACHE_RETENTION: Duration = Duration::from_secs(301);
-// Preserve capacity for the full validity window at maximum accepted clock skew.
+// One continuous window only. Retained disjoint windows share entry and byte budgets.
+#[cfg(test)]
 const REPLAY_CACHE_CAPACITY_WINDOW_SECS: usize = 601;
 // Policy budget, not a throughput estimate. Account growth before allocating.
 const REPLAY_CACHE_AUTO_MEMORY_PERCENT: u64 = 13;
@@ -695,10 +696,12 @@ impl RpcNonceCache {
         }
         let bucket = self.signed_times.entry(record.signed_at).or_default();
         if grows {
-            bucket
-                .nonces
-                .try_reserve(additional)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))?;
+            if let Err(error) = bucket.nonces.try_reserve(additional) {
+                if len == 0 {
+                    self.signed_times.remove(&record.signed_at);
+                }
+                return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, error));
+            }
             let after = u64::try_from(bucket.nonces.allocation_size())
                 .ok()
                 .and_then(replay_cache_table_charge)
@@ -717,7 +720,7 @@ impl RpcNonceCache {
             *self.peer_entries.entry(peer).or_default() += additional;
         }
         self.entries += additional;
-        debug_assert!(self.signed_times.len() <= REPLAY_CACHE_CAPACITY_WINDOW_SECS);
+        debug_assert!(self.signed_times.len() <= self.entries);
         Ok(())
     }
 
@@ -757,8 +760,6 @@ impl RpcNonceCache {
             .entries
             .checked_add(additional)
             .is_none_or(|entries| entries > record.capacity)
-            // A transient jump can leave disjoint signed-time ranges live.
-            || (self.signed_times.len() >= REPLAY_CACHE_CAPACITY_WINDOW_SECS && bucket.is_none())
         {
             return (
                 Err(std::io::Error::new(
@@ -6485,28 +6486,56 @@ mod tests {
     }
 
     #[test]
-    fn disjoint_clock_windows_share_the_bucket_limit() {
+    fn disjoint_windows_fail_closed_at_real_resource_limits() {
         let now = Instant::now();
         let mut cache = RpcNonceCache::default();
-        for signed in 701..=1300 {
-            let nonce = Uuid::from_u128(u128::try_from(signed).expect("positive timestamp"));
-            cache
-                .check_and_record(test_nonce_record(nonce, signed, now, 1000, now, 1000))
-                .0
-                .expect("initial window");
+        let record = |id, wall| test_nonce_record(Uuid::from_u128(id), wall, now, wall, now, 3);
+        cache.check_and_record(record(1, 1000)).0.expect("baseline");
+        let peak = record(2, 87400);
+        cache.check_and_record(peak).0.expect("peak");
+        let mut fresh = record(3, 1001);
+        fresh.capacity = 2;
+        assert_eq!(
+            cache.check_and_record(fresh).0.expect_err("entry limit").to_string(),
+            "RPC replay cache capacity exceeded"
+        );
+        fresh.capacity = 3;
+        fresh.memory_budget_bytes = Some(REPLAY_CACHE_METADATA_BYTES + cache.table_bytes);
+        let err = cache.check_and_record(fresh).0.expect_err("byte limit");
+        assert!(rpc_auth_is_resource_exhausted(&err));
+        assert_eq!(cache.signed_times.len(), 2);
+        assert_eq!(
+            cache.check_and_record(peak).0.expect_err("peak retained").to_string(),
+            "RPC request replay detected"
+        );
+    }
+
+    #[test]
+    fn disjoint_clock_windows_share_entry_and_memory_limits() {
+        let start = Instant::now();
+        let mut cache = RpcNonceCache::default();
+        let peak = 87400;
+        let mut admit = |id: u64, signed, wall, elapsed| {
+            let now = start + Duration::from_secs(elapsed);
+            let mut record = test_nonce_record(Uuid::from_u128(id.into()), signed, now, wall, now, 524288);
+            record.memory_budget_bytes = Some(4 * 1024 * 1024);
+            cache.check_and_record(record).0
+        };
+        admit(1, 1000, 1000, 0).expect("baseline");
+        for i in 0..=600 {
+            admit(i + 2, peak - 300 + i64::try_from(i).expect("offset"), peak, 1).expect("future window");
         }
-        let peak = test_nonce_record(Uuid::from_u128(1), 4600, now, 4600, now, 1000);
-        cache.check_and_record(peak).0.expect("last bucket");
-        let overflow = test_nonce_record(Uuid::from_u128(2), 4601, now, 4601, now, 1000);
-        assert!(rpc_auth_is_resource_exhausted(
-            &cache.check_and_record(overflow).0.expect_err("bucket limit")
-        ));
-        assert_eq!(cache.entries, 601);
-        cache
-            .check_and_record(test_nonce_record(overflow.nonce, 1000, now, 1000, now, 1000))
-            .0
-            .expect("existing bucket");
-        assert_eq!(cache.signed_times.len(), 601);
+        for elapsed in 2..=1202 {
+            let wall = 1000 + i64::try_from(elapsed).expect("elapsed");
+            admit(1000 + elapsed, wall, wall, elapsed).expect("steady traffic after correction");
+        }
+        assert_eq!(
+            admit(302, peak, peak + 300, 86700).expect_err("peak replay").to_string(),
+            "RPC request replay detected"
+        );
+        admit(4000, peak + 601, peak + 601, 87001).expect("expired future window");
+        assert_eq!(cache.entries, 1);
+        assert_eq!(cache.signed_times.len(), 1);
     }
 
     #[test]

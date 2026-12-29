@@ -33,7 +33,7 @@ pub fn fuzz_rpc_replay_clock(jump: u16, elapsed: u8) {
         signed_at: wall_time,
         wall_time,
         now,
-        capacity: 16,
+        capacity: 4096,
         memory_budget_bytes: None,
         peer: None,
         metric_scope: RpcReplayCacheMetricScope {
@@ -42,6 +42,25 @@ pub fn fuzz_rpc_replay_clock(jump: u16, elapsed: u8) {
             rpc_path: "/node_service.NodeService/ReadAll",
         },
     };
+
+    // Reserve one input class for a dense, disjoint timestamp window.
+    if jump == u16::MAX {
+        cache.check_and_record(request(1, baseline, start)).0.expect("baseline");
+        for offset in 0..=600_u16 {
+            let mut record = request(10 + 2 * u128::from(offset), peak, start);
+            record.signed_at = peak - 300 + i64::from(offset);
+            cache.check_and_record(record).0.expect("retained future pair");
+        }
+        for tick in 0..=601_u16 {
+            let wall = corrected + i64::from(tick);
+            let now = later + Duration::from_secs(u64::from(tick));
+            cache
+                .check_and_record(request(2000 + 2 * u128::from(tick), wall, now))
+                .0
+                .expect("corrected window");
+        }
+        return;
+    }
 
     let before = request(1, baseline, start);
     let during = request(3, peak, start);
