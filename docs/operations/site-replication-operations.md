@@ -79,6 +79,14 @@ no peer error, no failed retry escalation, required bucket/IAM state is in sync,
 and queue/error counters are stable or falling. Counters are cumulative; alert on
 their rate and on a backlog that does not drain, not merely on a non-zero total.
 
+### What a peer receives after an outage
+
+Bucket creations are replayed by the lightweight drain, everything else except bucket deletions by the next heavyweight pass. That pass sends the current IAM and bucket metadata of the site. A bucket policy, tag set, encryption, quota or CORS configuration that was removed meanwhile is sent as a removal with its time. An item that the peer rejects does not hold back the others; its error stays in `retryStats.lastError`.
+
+A bucket whose metadata this site cannot read is left out of that pass. The entry stays, `retryStats.lastError` names the bucket, and the next attempts follow the backoff, at most one day apart. Once the metadata can be read again, run a repair or wait for the next attempt.
+
+If a peer missed more buckets than the queue can list, one entry names all of them. A node of an older version drops these names when it writes the state. No node replays such an entry, because sending all buckets would bring back those that the peer has deleted meanwhile. It counts as failed, and its error says that it is no longer known which buckets the peer has missed. Compare the buckets of both sites, then run a repair that is not limited to some buckets. It sends the peer every bucket of this site and settles the entry.
+
 ## Pending operations and recovery
 
 `pendingOperation` contains `operation`, an opaque `id`, `pendingPeers`, and
@@ -314,8 +322,9 @@ mark, so verify it explicitly after a prolonged split. A successful drain
 clears replay bodies; removing the peer prunes its bodies. For an escalated IAM
 retry, use the site-replication repair workflow for the affected peer and IAM
 family, then verify users, service accounts, groups, policies, and mappings on
-both sides. Repair is the operator's explicit accountability transfer and
-clears the saved deletion bodies only after the IAM repair succeeds.
+both sides. A repair sends the current state only. Deletions that are still
+saved for the peer stay queued and are replayed by the next heavyweight pass,
+so `retryStats` empties a little later than the repair reports success.
 
 A group's status converges in one direction. An explicit disable is applied
 everywhere, including through a snapshot, but a membership change never

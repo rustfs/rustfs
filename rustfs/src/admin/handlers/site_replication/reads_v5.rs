@@ -164,14 +164,15 @@ impl Totals {
                 return Err(unavailable());
             }
             for family in peer.families.values() {
+                let planned = family.planned.checked_add(family.left_out).ok_or_else(unavailable)?;
                 if family
                     .succeeded
                     .checked_add(family.failed)
-                    .is_none_or(|attempted| attempted > family.planned)
+                    .is_none_or(|attempted| attempted > planned)
                 {
                     return Err(unavailable());
                 }
-                result.planned = result.planned.checked_add(family.planned).ok_or_else(unavailable)?;
+                result.planned = result.planned.checked_add(planned).ok_or_else(unavailable)?;
                 result.succeeded = result.succeeded.checked_add(family.succeeded).ok_or_else(unavailable)?;
                 result.failed = result.failed.checked_add(family.failed).ok_or_else(unavailable)?;
             }

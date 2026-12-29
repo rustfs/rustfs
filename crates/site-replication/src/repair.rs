@@ -73,6 +73,9 @@ pub struct SiteReplicationRepairFamilyStatus {
     pub planned: usize,
     pub succeeded: usize,
     pub failed: usize,
+    /// Those of `failed` that have no task and are not in `planned`: buckets whose metadata this site could not read.
+    #[serde(default)]
+    pub left_out: usize,
     #[serde(default)]
     pub retry_events: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -667,6 +670,7 @@ pub fn site_replication_repair_task_pending(
 pub fn prepare_site_replication_repair_retry(operation: &mut SiteReplicationRepairOperation) {
     for family in operation.sites.values_mut().flat_map(|site| site.families.values_mut()) {
         family.failed = 0;
+        family.left_out = 0;
         family.errors.clear();
         for task in &mut family.tasks {
             match task.status.as_str() {
@@ -724,6 +728,60 @@ pub fn summarize_site_replication_repair_operation(operation: &mut SiteReplicati
     .to_string();
     operation.updated_at = Some(OffsetDateTime::now_utc());
     operation.completed_at = complete.then_some(OffsetDateTime::now_utc());
+}
+
+/// A repair cannot send what it cannot read here. It has not succeeded then.
+pub fn report_buckets_left_out(operation: &mut SiteReplicationRepairOperation, buckets: &BTreeSet<String>) {
+    if buckets.is_empty() {
+        return;
+    }
+    operation.status = "partial".to_string();
+    operation.completed_at = None;
+    for site in operation.sites.values_mut() {
+        let family = site
+            .families
+            .entry(SITE_REPLICATION_REPAIR_BUCKET_METADATA_FAMILY.to_string())
+            .or_default();
+        family.failed += buckets.len();
+        family.left_out += buckets.len();
+        let unreadable = buckets
+            .iter()
+            .take(10)
+            .map(|bucket| format!("bucket metadata cannot be read: {bucket}"));
+        family.errors.extend(unreadable);
+    }
+}
+
+/// The entries for many buckets that `operation` makes up for: those of every peer that has received
+/// all tasks of a repair that was not limited to some buckets.
+pub(crate) fn repaired_bucket_entries<'a>(
+    state: &'a SiteReplicationState,
+    operation: &SiteReplicationRepairOperation,
+) -> Vec<(&'a PeerInfo, &'a SiteReplicationRetryEvent)> {
+    if operation.binding.as_ref().is_some_and(|binding| binding.bucket_scoped) {
+        return Vec::new();
+    }
+    let delivered = |site: &SiteReplicationRepairSiteStatus| {
+        site.families
+            .values()
+            .all(|family| family.failed == 0 && family.succeeded == family.planned)
+    };
+    operation
+        .sites
+        .iter()
+        .filter(|(_, site)| delivered(site))
+        .filter_map(|(deployment_id, _)| state.peers.get(deployment_id))
+        .flat_map(|peer| {
+            state
+                .retry_queue
+                .iter()
+                .filter(|event| {
+                    retry_event_matches(event, peer, SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH)
+                        || retry_event_matches(event, peer, SITE_REPLICATION_RETRY_UNKNOWN_BUCKETS_PATH)
+                })
+                .map(move |event| (peer, event))
+        })
+        .collect()
 }
 
 pub fn site_replication_repair_operation_response(
@@ -818,6 +876,7 @@ pub fn persist_site_replication_repair_task<'a>(
     peer: &'a PeerInfo,
     family: &'a str,
     path: &'a str,
+    left_out: bool,
 ) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
         persist_site_replication_repair_operation(host, operation).await?;
@@ -847,14 +906,7 @@ pub fn persist_site_replication_repair_task<'a>(
                     upsert_site_replication_retry_event(&mut state.retry_queue, &peer, &path, error, None)?;
                 }
                 None => {
-                    dequeue_site_replication_retry_events_including_escalated(&mut state.retry_queue, &peer, &path);
-                    // A repair is the operator's accountability transfer for the
-                    // possibly-unreplayed deletions too; keeping the records
-                    // without their entry would strand them forever (the drain
-                    // only visits queued entries).
-                    if collapsed_retry_queue_path(&path) == Some(SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH) {
-                        clear_iam_deletion_replays_for_peer(state, &peer);
-                    }
+                    settle_repaired_site_replication_retry_events(state, &peer, &path, left_out);
                 }
             }
             Ok(())
@@ -1101,6 +1153,7 @@ fn execute_selected_repair_locked(
         persist_site_replication_repair_operation(host, &operation).await?;
 
         let tasks = site_replication_repair_tasks(&plan);
+        let left_out = !plan.unreadable_buckets.is_empty();
         for peer in state.peers.values().filter(|peer| {
             peer.deployment_id != request.local_peer.deployment_id
                 && !same_identity_endpoint(&peer.endpoint, &request.local_peer.endpoint)
@@ -1130,7 +1183,8 @@ fn execute_selected_repair_locked(
                             Err(&error),
                         )?;
                         checkpoint_progress(&mut operation);
-                        persist_site_replication_repair_task(host, &operation, peer, task.family(), task.path()).await?;
+                        persist_site_replication_repair_task(host, &operation, peer, task.family(), task.path(), left_out)
+                            .await?;
                     }
                     continue;
                 }
@@ -1156,11 +1210,16 @@ fn execute_selected_repair_locked(
                     },
                 )?;
                 checkpoint_progress(&mut operation);
-                persist_site_replication_repair_task(host, &operation, peer, task.family(), task.path()).await?;
+                persist_site_replication_repair_task(host, &operation, peer, task.family(), task.path(), left_out).await?;
             }
         }
 
         summarize_site_replication_repair_operation(&mut operation);
+        report_buckets_left_out(&mut operation, &plan.unreadable_buckets);
+        for (peer, event) in repaired_bucket_entries(&state, &operation) {
+            // An entry that has changed since the state was read owes the peer more than was sent.
+            dequeue_observed_site_replication_retry_event(host, peer, event).await;
+        }
         if scoped && operation.status == "partial" {
             // The ordinary retry queue owns unfiltered failures. A bucket-only
             // request that never reached a peer has no such side effect.

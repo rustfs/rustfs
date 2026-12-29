@@ -2541,6 +2541,8 @@ fn reconcile_site_replication_wiring(shutdown: CancellationToken) -> BoxFuture<'
     })
 }
 
+/// Send the whole plan, also past an item that the peer rejects: each rejection has its own retry
+/// entry. A peer that stops answering gets the rest from the retry queue. Reports the first failure.
 fn send_site_replication_bootstrap_plan<'a>(
     peer: &'a PeerInfo,
     service_account_access_key: &'a str,
@@ -2548,45 +2550,46 @@ fn send_site_replication_bootstrap_plan<'a>(
     plan: &'a SiteReplicationBootstrapPlan,
 ) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
-        let transport = PeerTransport::for_runtime_peer(peer).await?;
-        for item in &plan.iam_items {
-            PeerAdminRequest::put(
-                &transport.connection,
-                "/rustfs/admin/peer/v5/siteReplication/iamItem",
-                service_account_access_key,
-            )
-            .with_client(&transport.client)
-            .send_with_retry_event(peer, service_account_secret_key, item)
-            .await?;
-        }
-
+        let transport = match PeerTransport::for_runtime_peer(peer).await {
+            Ok(transport) => transport,
+            Err(err) => {
+                enqueue_site_replication_full_snapshot(peer, &err).await;
+                return Err(err);
+            }
+        };
         let empty = serde_json::json!({});
-        for path in &plan.bucket_make_ops {
-            PeerAdminRequest::put(&transport.connection, path, service_account_access_key)
-                .with_client(&transport.client)
-                .send_with_retry_event(peer, service_account_secret_key, &empty)
-                .await?;
+        let serialize_error =
+            |err| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize bootstrap item failed: {err}"));
+        let mut requests: Vec<(&str, serde_json::Value)> = Vec::new();
+        for item in &plan.iam_items {
+            let body = serde_json::to_value(item).map_err(serialize_error)?;
+            requests.push(("/rustfs/admin/peer/v5/siteReplication/iamItem", body));
         }
-
+        requests.extend(plan.bucket_make_ops.iter().map(|path| (path.as_str(), empty.clone())));
         for item in &plan.bucket_items {
-            PeerAdminRequest::put(
-                &transport.connection,
-                "/rustfs/admin/peer/v5/siteReplication/bucketMetadata",
-                service_account_access_key,
-            )
-            .with_client(&transport.client)
-            .send_with_retry_event(peer, service_account_secret_key, item)
-            .await?;
+            let body = serde_json::to_value(item).map_err(serialize_error)?;
+            requests.push(("/rustfs/admin/peer/v5/siteReplication/bucketMetadata", body));
         }
+        requests.extend(plan.bucket_configure_ops.iter().map(|path| (path.as_str(), empty.clone())));
 
-        for path in &plan.bucket_configure_ops {
-            PeerAdminRequest::put(&transport.connection, path, service_account_access_key)
+        let mut rejection = None;
+        for (path, body) in &requests {
+            let sent = PeerAdminRequest::put(&transport.connection, path, service_account_access_key)
                 .with_client(&transport.client)
-                .send_with_retry_event(peer, service_account_secret_key, &empty)
-                .await?;
+                .send_with_retry_event(peer, service_account_secret_key, body)
+                .await;
+            match sent {
+                Ok(_) => {}
+                Err(err) if peer_answered_request(&err.to_string()) => {
+                    rejection.get_or_insert(err);
+                }
+                Err(err) => {
+                    enqueue_site_replication_full_snapshot(peer, &err).await;
+                    return Err(err);
+                }
+            }
         }
-
-        Ok(())
+        rejection.map_or(Ok(()), Err)
     })
 }
 
@@ -2614,6 +2617,9 @@ fn bootstrap_existing_metadata_after_add<'a>(
         };
 
         let mut errors = SiteReplicationErrorSummary::default();
+        for bucket in &plan.unreadable_buckets {
+            errors.push(format!("{bucket}: the bucket metadata could not be read"));
+        }
         for peer in state.peers.values() {
             if peer.deployment_id == local_peer.deployment_id || same_identity_endpoint(&peer.endpoint, &local_peer.endpoint) {
                 continue;
@@ -3811,6 +3817,8 @@ fn set_pending_endpoint_refresh(state: &mut SiteReplicationState, pending: Pendi
         edit_generation: None,
         peer_unreachable: false,
         deletions_recorded: false,
+        owed_buckets: BTreeSet::new(),
+        owes_all_buckets: false,
     });
     state.pending_endpoint_refresh = Some(pending);
     Ok(())
@@ -9067,9 +9075,16 @@ impl Operation for SiteReplicationEditHandler {
                 // fan-out is still retrying is rejected by the receiver once a
                 // newer generation from this site has landed there.
                 let mut delivered: Vec<PeerInfo> = Vec::new();
-                let mut failure: Option<(PeerInfo, S3Error)> = None;
+                // One peer that is away must not keep the edit from those after it.
+                let mut failures: Vec<(PeerInfo, S3Error)> = Vec::new();
                 'fanout: for target in remote_targets {
-                    let transport = PeerTransport::for_runtime_peer(target).await?;
+                    let transport = match PeerTransport::for_runtime_peer(target).await {
+                        Ok(transport) => transport,
+                        Err(err) => {
+                            failures.push((target.clone(), err));
+                            continue;
+                        }
+                    };
                     for peer in &peers_to_send {
                         if let Err(err) =
                             PeerAdminRequest::put(&transport.connection, &edit_path, &current_state.service_account_access_key)
@@ -9077,8 +9092,8 @@ impl Operation for SiteReplicationEditHandler {
                                 .send(&service_account_secret_key, peer)
                                 .await
                         {
-                            failure = Some((target.clone(), err));
-                            break 'fanout;
+                            failures.push((target.clone(), err));
+                            continue 'fanout;
                         }
                     }
                     delivered.push(target.clone());
@@ -9091,14 +9106,16 @@ impl Operation for SiteReplicationEditHandler {
                     dequeue_site_replication_retry_event_for_generation(target, SITE_REPLICATION_PEER_EDIT_PATH, delivery_fence)
                         .await;
                 }
-                if let Some((target, err)) = failure {
+                for (target, err) in &failures {
                     enqueue_site_replication_retry_event_for_generation(
-                        &target,
+                        target,
                         SITE_REPLICATION_PEER_EDIT_PATH,
-                        &err,
+                        err,
                         delivery_fence,
                     )
                     .await;
+                }
+                if let Some((_, err)) = failures.into_iter().next() {
                     return Err(err);
                 }
             }

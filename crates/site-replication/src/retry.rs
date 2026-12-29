@@ -61,6 +61,14 @@ pub struct SiteReplicationRetryEvent {
     /// escalation semantics because an unrecorded deletion may hide in it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deletions_recorded: bool,
+    /// The buckets that an entry for many buckets owes the peer. The peer may have deleted others
+    /// meanwhile, and sending those would bring them back. A node of a version without this field
+    /// drops it when it writes the state, so an empty set does not stand for all buckets.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub owed_buckets: BTreeSet<String>,
+    /// An entry for many buckets owes the peer every bucket that exists when it is replayed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owes_all_buckets: bool,
 }
 
 // A data address can move with a deployment or be reassigned to another
@@ -76,6 +84,21 @@ pub fn retry_event_matches(event: &SiteReplicationRetryEvent, peer: &PeerInfo, p
 pub const SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH: &str = "internal:retry-snapshot:iam";
 
 pub const SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH: &str = "internal:retry-snapshot:bucket-metadata";
+
+/// Stands for the bucket operations a peer missed when they are too many to list one by one: the
+/// peer is owed the buckets that the entry names, or all, with their metadata and replication setup.
+pub const SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH: &str = "internal:retry-snapshot:buckets";
+
+/// An entry for many buckets that has lost which ones. It is never replayed, because sending all
+/// would bring back those that the peer has deleted. A path of its own keeps it apart from what the
+/// peer is known to be owed. Only a repair settles it.
+pub const SITE_REPLICATION_RETRY_UNKNOWN_BUCKETS_PATH: &str = "internal:retry-snapshot:unknown-buckets";
+
+const SITE_REPLICATION_RETRY_UNKNOWN_BUCKETS_ERROR: &str =
+    "it is no longer known which buckets this peer has missed — run site replication repair to settle";
+
+/// The error of a replay that left out a bucket because this site cannot read its metadata.
+const SITE_REPLICATION_RETRY_UNREADABLE_BUCKET_ERROR: &str = "bucket metadata cannot be read on this site";
 
 pub fn collapsed_retry_queue_path(path: &str) -> Option<&'static str> {
     let base_path = path.split_once('?').map(|(base, _)| base).unwrap_or(path);
@@ -112,6 +135,14 @@ pub fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicationRetr
             event.path = path.to_string();
             changed = true;
         }
+        if event.path == SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH && event.owed_buckets.is_empty() && !event.owes_all_buckets
+        {
+            event.path = SITE_REPLICATION_RETRY_UNKNOWN_BUCKETS_PATH.to_string();
+            event.last_error = SITE_REPLICATION_RETRY_UNKNOWN_BUCKETS_ERROR.to_string();
+            event.retry_count = event.retry_count.max(SITE_REPLICATION_RETRY_FAILED_AFTER);
+            event.failed = true;
+            changed = true;
+        }
 
         // This now runs on every state read. Keep the first position for
         // each bound delivery without merging historical, unbound rows.
@@ -141,6 +172,12 @@ pub fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicationRetr
         // A delayed failure from an older edit may have the newest timestamp.
         // Its diagnostics must not lower the generation required to settle.
         let edit_generation = existing.edit_generation.max(event.edit_generation);
+        let owes_all_buckets = existing.owes_all_buckets || event.owes_all_buckets;
+        let mut owed_buckets = std::mem::take(&mut event.owed_buckets);
+        owed_buckets.append(&mut existing.owed_buckets);
+        if owes_all_buckets {
+            owed_buckets.clear();
+        }
         if event_is_newer {
             let retry_count = existing.retry_count.max(event.retry_count);
             *existing = event;
@@ -150,6 +187,8 @@ pub fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicationRetr
         }
         existing.deletions_recorded = deletions_recorded;
         existing.edit_generation = edit_generation;
+        existing.owed_buckets = owed_buckets;
+        existing.owes_all_buckets = owes_all_buckets;
         existing.failed = existing.retry_count >= SITE_REPLICATION_RETRY_FAILED_AFTER;
     }
     *queue = normalized;
@@ -341,6 +380,58 @@ pub fn upsert_site_replication_retry_event(
     push_site_replication_retry_event(queue, peer, path, detail, peer_unreachable, generation)
 }
 
+/// Replace the replayable bucket operations of every peer that has more than one by a single entry
+/// that owes the peer their buckets. Nothing else creates a missed bucket on a peer later, so these
+/// entries must not be dropped to make room.
+fn collapse_bucket_op_retry_events(queue: &mut Vec<SiteReplicationRetryEvent>) {
+    let is_bucket_op = |event: &SiteReplicationRetryEvent| {
+        matches!(
+            classify_site_replication_retry_event(event),
+            Some(RetryDrainAction::BucketOpReplay { .. })
+        )
+    };
+    let mut owed: BTreeMap<String, Vec<SiteReplicationRetryEvent>> = BTreeMap::new();
+    for event in queue.iter().filter(|event| is_bucket_op(event)) {
+        owed.entry(event.peer_deployment_id.clone()).or_default().push(event.clone());
+    }
+    owed.retain(|_, events| events.len() > 1);
+    queue.retain(|event| !(is_bucket_op(event) && owed.contains_key(&event.peer_deployment_id)));
+    for (peer_deployment_id, events) in owed {
+        let owed_buckets: BTreeSet<String> = events.iter().filter_map(|event| retry_bucket_name(&event.path)).collect();
+        let Some(newest) = events.into_iter().max_by_key(|event| event.updated_at) else {
+            continue;
+        };
+        if let Some(existing) = queue.iter_mut().find(|event| {
+            event.peer_deployment_id == peer_deployment_id && event.path == SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH
+        }) {
+            owe_buckets(existing, Some(owed_buckets));
+            // A replay that is under way has not sent these. It must not settle the entry.
+            existing.id = Uuid::new_v4().to_string();
+            existing.updated_at = existing.updated_at.max(newest.updated_at);
+            continue;
+        }
+        queue.push(SiteReplicationRetryEvent {
+            id: Uuid::new_v4().to_string(),
+            path: SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH.to_string(),
+            edit_generation: None,
+            owed_buckets,
+            ..newest
+        });
+    }
+}
+
+/// `None` stands for all buckets.
+fn owe_buckets(event: &mut SiteReplicationRetryEvent, buckets: Option<BTreeSet<String>>) {
+    match buckets {
+        Some(buckets) if !event.owes_all_buckets => event.owed_buckets.extend(buckets),
+        Some(_) => {}
+        None => {
+            event.owes_all_buckets = true;
+            event.owed_buckets.clear();
+        }
+    }
+}
+
 fn push_site_replication_retry_event(
     queue: &mut Vec<SiteReplicationRetryEvent>,
     peer: &PeerInfo,
@@ -349,6 +440,9 @@ fn push_site_replication_retry_event(
     peer_unreachable: bool,
     generation: Option<u64>,
 ) -> S3Result<Vec<SiteReplicationRetryEvent>> {
+    if queue.len() >= SITE_REPLICATION_RETRY_QUEUE_LIMIT {
+        collapse_bucket_op_retry_events(queue);
+    }
     let slots_needed = queue
         .len()
         .saturating_add(1)
@@ -388,6 +482,8 @@ fn push_site_replication_retry_event(
         // deletion is replayed, instead of escalating forever
         // (backlog#2367 A-3).
         deletions_recorded: true,
+        owed_buckets: BTreeSet::new(),
+        owes_all_buckets: false,
     });
     Ok(evicted)
 }
@@ -420,6 +516,15 @@ pub fn retry_error_indicates_peer_unreachable(error: &str) -> bool {
     ["(connect):", "(dns resolution):", "(tls handshake):", "(request):"]
         .iter()
         .any(|class| failure.starts_with(class))
+}
+
+/// Whether `error` is the peer's own answer to a request. Any other failure (no connection, a
+/// timeout, a broken response) says that the next request will not fare better.
+pub fn peer_answered_request(error: &str) -> bool {
+    error
+        .split_once("peer request to ")
+        .and_then(|(_, request)| request.split_once(" failed "))
+        .is_some_and(|(_, failure)| failure.starts_with("with "))
 }
 
 pub fn retry_stats_for_state(state: &SiteReplicationState) -> Option<SRRetryStats> {
@@ -478,6 +583,51 @@ pub fn enqueue_site_replication_retry_event_for_generation<'a>(
                 event = EVENT_ADMIN_SITE_REPLICATION_STATE,
                 peer = %peer.endpoint,
                 path,
+                error = ?err,
+                "failed to persist site replication retry event"
+            );
+        }
+    })
+}
+
+/// Owe `peer` the whole current state after an initial sync to it broke off: what was not sent
+/// yet has no entry of its own.
+pub fn enqueue_site_replication_full_snapshot<'a>(
+    host: &'static dyn SiteReplicationHost,
+    peer: &'a PeerInfo,
+    error: &'a S3Error,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        enqueue_site_replication_retry_event(host, peer, SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH, error).await;
+        let buckets: Option<BTreeSet<String>> = match host.list_buckets().await {
+            Ok(buckets) if buckets.is_empty() => return,
+            Ok(buckets) => Some(buckets.into_iter().map(|bucket| bucket.name).collect()),
+            Err(_) => None,
+        };
+        let owned_peer = peer.clone();
+        let error_text = error.to_string();
+        let result = update_site_replication_state(host, move |state| {
+            if !state.peers.contains_key(&owned_peer.deployment_id) {
+                return Ok(());
+            }
+            let path = SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH;
+            upsert_site_replication_retry_event(&mut state.retry_queue, &owned_peer, path, &error_text, None)?;
+            // A full queue is collapsed first, which can add a second entry with this path.
+            for event in &mut state.retry_queue {
+                if retry_event_matches(event, &owned_peer, path) {
+                    owe_buckets(event, buckets.clone());
+                }
+            }
+            Ok(())
+        })
+        .await;
+        if let Err(err) = result {
+            warn!(
+                component = LOG_COMPONENT_ADMIN,
+                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                peer = %peer.endpoint,
+                path = SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH,
                 error = ?err,
                 "failed to persist site replication retry event"
             );
@@ -791,10 +941,34 @@ pub fn iam_deletion_replays_for_peer(state: &SiteReplicationState, peer: &PeerIn
     records
 }
 
-pub fn clear_iam_deletion_replays_for_peer(state: &mut SiteReplicationState, peer: &PeerInfo) {
-    state
-        .iam_deletion_replays
-        .retain(|record| !iam_deletion_replay_matches(record, peer));
+/// Settle the entry behind `path` after a repair delivered its tasks. A repair sends the current
+/// state and therefore no recorded IAM deletion: while one is owed, the entry stays and is handed
+/// to the drain, which replays it. Everything else the repair has covered.
+///
+/// `left_out` tells that the repair could not read some buckets. What is owed for them is not covered.
+pub fn settle_repaired_site_replication_retry_events(
+    state: &mut SiteReplicationState,
+    peer: &PeerInfo,
+    path: &str,
+    left_out: bool,
+) {
+    if left_out && collapsed_retry_queue_path(path) == Some(SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH) {
+        return;
+    }
+    if collapsed_retry_queue_path(path) == Some(SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH)
+        && !iam_deletion_replays_for_peer(state, peer).is_empty()
+        && let Some(event) = state
+            .retry_queue
+            .iter_mut()
+            .find(|event| retry_event_matches(event, peer, SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH))
+    {
+        event.failed = false;
+        event.retry_count = 1;
+        event.last_error = "repaired; recorded IAM deletions still have to be replayed".to_string();
+        event.deletions_recorded = true;
+        return;
+    }
+    dequeue_site_replication_retry_events_including_escalated(&mut state.retry_queue, peer, path);
 }
 
 pub fn record_failed_site_replication_iam_delivery<'a>(
@@ -1021,6 +1195,24 @@ pub fn lightweight_retry_peer_rotation(peer_count: usize, round: i64) -> usize {
     (round.rem_euclid(peer_count as i64) as usize * window) % peer_count
 }
 
+/// The order in which one peer's entries are replayed: a bucket has to exist on the peer before a
+/// snapshot can deliver the metadata of all.
+pub(crate) fn retry_replay_order(event: &SiteReplicationRetryEvent) -> u8 {
+    match classify_site_replication_retry_event(event) {
+        Some(RetryDrainAction::PeerEdit) => 0,
+        Some(RetryDrainAction::IamSnapshot) => 1,
+        Some(RetryDrainAction::BucketOpReplay { operation, .. })
+            if operation == SITE_REPLICATION_BUCKET_OP_MAKE_WITH_VERSIONING =>
+        {
+            3
+        }
+        Some(RetryDrainAction::BucketsSnapshot { .. }) => 4,
+        Some(RetryDrainAction::BucketOpReplay { .. }) => 5,
+        Some(RetryDrainAction::BucketMetadataSnapshot) => 6,
+        None => u8::MAX,
+    }
+}
+
 /// A replay shape the retry machinery can derive from persisted state. The
 /// lightweight 30-second scheduler admits only bounded bucket-op chains;
 /// snapshot and topology-wide work remains operator territory.
@@ -1033,6 +1225,8 @@ pub enum RetryDrainAction {
     /// Same collapse for bucket-meta deliveries: replay the bucket metadata
     /// snapshot from the bootstrap plan.
     BucketMetadataSnapshot,
+    /// Replay these buckets with their metadata and replication setup. `None` stands for all.
+    BucketsSnapshot { buckets: Option<BTreeSet<String>> },
     /// A self-contained bucket op the bootstrap plan can re-derive for its
     /// bucket (`make-with-versioning` / `configure-replication`).
     BucketOpReplay { operation: String, bucket: String },
@@ -1048,6 +1242,11 @@ pub fn is_lightweight_retry_drain_action(action: &RetryDrainAction) -> bool {
 pub enum RetrySnapshot {
     Iam(Vec<SRIAMItem>),
     BucketMetadata(Vec<SRBucketMeta>),
+    Buckets {
+        make_ops: Vec<String>,
+        metadata: Vec<SRBucketMeta>,
+        configure_ops: Vec<String>,
+    },
 }
 
 impl RetrySnapshot {
@@ -1055,6 +1254,18 @@ impl RetrySnapshot {
         match action {
             RetryDrainAction::IamSnapshot => Some(Self::Iam(plan.iam_items.clone())),
             RetryDrainAction::BucketMetadataSnapshot => Some(Self::BucketMetadata(plan.bucket_items.clone())),
+            RetryDrainAction::BucketsSnapshot { buckets } => {
+                let owed = |bucket: &str| buckets.as_ref().is_none_or(|buckets| buckets.contains(bucket));
+                let owed_ops = |paths: &[String]| -> Vec<String> {
+                    let owed_op = |path: &&String| retry_bucket_name(path).is_some_and(|bucket| owed(&bucket));
+                    paths.iter().filter(owed_op).cloned().collect()
+                };
+                Some(Self::Buckets {
+                    make_ops: owed_ops(&plan.bucket_make_ops),
+                    metadata: plan.bucket_items.iter().filter(|item| owed(&item.bucket)).cloned().collect(),
+                    configure_ops: owed_ops(&plan.bucket_configure_ops),
+                })
+            }
             _ => None,
         }
     }
@@ -1063,6 +1274,15 @@ impl RetrySnapshot {
         let mut payloads = match self {
             Self::Iam(items) => items.iter().map(canonical_json_vec).collect::<Result<Vec<_>, _>>(),
             Self::BucketMetadata(items) => items.iter().map(canonical_json_vec).collect::<Result<Vec<_>, _>>(),
+            Self::Buckets {
+                make_ops,
+                metadata,
+                configure_ops,
+            } => metadata
+                .iter()
+                .map(canonical_json_vec)
+                .chain(make_ops.iter().chain(configure_ops).map(|path| Ok(path.as_bytes().to_vec())))
+                .collect::<Result<Vec<_>, _>>(),
         }
         .map_err(|err| S3Error::with_message(S3ErrorCode::InternalError, format!("serialize retry snapshot failed: {err}")))?;
         payloads.sort_unstable();
@@ -1098,6 +1318,8 @@ impl RetrySnapshot {
         }
     }
 
+    /// Send every item, also past one that the peer rejects: a bucket the peer does not have must
+    /// not keep the changes of all other buckets from it. Reports the first rejection at the end.
     pub fn send<'a>(
         &'a self,
         host: &'static dyn SiteReplicationHost,
@@ -1107,41 +1329,32 @@ impl RetrySnapshot {
         secret_key: &'a str,
     ) -> BoxFuture<'a, S3Result<bool>> {
         Box::pin(async move {
-            match self {
-                Self::Iam(items) => {
-                    for item in items {
-                        if !send_retry_task_if_peer_current(
-                            host,
-                            peer,
-                            &SiteReplicationRepairTask::Iam(item),
-                            transport,
-                            access_key,
-                            secret_key,
-                        )
-                        .await?
-                        {
-                            return Ok(false);
-                        }
+            let tasks: Vec<_> = match self {
+                Self::Iam(items) => items.iter().map(SiteReplicationRepairTask::Iam).collect(),
+                Self::BucketMetadata(items) => items.iter().map(SiteReplicationRepairTask::BucketMetadata).collect(),
+                Self::Buckets {
+                    make_ops,
+                    metadata,
+                    configure_ops,
+                } => make_ops
+                    .iter()
+                    .map(|path| SiteReplicationRepairTask::BucketMake(path))
+                    .chain(metadata.iter().map(SiteReplicationRepairTask::BucketMetadata))
+                    .chain(configure_ops.iter().map(|path| SiteReplicationRepairTask::Replication(path)))
+                    .collect(),
+            };
+            let mut rejection = None;
+            for task in &tasks {
+                match send_retry_task_if_peer_current(host, peer, task, transport, access_key, secret_key).await {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(false),
+                    Err(err) if peer_answered_request(&err.to_string()) => {
+                        rejection.get_or_insert(err);
                     }
-                }
-                Self::BucketMetadata(items) => {
-                    for item in items {
-                        if !send_retry_task_if_peer_current(
-                            host,
-                            peer,
-                            &SiteReplicationRepairTask::BucketMetadata(item),
-                            transport,
-                            access_key,
-                            secret_key,
-                        )
-                        .await?
-                        {
-                            return Ok(false);
-                        }
-                    }
+                    Err(err) => return Err(err),
                 }
             }
-            Ok(true)
+            rejection.map_or(Ok(true), Err)
         })
     }
 }
@@ -1333,13 +1546,23 @@ pub fn bucket_metadata_snapshot_tombstone(item: &SRBucketMeta, observed_at: Offs
 pub const SITE_REPLICATION_RETRY_SNAPSHOT_STABILITY_ATTEMPTS: usize = 3;
 
 pub fn classify_site_replication_retry_event(event: &SiteReplicationRetryEvent) -> Option<RetryDrainAction> {
-    let snapshot_action = match event.path.as_str() {
-        SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH => Some(RetryDrainAction::IamSnapshot),
-        SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH => Some(RetryDrainAction::BucketMetadataSnapshot),
-        _ => None,
-    };
-    if snapshot_action.is_some() && event.last_error != SITE_REPLICATION_RETRY_SNAPSHOT_REPLAYED_MARKER {
-        return snapshot_action;
+    if event.path == SITE_REPLICATION_RETRY_BUCKET_METADATA_SNAPSHOT_PATH {
+        // The snapshot carries removed configs too, so a replay owes nothing. That includes an
+        // entry that an older version left behind with the marker: replay it once more.
+        return Some(RetryDrainAction::BucketMetadataSnapshot);
+    }
+    if event.path == SITE_REPLICATION_RETRY_BUCKETS_SNAPSHOT_PATH {
+        if event.owes_all_buckets {
+            return Some(RetryDrainAction::BucketsSnapshot { buckets: None });
+        }
+        return (!event.owed_buckets.is_empty()).then(|| RetryDrainAction::BucketsSnapshot {
+            buckets: Some(event.owed_buckets.clone()),
+        });
+    }
+    if event.path == SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH
+        && event.last_error != SITE_REPLICATION_RETRY_SNAPSHOT_REPLAYED_MARKER
+    {
+        return Some(RetryDrainAction::IamSnapshot);
     }
     if event.path.starts_with("internal:") {
         // Marker records store payloads in `last_error` (legacy
@@ -1438,15 +1661,19 @@ pub fn retry_drain_request_count(action: &RetryDrainAction, plan: Option<&SiteRe
         RetryDrainAction::BucketOpReplay { operation, bucket } => plan
             .and_then(|plan| bucket_op_retry_replay_tasks(plan, operation, bucket).ok())
             .map_or(0, |tasks| tasks.len()),
-        RetryDrainAction::IamSnapshot | RetryDrainAction::BucketMetadataSnapshot | RetryDrainAction::PeerEdit => usize::MAX,
+        RetryDrainAction::IamSnapshot
+        | RetryDrainAction::BucketMetadataSnapshot
+        | RetryDrainAction::BucketsSnapshot { .. }
+        | RetryDrainAction::PeerEdit => usize::MAX,
     }
 }
 
-/// A collapsed retry event after a stable snapshot resend is escalated with
-/// this marker instead of being cleared: the snapshot contains no task for a
-/// failed deletion, so remote absence remains operator-visible. Collapsed
-/// failures use an internal queue path so ordinary successes and older nodes
-/// cannot settle an unrelated entity's liability.
+/// A collapsed IAM event whose deletions were not all recorded is escalated
+/// with this marker after a stable snapshot resend instead of being cleared:
+/// the snapshot contains no task for a failed deletion, so remote absence
+/// remains operator-visible. Collapsed failures use an internal queue path so
+/// ordinary successes and older nodes cannot settle an unrelated entity's
+/// liability.
 pub const SITE_REPLICATION_RETRY_SNAPSHOT_REPLAYED_MARKER: &str = "snapshot replayed; a failed deletion cannot be replayed from a snapshot — run site replication repair or re-deliver to settle";
 
 /// Escalate a collapsed retry event after its snapshot resend succeeded,
@@ -1499,36 +1726,6 @@ pub fn escalate_site_replication_retry_events_up_to(
     event.last_error = SITE_REPLICATION_RETRY_SNAPSHOT_REPLAYED_MARKER.to_string();
     event.updated_at = Some(OffsetDateTime::now_utc());
     1
-}
-
-pub fn escalate_site_replication_retry_event_up_to<'a>(
-    host: &'static dyn SiteReplicationHost,
-    peer: &'a PeerInfo,
-    path: &'a str,
-    snapshot_updated_at: Option<OffsetDateTime>,
-) -> BoxFuture<'a, ()> {
-    Box::pin(async move {
-        let peer_owned = peer.clone();
-        let path_owned = path.to_string();
-        let result = update_site_replication_state(host, move |state| {
-            escalate_site_replication_retry_events_up_to(&mut state.retry_queue, &peer_owned, &path_owned, snapshot_updated_at);
-            Ok(())
-        })
-        .await;
-
-        if let Err(err) = result {
-            warn!(
-                component = LOG_COMPONENT_ADMIN,
-                subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
-                event = EVENT_ADMIN_SITE_REPLICATION_STATE,
-                peer = %peer.endpoint,
-                deployment_id = %peer.deployment_id,
-                path,
-                error = ?err,
-                "failed to escalate site replication retry event"
-            );
-        }
-    })
 }
 
 /// Whether the drain may attempt this event now.
@@ -1632,6 +1829,8 @@ pub fn deferred_site_replication_retry_events(
         .filter(|event| classify_site_replication_retry_event(event).is_some())
         .filter(|event| retry_peer_is_registered(state, event))
         .filter(|event| !site_replication_retry_backoff_elapsed(event, now))
+        // The cause is on this site, so an answer of the peer says nothing about it.
+        .filter(|event| !event.last_error.contains(SITE_REPLICATION_RETRY_UNREADABLE_BUCKET_ERROR))
         .filter(|event| {
             event.updated_at.is_none_or(|updated_at| {
                 event.peer_unreachable
@@ -2110,6 +2309,9 @@ pub fn drain_site_replication_retry_queue_locked(
                 .or_default()
                 .push(event);
         }
+        for peer_events in events_by_peer.values_mut() {
+            peer_events.sort_by_key(retry_replay_order);
+        }
 
         let runtime = Arc::new(runtime);
         let plan = plan.map(Arc::new);
@@ -2238,7 +2440,9 @@ pub fn drain_one_site_replication_retry_event<'a>(
         let access_key = &runtime.state.service_account_access_key;
         let secret_key = &runtime.service_account_secret_key;
         match action.clone() {
-            RetryDrainAction::IamSnapshot | RetryDrainAction::BucketMetadataSnapshot => {
+            RetryDrainAction::IamSnapshot
+            | RetryDrainAction::BucketMetadataSnapshot
+            | RetryDrainAction::BucketsSnapshot { .. } => {
                 let Some(plan) = plan else {
                     return Ok(false);
                 };
@@ -2248,6 +2452,7 @@ pub fn drain_one_site_replication_retry_event<'a>(
                 // current local state (backlog#2071).
                 let is_iam = matches!(action, RetryDrainAction::IamSnapshot);
                 let mut replayed_record_ids = Vec::new();
+                let mut refused_deletions = Vec::new();
                 if is_iam {
                     for record in iam_deletion_replays_for_peer(&runtime.state, peer) {
                         let Ok(item) = serde_json::from_value::<SRIAMItem>(record.item.clone()) else {
@@ -2264,14 +2469,16 @@ pub fn drain_one_site_replication_retry_event<'a>(
                         )
                         .await
                         {
-                            Ok(true) => {}
+                            Ok(true) => replayed_record_ids.push(record.id),
                             Ok(false) => return Ok(false),
+                            // The peer may still refer to the entity, as with a policy that was
+                            // replaced before it was deleted. The snapshot moves the reference.
+                            Err(err) if peer_answered_request(&err.to_string()) => refused_deletions.push((record.id, item)),
                             Err(err) => {
                                 enqueue_site_replication_retry_event(host, peer, &event.path, &err).await;
                                 return Err(err);
                             }
                         }
-                        replayed_record_ids.push(record.id.clone());
                     }
                 }
                 let mut current_snapshot = RetrySnapshot::from_plan(&action, plan).expect("snapshot action has a snapshot");
@@ -2286,16 +2493,45 @@ pub fn drain_one_site_replication_retry_event<'a>(
                             return Err(err);
                         }
                     }
+                    if !refused_deletions.is_empty() {
+                        for (record_id, item) in std::mem::take(&mut refused_deletions) {
+                            let task = SiteReplicationRepairTask::Iam(&item);
+                            match send_retry_task_if_peer_current(host, peer, &task, transport, access_key, secret_key).await {
+                                Ok(true) => replayed_record_ids.push(record_id),
+                                Ok(false) => return Ok(false),
+                                Err(err) => {
+                                    enqueue_site_replication_retry_event(host, peer, &event.path, &err).await;
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        // A snapshot has to follow the last deletion, see above.
+                        continue;
+                    }
                     let fresh_info = build_sr_info(host, &runtime.state, &runtime.local_peer).await?;
                     let fresh_plan = build_site_replication_bootstrap_plan(host, &fresh_info).await?;
+                    let unread = fresh_plan.unreadable_buckets.iter().find(|bucket| match &action {
+                        RetryDrainAction::IamSnapshot => false,
+                        RetryDrainAction::BucketsSnapshot { buckets: Some(owed) } => owed.contains(*bucket),
+                        _ => true,
+                    });
+                    if let Some(bucket) = unread {
+                        // What could not be read was not sent either, and must not look removed. Counting
+                        // the attempt keeps every pass from sending all other buckets again.
+                        let err = S3Error::with_message(
+                            S3ErrorCode::InternalError,
+                            format!("{SITE_REPLICATION_RETRY_UNREADABLE_BUCKET_ERROR}: {bucket}"),
+                        );
+                        enqueue_site_replication_retry_event(host, peer, &event.path, &err).await;
+                        return Err(err);
+                    }
                     let fresh_snapshot = RetrySnapshot::from_plan(&action, &fresh_plan).expect("snapshot action has a snapshot");
                     if fresh_snapshot.fingerprint()? == current_fingerprint {
                         if is_iam {
                             settle_replayed_site_replication_iam_retry_event(host, peer, event, replayed_record_ids).await;
-                        } else {
-                            escalate_site_replication_retry_event_up_to(host, peer, &event.path, event.updated_at).await;
+                            return Ok(true);
                         }
-                        return Ok(true);
+                        return Ok(dequeue_observed_site_replication_retry_event(host, peer, event).await);
                     }
                     replay = RetrySnapshot::replay_after_change(&current_snapshot, &fresh_snapshot, OffsetDateTime::now_utc());
                     current_snapshot = fresh_snapshot;
@@ -2306,6 +2542,9 @@ pub fn drain_one_site_replication_retry_event<'a>(
                 let Some(plan) = plan else {
                     return Ok(false);
                 };
+                if plan.unreadable_buckets.contains(&bucket) {
+                    return Ok(false);
+                }
                 // Replay from the CURRENT plan, never the recorded path: the
                 // recorded query can carry an expired one-shot bootstrap token or
                 // a stale createdAt.

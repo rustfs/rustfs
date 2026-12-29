@@ -9504,6 +9504,7 @@ fn site_replication_info_reports_failing_peer_deliveries() {
             edit_generation: None,
             peer_unreachable: false,
             deletions_recorded: false,
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -9854,6 +9855,7 @@ async fn durable_iam_state_test_missed_pending_clear_must_not_rewrite_the_state_
             edit_generation: None,
             peer_unreachable: false,
             deletions_recorded: false,
+            ..Default::default()
         }],
         ..Default::default()
     };
