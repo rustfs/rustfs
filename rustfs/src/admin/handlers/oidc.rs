@@ -454,6 +454,57 @@ impl Operation for ValidateOidcConfigHandler {
     }
 }
 
+fn is_public_oidc_url(value: &str) -> bool {
+    !value.chars().any(char::is_control)
+        && !value.contains(['@', '?', '#'])
+        && crate::admin::handlers::plugins_instances::reads_v5::public_value(value)
+}
+
+fn redact_oidc_runtime_view(mut view: OidcConfigView) -> OidcConfigView {
+    if !view.config_url.is_empty() && !is_public_oidc_url(&view.config_url) {
+        view.config_url = String::new();
+    }
+    view.issuer = view.issuer.filter(|value| is_public_oidc_url(value));
+    view.redirect_uri = view.redirect_uri.filter(|value| is_public_oidc_url(value));
+    view
+}
+
+pub struct GetOidcRuntimeV5Handler {}
+
+#[async_trait::async_trait]
+impl Operation for GetOidcRuntimeV5Handler {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.method() != Method::GET {
+            return Err(s3_error!(MethodNotAllowed));
+        }
+        if !req.body_is_known_empty() || req.uri().query().is_some() {
+            return Err(s3_error!(InvalidArgument));
+        }
+        if req.credentials().is_none() {
+            return Err(s3_error!(AccessDenied));
+        }
+        let app = crate::admin::handlers::cluster_v5::authorize(&req, AdminAction::ServerInfoAdminAction).await?;
+        let config = oidc_config::list_config_for_context(&app)
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable))?;
+        let providers = config
+            .snapshot
+            .into_providers()
+            .into_iter()
+            .map(OidcConfigView::from)
+            .map(redact_oidc_runtime_view)
+            .collect();
+
+        owned_json_response(
+            StatusCode::OK,
+            &OidcConfigListResponse {
+                providers,
+                restart_required: config.restart_required,
+            },
+        )
+    }
+}
+
 /// Handler: GET /rustfs/admin/v3/oidc/authorize/:provider_id
 /// Generates PKCE challenge, stores state, and returns 302 redirect to IdP.
 pub struct OidcAuthorizeHandler {}
@@ -2671,5 +2722,192 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn oidc_runtime_v5_rejects_query_body_and_non_get_and_redacts_non_public_urls() {
+        use crate::admin::operation::test_support::TestRequest;
+
+        let bad_method = TestRequest::new(Method::POST, "/rustfs/admin/v5/oidcRuntime")
+            .credentials("root", "secret", None)
+            .build();
+        assert_eq!(
+            GetOidcRuntimeV5Handler {}
+                .call(bad_method, Params::new())
+                .await
+                .expect_err("non-GET must fail")
+                .code(),
+            &S3ErrorCode::MethodNotAllowed
+        );
+
+        for req in [
+            TestRequest::new(Method::GET, "/rustfs/admin/v5/oidcRuntime?provider=work")
+                .credentials("root", "secret", None)
+                .build(),
+            TestRequest::new(Method::GET, "/rustfs/admin/v5/oidcRuntime")
+                .credentials("root", "secret", None)
+                .body(b"{}".to_vec())
+                .build(),
+        ] {
+            assert_eq!(
+                GetOidcRuntimeV5Handler {}
+                    .call(req, Params::new())
+                    .await
+                    .expect_err("query or body must fail")
+                    .code(),
+                &S3ErrorCode::InvalidArgument
+            );
+        }
+
+        let unsigned = TestRequest::new(Method::GET, "/rustfs/admin/v5/oidcRuntime").build();
+        assert_eq!(
+            GetOidcRuntimeV5Handler {}
+                .call(unsigned, Params::new())
+                .await
+                .expect_err("unsigned must fail")
+                .code(),
+            &S3ErrorCode::AccessDenied
+        );
+
+        let clean = OidcConfigView {
+            provider_id: "clean".into(),
+            source: rustfs_iam::oidc::OidcProviderConfigSource::Persisted,
+            editable: true,
+            enabled: true,
+            display_name: "Clean".into(),
+            config_url: "https://idp.example.com/.well-known/openid-configuration".into(),
+            issuer: Some("https://idp.example.com".into()),
+            client_id: "client".into(),
+            client_secret_configured: true,
+            scopes: vec!["openid".into()],
+            other_audiences: vec![],
+            redirect_uri: Some("https://console.example.com/callback".into()),
+            redirect_uri_dynamic: false,
+            claim_name: "policy".into(),
+            claim_prefix: String::new(),
+            role_policy: String::new(),
+            groups_claim: String::new(),
+            allowed_groups: vec![],
+            allowed_groups_claim: String::new(),
+            roles_claim: String::new(),
+            email_claim: String::new(),
+            username_claim: String::new(),
+            hide_from_ui: false,
+        };
+        let preserved = redact_oidc_runtime_view(clean);
+        assert_eq!(preserved.config_url, "https://idp.example.com/.well-known/openid-configuration");
+        assert_eq!(preserved.issuer.as_deref(), Some("https://idp.example.com"));
+        assert_eq!(preserved.redirect_uri.as_deref(), Some("https://console.example.com/callback"));
+
+        let mut leaky = preserved;
+        leaky.config_url = "https://user:pass@idp.example.com/.well-known/openid-configuration?token=secret".into();
+        leaky.issuer = Some("https://idp.example.com?api_key=leak".into());
+        leaky.redirect_uri = Some("https://console.example.com/callback#frag".into());
+        let redacted = redact_oidc_runtime_view(leaky);
+        assert_eq!(redacted.config_url, "");
+        assert_eq!(redacted.issuer, None);
+        assert_eq!(redacted.redirect_uri, None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn oidc_runtime_v5_uses_request_envelope_context_and_redacts_persisted_urls() {
+        use crate::admin::operation::test_support::TestRequest;
+        use crate::admin::runtime_sources::{AppContext, ServerContextSlot};
+        use crate::admin::storage_api::config::save_admin_server_config;
+        use crate::app::gating_test_env::run_large_stack_test;
+        use rustfs_config::oidc::{IDENTITY_OPENID_SUB_SYS, OIDC_CLIENT_ID, OIDC_CONFIG_URL, OIDC_REDIRECT_URI};
+        use rustfs_config::server_config::{Config as ServerConfig, KV, KVS};
+        use rustfs_iam::store::{
+            Store as _,
+            object::{IAM_CONFIG_PREFIX, ObjectStore},
+        };
+
+        run_large_stack_test("oidc-runtime-v5-envelope", || async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let env = rustfs_test_utils::TestECStoreEnv::builder()
+                .base_dir(dir.path())
+                .init_bucket_metadata(false)
+                .build()
+                .await;
+            ObjectStore::new(std::sync::Arc::clone(&env.ecstore))
+                .save_iam_config(serde_json::json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+                .await
+                .expect("seed IAM format");
+            let iam = rustfs_iam::build_iam_sys(std::sync::Arc::clone(&env.ecstore))
+                .await
+                .expect("build IAM");
+            let root = rustfs_credentials::Credentials {
+                access_key: "oidc-v5-root".to_owned(),
+                secret_key: "oidcV5RootSecret123".to_owned(),
+                ..Default::default()
+            };
+            let app = std::sync::Arc::new(AppContext::with_default_interfaces(
+                std::sync::Arc::clone(&env.ecstore),
+                iam,
+                std::sync::Arc::new(rustfs_kms::KmsServiceManager::new()),
+            ));
+            assert!(app.publish_action_credentials(root.clone()));
+
+            let mut config = ServerConfig::new();
+            let kvs = KVS(vec![
+                KV {
+                    key: OIDC_CONFIG_URL.into(),
+                    value: "https://user:pass@idp.example.com/.well-known/openid-configuration?token=secret".into(),
+                    hidden_if_empty: false,
+                },
+                KV {
+                    key: OIDC_CLIENT_ID.into(),
+                    value: "corp-client".into(),
+                    hidden_if_empty: false,
+                },
+                KV {
+                    key: OIDC_REDIRECT_URI.into(),
+                    value: "https://console.example.com/callback?ticket=secret".into(),
+                    hidden_if_empty: false,
+                },
+                KV {
+                    key: "issuer".into(),
+                    value: "https://idp.example.com#fragment".into(),
+                    hidden_if_empty: false,
+                },
+            ]);
+            config
+                .0
+                .entry(IDENTITY_OPENID_SUB_SYS.into())
+                .or_default()
+                .insert("corp".into(), kvs);
+            save_admin_server_config(std::sync::Arc::clone(&env.ecstore), &config)
+                .await
+                .expect("save server config");
+
+            // Install only into the request's ServerContextSlot — NOT into current_app_context().
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(app));
+            let req = TestRequest::new(Method::GET, "/rustfs/admin/v5/oidcRuntime")
+                .credentials(&root.access_key, &root.secret_key, None)
+                .extension(slot)
+                .build();
+            let response = GetOidcRuntimeV5Handler {}
+                .call(req, Params::new())
+                .await
+                .expect("envelope-isolated oidcRuntime read");
+            let (status, _, mut body) = response.into_parts();
+            assert_eq!(status, StatusCode::OK);
+            let payload: serde_json::Value =
+                serde_json::from_slice(&body.store_all_limited(16 * 1024).await.unwrap()).expect("json response");
+            let providers = payload["providers"].as_array().expect("providers array");
+            let corp = providers
+                .iter()
+                .find(|entry| entry["provider_id"] == "corp")
+                .expect("corp provider present");
+            assert_eq!(corp["config_url"], "");
+            assert!(corp["issuer"].is_null());
+            assert!(corp["redirect_uri"].is_null());
+            let rendered = payload.to_string();
+            for forbidden in ["user:pass", "token=secret", "ticket=secret", "#fragment"] {
+                assert!(!rendered.contains(forbidden), "leaked {forbidden}: {rendered}");
+            }
+        });
     }
 }

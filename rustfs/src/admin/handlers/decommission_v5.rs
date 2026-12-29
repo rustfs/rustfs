@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) struct CreateDecommissionV5Handler;
 pub(super) struct CancelDecommissionV5Handler;
@@ -86,6 +87,33 @@ fn native_error(error: StorageError) -> S3Error {
         | StorageError::DecommissionCapacityBlocked { .. } => s3_error!(OperationAborted),
         _ => unavailable(),
     }
+}
+
+fn map_decommission_error(error: StorageError, window_conflict: bool) -> S3Error {
+    if window_conflict && matches!(error, StorageError::PreconditionFailed) {
+        return s3_error!(OperationAborted);
+    }
+    native_error(error)
+}
+
+fn decommission_window(
+    store: Arc<ECStore>,
+    starting: bool,
+) -> (
+    Arc<AtomicBool>,
+    futures::future::BoxFuture<'static, Result<rustfs_lock::NamespaceLockGuard, StorageError>>,
+) {
+    let conflict = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&conflict);
+    let inner = lock_maintenance_for_decommission(store, starting);
+    let window = Box::pin(async move {
+        let result = inner.await;
+        if matches!(result, Err(StorageError::PreconditionFailed)) {
+            flag.store(true, Ordering::SeqCst);
+        }
+        result
+    });
+    (conflict, window)
 }
 
 async fn authorize(req: &AdminRequest) -> S3Result<(Arc<AppContext>, [u8; 32])> {
@@ -255,7 +283,7 @@ impl Change {
             Admission::Replay(value) => return Ok(value),
             Admission::Fresh(permit) => permit,
         };
-        let window = lock_maintenance_for_decommission(store.clone(), starting);
+        let (window_conflict, window) = decommission_window(store.clone(), starting);
         let pool = &snapshot.names[index];
         let deployment = store.id;
         let cancel = matches!(self, Self::Cancel { .. });
@@ -264,7 +292,7 @@ impl Change {
                 let row = store
                     .start_exclusive_decommission_in_window(sources, Some((window, coordinator)))
                     .await
-                    .map_err(native_error)?;
+                    .map_err(|error| map_decommission_error(error, window_conflict.load(Ordering::SeqCst)))?;
                 decommission_value(deployment, pool, &row)?
             }
             Self::Cancel { name, etag } | Self::Clear { name, etag } => {
@@ -279,13 +307,13 @@ impl Change {
                     let row = store
                         .decommission_cancel_if_in_window(index, matches, Some(window))
                         .await
-                        .map_err(native_error)?;
+                        .map_err(|error| map_decommission_error(error, window_conflict.load(Ordering::SeqCst)))?;
                     decommission_value(deployment, pool, &row)?
                 } else {
                     store
                         .clear_decommission_if_in_window(index, matches, Some(window))
                         .await
-                        .map_err(native_error)?;
+                        .map_err(|error| map_decommission_error(error, window_conflict.load(Ordering::SeqCst)))?;
                     json!({})
                 }
             }

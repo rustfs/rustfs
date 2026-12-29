@@ -758,7 +758,7 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     router.insert(
         Method::GET,
         "/rustfs/admin/v5/oidcRuntime",
-        AdminOperation(&super::oidc::GetOidcConfigHandler {}),
+        AdminOperation(&super::oidc::GetOidcRuntimeV5Handler {}),
     )?;
     router.insert(
         Method::GET,

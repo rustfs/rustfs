@@ -35,8 +35,9 @@ use std::sync::{Arc, Once};
 #[cfg(feature = "put-object-commit-barrier")]
 use ecstore_test_compat::fixture::ecstore_set_disk;
 use ecstore_test_compat::fixture::{
-    BucketOperations as _, BucketOptions, ECStore, Endpoint, EndpointServerPools, Endpoints, MakeBucketOptions, ObjectIO as _,
-    PoolEndpoints, PutObjReader, SelectObjectSnapshot, init_bucket_metadata_sys, init_local_disks,
+    BucketOperations as _, BucketOptions, ECStore, Endpoint, EndpointServerPools, Endpoints, InstanceContext, MakeBucketOptions,
+    ObjectIO as _, PoolEndpoints, PutObjReader, SelectObjectSnapshot, SetupType, init_bucket_metadata_sys, init_local_disks,
+    init_local_disks_with_instance_ctx, refresh_lock_clients,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -155,6 +156,7 @@ pub struct TestECStoreEnvBuilder {
     prefix: String,
     base_dir: Option<PathBuf>,
     use_volume_pool_identity: bool,
+    distributed_locks: bool,
     init_bucket_metadata: bool,
     shutdown: CancellationToken,
 }
@@ -166,6 +168,7 @@ impl Default for TestECStoreEnvBuilder {
             prefix: "rustfs_test_utils".to_string(),
             base_dir: None,
             use_volume_pool_identity: false,
+            distributed_locks: false,
             init_bucket_metadata: true,
             shutdown: CancellationToken::new(),
         }
@@ -197,6 +200,15 @@ impl TestECStoreEnvBuilder {
     /// fixture can be reopened through the server's normal volume parser.
     pub fn use_volume_pool_identity(mut self) -> Self {
         self.use_volume_pool_identity = true;
+        self
+    }
+
+    /// Build the store on an isolated `InstanceContext` configured for
+    /// `SetupType::DistErasure` with a local distributed-lock client so
+    /// namespace locks yield `NamespaceLockGuard::Standard` (with real lock
+    /// fencing signals) without mutating the process bootstrap context.
+    pub fn distributed_locks(mut self) -> Self {
+        self.distributed_locks = true;
         self
     }
 
@@ -237,7 +249,19 @@ impl TestECStoreEnvBuilder {
 
         let mut endpoints = Vec::new();
         for (i, disk_path) in disk_paths.iter().enumerate() {
-            let mut endpoint = Endpoint::try_from(disk_path.to_str().expect("utf-8 disk path")).expect("parse disk endpoint");
+            let mut endpoint = if self.distributed_locks {
+                let normalized = disk_path.to_str().expect("utf-8 disk path").replace('\\', "/");
+                let url = if normalized.starts_with('/') {
+                    format!("http://127.0.0.1:19000{normalized}")
+                } else {
+                    format!("http://127.0.0.1:19000/{normalized}")
+                };
+                let mut ep = Endpoint::try_from(url.as_str()).expect("parse dist-lock disk endpoint");
+                ep.is_local = true;
+                ep
+            } else {
+                Endpoint::try_from(disk_path.to_str().expect("utf-8 disk path")).expect("parse disk endpoint")
+            };
             endpoint.set_pool_index(0);
             endpoint.set_set_index(0);
             endpoint.set_disk_index(i);
@@ -262,14 +286,19 @@ impl TestECStoreEnvBuilder {
         };
         let endpoint_pools = EndpointServerPools::from(vec![pool_endpoints]);
 
-        init_local_disks(endpoint_pools.clone()).await.expect("init local disks");
-
         // Port 0 keeps ECStore-backed integration binaries parallel-safe under
         // nextest: no fixed peer port is ever shared between test processes.
         let server_addr: std::net::SocketAddr = "127.0.0.1:0".parse().expect("parse test addr");
-        let ecstore = ECStore::new(server_addr, endpoint_pools.clone(), self.shutdown)
-            .await
-            .expect("build test ECStore");
+        let ecstore = if self.distributed_locks {
+            Box::pin(build_dist_lock_ecstore(server_addr, endpoint_pools.clone(), self.shutdown)).await
+        } else {
+            Box::pin(init_local_disks(endpoint_pools.clone()))
+                .await
+                .expect("init local disks");
+            Box::pin(ECStore::new(server_addr, endpoint_pools.clone(), self.shutdown))
+                .await
+                .expect("build test ECStore")
+        };
 
         // The production bootstrap only persists pool.bin from the elected
         // first cluster node.  Test stores intentionally have no cluster
@@ -302,4 +331,20 @@ impl TestECStoreEnvBuilder {
             endpoint_pools,
         }
     }
+}
+
+async fn build_dist_lock_ecstore(
+    server_addr: std::net::SocketAddr,
+    endpoint_pools: EndpointServerPools,
+    shutdown: CancellationToken,
+) -> Arc<ECStore> {
+    let instance_ctx = Arc::new(InstanceContext::new());
+    instance_ctx.update_erasure_type(SetupType::DistErasure).await;
+    Box::pin(init_local_disks_with_instance_ctx(&instance_ctx, endpoint_pools.clone()))
+        .await
+        .expect("init local disks for dist-lock fixture");
+    refresh_lock_clients(endpoint_pools.clone());
+    ECStore::new_with_instance_ctx(server_addr, endpoint_pools, shutdown, instance_ctx)
+        .await
+        .expect("build dist-lock test ECStore")
 }

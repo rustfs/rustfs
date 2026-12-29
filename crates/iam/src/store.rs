@@ -136,7 +136,7 @@ pub trait Store: Clone + Send + Sync + 'static {
     }
     /// Cascade a legacy regular user deletion under the shared owner fence.
     /// An unconfirmed deletion must not be retried against a new generation.
-    async fn delete_shared_user(&self, _name: &str, _observed: Option<&UserIdentity>) -> Result<()> {
+    async fn delete_shared_user(&self, _name: &str, _observed: Option<Option<&UserIdentity>>) -> Result<()> {
         Err(crate::error::Error::IAMActionNotAllowed)
     }
 

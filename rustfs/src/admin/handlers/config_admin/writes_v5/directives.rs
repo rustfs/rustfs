@@ -100,7 +100,14 @@ fn sensitive(key: &str, value: &str) -> bool {
 }
 
 fn render(mut config: ServerConfig, selector: Option<ConfigSelector>) -> S3Result<String> {
+    if selector
+        .as_ref()
+        .is_some_and(|filter| !request::editable_subsystem(&filter.sub_system))
+    {
+        return Err(invalid());
+    }
     let registered = defaults()?;
+    config.0.retain(|name, _| request::editable_subsystem(name));
     if let Some(filter) = selector {
         config.0.retain(|name, _| name == &filter.sub_system);
         let targets = config.0.get_mut(&filter.sub_system).ok_or_else(missing)?;
@@ -149,6 +156,9 @@ impl Update {
             return Err(invalid());
         }
         validate_config_directives(&directives).map_err(|_| invalid())?;
+        if directives.iter().any(|d| !request::editable_subsystem(&d.sub_system)) {
+            return Err(invalid());
+        }
         if self.mode != Mode::Replace {
             config_update_sub_system(&directives).map_err(|_| invalid())?;
         }
@@ -169,7 +179,9 @@ impl Update {
             return Err(etag_mismatch());
         }
         let mut next = if self.mode == Mode::Replace {
-            ServerConfig::new()
+            let mut preserved = before.clone();
+            preserved.0.retain(|name, _| !request::editable_subsystem(name));
+            preserved
         } else {
             before.clone()
         };
@@ -178,12 +190,33 @@ impl Update {
         } else {
             apply_set_directives(&mut next, directives).map_err(|_| invalid())?;
         }
-        verify_provider_change(before, &next)?;
+        verify_provider_change(before, &next, self.mode, directives)?;
         Ok(next)
     }
 }
 
-fn verify_provider_change(before: &ServerConfig, after: &ServerConfig) -> S3Result<()> {
+fn verify_provider_change(
+    before: &ServerConfig,
+    after: &ServerConfig,
+    mode: Mode,
+    directives: &[ConfigDirective],
+) -> S3Result<()> {
+    for directive in directives {
+        if directive.sub_system != IDENTITY_OPENID_SUB_SYS {
+            continue;
+        }
+        if mode == Mode::Delete && directive.entries.is_empty() {
+            continue;
+        }
+        if let Some(new) = after
+            .0
+            .get(IDENTITY_OPENID_SUB_SYS)
+            .and_then(|targets| targets.get(&directive.target))
+            && new.get(OIDC_CONFIG_URL).trim().is_empty()
+        {
+            return Err(invalid());
+        }
+    }
     let Some(providers) = before.0.get(IDENTITY_OPENID_SUB_SYS) else { return Ok(()) };
     for (target, old) in providers {
         let Some(new) = after.0.get(IDENTITY_OPENID_SUB_SYS).and_then(|targets| targets.get(target)) else {
@@ -216,6 +249,12 @@ impl Operation for GetConfigurationDirectivesHandler {
             .map(parse_config_selector)
             .transpose()
             .map_err(|_| invalid())?;
+        if filter
+            .as_ref()
+            .is_some_and(|filter| !request::editable_subsystem(&filter.sub_system))
+        {
+            return Err(invalid());
+        }
         let store = app.object_store();
         let snapshot = ServerConfigTransactionClient::new(store.clone(), Some(app.clone()))
             .load_snapshot()

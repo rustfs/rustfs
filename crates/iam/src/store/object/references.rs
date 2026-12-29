@@ -194,6 +194,18 @@ impl ObjectStore {
         .await?;
         let mut removed = 0;
         for (key, etag) in children {
+            let policy_path = get_mapped_policy_path(&key, kind, false);
+            let policy_etag = match read_config_preserve_empty_with_metadata_opts(
+                self.api(),
+                &policy_path,
+                &LoadMode::BootstrapNoLock.read_opts(),
+            )
+            .await
+            {
+                Ok((_, metadata)) => metadata.etag.filter(|tag| !tag.is_empty() && tag != "*"),
+                Err(IamStorageError::ConfigNotFound) => None,
+                Err(error) => return Err(error.into()),
+            };
             let mut opts = IamObjectOptions {
                 http_preconditions: Some(HTTPPreconditions {
                     if_match: Some(etag),
@@ -206,21 +218,50 @@ impl ObjectStore {
                 fence(&mut opts, site)?;
             }
             let path = get_user_identity_path(&key, kind);
-            match self.api().delete_object(Self::BUCKET_NAME, &path, opts).await {
-                Ok(_) => removed += 1,
-                Err(IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _)) => {}
+            let deleted_identity = match Box::pin(self.api().delete_object(Self::BUCKET_NAME, &path, opts)).await {
+                Ok(_) => {
+                    removed += 1;
+                    true
+                }
+                Err(IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _)) => false,
                 Err(error) => return Err(error.into()),
+            };
+            if deleted_identity && let Some(policy_etag) = policy_etag {
+                let mut policy_opts = IamObjectOptions {
+                    http_preconditions: Some(HTTPPreconditions {
+                        if_match: Some(policy_etag),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                owner.fence(&mut policy_opts)?;
+                if let Some(site) = site {
+                    fence(&mut policy_opts, site)?;
+                }
+                match Box::pin(self.api().delete_object(Self::BUCKET_NAME, &policy_path, policy_opts)).await {
+                    Ok(_)
+                    | Err(
+                        IamStorageError::PreconditionFailed
+                        | IamStorageError::FileNotFound
+                        | IamStorageError::ObjectNotFound(_, _),
+                    ) => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
         Ok(removed)
     }
 
-    pub(super) async fn delete_referenced_user(&self, name: &str, observed: Option<&UserIdentity>) -> Result<()> {
+    pub(super) async fn delete_referenced_user(&self, name: &str, observed: Option<Option<&UserIdentity>>) -> Result<()> {
         validate_iam_record_name(name)?;
         let revision = match self.user_record(name).await {
             Ok((current, Some(revision))) => {
-                if observed.is_some_and(|owner| owner.sts_generation != current.sts_generation) {
-                    return Err(Error::UserRevisionMismatch);
+                match observed {
+                    Some(None) => return Err(Error::UserRevisionMismatch),
+                    Some(Some(owner)) if owner.sts_generation != current.sts_generation => {
+                        return Err(Error::UserRevisionMismatch);
+                    }
+                    _ => {}
                 }
                 revision
             }
@@ -246,20 +287,25 @@ impl ObjectStore {
             edit.save_with_parents(&current, std::slice::from_ref(&owner.guard)).await?;
         }
         for kind in [UserType::Svc, UserType::Sts] {
-            self.remove_children(name, kind, &owner, None).await?;
+            Box::pin(self.remove_children(name, kind, &owner, None)).await?;
         }
-        let mut opts = IamObjectOptions {
-            delete_prefix: true,
-            delete_prefix_object: true,
-            ..Default::default()
-        };
-        owner.fence(&mut opts)?;
-        let path = get_mapped_policy_path(name, UserType::Reg, false);
-        match self.api().delete_object(Self::BUCKET_NAME, &path, opts).await {
-            Ok(_) | Err(IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _)) => {}
-            Err(error) => return Err(error.into()),
+        for path in [
+            get_mapped_policy_path(name, UserType::Reg, false),
+            get_mapped_policy_path(name, UserType::Sts, false),
+            crate::mfa::store::record_path(name),
+        ] {
+            let mut opts = IamObjectOptions {
+                delete_prefix: true,
+                delete_prefix_object: true,
+                ..Default::default()
+            };
+            owner.fence(&mut opts)?;
+            match Box::pin(self.api().delete_object(Self::BUCKET_NAME, &path, opts)).await {
+                Ok(_) | Err(IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _)) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
-        owner.delete(None).await
+        Box::pin(owner.delete(None)).await
     }
 
     pub(crate) async fn lock_policy_references(&self, policies: &[String]) -> Result<Vec<WriteCommitGuard>> {
@@ -283,7 +329,7 @@ impl ObjectStore {
     async fn lock_parent_reference(
         &self,
         name: &str,
-        observed: Option<&UserIdentity>,
+        observed: Option<Option<&UserIdentity>>,
         required: bool,
     ) -> Result<(WriteCommitGuard, Option<UserIdentity>)> {
         let edit = self.lock_user(name).await?;
@@ -291,16 +337,20 @@ impl ObjectStore {
             Ok((current, _)) => {
                 // A stale cache must not grant a replacement user the old
                 // identity's children, memberships, or direct policy set.
-                if observed.is_some_and(|user| {
-                    user.sts_generation != current.sts_generation
-                        || !user.credentials.parent_user.is_empty()
-                        || !user.credentials.session_token.is_empty()
-                }) {
-                    return Err(Error::UserRevisionMismatch);
+                match observed {
+                    Some(None) => return Err(Error::UserRevisionMismatch),
+                    Some(Some(user))
+                        if user.sts_generation != current.sts_generation
+                            || !user.credentials.parent_user.is_empty()
+                            || !user.credentials.session_token.is_empty() =>
+                    {
+                        return Err(Error::UserRevisionMismatch);
+                    }
+                    _ => {}
                 }
                 Some(current)
             }
-            Err(Error::NoSuchUser(_)) if !required && observed.is_none() => None,
+            Err(Error::NoSuchUser(_)) if !required && !matches!(observed, Some(Some(_))) => None,
             Err(error) => return Err(error),
         };
         Ok((edit.guard, current))
@@ -349,7 +399,7 @@ impl ObjectStore {
         {
             return Err(Error::InvalidArgument);
         }
-        let observed = cache.and_then(|cache| cache.snapshot().users.get(parent).cloned());
+        let observed = cache.map(|cache| cache.snapshot().users.get(parent).cloned());
         self.check_storage_readiness().await?;
         let mut names = BTreeSet::from([name]);
         let claims = identity.credentials.claims_or_empty();
@@ -371,7 +421,9 @@ impl ObjectStore {
                 }
                 guards.push(own.guard);
             } else {
-                let (guard, current) = self.lock_parent_reference(parent, observed.as_ref(), true).await?;
+                let (guard, current) = self
+                    .lock_parent_reference(parent, observed.as_ref().map(Option::as_ref), true)
+                    .await?;
                 let current = current.ok_or(Error::UserRevisionMismatch)?;
                 if (previous.is_none() && !current.credentials.is_valid())
                     || (kind == UserType::Sts
@@ -449,7 +501,7 @@ impl ObjectStore {
             && !crate::manager::is_virtual_parent_id(name)
         {
             let observed = cache.map(|cache| cache.snapshot());
-            let parent = observed.as_ref().and_then(|state| state.users.get(name));
+            let parent = observed.as_ref().map(|state| state.users.get(name));
             guards.push(self.lock_parent_reference(name, parent, regular).await?.0);
             if regular && let Some(state) = observed {
                 let before = state
@@ -487,7 +539,7 @@ impl super::ObjectGroupEdit {
         let mut guards = Vec::new();
         let observed = cache.map(|cache| cache.snapshot());
         for member in previous.symmetric_difference(&next) {
-            let user = observed.as_ref().and_then(|state| state.users.get(*member));
+            let user = observed.as_ref().map(|state| state.users.get(*member));
             guards.push(store.lock_parent_reference(member, user, next.contains(member)).await?.0);
         }
         Ok(guards)

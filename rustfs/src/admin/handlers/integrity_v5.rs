@@ -28,7 +28,7 @@ use jiff::Timestamp;
 use matchit::Params;
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{S3Result, s3_error};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -44,6 +44,44 @@ fn validate_bucket(bucket: &str) -> S3Result<()> {
         return Err(s3_error!(NoSuchBucket));
     }
     Ok(())
+}
+
+fn request_object_keys(request: &service::JobRequest) -> impl Iterator<Item = &str> {
+    request
+        .items
+        .iter()
+        .flat_map(|item| std::iter::once(item.key.as_str()).chain(item.target_key.as_deref()))
+}
+
+async fn authorize_objects<'a>(
+    req: &AdminRequest,
+    action: AdminAction,
+    bucket: &str,
+    keys: impl IntoIterator<Item = &'a str>,
+) -> S3Result<()> {
+    let mut keys = keys.into_iter().peekable();
+    if keys.peek().is_none() {
+        return Ok(());
+    }
+    let credentials = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
+    let (cred, owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
+    let actions = vec![Action::AdminAction(action)];
+    rustfs_iam::sys::with_scoped_root_credentials(action_credentials_from_envelope(req.envelope()), async {
+        for key in keys {
+            validate_admin_request_with_bucket_object(
+                req.headers(),
+                &cred,
+                owner,
+                true,
+                actions.clone(),
+                AdminRequestOrigin::with_server_context(req.envelope()),
+                AdminResourceScope::bucket_object(bucket, key),
+            )
+            .await?;
+        }
+        Ok::<(), rustfs_s3_types::S3Error>(())
+    })
+    .await
 }
 
 async fn authorize_read(req: &AdminRequest, action: AdminAction, target: Option<(&str, &str)>) -> S3Result<Arc<AppContext>> {
@@ -160,13 +198,52 @@ fn job_etag(deployment: Uuid, job: &service::Job) -> S3Result<String> {
     Ok(format!("\"{digest}\""))
 }
 
+#[derive(Serialize)]
+struct IntegrityItemResultDetail<'a> {
+    state: service::ItemState,
+    expected_sha256: Option<&'a str>,
+    evidence_source: Option<&'a str>,
+    source_size: Option<u64>,
+    target_version_id: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+struct IntegrityJobDetail<'a> {
+    format_version: u32,
+    id: Uuid,
+    bucket: &'a str,
+    request: &'a service::JobRequest,
+    state: service::JobState,
+    revision: u64,
+    results: Vec<IntegrityItemResultDetail<'a>>,
+    etag: String,
+}
+
 fn job_detail(deployment: Uuid, bucket: &str, id: Uuid, job: &service::Job) -> S3Result<Value> {
     if job.bucket != bucket || job.id != id {
         return Err(s3_error!(NoSuchKey));
     }
-    let mut detail = serde_json::to_value(job).map_err(|_| s3_error!(InternalError))?;
-    detail["etag"] = json!(job_etag(deployment, job)?);
-    Ok(detail)
+    let detail = IntegrityJobDetail {
+        format_version: job.format_version,
+        id: job.id,
+        bucket: &job.bucket,
+        request: &job.request,
+        state: job.state,
+        revision: job.revision,
+        results: job
+            .results
+            .iter()
+            .map(|item| IntegrityItemResultDetail {
+                state: item.state,
+                expected_sha256: item.expected_sha256.as_deref(),
+                evidence_source: item.evidence_source.as_deref(),
+                source_size: item.source_size,
+                target_version_id: item.target_version_id,
+            })
+            .collect(),
+        etag: job_etag(deployment, job)?,
+    };
+    serde_json::to_value(detail).map_err(|_| s3_error!(InternalError))
 }
 
 fn job_view(deployment: Uuid, bucket: &str, id: Uuid, job: &service::Job) -> S3Result<Value> {
@@ -241,26 +318,8 @@ impl Operation for GetBucketIntegrityInventoryV5Handler {
             .await
             .map_err(map_error)?;
         // A permitted prefix may still contain objects covered by a more specific deny.
-        if !page.items.is_empty() {
-            let credentials = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
-            let (cred, owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
-            rustfs_iam::sys::with_scoped_root_credentials(action_credentials_from_envelope(req.envelope()), async {
-                for item in &page.items {
-                    validate_admin_request_with_bucket_object(
-                        req.headers(),
-                        &cred,
-                        owner,
-                        true,
-                        vec![Action::AdminAction(AdminAction::InspectDataAction)],
-                        AdminRequestOrigin::with_server_context(req.envelope()),
-                        AdminResourceScope::bucket_object(bucket, &item.key),
-                    )
-                    .await?;
-                }
-                Ok::<(), rustfs_s3_types::S3Error>(())
-            })
-            .await?;
-        }
+        let keys: Vec<&str> = page.items.iter().map(|item| item.key.as_str()).collect();
+        authorize_objects(&req, AdminAction::InspectDataAction, bucket, keys).await?;
         recovery_identity::require_active(&req, &app)?;
         if view.is_some() {
             return owned_json_response(StatusCode::OK, &page);
@@ -280,6 +339,7 @@ impl Operation for GetIntegrityJobV5Handler {
         let deployment = store.id;
         recovery_identity::check(req.headers(), req.uri().query(), deployment)?;
         let job = service::get_job(store, bucket, id).await.map_err(map_error)?;
+        authorize_objects(&req, AdminAction::DescribeBatchJobAction, bucket, request_object_keys(&job.request)).await?;
         recovery_identity::require_active(&req, &app)?;
         let view = if req.uri().query() == Some("view=DETAIL") {
             job_detail(deployment, bucket, id, &job)?

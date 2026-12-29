@@ -114,6 +114,7 @@ impl Operation for CreateIntegrityJobFromManifestV5Handler {
         if authorize(&req, bucket).await? != caller {
             return Err(s3_error!(AccessDenied));
         }
+        authorize_objects(&req, AdminAction::StartBatchJobAction, bucket, request_object_keys(&request)).await?;
         recovery_identity::require_active(&req, &app)?;
         // The manifest names exact versions. Never substitute a prefix-based audit.
         let job = service::create_job(store, bucket, request).await.map_err(map_error)?;
@@ -204,14 +205,27 @@ enum Pending {
 }
 
 impl Change {
-    async fn prepare(&self, store: &Arc<ECStore>, bucket: &str, id: Uuid) -> S3Result<Pending> {
+    async fn prepare(&self, req: &AdminRequest, store: &Arc<ECStore>, bucket: &str, id: Uuid) -> S3Result<Pending> {
         match self {
-            Self::Create { prefix, version } => service::plan_audit(store.clone(), bucket, prefix, version.as_deref(), id)
-                .await
-                .map(Pending::Create)
-                .map_err(map_error),
+            Self::Create { prefix, version } => {
+                if !prefix.is_empty() {
+                    authorize_objects(req, AdminAction::StartBatchJobAction, bucket, [prefix.as_str()]).await?;
+                }
+                let plan = service::plan_audit(store.clone(), bucket, prefix, version.as_deref(), id)
+                    .await
+                    .map_err(map_error)?;
+                authorize_objects(
+                    req,
+                    AdminAction::StartBatchJobAction,
+                    bucket,
+                    request_object_keys(&plan.snapshot().request),
+                )
+                .await?;
+                Ok(Pending::Create(plan))
+            }
             Self::Control { etag, action, .. } => {
                 let job = service::get_job(store.clone(), bucket, id).await.map_err(map_error)?;
+                authorize_objects(req, AdminAction::StartBatchJobAction, bucket, request_object_keys(&job.request)).await?;
                 if job_etag(store.id, &job)? != *etag {
                     return Err(etag_mismatch());
                 }
@@ -235,9 +249,10 @@ impl Change {
         if let Some(retry) = &claim
             && let Some(job) = retry.replay(&store, bucket).await?
         {
+            authorize_objects(req, AdminAction::StartBatchJobAction, bucket, request_object_keys(&job.request)).await?;
             return respond(req, app, bucket, id, &job);
         }
-        let pending = self.prepare(&store, bucket, id).await?;
+        let pending = self.prepare(req, &store, bucket, id).await?;
         if let Some(retry) = &mut claim {
             retry.admit(&store, &pending).await?;
         }

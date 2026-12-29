@@ -88,6 +88,54 @@ async fn conditional_reset_and_conflict_never_reissue_writes() {
     assert_eq!(server.request_count(), 2);
 }
 
+#[tokio::test]
+async fn switching_to_anonymous_source_clears_credentials_while_unchanged_source_preserves_them() {
+    let mut existing = config();
+    existing.source.credentials = None;
+    existing.source.region = "us-east-1".to_owned();
+    let mut prior = empty();
+    prior["configured"] = json!(true);
+    prior["enabled"] = json!(true);
+    prior["credentialsConfigured"] = json!(true);
+    prior["config"] = json!(existing);
+
+    // Unchanged source (with default region normalization) omits credentials to preserve stored secrets.
+    let mut unchanged = existing.clone();
+    unchanged.enabled = false;
+    unchanged.source.region = String::new();
+    let mut stored_unchanged = existing.clone();
+    stored_unchanged.enabled = false;
+    let mut preserved_reply = prior.clone();
+    preserved_reply["enabled"] = json!(false);
+    preserved_reply["config"] = json!(stored_unchanged);
+    let server = TestServer::sequence(vec![reply(prior.clone()), reply(preserved_reply)]).await;
+    client(&server)
+        .set_on_demand_migration("photos", &unchanged, false)
+        .await
+        .expect("unchanged source update");
+    let preserved_body = body(&server, "PATCH", "migration");
+    assert_eq!(preserved_body["source"]["region"], "us-east-1");
+    assert!(preserved_body.get("credentials").is_none());
+    let preserved_query = server.recorded().query;
+    assert!(preserved_query.starts_with("updateMask=enabled%2Csource%2Cfilter%2Cpolicy&"));
+
+    // Changed source with no credentials explicitly sends credentials=null and includes credentials in updateMask.
+    let mut moved = existing;
+    moved.source.endpoint = Some("https://public-archive.example.org".to_owned());
+    let mut cleared_reply = prior.clone();
+    cleared_reply["credentialsConfigured"] = json!(false);
+    cleared_reply["config"] = json!(moved);
+    let server = TestServer::sequence(vec![reply(prior), reply(cleared_reply)]).await;
+    client(&server)
+        .set_on_demand_migration("photos", &moved, false)
+        .await
+        .expect("changed anonymous source update");
+    let moved_body = body(&server, "PATCH", "migration");
+    assert_eq!(moved_body.get("credentials"), Some(&Value::Null));
+    let moved_query = server.recorded().query;
+    assert!(moved_query.starts_with("updateMask=enabled%2Csource%2Cfilter%2Cpolicy%2Ccredentials&"));
+}
+
 fn backfill() -> Value {
     json!({"name":"buckets/photos/backfill","bucketIncarnationId":ID,"job":{"runId":RUN,"state":"running","prefix":null,"dryRun":false,"listed":"1","enqueued":"1","pulled":"0","skippedExisting":"0","failed":"0","bytes":"18446744073709551615","startedAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","lastError":null}})
 }
