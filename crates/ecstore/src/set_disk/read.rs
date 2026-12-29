@@ -4250,7 +4250,7 @@ impl SetDisks {
             read_length,
             shard_size,
             frame_size,
-            checksum_algo,
+            checksum_algo.clone(),
             skip_verify_bitrot,
             object_mmap_read_enabled(),
             erasure.data_shards,
