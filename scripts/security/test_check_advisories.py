@@ -214,6 +214,7 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "deny"
+unmaintained = "all"
 ignore = [
     {{ id = "{adv_id}", reason = "tracked temporary exception" }},
 ]
@@ -312,7 +313,7 @@ class AdvisoryGateTests(unittest.TestCase):
     def test_clean_tree_with_zero_advisories_and_zero_exceptions_passes(self) -> None:
         self.h.write(
             "deny.toml",
-            '[graph]\nall-features = true\nno-default-features = false\n[advisories]\nversion = 2\nyanked = "deny"\nignore = []\n',
+            '[graph]\nall-features = true\nno-default-features = false\n[advisories]\nversion = 2\nyanked = "deny"\nunmaintained = "all"\nignore = []\n',
         )
         self.h.write(".config/advisory-exceptions.toml", "schema_version = 1\nexceptions = []\n")
         self.h.set_mock(hits=[])
@@ -324,7 +325,7 @@ class AdvisoryGateTests(unittest.TestCase):
     def test_unexempted_live_advisory_fails_with_advisory_exit_code(self) -> None:
         self.h.write(
             "deny.toml",
-            '[graph]\nall-features = true\nno-default-features = false\n[advisories]\nversion = 2\nyanked = "deny"\nignore = []\n',
+            '[graph]\nall-features = true\nno-default-features = false\n[advisories]\nversion = 2\nyanked = "deny"\nunmaintained = "all"\nignore = []\n',
         )
         self.h.write(".config/advisory-exceptions.toml", "schema_version = 1\nexceptions = []\n")
         self.h.set_mock(hits=[make_diagnostic("RUSTSEC-2026-9999", "foo", "1.2.3")])
@@ -351,7 +352,7 @@ class AdvisoryGateTests(unittest.TestCase):
     def test_untracked_deny_ignore_and_bare_string_ignore_fail_closed(self) -> None:
         self.h.write(
             "deny.toml",
-            '[graph]\nall-features = true\nno-default-features = false\n[advisories]\nversion = 2\nyanked = "deny"\nignore = ["RUSTSEC-2023-0071"]\n',
+            '[graph]\nall-features = true\nno-default-features = false\n[advisories]\nversion = 2\nyanked = "deny"\nunmaintained = "all"\nignore = ["RUSTSEC-2023-0071"]\n',
         )
         self.h.write(".config/advisory-exceptions.toml", "schema_version = 1\nexceptions = []\n")
         self.h.set_mock(hits=[make_diagnostic("RUSTSEC-2023-0071", "rsa", "0.9.10")])
@@ -432,7 +433,7 @@ class AdvisoryGateTests(unittest.TestCase):
         self.assertEqual(code, gate.EXIT_POLICY_ERROR)
         self.assertIn("stale_unused_exception", report["reason_codes"])
 
-    def test_weakening_deny_graph_or_yanked_fails_closed(self) -> None:
+    def test_weakening_deny_graph_or_advisory_scope_fails_closed(self) -> None:
         self.h.write_valid_pair()
         self.h.set_mock(hits=[make_diagnostic("RUSTSEC-2023-0071", "rsa", "0.9.10")])
         deny_text = (self.h.repo / "deny.toml").read_text()
@@ -440,6 +441,8 @@ class AdvisoryGateTests(unittest.TestCase):
             deny_text.replace("all-features = true", "all-features = false"),
             deny_text.replace("no-default-features = false", "no-default-features = true"),
             deny_text.replace('yanked = "deny"', 'yanked = "warn"'),
+            deny_text.replace('unmaintained = "all"', 'unmaintained = "workspace"'),
+            deny_text.replace('unmaintained = "all"', ""),
             deny_text + 'vulnerability = "allow"\n',
         ):
             self.h.write("deny.toml", bad)
@@ -654,6 +657,7 @@ targets = [
 [advisories]
 version = 2
 yanked = "deny"
+unmaintained = "all"
 ignore = [
     { id = "RUSTSEC-2023-0071", reason = "tracked" },
 ]
@@ -666,6 +670,7 @@ ignore = [
         ])
         self.assertEqual(parsed["advisories"]["ignore"], [])
         self.assertEqual(parsed["advisories"]["yanked"], "deny")
+        self.assertEqual(parsed["advisories"]["unmaintained"], "all")
 
     def test_secret_redaction_strips_tokens_from_raw_log(self) -> None:
         self.h.write_valid_pair()

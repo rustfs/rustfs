@@ -20,6 +20,8 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "deny"
+# Keep transitive dependencies in scope after cargo-deny changed its default.
+unmaintained = "all"
 ignore = [
     # `chrono` is retained only at compatibility boundaries while the project
     # migrates its internal time model to jiff. The advisory reports no safe

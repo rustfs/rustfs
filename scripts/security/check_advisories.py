@@ -81,7 +81,7 @@ SEMVER_RE = re.compile(
     r"(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
 )
 CLAUSE_RE = re.compile(r"^(<=|>=|=|<|>)\s*(\S+)$")
-FORBIDDEN_BLANKET_LEVELS = ("vulnerability", "unmaintained", "unsound", "notice")
+FORBIDDEN_BLANKET_LEVELS = ("vulnerability", "unsound", "notice")
 TRUSTED_APPROVER_ASSOCIATIONS = frozenset({"OWNER", "MEMBER"})
 
 SECRET_PATTERNS = (
@@ -254,6 +254,8 @@ def parse_deny_config(text: str) -> tuple[dict[str, Any], list[dict[str, Any]], 
         errors.append({"code": "config_weakened", "message": "deny.toml [advisories].version must be 2"})
     if advisories.get("yanked") != "deny":
         errors.append({"code": "config_weakened", "message": "deny.toml [advisories].yanked must remain 'deny'"})
+    if advisories.get("unmaintained") != "all":
+        errors.append({"code": "config_weakened", "message": "deny.toml [advisories].unmaintained must cover all dependencies"})
     for key in FORBIDDEN_BLANKET_LEVELS:
         if key in advisories and advisories[key] != "deny":
             errors.append({
@@ -1527,6 +1529,7 @@ def run_gate(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             "all_features": graph_cfg.get("all-features"),
             "no_default_features": graph_cfg.get("no-default-features"),
             "yanked": adv_cfg.get("yanked"),
+            "unmaintained": adv_cfg.get("unmaintained"),
             "locked": True,
         },
         "advisory_db": advisory_db_info,
