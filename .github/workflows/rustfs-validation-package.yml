@@ -106,8 +106,20 @@ jobs:
           cp "${binary}" "${package_dir}/usr/bin/rustfs"
           chmod 755 "${package_dir}/usr/bin/rustfs"
           cp deploy/build/rustfs.service "${package_dir}/lib/systemd/system/"
-          ./scripts/release/package_service_scripts.sh refresh-paths > "${package_dir}/usr/lib/rustfs/refresh-systemd-paths"
-          chmod 755 "${package_dir}/usr/lib/rustfs/refresh-systemd-paths"
+          helper="${package_dir}/usr/lib/rustfs/refresh-systemd-paths"
+          helper_error="$(mktemp)"
+          if ./scripts/release/package_service_scripts.sh refresh-paths > "$helper" 2> "$helper_error"; then
+            chmod 755 "$helper"
+          else
+            status=$?
+            cat "$helper_error" >&2
+            rm -f "$helper"
+            if [[ "$status" -ne 2 ]] || ! grep -q '^usage: .*{before-install|after-install|before-remove|' "$helper_error"; then
+              exit "$status"
+            fi
+            echo "Selected source predates the refresh helper; omitting it."
+          fi
+          rm -f "$helper_error"
           cat > "${package_dir}/etc/default/rustfs" <<'ENVEOF'
           # RustFS Environment Configuration
           # RUSTFS_ACCESS_KEY=<changeme>
@@ -121,7 +133,7 @@ jobs:
           Section: utils
           Priority: optional
           Architecture: amd64
-          Depends: libc6 (>= 2.31)
+          Depends: libc6 (>= 2.31), util-linux
           Maintainer: RustFS Team <support@rustfs.com>
           Description: RustFS immutable validation package
            Candidate package for RustFS validation only.
@@ -135,7 +147,9 @@ jobs:
           cp LICENSE README.md "${package_dir}/usr/share/doc/rustfs/"
           fakeroot dpkg-deb --build "${package_dir}" "${package_file}"
           test -s "${package_file}"
-          dpkg-deb --fsys-tarfile "${package_file}" | tar -tf - | grep -Fx './usr/lib/rustfs/refresh-systemd-paths' >/dev/null
+          if [[ -f "$helper" ]]; then
+            dpkg-deb --fsys-tarfile "${package_file}" | tar -tf - | grep -Fx './usr/lib/rustfs/refresh-systemd-paths' >/dev/null
+          fi
 
       - name: Upload opaque validation package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

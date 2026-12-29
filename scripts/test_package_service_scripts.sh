@@ -758,6 +758,21 @@ cat > "${test_tmp}/bin/id" <<'SCRIPT'
 printf '%s\n' "${TEST_ID:-0}"
 SCRIPT
 /bin/chmod +x "${test_tmp}/bin/id"
+cat > "${test_tmp}/bin/flock" <<'SCRIPT'
+#!/bin/sh
+if [ -n "${TEST_FLOCK_SIGNAL:-}" ]; then
+    : > "$TEST_FLOCK_SIGNAL"
+fi
+if [ "${TEST_FLOCK_FAIL:-0}" -eq 1 ]; then exit 1; fi
+if [ -x /usr/bin/flock ]; then exec /usr/bin/flock "$@"; fi
+exec python3 -c '
+import fcntl
+import sys
+
+fcntl.flock(int(sys.argv[-1]), fcntl.LOCK_SH)
+' "$@"
+SCRIPT
+/bin/chmod +x "${test_tmp}/bin/flock"
 : > "${test_tmp}/etc/default/rustfs"
 run_script after-install configure
 [[ ! -e $dropin_file ]]
@@ -844,5 +859,183 @@ assert_log $'systemctl daemon-reload\nsystemctl daemon-reload'
 run_script refresh-paths
 [[ ! -e $dropin_file ]]
 assert_log 'systemctl daemon-reload'
+
+# A repeated assignment replaces the previously authorized volume.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES=/srv/old-volume
+RUSTFS_VOLUMES=/srv/new-volume
+ENVEOF
+run_script refresh-paths
+grep -Fxq 'ReadWritePaths=-/srv/new-volume' "$dropin_file"
+if grep -Fq '/srv/old-volume' "$dropin_file"; then
+  echo "FAIL: refresh retained a superseded assignment" >&2
+  exit 1
+fi
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+MINIO_VOLUMES=/srv/legacy-volume
+RUSTFS_VOLUMES=/srv/new-volume
+RUSTFS_TARGET_STORE_DIR=/var/lib/rustfs
+RUSTFS_OBS_LOG_DIRECTORY=/var/log/rustfs
+ENVEOF
+run_script refresh-paths
+grep -Fxq 'ReadWritePaths=-/srv/new-volume' "$dropin_file"
+if grep -Fq '/srv/legacy-volume' "$dropin_file"; then
+  echo "FAIL: refresh retained the overridden MINIO_VOLUMES alias" >&2
+  exit 1
+fi
+
+# Unsupported paths must not discard the current managed drop-in.
+cp "$dropin_file" "${test_tmp}/refresh-before"
+for value in '/var/lib/tenant-disks' '/srv/../etc' 'http://node'; do
+  printf 'RUSTFS_VOLUMES=%s\n' "$value" > "${test_tmp}/etc/default/rustfs"
+  if run_script refresh-paths; then
+    echo "FAIL: refresh accepted an unsupported volume: $value" >&2
+    exit 1
+  fi
+  cmp "${test_tmp}/refresh-before" "$dropin_file"
+done
+/bin/mkdir -p "${test_tmp}/unsafe-stat-bin"
+cat > "${test_tmp}/unsafe-stat-bin/stat" <<'SCRIPT'
+#!/bin/sh
+for arg in "$@"; do path=$arg; done
+if [ "$path" = /opt ]; then
+    printf '1000 775\n'
+else
+    exec /usr/bin/stat "$@"
+fi
+SCRIPT
+/bin/chmod +x "${test_tmp}/unsafe-stat-bin/stat"
+printf '%s\n' 'RUSTFS_VOLUMES=/opt/unsafe/volume' > "${test_tmp}/etc/default/rustfs"
+if PATH="${test_tmp}/unsafe-stat-bin:${PATH}" run_script refresh-paths; then
+  echo "FAIL: refresh accepted a path below an unsafe ancestor" >&2
+  exit 1
+fi
+cmp "${test_tmp}/refresh-before" "$dropin_file"
+printf '%s\n' 'RUSTFS_VOLUMES="/data/rustfs/vol{1...4} /opt/rustfs/a"' \
+  'RUSTFS_TARGET_STORE_DIR=/var/lib/rustfs' 'RUSTFS_OBS_LOG_DIRECTORY=/var/log/rustfs' \
+  > "${test_tmp}/etc/default/rustfs"
+run_script refresh-paths
+[[ ! -e $dropin_file ]]
+printf '%s\n' 'RUSTFS_VOLUMES=/srv/new-volume' > "${test_tmp}/etc/default/rustfs"
+run_script refresh-paths
+
+# A stale transaction marker must not suppress a required daemon reload.
+printf '%s\n' 'RUSTFS_VOLUMES=/srv/new-volume' > "${test_tmp}/etc/default/rustfs"
+sha256sum "$unit" > "$unit_state"
+: > "$PACKAGE_SCRIPT_LOG"
+SYSTEMCTL_NEED_RELOAD=yes run_script refresh-paths
+assert_log 'systemctl daemon-reload'
+sha256sum "$unit" > "$unit_state"
+: > "$PACKAGE_SCRIPT_LOG"
+if SYSTEMCTL_RELOAD_EXIT=1 run_script refresh-paths; then
+  echo "FAIL: refresh ignored a failed reload with a stale marker" >&2
+  exit 1
+fi
+[[ -f $unit_state ]]
+run_script refresh-paths
+[[ ! -e $unit_state ]]
+assert_log $'systemctl daemon-reload\nsystemctl daemon-reload'
+
+# A failed lock leaves the managed drop-in intact.
+cp "$dropin_file" "${test_tmp}/refresh-before"
+if TEST_FLOCK_FAIL=1 run_script refresh-paths; then
+  echo "FAIL: refresh succeeded without acquiring the configuration lock" >&2
+  exit 1
+fi
+cmp "${test_tmp}/refresh-before" "$dropin_file"
+
+# An in-place writer holding flock must finish before the helper snapshots it.
+python3 - "${test_tmp}" <<'PYTHON'
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+root = Path(sys.argv[1])
+config = root / "etc/default/rustfs"
+signal = root / "lock-attempted"
+with config.open("r+") as writer:
+    fcntl.flock(writer, fcntl.LOCK_EX)
+    env = dict(os.environ, TEST_FLOCK_SIGNAL=str(signal))
+    child = subprocess.Popen([str(root / "refresh-paths")], env=env)
+    try:
+        deadline = time.monotonic() + 10
+        while not signal.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not signal.exists() or child.poll() is not None:
+            raise RuntimeError("refresh did not wait for the configuration lock")
+        writer.seek(0)
+        writer.write("RUSTFS_VOLUMES=/srv/locked-new\n")
+        writer.truncate()
+        writer.flush()
+        fcntl.flock(writer, fcntl.LOCK_UN)
+        if child.wait(timeout=10) != 0:
+            raise RuntimeError("refresh failed after the writer released the lock")
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+dropin = (root / "etc/systemd/system/rustfs.service.d/10-rustfs-package-paths.conf").read_text()
+if "ReadWritePaths=-/srv/locked-new\n" not in dropin or "/srv/new-volume" in dropin:
+    raise RuntimeError("refresh did not publish the completed writer's configuration")
+PYTHON
+
+# The package-owned location must not overwrite an administrator's file.
+printf '%s\n' '[Service]' 'Environment=ADMIN_SETTING=preserve' > "$dropin_file"
+cp "$dropin_file" "${test_tmp}/unmanaged-before"
+if run_script refresh-paths; then
+  echo "FAIL: refresh replaced an unmanaged drop-in" >&2
+  exit 1
+fi
+cmp "${test_tmp}/unmanaged-before" "$dropin_file"
+
+# Execute the actual workflow generation blocks with old and failing generators.
+python3 - "$repo_root" "$test_tmp" <<'PYTHON'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+repo, root = map(Path, sys.argv[1:])
+workflows = (
+    "nightly-gnu.yml",
+    "nightly-rdma.yml",
+    "rustfs-validation-package.yml",
+)
+blocks = []
+for name in workflows:
+    lines = (repo / ".github/workflows" / name).read_text().splitlines()
+    for index, line in enumerate(lines):
+        if line.startswith("          helper="):
+            end = next(i for i in range(index, len(lines)) if lines[i].strip() == 'rm -f "$helper_error"')
+            blocks.append("\n".join(line[10:] for line in lines[index:end + 1]))
+if len(blocks) != 4:
+    raise RuntimeError(f"expected four workflow helper generation blocks, found {len(blocks)}")
+
+work = root / "workflow-compat"
+(work / "scripts/release").mkdir(parents=True)
+(work / "pkg/usr/lib/rustfs").mkdir(parents=True)
+(work / "tmp-pkg/usr/lib/rustfs").mkdir(parents=True)
+generator = work / "scripts/release/package_service_scripts.sh"
+env = dict(os.environ, PKG_DIR=str(work / "pkg"), package_dir=str(work / "pkg"))
+cases = (
+    ("printf '#!/bin/sh\\n'\n", 0, True),
+    ("echo 'usage: generator {before-install|after-install|before-remove|after-remove}' >&2\nexit 2\n", 0, False),
+    ("echo 'usage: generator {before-install|after-install|refresh-paths|before-remove}' >&2\nexit 2\n", 2, False),
+    ("echo 'unexpected generator failure' >&2\nexit 5\n", 5, False),
+)
+for block in blocks:
+    helper = work / ("tmp-pkg/usr/lib/rustfs/refresh-systemd-paths" if "helper=./tmp-pkg/" in block
+                     else "pkg/usr/lib/rustfs/refresh-systemd-paths")
+    for script, expected, exists in cases:
+        generator.write_text("#!/bin/sh\n" + script)
+        generator.chmod(0o755)
+        result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + block], cwd=work, env=env, capture_output=True)
+        if result.returncode != expected or helper.exists() != exists:
+            raise RuntimeError(f"workflow helper handling failed: {result.returncode}, expected {expected}: {result.stderr!r}")
+        helper.unlink(missing_ok=True)
+PYTHON
 
 echo "PASS package service script contract"

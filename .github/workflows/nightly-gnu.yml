@@ -317,8 +317,20 @@ jobs:
           cp "${BIN}" "${PKG_DIR}/usr/bin/rustfs"
           chmod 755 "${PKG_DIR}/usr/bin/rustfs"
           cp deploy/build/rustfs.service "${PKG_DIR}/lib/systemd/system/"
-          ./scripts/release/package_service_scripts.sh refresh-paths > "${PKG_DIR}/usr/lib/rustfs/refresh-systemd-paths"
-          chmod 755 "${PKG_DIR}/usr/lib/rustfs/refresh-systemd-paths"
+          helper="${PKG_DIR}/usr/lib/rustfs/refresh-systemd-paths"
+          helper_error="$(mktemp)"
+          if ./scripts/release/package_service_scripts.sh refresh-paths > "$helper" 2> "$helper_error"; then
+            chmod 755 "$helper"
+          else
+            status=$?
+            cat "$helper_error" >&2
+            rm -f "$helper"
+            if [[ "$status" -ne 2 ]] || ! grep -q '^usage: .*{before-install|after-install|before-remove|' "$helper_error"; then
+              exit "$status"
+            fi
+            echo "Selected source predates the refresh helper; omitting it."
+          fi
+          rm -f "$helper_error"
 
           cat > "${PKG_DIR}/etc/default/rustfs" << 'ENVEOF'
           # RustFS Environment Configuration
@@ -344,7 +356,7 @@ jobs:
           Section: utils
           Priority: optional
           Architecture: amd64
-          Depends: libc6 (>= 2.31)
+          Depends: libc6 (>= 2.31), util-linux
           Maintainer: RustFS Team <support@rustfs.com>
           Description: High-performance distributed object storage
            RustFS is a high-performance distributed object storage software
@@ -372,7 +384,9 @@ jobs:
           cp README.md "${PKG_DIR}/usr/share/doc/rustfs/"
 
           fakeroot dpkg-deb --build "${PKG_DIR}"
-          dpkg-deb --fsys-tarfile "${DEB_FILE}" | tar -tf - | grep -Fx './usr/lib/rustfs/refresh-systemd-paths' >/dev/null
+          if [[ -f "$helper" ]]; then
+            dpkg-deb --fsys-tarfile "${DEB_FILE}" | tar -tf - | grep -Fx './usr/lib/rustfs/refresh-systemd-paths' >/dev/null
+          fi
           ls -lh "${DEB_FILE}"
           echo "deb_date=${DEB_DATE}" >> "${GITHUB_OUTPUT}"
           echo "deb_file=${DEB_FILE}" >> "${GITHUB_OUTPUT}"
@@ -403,8 +417,22 @@ jobs:
           # fpm wants the config file to exist before packaging.
           mkdir -p ./tmp-pkg/etc/default
           mkdir -p ./tmp-pkg/usr/lib/rustfs
-          ./scripts/release/package_service_scripts.sh refresh-paths > ./tmp-pkg/usr/lib/rustfs/refresh-systemd-paths
-          chmod 755 ./tmp-pkg/usr/lib/rustfs/refresh-systemd-paths
+          helper=./tmp-pkg/usr/lib/rustfs/refresh-systemd-paths
+          helper_error="$(mktemp)"
+          helper_args=()
+          if ./scripts/release/package_service_scripts.sh refresh-paths > "$helper" 2> "$helper_error"; then
+            chmod 755 "$helper"
+            helper_args+=("$helper=/usr/lib/rustfs/refresh-systemd-paths")
+          else
+            status=$?
+            cat "$helper_error" >&2
+            rm -f "$helper"
+            if [[ "$status" -ne 2 ]] || ! grep -q '^usage: .*{before-install|after-install|before-remove|' "$helper_error"; then
+              exit "$status"
+            fi
+            echo "Selected source predates the refresh helper; omitting it."
+          fi
+          rm -f "$helper_error"
           cat > ./tmp-pkg/etc/default/rustfs << 'ENVEOF'
           # RustFS Environment Configuration
           # See https://docs.rustfs.com for more information
@@ -425,6 +453,7 @@ jobs:
             --architecture x86_64 \
             --package "$RPM_FILE" \
             --depends "glibc >= 2.31" \
+            --depends /usr/bin/flock \
             --maintainer "RustFS Team <support@rustfs.com>" \
             --description "High-performance distributed object storage" \
             --url "https://rustfs.com" \
@@ -439,14 +468,16 @@ jobs:
             --config-files /etc/default/rustfs \
             "rustfs-nightly-${DEB_DATE}/usr/bin/rustfs=/usr/bin/rustfs" \
             ./tmp-pkg/etc/default/rustfs=/etc/default/rustfs \
-            ./tmp-pkg/usr/lib/rustfs/refresh-systemd-paths=/usr/lib/rustfs/refresh-systemd-paths \
+            "${helper_args[@]}" \
             deploy/build/rustfs.service=/lib/systemd/system/rustfs.service \
             LICENSE=/usr/share/doc/rustfs/LICENSE \
             README.md=/usr/share/doc/rustfs/README.md
 
           [[ -f "$RPM_FILE" ]] || { echo "RPM build failed"; exit 1; }
           rpm -qpl "$RPM_FILE" | grep -Fx '/usr/bin/rustfs' >/dev/null
-          rpm -qpl "$RPM_FILE" | grep -Fx '/usr/lib/rustfs/refresh-systemd-paths' >/dev/null
+          if [[ -f "$helper" ]]; then
+            rpm -qpl "$RPM_FILE" | grep -Fx '/usr/lib/rustfs/refresh-systemd-paths' >/dev/null
+          fi
           stat --printf='%n %s bytes\n' "$RPM_FILE"
           echo "rpm_file=$RPM_FILE" >> "$GITHUB_OUTPUT"
 

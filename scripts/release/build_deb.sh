@@ -44,9 +44,7 @@ EOF
 
 # gnu binaries dynamically link glibc and must declare it; musl
 # binaries are statically linked and need no libc dependency.
-if [[ -n "$DEB_DEPENDS" ]]; then
-  echo "Depends: ${DEB_DEPENDS}" >> "${PKG_DIR}/DEBIAN/control"
-fi
+echo "Depends: ${DEB_DEPENDS:+${DEB_DEPENDS}, }util-linux" >> "${PKG_DIR}/DEBIAN/control"
 
 cat >> "${PKG_DIR}/DEBIAN/control" << EOF
 Maintainer: RustFS Team <support@rustfs.com>

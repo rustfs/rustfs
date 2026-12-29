@@ -54,7 +54,7 @@ reload_changed_unit() {
     if [ -f "$unit_state" ]; then
         before=$(cat "$unit_state")
         after=$(unit_fingerprint)
-        if [ "$before" != "$after" ]; then
+        if [ "$before" != "$after" ] || [ "${require_parse:-0}" -eq 1 ]; then
             systemctl daemon-reload
         fi
         rm -f "$unit_state"
@@ -154,6 +154,23 @@ if [ -L "$dropin_dir" ] || { [ -e "$dropin_dir" ] && [ ! -d "$dropin_dir" ]; } |
     echo "error: unsafe systemd drop-in path: $dropin_file" >&2
     exit 1
 fi
+if [ -f "$dropin_file" ]; then
+    IFS= read -r first_line < "$dropin_file" || first_line=
+    if [ "$first_line" != "$dropin_marker" ]; then
+        echo "error: refusing to replace unmanaged systemd drop-in: $dropin_file" >&2
+        exit 1
+    fi
+fi
+exec 9< /etc/default/rustfs
+if ! flock -s -w 30 9; then
+    echo "error: unable to lock /etc/default/rustfs for reading" >&2
+    exit 1
+fi
+if [ -L /etc/default/rustfs ] ||
+    { [ -e /proc/self/fd/9 ] && ! [ /etc/default/rustfs -ef /proc/self/fd/9 ]; }; then
+    echo "error: configuration file changed while acquiring its lock; retry" >&2
+    exit 1
+fi
 require_parse=1
 SCRIPT
     fi
@@ -222,7 +239,12 @@ if input_snapshot=$(mktemp -d "${TMPDIR:-/tmp}/rustfs-input.XXXXXX" 2>/dev/null)
     # before allowing awk to publish any part of the configuration.
     # Count raw bytes before CRLF normalization, including a possible extra
     # byte from head. Never parse a truncated configuration.
-    if ! head -c 1048577 /etc/default/rustfs > "$input_snapshot/raw" ||
+    if [ "${require_parse:-0}" -eq 1 ]; then
+        head -c 1048577 <&9 > "$input_snapshot/raw" || parse_failed=1
+    else
+        head -c 1048577 /etc/default/rustfs > "$input_snapshot/raw" || parse_failed=1
+    fi
+    if [ "$parse_failed" -ne 0 ] ||
         ! input_bytes=$(wc -c < "$input_snapshot/raw") ||
         ! [ "$input_bytes" -le 1048576 ] ||
         ! LC_ALL=C tr '\000' '\037' < "$input_snapshot/raw" > "$input_snapshot/text"; then
@@ -233,7 +255,7 @@ else
     parse_failed=1
 fi
 if [ "$parse_failed" -eq 0 ]; then
-configured_paths=$(LC_ALL=C awk '
+configured_paths=$(LC_ALL=C awk -v strict_refresh="${require_parse:-0}" '
 BEGIN {
     MAX_PATHS = 10000
     MAX_RANGES = 8
@@ -272,13 +294,16 @@ function is_protected_path(path) {
     if (path ~ /^\/(opt|srv|mnt|media)$/) return 1
     return 0
 }
+function base_writable(path) {
+    return path ~ /^\/(data\/rustfs|opt\/rustfs|var\/lib\/rustfs|var\/log\/rustfs)(\/|$)/ || path == "/etc/default/rustfs"
+}
 function valid_path(path,    n, parts, i, comp) {
     if (path == "" || path == "/" || substr(path, 1, 1) != "/") return 0
     if (length(path) > MAX_PATH_LEN) return 0
     if (path ~ /[\001-\037\177]/) return 0
     if (index(path, "\\") > 0 || index(path, "\"") > 0) return 0
     if (path ~ /\/\//) return 0
-    if (is_protected_path(path)) return 0
+    if (is_protected_path(path) && !(strict_refresh && base_writable(path))) return 0
     n = split(path, parts, "/")
     for (i = 2; i <= n; i++) {
         comp = parts[i]
@@ -459,7 +484,7 @@ function emit_token(token, is_url,    path, slash, count, k, ok, p, new_count, t
         p = tmp_paths[k]
         if (p in printed) continue
         printed[p] = 1
-        print p
+        if (!(strict_refresh && base_writable(p))) print p
     }
     for (p in token_seen) seen[p] = 1
     budget -= new_count
@@ -473,7 +498,7 @@ function emit_literal_path(token,    path) {
     if (budget <= 0) return 0
     seen[path] = 1
     printed[path] = 1
-    print path
+    if (!(strict_refresh && base_writable(path))) print path
     budget--
     return 1
 }
@@ -588,7 +613,36 @@ function parse_tokens(raw,    i, n, ch, next_ch, j, c) {
     }
     return 1
 }
-function process_line(logical,    eq, key, kind, k, count, words, j) {
+function process_assignment(key, raw,    kind, k, count, words, j, word, accepted) {
+    kind = (key == "RUSTFS_VOLUMES" || key == "MINIO_VOLUMES") ? "volumes" : "path"
+    if (!parse_tokens(raw)) {
+        if (strict_refresh) parse_fatal = 1
+        return
+    }
+    if (kind == "volumes") {
+        for (k = 1; k <= tcount; k++) {
+            count = split(tokens[k], words, /[[:space:]]+/)
+            for (j = 1; j <= count; j++) {
+                word = words[j]
+                if (word == "") continue
+                if (++word_total > MAX_WORDS) {
+                    parse_fatal = 1
+                    return
+                }
+                if (word ~ /^https?:\/\//) accepted = emit_token(word, 1)
+                else if (substr(word, 1, 1) == "/") accepted = emit_token(word, 0)
+                else accepted = (word !~ /(^|\/)\.\.(\/|$)/ && word !~ /:\/\//)
+                if (strict_refresh && !accepted) parse_fatal = 1
+            }
+        }
+    } else {
+        if (tcount == 0 || (tcount == 1 && tokens[1] == "")) return
+        if (tcount != 1 || !emit_literal_path(tokens[1])) {
+            if (strict_refresh) parse_fatal = 1
+        }
+    }
+}
+function process_line(logical,    eq, key) {
     sub(/^[ \t]+/, "", logical)
     sub(/^export[ \t]+/, "", logical)
     eq = index(logical, "=")
@@ -596,24 +650,11 @@ function process_line(logical,    eq, key, kind, k, count, words, j) {
     key = substr(logical, 1, eq - 1)
     sub(/[ \t]+$/, "", key)
     if (key !~ /^(RUSTFS_CONFIG_FILE|RUSTFS_VOLUMES|MINIO_VOLUMES|RUSTFS_TARGET_STORE_DIR|RUSTFS_OBS_LOG_DIRECTORY|RUSTFS_KMS_KEY_DIR|RUSTFS_TLS_PUBLISH_DIR|RUSTFS_KMS_BACKUP_DIR|RUSTFS_RUNTIME_DIAL9_OUTPUT_DIR|(RUSTFS|MINIO)_[A-Z0-9_]*_QUEUE_DIR(_[A-Z0-9_]+)?)$/) return
-    kind = (key == "RUSTFS_VOLUMES" || key == "MINIO_VOLUMES") ? "volumes" : "path"
-    if (!parse_tokens(substr(logical, eq + 1))) return
-    if (kind == "volumes") {
-        for (k = 1; k <= tcount; k++) {
-            count = split(tokens[k], words, /[[:space:]]+/)
-            for (j = 1; j <= count; j++) {
-                if (words[j] == "") continue
-                if (++word_total > MAX_WORDS) {
-                    parse_fatal = 1
-                    return 0
-                }
-                if (words[j] ~ /^https?:\/\//) emit_token(words[j], 1)
-                else if (substr(words[j], 1, 1) == "/") emit_token(words[j], 0)
-            }
-        }
+    if (strict_refresh) {
+        if (!(key in saved_values)) saved_keys[++saved_count] = key
+        saved_values[key] = substr(logical, eq + 1)
     } else {
-        if (tcount != 1) return
-        emit_literal_path(tokens[1])
+        process_assignment(key, substr(logical, eq + 1))
     }
 }
 {
@@ -693,6 +734,14 @@ END {
         process_line(pending)
         if (parse_fatal) exit 2
     }
+    if (strict_refresh) {
+        for (saved_i = 1; saved_i <= saved_count; saved_i++) {
+            key = saved_keys[saved_i]
+            if (key == "MINIO_VOLUMES" && ("RUSTFS_VOLUMES" in saved_values)) continue
+            process_assignment(key, saved_values[key])
+            if (parse_fatal) exit 2
+        }
+    }
 }
 ' < "$input_snapshot/text") || parse_failed=1
 fi
@@ -719,6 +768,7 @@ if [ "$parse_failed" -eq 0 ] && [ -n "$configured_paths" ]; then
         esac
         if path_has_symlink_component "$path"; then
             echo "warning: ignoring configured path with unsafe or symlinked component: $path" >&2
+            if [ "${require_parse:-0}" -eq 1 ]; then exit 1; fi
             continue
         fi
         printf '%s\n' "$path" >> "$filtered_paths_file"
@@ -727,6 +777,13 @@ $configured_paths
 EOF
     configured_paths=$(cat "$filtered_paths_file")
     cleanup_path_temp
+fi
+if [ "${require_parse:-0}" -eq 1 ] && {
+    [ -L /etc/default/rustfs ] ||
+    { [ -e /proc/self/fd/9 ] && ! [ /etc/default/rustfs -ef /proc/self/fd/9 ]; }
+}; then
+    echo "error: configuration file changed during refresh; retry" >&2
+    exit 1
 fi
 if [ -n "$configured_paths" ]; then
     if [ ! -L "$dropin_dir" ] && { [ ! -e "$dropin_dir" ] || [ -d "$dropin_dir" ]; } && [ ! -L "$dropin_file" ]; then

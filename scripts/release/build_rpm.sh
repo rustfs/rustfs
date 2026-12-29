@@ -9,7 +9,7 @@ echo "Building RPM for ${RPM_ARCH} (${LIBC})"
 
 # gnu binaries dynamically link glibc and must declare it; musl
 # binaries are statically linked and need no libc dependency.
-depends_args=()
+depends_args=(--depends /usr/bin/flock)
 if [[ -n "$RPM_DEPENDS" ]]; then
   depends_args+=(--depends "$RPM_DEPENDS")
 fi
