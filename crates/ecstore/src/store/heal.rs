@@ -2268,8 +2268,15 @@ impl ECStore {
         version_id: &str,
         opts: &HealOpts,
     ) -> Result<HealObjectStorageResult> {
-        self.heal_object_with_absence_proof(bucket, object, version_id, opts, true)
-            .await
+        let mut result = self
+            .heal_object_with_absence_proof(bucket, object, version_id, opts, true)
+            .await?;
+        // The report carries the caller's ID. The selected storage version is
+        // recorded independently in resolved_version_id.
+        if version_id.is_empty() && result.item.version_id == crate::set_disk::SetDisks::MRF_NULL_VERSION {
+            result.item.version_id.clear();
+        }
+        Ok(result)
     }
 
     async fn heal_object_with_absence_proof(

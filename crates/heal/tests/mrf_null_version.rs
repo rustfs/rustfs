@@ -114,6 +114,7 @@ async fn durable_mrf_targets_historical_null_not_latest() {
             .unwrap();
         assert!(observed.error.is_none(), "{:?}", observed.error);
         assert_eq!(observed.item.resolved_version_id, Some([0; 16]));
+        assert!(observed.item.version_id.is_empty());
         assert!(observed.absence.is_none());
         let absent = store
             .heal_mrf_object_at_incarnation(bucket, "absent", "", incarnation, &diagnostic)
@@ -129,6 +130,7 @@ async fn durable_mrf_targets_historical_null_not_latest() {
             .unwrap();
         assert!(result.error.is_none(), "{:?}", result.error);
         assert_eq!(result.item.resolved_version_id, Some(*expected.as_bytes()));
+        assert_eq!(result.item.version_id, selector.unwrap_or_default());
         assert!(result.item.legacy_identity_unverified);
         assert!(result.receipt.is_none(), "legacy bytes must not earn a verified receipt");
     }
