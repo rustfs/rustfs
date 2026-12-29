@@ -498,6 +498,30 @@ pub const XML_BUCKET_CONFIG_FILES: [&str; 13] = [
     BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG,
 ];
 
+/// The time of an edit made here, for records that sites exchange and order by their time.
+///
+/// It is later than `replaced`, the time of the record that it replaces, also when that came from a site whose clock is
+/// ahead. And it differs from the time of an edit made elsewhere in the same microsecond: a change that reaches two sites
+/// at once releases the edits that wait for its lock on both of them, and with equal times each site would take the edit
+/// of the other. Where the clock counts no nanoseconds, these digits tell the processes apart.
+pub fn local_edit_stamp(replaced: Option<OffsetDateTime>) -> OffsetDateTime {
+    static WRITER: std::sync::LazyLock<time::Duration> = std::sync::LazyLock::new(|| {
+        use std::hash::{BuildHasher as _, RandomState};
+        let digits = RandomState::new().hash_one(std::process::id()) % 999 + 1;
+        time::Duration::nanoseconds(digits as i64)
+    });
+    edit_stamp(OffsetDateTime::now_utc(), replaced, *WRITER)
+}
+
+fn edit_stamp(now: OffsetDateTime, replaced: Option<OffsetDateTime>, writer: time::Duration) -> OffsetDateTime {
+    let whole_micros = |at: OffsetDateTime| at - time::Duration::nanoseconds(i64::from(at.nanosecond() % 1_000));
+    match replaced {
+        Some(replaced) if replaced >= now => whole_micros(replaced).saturating_add(time::Duration::microseconds(1) + writer),
+        _ if now.nanosecond().is_multiple_of(1_000) => now + writer,
+        _ => now,
+    }
+}
+
 impl BucketMetadata {
     /// Whether the stored XML sub-configuration `config_file` has bytes that
     /// cannot be parsed. Non-XML config files report `false`: they carry their
@@ -1638,24 +1662,34 @@ impl BucketMetadata {
     /// Replace one config payload and stamp its `*_config_updated_at` with the
     /// local clock. This is the entry for edits that originate here: the
     /// local write time is the edit's source time.
+    ///
+    /// The stamp is later than the one it replaces, also when that came from a
+    /// site whose clock is ahead. Otherwise the peers would ignore this edit.
     pub fn update_config(&mut self, config_file: &str, data: Vec<u8>) -> Result<OffsetDateTime> {
-        let mut updated = OffsetDateTime::now_utc();
-        let previous_revision = match config_file {
-            BUCKET_DURABILITY_CONFIG => self.durability_config_updated_at,
-            BUCKET_ETAG_CONFIG => self.etag_config_updated_at,
-            BUCKET_CORS_CONFIG => self.cors_config_updated_at,
-            BUCKET_QUOTA_CONFIG_FILE => self.quota_config_updated_at,
-            BUCKET_TAGGING_CONFIG => self.tagging_config_updated_at,
-            BUCKET_ENGINE_CONFIG => self.engine_config_updated_at,
-            BUCKET_ON_DEMAND_MIGRATION_CONFIG => self.on_demand_migration_config_updated_at,
-            _ => return self.update_config_at(config_file, data, updated),
+        let replaced = match config_file {
+            BUCKET_DURABILITY_CONFIG => Some(self.durability_config_updated_at),
+            BUCKET_ETAG_CONFIG => Some(self.etag_config_updated_at),
+            BUCKET_ENGINE_CONFIG => Some(self.engine_config_updated_at),
+            BUCKET_ON_DEMAND_MIGRATION_CONFIG => Some(self.on_demand_migration_config_updated_at),
+            _ => self.replicated_config_updated_at(config_file),
         };
-        if updated <= previous_revision {
-            updated = previous_revision
-                .checked_add(time::Duration::nanoseconds(1))
-                .ok_or(Error::PreconditionFailed)?;
-        }
+        let updated = local_edit_stamp(replaced);
         self.update_config_at(config_file, data, updated)
+    }
+
+    /// The stamp of a config that sites exchange as a whole and order by its
+    /// time. Lifecycle and replication rules are merged and not listed here.
+    pub(crate) fn replicated_config_updated_at(&self, config_file: &str) -> Option<OffsetDateTime> {
+        match config_file {
+            BUCKET_POLICY_CONFIG => Some(self.policy_config_updated_at),
+            BUCKET_TAGGING_CONFIG => Some(self.tagging_config_updated_at),
+            BUCKET_VERSIONING_CONFIG => Some(self.versioning_config_updated_at),
+            OBJECT_LOCK_CONFIG => Some(self.object_lock_config_updated_at),
+            BUCKET_SSECONFIG => Some(self.encryption_config_updated_at),
+            BUCKET_QUOTA_CONFIG_FILE => Some(self.quota_config_updated_at),
+            BUCKET_CORS_CONFIG => Some(self.cors_config_updated_at),
+            _ => None,
+        }
     }
 
     /// [`Self::update_config`] with an explicit `updated_at` stamp.
@@ -2656,6 +2690,44 @@ mod test {
             .update_config(BUCKET_TAGGING_CONFIG, Vec::new())
             .expect("deletion repairs legacy corruption");
         assert!(metadata.tagging_config_xml.is_empty());
+    }
+
+    #[test]
+    fn edits_of_two_writers_never_have_the_same_time() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time") + time::Duration::microseconds(7);
+        let [first, second] = [1, 999].map(time::Duration::nanoseconds);
+        let ahead = now + time::Duration::nanoseconds(300_500);
+        for replaced in [None, Some(now - time::Duration::seconds(1)), Some(now), Some(ahead)] {
+            let stamps = [first, second].map(|writer| edit_stamp(now, replaced, writer));
+            assert_ne!(stamps[0], stamps[1], "{replaced:?}");
+            for stamp in stamps {
+                assert!(stamp >= now && replaced.is_none_or(|replaced| stamp > replaced), "{replaced:?} {stamp}");
+                assert!(stamp - now.max(replaced.unwrap_or(now)) <= time::Duration::microseconds(2));
+            }
+        }
+        let precise = now + time::Duration::nanoseconds(123);
+        assert_eq!(edit_stamp(precise, None, first), precise, "a clock that counts nanoseconds needs no help");
+    }
+
+    #[test]
+    fn a_local_edit_is_later_than_the_peer_edit_that_it_replaces() {
+        let mut metadata = BucketMetadata::new("clock-ahead");
+        let policy = br#"{"Version":"2012-10-17","Statement":[]}"#.to_vec();
+        let ahead = OffsetDateTime::now_utc() + time::Duration::minutes(5);
+        metadata
+            .update_config_at(BUCKET_POLICY_CONFIG, policy.clone(), ahead)
+            .expect("edit of a site whose clock is ahead");
+        assert!(metadata.update_config(BUCKET_POLICY_CONFIG, policy).expect("local edit") > ahead);
+        assert!(
+            metadata
+                .update_config(BUCKET_POLICY_CONFIG, Vec::new())
+                .expect("local removal")
+                > ahead
+        );
+        let tagging = metadata
+            .update_config(BUCKET_TAGGING_CONFIG, Vec::new())
+            .expect("another config");
+        assert!(tagging < ahead, "each config has its own time");
     }
 
     #[test]

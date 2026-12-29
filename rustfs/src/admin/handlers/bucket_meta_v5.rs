@@ -11,6 +11,7 @@ mod receipt;
 mod tests;
 
 use super::admin_v5::{deployment_methods, etag_mismatch, read_json_body_with_validated_query};
+use super::bucket_meta::stamp_imported_item;
 use super::bucket_settings_v5::{authenticate_settings_request, present_value};
 use super::operation_claims_v5::{caller_digest, credential_digest};
 use super::pagination_v5::parse_query;
@@ -40,6 +41,7 @@ use http::StatusCode;
 use matchit::Params;
 use receipt::{Key, Outcome, Receipt};
 pub(super) use receipt::{list_ids, visible};
+use rustfs_madmin::SRBucketMeta;
 use rustfs_policy::policy::action::{Action, AdminAction};
 use rustfs_s3_types::{S3Error, S3Result, s3_error};
 use serde::{Deserialize, Serialize};
@@ -286,18 +288,29 @@ impl Changes {
         };
         let result = current.import_metadata(self.files, lock).await;
         drop(targets_guard);
-        match result {
+        let written = match result {
             Err(StorageError::PreconditionFailed | StorageError::BucketNotFound(_)) => return Outcome::Failed,
             Err(_) => return Outcome::Unconfirmed,
-            Ok(()) => {}
-        }
+            Ok(written) => written,
+        };
         let mut outcome = Outcome::Applied;
         for hook in self.hooks {
-            if site_replication_bucket_meta_hook(hook).await.is_err() {
+            let sent = match Self::stamped(hook, &written) {
+                Some(item) => site_replication_bucket_meta_hook(item).await.is_ok(),
+                None => false,
+            };
+            if !sent {
                 outcome = Outcome::Unconfirmed;
             }
         }
         outcome
+    }
+
+    /// The item with the time at which its file was stored. Without that time it must not be sent: a site with a setting that
+    /// is newer than the archive would accept the request and ignore the item.
+    fn stamped((file, item): (&'static str, SRBucketMeta), written: &[(&'static str, OffsetDateTime)]) -> Option<SRBucketMeta> {
+        let (_, written_at) = written.iter().find(|(name, _)| *name == file)?;
+        Some(stamp_imported_item(item, *written_at))
     }
 }
 

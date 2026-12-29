@@ -169,10 +169,11 @@ fn lifecycle_has_abort_multipart_rules(config: &PersistedLifecycleConfiguration)
 async fn publish_standard_lifecycle_update(
     bucket: &str,
     input_cfg: &PersistedLifecycleConfiguration,
+    updated_at: time::OffsetDateTime,
     store: Option<Arc<ECStore>>,
     request_context: Option<request_context::RequestContext>,
 ) -> S3Result<()> {
-    let mut item = sr_bucket_meta_item(bucket.to_owned(), "lc-config");
+    let mut item = sr_bucket_meta_item(bucket.to_owned(), "lc-config", updated_at);
     item.expiry_lc_config =
         Some(serialize_config(input_cfg).and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?);
     // The item travels with the expiry axis, not the wall clock: a site
@@ -220,8 +221,8 @@ async fn publish_standard_lifecycle_update(
     Ok(())
 }
 
-async fn publish_standard_lifecycle_delete(bucket: &str) {
-    let item = sr_bucket_meta_item(bucket.to_owned(), "lc-config");
+async fn publish_standard_lifecycle_delete(bucket: &str, updated_at: time::OffsetDateTime) {
+    let item = sr_bucket_meta_item(bucket.to_owned(), "lc-config", updated_at);
     if let Err(err) = site_replication_bucket_meta_hook(item).await {
         warn!(bucket = %bucket, error = ?err, "site replication bucket lifecycle delete hook failed");
     }
@@ -273,7 +274,7 @@ pub(crate) async fn replace_bucket_standard_lifecycle(
         }
         serialize_config(&next)?
     };
-    snapshot.replace_standard_lifecycle(data).await.map_err(|error| match error {
+    let updated_at = snapshot.replace_standard_lifecycle(data).await.map_err(|error| match error {
         StorageError::PreconditionFailed | StorageError::BucketNotFound(_) => {
             let mut conflict = S3Error::new(S3ErrorCode::Custom("EtagMismatch".into()));
             conflict.set_status_code(StatusCode::CONFLICT);
@@ -297,9 +298,9 @@ pub(crate) async fn replace_bucket_standard_lifecycle(
     )
     .await;
     if is_clear {
-        publish_standard_lifecycle_delete(bucket).await;
+        publish_standard_lifecycle_delete(bucket, updated_at).await;
     } else {
-        publish_standard_lifecycle_update(bucket, &next, Some(context.object_store()), request_context).await?;
+        publish_standard_lifecycle_update(bucket, &next, updated_at, Some(context.object_store()), request_context).await?;
     }
     Ok(())
 }
@@ -326,13 +327,14 @@ impl DefaultBucketUsecase {
                         .await
                         .map_err(ApiError::from)?;
 
-                    delete_bucket_config_for_incarnation(bucket, BUCKET_LIFECYCLE_CONFIG, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
+                    let updated_at =
+                        delete_bucket_config_for_incarnation(bucket, BUCKET_LIFECYCLE_CONFIG, expected_incarnation_id)
+                            .await
+                            .map_err(ApiError::from)?;
 
                     notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket lifecycle", request_context, true).await;
 
-                    publish_standard_lifecycle_delete(bucket).await;
+                    publish_standard_lifecycle_delete(bucket, updated_at).await;
 
                     Ok(gateway_dto::DeleteBucketLifecycleOutput::default())
                 }
@@ -497,15 +499,17 @@ impl DefaultBucketUsecase {
                         };
                         input_cfg.expiry_updated_at = previous_expiry_updated_at;
                         let data = serialize_config(&input_cfg)?;
-                        update_bucket_config_for_incarnation(bucket, BUCKET_LIFECYCLE_CONFIG, data, expected_incarnation_id)
-                            .await
-                            .map_err(ApiError::from)?;
+                        let updated_at =
+                            update_bucket_config_for_incarnation(bucket, BUCKET_LIFECYCLE_CONFIG, data, expected_incarnation_id)
+                                .await
+                                .map_err(ApiError::from)?;
 
                         notify_bucket_metadata_reload(bucket.to_owned(), "put bucket lifecycle", request_context, true).await;
 
                         publish_standard_lifecycle_update(
                             bucket,
                             &input_cfg,
+                            updated_at,
                             self.object_store(),
                             envelope.request_context().cloned(),
                         )

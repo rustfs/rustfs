@@ -684,6 +684,7 @@ impl Operation for ImportBucketMetadata {
         };
 
         let update_at = OffsetDateTime::now_utc();
+        let mut imported = HashMap::<String, BTreeSet<String>>::new();
 
         // Second pass: process file contents
         for (file_path, content) in file_contents {
@@ -784,6 +785,10 @@ impl Operation for ImportBucketMetadata {
 
                 _ => {}
             }
+            imported
+                .entry(bucket_name.to_string())
+                .or_default()
+                .insert(conf_name.to_string());
         }
 
         for (bucket_name, metadata) in &bucket_metadatas {
@@ -791,10 +796,9 @@ impl Operation for ImportBucketMetadata {
                 .get(bucket_name)
                 .ok_or_else(|| s3_error!(InternalError, "missing import settings"))?;
             for (config_file, mut data) in imported_configs_to_persist(metadata) {
-                // Never replay an omitted lock or versioning file from the earlier disk snapshot.
-                if (config_file == OBJECT_LOCK_CONFIG && !protection.object_lock)
-                    || (config_file == BUCKET_VERSIONING_CONFIG && protection.versioning.is_none())
-                {
+                // The snapshot also holds the settings that were not imported. Writing them again could undo a change made
+                // here since, and would win over a newer one on another site.
+                if !imported.get(bucket_name).is_some_and(|files| files.contains(config_file)) {
                     continue;
                 }
                 let site_replication_item = prepare_imported_config(bucket_name, metadata, config_file, &mut data)?;
@@ -835,25 +839,28 @@ impl Operation for ImportBucketMetadata {
                 } else {
                     metadata_sys::update_if_incarnation(bucket_name, config_file, data, metadata.bucket_incarnation_id).await
                 };
-                if let Err(e) = persist_result {
-                    warn!(
-                        event = EVENT_ADMIN_BUCKET_META_STATE,
-                        component = LOG_COMPONENT_ADMIN,
-                        subsystem = LOG_SUBSYSTEM_BUCKET_META,
-                        action = "import_bucket_metadata",
-                        result = "config_persist_failed",
-                        bucket = %bucket_name,
-                        config_name = %config_file,
-                        error = %e,
-                        "admin bucket meta state"
-                    );
-                    return Err(s3_error!(
-                        InternalError,
-                        "failed to persist imported bucket metadata for {bucket_name}/{config_file}: {e}"
-                    ));
-                }
+                let written_at = match persist_result {
+                    Ok(written_at) => written_at,
+                    Err(e) => {
+                        warn!(
+                            event = EVENT_ADMIN_BUCKET_META_STATE,
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_BUCKET_META,
+                            action = "import_bucket_metadata",
+                            result = "config_persist_failed",
+                            bucket = %bucket_name,
+                            config_name = %config_file,
+                            error = %e,
+                            "admin bucket meta state"
+                        );
+                        return Err(s3_error!(
+                            InternalError,
+                            "failed to persist imported bucket metadata for {bucket_name}/{config_file}: {e}"
+                        ));
+                    }
+                };
                 drop(targets_guard);
-                if let Some(item) = site_replication_item
+                if let Some(item) = site_replication_item.map(|item| stamp_imported_item(item, written_at))
                     && let Err(err) = site_replication_bucket_meta_hook(item).await
                 {
                     warn!(
@@ -1250,6 +1257,16 @@ fn site_replication_bucket_meta_item(bucket_name: &str, item_type: &str, updated
         api_version: Some(SITE_REPL_API_VERSION.to_string()),
         ..Default::default()
     }
+}
+
+/// The peers must see the time stored here. A long import writes a config well after its start, and an older time would
+/// lose there against a change that this write has replaced here.
+pub(super) fn stamp_imported_item(mut item: SRBucketMeta, written_at: OffsetDateTime) -> SRBucketMeta {
+    item.updated_at = Some(written_at);
+    if item.expiry_updated_at.is_some() {
+        item.expiry_updated_at = Some(written_at);
+    }
+    item
 }
 
 fn set_imported_config_string(target: &mut Option<String>, config_file: &str, data: &[u8]) -> S3Result<()> {
@@ -2765,6 +2782,49 @@ mod backup_zip_compatibility_tests {
             SUSPENDED_VERSIONING_XML,
             "the accepted empty bucket selector must apply the archive"
         );
+    }
+
+    /// The other settings can have changed here or on another site since they were read. An import that writes them again
+    /// makes the old values the newest ones, and the peers take them.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_import_writes_only_the_settings_that_it_contains() {
+        let (_temp, _env) = setup_backup_test_bucket().await;
+        let policy = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":"*","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::{BUCKET}/*"]}}]}}"#
+        );
+        for (config_file, stored) in [
+            (BUCKET_POLICY_CONFIG, policy.as_bytes()),
+            (BUCKET_SSECONFIG, SSE_XML),
+            (BUCKET_TAGGING_CONFIG, b"<Tagging><TagSet></TagSet></Tagging>".as_slice()),
+        ] {
+            metadata_sys::update(BUCKET, config_file, stored.to_vec())
+                .await
+                .expect("setting before the import");
+        }
+        let before = metadata_sys::get_config_from_disk(BUCKET)
+            .await
+            .expect("read before the import");
+
+        // One of the settings in the archive is unreadable, and the stored one stays as it is too.
+        let archive = zip_with_entries(
+            BUCKET,
+            &[
+                (BUCKET_TAGGING_CONFIG, TAGGING_XML),
+                (BUCKET_SSECONFIG, b"unreadable".as_slice()),
+            ],
+        );
+        import_archive(archive).await;
+
+        let after = metadata_sys::get_config_from_disk(BUCKET)
+            .await
+            .expect("read after the import");
+        assert_eq!(after.tagging_config_xml, TAGGING_XML);
+        assert!(after.tagging_config_updated_at > before.tagging_config_updated_at);
+        assert_eq!(after.policy_config_json, before.policy_config_json);
+        assert_eq!(after.policy_config_updated_at, before.policy_config_updated_at);
+        assert_eq!(after.encryption_config_xml, before.encryption_config_xml);
+        assert_eq!(after.encryption_config_updated_at, before.encryption_config_updated_at);
     }
 }
 

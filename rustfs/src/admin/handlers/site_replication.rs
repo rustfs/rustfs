@@ -6941,9 +6941,13 @@ fn apply_bucket_meta_item(item: SRBucketMeta) -> BoxFuture<'static, S3Result<()>
                 }
             } else {
                 if let Some(guard) = lifecycle_guard.as_ref() {
-                    metadata_sys::delete_under_transaction_lock(guard, &item.bucket, config_file)
-                        .await
-                        .map_err(ApiError::from)?;
+                    match incoming_updated_at {
+                        Some(removed_at) => {
+                            metadata_sys::delete_under_transaction_lock_at(guard, &item.bucket, config_file, removed_at).await
+                        }
+                        None => metadata_sys::delete_under_transaction_lock(guard, &item.bucket, config_file).await,
+                    }
+                    .map_err(ApiError::from)?;
                 } else {
                     // A delete is stamped like a write: the source time survives
                     // as the config's `*_config_updated_at`, so a newer source

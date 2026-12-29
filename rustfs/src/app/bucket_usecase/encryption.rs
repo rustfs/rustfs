@@ -114,9 +114,8 @@ pub(crate) async fn replace_bucket_encryption(
         "delete bucket encryption"
     };
     notify_bucket_metadata_reload(bucket.to_owned(), operation, envelope.request_context().cloned(), false).await;
-    let mut item = sr_bucket_meta_item(bucket.to_owned(), "sse-config");
+    let mut item = sr_bucket_meta_item(bucket.to_owned(), "sse-config", updated);
     item.sse_config = document;
-    item.updated_at = Some(updated);
     if site_replication_bucket_meta_hook(item).await.is_err() {
         warn!(
             event = EVENT_SITE_REPLICATION_BUCKET_ENCRYPTION_HOOK_FAILED,
@@ -149,13 +148,13 @@ impl DefaultBucketUsecase {
                     .await
                     .map_err(ApiError::from)?;
 
-                delete_bucket_config_for_incarnation(bucket, BUCKET_SSECONFIG, expected_incarnation_id)
+                let updated_at = delete_bucket_config_for_incarnation(bucket, BUCKET_SSECONFIG, expected_incarnation_id)
                     .await
                     .map_err(ApiError::from)?;
 
                 notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket encryption", request_context, false).await;
 
-                let item = sr_bucket_meta_item(bucket.to_owned(), "sse-config");
+                let item = sr_bucket_meta_item(bucket.to_owned(), "sse-config", updated_at);
                 if let Err(err) = site_replication_bucket_meta_hook(item).await {
                     warn!(bucket = %bucket, error = ?err, "site replication bucket encryption delete hook failed");
                 }
@@ -238,13 +237,14 @@ impl DefaultBucketUsecase {
                         .map_err(ApiError::from)?;
 
                     let data = serialize_config(&server_side_encryption_configuration)?;
-                    update_bucket_config_for_incarnation(bucket, BUCKET_SSECONFIG, data, expected_incarnation_id)
-                        .await
-                        .map_err(ApiError::from)?;
+                    let updated_at =
+                        update_bucket_config_for_incarnation(bucket, BUCKET_SSECONFIG, data, expected_incarnation_id)
+                            .await
+                            .map_err(ApiError::from)?;
 
                     notify_bucket_metadata_reload(bucket.to_owned(), "put bucket encryption", request_context, false).await;
 
-                    let mut item = sr_bucket_meta_item(bucket.to_owned(), "sse-config");
+                    let mut item = sr_bucket_meta_item(bucket.to_owned(), "sse-config", updated_at);
                     item.sse_config = Some(
                         serialize_config(&server_side_encryption_configuration)
                             .and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,

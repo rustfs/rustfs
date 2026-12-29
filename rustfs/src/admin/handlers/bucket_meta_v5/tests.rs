@@ -84,6 +84,20 @@ fn restore_validates_all_members_and_honors_existing_object_lock() {
     assert_eq!(changes.hooks.len(), 1);
 }
 
+/// A site whose setting is newer than the archive answers that all went well, and ignores an item with the time of the archive.
+#[test]
+fn an_imported_setting_is_sent_with_the_time_at_which_it_was_stored() {
+    let backup = Backup::decode(&zip(&[("alpha/tagging.xml", TAGS)])).unwrap();
+    let hook = || backup[0].changes(None).unwrap().hooks.remove(0);
+    let stored_at = OffsetDateTime::now_utc() + time::Duration::minutes(5);
+    let item = Changes::stamped(hook(), &[("policy.json", OffsetDateTime::UNIX_EPOCH), ("tagging.xml", stored_at)]).unwrap();
+    assert_eq!((item.r#type.as_str(), item.updated_at), ("tags", Some(stored_at)));
+    assert!(
+        Changes::stamped(hook(), &[("policy.json", stored_at)]).is_none(),
+        "the time of the archive does not count"
+    );
+}
+
 #[test]
 fn restore_never_binds_source_secrets_or_repair_authorities() {
     let path = "alpha/bucket-targets.json";

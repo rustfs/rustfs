@@ -17,6 +17,7 @@ use crate::store::await_bucket_namespace_operation;
 use futures::FutureExt as _;
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
+use time::OffsetDateTime;
 
 fn revision(row: &BucketMetadata) -> Result<[u8; 32]> {
     // This is the stable, ordered on-disk encoding, not a parsed config map.
@@ -65,11 +66,16 @@ impl BucketSettingsSnapshot {
         self.metadata().map(revision).transpose()
     }
 
-    /// Commit a validated, nonempty selection of backup files as one revision.
+    /// Commit a validated, nonempty selection of backup files as one revision. Returns the time that each file is stored
+    /// with, which is the time that the other sites have to see.
     ///
     /// # Errors
     /// Rejects an invalid selection, changed snapshot, lost lease, unavailable quota protocol or storage error.
-    pub async fn import_metadata(&self, configs: Vec<(&'static str, Vec<u8>)>, attempt: &WriteCommitGuard) -> Result<()> {
+    pub async fn import_metadata(
+        &self,
+        configs: Vec<(&'static str, Vec<u8>)>,
+        attempt: &WriteCommitGuard,
+    ) -> Result<Vec<(&'static str, OffsetDateTime)>> {
         let expected = self.metadata().ok_or(Error::PreconditionFailed)?;
         let digest = revision(expected)?;
         let bucket = &self.bucket;
@@ -92,7 +98,7 @@ impl BucketSettingsSnapshot {
         };
         let (_topology, sys, guard) = self.lock_for_replace(expected).await?;
         let system = sys.read().await.clone();
-        await_bucket_namespace_operation(
+        let written = await_bucket_namespace_operation(
             Some(&guard.lifecycle_guard),
             bucket,
             "bucket metadata import",
@@ -115,11 +121,12 @@ impl BucketSettingsSnapshot {
                         validate_quota_fleet_proof(bucket, proof)?;
                     }
                     let mut _activation = None;
+                    let mut written = Vec::with_capacity(configs.len());
                     for (file, data) in configs {
                         if file == BUCKET_QUOTA_CONFIG_FILE {
                             _activation = BucketMetadataSys::validate_quota_protocol_update(&current, bucket, file, &data)?;
                         }
-                        current.update_config(file, data)?;
+                        written.push((file, current.update_config(file, data)?));
                     }
                     let mut options = ObjectOptions {
                         max_parity: true,
@@ -138,13 +145,14 @@ impl BucketSettingsSnapshot {
                         .await?;
                     guard.ensure_valid(bucket)?;
                     system.set(bucket.to_owned(), Arc::new(current)).await;
-                    Ok(())
+                    Ok(written)
                 }
                 .boxed(),
             ),
         )
         .await?;
-        guard.ensure_valid(bucket)
+        guard.ensure_valid(bucket)?;
+        Ok(written)
     }
 }
 
@@ -190,12 +198,19 @@ mod tests {
             assert!(initial.import_metadata(invalid, &attempt).await.is_err());
             let untouched = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
             assert_eq!(initial.metadata_import_revision().unwrap(), untouched.metadata_import_revision().unwrap());
-            initial.import_metadata(changes.clone(), &attempt).await.unwrap();
+            let written = initial.import_metadata(changes.clone(), &attempt).await.unwrap();
             assert!(matches!(initial.import_metadata(changes, &attempt).await, Err(Error::PreconditionFailed)));
             let updated = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
             let row = updated.metadata().unwrap();
             assert_eq!(row.versioning_config_xml, versioning);
             assert_eq!(row.tagging_config_xml, tags);
+            assert_eq!(
+                written,
+                [
+                    (BUCKET_VERSIONING_CONFIG, row.versioning_config_updated_at),
+                    (BUCKET_TAGGING_CONFIG, row.tagging_config_updated_at),
+                ]
+            );
             assert_ne!(updated.metadata_import_revision().unwrap(), initial.metadata_import_revision().unwrap());
         })
         .await

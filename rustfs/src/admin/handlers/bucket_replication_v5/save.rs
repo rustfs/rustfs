@@ -225,10 +225,10 @@ async fn save_rule(
             .await
             .map_err(|_| s3_error!(ServiceUnavailable));
     }
-    let mut item = sr_bucket_meta_item(bucket.to_owned(), "replication-config");
-    if propagate {
-        item.replication_config = Some(String::from_utf8(rules.clone()).map_err(|_| s3_error!(ServiceUnavailable))?);
-    }
+    let replication_config = propagate
+        .then(|| String::from_utf8(rules.clone()))
+        .transpose()
+        .map_err(|_| s3_error!(ServiceUnavailable))?;
     let targets_guard = lock_bucket_targets_metadata(bucket).await;
     if attempt.is_lock_lost() {
         return Err(s3_error!(ServiceUnavailable));
@@ -286,7 +286,8 @@ async fn save_rule(
     if attempt.is_lock_lost() {
         return Err(s3_error!(ServiceUnavailable));
     }
-    item.updated_at = Some(commit.revision);
+    let mut item = sr_bucket_meta_item(bucket.to_owned(), "replication-config", commit.revision);
+    item.replication_config = replication_config;
     let outcome = if site_replication_bucket_meta_hook(item).await.is_ok() {
         SitePropagationOutcome::Succeeded
     } else {

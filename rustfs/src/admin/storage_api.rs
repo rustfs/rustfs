@@ -498,6 +498,17 @@ pub(crate) mod metadata_sys {
         )
     }
 
+    pub(crate) fn delete_under_transaction_lock_at<'a>(
+        guard: &'a super::ecstore_bucket::metadata_sys::BucketMetadataMutationGuard,
+        bucket: &'a str,
+        config_file: &'a str,
+        updated_at: OffsetDateTime,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            super::ecstore_bucket::metadata_sys::delete_under_transaction_lock_at(guard, bucket, config_file, updated_at).await
+        })
+    }
+
     pub(crate) fn update_bucket_targets_under_transaction_lock<'a>(
         guard: &'a super::ecstore_bucket::metadata_sys::BucketMetadataMutationGuard,
         bucket: &'a str,

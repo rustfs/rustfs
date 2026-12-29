@@ -1470,6 +1470,19 @@ pub fn delete_under_transaction_lock<'a>(
     })
 }
 
+/// [`delete_under_transaction_lock`] for a replicated removal, which keeps the time of its source.
+pub fn delete_under_transaction_lock_at<'a>(
+    guard: &'a BucketMetadataMutationGuard,
+    bucket: &'a str,
+    config_file: &'a str,
+    updated_at: OffsetDateTime,
+) -> BoxFuture<'a, Result<OffsetDateTime>> {
+    Box::pin(async move {
+        guard.ensure_valid(bucket)?;
+        delete_under_config_write_guard(get_bucket_metadata_sys()?, guard, config_file, Some(updated_at)).await
+    })
+}
+
 pub fn update_quota_if_incarnation<'a>(
     bucket: &'a str,
     data: Vec<u8>,
@@ -5191,6 +5204,16 @@ impl BucketMetadataSys {
             .await?;
         if !bm.bucket_incarnation_sidecar || bm.bucket_incarnation_id != expected_incarnation_id {
             return Err(Error::BucketNotFound(bucket.to_string()));
+        }
+
+        // The caller judged a replicated edit before it had the lock. A newer
+        // edit may have been stored since, and this one must not undo it.
+        // A config that was never set carries the time of the bucket.
+        if let Some(stored) = bm.replicated_config_updated_at(config_file)
+            && stored != bm.created
+            && updated_at.is_some_and(|updated_at| updated_at < stored)
+        {
+            return Ok(stored);
         }
 
         let _quota_activation = Self::validate_quota_protocol_update(&bm, bucket, config_file, &data)?;
@@ -10119,6 +10142,37 @@ mod tests {
         assert!(stamped >= before, "the plain delete path must keep stamping the local clock");
         let reloaded = metadata_sys.get_config_from_disk(bucket).await.expect("reload from disk");
         assert_eq!(reloaded.policy_config_updated_at, stamped);
+    }
+
+    /// Two sites edit the same config at the same time. The older edit passed the receiver's check before the newer one was
+    /// stored and gets the lock after it.
+    #[tokio::test]
+    async fn a_replicated_edit_that_was_overtaken_does_not_replace_the_newer_one() {
+        let (dirs, ecstore) = isolated_store_over_temp_disks().await;
+        let bucket = "overtaken-config";
+        for dir in &dirs {
+            std::fs::create_dir_all(dir.path().join(bucket)).expect("bucket volume should be created");
+        }
+        let sys = Arc::new(RwLock::new(BucketMetadataSys::new(ecstore)));
+        let tagging = |value: &str| {
+            format!("<Tagging><TagSet><Tag><Key>w</Key><Value>{value}</Value></Tag></TagSet></Tagging>").into_bytes()
+        };
+        let newer = OffsetDateTime::now_utc() - Duration::from_secs(60);
+        let older = newer - Duration::from_secs(1);
+        let write = |value: &str, at| {
+            update_with_sys_expected(sys.clone(), bucket, BUCKET_TAGGING_CONFIG, tagging(value), None, Some(at))
+        };
+        assert_eq!(write("newer", newer).await.expect("newer edit"), newer);
+        assert_eq!(write("older", older).await.expect("overtaken edit"), newer);
+        let removed = delete_with_sys_expected(sys.clone(), bucket, BUCKET_TAGGING_CONFIG, None, Some(older)).await;
+        assert_eq!(removed.expect("overtaken removal"), newer);
+
+        let metadata_sys = sys.read().await.clone();
+        let stored = metadata_sys.get_config_from_disk(bucket).await.expect("reload from disk");
+        assert_eq!(stored.tagging_config_xml, tagging("newer"));
+        assert_eq!(stored.tagging_config_updated_at, newer);
+        let local = delete_with_sys(sys.clone(), bucket, BUCKET_TAGGING_CONFIG).await;
+        assert!(local.expect("local removal") > newer);
     }
 
     /// The load and the persisted write share one write guard, so concurrent
