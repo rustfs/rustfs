@@ -89,3 +89,20 @@ fn vector_missing_request_context_preserves_managed_error_cause() {
         assert_eq!(service_error(Operation::GetVectors, error).code(), ErrorCode::InternalServer);
     });
 }
+
+#[test]
+fn vector_write_conflicts_map_to_retryable_conflict() {
+    for operation in [Operation::PutVectors, Operation::DeleteVectors] {
+        let error =
+            VectorServiceError::Dataset(crate::vector::lance::DatasetError::Manifest(LanceManifestError::ExpectedHeadConflict));
+        assert_eq!(service_error(operation, error).code(), ErrorCode::Conflict);
+    }
+    for error in [
+        VectorServiceError::Manifest(LanceManifestError::ExpectedHeadConflict),
+        VectorServiceError::Manifest(LanceManifestError::Catalog(crate::table_catalog::TableCatalogStoreError::Conflict(
+            "catalog head changed".into(),
+        ))),
+    ] {
+        assert_eq!(service_error(Operation::PutVectors, error).code(), ErrorCode::Conflict);
+    }
+}

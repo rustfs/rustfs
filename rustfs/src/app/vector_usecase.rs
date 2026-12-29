@@ -54,7 +54,7 @@ pub(crate) const VECTOR_MANIFEST_LIMITS: ManifestIoLimits = ManifestIoLimits {
     max_manifest_bytes: std::num::NonZeroU64::new(64 * 1024 * 1024).expect("positive manifest read limit"),
     max_concurrent_reads: NonZeroUsize::new(4).expect("positive manifest concurrency"),
 };
-pub(crate) const VECTOR_WRITE_ATTEMPTS: NonZeroUsize = NonZeroUsize::new(3).expect("positive Vector write attempt limit");
+pub(crate) const VECTOR_WRITE_ATTEMPTS: NonZeroUsize = NonZeroUsize::new(10).expect("positive Vector write attempt limit");
 
 type Backend = EcStoreTableCatalogObjectBackend<crate::app::storage_api::bucket_usecase::ECStore>;
 type Catalog = ObjectTableCatalogStore<Backend>;
@@ -943,7 +943,11 @@ fn service_error(operation: Operation, error: VectorServiceError) -> ProtocolErr
             ProtocolError::validation(path, error.to_string())
         }
         VectorServiceError::OperationUnavailable(_) => unavailable(),
-        VectorServiceError::Manifest(crate::vector::lance::LanceManifestError::ExpectedHeadConflict) => {
+        VectorServiceError::Manifest(
+            crate::vector::lance::LanceManifestError::ExpectedHeadConflict
+            | crate::vector::lance::LanceManifestError::Catalog(crate::table_catalog::TableCatalogStoreError::Conflict(_)),
+        ) => ProtocolError::new(ErrorCode::Conflict, "Vector Index changed"),
+        VectorServiceError::Dataset(error) if error.is_definite_conflict() => {
             ProtocolError::new(ErrorCode::Conflict, "Vector Index changed")
         }
         _ => ProtocolError::new(ErrorCode::InternalServer, "Vector operation failed"),
