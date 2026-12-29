@@ -821,6 +821,62 @@ fn distributed_delete_shared_user_cleans_sts_service_account_mappings_and_mfa() 
 
 #[test]
 #[serial]
+fn distributed_user_deletion_leaves_the_site_replication_account_usable_and_the_name_free() {
+    use super::test_cred;
+    use crate::sys::{NewServiceAccountOpts, SITE_REPLICATOR_SERVICE_ACCOUNT, UpdateServiceAccountOpts};
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+
+    run_cascade_test(async || {
+        let _credentials = test_cred();
+        let (_temp, store) = Box::pin(initialized_dist_lock_user_store()).await;
+        let iam = IamSys::new(Box::pin(IamCache::new(store.clone())).await.expect("create IAM cache"));
+        let parent = "replication-admin";
+        let user = AddOrUpdateUserReq {
+            secret_key: "test-fixture-parent".to_owned(),
+            policy: None,
+            status: AccountStatus::Enabled,
+        };
+        Box::pin(iam.create_user(parent, &user)).await.expect("create parent");
+        let replicator = NewServiceAccountOpts {
+            access_key: SITE_REPLICATOR_SERVICE_ACCOUNT.to_owned(),
+            secret_key: "test-fixture-replication".to_owned(),
+            allow_site_replicator_account: true,
+            ..Default::default()
+        };
+        Box::pin(iam.new_service_account(parent, None, replicator))
+            .await
+            .expect("create replication account");
+
+        Box::pin(iam.delete_user(parent, false)).await.expect("delete parent");
+        store
+            .ensure_no_references(parent)
+            .await
+            .expect("the replication account does not refer to its parent");
+        let rotated = "test-fixture-rotated";
+        let rotation = UpdateServiceAccountOpts {
+            session_policy: None,
+            secret_key: Some(rotated.to_owned()),
+            name: None,
+            description: None,
+            expiration: None,
+            status: None,
+            parent_user: None,
+            allow_site_replicator_account: true,
+        };
+        Box::pin(iam.update_service_account(SITE_REPLICATOR_SERVICE_ACCOUNT, rotation))
+            .await
+            .expect("rotate the replication secret without the parent");
+        Box::pin(iam.create_user(parent, &user)).await.expect("create parent again");
+        let secret = iam
+            .get_site_replicator_service_account_secret(SITE_REPLICATOR_SERVICE_ACCOUNT)
+            .await
+            .expect("replication account is kept");
+        assert_eq!(secret, rotated);
+    });
+}
+
+#[test]
+#[serial]
 fn peer_revision_legacy_delete_clears_owned_grants_and_enrollment_before_name_reuse() {
     run_cascade_test(async || {
         use super::test_service_account_identity;

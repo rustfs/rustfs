@@ -142,10 +142,14 @@ pub(crate) fn is_virtual_parent_id(name: &str) -> bool {
             .is_ok_and(|bytes| bytes.len() == 32)
 }
 
+// An identity whose life does not depend on a regular user record of its parent.
+// The replication account belongs to the site: it only names the administrator
+// who set up the replication, and all replication to this site needs it.
 pub(crate) fn external_derived_identity(identity: &UserIdentity, kind: UserType) -> bool {
     let parent = &identity.credentials.parent_user;
     let claims = identity.credentials.claims_or_empty();
-    crate::is_root_access_key(parent)
+    (kind == UserType::Svc && identity.credentials.access_key == SITE_REPLICATOR_SERVICE_ACCOUNT)
+        || crate::is_root_access_key(parent)
         || is_virtual_parent_id(parent)
         || crate::sys::is_verified_federated_service_account(claims, parent)
         || (kind == UserType::Sts && crate::sys::is_rustfs_oidc_claims(claims))
