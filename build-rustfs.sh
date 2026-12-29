@@ -406,7 +406,7 @@ build_binary() {
     if [[ -f crates/console-assets/build.rs ]]; then touch crates/console-assets/build.rs; fi
 
     # Determine build command based on platform and cross-compilation needs
-    local build_cmd=""
+    local -a build_cmd=()
     local current_platform=$(detect_platform)
 
     print_message $BLUE "📦 Using working version build logic..."
@@ -424,41 +424,43 @@ build_binary() {
                 print_message $YELLOW "📦 Installing cross tool..."
                 cargo install cross --git https://github.com/cross-rs/cross
             fi
-            build_cmd="cross build"
+            build_cmd=(cross build)
         else
             # Use zigbuild for Linux ARM64 (matches working version)
             if ! command -v cargo-zigbuild &> /dev/null; then
                 print_message $RED "❌ cargo-zigbuild not found. Please install it first."
                 return 1
             fi
-            build_cmd="cargo zigbuild"
+            build_cmd=(cargo zigbuild)
         fi
     else
         # Native compilation
-        build_cmd="RUSTFLAGS='${RUSTFLAGS:+$RUSTFLAGS }-Clink-arg=-lm' cargo build"
+        build_cmd=(env "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clink-arg=-lm" cargo build)
     fi
 
     if [ "$BUILD_TYPE" = "release" ]; then
-        build_cmd+=" --release"
+        build_cmd+=(--release)
     fi
 
-    build_cmd+=" --target $PLATFORM"
-    build_cmd+=" -p rustfs --bins"
+    local cargo_bin="$BINARY_NAME"
+    local suffix=""
+    if [[ "$PLATFORM" == *windows* ]]; then
+        cargo_bin="${BINARY_NAME%.exe}"
+        suffix=".exe"
+    fi
+    build_cmd+=(--target "$PLATFORM" -p rustfs --bin "$cargo_bin")
 
     if [ -n "$FEATURES" ]; then
-        local quoted_features
-        printf -v quoted_features '%q' "$FEATURES"
-        build_cmd+=" --features $quoted_features"
+        build_cmd+=(--features "$FEATURES")
     fi
 
-    print_message $BLUE "📦 Executing: $build_cmd"
+    print_message "$BLUE" "📦 Executing: ${build_cmd[*]}"
 
-    # Execute build (this matches exactly what the working version does)
-    if eval $build_cmd; then
+    if "${build_cmd[@]}"; then
         print_message $GREEN "✅ Successfully built for $PLATFORM"
 
         # Copy binary to output directory
-        cp "target/${PLATFORM}/${BUILD_TYPE}/${BINARY_NAME}" "$output_file"
+        cp "target/${PLATFORM}/${BUILD_TYPE}/${cargo_bin}${suffix}" "$output_file"
 
         # Generate checksums
         print_message $BLUE "🔐 Generating checksums..."
