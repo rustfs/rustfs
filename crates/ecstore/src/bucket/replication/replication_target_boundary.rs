@@ -313,13 +313,14 @@ fn name_source_kms_key_for_site_peer(options: &mut PutObjectOptions, object_info
 
 /// Put options for replicating `object_info` to `target`: the transport
 /// options every target gets, plus the source KMS key name when the target is
-/// a site-replication peer.
+/// a site-replication peer, within the user metadata the target takes.
 pub(crate) fn replication_put_object_options_for_target(
     target: &TargetClient,
     object_info: &ObjectInfo,
     native_version_adoption: bool,
 ) -> Result<(PutObjectOptions, bool)> {
     let (mut options, is_multipart) = replication_put_object_options(&target.storage_class, object_info)?;
+    options.user_metadata_limit = target.user_metadata_limit();
     if target.is_site_replication_peer() {
         name_source_kms_key_for_site_peer(&mut options, object_info);
     } else if !native_version_adoption {

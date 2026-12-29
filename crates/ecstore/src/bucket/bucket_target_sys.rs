@@ -65,7 +65,7 @@ use rustfs_utils::http::{
     AMZ_BUCKET_REPLICATION_STATUS, AMZ_OBJECT_LOCK_BYPASS_GOVERNANCE, AMZ_OBJECT_LOCK_LEGAL_HOLD, AMZ_OBJECT_LOCK_MODE,
     AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE, AMZ_OBJECT_TAGGING, AMZ_OBJECT_TAGGING_LOWER, AMZ_STORAGE_CLASS,
     AMZ_TAGGING_DIRECTIVE_LOWER, AMZ_WEBSITE_REDIRECT_LOCATION, is_amz_header, is_minio_header, is_rustfs_header,
-    is_standard_header, is_storageclass_header,
+    is_standard_header, is_storageclass_header, metadata_compat::starts_with_ignore_ascii_case,
 };
 use rustfs_utils::http::{
     SUFFIX_FORCE_DELETE, SUFFIX_SOURCE_DELETEMARKER, SUFFIX_SOURCE_ETAG, SUFFIX_SOURCE_MTIME, SUFFIX_SOURCE_PROXY_REQUEST,
@@ -75,6 +75,7 @@ use rustfs_utils::http::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
@@ -284,7 +285,11 @@ const FIND_VERSION_BY_ETAG_MAX_MATCHES: usize = 16;
 // that is part of the remote write itself, including when its reply is lost.
 const REPLICA_SOURCE_VERSION_META: &str = "rustfs-replication-source-version";
 const REPLICA_SOURCE_VERSION_HEADER: &str = "x-amz-meta-rustfs-replication-source-version";
+/// S3 and MinIO refuse a request with more user metadata than this. MinIO counts the full header names as well.
 const S3_USER_METADATA_LIMIT: usize = 2 * 1024;
+/// The same for a site replication peer. A RustFS server reads 64 KiB of request headers by default, but a proxy in
+/// front of it often takes less.
+const PEER_USER_METADATA_LIMIT: usize = 12 * 1024;
 const REPLICA_ORIGIN_MAX_HEADS: usize = 32;
 const REPLICA_VERSION_DIGEST_LEN: usize = 64;
 
@@ -2086,9 +2091,46 @@ pub struct RemotePutObjectResponse {
     pub etag: Option<String>,
 }
 
+const USER_METADATA_HEADER_PREFIX: &str = "x-amz-meta-";
+
+/// The header form of a user metadata value. A header carries printable ASCII only, so other text
+/// travels as RFC 2047 encoded words, which is also how S3 answers it. The receiver decodes them, so
+/// a value that merely looks like an encoded word is encoded too.
+fn encode_user_metadata_value(value: &str) -> Cow<'_, str> {
+    // An encoded word has at most 75 characters, 12 of them for its frame.
+    const MAX_WORD_BYTES: usize = 45;
+    if value.contains(char::is_control) {
+        // A receiver refuses the whole object for it. The caller leaves such a value out.
+        return Cow::Borrowed(value);
+    }
+    let plain = value.trim() == value && !value.contains("=?") && value.bytes().all(|byte| (b' '..=b'~').contains(&byte));
+    if plain {
+        return Cow::Borrowed(value);
+    }
+    let mut encoded = String::new();
+    let mut rest = value;
+    while !rest.is_empty() {
+        let mut end = rest.len().min(MAX_WORD_BYTES);
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (word, tail) = rest.split_at(end);
+        if !encoded.is_empty() {
+            encoded.push(' ');
+        }
+        encoded.push_str("=?UTF-8?B?");
+        encoded.push_str(&base64_simd::STANDARD.encode_to_string(word));
+        encoded.push_str("?=");
+        rest = tail;
+    }
+    Cow::Owned(encoded)
+}
+
 #[derive(Clone)]
 pub struct PutObjectOptions {
     pub user_metadata: HashMap<String, String>,
+    /// How much user metadata the target takes, header names included.
+    pub user_metadata_limit: usize,
     pub user_tags: HashMap<String, String>,
     //pub progress: ReaderImpl,
     pub content_type: String,
@@ -2119,6 +2161,7 @@ impl Default for PutObjectOptions {
     fn default() -> Self {
         Self {
             user_metadata: HashMap::new(),
+            user_metadata_limit: S3_USER_METADATA_LIMIT,
             user_tags: HashMap::new(),
             //progress: ReaderImpl::Body(Bytes::new()),
             content_type: "".to_string(),
@@ -2270,17 +2313,42 @@ impl PutObjectOptions {
             Self::insert_checked(&mut header, AMZ_OBJECT_TAGGING_LOWER, &encoded.finish());
         }
 
-        for (k, v) in &self.user_metadata {
-            let Ok(header_value) = HeaderValue::from_str(v) else {
-                warn!("skipping user metadata header with invalid value: {}", k);
+        let user_metadata: Vec<(Cow<'_, str>, Cow<'_, str>)> = self
+            .user_metadata
+            .iter()
+            .map(|(k, v)| {
+                if starts_with_ignore_ascii_case(k, USER_METADATA_HEADER_PREFIX) {
+                    (Cow::Borrowed(k.as_str()), encode_user_metadata_value(v))
+                } else if is_amz_header(k)
+                    || is_standard_header(k)
+                    || is_storageclass_header(k)
+                    || is_rustfs_header(k)
+                    || is_minio_header(k)
+                {
+                    (Cow::Borrowed(k.as_str()), Cow::Borrowed(v.as_str()))
+                } else {
+                    (Cow::Owned(format!("{USER_METADATA_HEADER_PREFIX}{k}")), encode_user_metadata_value(v))
+                }
+            })
+            .collect();
+        // Encoding makes a value about 60 percent longer. The target must not refuse the object for that, so the
+        // encoded values are left out if it has no room for them.
+        let encoded_fits = user_metadata
+            .iter()
+            .filter(|(name, _)| starts_with_ignore_ascii_case(name, USER_METADATA_HEADER_PREFIX))
+            .map(|(name, value)| name.len() + value.len())
+            .sum::<usize>()
+            <= self.user_metadata_limit;
+        for (name, value) in user_metadata {
+            if !encoded_fits && matches!(value, Cow::Owned(_)) {
+                warn!("skipping user metadata header that is too long once encoded: {}", name);
+                continue;
+            }
+            let Ok(header_value) = HeaderValue::from_str(&value) else {
+                warn!("skipping user metadata header with invalid value: {}", name);
                 continue;
             };
-            if is_amz_header(k) || is_standard_header(k) || is_storageclass_header(k) || is_rustfs_header(k) || is_minio_header(k)
-            {
-                if let Ok(header_name) = HeaderName::from_bytes(k.as_bytes()) {
-                    header.insert(header_name, header_value);
-                }
-            } else if let Ok(header_name) = HeaderName::from_bytes(format!("x-amz-meta-{k}").as_bytes()) {
+            if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
                 header.insert(header_name, header_value);
             }
         }
@@ -3077,6 +3145,15 @@ impl TargetClient {
         })
     }
 
+    /// How much user metadata the target takes in one request, header names included.
+    pub(super) fn user_metadata_limit(&self) -> usize {
+        if self.is_site_replication_peer() {
+            PEER_USER_METADATA_LIMIT
+        } else {
+            S3_USER_METADATA_LIMIT
+        }
+    }
+
     pub(super) fn uses_replica_source_version_marker(&self) -> bool {
         !self.is_site_replication_peer() && self.version_identity_capability() != VersionIdentityCapability::Adopts
     }
@@ -3094,11 +3171,17 @@ impl TargetClient {
             let Some((marker, _)) = replica_write_marker(version, history) else {
                 return;
             };
+            // Without the marker the replica of a target that assigns its own version ids cannot be identified. Encoded
+            // values do not take its room.
+            let limit = opts.user_metadata_limit;
+            opts.user_metadata_limit = limit.saturating_sub(REPLICA_SOURCE_VERSION_HEADER.len() + uuid::fmt::Hyphenated::LENGTH);
             let mut headers = opts.header();
             if insert_replica_source_version(&mut headers, marker)
                 && let Some(value) = headers.remove(REPLICA_SOURCE_VERSION_HEADER)
             {
                 opts.custom_header.insert(REPLICA_SOURCE_VERSION_HEADER, value);
+            } else {
+                opts.user_metadata_limit = limit;
             }
         }
     }
@@ -4278,6 +4361,49 @@ impl Error for BucketTargetError {}
 
 #[cfg(test)]
 mod tests {
+    /// Such metadata was left out of the replica, which was reported as complete. The next change on the
+    /// peer then removed it from the source as well.
+    #[test]
+    fn user_metadata_that_is_not_ascii_reaches_the_target() {
+        let long = "\u{4e2d}\u{6587}".repeat(20);
+        let values = [
+            ("title", "\u{4e2d}\u{6587}"),
+            ("word", "=?UTF-8?B?5Lit?="),
+            ("plain", "a b"),
+            ("long", long.as_str()),
+        ];
+        let options = PutObjectOptions {
+            user_metadata: values
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        let header = options.header();
+        let sent = |key: &str| {
+            header[format!("x-amz-meta-{key}").as_str()]
+                .to_str()
+                .expect("printable header")
+                .to_owned()
+        };
+        assert_eq!(sent("title"), "=?UTF-8?B?5Lit5paH?=");
+        assert_eq!(sent("plain"), "a b");
+        assert_eq!(encode_user_metadata_value("a\nb"), "a\nb");
+        assert_ne!(sent("word"), "=?UTF-8?B?5Lit?=", "the receiver would decode it");
+        assert!(sent("long").split(' ').all(|word| word.len() <= 75));
+        let decoded: Vec<u8> = sent("long")
+            .split(' ')
+            .flat_map(|word| {
+                let text = word
+                    .strip_prefix("=?UTF-8?B?")
+                    .and_then(|word| word.strip_suffix("?="))
+                    .expect("encoded word");
+                base64_simd::STANDARD.decode_to_vec(text).expect("base64")
+            })
+            .collect();
+        assert_eq!(String::from_utf8(decoded).expect("whole characters"), long);
+    }
+
     #[test]
     fn replica_write_id_survives_replay_and_distinguishes_inherited_source_metadata() {
         let version = Uuid::new_v4();
