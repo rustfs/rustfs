@@ -86,7 +86,6 @@ struct KmsReloadPeer {
 
 /// Late-bound, per-server handle to the application context.
 pub struct ServerContextSlot {
-    pub(crate) server_license: Arc<crate::license::cluster::ServerLicense>,
     pub(crate) text_build_requests: Arc<rustfs_table_catalog::VectorTextBuildRequests>,
     // Prove Send and Sync for the storage graph once at construction. Otherwise
     // rustc repeats that work for each handler future carrying a request.
@@ -139,7 +138,6 @@ impl ServerContextSlot {
 
     fn with_bindings(bindings: ServerBindings) -> Self {
         Self {
-            server_license: Arc::default(),
             text_build_requests: Arc::default(),
             bindings: Box::new(bindings),
             heal_topology_fingerprint: Arc::new(HealTopologyFingerprintCache::new()),

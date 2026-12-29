@@ -99,7 +99,7 @@ fn authorize<'a>(req: &'a mut AdminRequest, bucket: &'a str, action: S3Action) -
             .ok_or_else(|| s3_error!(AccessDenied, "authentication required"))?;
         let (cred, is_owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
         check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
-        crate::admin::runtime_sources::license_check(req.envelope()).map_err(|err| match err.kind() {
+        crate::license::license_check().map_err(|err| match err.kind() {
             std::io::ErrorKind::PermissionDenied => s3_error!(AccessDenied, "{err}"),
             _ => s3_error!(InternalError, "License validation failed"),
         })?;

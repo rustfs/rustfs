@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The server license belongs to the deployment. Importing the same signed grant is idempotent.
+//! Display proof of support for this deployment. Enterprise authorization uses a separate provider.
 
 use super::{admin_v5, cluster_v5};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
@@ -50,7 +50,7 @@ impl Operation for GetServerLicenseV5Handler {
     async fn call(&self, req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
         let app = cluster_v5::authorize(&req, AdminAction::ServerInfoAdminAction).await?;
         cluster_v5::no_query(&req)?;
-        response(cluster::inspect(app.server_license.clone(), app.object_store()).await)
+        response(cluster::inspect(app.object_store()).await)
     }
 }
 
@@ -60,6 +60,6 @@ impl Operation for ImportServerLicenseV5Handler {
         let app = cluster_v5::authorize(&req, AdminAction::ConfigUpdateAdminAction).await?;
         // Leave room for the JSON wrapper. The verifier caps the decoded JWT separately.
         let body: ImportServerLicenseRequest = admin_v5::read_limited_json_body(&mut req, cluster::MAX_BYTES + 1024).await?;
-        response(cluster::install(app.server_license.clone(), app.object_store(), body.license.into_bytes()).await)
+        response(cluster::install(app.object_store(), body.license.into_bytes()).await)
     }
 }

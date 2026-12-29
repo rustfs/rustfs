@@ -14,7 +14,6 @@
 
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{ADMIN_OBJECT_ZIP_DOWNLOADS_PATH, AdminOperation, S3Router};
-use crate::admin::runtime_sources::license_check;
 use crate::admin::runtime_sources::{
     ServerContextSlot, current_action_credentials, current_object_store_handle, current_region, object_store_from_envelope,
 };
@@ -28,6 +27,7 @@ use crate::admin::storage_api::sse::{SseKmsPrincipal, SseKmsPrincipalExt as _, a
 use crate::app::{RequestEnvelope, RequestHead};
 use crate::auth::{check_key_valid, get_session_token};
 use crate::error::ApiError;
+use crate::license::license_check;
 use crate::server::{ADMIN_PREFIX, RemoteAddr};
 use aes_gcm::{
     Aes256Gcm, Key, Nonce,
@@ -755,7 +755,7 @@ fn authenticate_object_zip_download_request(req: &mut AdminRequest) -> BoxFuture
             ..Default::default()
         });
 
-        license_check(req.envelope()).map_err(|er| match er.kind() {
+        license_check().map_err(|er| match er.kind() {
             std::io::ErrorKind::PermissionDenied => s3_error!(AccessDenied, "{er}"),
             _ => {
                 tracing::error!("license check failed due to unexpected error: {er}");

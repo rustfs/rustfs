@@ -102,14 +102,7 @@ pub(super) fn admit<'a>(
         };
         envelope.install_req_info(req_info);
         reject_sigv2_x_id_query(is_sigv2, envelope.uri().query())?;
-        admit_operation(
-            Some(server_ctx),
-            envelope.method(),
-            envelope.headers(),
-            envelope.uri().query(),
-            operation,
-            signature,
-        )?;
+        admit_operation(envelope.method(), envelope.headers(), envelope.uri().query(), operation, signature)?;
         enforce_sigv2_body_digest_requirement(is_sigv2, envelope.method(), envelope.headers(), operation)?;
         Ok(envelope)
     })

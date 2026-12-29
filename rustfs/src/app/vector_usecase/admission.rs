@@ -287,7 +287,6 @@ impl VerifiedVectorRequest {
             };
             let envelope = RequestEnvelope::from_gateway(context, &server, signature).map_err(s3_error)?;
             admit_operation(
-                Some(&server),
                 envelope.method(),
                 envelope.headers(),
                 envelope.uri().query(),

@@ -851,6 +851,8 @@ async fn assert_server_license_admin_routes(stack: &GatewayStack, deployment: uu
     assert_eq!(report["name"], "serverLicense");
     assert_eq!(report["deploymentId"], deployment.to_string());
     assert!(report["licenseId"].is_null());
+    assert!(report["planCode"].is_null());
+    assert!(report["startsAt"].is_null());
     assert!(report["expiresAt"].is_null());
 
     let query = signed(Method::GET, SERVER_LICENSE, "unexpected=true");
@@ -1372,7 +1374,11 @@ async fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned
     Box::pin(assert_typed_admin_permissions_and_etag(&stack)).await;
     Box::pin(assert_typed_admin_target_replication_and_heal_writes(&stack)).await;
     Box::pin(assert_typed_admin_delete_residue(&stack)).await;
-    // Object Lambda reaches the S3 entitlement gate, even on paths shared with admin.
+    let before = (
+        crate::license::has_valid_license(),
+        crate::license::license_status(),
+        crate::license::ensure_license(),
+    );
     Box::pin(crate::license::cluster::with_test_grant(env.ecstore.id, async |grant| {
         let path = SERVER_LICENSE;
         let token = std::str::from_utf8(&grant).expect("license JWT");
@@ -1390,15 +1396,26 @@ async fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned
             let report = serde_json::from_str::<serde_json::Value>(&body).expect("installation report");
             assert_eq!(report["name"], "serverLicense");
             assert_eq!(report["status"], "ACTIVE");
+            assert_eq!(report["planCode"], "support-plus");
+            assert!(report["startsAt"].is_string());
             assert_eq!(report["deploymentId"], env.ecstore.id.to_string());
             let (status, _, body) = Box::pin(answer_request(&stack, signed(Method::GET, path, ""))).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(serde_json::from_str::<serde_json::Value>(&body).expect("reloaded grant"), report);
         }
-        assert!(crate::license::has_valid_license());
-        Box::pin(assert_typed_admin_gets_and_object_lambda_fallback(&stack)).await;
     }))
     .await;
+    assert_eq!(
+        before,
+        (
+            crate::license::has_valid_license(),
+            crate::license::license_status(),
+            crate::license::ensure_license()
+        )
+    );
+    // Object Lambda still requires a separate AppAuth license in strict builds.
+    let _license = cfg!(feature = "license").then(crate::license::appauth_for_test);
+    Box::pin(assert_typed_admin_gets_and_object_lambda_fallback(&stack)).await;
 }
 
 #[tokio::test]

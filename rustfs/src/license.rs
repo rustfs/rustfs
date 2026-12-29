@@ -14,7 +14,6 @@
 
 pub(crate) mod cluster;
 
-use crate::runtime_sources::{AppContext, current_app_context};
 use rustfs_crypto::{Token, parse_license_with_public_key};
 pub use rustfs_license::{
     LicenseError, LicenseMetadata, LicenseProvider, LicenseResult, LicenseStatus, SERVER_ENTITLEMENT, SharedLicenseProvider,
@@ -230,8 +229,7 @@ impl LicenseProvider for OpenSourceLicenseProvider {
 }
 
 fn default_license_provider() -> SharedLicenseProvider {
-    static DEFAULT: OnceLock<SharedLicenseProvider> = OnceLock::new();
-    DEFAULT.get_or_init(|| Arc::new(OpenSourceLicenseProvider)).clone()
+    Arc::new(OpenSourceLicenseProvider)
 }
 
 fn license_provider() -> &'static SharedLicenseProvider {
@@ -295,7 +293,7 @@ pub fn init_license(license: Option<String>) {
     initialize_license(license);
 }
 
-/// Return legacy provider metadata. Paid grants belong to individual server instances.
+/// Return the current license information.
 pub fn get_license() -> Option<Token> {
     let metadata = license_provider().metadata()?;
     Some(Token {
@@ -304,20 +302,13 @@ pub fn get_license() -> Option<Token> {
     })
 }
 
-/// Compatibility alias for legacy provider metadata.
+/// New name for compatibility with external integrations.
 pub fn current_license() -> Option<Token> {
     get_license()
 }
 
 /// Return whether the loaded license token is present and not expired.
 pub fn has_valid_license() -> bool {
-    has_valid_license_for(current_app_context().as_deref())
-}
-
-pub(crate) fn has_valid_license_for(app: Option<&AppContext>) -> bool {
-    if app.is_some_and(AppContext::has_server_license) {
-        return true;
-    }
     let provider = license_provider();
     if provider.status() != LicenseStatus::Valid || provider.check(SERVER_ENTITLEMENT).is_err() {
         return false;
@@ -331,9 +322,6 @@ pub(crate) fn has_valid_license_for(app: Option<&AppContext>) -> bool {
 
 /// Observe the current license status for observability.
 pub fn license_status() -> String {
-    if current_app_context().as_deref().is_some_and(AppContext::has_server_license) {
-        return LicenseStatus::Valid.to_string();
-    }
     license_provider().status().to_string()
 }
 
@@ -343,9 +331,6 @@ pub fn check_entitlement(entitlement: &str) -> LicenseResult<()> {
         return Err(LicenseError::InvalidEntitlement);
     }
 
-    if entitlement == SERVER_ENTITLEMENT && current_app_context().as_deref().is_some_and(AppContext::has_server_license) {
-        return Ok(());
-    }
     license_provider().check(entitlement)
 }
 
@@ -365,19 +350,13 @@ fn license_error_into_io(err: LicenseError) -> Error {
     }
 }
 
-/// A request may use its own deployment grant or the process-wide legacy provider.
-/// A missing slot must never borrow a grant from a different embedded server.
-pub(crate) fn license_check_for(app: Option<&AppContext>) -> Result<()> {
-    if cfg!(feature = "license") && app.is_some_and(AppContext::has_server_license) {
-        return Ok(());
-    }
-    license_provider().check(SERVER_ENTITLEMENT).map_err(license_error_into_io)
-}
-
 /// Compatibility API for call-sites that still use the legacy name.
 pub fn license_check() -> Result<()> {
     ensure_license().map_err(license_error_into_io)
 }
+
+#[cfg(test)]
+pub(crate) use tests::appauth_for_test;
 
 #[cfg(test)]
 mod tests {
@@ -467,7 +446,14 @@ mod tests {
         (public_key_pem, signed_license)
     }
 
-    pub(super) fn initialize_test_appauth_license() {
+    pub(crate) fn appauth_for_test() -> impl Drop {
+        struct Restore(LicenseState);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *license_state().write().expect("license state") = std::mem::take(&mut self.0);
+            }
+        }
+        let previous = Restore(license_state().read().expect("license state").clone());
         let (key, token) = signed_appauth_fixture(&Token {
             name: "typed-admin-test".to_owned(),
             expired: now_epoch_secs().expect("clock") + 3600,
@@ -475,6 +461,7 @@ mod tests {
         temp_env::with_var(rustfs_config::ENV_RUSTFS_LICENSE_PUBLIC_KEY, Some(key), || {
             initialize_license_result(Some(token)).expect("valid AppAuth license");
         });
+        previous
     }
 
     #[test]

@@ -27,14 +27,13 @@ fn grant(signer: &SigningKey, deployment: &str, organization: Uuid, expires: i64
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let header = json!({
         "alg": "EdDSA",
-        "typ": "rustfs-server-license+jwt",
+        "typ": "rustfs-service-credential+jwt",
         "kid": sha256_hex(signer.verifying_key().as_bytes()),
     });
     let claims = json!({
-        "iss": "https://connect.rustfs.com", "aud": "rustfs.server", "sub": organization,
+        "iss": "https://connect.rustfs.com", "aud": "rustfs.support", "sub": organization,
         "jti": Uuid::now_v7(), "iat": now, "nbf": now, "exp": expires,
-        "binding": {"fingerprint": deployment, "confidence": 100},
-        "ops": [{"kind": "feature", "feature": "rustfs.server"}],
+        "deploymentId": deployment, "planCode": "support-plus",
     });
     let encode = |value: Value| URL_SAFE_NO_PAD.encode_to_string(value.to_string().as_bytes());
     let payload = format!("{}.{}", encode(header), encode(claims));
@@ -77,11 +76,11 @@ async fn call(client: &Client, server: &RustFSServer, body: Option<&[u8]>, expec
     value
 }
 
-async fn data_access(server: &RustFSServer, licensed: bool) {
+async fn data_access(server: &RustFSServer) {
     let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
     let result = client.list_buckets().send().await;
-    if cfg!(feature = "license") && !licensed {
-        let error = result.expect_err("a different deployment must never authorize this server");
+    if cfg!(feature = "license") {
+        let error = result.expect_err("proof of support must never authorize an enterprise release");
         assert_eq!(error.as_service_error().and_then(|e| e.code()), Some("AccessDenied"));
     } else {
         result.expect("S3 must remain usable");
@@ -101,7 +100,7 @@ async fn second_server(volume: &str) -> RustFSServer {
 }
 
 #[test]
-fn paid_license_is_local_to_its_embedded_server_and_survives_restart() {
+fn service_credential_is_local_to_its_embedded_server_and_survives_restart() {
     common::run_embedded_test(|| async {
         let signer = SigningKey::from_bytes(&rand::random());
         let key = URL_SAFE_NO_PAD.encode_to_string(signer.verifying_key().as_bytes());
@@ -138,27 +137,29 @@ fn paid_license_is_local_to_its_embedded_server_and_survives_restart() {
             } else {
                 assert_eq!(first["status"], "MISSING");
                 assert_eq!(second["status"], "MISSING");
-                data_access(&a, false).await;
-                data_access(&b, false).await;
+                data_access(&a).await;
+                data_access(&b).await;
                 call(&client, &a, Some(&grant_b), StatusCode::BAD_REQUEST).await;
                 let installed = call(&client, &b, Some(&grant_b), StatusCode::OK).await;
                 assert_eq!(installed["status"], "ACTIVE");
-                data_access(&a, false).await;
+                assert_eq!(installed["planCode"], "support-plus");
+                assert!(installed["startsAt"].is_string());
+                data_access(&a).await;
                 assert_eq!(call(&client, &a, None, StatusCode::OK).await, first);
-                data_access(&b, true).await;
+                data_access(&b).await;
                 call(&client, &b, Some(b"truncated"), StatusCode::BAD_REQUEST).await;
-                data_access(&b, true).await;
+                data_access(&b).await;
                 let grant_a = grant(&signer, first["deploymentId"].as_str().expect("A ID"), organization, expires);
                 call(&client, &a, Some(&grant_a), StatusCode::OK).await;
-                data_access(&a, true).await;
-                data_access(&b, true).await;
+                data_access(&a).await;
+                data_access(&b).await;
                 b.shutdown().await;
                 let restarted = second_server(directory).await;
-                // Exercise startup reload before an administrative GET could populate the cache.
-                data_access(&restarted, true).await;
+                // Restart and inspection must leave the same data-plane decision in place.
+                data_access(&restarted).await;
                 assert_eq!(call(&client, &restarted, None, StatusCode::OK).await, installed);
                 restarted.shutdown().await;
-                data_access(&a, true).await;
+                data_access(&a).await;
                 a.shutdown().await;
                 return;
             }

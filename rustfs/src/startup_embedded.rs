@@ -208,7 +208,6 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
             }
         };
 
-        crate::license::cluster::start(storage_runtime.store.clone(), server_ctx.clone(), cancel_token.clone()).await;
         let credentials_slot = server_ctx.clone();
         let service_runtime = init_embedded_startup_runtime_services(
             &config,

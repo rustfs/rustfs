@@ -44,6 +44,7 @@ use crate::admin::storage_api::error::StorageError;
 use crate::admin::storage_api::s3::{S3Error, S3ErrorCode, S3Result, error as admin_s3_error};
 use crate::admin::utils::{extract_query_params, read_compatible_admin_body};
 use crate::error::ApiError;
+use crate::license::license_check;
 use crate::module_switches::{ENV_ON_DEMAND_MIGRATION_ENABLED, on_demand_migration_enabled_from_env};
 use crate::on_demand_migration::backfill::{
     BackfillCheckpoint, BackfillError, BackfillRequest, BackfillState, SkipExisting, global_backfill_runner,
@@ -421,8 +422,8 @@ fn authorize_for_bucket<'a>(req: &'a AdminRequest, action: AdminAction, bucket: 
 /// Same mapping as the object zip download: a denied entitlement is
 /// `AccessDenied`, anything else is an internal failure whose detail stays in
 /// the log.
-fn license_gate(app: Option<&AppContext>) -> S3Result<()> {
-    crate::license::license_check_for(app).map_err(|err| match err.kind() {
+fn license_gate() -> S3Result<()> {
+    license_check().map_err(|err| match err.kind() {
         std::io::ErrorKind::PermissionDenied => admin_s3_error(S3ErrorCode::AccessDenied, format!("{err}")),
         _ => {
             tracing::error!(
@@ -753,7 +754,7 @@ impl Operation for SetBucketOnDemandMigrationHandler {
                 format!("on-demand migration is disabled: set {ENV_ON_DEMAND_MIGRATION_ENABLED}=true"),
             ));
         }
-        license_gate(app_context_from_envelope(req.envelope()).as_deref())?;
+        license_gate()?;
 
         let dry_run = is_dry_run(&req);
         let path = req.uri().path().to_string();
@@ -915,7 +916,7 @@ impl Operation for ControlBucketOnDemandMigrationBackfillHandler {
                         format!("on-demand migration is disabled: set {ENV_ON_DEMAND_MIGRATION_ENABLED}=true"),
                     ));
                 }
-                license_gate(app_context_from_envelope(req.envelope()).as_deref())?;
+                license_gate()?;
                 let body =
                     read_compatible_admin_body(req.take_body(), MAX_ADMIN_REQUEST_BODY_SIZE, &path, &cred.secret_key).await?;
                 let request = parse_backfill_request(&body)?;
@@ -1607,7 +1608,7 @@ mod tests {
     #[cfg(not(feature = "license"))]
     #[test]
     fn license_gate_always_passes_without_the_license_feature() {
-        assert!(license_gate(None).is_ok());
+        assert!(license_gate().is_ok());
     }
 
     /// Strict builds refuse writes until a license is installed; the mapping
@@ -1616,7 +1617,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn license_gate_rejects_writes_without_a_license() {
-        let err = license_gate(None).expect_err("strict build without a license must refuse");
+        let err = license_gate().expect_err("strict build without a license must refuse");
         assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
     }
 

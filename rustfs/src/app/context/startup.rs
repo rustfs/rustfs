@@ -36,9 +36,7 @@ impl AppContext {
         // it into its own slot so its request path resolves its own state. It
         // also publishes to the process default (first server wins) so legacy
         // free-function readers keep resolving the first server's context.
-        let mut context = AppContext::with_default_interfaces(store, iam, kms_interface);
-        context.server_license = server_ctx.server_license.clone();
-        let context = Arc::new(context);
+        let context = Arc::new(AppContext::with_default_interfaces(store, iam, kms_interface));
         server_ctx.try_install(context.clone())?;
         publish_global_app_context(context);
         Ok(())

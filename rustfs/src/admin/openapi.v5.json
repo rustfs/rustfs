@@ -7881,10 +7881,10 @@
     "/serverLicense": {
       "get": {
         "operationId": "GetServerLicense",
-        "description": "Read the deployment ID, trusted key ID and current license status with admin:ServerInfo. The singleton exists even before installation. No signed license is returned.",
+        "description": "Read the deployment ID, trusted key ID and locally verified support period with admin:ServerInfo. No signed token or customer identifier is returned. Service status never authorizes data access, features or capacity.",
         "responses": {
           "200": {
-            "description": "The serving deployment's server license",
+            "description": "The deployment's support credential status",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ServerLicense" } } }
           },
           "default": { "$ref": "#/components/responses/Error" }
@@ -7894,14 +7894,14 @@
     "/serverLicense:import": {
       "post": {
         "operationId": "ImportServerLicense",
-        "description": "Install a signed license on the deployment with admin:ConfigUpdate. Repeating the same current grant is idempotent. Each write checks the installed term under the cluster lock. Earlier expiry and conflicting ownership are rejected. The client must download any signed URL itself.",
+        "description": "Store a signed support credential for display with admin:ConfigUpdate. Repeating the same current credential is idempotent. Each write checks the installed term under the cluster lock. Earlier expiry and conflicting ownership are rejected. The client must download any signed URL itself.",
         "requestBody": {
           "required": true,
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ImportServerLicenseRequest" } } }
         },
         "responses": {
           "200": {
-            "description": "The installed server license without its signed token",
+            "description": "The installed support period without its signed token",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ServerLicense" } } }
           },
           "default": { "$ref": "#/components/responses/Error" }
@@ -12584,19 +12584,21 @@
         "additionalProperties": false,
         "required": ["license"],
         "properties": {
-          "license": { "type": "string", "minLength": 1, "maxLength": 65536, "writeOnly": true, "description": "The compact signed JWT, at most 64 KiB. The JSON request may be at most 65 KiB." }
+          "license": { "type": "string", "minLength": 1, "maxLength": 65536, "writeOnly": true, "description": "The compact support JWT, at most 64 KiB. The JSON request may be at most 65 KiB." }
         }
       },
       "ServerLicense": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "deploymentId", "status", "keyId", "licenseId", "expiresAt"],
+        "required": ["name", "deploymentId", "status", "keyId", "licenseId", "planCode", "startsAt", "expiresAt"],
         "properties": {
           "name": { "type": "string", "const": "serverLicense" },
           "deploymentId": { "type": "string", "format": "uuid" },
           "status": { "type": "string", "enum": ["UNCONFIGURED", "MISSING", "NOT_YET_VALID", "ACTIVE", "EXPIRED"] },
           "keyId": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
           "licenseId": { "type": ["string", "null"], "format": "uuid" },
+          "planCode": { "type": ["string", "null"], "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$", "description": "The purchased support plan, for display only." },
+          "startsAt": { "type": ["string", "null"], "format": "date-time" },
           "expiresAt": { "type": ["string", "null"], "format": "date-time" }
         }
       },
