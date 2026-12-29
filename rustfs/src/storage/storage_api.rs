@@ -308,6 +308,10 @@ pub(crate) mod helper_consumer {
     pub(crate) type StorageObjectInfo = super::StorageObjectInfo;
 }
 
+pub(crate) mod scanner_journal_consumer {
+    pub(crate) use super::super::scanner_dirty_journal::flush_durable_dirty_usage_journal_on_shutdown;
+}
+
 pub(crate) mod options_consumer {
     #[cfg(test)]
     pub(crate) use super::super::options::{VERSIONING_CONFIG_LOOKUPS, filter_object_metadata};
