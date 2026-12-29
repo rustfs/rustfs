@@ -2902,6 +2902,9 @@ fn render_capabilities(enabled: Vec<&str>, single_node: bool, strict_paths: bool
     if enabled.contains(&"ListPools") {
         views.push(json!({"method": "ListPools", "views": ["BASIC", "OPERATIONS"]}));
     }
+    if enabled.contains(&"GetBucketUsage") {
+        views.push(json!({"method": "GetBucketUsage", "views": ["BASIC", "DETAIL"]}));
+    }
     if enabled.contains(&"GetAccountUsage") {
         views.push(json!({"method": "GetAccountUsage", "views": ["SNAPSHOT", "snapshot", "DETAIL"]}));
     }

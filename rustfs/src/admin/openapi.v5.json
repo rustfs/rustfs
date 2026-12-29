@@ -8722,6 +8722,7 @@
         "operationId": "GetBucketUsage",
         "description": "Requires admin:DataUsageInfo or s3:ListBucket for this bucket. Read the scanner snapshot, with leading and trailing slashes trimmed as for prefix usage. The optional maxEntries bound includes the selected prefix total.",
         "parameters": [
+          {"name": "view", "in": "query", "schema": {"type": "string", "enum": ["BASIC", "DETAIL"]}},
           {
             "name": "bucket",
             "in": "path",
@@ -21469,6 +21470,29 @@
             "type": "string",
             "format": "date-time",
             "description": "Most recent reporting scanner timestamp, in UTC, when available."
+          },
+          "detail": {
+            "type": "object",
+            "description": "Set coverage for the selected prefix. Totals are present only if every set reported.",
+            "additionalProperties": false,
+            "required": ["bucket", "prefix", "setsReporting", "setsTotal"],
+            "properties": {
+              "bucket": {"type": "string"},
+              "prefix": {"type": "string"},
+              "setsReporting": {"type": "integer", "minimum": 0},
+              "setsTotal": {"type": "integer", "minimum": 0},
+              "usage": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["size", "objects", "versions", "deleteMarkers"],
+                "properties": {
+                  "size": {"type": "integer", "minimum": 0},
+                  "objects": {"type": "integer", "minimum": 0},
+                  "versions": {"type": "integer", "minimum": 0},
+                  "deleteMarkers": {"type": "integer", "minimum": 0}
+                }
+              }
+            }
           },
           "entries": {
             "type": "array",
