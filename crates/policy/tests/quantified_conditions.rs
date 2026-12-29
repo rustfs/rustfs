@@ -537,3 +537,216 @@ fn ghsa_fgc6_empty_and_malformed_source_ip_fail_closed_across_allow_and_deny() {
         }
     }
 }
+
+#[test]
+fn multi_key_if_exists_enforces_per_key_presence_on_allow_deny_and_quantifiers() {
+    use rustfs_policy::policy::{BucketPolicy, BucketPolicyArgs};
+
+    let eval_bucket_policy = |policy_json: &str, conditions: &HashMap<String, Vec<String>>| -> bool {
+        let policy: BucketPolicy = serde_json::from_str(policy_json).expect("bucket policy JSON should parse");
+        pollster::block_on(policy.is_allowed(&BucketPolicyArgs {
+            account: "alice",
+            groups: &None,
+            action: Action::S3Action(S3Action::GetObjectAction),
+            bucket: "corp-bucket",
+            conditions,
+            is_owner: false,
+            object: "secret.txt",
+        }))
+    };
+
+    // Explicit Deny with multi-key StringEqualsIfExists must trigger when the present
+    // key matches and the second key is absent (and regardless of key order).
+    for condition in [
+        r#"{"StringEqualsIfExists": {"s3:x-amz-acl": "public-read", "s3:x-amz-storage-class": "GLACIER"}}"#,
+        r#"{"StringEqualsIfExists": {"s3:x-amz-storage-class": "GLACIER", "s3:x-amz-acl": "public-read"}}"#,
+    ] {
+        let deny_iam = format!(
+            r#"{{
+                "Version": "2012-10-17",
+                "Statement": [
+                    {{"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::corp-bucket/*"]}},
+                    {{
+                        "Effect": "Deny",
+                        "Action": ["s3:GetObject"],
+                        "Resource": ["arn:aws:s3:::corp-bucket/*"],
+                        "Condition": {condition}
+                    }}
+                ]
+            }}"#
+        );
+        let deny_bp = format!(
+            r#"{{
+                "Version": "2012-10-17",
+                "Statement": [
+                    {{"Effect": "Allow", "Principal": {{"AWS": ["*"]}}, "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::corp-bucket/*"]}},
+                    {{
+                        "Effect": "Deny",
+                        "Principal": {{"AWS": ["*"]}},
+                        "Action": ["s3:GetObject"],
+                        "Resource": ["arn:aws:s3:::corp-bucket/*"],
+                        "Condition": {condition}
+                    }}
+                ]
+            }}"#
+        );
+
+        let public_acl_only = ctx("x-amz-acl", &["public-read"]);
+        let private_acl_only = ctx("x-amz-acl", &["private"]);
+        let mut public_with_empty_class = ctx("x-amz-acl", &["public-read"]);
+        public_with_empty_class.insert("x-amz-storage-class".to_owned(), Vec::new());
+
+        assert!(
+            !eval_policy(&deny_iam, &public_acl_only),
+            "IAM Deny must not be bypassed when second key is absent"
+        );
+        assert!(
+            !eval_bucket_policy(&deny_bp, &public_acl_only),
+            "Bucket Deny must not be bypassed when second key is absent"
+        );
+        assert!(
+            !eval_policy(&deny_iam, &public_with_empty_class),
+            "IAM Deny must treat empty Vec as absent"
+        );
+        assert!(
+            eval_policy(&deny_iam, &private_acl_only),
+            "IAM Deny must not match when present key differs"
+        );
+        assert!(
+            eval_bucket_policy(&deny_bp, &private_acl_only),
+            "Bucket Deny must not match when present key differs"
+        );
+    }
+
+    // Allow with multi-key StringEqualsIfExists must allow when the present key matches
+    // and the second key is absent, and reject when the present key mismatches.
+    let allow_iam = r#"{
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": ["s3:GetObject"],
+            "Resource": ["arn:aws:s3:::corp-bucket/*"],
+            "Condition": {
+                "StringEqualsIfExists": {
+                    "s3:x-amz-server-side-encryption": "aws:kms",
+                    "s3:x-amz-acl": "private"
+                }
+            }
+        }]
+    }"#;
+    assert!(eval_policy(allow_iam, &ctx("x-amz-server-side-encryption", &["aws:kms"])));
+    assert!(!eval_policy(allow_iam, &ctx("x-amz-server-side-encryption", &["AES256"])));
+
+    // Quantifiers with multi-key *IfExists: absent key is skipped, present key enforces quantifier.
+    let all_str = r#"{"ForAllValues:StringEqualsIfExists":{"s3:x-amz-acl":"private","s3:x-amz-storage-class":"STANDARD"}}"#;
+    let any_str = r#"{"ForAnyValue:StringEqualsIfExists":{"s3:x-amz-acl":"private","s3:x-amz-storage-class":"STANDARD"}}"#;
+    let all_not = r#"{"ForAllValues:StringNotEqualsIfExists":{"s3:x-amz-acl":"public-read","s3:x-amz-storage-class":"GLACIER"}}"#;
+    let any_not = r#"{"ForAnyValue:StringNotEqualsIfExists":{"s3:x-amz-acl":"public-read","s3:x-amz-storage-class":"GLACIER"}}"#;
+
+    assert!(eval(all_str, &ctx("x-amz-acl", &["private"])));
+    assert!(!eval(all_str, &ctx("x-amz-acl", &["private", "public-read"])));
+    assert!(eval(any_str, &ctx("x-amz-acl", &["private", "public-read"])));
+    assert!(!eval(any_str, &ctx("x-amz-acl", &["public-read"])));
+
+    assert!(eval(all_not, &ctx("x-amz-acl", &["private"])));
+    assert!(!eval(all_not, &ctx("x-amz-acl", &["private", "public-read"])));
+    assert!(eval(any_not, &ctx("x-amz-acl", &["private", "public-read"])));
+    assert!(!eval(any_not, &ctx("x-amz-acl", &["public-read"])));
+
+    // Multi-key IpAddressIfExists / NotIpAddressIfExists when aws:SourceIp is [""] (absent)
+    // and another key is present, plus Deny fail-closed when aws:SourceIp is malformed.
+    let multi_ip = r#"{"IpAddressIfExists":{"aws:SourceIp":"203.0.113.0/24","aws:SourceIp/a":"198.51.100.0/24"}}"#;
+    let mut empty_ip_plus_present_a = ctx("SourceIp", &[""]);
+    empty_ip_plus_present_a.insert("SourceIp/a".to_owned(), vec!["198.51.100.9".to_owned()]);
+    let mut empty_ip_plus_bad_a = ctx("SourceIp", &[""]);
+    empty_ip_plus_bad_a.insert("SourceIp/a".to_owned(), vec!["203.0.113.9".to_owned()]);
+    assert!(eval(multi_ip, &empty_ip_plus_present_a));
+    assert!(!eval(multi_ip, &empty_ip_plus_bad_a));
+
+    let deny_malformed_ip = r#"{
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::corp-bucket/*"]},
+            {
+                "Effect": "Deny",
+                "Action": ["s3:GetObject"],
+                "Resource": ["arn:aws:s3:::corp-bucket/*"],
+                "Condition": {
+                    "ForAnyValue:NotIpAddressIfExists": {
+                        "aws:SourceIp": "198.51.100.0/24",
+                        "aws:SourceIp/a": "203.0.113.0/24"
+                    }
+                }
+            }
+        ]
+    }"#;
+    // Malformed aws:SourceIp triggers fail-closed Deny while absent aws:SourceIp/a is skipped.
+    assert!(!eval_policy(deny_malformed_ip, &ctx("SourceIp", &["not-an-ip"])));
+    // Valid IP inside the allowed CIDR does not trigger the Deny.
+    assert!(eval_policy(deny_malformed_ip, &ctx("SourceIp", &["198.51.100.9"])));
+
+    // Absent key in StringLikeIfExists / StringNotLikeIfExists with an unresolved variable
+    // must short-circuit to true for that key on both Allow and Deny, while a present key
+    // with an unresolved variable must still fail closed on Deny even when a sibling key is absent.
+    let allow_like_var = r#"{
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": ["s3:GetObject"],
+            "Resource": ["arn:aws:s3:::corp-bucket/*"],
+            "Condition": {
+                "StringLikeIfExists": {
+                    "s3:prefix": "${aws:MissingVar}/*",
+                    "s3:x-amz-acl": "private"
+                }
+            }
+        }]
+    }"#;
+    assert!(eval_policy(allow_like_var, &ctx("x-amz-acl", &["private"])));
+    assert!(!eval_policy(allow_like_var, &ctx("x-amz-acl", &["public-read"])));
+
+    let deny_like_unresolved_present = r#"{
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::corp-bucket/*"]},
+            {
+                "Effect": "Deny",
+                "Action": ["s3:GetObject"],
+                "Resource": ["arn:aws:s3:::corp-bucket/*"],
+                "Condition": {
+                    "StringLikeIfExists": {
+                        "s3:prefix": "${aws:MissingVar}/*",
+                        "s3:delimiter": "/"
+                    }
+                }
+            }
+        ]
+    }"#;
+    // Present s3:prefix fails closed (true) on unresolved variable; absent s3:delimiter is skipped => Deny fires.
+    assert!(!eval_policy(deny_like_unresolved_present, &ctx("prefix", &["logs/a"])));
+    let mut present_prefix_wrong_delim = ctx("prefix", &["logs/a"]);
+    present_prefix_wrong_delim.insert("delimiter".to_owned(), vec!["-".to_owned()]);
+    assert!(eval_policy(deny_like_unresolved_present, &present_prefix_wrong_delim));
+
+    let deny_not_like_var = r#"{
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::corp-bucket/*"]},
+            {
+                "Effect": "Deny",
+                "Action": ["s3:GetObject"],
+                "Resource": ["arn:aws:s3:::corp-bucket/*"],
+                "Condition": {
+                    "StringNotLikeIfExists": {
+                        "s3:prefix": "${aws:MissingVar}/*",
+                        "s3:x-amz-acl": "private"
+                    }
+                }
+            }
+        ]
+    }"#;
+    // s3:prefix is absent (skipped -> true), x-amz-acl="public-read" != "private" (-> true) => Deny fires!
+    assert!(!eval_policy(deny_not_like_var, &ctx("x-amz-acl", &["public-read"])));
+    // s3:prefix is absent (skipped -> true), x-amz-acl="private" matches "private" (not-like -> false) => Deny does not fire!
+    assert!(eval_policy(deny_not_like_var, &ctx("x-amz-acl", &["private"])));
+}
