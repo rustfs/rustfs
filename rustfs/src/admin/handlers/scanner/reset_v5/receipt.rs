@@ -138,7 +138,7 @@ impl Receipt {
         }
     }
 
-    fn validate(&self, key: Key) -> S3Result<()> {
+    pub(super) fn validate(&self, key: Key) -> S3Result<()> {
         let valid = match &self.outcome {
             Some(Outcome::Cycle { state, etag }) => {
                 self.kind == Kind::Cycle
