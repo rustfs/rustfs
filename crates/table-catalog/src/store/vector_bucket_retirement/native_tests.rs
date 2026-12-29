@@ -4,6 +4,60 @@
 use super::*;
 use crate::tests::prepared_commit::run_native_vector_delete_test;
 
+fn lock_timeout(resource: &str) -> TableCatalogStoreError {
+    crate::store::catalog_lock_acquisition_error(
+        "read managed bucket",
+        rustfs_lock::LockError::timeout(resource, std::time::Duration::from_secs(5)),
+    )
+}
+
+#[test]
+fn catalog_retirement_preserves_timeout_when_authority_cannot_be_verified() {
+    for error in [
+        TableCatalogStoreError::NotFound("system volume".into()),
+        TableCatalogStoreError::Conflict("different bucket incarnation".into()),
+        TableCatalogStoreError::Invalid("invalid authority".into()),
+    ] {
+        let result = maintenance_timeout_result(lock_timeout("bucket/@latest"), Err(error));
+        assert!(matches!(result, TableCatalogStoreError::LockUnavailable { .. }));
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn catalog_retirement_stops_maintenance_reads_only_after_authority_publication() {
+    run_native_vector_delete_test("catalog-retirement-maintenance-read", || async {
+        let (store, resource, _fixture) = evidence::tests::completed_native_resource().await;
+        let bucket = resource.bucket.to_handle().unwrap();
+        let identity = resource.identity().unwrap();
+        let namespace = Namespace::parse(resource.namespace()).unwrap();
+        let name = CatalogName::parse(resource.name()).unwrap();
+        let physical = store.backend.store.clone();
+        let instance = physical.id;
+        let captured = bucket.clone();
+        physical
+            .delete_managed_bucket_with_preparation(&bucket, move |writer| async move {
+                // The same lifecycle writer excludes both reads. Only the second has proof
+                // that cleanup has taken ownership of this bucket incarnation.
+                let before = store.read_vector_maintenance_resource(&identity, &namespace, &name).await;
+                assert!(matches!(before, Err(TableCatalogStoreError::LockUnavailable { .. })));
+                store
+                    .prepare_vector_bucket_delete(&captured, writer, CatalogCleanupExecution::new(instance).unwrap())
+                    .await
+                    .unwrap();
+                let after = store.read_vector_maintenance_resource(&identity, &namespace, &name).await;
+                assert!(matches!(after, Err(TableCatalogStoreError::NotFound(_))));
+                let metadata = store
+                    .maintenance_lifecycle_read_error(&captured, lock_timeout("bucket-targets/transaction.lock"))
+                    .await;
+                assert!(matches!(metadata, TableCatalogStoreError::LockUnavailable { .. }));
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+}
+
 #[test]
 #[serial_test::serial]
 fn catalog_retirement_used_bucket_retries_production_entry_after_catalog_completion() {

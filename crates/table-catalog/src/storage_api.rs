@@ -130,8 +130,8 @@ pub(crate) mod table {
     pub(crate) mod managed {
         pub(crate) use super::super::BucketIncarnationFenceGuard;
         pub(crate) use super::super::storage_contracts::bucket::{
-            AccountNamespaceId, BucketHandle, BucketIdentityError, BucketIncarnation, BucketKind, BucketPublicName,
-            ManagedTableId, StorageBucketId,
+            AccountNamespaceId, BUCKET_LIFECYCLE_LOCK_OBJECT, BucketHandle, BucketIdentityError, BucketIncarnation, BucketKind,
+            BucketPublicName, ManagedTableId, StorageBucketId,
         };
     }
 
