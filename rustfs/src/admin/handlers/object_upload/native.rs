@@ -22,6 +22,7 @@ use crate::storage::sse::read_response_etag;
 use crate::storage::storage_api::contract::multipart::MultipartOperations as _;
 use rustfs_gateway_stream::Body;
 use rustfs_gateway_types::{BucketName, ObjectKey, UploadIdClaim, dto};
+use rustfs_s3_types::s3_error;
 use rustfs_utils::http::try_get_consistent_str;
 
 fn native_checksum(digest: &str) -> S3Result<String> {

@@ -6,6 +6,7 @@ use crate::app::storage_api::object_meta_usecase::validate_tag_set_entries;
 use crate::storage::storage_api::contract::multipart::MAX_MULTIPART_PART_NUMBER;
 use base64_simd::STANDARD;
 use rustfs_gateway_types::cors_tagging::PersistedTag;
+use rustfs_s3_types::s3_error;
 
 const MIB: u64 = 1024 * 1024;
 const MAX_PART: u64 = 5 * 1024 * MIB;

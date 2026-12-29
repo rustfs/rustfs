@@ -14,6 +14,7 @@ use futures_util::{
 };
 use http_body_util::BodyExt;
 use rustfs_gateway_stream::{Body, PayloadCaps, PayloadRead, PayloadStream, StreamError, TrailingHeaders};
+use rustfs_s3_types::s3_error;
 use std::{
     pin::Pin,
     task::{Context, Poll},

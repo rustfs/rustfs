@@ -18,6 +18,7 @@ use crate::app::test_seams::{
 };
 use http::{HeaderMap, HeaderValue, Method};
 use http_body_util::BodyExt;
+use rustfs_s3_types::s3_error;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};

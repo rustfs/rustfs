@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::admin::handlers::operation_claims_v5::{TERMINAL_RETENTION, list_operation_ids, write_bounded_operation_record};
+use rustfs_s3_types::s3_error;
 
 // A receipt contains at most 10,000 immutable part proofs. It never contains
 // payloads, credentials, client encryption keys, or the staging encryption key.

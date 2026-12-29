@@ -7,6 +7,7 @@ use crate::storage::access_owned::object_meta::{authorize_put_object_legal_hold,
 use crate::storage::authorization::authorize_object_request;
 use crate::storage::request_markers::{RequestedObjectLegalHold, RequestedObjectLockRetention};
 use rustfs_policy::policy::action::{Action, S3Action};
+use rustfs_s3_types::s3_error;
 use rustfs_utils::http::{SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP, SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;

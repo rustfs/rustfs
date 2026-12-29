@@ -6,6 +6,7 @@ use crate::admin::storage_api::sse::{SseKmsPrincipal, SseKmsPrincipalExt as _, a
 use crate::storage::access_owned::object_commit::authorize_copy_object_tags;
 use crate::storage::authorization::apply_copy_source_bucket_generation_guard;
 use crate::storage::sse::validate_ssec_for_read;
+use rustfs_s3_types::s3_error;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
