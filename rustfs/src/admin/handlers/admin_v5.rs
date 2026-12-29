@@ -94,6 +94,7 @@ use super::{
     },
     kv_overview::GetKvOverviewV5Handler,
     kv_verify_v5::VerifyKvEntryReadV5Handler,
+    license_v5::{GetServerLicenseV5Handler, ImportServerLicenseV5Handler},
     mfa::{
         AccountMfaActivateHandler, AccountMfaDisableHandler, AccountMfaEnrollHandler, AccountMfaRecoveryCodesHandler,
         BeginMfaChallengeV5Handler,
@@ -1601,6 +1602,12 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         Method::POST,
         "/rustfs/admin/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:queryByKey",
         AdminOperation(&QueryVectorsByKeyV5Handler),
+    )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/serverLicense", AdminOperation(&GetServerLicenseV5Handler))?;
+    router.insert(
+        Method::POST,
+        "/rustfs/admin/v5/serverLicense:import",
+        AdminOperation(&ImportServerLicenseV5Handler),
     )
 }
 
@@ -2116,6 +2123,8 @@ fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
         "ListConfigRevisions",
         "GetStorageUnits",
         "UpdateStorageUnits",
+        "GetServerLicense",
+        "ImportServerLicense",
         "GetModuleSwitches",
         "UpdateModuleSwitches",
         "ListExtensions",
@@ -2620,6 +2629,8 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "ExitPoolMaintenance"
                     | "PreflightPoolReload"
                     | "GetCluster"
+                    | "GetServerLicense"
+                    | "ImportServerLicense"
                     | "ReloadPools"
                     | "RestartNode"
                     | "StopNode"
@@ -4042,6 +4053,19 @@ mod tests {
             assert!(published(&[]), "{method}");
             assert!(!published(&[dependency.to_owned()]), "{method} depends on {dependency}");
         }
+    }
+
+    #[test]
+    fn server_license_discovery_respects_peers_and_disabled_methods() {
+        let all = cluster_methods(&[]);
+        let import = "ImportServerLicense";
+        let show = "GetServerLicense";
+        assert!(all.contains(&show) && all.contains(&import));
+        let reader = peer_capabilities(&cluster_methods(&[import.to_owned()]));
+        let common = intersect_peer_methods(all, &[reader]);
+        assert!(common.contains(&show));
+        assert!(!common.contains(&import));
+        assert!(!local_methods(&[show.to_owned()]).contains(&show));
     }
 
     #[test]

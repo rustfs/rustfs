@@ -832,42 +832,60 @@ async fn build_typed_admin_fixture() -> (rustfs_test_utils::TestECStoreEnv, Gate
     (env, stack)
 }
 
+const SERVER_LICENSE: &str = "/rustfs/admin/v5/serverLicense";
+const IMPORT_SERVER_LICENSE: &str = "/rustfs/admin/v5/serverLicense:import";
+
+fn license_import_request(body: Bytes) -> Request<http_body_util::Full<Bytes>> {
+    let mut req = signed_body_request(Method::POST, IMPORT_SERVER_LICENSE, "", TYPED_ADMIN_USER, TYPED_ADMIN_SECRET, body);
+    req.headers_mut()
+        .insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
+    req
+}
+
 async fn assert_server_license_admin_routes(stack: &GatewayStack, deployment: uuid::Uuid) {
-    for path in ["/rustfs/admin/v3/license", "/minio/admin/v3/license"] {
-        let (status, _, body) = Box::pin(answer_request(stack, signed(Method::GET, path, ""))).await;
-        assert_eq!(status, StatusCode::OK, "{path} read: {body}");
-        let report = serde_json::from_str::<serde_json::Value>(&body).expect("license report");
-        assert_eq!(report["deploymentId"], deployment.to_string());
-        assert!(report["licenseId"].is_null());
-        assert!(report["expiresAt"].is_null());
+    let (status, headers, body) = Box::pin(answer_request(stack, signed(Method::GET, SERVER_LICENSE, ""))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers[http::header::CONTENT_TYPE], "application/json");
+    assert_eq!(headers[http::header::CACHE_CONTROL], "no-store");
+    let report = serde_json::from_str::<serde_json::Value>(&body).expect("license report");
+    assert_eq!(report["name"], "serverLicense");
+    assert_eq!(report["deploymentId"], deployment.to_string());
+    assert!(report["licenseId"].is_null());
+    assert!(report["expiresAt"].is_null());
 
-        // A caller permitted to update configuration still needs ServerInfo for inspection.
-        let read = signed_request(Signed::Header, Method::GET, path, "", TYPED_ADMIN_USER, TYPED_ADMIN_SECRET);
-        assert_eq!(Box::pin(answer_request(stack, read)).await.0, StatusCode::FORBIDDEN);
-        let denied = signed_body_request(
-            Method::PUT,
-            path,
-            "",
-            TYPED_ADMIN_DENIED_USER,
-            TYPED_ADMIN_DENIED_SECRET,
-            Bytes::from_static(b"license"),
-        );
-        let (body, reads) = CountedBody::new(7);
-        let response = Box::pin(stack.call(denied.map(|_| body))).await;
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        assert_eq!(reads.load(Ordering::SeqCst), 0, "unauthorized import read a body");
-    }
-
-    let oversized = signed_body_request(
-        Method::PUT,
-        "/rustfs/admin/v3/license",
+    let query = signed(Method::GET, SERVER_LICENSE, "unexpected=true");
+    assert_eq!(Box::pin(answer_request(stack, query)).await.0, StatusCode::BAD_REQUEST);
+    // A caller permitted to import still needs ServerInfo for inspection.
+    let read = signed_request(Signed::Header, Method::GET, SERVER_LICENSE, "", TYPED_ADMIN_USER, TYPED_ADMIN_SECRET);
+    assert_eq!(Box::pin(answer_request(stack, read)).await.0, StatusCode::FORBIDDEN);
+    let denied = signed_body_request(
+        Method::POST,
+        IMPORT_SERVER_LICENSE,
         "",
-        TYPED_ADMIN_USER,
-        TYPED_ADMIN_SECRET,
-        Bytes::from(vec![b'a'; crate::license::cluster::MAX_BYTES + 1]),
+        TYPED_ADMIN_DENIED_USER,
+        TYPED_ADMIN_DENIED_SECRET,
+        Bytes::from_static(b"license"),
     );
-    let (status, _, body) = Box::pin(answer_request_full(stack, oversized)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (body, reads) = CountedBody::new(7);
+    let response = Box::pin(stack.call(denied.map(|_| body))).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "unauthorized import read a body");
+
+    for malformed in [
+        Bytes::from_static(br#"{"license":"private","url":"private"}"#),
+        Bytes::from_static(br#"{"license":"private","license":"private"}"#),
+        Bytes::from_static(br#"["private"]"#),
+        Bytes::from(vec![b'a'; crate::license::cluster::MAX_BYTES + 1025]),
+    ] {
+        let (status, headers, body) = Box::pin(answer_request_full(stack, license_import_request(malformed))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(headers[http::header::CONTENT_TYPE], "application/json");
+        assert!(!body.contains("private"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"]["status"],
+            "INVALID_ARGUMENT"
+        );
+    }
 }
 
 async fn assert_typed_admin_permissions_and_etag(stack: &GatewayStack) {
@@ -1292,8 +1310,8 @@ async fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned
         assert!(fallback.operations().any(|registered| registered == row.name), "fallback {}", row.name);
     }
     let all_native_ops = [
-        "rustfs:GetV3License",
-        "rustfs:PutV3License",
+        native_ops::get_v5_server_license::NAME,
+        native_ops::post_v5_server_license_import::NAME,
         native_ops::delete_v3_bucket_etag_by_bucket::NAME,
         native_ops::delete_v3_target_by_target_type_by_target_name::NAME,
         native_ops::get_v3_bucket_etag_by_bucket::NAME,
@@ -1327,14 +1345,21 @@ async fn typed_admin_routes_enforce_pre_body_iam_target_validation_and_presigned
     Box::pin(assert_typed_admin_delete_residue(&stack)).await;
     // Object Lambda reaches the S3 entitlement gate, even on paths shared with admin.
     Box::pin(crate::license::cluster::with_test_grant(env.ecstore.id, async |grant| {
-        let path = "/rustfs/admin/v3/license";
-        let import = signed_body_request(Method::PUT, path, "", TYPED_ADMIN_USER, TYPED_ADMIN_SECRET, grant.into());
+        let path = SERVER_LICENSE;
+        let token = std::str::from_utf8(&grant).expect("license JWT");
+        let payload = serde_json::json!({"license":token}).to_string();
+        let mut without_type = license_import_request(Bytes::copy_from_slice(payload.as_bytes()));
+        without_type.headers_mut().remove(http::header::CONTENT_TYPE);
+        assert_eq!(Box::pin(answer_request_full(&stack, without_type)).await.0, StatusCode::BAD_REQUEST);
+        let import = license_import_request(payload.into());
         let (status, _, body) = Box::pin(answer_request_full(&stack, import)).await;
         if option_env!("RUSTFS_SERVER_LICENSE_PUBLIC_KEY").is_some() {
             assert!(matches!(status, StatusCode::BAD_REQUEST | StatusCode::SERVICE_UNAVAILABLE));
         } else {
             assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(!body.contains(token));
             let report = serde_json::from_str::<serde_json::Value>(&body).expect("installation report");
+            assert_eq!(report["name"], "serverLicense");
             assert_eq!(report["status"], "ACTIVE");
             assert_eq!(report["deploymentId"], env.ecstore.id.to_string());
             let (status, _, body) = Box::pin(answer_request(&stack, signed(Method::GET, path, ""))).await;

@@ -193,6 +193,7 @@ impl Trust {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Report {
+    name: &'static str,
     deployment_id: Uuid,
     status: &'static str,
     key_id: Option<String>,
@@ -275,6 +276,7 @@ fn publish(
         Some(_) => "ACTIVE",
     };
     let report = Report {
+        name: "serverLicense",
         deployment_id: deployment,
         status,
         key_id: trust.map(|k| k.id),

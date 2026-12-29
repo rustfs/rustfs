@@ -44,24 +44,37 @@ fn grant(signer: &SigningKey, deployment: &str, organization: Uuid, expires: i64
 
 async fn call(client: &Client, server: &RustFSServer, body: Option<&[u8]>, expected: StatusCode) -> Value {
     let endpoint = server.management_endpoint().unwrap_or_else(|| server.endpoint());
+    let (method, path, payload) = match body {
+        Some(grant) => (
+            Method::POST,
+            "/rustfs/admin/v5/serverLicense:import",
+            json!({"license": std::str::from_utf8(grant).expect("license JWT")}).to_string(),
+        ),
+        None => (Method::GET, "/rustfs/admin/v5/serverLicense", String::new()),
+    };
     let response = signed_admin_request(
         client,
         &endpoint,
-        if body.is_some() { Method::PUT } else { Method::GET },
-        "/rustfs/admin/v3/license",
+        method,
+        path,
         server.access_key(),
         server.secret_key(),
-        body.unwrap_or_default(),
+        payload.as_bytes(),
     )
+    .header("content-type", "application/json")
     .send()
     .await
     .expect("send signed license request");
     assert_eq!(response.status(), expected);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let value: Value = response.json().await.expect("v5 response");
     if expected.is_success() {
-        response.json().await.expect("license report")
+        assert_eq!(value["name"], "serverLicense");
     } else {
-        Value::Null
+        assert_eq!(value["error"]["code"], expected.as_u16());
     }
+    value
 }
 
 async fn data_access(server: &RustFSServer, licensed: bool) {

@@ -4,7 +4,7 @@ A paid subscription covers one RustFS deployment, including every node and pool 
 
 ## Before checkout
 
-Use a version of RustFS and the RustFS CLI (`rc`) that supports server licenses. Configure an authenticated HTTPS alias for one node or the cluster endpoint. If the administrator has moved the admin API off the S3 listener, use the management endpoint for this alias. Replace `prod` in the examples with that alias. The account needs `admin:ServerInfo` to inspect the deployment and `admin:ConfigUpdate` to install a license.
+Use a version of RustFS and the RustFS CLI (`rc`) that supports server licenses. Use an authenticated HTTPS alias for one node or the cluster endpoint. Configure its Admin API v5 address with `rc alias migrate prod --admin-endpoint https://admin.example.com`. For an environment alias set `RC_ADMIN_ENDPOINT_prod` alongside `RC_HOST_prod`. Use the S3 address for management only if it also serves v5. Replace `prod` in the examples with that alias. The account needs `admin:ServerInfo` to inspect the deployment and `admin:ConfigUpdate` to install a license.
 
 ```bash
 rc admin license show prod
@@ -40,7 +40,7 @@ printf '%s\n' "$SIGNED_LICENSE_URL" | rc admin license import prod -
 rc admin license import prod "$SIGNED_LICENSE_URL"
 ```
 
-The CLI fetches the file itself, without redirects or cluster credentials, then submits its bytes to the authenticated admin API. The node verifies the signature, issuer, server feature, time interval and deployment binding before storing the license in shared cluster configuration. The maximum file size is 64 KiB. Importing the same valid file again is safe.
+The CLI fetches the file itself, without redirects or cluster credentials. It reads `GET /rustfs/admin/v5/serverLicense` and imports the signed token as JSON through `POST /rustfs/admin/v5/serverLicense:import`. The v5 capability names are `GetServerLicense` and `ImportServerLicense`. If a write is interrupted, check the installed license before retrying. The node verifies the signature, issuer, server feature, time interval and deployment binding before storing the license in shared cluster configuration. The maximum file size is 64 KiB. Importing the same valid file again is safe.
 
 ## Confirm and renew
 
