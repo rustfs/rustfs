@@ -825,7 +825,7 @@ impl HealTask {
                             // sibling or decodable latest version can never be mutated by this recovery.
                             let retry = self
                                 .await_with_control(async {
-                                    match traversal_incarnation_id {
+                                    match bucket_incarnation_id {
                                         Some(expected) => {
                                             self.storage
                                                 .discard_corrupt_single_drive_index_at_incarnation(

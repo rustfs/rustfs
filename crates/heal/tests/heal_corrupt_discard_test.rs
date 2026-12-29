@@ -17,10 +17,10 @@
 use http::HeaderMap;
 use rustfs_heal::heal::{
     outcome::HealObjectDisposition,
-    storage::{ECStoreHealStorage, HealObjectOptions as ObjectOptions, HealPutObjReader as PutObjReader},
+    storage::{ECStoreHealStorage, HealObjectOptions as ObjectOptions, HealPutObjReader as PutObjReader, HealStorageAPI as _},
     task::{HealOptions, HealPriority, HealRequest, HealTask, HealType},
 };
-use rustfs_heal_contracts::heal_channel::{HealRequestSource, HealScanMode};
+use rustfs_heal_contracts::heal_channel::{HealOpts, HealRequestSource, HealScanMode};
 use serial_test::serial;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,7 +29,17 @@ use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
 
 mod storage_api;
-use storage_api::integration::{NamespaceLocking as _, ObjectIO as _};
+use storage_api::integration::{EcstoreStorageError, NamespaceLocking as _, ObjectIO as _};
+
+fn discard_opts() -> HealOpts {
+    HealOpts {
+        scan_mode: HealScanMode::Deep,
+        remove: true,
+        pool: Some(0),
+        set: Some(0),
+        ..Default::default()
+    }
+}
 
 fn run_with_large_stack<F: std::future::Future<Output = ()> + 'static>(name: &'static str, build: fn() -> F) {
     std::thread::Builder::new()
@@ -488,4 +498,87 @@ fn admin_object_heal_remove_discards_corrupt_index_with_integrity_sidecar() {
     run_with_large_stack("admin-object-heal-discard-integrity-sidecar", || {
         assert_admin_remove_discards_corrupt_index_with_integrity_sidecar()
     });
+}
+
+async fn assert_volume_not_found_is_not_authoritative_absence() {
+    let bucket = "discard-volume-not-found";
+    let key = "target/object.bin";
+    let fixture = single_disk_fixture(bucket).await;
+    put_versioned(&fixture.env, bucket, key, &vec![b'v'; 50_000]).await;
+    let (object_dir, meta_path) = corrupt_object_index(&fixture.env, bucket, key).await;
+    let incarnation = fixture
+        .env
+        .ecstore
+        .bucket_incarnation_id_from_disk(bucket)
+        .await
+        .expect("read bucket incarnation");
+    let volume_dir = fixture.env.disk_paths[0].join(bucket);
+    let aside = fixture.env.disk_paths[0].join(format!("{bucket}-aside"));
+    tokio::fs::rename(&volume_dir, &aside)
+        .await
+        .expect("simulate temporarily unavailable bucket volume");
+    let result = fixture
+        .storage
+        .discard_corrupt_single_drive_index_at_incarnation(bucket, key, incarnation, &discard_opts())
+        .await;
+    tokio::fs::rename(&aside, &volume_dir)
+        .await
+        .expect("restore bucket volume after probe");
+    match result {
+        Err(rustfs_heal::Error::Storage(EcstoreStorageError::VolumeNotFound)) => {}
+        other => panic!("temporarily missing volume must not be certified as absent: {other:?}"),
+    }
+    assert!(
+        meta_path.exists(),
+        "corrupt xl.meta must remain untouched while the volume is unavailable"
+    );
+    assert!(
+        object_dir.exists(),
+        "object directory must remain untouched while the volume is unavailable"
+    );
+}
+
+async fn assert_already_absent_discard_reclaims_orphan_data_dirs() {
+    let bucket = "discard-orphan-data-dir";
+    let key = "target/object.bin";
+    let fixture = single_disk_fixture(bucket).await;
+    put_versioned(&fixture.env, bucket, key, &vec![b'o'; 200 * 1024]).await;
+    let object_dir = fixture.env.disk_paths[0].join(bucket).join(key);
+    let meta_path = object_dir.join("xl.meta");
+    let incarnation = fixture
+        .env
+        .ecstore
+        .bucket_incarnation_id_from_disk(bucket)
+        .await
+        .expect("read bucket incarnation");
+    tokio::fs::remove_file(&meta_path)
+        .await
+        .expect("simulate partial discard that unlinked xl.meta before data directories");
+    assert!(object_dir.exists(), "orphaned data directory must exist before retry");
+
+    let result = fixture
+        .storage
+        .discard_corrupt_single_drive_index_at_incarnation(bucket, key, incarnation, &discard_opts())
+        .await
+        .expect("retry must finish orphan reclaim")
+        .expect("already-absent corrupt index must still be reported as discarded");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(result.corrupt_index_discarded, "absence proof must record corrupt-index discard");
+    assert!(result.item.detail.contains("already absent"), "detail: {}", result.item.detail);
+    assert!(
+        !object_dir.exists(),
+        "orphaned metadata-less data directories must be reclaimed before certifying absence"
+    );
+}
+
+#[test]
+#[serial]
+fn discard_volume_not_found_is_not_authoritative_absence() {
+    run_with_large_stack("discard-volume-not-found", assert_volume_not_found_is_not_authoritative_absence);
+}
+
+#[test]
+#[serial]
+fn discard_already_absent_reclaims_orphan_data_dirs() {
+    run_with_large_stack("discard-orphan-data-dir", assert_already_absent_discard_reclaims_orphan_data_dirs);
 }
