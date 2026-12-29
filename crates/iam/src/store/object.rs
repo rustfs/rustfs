@@ -1026,11 +1026,14 @@ impl ObjectStore {
             http_preconditions: Some(conditions),
             ..Default::default()
         };
-        if revision.is_none() && self.distributed() {
-            // A legacy create must serialize with an STS or service-account
-            // writer reserving this key and with removal of the previous user.
+        if revision.is_none() {
+            // Serialize with removal of the previous owner. A failed cleanup
+            // must never attach its second factor to a replacement account.
             let edit = self.lock_user(name).await?;
-            self.ensure_no_references(name).await?;
+            if self.distributed() {
+                self.ensure_no_references(name).await?;
+            }
+            self.finish_committed_removal(name, &edit).await?;
             self.ensure_user_unbound(name).await?;
             opts.add_write_commit_guard(&edit.guard);
         }
@@ -1536,6 +1539,14 @@ impl Store for ObjectStore {
             return Err(Error::IAMActionNotAllowed);
         }
         Ok((epoch, revision))
+    }
+
+    fn owns_user_cascade(&self) -> bool {
+        true
+    }
+
+    async fn load_cached_owner_references(&self, name: &str, cache: &Cache) -> Result<super::CachedOwnerReferences> {
+        self.cached_owner_references(name, &cache.snapshot()).await
     }
 
     async fn delete_shared_user(&self, name: &str, observed: Option<Option<&UserIdentity>>) -> Result<()> {

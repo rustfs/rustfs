@@ -120,6 +120,31 @@ fn integrity_job_binds_ownership_and_revision_without_exposing_item_details() {
 }
 
 #[test]
+fn integrity_job_detail_exposes_only_a_stable_bucket_generation_token() {
+    let mut stored = job();
+    // Keep this vector in sync with the CLI's historical-receipt test.
+    let deployment = Uuid::parse_str("44444444-4444-4444-8444-444444444444").unwrap();
+    stored.bucket = "bucket".into();
+    stored.bucket_incarnation = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+    let token = |deployment, job: &service::Job| {
+        let detail = job_detail(deployment, &job.bucket, job.id, job).unwrap();
+        Uuid::parse_str(detail["bucket_incarnation"].as_str().unwrap()).unwrap()
+    };
+    let first = token(deployment, &stored);
+    assert_eq!(first.to_string(), "d56aa0a8-2994-58cb-9e2b-b5fa0b6f33cf");
+    assert_ne!(first, stored.bucket_incarnation);
+    stored.revision += 1;
+    stored.id = Uuid::new_v4();
+    assert_eq!(first, token(deployment, &stored));
+    assert_ne!(first, token(Uuid::new_v4(), &stored));
+    stored.bucket = "other".into();
+    assert_ne!(first, token(deployment, &stored));
+    stored.bucket = "bucket".into();
+    stored.bucket_incarnation = Uuid::new_v4();
+    assert_ne!(first, token(deployment, &stored));
+}
+
+#[test]
 fn job_completion_distinguishes_unresolved_results_from_successes() {
     let mut stored = job();
     stored.state = service::JobState::Complete;
@@ -273,11 +298,10 @@ fn job_detail_projects_bucket_incarnation_redacts_internal_fields_and_matches_op
 }
 
 #[test]
-#[serial_test::serial]
 fn integrity_v5_object_prefix_deny_blocks_manifest_prefix_resume_and_detail() {
     use crate::admin::operation::test_support::TestRequest;
-    use crate::admin::runtime_sources::{ServerContextSlot, current_app_context, publish_test_app_context};
-    use crate::app::gating_test_env::run_large_stack_test;
+    use crate::admin::runtime_sources::{ServerContextSlot, publish_test_app_context};
+    use crate::app::gating_test_env::run_isolated_root_test;
     use rustfs_iam::store::{
         Store as _, UserType,
         object::{IAM_CONFIG_PREFIX, ObjectStore},
@@ -286,7 +310,7 @@ fn integrity_v5_object_prefix_deny_blocks_manifest_prefix_resume_and_detail() {
     use rustfs_policy::policy::Policy;
     use rustfs_s3_types::S3ErrorCode;
 
-    run_large_stack_test("integrity-v5-object-deny", || async {
+    run_isolated_root_test("integrity-v5-object-deny", || async {
         let dir = tempfile::tempdir().expect("tempdir");
         let env = rustfs_test_utils::TestECStoreEnv::builder()
             .base_dir(dir.path())
@@ -365,19 +389,11 @@ fn integrity_v5_object_prefix_deny_blocks_manifest_prefix_resume_and_detail() {
 
         let app = Arc::new(AppContext::with_default_interfaces(
             Arc::clone(&env.ecstore),
-            iam,
+            Arc::clone(&iam),
             Arc::new(rustfs_kms::KmsServiceManager::new()),
         ));
         assert!(app.publish_action_credentials(root.clone()));
-        struct RestoreAppContext(Option<Arc<AppContext>>);
-        impl Drop for RestoreAppContext {
-            fn drop(&mut self) {
-                if let Some(previous) = self.0.take() {
-                    publish_test_app_context(previous);
-                }
-            }
-        }
-        let _restore_app = RestoreAppContext(current_app_context());
+        // A request-ID transaction runs in a separate task and needs the same process-wide context.
         publish_test_app_context(Arc::clone(&app));
         let slot = ServerContextSlot::new();
         assert!(slot.install(app));
@@ -566,20 +582,29 @@ fn integrity_v5_object_prefix_deny_blocks_manifest_prefix_resume_and_detail() {
         let etag = created_json["etag"].as_str().expect("job etag");
         let job_params_path = format!("/photos/{id}");
 
-        let err = ResumeIntegrityJobV5Handler
-            .call(
-                make_req(
-                    Method::POST,
-                    &format!("/rustfs/admin/v5/buckets/photos/integrityJobs/{id}:resume"),
-                    restricted,
-                    restricted_secret,
-                    Some(json!({"etag": etag}).to_string()),
-                ),
-                job_router.at(&job_params_path).unwrap().params,
-            )
+        for body in [json!({"etag": etag}), json!({"etag": etag, "requestId": Uuid::new_v4()})] {
+            let err = ResumeIntegrityJobV5Handler
+                .call(
+                    make_req(
+                        Method::POST,
+                        &format!("/rustfs/admin/v5/buckets/photos/integrityJobs/{id}:resume"),
+                        restricted,
+                        restricted_secret,
+                        Some(body.to_string()),
+                    ),
+                    job_router.at(&job_params_path).unwrap().params,
+                )
+                .await
+                .expect_err("restricted user must not resume denied job");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+        }
+
+        let current = service::get_job(env.ecstore.clone(), "photos", Uuid::parse_str(id).unwrap())
             .await
-            .expect_err("restricted user must not resume denied job");
-        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+            .expect("job remains available");
+        assert_eq!(current.bucket_incarnation, raw_incarnation);
+        assert_eq!(current.state, service::JobState::Paused);
+        assert_eq!(created_json["revision"], current.revision);
 
         for suffix in ["", "?view=DETAIL"] {
             let err = GetIntegrityJobV5Handler
@@ -643,5 +668,62 @@ fn integrity_v5_object_prefix_deny_blocks_manifest_prefix_resume_and_detail() {
         assert_eq!(inventory_json["bucket_incarnation"], expected_incarnation.to_string());
         assert_ne!(inventory_json["bucket_incarnation"], raw_incarnation.to_string());
         assert_eq!(inventory_json["bucket_incarnation"], detail_json["bucket_incarnation"]);
+
+        // This service account can start jobs on the bucket, but only for its named object.
+        let session = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"admin:StartBatchJob",
+                 "Resource":["arn:aws:s3:::photos","arn:aws:s3:::photos/public/ok.bin"]}
+            ]}"#,
+        )
+        .unwrap();
+        let (account, _) = iam
+            .new_service_account(
+                restricted,
+                None,
+                rustfs_iam::sys::NewServiceAccountOpts {
+                    session_policy: Some(session),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        for (key, permitted) in [("public/ok.bin", true), ("public/other.bin", false)] {
+            let mut manifest = denied_manifest.clone();
+            manifest["items"][0]["key"] = json!(key);
+            let request = make_req(
+                Method::POST,
+                "/rustfs/admin/v5/buckets/photos/integrityJobs:createFromManifest",
+                &account.access_key,
+                &account.secret_key,
+                Some(manifest.to_string()),
+            );
+            let result = CreateIntegrityJobFromManifestV5Handler
+                .call(request, bucket_router.at("/photos").unwrap().params)
+                .await;
+            if permitted {
+                assert_eq!(result.unwrap().into_parts().0, StatusCode::CREATED);
+            } else {
+                assert_eq!(result.expect_err("outside the session policy").code(), &S3ErrorCode::AccessDenied);
+            }
+        }
+
+        let inventory = GetBucketIntegrityInventoryV5Handler
+            .call(
+                make_req(
+                    Method::GET,
+                    "/rustfs/admin/v5/buckets/photos/integrityInventory?view=DETAIL&prefix=public%2F",
+                    restricted,
+                    restricted_secret,
+                    None,
+                ),
+                bucket_router.at("/photos").unwrap().params,
+            )
+            .await
+            .expect("permitted inventory");
+        let (status, _, mut body) = inventory.into_parts();
+        assert_eq!(status, StatusCode::OK);
+        let page: Value = serde_json::from_slice(&body.store_all_limited(16 * 1024).await.unwrap()).unwrap();
+        assert_eq!(page["bucket_incarnation"], expected_incarnation.to_string());
     });
 }

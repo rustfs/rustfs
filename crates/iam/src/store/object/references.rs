@@ -11,12 +11,28 @@ use super::{
     MappedPolicy, ObjectStore, Result, UserIdentity, UserType, WriteCommitGuard, get_mapped_policy_path, get_user_identity_path,
     read_config_preserve_empty_with_metadata_opts, save_iam_config_with_opts, validate_iam_record_name,
 };
-use super::{ObjectOperations, user_edit::UserEdit};
+use super::{IamObjectInfo, NamespaceLocking, ObjectOperations, get_lock_acquire_timeout, user_edit::UserEdit};
 use crate::cache::CacheState;
+use crate::mfa::store::{EnrollmentRevision, admin_enrollment_with_revision, read_enrollment_with_opts, record_path};
+use crate::store::CachedOwnerReferences;
 use rustfs_policy::policy::default::DEFAULT_POLICIES;
 use std::collections::{BTreeSet, HashSet};
 use tokio::sync::mpsc;
 use tokio_util::sync::{CancellationToken, DropGuard};
+
+const EVENT_USER_REMOVAL: &str = "iam.user.removal";
+
+#[cfg(test)]
+pub(crate) struct OwnerReadPause {
+    pub read: tokio::sync::oneshot::Sender<()>,
+    pub resume: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static FAIL_MFA_CLEANUP: bool;
+    pub(crate) static PAUSE_OWNER_READ: std::cell::Cell<Option<OwnerReadPause>>;
+}
 
 pub(crate) fn distributed(api: &IamStore) -> bool {
     api.instance_endpoint_snapshot().is_some_and(|pools| {
@@ -65,9 +81,65 @@ impl ReferenceWalk {
     }
 }
 
-pub(crate) struct CachedOwnerReferences {
-    pub(crate) groups: HashSet<String>,
-    pub(crate) services: Vec<(String, Option<UserIdentity>)>,
+// A rewrite with identical bytes can reuse the ETag. A cascade must also
+// match the physical generation obtained while checking ownership.
+#[derive(PartialEq, Eq)]
+struct ReferenceRevision {
+    generation: [u8; 16],
+    etag: String,
+}
+
+impl ReferenceRevision {
+    fn read(info: IamObjectInfo) -> Result<Self> {
+        let generation = info
+            .data_dir
+            .filter(|id| !id.is_nil())
+            .ok_or(Error::UserRevisionMismatch)?
+            .into_bytes();
+        let etag = info
+            .etag
+            .filter(|tag| !tag.is_empty() && tag != "*")
+            .ok_or(Error::UserRevisionMismatch)?;
+        Ok(Self { generation, etag })
+    }
+
+    fn require(self, opts: &mut IamObjectOptions) {
+        opts.http_preconditions = Some(HTTPPreconditions {
+            if_match: Some(self.etag),
+            ..Default::default()
+        });
+    }
+}
+
+// A missing regular identity alone cannot authorize removal of a second
+// factor. Keep only the two physical generations until both deletes commit.
+#[derive(serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct MfaRemoval {
+    version: u8,
+    user: String,
+    identity: [u8; 16],
+    enrollment: [u8; 16],
+}
+
+impl MfaRemoval {
+    fn path(name: &str) -> String {
+        format!("{}/mfa/{name}/user-removal.json", super::IAM_CONFIG_ROOT_PREFIX)
+    }
+
+    fn validate(&self, name: &str) -> Result<()> {
+        if self.version != 1 || self.user != name || self.identity == [0; 16] || self.enrollment == [0; 16] {
+            return Err(Error::UserRevisionMismatch);
+        }
+        Ok(())
+    }
+
+    fn matches(&self, identity: Option<[u8; 16]>, enrollment: EnrollmentRevision) -> bool {
+        match identity {
+            Some(current) => current == self.identity && enrollment == EnrollmentRevision::Stored(self.enrollment),
+            None => matches!(enrollment, EnrollmentRevision::Absent) || enrollment == EnrollmentRevision::Stored(self.enrollment),
+        }
+    }
 }
 
 impl ObjectStore {
@@ -97,7 +169,16 @@ impl ObjectStore {
                 services.push((key.clone(), current));
             }
         }
-        Ok(CachedOwnerReferences { groups, services })
+        #[cfg(test)]
+        if let Ok(Some(pause)) = PAUSE_OWNER_READ.try_with(std::cell::Cell::take) {
+            pause.read.send(()).expect("signal completed reference reads");
+            pause.resume.await.expect("resume reference publication");
+        }
+        Ok(CachedOwnerReferences {
+            before: cache.clone(),
+            groups,
+            services,
+        })
     }
 
     // No-lock reads avoid reversing the order of a group transaction or a
@@ -145,7 +226,7 @@ impl ObjectStore {
         &self,
         name: &str,
         kind: UserType,
-        mut visit: impl FnMut(String, String) -> Result<()> + Send,
+        mut visit: impl FnMut(String, ReferenceRevision) -> Result<()> + Send,
     ) -> Result<()> {
         let prefix = match kind {
             UserType::Svc => &*IAM_CONFIG_SERVICE_ACCOUNTS_PREFIX,
@@ -161,19 +242,69 @@ impl ObjectStore {
                 Err(IamStorageError::ConfigNotFound) => continue,
                 Err(error) => return Err(error.into()),
             };
-            let identity: UserIdentity = Self::decode_iam_config_strict(&bytes)?;
-            let credentials = identity.credentials;
+            let mut identity: UserIdentity = Self::decode_iam_config_strict(&bytes)?;
+            let credentials = &identity.credentials;
             if !credentials.access_key.is_empty() && credentials.access_key != key {
                 return Err(Error::InvalidArgument);
             }
-            if credentials.parent_user == name && (kind == UserType::Svc || !credentials.is_expired()) {
-                let etag = metadata
-                    .etag
-                    .filter(|tag| !tag.is_empty() && tag != "*")
-                    .ok_or(Error::UserRevisionMismatch)?;
-                visit(key, etag)?;
+            if credentials.parent_user != name || (kind == UserType::Sts && credentials.is_expired()) {
+                continue;
             }
+            // On disk the claims may be carried only in the signed token.
+            if credentials.claims.is_none() && !credentials.session_token.is_empty() {
+                identity.credentials.claims = Some(super::extract_jwt_claims_allow_expired(&identity)?);
+            }
+            if crate::manager::external_derived_identity(&identity, kind) {
+                continue;
+            }
+            if identity
+                .credentials
+                .claims_or_empty()
+                .get("parent")
+                .is_some_and(|value| value.as_str() != Some(name))
+            {
+                return Err(Error::UserRevisionMismatch);
+            }
+            visit(key, ReferenceRevision::read(metadata)?)?;
         }
+        Ok(())
+    }
+
+    // Borrow the exact target lock for the check and the delete. Never use
+    // an owner lock to bypass locking another object. Shared writes retain
+    // every participating lease signal, including the service identity's.
+    async fn lock_removal_target(
+        &self,
+        path: &str,
+        parents: &[&WriteCommitGuard],
+    ) -> Result<(IamObjectOptions, WriteCommitGuard)> {
+        let api = self.api();
+        let lock = api.new_ns_lock(Self::BUCKET_NAME, path).await?;
+        let target = WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
+            .await
+            .map_err(Error::other)?;
+        let mut opts = IamObjectOptions::default();
+        let shared = distributed(&api);
+        for guard in parents.iter().copied().chain(std::iter::once(&target)) {
+            if guard.is_lock_lost() || (shared && guard.lock_lost_signal().is_none()) {
+                return Err(Error::UserRevisionMismatch);
+            }
+            opts.add_write_commit_guard(guard);
+        }
+        Ok((opts, target))
+    }
+
+    async fn remove_mapping(&self, name: &str, kind: UserType, parents: &[&WriteCommitGuard]) -> Result<()> {
+        let path = get_mapped_policy_path(name, kind, false);
+        let (mut opts, _target) = self.lock_removal_target(&path, parents).await?;
+        let (bytes, metadata) = match read_config_preserve_empty_with_metadata_opts(self.api(), &path, &opts).await {
+            Ok(record) => record,
+            Err(IamStorageError::ConfigNotFound) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        Self::decode_iam_config_strict::<MappedPolicy>(&bytes)?;
+        ReferenceRevision::read(metadata)?.require(&mut opts);
+        Box::pin(self.api().delete_object(Self::BUCKET_NAME, &path, opts)).await?;
         Ok(())
     }
 
@@ -187,125 +318,283 @@ impl ObjectStore {
         // Finish validating the walk before removing anything. Only retain
         // matching revisions, never all of the cluster's session keys.
         let mut children = Vec::new();
-        self.visit_child_revisions(name, kind, |key, etag| {
-            children.push((key, etag));
+        self.visit_child_revisions(name, kind, |key, revision| {
+            children.push((key, revision));
             Ok(())
         })
         .await?;
         let mut removed = 0;
-        for (key, etag) in children {
-            let policy_path = get_mapped_policy_path(&key, kind, false);
-            let policy_etag = match read_config_preserve_empty_with_metadata_opts(
-                self.api(),
-                &policy_path,
-                &LoadMode::BootstrapNoLock.read_opts(),
-            )
-            .await
-            {
-                Ok((_, metadata)) => metadata.etag.filter(|tag| !tag.is_empty() && tag != "*"),
-                Err(IamStorageError::ConfigNotFound) => None,
-                Err(error) => return Err(error.into()),
-            };
-            let mut opts = IamObjectOptions {
-                http_preconditions: Some(HTTPPreconditions {
-                    if_match: Some(etag),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            owner.fence(&mut opts)?;
+        for (key, revision) in children {
+            let path = get_user_identity_path(&key, kind);
+            let (mut opts, target) = self.lock_removal_target(&path, &[&owner.guard]).await?;
             if let Some(site) = site {
                 fence(&mut opts, site)?;
             }
-            let path = get_user_identity_path(&key, kind);
-            let deleted_identity = match Box::pin(self.api().delete_object(Self::BUCKET_NAME, &path, opts)).await {
-                Ok(_) => {
-                    removed += 1;
-                    true
-                }
-                Err(IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _)) => false,
+            let (bytes, metadata) = match read_config_preserve_empty_with_metadata_opts(self.api(), &path, &opts).await {
+                Ok(record) => record,
+                Err(IamStorageError::ConfigNotFound) => continue,
                 Err(error) => return Err(error.into()),
             };
-            if deleted_identity && let Some(policy_etag) = policy_etag {
-                let mut policy_opts = IamObjectOptions {
-                    http_preconditions: Some(HTTPPreconditions {
-                        if_match: Some(policy_etag),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                };
-                owner.fence(&mut policy_opts)?;
-                if let Some(site) = site {
-                    fence(&mut policy_opts, site)?;
-                }
-                match Box::pin(self.api().delete_object(Self::BUCKET_NAME, &policy_path, policy_opts)).await {
-                    Ok(_)
-                    | Err(
-                        IamStorageError::PreconditionFailed
-                        | IamStorageError::FileNotFound
-                        | IamStorageError::ObjectNotFound(_, _),
-                    ) => {}
-                    Err(error) => return Err(error.into()),
-                }
+            if ReferenceRevision::read(metadata)? != revision {
+                return Err(Error::UserRevisionMismatch);
             }
+            if kind == UserType::Svc {
+                let identity = Self::decode_iam_config_strict::<UserIdentity>(&bytes)?;
+                if identity.credentials.parent_user != name {
+                    return Err(Error::UserRevisionMismatch);
+                }
+                // Retire the binding while the exact service record still
+                // proves ownership. A failed cleanup remains retryable.
+                self.remove_mapping(&key, kind, &[&owner.guard, &target]).await?;
+            }
+            revision.require(&mut opts);
+            Box::pin(self.api().delete_object(Self::BUCKET_NAME, &path, opts)).await?;
+            removed += 1;
         }
         Ok(removed)
     }
 
+    async fn retire_user_grants(
+        &self,
+        name: &str,
+        owner: &UserEdit,
+        transactions: super::initial_access::GroupTransactions,
+    ) -> Result<()> {
+        let parents = if distributed(&self.api()) {
+            std::slice::from_ref(&owner.guard)
+        } else {
+            &[]
+        };
+        for (group, mut edit) in transactions.0 {
+            let mut current = edit.lock_record(&group).await?.group;
+            current.members.retain(|member| member != name);
+            current.update_at = Some(time::OffsetDateTime::now_utc());
+            owner.ensure_live()?;
+            edit.save_with_parents(&current, parents).await?;
+        }
+        for kind in [UserType::Svc, UserType::Sts] {
+            Box::pin(self.remove_children(name, kind, owner, None)).await?;
+        }
+        // STS policies use the parent key, not the individual session key.
+        for kind in [UserType::Reg, UserType::Sts] {
+            self.remove_mapping(name, kind, &[&owner.guard]).await?;
+        }
+        Ok(())
+    }
+
+    // The intent has its own namespace lock. Fence its conditional writes
+    // with both owners without borrowing either lock for the intent path.
+    fn intent_options(&self, owner: &UserEdit, factor: &WriteCommitGuard) -> Result<IamObjectOptions> {
+        owner.ensure_live()?;
+        if factor.is_lock_lost() {
+            return Err(Error::UserRevisionMismatch);
+        }
+        let mut opts = IamObjectOptions::default();
+        if distributed(&self.api()) {
+            owner.fence(&mut opts)?;
+            fence(&mut opts, factor)?;
+        }
+        Ok(opts)
+    }
+
+    async fn clear_removal_intent(&self, path: &str, tag: String, owner: &UserEdit, factor: &WriteCommitGuard) -> Result<()> {
+        let mut opts = self.intent_options(owner, factor)?;
+        opts.http_preconditions = Some(HTTPPreconditions {
+            if_match: Some(tag),
+            ..Default::default()
+        });
+        self.api().delete_object(Self::BUCKET_NAME, path, opts).await?;
+        Ok(())
+    }
+
+    // With the identity absent, both creation paths can finish a committed
+    // deletion. An orphan factor alone never authorizes a reset.
+    pub(crate) async fn finish_committed_removal(&self, name: &str, owner: &UserEdit) -> Result<()> {
+        let path = MfaRemoval::path(name);
+        let Some((intent, tag)) = self.read_iam_record_with_revision::<MfaRemoval>(&path).await? else {
+            return Ok(());
+        };
+        intent.validate(name)?;
+        match owner.current(name).await {
+            Ok(_) => return Err(Error::AccessKeyAlreadyExists),
+            Err(Error::NoSuchUser(_)) => {}
+            Err(error) => return Err(error),
+        }
+        self.ensure_no_derived_user(name).await?;
+        let (opts, target) = self.lock_removal_target(&record_path(name), &[&owner.guard]).await?;
+        let (_, enrollment) = read_enrollment_with_opts(self.api(), name, &opts).await?;
+        let enrollment = enrollment.ok_or(Error::UserRevisionMismatch)?;
+        if !intent.matches(None, enrollment) {
+            return Err(Error::UserInUse);
+        }
+        self.finish_mfa_removal(name, owner, &target, opts, enrollment, tag).await
+    }
+
     pub(super) async fn delete_referenced_user(&self, name: &str, observed: Option<Option<&UserIdentity>>) -> Result<()> {
         validate_iam_record_name(name)?;
-        let revision = match self.user_record(name).await {
+        if crate::is_root_access_key(name) || crate::manager::is_virtual_parent_id(name) {
+            return Err(Error::IAMActionNotAllowed);
+        }
+        let (revision, stale) = match self.user_record(name).await {
             Ok((current, Some(revision))) => {
-                match observed {
-                    Some(None) => return Err(Error::UserRevisionMismatch),
-                    Some(Some(owner)) if owner.sts_generation != current.sts_generation => {
-                        return Err(Error::UserRevisionMismatch);
-                    }
-                    _ => {}
+                if let Some(cached) = observed {
+                    check_observed_parent(cached, &current)?;
                 }
-                revision
+                // Status edits change the physical revision but preserve the
+                // STS generation. Ignore old evidence even on a second retry.
+                let stale = observed.flatten().is_some_and(|prior| {
+                    prior.update_at != current.update_at || prior.credentials.status != current.credentials.status
+                });
+                (Some(revision), stale)
             }
             Ok((_, None)) => return Err(Error::UserRevisionMismatch),
-            Err(Error::NoSuchUser(_)) => return Ok(()),
+            Err(Error::NoSuchUser(_)) => (None, false),
             Err(error) => return Err(error),
         };
 
         // Group writers acquire .txn before the parent. Discover candidates
         // optimistically, then verify the entire set under that same order.
-        let groups = self.durable_memberships(name).await?;
+        let groups = if revision.is_some() {
+            self.durable_memberships(name).await?
+        } else {
+            Vec::new()
+        };
+        let (_, enrollment) = admin_enrollment_with_revision(self.api(), name).await?;
+        let enrollment = enrollment.ok_or(Error::UserRevisionMismatch)?;
         let transactions = self.lock_initial_groups(&groups).await?;
         let owner = self.lock_user(name).await?;
-        if owner.current(name).await?.1 != revision || self.durable_memberships(name).await? != groups {
+        match owner.current(name).await {
+            Ok((_, current)) if Some(current) == revision => {
+                if self.durable_memberships(name).await? != groups {
+                    return Err(Error::UserRevisionMismatch);
+                }
+            }
+            Err(Error::NoSuchUser(_)) if revision.is_none() => {}
+            Ok(_) | Err(Error::NoSuchUser(_)) => return Err(Error::UserRevisionMismatch),
+            Err(error) => return Err(error),
+        }
+        let path = record_path(name);
+        let (mfa_opts, mfa_target) = self.lock_removal_target(&path, &[&owner.guard]).await?;
+        let (_, current) = read_enrollment_with_opts(self.api(), name, &mfa_opts).await?;
+        if current != Some(enrollment) {
             return Err(Error::UserRevisionMismatch);
         }
-        for (group, edit) in transactions.0 {
-            let mut current = Self::read_group_record(self.api(), &group, &LoadMode::Locked.read_opts())
-                .await?
-                .group;
-            current.members.retain(|member| member != name);
-            current.update_at = Some(time::OffsetDateTime::now_utc());
-            edit.save_with_parents(&current, std::slice::from_ref(&owner.guard)).await?;
+        let intent_path = MfaRemoval::path(name);
+        let mut intent_tag = None;
+        if let Some((intent, tag)) = self.read_iam_record_with_revision::<MfaRemoval>(&intent_path).await? {
+            intent.validate(name)?;
+            if !intent.matches(revision, enrollment) {
+                // A surviving account can be edited or verify its factor
+                // after an interrupted removal. Discard only obsolete evidence
+                // and reject this attempt before touching any current grants.
+                if revision.is_some() {
+                    self.clear_removal_intent(&intent_path, tag, &owner, &mfa_target).await?;
+                }
+                return Err(Error::UserRevisionMismatch);
+            }
+            intent_tag = Some(tag);
         }
-        for kind in [UserType::Svc, UserType::Sts] {
-            Box::pin(self.remove_children(name, kind, &owner, None)).await?;
+        if stale {
+            return Err(Error::UserRevisionMismatch);
         }
-        for path in [
-            get_mapped_policy_path(name, UserType::Reg, false),
-            get_mapped_policy_path(name, UserType::Sts, false),
-            crate::mfa::store::record_path(name),
-        ] {
-            let mut opts = IamObjectOptions {
-                delete_prefix: true,
-                delete_prefix_object: true,
-                ..Default::default()
+        if let Some(identity) = revision {
+            Box::pin(self.retire_user_grants(name, &owner, transactions)).await?;
+            if let EnrollmentRevision::Stored(enrollment) = enrollment {
+                if intent_tag.is_none() {
+                    let intent = MfaRemoval {
+                        version: 1,
+                        user: name.to_owned(),
+                        identity,
+                        enrollment,
+                    };
+                    let mut opts = self.intent_options(&owner, &mfa_target)?;
+                    opts.max_parity = true;
+                    opts.http_preconditions = Some(HTTPPreconditions {
+                        if_none_match: Some("*".to_owned()),
+                        ..Default::default()
+                    });
+                    let data = Self::prepare_data_for_storage(&serde_json::to_vec(&intent)?)?;
+                    save_iam_config_with_opts(self.api(), &intent_path, data, &opts).await?;
+                    let (stored, tag) = self
+                        .read_iam_record_with_revision::<MfaRemoval>(&intent_path)
+                        .await?
+                        .ok_or(Error::UserRevisionMismatch)?;
+                    if stored != intent {
+                        return Err(Error::UserRevisionMismatch);
+                    }
+                    intent_tag = Some(tag);
+                }
+                // Confirm the exact owner after publishing its durable intent.
+                if owner.current(name).await?.1 != identity {
+                    return Err(Error::UserRevisionMismatch);
+                }
+            }
+            if mfa_target.is_lock_lost() {
+                return Err(Error::UserRevisionMismatch);
+            }
+            Box::pin(owner.delete(distributed(&self.api()).then_some(&mfa_target))).await?;
+        } else if enrollment != EnrollmentRevision::Absent {
+            // A cold replay may finish only a proven deletion, never infer
+            // ownership from a matching name or an old in-memory identity.
+            if intent_tag.is_none() {
+                return Err(Error::UserRevisionMismatch);
+            }
+            self.ensure_no_derived_user(name).await?;
+        }
+        if let Some(tag) = intent_tag {
+            // A successful identity delete commits revocation. Its readback
+            // guards only the factor cleanup, which must not run on I/O loss.
+            let cleanup = match owner.current(name).await {
+                Err(Error::NoSuchUser(_)) => {
+                    self.finish_mfa_removal(name, &owner, &mfa_target, mfa_opts, enrollment, tag)
+                        .await
+                }
+                Ok(_) => return Err(Error::UserRevisionMismatch),
+                Err(error @ Error::Io(_)) => Err(error),
+                Err(error) => return Err(error),
             };
-            owner.fence(&mut opts)?;
-            match Box::pin(self.api().delete_object(Self::BUCKET_NAME, &path, opts)).await {
-                Ok(_) | Err(IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _)) => {}
-                Err(error) => return Err(error.into()),
+            if let Err(error) = cleanup {
+                if revision.is_none() {
+                    return Err(error);
+                }
+                // Preserve the intent for replay without skipping cache
+                // invalidation, peer notification or session revocation.
+                tracing::warn!(
+                    event = EVENT_USER_REMOVAL,
+                    component = crate::LOG_COMPONENT_IAM,
+                    subsystem = crate::manager::LOG_SUBSYSTEM_USERS,
+                    state = "cleanup_pending",
+                    "IAM user removed with pending MFA cleanup"
+                );
             }
         }
-        Box::pin(owner.delete(None)).await
+        Ok(())
+    }
+
+    async fn finish_mfa_removal(
+        &self,
+        name: &str,
+        owner: &UserEdit,
+        target: &WriteCommitGuard,
+        mut opts: IamObjectOptions,
+        enrollment: EnrollmentRevision,
+        tag: String,
+    ) -> Result<()> {
+        // Both exact locks remain held until the factor and its intent are gone.
+        #[cfg(test)]
+        if FAIL_MFA_CLEANUP.try_with(|before_factor| *before_factor).unwrap_or(false) {
+            return Err(Error::other("injected factor deletion failure"));
+        }
+        if enrollment != EnrollmentRevision::Absent {
+            opts.delete_prefix = true;
+            opts.delete_prefix_object = true;
+            self.api().delete_object(Self::BUCKET_NAME, &record_path(name), opts).await?;
+        }
+        #[cfg(test)]
+        if FAIL_MFA_CLEANUP.try_with(|before_factor| !before_factor).unwrap_or(false) {
+            return Err(Error::other("injected intent deletion failure"));
+        }
+        self.clear_removal_intent(&MfaRemoval::path(name), tag, owner, target).await
     }
 
     pub(crate) async fn lock_policy_references(&self, policies: &[String]) -> Result<Vec<WriteCommitGuard>> {
@@ -325,6 +614,18 @@ impl ObjectStore {
     }
 }
 
+fn check_observed_parent(observed: Option<&UserIdentity>, current: &UserIdentity) -> Result<()> {
+    let observed = observed.ok_or(Error::UserRevisionMismatch)?;
+    if observed.sts_generation != current.sts_generation
+        || (!observed.credentials.access_key.is_empty() && observed.credentials.access_key != current.credentials.access_key)
+        || !observed.credentials.parent_user.is_empty()
+        || !observed.credentials.session_token.is_empty()
+    {
+        return Err(Error::UserRevisionMismatch);
+    }
+    Ok(())
+}
+
 impl ObjectStore {
     async fn lock_parent_reference(
         &self,
@@ -337,20 +638,13 @@ impl ObjectStore {
             Ok((current, _)) => {
                 // A stale cache must not grant a replacement user the old
                 // identity's children, memberships, or direct policy set.
-                match observed {
-                    Some(None) => return Err(Error::UserRevisionMismatch),
-                    Some(Some(user))
-                        if user.sts_generation != current.sts_generation
-                            || !user.credentials.parent_user.is_empty()
-                            || !user.credentials.session_token.is_empty() =>
-                    {
-                        return Err(Error::UserRevisionMismatch);
-                    }
-                    _ => {}
+                // Only an uncached storage call may skip the observation.
+                if let Some(observed) = observed {
+                    check_observed_parent(observed, &current)?;
                 }
                 Some(current)
             }
-            Err(Error::NoSuchUser(_)) if !required && !matches!(observed, Some(Some(_))) => None,
+            Err(Error::NoSuchUser(_)) if !required && observed.flatten().is_none() => None,
             Err(error) => return Err(error),
         };
         Ok((edit.guard, current))
@@ -399,15 +693,10 @@ impl ObjectStore {
         {
             return Err(Error::InvalidArgument);
         }
-        let observed = cache.map(|cache| cache.snapshot().users.get(parent).cloned());
+        let observed = cache.map(|cache| cache.snapshot());
         self.check_storage_readiness().await?;
         let mut names = BTreeSet::from([name]);
-        let claims = identity.credentials.claims_or_empty();
-        let external = crate::is_root_access_key(parent)
-            || crate::manager::is_virtual_parent_id(parent)
-            || crate::sys::is_verified_federated_service_account(claims, parent)
-            || (kind == UserType::Sts && crate::sys::is_rustfs_oidc_claims(claims));
-        if !external {
+        if !crate::manager::external_derived_identity(identity, kind) {
             names.insert(parent);
         }
         let mut guards = Vec::with_capacity(names.len());
@@ -421,9 +710,8 @@ impl ObjectStore {
                 }
                 guards.push(own.guard);
             } else {
-                let (guard, current) = self
-                    .lock_parent_reference(parent, observed.as_ref().map(Option::as_ref), true)
-                    .await?;
+                let cached = observed.as_ref().map(|state| state.users.get(parent));
+                let (guard, current) = self.lock_parent_reference(parent, cached, true).await?;
                 let current = current.ok_or(Error::UserRevisionMismatch)?;
                 if (previous.is_none() && !current.credentials.is_valid())
                     || (kind == UserType::Sts

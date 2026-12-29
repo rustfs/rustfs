@@ -65,6 +65,11 @@ async fn authorize_objects<'a>(
     }
     let credentials = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
     let (cred, owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
+    let owner = owner && cred.session_token.is_empty() && !cred.is_service_account();
+    // Inventory already checked the requested prefix. For jobs the initial grant
+    // names only the bucket, so a bounded session must also allow each selected key.
+    let deny_only =
+        action == AdminAction::InspectDataAction || !rustfs_iam::sys::claims_have_policy_boundary(cred.claims_or_empty());
     let actions = vec![Action::AdminAction(action)];
     rustfs_iam::sys::with_scoped_root_credentials(action_credentials_from_envelope(req.envelope()), async {
         for key in keys {
@@ -72,7 +77,7 @@ async fn authorize_objects<'a>(
                 req.headers(),
                 &cred,
                 owner,
-                true,
+                deny_only,
                 actions.clone(),
                 AdminRequestOrigin::with_server_context(req.envelope()),
                 AdminResourceScope::bucket_object(bucket, key),

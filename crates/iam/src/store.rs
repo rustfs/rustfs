@@ -52,6 +52,13 @@ pub struct GroupRecord {
     pub revision: Option<[u8; 16]>,
 }
 
+/// Current storage state of the cached references to one regular user.
+pub struct CachedOwnerReferences {
+    pub(crate) before: crate::cache::CacheState,
+    pub(crate) groups: HashSet<String>,
+    pub(crate) services: Vec<(String, Option<UserIdentity>)>,
+}
+
 #[async_trait::async_trait]
 pub trait Store: Clone + Send + Sync + 'static {
     fn has_watcher(&self) -> bool;
@@ -134,8 +141,21 @@ pub trait Store: Clone + Send + Sync + 'static {
     async fn save_regular_user_preserving_status(&self, name: &str, item: &UserIdentity) -> Result<bool> {
         self.upsert_regular_user(name, &mut item.clone(), false).await
     }
-    /// Cascade a legacy regular user deletion under the shared owner fence.
-    /// An unconfirmed deletion must not be retried against a new generation.
+    /// Backends that own the durable cascade must also handle single-node
+    /// deletions themselves. Notifications may only invalidate local state.
+    fn owns_user_cascade(&self) -> bool {
+        self.distributed()
+    }
+
+    /// Resolve cached memberships and service accounts when a peer learns
+    /// about a replacement before receiving the prior deletion.
+    async fn load_cached_owner_references(&self, _name: &str, _cache: &Cache) -> Result<CachedOwnerReferences> {
+        Err(crate::error::Error::IAMActionNotAllowed)
+    }
+
+    /// Cascade a legacy regular user deletion under the owner lock. A checked
+    /// cache miss (Some(None)) must never authorize deletion of a live owner.
+    /// A retry after a partial commit may finish only the same generation.
     async fn delete_shared_user(&self, _name: &str, _observed: Option<Option<&UserIdentity>>) -> Result<()> {
         Err(crate::error::Error::IAMActionNotAllowed)
     }

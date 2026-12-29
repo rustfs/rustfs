@@ -25,6 +25,9 @@
 
 mod native_authority;
 mod native_routes;
+mod speed_tests;
+
+use self::speed_tests::{ClientSpeedTest, PeerSpeedTest};
 
 use super::{GatewayAssembly, GatewayAssemblyError, GatewayStack};
 use crate::admin::operation::AdminResponse;
@@ -284,6 +287,7 @@ fn dialect() -> Result<Dialect, GatewayAssemblyError> {
             .copied()
             .ok_or(GatewayAssemblyError::AdminOverlayMissing)?,
     );
+    rows.extend([ClientSpeedTest::row(), PeerSpeedTest::row()]);
     rows.extend_from_slice(control_plane::ROWS);
     native_routes::append_rows(&mut rows);
     let record = RECORD.get_or_init(|| DialectOverlay {
@@ -300,7 +304,9 @@ fn dialect() -> Result<Dialect, GatewayAssemblyError> {
             shadows: SPEEDTEST_SHADOWS,
             bucket_param: PostV3SpeedtestClientDevnull::BUCKET,
         })
-        .declare_form::<StsForm>(STS_ROUTE);
+        .declare_form::<StsForm>(STS_ROUTE)
+        .declare_claimed::<ClientSpeedTest>(ClientSpeedTest::ROUTE)
+        .declare_claimed::<PeerSpeedTest>(PeerSpeedTest::ROUTE);
     let builder = control_plane::declare(builder);
     native_routes::declare(builder)
         .build()
@@ -340,6 +346,7 @@ fn object_lambda_dialect() -> Result<Dialect, GatewayAssemblyError> {
             .copied()
             .ok_or(GatewayAssemblyError::AdminOverlayMissing)?,
     );
+    rows.extend([ClientSpeedTest::row(), PeerSpeedTest::row()]);
     rows.extend_from_slice(control_plane::ROWS);
     let record = RECORD.get_or_init(|| DialectOverlay {
         name: "rustfs-control-plane-object-lambda",
@@ -355,7 +362,9 @@ fn object_lambda_dialect() -> Result<Dialect, GatewayAssemblyError> {
             shadows: SPEEDTEST_SHADOWS,
             bucket_param: PostV3SpeedtestClientDevnull::BUCKET,
         })
-        .declare_form::<StsForm>(STS_ROUTE);
+        .declare_form::<StsForm>(STS_ROUTE)
+        .declare_claimed::<ClientSpeedTest>(ClientSpeedTest::ROUTE)
+        .declare_claimed::<PeerSpeedTest>(PeerSpeedTest::ROUTE);
     control_plane::declare(builder)
         .build()
         .map_err(GatewayAssemblyError::AdminDialect)
@@ -384,6 +393,8 @@ fn assemble_object_lambda_fallback(
         .dialect(&object_lambda_dialect()?)
         .register::<ControlPlane, _>(Arc::clone(&host))
         .register::<PostV3SpeedtestClientDevnull, _>(Arc::clone(&host))
+        .register::<ClientSpeedTest, _>(Arc::clone(&host))
+        .register::<PeerSpeedTest, _>(Arc::clone(&host))
         .register::<StsForm, _>(Arc::clone(&host))
         .register::<ResetBucketReplication, _>(Arc::clone(&host))
         .register::<GetReplicationResetStatus, _>(Arc::clone(&host))
@@ -473,6 +484,8 @@ pub(super) fn assemble(
         .dialect(&dialect()?)
         .register::<ControlPlane, _>(Arc::clone(&host))
         .register::<PostV3SpeedtestClientDevnull, _>(Arc::clone(&host))
+        .register::<ClientSpeedTest, _>(Arc::clone(&host))
+        .register::<PeerSpeedTest, _>(Arc::clone(&host))
         .register::<StsForm, _>(Arc::clone(&host))
         .register::<ResetBucketReplication, _>(Arc::clone(&host))
         .register::<GetReplicationResetStatus, _>(Arc::clone(&host))
@@ -636,7 +649,9 @@ struct Admission {
 
 /// Whether this host has a handler for `operation`.
 fn served(operation: &str) -> bool {
-    [NAME, STS_NAME].contains(&operation) || BORROWED.contains(&operation) || native_routes::contains(operation)
+    [NAME, STS_NAME, ClientSpeedTest::NAME, PeerSpeedTest::NAME].contains(&operation)
+        || BORROWED.contains(&operation)
+        || native_routes::contains(operation)
 }
 
 /// The decision once the rule has admitted a request: a served operation, or any signed request,
@@ -775,7 +790,7 @@ where
         }
         // `Admission` ran `S3Router::admit` on this request before its body was read.
         let body = request.into_input().into_admin_body();
-        if O::NAME == write_upload::NAME {
+        if matches!(O::NAME, write_upload::NAME | ClientSpeedTest::NAME | PeerSpeedTest::NAME) {
             let response = dispatch_streamed_v5(router, envelope, body)
                 .await
                 .map_err(upload_handler_error)?;
