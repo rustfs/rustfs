@@ -52,7 +52,7 @@ use crate::storage::storage_api::{lock_bucket_targets_metadata, with_config_obje
 use crate::storage_api::site_replication::{format_lifecycle_date, parse_lifecycle_date};
 use base64_simd::URL_SAFE_NO_PAD;
 use futures::{FutureExt as _, future::BoxFuture};
-use http::Uri;
+use http::{HeaderMap, Uri, header::CONTENT_LENGTH};
 use http_body_util::BodyExt;
 use hyper::{Method, StatusCode};
 use matchit::Params;
@@ -92,7 +92,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex as StdMutex};
 use std::time::Duration;
 use time::OffsetDateTime;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use url::Url;
@@ -159,6 +159,10 @@ const SITE_REPLICATION_PEER_TLS_CAPABILITY_PATH: &str =
 const SITE_REPLICATION_PEER_EDIT_REFRESH_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/edit?refresh-targets=true";
 const SITE_REPLICATION_PEER_REMOVE_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/remove";
 const SITE_REPLICATION_DEVNULL_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/speedTest";
+pub(crate) const SITE_REPLICATION_DEVNULL_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const SITE_REPLICATION_DEVNULL_MAX_DURATION: Duration = Duration::from_secs(30);
+pub(crate) const SITE_REPLICATION_DEVNULL_MAX_CONCURRENCY: usize = 4;
+static SITE_REPLICATION_DEVNULL_ADMISSION: Semaphore = Semaphore::const_new(SITE_REPLICATION_DEVNULL_MAX_CONCURRENCY);
 fn site_replicator_service_account_policy() -> S3Result<Policy> {
     Policy::parse_config(
         br#"{
@@ -8149,19 +8153,90 @@ impl Operation for SiteReplicationStatusHandler {
     }
 }
 
-/// `POST /v3/site-replication/devnull` — peer link-check upload drain.
-/// MinIO streams multi-megabyte probe bodies here during site netperf link
-/// checks and expects an unbounded discard (its handler copies to io.Discard);
-/// buffering through the 1MB admin body cap turned any larger probe into a
-/// 400 and a false link failure. Stream and discard instead — no size cap.
-fn drain_site_replication_devnull(input: Body) -> BoxFuture<'static, S3Result<()>> {
-    Box::pin(async move {
-        let mut input = input;
-        while let Some(frame) = input.frame().await {
-            frame.map_err(|e| s3_error!(InvalidRequest, "failed to read devnull stream: {}", e))?;
+fn validate_site_replication_devnull_content_length(headers: &HeaderMap) -> S3Result<()> {
+    let mut parsed = None;
+    for content_length in headers.get_all(CONTENT_LENGTH) {
+        let content_length = content_length
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| s3_error!(InvalidRequest, "invalid Content-Length for site replication devnull stream"))?;
+        if parsed.is_some_and(|prev| prev != content_length) {
+            return Err(s3_error!(
+                InvalidRequest,
+                "conflicting Content-Length headers for site replication devnull stream"
+            ));
         }
-        Ok(())
+        if content_length > SITE_REPLICATION_DEVNULL_MAX_BYTES {
+            return Err(s3_error!(
+                EntityTooLarge,
+                "site replication devnull stream exceeds the {}-byte limit",
+                SITE_REPLICATION_DEVNULL_MAX_BYTES
+            ));
+        }
+        parsed = Some(content_length);
+    }
+    Ok(())
+}
+
+fn acquire_site_replication_devnull_permit() -> S3Result<SemaphorePermit<'static>> {
+    SITE_REPLICATION_DEVNULL_ADMISSION.try_acquire().map_err(|_| {
+        s3_error!(
+            SlowDown,
+            "site replication devnull concurrency limit of {} is exhausted",
+            SITE_REPLICATION_DEVNULL_MAX_CONCURRENCY
+        )
     })
+}
+
+/// `POST /peer/v5/siteReplication/speedTest` and `POST /v3/site-replication/devnull`
+/// — bounded peer link-check upload drain.
+///
+/// Streams and discards probe bodies larger than the 1 MiB buffered admin
+/// ceiling while enforcing the same byte, duration, and concurrency bounds
+/// as `SpeedtestClientDevnullHandler`.
+fn drain_site_replication_devnull_with_limits(
+    input: Body,
+    max_bytes: u64,
+    max_duration: Duration,
+) -> BoxFuture<'static, S3Result<()>> {
+    Box::pin(async move {
+        tokio::time::timeout(max_duration, async move {
+            let mut input = input;
+            let mut total = 0u64;
+            while let Some(frame) = input.frame().await {
+                let frame = frame.map_err(|e| s3_error!(InvalidRequest, "failed to read devnull stream: {}", e))?;
+                let Ok(chunk) = frame.into_data() else {
+                    continue;
+                };
+                let chunk_len = u64::try_from(chunk.len())
+                    .map_err(|_| s3_error!(InternalError, "devnull stream chunk length exceeds supported range"))?;
+                total = total.checked_add(chunk_len).ok_or_else(|| {
+                    s3_error!(EntityTooLarge, "site replication devnull stream exceeds the configured byte limit")
+                })?;
+                if total > max_bytes {
+                    return Err(s3_error!(
+                        EntityTooLarge,
+                        "site replication devnull stream exceeds the {}-byte limit",
+                        max_bytes
+                    ));
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| {
+            s3_error!(
+                RequestTimeout,
+                "site replication devnull stream exceeded the {}-second limit",
+                max_duration.as_secs()
+            )
+        })?
+    })
+}
+
+fn drain_site_replication_devnull(input: Body) -> BoxFuture<'static, S3Result<()>> {
+    drain_site_replication_devnull_with_limits(input, SITE_REPLICATION_DEVNULL_MAX_BYTES, SITE_REPLICATION_DEVNULL_MAX_DURATION)
 }
 
 pub struct SiteReplicationDevNullHandler {}
@@ -8170,6 +8245,8 @@ pub struct SiteReplicationDevNullHandler {}
 impl Operation for SiteReplicationDevNullHandler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         validate_site_replication_admin_request(&req, AdminAction::SiteReplicationOperationAction).await?;
+        validate_site_replication_devnull_content_length(req.headers())?;
+        let _permit = acquire_site_replication_devnull_permit()?;
         drain_site_replication_devnull(req.take_body()).await?;
         Ok(owned_empty_response(StatusCode::NO_CONTENT))
     }
