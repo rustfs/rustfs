@@ -1366,6 +1366,8 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetKmsRekeyStatus",
             "GetStorage",
             "GetClusterSnapshot",
+            "GetServerLicense",
+            "ImportServerLicense",
             "GetDataUsage",
             "GetHealthReport",
             "GetBackgroundHeal",
