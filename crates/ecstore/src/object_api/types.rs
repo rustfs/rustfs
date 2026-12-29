@@ -1504,6 +1504,10 @@ pub struct ObjectOptions {
 
     pub data_movement: bool,
     pub raw_data_movement_read: bool,
+    /// In-memory source manifest for preserving distinct or missing ETags.
+    /// Only the storage mover can construct this context.
+    #[doc(hidden)]
+    pub data_movement_part_etags: Option<crate::data_movement::DataMovementPartEtags>,
     /// Data-movement source cleanup only: transitioned source versions whose
     /// committed target copy now references their remote object. Deleting one
     /// of them appends no tier free version. Storage-owned; callers outside

@@ -752,6 +752,7 @@ pub(super) fn validate_source_mutation(
             lineage: state.lineage.clone(),
             generation: state.generation,
             attempt: state.backup_owner,
+            movement_part_etags_sha256: None,
         };
         if !condition.matches_original(&fi)? {
             return Err(DiskError::ConditionalDeleteConflict);
@@ -1197,6 +1198,7 @@ impl SourceStore {
                     lineage: state.lineage.clone(),
                     generation: state.generation,
                     attempt: state.backup_owner,
+                    movement_part_etags_sha256: None,
                 };
                 condition.matches_original(current).unwrap_or(false)
                     && source_status(current).ok().flatten().is_some_and(|status| {
@@ -1348,6 +1350,7 @@ impl SourceStore {
             lineage: publication.lineage.clone(),
             generation: publication.source_generation,
             attempt: publication.attempt,
+            movement_part_etags_sha256: None,
         };
         let mut candidate = info.clone();
         let actual = condition.attach(&mut candidate)?;
@@ -1603,6 +1606,7 @@ pub(super) fn load_source(
             lineage: state.lineage.clone(),
             generation: state.generation,
             attempt: state.backup_owner,
+            movement_part_etags_sha256: None,
         };
         if !condition.matches_original(&original_info)?
             || state.lineage.geometry.distribution[state.physical_slot] != original_info.erasure.index
@@ -3057,6 +3061,7 @@ impl LocalDisk {
                 lineage: publication.lineage.clone(),
                 generation: publication.source_generation,
                 attempt: publication.attempt,
+                movement_part_etags_sha256: None,
             }
             .validate()?;
             if publication.final_data_dir.is_nil() {
