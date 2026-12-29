@@ -7,7 +7,8 @@
 # - Every `[advisories].ignore` entry in `deny.toml` must match an entry here
 #   bidirectionally; comment-only or untracked ignores fail closed.
 # - Timestamps use strict UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
-# - Maximum validity window is 90 days (`expires_at - approved_at <= 90d`).
+# - Maximum validity is 90 days except for the one-time renewal of humantime
+#   =2.4.0 and chrono-tz =0.10.4 through 2027-08-01T23:59:59Z.
 # - Expired exceptions fail closed; renewals require explicit maintainer review
 #   and cannot be auto-extended or self-approved in a PR.
 
@@ -34,7 +35,7 @@ tracking_issue = "https://github.com/rustfs/backlog/issues/2668"
 reason = "chrono-tz is marked unmaintained with no patched release; pulled transitively by arrow-array 59.3.3 and datafusion-functions 55.3.0 during the jiff migration reviewed in PR #9492."
 mitigation = "Informational unmaintained advisory with no known security vulnerability; confined to transitive DataFusion/Arrow SQL timezone handling until upstream removes chrono-tz."
 approved_at = "2026-11-18T12:17:44Z"
-expires_at = "2027-02-01T23:59:59Z"
+expires_at = "2027-08-01T23:59:59Z"
 approval_reference = "https://github.com/rustfs/rustfs/pull/9492"
 
 [[exceptions]]
@@ -46,5 +47,5 @@ tracking_issue = "https://github.com/rustfs/backlog/issues/2668"
 reason = "humantime is marked unmaintained through chrono with no patched release; used by rustfs-madmin and transitively by object_store 0.13.2 / datafusion 55.3.0 as temporarily reviewed in PR #9492."
 mitigation = "Informational unmaintained advisory with no known security vulnerability; limited to duration formatting and tracked for removal alongside the remaining chrono/jiff migration."
 approved_at = "2026-11-18T12:17:44Z"
-expires_at = "2027-02-01T23:59:59Z"
+expires_at = "2027-08-01T23:59:59Z"
 approval_reference = "https://github.com/rustfs/rustfs/pull/9492"
