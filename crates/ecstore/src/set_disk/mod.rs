@@ -2167,14 +2167,13 @@ mod prepared_get_object_metadata_tests {
             .await
             .expect("write large object");
 
-        for (pct, min_size, lock_optimization, with_sink, expected_reads) in [
-            ("0", "1", "true", false, 3),
-            ("100", "134217728", "true", false, 3),
-            ("100", "1", "false", false, 3),
-            // A sink keeps the request on the legacy producer, so metadata
-            // selection must early-stop exactly like the other excluded cases.
-            ("100", "1", "true", true, 3),
-            ("100", "1", "true", false, 4),
+        for (pct, min_size, lock_optimization, with_sink, policy, expected_reads) in [
+            ("0", "1", "true", false, GetObjectReadPolicy::Default, 3),
+            ("100", "134217728", "true", false, GetObjectReadPolicy::Default, 3),
+            ("100", "1", "false", false, GetObjectReadPolicy::Default, 3),
+            ("100", "1", "true", true, GetObjectReadPolicy::Default, 3),
+            ("100", "1", "true", false, GetObjectReadPolicy::CopySource, 3),
+            ("100", "1", "true", false, GetObjectReadPolicy::Default, 4),
         ] {
             temp_env::async_with_vars(
                 [
@@ -2195,8 +2194,10 @@ mod prepared_get_object_metadata_tests {
                     };
                     let _hedge = rename_fanout_barrier::arm(&object, 0, rename_fanout_barrier::PHASE_NON_INLINE_HEDGE_TIMER);
                     let calls = disk_call_counters::observe(&object);
-                    let mut reader = set
-                        .get_object_reader(bucket, &object, None, HeaderMap::new(), &reader_opts)
+                    let mut reader = with_get_object_read_policy(
+                        policy,
+                        set.get_object_reader(bucket, &object, None, HeaderMap::new(), &reader_opts),
+                    )
                         .await
                         .expect("open GET reader");
                     let read_version_calls = calls.total(disk_call_counters::KIND_READ_VERSION);
@@ -2211,11 +2212,155 @@ mod prepared_get_object_metadata_tests {
                     }
                     assert_eq!(
                         read_version_calls, expected_reads,
-                        "pct={pct}, min={min_size}, lock_optimization={lock_optimization}, with_sink={with_sink}"
+                        "pct={pct}, min={min_size}, lock_optimization={lock_optimization}, with_sink={with_sink}, policy={policy:?}"
                     );
                 },
             )
             .await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
+    async fn full_get_does_not_split_away_legacy_part_verification() {
+        use crate::disk::DiskAPI;
+        use crate::object_api::{GetObjectSink, GetObjectSinkSegments, GetObjectSinkWriter, ShardIntegrityWriteMode};
+
+        let (dirs, set) = make_local_set_disks(4, 2).await;
+        let bucket = "full-part-verification";
+        set.make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let mut payload = vec![0x5a; 4 * 1024 * 1024];
+        payload[1024 * 1024..].fill(0x6b);
+        let disks = set.get_disks_internal().await;
+        let local_md5 = rustfs_utils::hash::FastMd5::digest(&payload);
+        for object in ["quantum", "segments", "preserved", "xxh3"] {
+            let mut opts = ObjectOptions {
+                no_lock: true,
+                suppress_read_repair: true,
+                shard_integrity_write_mode: Some(ShardIntegrityWriteMode::Legacy),
+                ..Default::default()
+            };
+            if object == "quantum" {
+                opts.user_defined
+                    .insert(crate::object_api::EC_BLOCK_SIZE_HINT_INTERNAL_KEY.to_owned(), payload.len().to_string());
+            }
+            let opaque = "0123456789abcdef0123456789abcdef";
+            if object == "preserved" {
+                opts.preserve_etag = Some(opaque.to_owned());
+                rustfs_utils::http::metadata_compat::insert_str(
+                    &mut opts.user_defined,
+                    rustfs_utils::http::SUFFIX_ODM_SOURCE_ETAG,
+                    opaque.to_owned(),
+                );
+            }
+            temp_env::async_with_vars(
+                [
+                    (rustfs_config::ENV_EC_READ_QUANTUM_ENABLE, Some("true")),
+                    (rustfs_config::ENV_EC_READ_QUANTUM_FLEET_CONFIRMED, Some("true")),
+                ],
+                async {
+                    let mut upload = if object == "xxh3" {
+                        let size = i64::try_from(payload.len()).expect("payload length");
+                        PutObjReader::new(
+                            crate::io_support::rio::HashReader::from_stream_with_etag(
+                                std::io::Cursor::new(payload.clone()),
+                                size,
+                                size,
+                                None,
+                                None,
+                                false,
+                                rustfs_rio::EtagAlgorithm::Xxh3,
+                            )
+                            .expect("XXH3 reader"),
+                        )
+                    } else {
+                        PutObjReader::from_vec(payload.clone())
+                    };
+                    set.put_object(bucket, object, &mut upload, &opts)
+                        .await
+                        .expect("write fixture");
+                },
+            )
+            .await;
+            for (dir, disk) in dirs.iter().zip(&disks) {
+                let fi = disk
+                    .as_ref()
+                    .expect("fixture disk")
+                    .read_version("", bucket, object, "", &ReadOptions::default())
+                    .await
+                    .expect("read metadata");
+                let path = dir
+                    .path()
+                    .join(bucket)
+                    .join(object)
+                    .join(fi.data_dir.expect("data directory").to_string())
+                    .join("part.1");
+                if fi.erasure.index > 2 {
+                    std::fs::remove_file(path).expect("remove parity");
+                } else if fi.erasure.index == 1 && matches!(object, "preserved" | "xxh3") {
+                    let expected = if object == "preserved" {
+                        local_md5
+                    } else {
+                        xxhash_rust::xxh3::xxh3_128(&payload).to_be_bytes()
+                    };
+                    assert_eq!(parse_plain_part_digest(&fi.parts[0].etag), Some(expected));
+                } else if fi.erasure.index == 1 {
+                    if object == "quantum" {
+                        assert_eq!(
+                            read::read_frame_size_for_file_info(&fi, &set.erasure_cache.get_for_file_info(&fi).expect("layout"))
+                                .expect("quantum"),
+                            1024 * 1024
+                        );
+                    }
+                    let mut shard = std::fs::read(&path).expect("read frames");
+                    let half = shard.len() / 2;
+                    shard.copy_within(..half, half);
+                    std::fs::write(path, shard).expect("install stale frames");
+                }
+            }
+            if object == "segments" {
+                opts.get_object_sink = Some(GetObjectSink::with_segments(
+                    GetObjectSinkWriter::new(Box::new(tokio::io::sink())),
+                    GetObjectSinkSegments {
+                        factory: Arc::new(|_, _| GetObjectSinkWriter::new(Box::new(tokio::io::sink()))),
+                        max_segments: 2,
+                        min_segment_bytes: 0,
+                    },
+                ));
+            }
+            let mut reader = set
+                .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                .await
+                .expect("open GET");
+            let mut body = Vec::new();
+            let result = reader.stream.read_to_end(&mut body).await;
+            if matches!(object, "preserved" | "xxh3") {
+                result.expect("valid content must survive non-MD5 object ETags");
+                if object == "preserved" {
+                    assert_eq!(reader.object_info.etag.as_deref(), Some(opaque));
+                }
+                assert!(body == payload);
+                let (healed, err) = set
+                    .heal_object(
+                        bucket,
+                        object,
+                        "",
+                        &HealOpts {
+                            no_lock: true,
+                            scan_mode: HealScanMode::Normal,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("repair legitimate content at exact quorum");
+                assert!(err.is_none(), "{err:?}");
+                assert_eq!(healed.drives_healed(), Some(2));
+            } else {
+                let err = result.expect_err("a full part must be verified before success");
+                assert!(err.to_string().contains("inconsistent read source shards"), "{object}: {err}");
+            }
         }
     }
 
@@ -2323,7 +2468,7 @@ mod prepared_get_object_metadata_tests {
         assert!(errors.iter().all(Option::is_none));
         assert!(files[0].parts[0].integrity.is_none());
         assert_eq!(
-            parse_plain_part_md5_hex(&files[0].parts[0].etag),
+            parse_plain_part_digest(&files[0].parts[0].etag),
             Some(rustfs_utils::hash::FastMd5::digest(&payload))
         );
         let read = async || {
@@ -2369,6 +2514,24 @@ mod prepared_get_object_metadata_tests {
                 assert!(error.to_string().contains("inconsistent read source shards"), "{error}");
             },
         )
+        .await;
+
+        // A client may stop at Content-Length without polling for EOF again.
+        temp_env::async_with_vars([(ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, Some("off"))], async {
+            let reader = set
+                .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                .await
+                .expect("legacy reader");
+            let mut body = Vec::new();
+            let error = reader
+                .stream
+                .take(payload.len() as u64)
+                .read_to_end(&mut body)
+                .await
+                .expect_err("legacy GET must fail before satisfying Content-Length");
+            assert!(error.to_string().contains("inconsistent read source shards"), "{error}");
+            assert!(body.len() < payload.len());
+        })
         .await;
     }
 
@@ -4219,6 +4382,7 @@ pub(in crate::set_disk) fn codec_streaming_auto_candidate(
         && config.header_compat_confirmed
         && codec_streaming_auto_preferred(candidate, candidate.size)
         && is_lock_optimization_enabled()
+        && get_object_read_policy() != GetObjectReadPolicy::CopySource
         && should_use_codec_streaming(config, bucket, object)
         && codec_streaming_size_fallback(config, candidate.size).is_none()
 }
@@ -9217,13 +9381,14 @@ async fn disks_with_all_parts(
     Ok((data_errs_by_disk, data_errs_by_part))
 }
 
-fn parse_plain_part_md5_hex(etag: &str) -> Option<[u8; 16]> {
+fn parse_plain_part_digest(etag: &str) -> Option<[u8; 16]> {
     let trimmed = etag.trim().trim_matches('"');
     if trimmed.len() != 32 || trimmed.contains('-') {
         return None;
     }
-    let decoded = hex_simd::decode_to_vec(trimmed.as_bytes()).ok()?;
-    decoded.try_into().ok()
+    let mut digest = [0; 16];
+    hex_simd::decode(trimmed.as_bytes(), hex_simd::Out::from_slice(&mut digest)).ok()?;
+    Some(digest)
 }
 
 async fn verify_deep_unsealed_erasure_parts(
@@ -9336,8 +9501,8 @@ async fn verify_deep_unsealed_erasure_parts(
             }
         }
 
-        let expected_md5 = plain_untransformed.then(|| parse_plain_part_md5_hex(&part.etag)).flatten();
-        let mut md5_hasher = expected_md5.map(|_| Md5::new());
+        let expected_digest = plain_untransformed.then(|| parse_plain_part_digest(&part.etag)).flatten();
+        let mut part_hasher = expected_digest.map(|_| coding::erasure::LegacyPartDigest::default());
         let mut saw_exact_quorum = false;
         let mut remaining_shard = shard_file_len;
         let mut remaining_logical = part.size;
@@ -9398,11 +9563,11 @@ async fn verify_deep_unsealed_erasure_parts(
                         }
                     }
                     Err(_) => {
-                        // Single-stripe s = k + 1 MD5 tie-breaker when m - 1 drives are offline and 1 shard is swapped.
-                        let mut resolved_via_md5 = None;
+                        // Single-stripe s = k + 1 ETag tie-breaker when m - 1 drives are offline and 1 shard is swapped.
+                        let mut resolved_via_digest = None;
                         if present_count == erasure.data_shards + 1
                             && shard_file_len == want
-                            && let Some(expected_digest) = expected_md5
+                            && let Some(expected_digest) = expected_digest
                         {
                             let present_indices: Vec<usize> = stripe_shards
                                 .iter()
@@ -9413,7 +9578,7 @@ async fn verify_deep_unsealed_erasure_parts(
                                 let mut candidate = stripe_shards.clone();
                                 candidate[drop_idx] = None;
                                 if erasure.decode_data(&mut candidate).is_ok() {
-                                    let mut hasher = Md5::new();
+                                    let mut hasher = coding::erasure::LegacyPartDigest::default();
                                     let mut left = part.size;
                                     for shard in candidate.iter().take(erasure.data_shards).flatten() {
                                         let take = shard.len().min(left);
@@ -9423,18 +9588,17 @@ async fn verify_deep_unsealed_erasure_parts(
                                             break;
                                         }
                                     }
-                                    let digest: [u8; 16] = hasher.finalize().into();
-                                    if digest == expected_digest {
-                                        if resolved_via_md5.is_some() {
-                                            resolved_via_md5 = None;
+                                    if hasher.matches(expected_digest) {
+                                        if resolved_via_digest.is_some() {
+                                            resolved_via_digest = None;
                                             break;
                                         }
-                                        resolved_via_md5 = Some(drop_idx);
+                                        resolved_via_digest = Some(drop_idx);
                                     }
                                 }
                             }
                         }
-                        if let Some(bad_coding_idx) = resolved_via_md5 {
+                        if let Some(bad_coding_idx) = resolved_via_digest {
                             readers[bad_coding_idx] = None;
                             stripe_shards[bad_coding_idx] = None;
                             if let Some(disk_idx) = coding_to_disk[bad_coding_idx] {
@@ -9450,7 +9614,7 @@ async fn verify_deep_unsealed_erasure_parts(
                 saw_exact_quorum = true;
             }
 
-            if let Some(hasher) = md5_hasher.as_mut() {
+            if let Some(hasher) = part_hasher.as_mut() {
                 if stripe_shards.iter().take(erasure.data_shards).any(Option::is_none)
                     && erasure.decode_data(&mut stripe_shards).is_err()
                 {
@@ -9483,12 +9647,9 @@ async fn verify_deep_unsealed_erasure_parts(
         if !unrecoverable_corruption
             && remaining_shard == 0
             && saw_exact_quorum
-            && let (Some(hasher), Some(expected_digest)) = (md5_hasher, expected_md5)
+            && let (Some(hasher), Some(expected_digest)) = (part_hasher, expected_digest)
         {
-            let actual_digest: [u8; 16] = hasher.finalize().into();
-            if actual_digest != expected_digest {
-                unrecoverable_corruption = true;
-            }
+            unrecoverable_corruption = !hasher.matches(expected_digest);
         }
 
         if unrecoverable_corruption {

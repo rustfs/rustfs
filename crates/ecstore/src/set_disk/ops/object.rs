@@ -4402,7 +4402,15 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
         // A sink that offers segments takes the body as several concurrently
         // produced, erasure-block-aligned ranges (each segment writer knows its
         // offset), so one GET keeps several stripes in flight across cores.
-        let segment_ranges = caller_sink.as_ref().and_then(|sink| {
+        // Both segment writers and direct shard emission bypass the ordered
+        // part digest. Keep the sequential sink when the request needs it.
+        let verify_parts = caller_sink.is_some()
+            && crate::set_disk::read::covers_checkable_part(
+                fi,
+                offset,
+                usize::try_from(length).map_err(|_| Error::other("invalid GET sink length"))?,
+            );
+        let segment_ranges = caller_sink.as_ref().filter(|_| !verify_parts).and_then(|sink| {
             let segments = sink.segments()?;
             let ranges =
                 plan_sink_segments(offset, length, erasure_block_size, segments.max_segments, segments.min_segment_bytes);
@@ -4422,7 +4430,11 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
                 Some(writer) => {
                     sink_taken = true;
                     drop(wd);
-                    LegacyProducerDownstream::Writer(writer)
+                    LegacyProducerDownstream::Writer(if verify_parts {
+                        GetObjectSinkWriter::new(writer.into_parts().0)
+                    } else {
+                        writer
+                    })
                 }
                 None => LegacyProducerDownstream::Writer(GetObjectSinkWriter::new(Box::new(wd))),
             },
@@ -6819,7 +6831,17 @@ impl SetDisks {
             } else {
                 false
             };
-            fi.add_object_part(1, etag, w_size, mod_time, actual_size, index_op, None);
+            // A migrated object's public ETag may be an opaque source token.
+            // Retain the locally computed content digest for shard verification.
+            let part_etag = if opts.preserve_etag.is_some() && !opts.data_movement && !opts.restore_copyback
+                && data.stream.is_content_md5_reader()
+                && contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_ODM_SOURCE_ETAG)
+            {
+                data.stream.try_resolve_etag().unwrap_or_default()
+            } else {
+                etag
+            };
+            fi.add_object_part(1, part_etag, w_size, mod_time, actual_size, index_op, None);
             if let Some(source) = &opts.data_movement_part_etags {
                 if !opts.data_movement {
                     return Err(Error::PartMissingOrCorrupt);

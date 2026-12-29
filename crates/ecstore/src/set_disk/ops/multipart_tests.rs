@@ -1341,7 +1341,7 @@ async fn codec_streaming_checks_degraded_later_part_before_success() {
             .await
             .expect("read part metadata");
         assert!(fi.parts[1].integrity.is_none());
-        assert_eq!(crate::set_disk::parse_plain_part_md5_hex(&fi.parts[1].etag), Some(last_md5));
+        assert_eq!(crate::set_disk::parse_plain_part_digest(&fi.parts[1].etag), Some(last_md5));
         let path = dir
             .path()
             .join(bucket)

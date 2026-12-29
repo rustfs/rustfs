@@ -1150,6 +1150,26 @@ pub(crate) fn data_reconstruction_sources<S>(
     Ok(Some(available))
 }
 
+/// Older part records store a bare 128-bit ETag without an algorithm tag.
+/// A bucket can change its ETag policy later, and Content-MD5 overrides it
+/// per upload. Check the stored value against the bytes, never today's policy.
+#[derive(Clone, Default)]
+pub(crate) struct LegacyPartDigest {
+    pub(crate) md5: rustfs_utils::hash::FastMd5,
+    xxh3: xxhash_rust::xxh3::Xxh3Default,
+}
+
+impl LegacyPartDigest {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        self.md5.update(bytes);
+        self.xxh3.update(bytes);
+    }
+
+    pub(crate) fn matches(&self, expected: [u8; 16]) -> bool {
+        self.md5.finalize_bytes() == expected || self.xxh3.digest128().to_be_bytes() == expected
+    }
+}
+
 /// Lockstep reconstruction without an independent proof needs a verification shard.
 pub(super) fn require_reconstruction_surplus(available: usize, data_shards: usize) -> io::Result<()> {
     if available <= data_shards {

@@ -70,9 +70,9 @@ struct FillResult {
     deferred_error: Option<io::Error>,
 }
 
-struct PartMd5 {
+struct PartVerification {
     expected: [u8; 16],
-    hasher: rustfs_utils::hash::FastMd5,
+    hasher: super::erasure::LegacyPartDigest,
     exact_quorum: bool,
 }
 
@@ -138,7 +138,7 @@ where
     source: Option<S>,
     engine: Option<E>,
     workspace: Option<E::Workspace>,
-    expected_part_md5: Option<[u8; 16]>,
+    expected_part_digest: Option<[u8; 16]>,
     worker: Option<FillWorker>,
     output_buf: Vec<u8>,
     output_pos: usize,
@@ -215,7 +215,7 @@ where
             source: Some(source),
             engine: Some(engine),
             workspace: Some(workspace),
-            expected_part_md5: None,
+            expected_part_digest: None,
             worker: None,
             output_buf: Vec::new(),
             output_pos: 0,
@@ -261,8 +261,8 @@ where
         }
     }
 
-    pub(crate) fn with_part_md5(mut self, expected: Option<[u8; 16]>) -> Self {
-        self.expected_part_md5 = expected;
+    pub(crate) fn with_part_digest(mut self, expected: Option<[u8; 16]>) -> Self {
+        self.expected_part_digest = expected;
         self
     }
 
@@ -289,7 +289,7 @@ where
                 workspace,
                 self.fill_policy,
                 (self.metrics_path, self.stage_metrics_enabled),
-                self.expected_part_md5,
+                self.expected_part_digest,
                 rx,
             ));
             self.worker = Some(FillWorker { tx, task });
@@ -487,15 +487,15 @@ async fn run_fill_worker<S, E>(
     mut workspace: E::Workspace,
     fill_policy: FillPolicy,
     (metrics_path, stage_metrics_enabled): (&'static str, bool),
-    expected_part_md5: Option<[u8; 16]>,
+    expected_part_digest: Option<[u8; 16]>,
     mut rx: mpsc::Receiver<FillRequest>,
 ) where
     S: ShardStripeSource + Send + 'static,
     E: ErasureDecodeEngine + Send + Sync + 'static,
 {
-    let mut part_md5 = expected_part_md5.map(|expected| PartMd5 {
+    let mut part_digest = expected_part_digest.map(|expected| PartVerification {
         expected,
-        hasher: rustfs_utils::hash::FastMd5::new(),
+        hasher: super::erasure::LegacyPartDigest::default(),
         exact_quorum: false,
     });
     while let Some(request) = rx.recv().await {
@@ -504,7 +504,7 @@ async fn run_fill_worker<S, E>(
             source: &mut source,
             engine: &engine,
             workspace: &mut workspace,
-            part_md5: part_md5.as_mut(),
+            part_digest: part_digest.as_mut(),
             fill_policy,
             metrics_path,
             stage_metrics_enabled,
@@ -533,7 +533,7 @@ where
     source: &'a mut S,
     engine: &'a E,
     workspace: &'a mut E::Workspace,
-    part_md5: Option<&'a mut PartMd5>,
+    part_digest: Option<&'a mut PartVerification>,
     fill_policy: FillPolicy,
     metrics_path: &'static str,
     stage_metrics_enabled: bool,
@@ -550,7 +550,7 @@ where
         source,
         engine,
         workspace,
-        mut part_md5,
+        mut part_digest,
         fill_policy,
         metrics_path,
         stage_metrics_enabled,
@@ -562,16 +562,16 @@ where
     // Count sources before reconstruction fills missing slots. A later stripe
     // can lose parity, so the digest must include all preceding logical bytes.
     let mut decode = |state: &mut StripeReadState, remaining, output: &mut Vec<u8>| {
-        if let Some(md5) = &mut part_md5 {
-            md5.exact_quorum |= state.available_shards() == engine.data_shards();
+        if let Some(check) = &mut part_digest {
+            check.exact_quorum |= state.available_shards() == engine.data_shards();
         }
         let decoded = decode_stripe_into(metrics_path, stage_metrics_enabled, engine, workspace, state, remaining, output)?;
-        if decoded && let Some(md5) = &mut part_md5 {
+        if decoded && let Some(check) = &mut part_digest {
             let last = output.len() == remaining;
-            if md5.exact_quorum || !last {
-                md5.hasher.update(output);
+            if check.exact_quorum || !last {
+                check.hasher.update(output);
             }
-            if last && md5.exact_quorum && md5.hasher.finalize_bytes() != md5.expected {
+            if last && check.exact_quorum && !check.hasher.matches(check.expected) {
                 return Err(io::Error::new(ErrorKind::InvalidData, "inconsistent read source shards"));
             }
         }
@@ -2303,7 +2303,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn codec_streaming_checks_full_part_md5_only_at_exact_quorum() {
+    async fn codec_streaming_checks_full_part_digest_only_at_exact_quorum() {
         let erasure = Erasure::new(2, 1, 16);
         let data = (0..55u8).collect::<Vec<_>>();
         let digest = rustfs_utils::hash::FastMd5::digest(&data);
@@ -2312,6 +2312,7 @@ mod tests {
                 (None, [0; 16], false),
                 (Some((0usize, 0usize)), [0; 16], true),
                 (Some((1, 0)), digest, false),
+                (Some((1, 0)), xxhash_rust::xxh3::xxh3_128(&data).to_be_bytes(), false),
                 (Some((1, 0)), [0; 16], true),
                 (Some((3, 0)), digest, false),
                 (Some((3, 2)), [0; 16], true),
@@ -2328,7 +2329,7 @@ mod tests {
                     policy,
                 )
                 .expect("build streaming reader")
-                .with_part_md5(Some(expected));
+                .with_part_digest(Some(expected));
                 let mut output = Vec::with_capacity(128);
                 let result = reader.read_to_end(&mut output).await;
                 if reject {
@@ -2367,7 +2368,7 @@ mod tests {
             source: &mut source,
             engine: &engine,
             workspace: &mut workspace,
-            part_md5: None,
+            part_digest: None,
             fill_policy: FillPolicy::DualInFlight,
             metrics_path: GET_OBJECT_PATH_CODEC_STREAMING,
             stage_metrics_enabled: false,
@@ -2406,7 +2407,7 @@ mod tests {
             source: &mut source,
             engine: &engine,
             workspace: &mut workspace,
-            part_md5: None,
+            part_digest: None,
             fill_policy: FillPolicy::DualInFlight,
             metrics_path: GET_OBJECT_PATH_CODEC_STREAMING,
             stage_metrics_enabled: false,
