@@ -314,16 +314,52 @@ def verify_console_version(opener, management_endpoint, access, secret):
     return f"GET {version_path} HTTP {version_status} application/json"
 
 
+def _unique_strings(items):
+    return (isinstance(items, list) and all(isinstance(item, str) and item for item in items)
+            and len(set(items)) == len(items))
+
+
+def _verify_console_capabilities(opener, endpoint, access, secret):
+    path = "/rustfs/admin/v5/apiCapabilities"
+    _, content_type, body = signed_request(opener, endpoint, "GET", path, access, secret, expected_statuses=(200,))
+    offer = _parse_json_response("GET", path, content_type, body)
+    c.require(isinstance(offer, dict), f"GET {path} did not return a JSON object")
+    methods = offer.get("methods")
+    views = offer.get("supportedViews", [])
+    c.require(
+        offer.get("name") == "apiCapabilities" and offer.get("apiVersion") == "v5"
+        and _unique_strings(methods) and _unique_strings(offer.get("features", []))
+        and isinstance(views, list)
+        and all(isinstance(view, dict) and _unique_strings(view.get("views")) for view in views)
+        and _unique_strings([view.get("method") for view in views]),
+        f"GET {path} returned invalid capabilities",
+    )
+    for method in ("GetCluster", "CheckAccountPermissions"):
+        c.require(method in methods, f"GET {path} did not advertise {method}")
+
+
 def verify_management_api_contract(opener, management_endpoint, access, secret, bucket=CONSOLE_PERMISSIONS_DEFAULT_BUCKET):
-    """Probe signed Admin v3 and v4 on the management listener."""
-    info_path = "/rustfs/admin/v3/info"
+    """Exercise the Console's signed Admin V5 discovery, identity and permission checks."""
+    _verify_console_capabilities(opener, management_endpoint, access, secret)
+    info_path = "/rustfs/admin/v5/cluster"
     info_status, info_ct, info_body = signed_request(
         opener, management_endpoint, "GET", info_path, access, secret, expected_statuses=(200,),
     )
-    info_payload = _parse_json_response("GET", info_path, info_ct, info_body)
-    c.require(isinstance(info_payload, dict) and bool(info_payload), f"GET {info_path} did not return a non-empty JSON object")
+    info = _parse_json_response("GET", info_path, info_ct, info_body)
+    c.require(isinstance(info, dict) and bool(info), f"GET {info_path} did not return a non-empty JSON object")
+    c.require(
+        info.get("name") == "cluster"
+        and isinstance(info.get("deploymentId"), str)
+        and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", info["deploymentId"], re.IGNORECASE)
+        and isinstance(info.get("version"), str) and info.get("state") in ("ONLINE", "DEGRADED", "UNKNOWN")
+        and isinstance(info.get("etag"), str) and re.fullmatch(r'"[^"]+"', info["etag"])
+        and isinstance(info.get("nodes"), list)
+        and all(isinstance(node, dict) and isinstance(node.get("name"), str)
+                and re.fullmatch(r"nodes/[^/]+", node["name"]) for node in info["nodes"]),
+        f"GET {info_path} returned invalid cluster identity",
+    )
 
-    permissions_path = "/rustfs/admin/v4/account/permissions"
+    permissions_path = "/rustfs/admin/v5/account:checkPermissions"
     expected_checks = console_permissions_checks(bucket)
     permissions_request = json.dumps(
         {"checks": expected_checks},
@@ -349,11 +385,11 @@ def verify_management_api_contract(opener, management_endpoint, access, secret, 
     by_id = {
         item.get("id"): item.get("decision")
         for item in results
-        if isinstance(item, dict) and isinstance(item.get("id"), str)
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and "potential" not in item
     }
     c.require(
         len(by_id) == len(expected_checks)
-        and all(by_id.get(item["id"]) == "allowed" for item in expected_checks),
+        and all(by_id.get(item["id"]) == "ALLOWED" for item in expected_checks),
         f"POST {permissions_path} returned unexpected permission decision payload",
     )
     return (

@@ -189,6 +189,10 @@ behavior.
 | commonLabels | object | `{}` | Labels to add to all deployed objects. |
 | config.rustfs.address | string | unset | Optional pod bind address using `service.endpoint.port`. |
 | config.rustfs.console_address | string | unset | Optional management bind address using `service.console.port`. |
+| config.rustfs.console_s3_endpoint | string | `""` | Browser URL for S3 requests from the embedded Console. |
+| config.rustfs.console_sts_endpoint | string | `""` | Browser URL for the STS credential exchange. |
+| config.rustfs.cors_allowed_origins | string | `""` | Comma-separated browser origins allowed to call S3 and STS. |
+| config.rustfs.console_cors_allowed_origins | string | `""` | Comma-separated origins allowed to call management. Empty keeps the Console same-origin. |
 | config.rustfs.admin_legacy_on_s3 | bool | `false` | Temporarily serve registered legacy Admin routes on S3. |
 | config.rustfs.console_enable | string | `"true"` |  |
 | config.rustfs.domains | string | `""` | Enable virtual host mode. |
@@ -580,6 +584,10 @@ Before adding the management Service to an existing mTLS deployment, render `tem
 
 The chart creates a ClusterIP service named `<fullname>-management` for the Console and Admin API. The management listener remains available when `config.rustfs.console_enable` is false. The existing `<fullname>-svc` name and its S3 ports stay in place. Use `kubectl port-forward svc/<fullname>-management 9001:9001` for workstation access, or configure a trusted proxy and set `service.console.publishViaProxy=true`. ClusterIP does not restrict direct pod traffic. Use a NetworkPolicy appropriate to the cluster.
 
+The embedded Console calls Admin V5 on the management origin. For a separate data origin, set both `config.rustfs.console_s3_endpoint` and `config.rustfs.console_sts_endpoint` to URLs the browser can reach and `config.rustfs.cors_allowed_origins` to the exact Console origin. The chart does not derive these values from cluster addresses. Leave them empty when a same-origin proxy already routes S3 and STS.
+
+For local HTTP access with the default ports, also run `kubectl port-forward svc/<fullname>-svc 9000:9000` in a second terminal. Set both browser endpoints to `http://127.0.0.1:9000` and the allowed data origin to `http://127.0.0.1:9001` in your Helm values. Open `http://127.0.0.1:9001/rustfs/console/`.
+
 Before upgrading, check your Ingress or Gateway rules. If a trusted client still uses the old Service's console port, start the upgrade with `service.console.legacySharedService=true` on the private Service. This keeps the old port and its NodePort while you move clients to the management Service. Disable the setting after clients have moved. If an older binary serves legacy Admin on the S3 listener, keep the S3 proxy restrictions in place throughout rollout and rollback. Use a binary that supports separated listeners before relying on management access with the Console disabled.
 
 Set each Ingress path's `servicePort` to `endpoint`, `console`, or a name from `service.extraPorts`. Legacy paths without a port stay private. Set their port explicitly before enabling `service.console.publishViaProxy`. Management paths also require a host. For an oauth2-proxy sidecar, point its upstream at the loopback management listener, select its extra Service port by name, and leave direct management publication disabled.
@@ -602,11 +610,16 @@ NAME           HOSTNAMES            AGE
 rustfs-route   ["example.rustfs.com"]   172m
 ```
 
-Access the console at `https://example.rustfs.com`; HTTP redirects to HTTPS by default. HTTPRoutes reference the chart's Kubernetes Service directly and do not require the TraefikService CRD or Traefik's Kubernetes CRD provider. The former TraefikService cookie stickiness is no longer configured by this chart.
+The management route serves the Console at `https://example.rustfs.com`. HTTP redirects to HTTPS by default. HTTPRoutes reference the chart's Kubernetes Service directly and do not require the TraefikService CRD or Traefik's Kubernetes CRD provider. The former TraefikService cookie stickiness is no longer configured by this chart.
 
-To expose the S3 endpoint alongside the console, set a different `gatewayApi.endpointHostname`:
+For browser login and object access through a separate data hostname, configure both routes and the corresponding browser URLs.
 
 ```yaml
+config:
+  rustfs:
+    console_s3_endpoint: https://s3.example.com
+    console_sts_endpoint: https://s3.example.com
+    cors_allowed_origins: https://console.example.com
 service:
   console:
     publishViaProxy: true

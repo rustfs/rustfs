@@ -131,6 +131,10 @@ fn recovery_intent(id: &str, record: &ScannerRecoveryIntentRecord) -> S3Result<V
 #[async_trait::async_trait]
 impl Operation for GetScannerV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if super::cluster_v5::detail::requested(&req)? {
+            let app = super::cluster_v5::authorize(&req, AdminAction::ServerInfoAdminAction).await?;
+            return super::cluster_v5::detail::running(&req, &app, super::scanner::scanner_detail(&req)).await;
+        }
         let (app, _) = authorize_read(&req, AdminAction::ServerInfoAdminAction).await?;
         let status = current_scanner_status(&app, false).await?;
         owned_json_response(StatusCode::OK, &status)

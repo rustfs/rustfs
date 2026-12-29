@@ -12,9 +12,15 @@ struct Query {
     filter: Option<String>,
     page_size: Option<String>,
     page_token: Option<String>,
+    view: Option<metrics::Detail>,
 }
 
 fn selection(query: &Query) -> S3Result<Selection> {
+    if query.view.is_some()
+        && (query.bucket.is_none() || query.filter.is_some() || query.page_size.is_some() || query.page_token.is_some())
+    {
+        return Err(invalid());
+    }
     let target = query
         .filter
         .as_deref()
@@ -191,6 +197,10 @@ impl Operation for ListReplicationFailuresV5Handler {
     async fn call(&self, mut req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let query: Query = parse_query(req.uri().query())?;
         let selection = selection(&query)?;
+        if query.view.is_some() {
+            return metrics::bucket_report(&mut req, selection.bucket.as_deref().ok_or_else(invalid)?, metrics::Report::Failures)
+                .await;
+        }
         let size = page_size(query.page_size.as_deref())?;
         let reader = Reader::new(&mut req, AdminAction::ReplicationDiff, selection.bucket.as_deref(), "").await?;
         let (rows, stamps) = collect(&reader, &selection).await?;
@@ -207,6 +217,57 @@ mod tests {
 
     const TARGET: &str = "arn:minio:replication::first:dest";
     const OTHER: &str = "arn:minio:replication::second:dest";
+
+    #[test]
+    fn failure_detail_requires_one_bucket_and_no_list_options() {
+        for query in ["bucket=photos&view=DETAIL", "view=DETAIL&bucket=buckets%2Fphotos"] {
+            assert_eq!(
+                selection(&parse_query::<Query>(Some(query)).unwrap())
+                    .unwrap()
+                    .bucket
+                    .as_deref(),
+                Some("photos")
+            );
+        }
+        for query in [
+            "view=DETAIL",
+            "view=DETAIL&bucket=*",
+            "view=DETAIL&bucket=",
+            "view=DETAIL&bucket=photos&bucket=other",
+            "bucket=photos&view=DETAIL&view=DETAIL",
+            "bucket=photos&view=DETAIL&pageToken=",
+            "bucket=photos&view=DETAIL&pageSize=1",
+            "bucket=photos&view=DETAIL&filter=target",
+            "bucket=photos&view=detail",
+            "bucket=photos&aggregate=true",
+        ] {
+            assert!(parse_query::<Query>(Some(query)).and_then(|q| selection(&q)).is_err(), "{query}");
+        }
+    }
+
+    #[test]
+    fn detail_counters_exclude_other_buckets_and_object_ids() {
+        let ledger = DurableMrfBacklog {
+            available: true,
+            entries: ["photos", "other"]
+                .into_iter()
+                .map(|bucket| MrfReplicateEntry {
+                    bucket: bucket.into(),
+                    object: "private-key".into(),
+                    size: 8,
+                    target_arns: vec![if bucket == "photos" { TARGET } else { OTHER }.into()],
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let value =
+            serde_json::to_value(super::super::super::build_mrf_response("photos".into(), &Default::default(), &ledger)).unwrap();
+        assert_eq!(value["Bucket"], "photos");
+        assert_eq!(value["DurableCount"], 1);
+        assert_eq!(value["DurableSize"], 8);
+        assert!(!value.to_string().contains("private-key"));
+        assert!(!value.to_string().contains(OTHER));
+    }
 
     #[test]
     fn exact_target_filter_excludes_unattributed_legacy_entries_and_hidden_keys() {
@@ -299,7 +360,13 @@ mod tests {
     proptest! {
         #[test]
         fn invalid_filter_fields_and_duplicate_selectors_are_rejected(raw in ".{0,80}"){
-            let query=Query{bucket:None,filter:Some(format!("object={raw}")),page_size:None,page_token:None};
+            let query = Query {
+                bucket: None,
+                filter: Some(format!("object={raw}")),
+                page_size: None,
+                page_token: None,
+                view: None,
+            };
             prop_assert!(selection(&query).is_err());
             let duplicate=format!("bucket=source&bucket={raw}");
             prop_assert!(parse_query::<Query>(Some(&duplicate)).is_err());

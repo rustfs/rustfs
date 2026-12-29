@@ -174,6 +174,106 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     admin(HttpMethod::Get, "/profile/memory", PROFILING, RouteRiskLevel::High),
     admin(
         HttpMethod::Get,
+        "/rustfs/admin/peer/v5/siteReplication/removalCapabilities",
+        SITE_REPLICATION_REMOVE,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Put,
+        "/rustfs/admin/peer/v5/siteReplication/removeMember",
+        SITE_REPLICATION_REMOVE,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/peer/v5/siteReplication/metadata",
+        SITE_REPLICATION_INFO,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/peer/v5/siteReplication/speedTest",
+        SITE_REPLICATION_OPERATION,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Put,
+        "/rustfs/admin/peer/v5/siteReplication/join",
+        SITE_REPLICATION_ADD,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Put,
+        "/rustfs/admin/peer/v5/siteReplication/bucketOperations",
+        SITE_REPLICATION_OPERATION,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Put,
+        "/rustfs/admin/peer/v5/siteReplication/iamItem",
+        SITE_REPLICATION_OPERATION,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Put,
+        "/rustfs/admin/peer/v5/siteReplication/bucketMetadata",
+        SITE_REPLICATION_OPERATION,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/peer/v5/siteReplication/identityProviderSettings",
+        SITE_REPLICATION_ADD,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Put,
+        "/rustfs/admin/peer/v5/siteReplication/editCapabilities",
+        SITE_REPLICATION_OPERATION,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Put,
+        "/rustfs/admin/peer/v5/siteReplication/edit",
+        SITE_REPLICATION_OPERATION,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Put,
+        "/rustfs/admin/peer/v5/siteReplication/remove",
+        SITE_REPLICATION_REMOVE,
+        RouteRiskLevel::High,
+    ),
+    public(
+        HttpMethod::Get,
+        "/rustfs/admin/auth/v5/oidc/providers",
+        PublicRouteKind::OidcBootstrap,
+        RouteRiskLevel::Sensitive,
+    ),
+    public(
+        HttpMethod::Get,
+        "/rustfs/admin/auth/v5/oidc/authorize/{provider_id}",
+        PublicRouteKind::OidcBootstrap,
+        RouteRiskLevel::Sensitive,
+    ),
+    public(
+        HttpMethod::Get,
+        "/rustfs/admin/auth/v5/oidc/callback/{provider_id}",
+        PublicRouteKind::OidcBootstrap,
+        RouteRiskLevel::Sensitive,
+    ),
+    public(
+        HttpMethod::Get,
+        "/rustfs/admin/auth/v5/oidc/logout",
+        PublicRouteKind::OidcBootstrap,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(HttpMethod::Post, "/rustfs/admin/media/v5/speedTest", HEALTH_INFO, RouteRiskLevel::High),
+    admin(HttpMethod::Get, "/rustfs/admin/media/v5/speedTest", HEALTH_INFO, RouteRiskLevel::High),
+    admin(HttpMethod::Get, "/rustfs/admin/media/v5/inspectData", INSPECT_DATA, RouteRiskLevel::High),
+    admin(HttpMethod::Post, "/rustfs/admin/media/v5/inspectData", INSPECT_DATA, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Get,
         "/rustfs/admin/v5/runtimeCapabilities",
         SERVER_INFO,
         RouteRiskLevel::Sensitive,
@@ -207,6 +307,25 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::High,
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/configRevisions", CONFIG_UPDATE, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/configuration/directives",
+        CONFIG_UPDATE,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Put,
+        "/rustfs/admin/v5/configuration/directives",
+        CONFIG_UPDATE,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/deleteResidueInspection",
+        HEAL,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(HttpMethod::Get, "/rustfs/admin/media/v5/realtime", GET_METRICS, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/configuration", CONFIG_UPDATE, RouteRiskLevel::High),
     admin(HttpMethod::Patch, "/rustfs/admin/v5/configuration", CONFIG_UPDATE, RouteRiskLevel::High),
     admin(
@@ -343,6 +462,7 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::High,
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/users/{user}/mfa", GET_USER, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/oidcRuntime", SERVER_INFO, RouteRiskLevel::Sensitive),
     admin(
         HttpMethod::Get,
         "/rustfs/admin/v5/identityProviders",
@@ -625,6 +745,8 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     admin(HttpMethod::Get, "/rustfs/admin/v5/metricSamples", GET_METRICS, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/rebalance", REBALANCE, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/kms", KMS_SERVICE_CONTROL, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/kms:configure", KMS_CONFIGURE, RouteRiskLevel::High),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/kms:reconfigure", KMS_CONFIGURE, RouteRiskLevel::High),
     admin(HttpMethod::Post, "/rustfs/admin/v5/kms:start", KMS_SERVICE_CONTROL, RouteRiskLevel::High),
     admin(HttpMethod::Post, "/rustfs/admin/v5/kms:stop", KMS_SERVICE_CONTROL, RouteRiskLevel::High),
     admin(HttpMethod::Post, "/rustfs/admin/v5/kms:reload", KMS_SERVICE_CONTROL, RouteRiskLevel::High),
@@ -796,6 +918,26 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::High,
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/kms/rekeyStatus", KMS_REKEY, RouteRiskLevel::Sensitive),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/kms/localBackupStatus",
+        KMS_BACKUP,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalBackups", KMS_BACKUP, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/kmsLocalRestores:validate",
+        KMS_RESTORE,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalRestores", KMS_RESTORE, RouteRiskLevel::High),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/kmsLocalRestores:abort",
+        KMS_RESTORE,
+        RouteRiskLevel::High,
+    ),
     admin(HttpMethod::Post, "/rustfs/admin/v5/kmsBackups", KMS_BACKUP, RouteRiskLevel::High),
     admin(
         HttpMethod::Post,
@@ -832,6 +974,14 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     ),
     admin(HttpMethod::Get, "/rustfs/admin/v5/tlsDiagnostics", PROFILING, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v5/scanner", SERVER_INFO, RouteRiskLevel::Sensitive),
+    admin(
+        HttpMethod::Get,
+        "/rustfs/admin/v5/scanner/progress",
+        SERVER_INFO,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/scanner/config", SERVER_INFO, RouteRiskLevel::Sensitive),
+    admin(HttpMethod::Put, "/rustfs/admin/v5/scanner/config", CONFIG_UPDATE, RouteRiskLevel::High),
     admin(HttpMethod::Get, "/rustfs/admin/v5/expiryStatus", SERVER_INFO, RouteRiskLevel::Sensitive),
     admin(
         HttpMethod::Get,
@@ -1375,6 +1525,18 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
     ),
     admin(
         HttpMethod::Get,
+        "/rustfs/admin/v5/siteReplication/adminEndpoint",
+        SITE_REPLICATION_ADD,
+        RouteRiskLevel::Sensitive,
+    ),
+    admin(
+        HttpMethod::Put,
+        "/rustfs/admin/v5/siteReplication/adminEndpoint",
+        SITE_REPLICATION_ADD,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Get,
         "/rustfs/admin/v5/siteReplication/metadata",
         SITE_REPLICATION_INFO,
         RouteRiskLevel::Sensitive,
@@ -1395,6 +1557,12 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         HttpMethod::Post,
         "/rustfs/admin/v5/buckets:migrateQuotaProtocol",
         SET_BUCKET_QUOTA,
+        RouteRiskLevel::High,
+    ),
+    admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs:createFromManifest",
+        START_BATCH_JOB,
         RouteRiskLevel::High,
     ),
     admin(
@@ -3460,8 +3628,18 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
     ),
     deferred(
         HttpMethod::Post,
+        "/rustfs/admin/peer/v5/replicaRepair/tags/{bucket}",
+        DeferredRoutePolicyReason::S3Action,
+    ),
+    deferred(
+        HttpMethod::Post,
         "/rustfs/admin/v3/replication/replica-tags/{bucket}",
         DeferredRoutePolicyReason::S3Action,
+    ),
+    deferred(
+        HttpMethod::Post,
+        "/rustfs/admin/peer/v5/replicaRepair/metadata/{bucket}",
+        DeferredRoutePolicyReason::MultipleActions,
     ),
     deferred(
         HttpMethod::Post,
@@ -3629,6 +3807,11 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
         HttpMethod::Post,
         "/rustfs/admin/v3/object-zip-downloads",
         DeferredRoutePolicyReason::S3Action,
+    ),
+    deferred(
+        HttpMethod::Get,
+        "/rustfs/admin/media/v5/objectZipDownloads/{id}.zip",
+        DeferredRoutePolicyReason::CredentialOnly,
     ),
     deferred(
         HttpMethod::Get,
@@ -4105,6 +4288,16 @@ mod tests {
         assert_action(HttpMethod::Get, "/rustfs/admin/v3/kms/keys/{key_id}", KMS_DESCRIBE_KEY);
         assert_action(HttpMethod::Post, "/rustfs/admin/v3/kms/backup", KMS_BACKUP);
         assert_action(HttpMethod::Get, "/rustfs/admin/v3/kms/backup", KMS_BACKUP);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/kms/localBackupStatus", KMS_BACKUP);
+        assert_not_action(HttpMethod::Get, "/rustfs/admin/v5/kms/localBackupStatus", KMS_RESTORE);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalBackups", KMS_BACKUP);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalBackups", KMS_RESTORE);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalRestores:validate", KMS_RESTORE);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalRestores:validate", KMS_BACKUP);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalRestores", KMS_RESTORE);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalRestores", KMS_BACKUP);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalRestores:abort", KMS_RESTORE);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalRestores:abort", KMS_BACKUP);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsBackups", KMS_BACKUP);
         assert_not_action(HttpMethod::Post, "/rustfs/admin/v5/kmsBackups", KMS_RESTORE);
         assert_action(HttpMethod::Post, "/rustfs/admin/v5/kmsRestores:validate", KMS_RESTORE);
@@ -4282,6 +4475,12 @@ mod tests {
         assert_not_action(HttpMethod::Get, "/rustfs/admin/v3/scanner/config", CONFIG_UPDATE);
         assert_action(HttpMethod::Put, "/rustfs/admin/v3/scanner/config", CONFIG_UPDATE);
         assert_not_action(HttpMethod::Put, "/rustfs/admin/v3/scanner/config", SERVER_INFO);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/scanner/progress", SERVER_INFO);
+        assert_not_action(HttpMethod::Get, "/rustfs/admin/v5/scanner/progress", CONFIG_UPDATE);
+        assert_action(HttpMethod::Get, "/rustfs/admin/v5/scanner/config", SERVER_INFO);
+        assert_not_action(HttpMethod::Get, "/rustfs/admin/v5/scanner/config", CONFIG_UPDATE);
+        assert_action(HttpMethod::Put, "/rustfs/admin/v5/scanner/config", CONFIG_UPDATE);
+        assert_not_action(HttpMethod::Put, "/rustfs/admin/v5/scanner/config", SERVER_INFO);
     }
 
     #[test]
