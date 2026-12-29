@@ -4167,7 +4167,8 @@ pub(in crate::set_disk) fn codec_streaming_rollout_applies(bucket: &str, object:
 /// through the legacy reader and were neutral-to-slower with codec streaming at
 /// low concurrency, so auto keeps the legacy reader for them.
 fn codec_streaming_auto_preferred(fi: &FileInfo, object_size: i64) -> bool {
-    fi.erasure.data_blocks <= CODEC_STREAMING_AUTO_MAX_DATA_SHARDS
+    fi.erasure.data_blocks > 0
+        && fi.erasure.data_blocks <= CODEC_STREAMING_AUTO_MAX_DATA_SHARDS
         && fi.erasure.parity_blocks > 0
         && object_size >= CODEC_STREAMING_AUTO_MIN_OBJECT_BYTES
 }
@@ -4485,6 +4486,7 @@ enum GetCodecStreamingFallbackReason {
     MultipartPartLimit,
     CopySourceDemandBound,
     InvalidMetadataShape,
+    ObjectSink,
 }
 
 impl GetCodecStreamingFallbackReason {
@@ -4508,6 +4510,7 @@ impl GetCodecStreamingFallbackReason {
             Self::MultipartPartLimit => "multipart_part_limit",
             Self::CopySourceDemandBound => "copy_source_demand_bound",
             Self::InvalidMetadataShape => "invalid_metadata_shape",
+            Self::ObjectSink => "object_sink",
         }
     }
 }
@@ -4862,7 +4865,11 @@ fn should_prefer_codec_streaming_data_blocks_first_reader_setup(
     max_size > 0 && object_size <= max_size
 }
 
-#[allow(dead_code, reason = "asserted by this file's gate tests")]
+#[allow(
+    dead_code,
+    clippy::too_many_arguments,
+    reason = "asserted by this file's gate tests; keeps the hot-path gate inputs explicit"
+)]
 fn get_codec_streaming_reader_gate(
     bucket: &str,
     object: &str,
@@ -4871,6 +4878,7 @@ fn get_codec_streaming_reader_gate(
     object_info: &ObjectInfo,
     fi: &FileInfo,
     lock_optimization_enabled: bool,
+    has_object_sink: bool,
 ) -> GetCodecStreamingGate {
     get_codec_streaming_reader_gate_with_plan(
         bucket,
@@ -4880,6 +4888,7 @@ fn get_codec_streaming_reader_gate(
         object_info,
         fi,
         lock_optimization_enabled,
+        has_object_sink,
         ReadPathPlan::new(object_info, fi),
     )
 }
@@ -4893,6 +4902,7 @@ fn get_codec_streaming_reader_gate_with_plan(
     object_info: &ObjectInfo,
     fi: &FileInfo,
     lock_optimization_enabled: bool,
+    has_object_sink: bool,
     plan: ReadPathPlan,
 ) -> GetCodecStreamingGate {
     let config = get_codec_streaming_config();
@@ -4901,6 +4911,18 @@ fn get_codec_streaming_reader_gate_with_plan(
         return GetCodecStreamingGate {
             object_class,
             decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::Disabled),
+            prefer_data_blocks_first_reader_setup: false,
+        };
+    }
+    if has_object_sink {
+        // A caller-provided GetObjectSink (for example the S3-over-RDMA
+        // staging sink) owns the destination bytes and its max_bytes limit is
+        // enforced by the legacy producer before any byte is written. The
+        // codec streaming reader has no sink wiring and would silently discard
+        // the caller's sink, so keep the legacy duplex reader for it.
+        return GetCodecStreamingGate {
+            object_class,
+            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::ObjectSink),
             prefer_data_blocks_first_reader_setup: false,
         };
     }

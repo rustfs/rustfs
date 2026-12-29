@@ -4306,6 +4306,7 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
             &object_info,
             fi,
             lock_optimization_enabled,
+            opts.get_object_sink.is_some(),
             read_path_plan,
         );
         record_get_stage_duration_if_enabled(GET_OBJECT_PATH_SET_DISK, GET_STAGE_PATH_DECISION, path_decision_stage_start);
@@ -4892,6 +4893,118 @@ mod get_object_sink_bounds_tests {
             .expect("wait for producer completion");
         assert!(pipe_drain.is_empty(), "pipe carries only completion when sink is used");
         assert_eq!(*exact_recorded.0.lock().expect("sink buffer lock"), payload);
+    }
+
+    #[tokio::test]
+    async fn large_small_parity_object_with_sink_keeps_legacy_producer_bounds() {
+        #[derive(Clone, Default)]
+        struct CountingSink(Arc<std::sync::atomic::AtomicUsize>);
+
+        impl tokio::io::AsyncWrite for CountingSink {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                self.0.fetch_add(buf.len(), std::sync::atomic::Ordering::Relaxed);
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        // Four drives with the hermetic default parity (2) form a 2+2 set, so a
+        // 64 MiB object is in the default auto codec-streaming rollout.
+        let (_dirs, disks, set_disks) = hermetic_set_disks_isolated(4).await;
+        let bucket = "sink-auto-rollout-bounds";
+        let object = "large-64m-plain.bin";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create fixture bucket");
+        }
+        let payload = vec![0x5au8; 64 * 1024 * 1024];
+        let mut upload = PutObjReader::from_vec(payload.clone());
+        set_disks
+            .put_object(
+                bucket,
+                object,
+                &mut upload,
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("upload 64 MiB fixture object");
+
+        // `RUSTFS_GET_CODEC_STREAMING_ROLLOUT` is unset (auto). A caller sink
+        // must keep the legacy producer so GetObjectSink::max_bytes is enforced
+        // before the sink is taken or any byte is written.
+        let undersized_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let undersized_sink = crate::object_api::GetObjectSink::new(GetObjectSinkWriter::new(Box::new(CountingSink(
+            Arc::clone(&undersized_bytes),
+        ))))
+        .with_max_bytes((payload.len() - 1) as u64);
+        let opts = ObjectOptions {
+            no_lock: true,
+            get_object_sink: Some(undersized_sink.clone()),
+            ..Default::default()
+        };
+        let error = match set_disks
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("undersized sink on an auto-selected object must be rejected, not bypassed"),
+        };
+        assert!(
+            matches!(error, StorageError::InvalidRangeSpec(_)),
+            "expected InvalidRangeSpec, got {error:?}"
+        );
+        assert!(!undersized_sink.is_taken(), "undersized sink must not be taken");
+        assert_eq!(
+            undersized_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "no bytes may be written before the sink bounds are enforced"
+        );
+
+        let fitting_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fitting_sink =
+            crate::object_api::GetObjectSink::new(GetObjectSinkWriter::new(Box::new(CountingSink(Arc::clone(&fitting_bytes)))))
+                .with_max_bytes(payload.len() as u64);
+        let fit_opts = ObjectOptions {
+            no_lock: true,
+            get_object_sink: Some(fitting_sink.clone()),
+            ..Default::default()
+        };
+        let mut reader = set_disks
+            .get_object_reader(bucket, object, None, HeaderMap::new(), &fit_opts)
+            .await
+            .expect("fitting sink must open reader");
+        assert!(fitting_sink.is_taken(), "the legacy producer must take the caller sink");
+        let mut pipe_drain = Vec::new();
+        reader
+            .stream
+            .read_to_end(&mut pipe_drain)
+            .await
+            .expect("wait for producer completion");
+        assert!(pipe_drain.is_empty(), "pipe carries only completion when sink is used");
+        assert_eq!(
+            fitting_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            payload.len(),
+            "the sink must receive the full object"
+        );
     }
 
     #[tokio::test]

@@ -9982,6 +9982,7 @@ mod tests {
             object_info,
             fi,
             lock_optimization_enabled,
+            false,
         )
     }
 
@@ -10000,6 +10001,7 @@ mod tests {
             object_info,
             fi,
             lock_optimization_enabled,
+            false,
         )
     }
 
