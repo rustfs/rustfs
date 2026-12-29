@@ -39,7 +39,13 @@ services:
     environment:
       - RUSTFS_VOLUMES=http://node{1...4}:9000/data/rustfs{0...3}
       - RUSTFS_ADDRESS=:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
       - RUSTFS_CONSOLE_ENABLE=true
+      - RUSTFS_ADMIN_LEGACY_ON_S3=false
+      - RUSTFS_CONSOLE_S3_ENDPOINT=${RUSTFS_CONSOLE_S3_ENDPOINT-http://127.0.0.1:9000}
+      - RUSTFS_CONSOLE_STS_ENDPOINT=${RUSTFS_CONSOLE_STS_ENDPOINT-http://127.0.0.1:9000}
+      - RUSTFS_CORS_ALLOWED_ORIGINS=${RUSTFS_CORS_ALLOWED_ORIGINS-http://127.0.0.1:${RUSTFS_NODE1_MANAGEMENT_PORT:-19001}}
+      - RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS=${RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS-}
       - RUSTFS_ACCESS_KEY=${RUSTFS_ACCESS_KEY:-rustfs-cluster-admin}
       - RUSTFS_SECRET_KEY=${RUSTFS_SECRET_KEY:-rustfs-cluster-secret}
       - RUSTFS_OBS_ENDPOINT=${RUSTFS_OBS_ENDPOINT:-http://host.docker.internal:4318}
@@ -73,6 +79,7 @@ services:
       - node1_data_3:/data/rustfs3
     ports:
       - "9000:9000"
+      - "127.0.0.1:${RUSTFS_NODE1_MANAGEMENT_PORT:-19001}:9001"
     networks:
       - rustfs-cluster-net
 
@@ -86,7 +93,13 @@ services:
     environment:
       - RUSTFS_VOLUMES=http://node{1...4}:9000/data/rustfs{0...3}
       - RUSTFS_ADDRESS=:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
       - RUSTFS_CONSOLE_ENABLE=true
+      - RUSTFS_ADMIN_LEGACY_ON_S3=false
+      - RUSTFS_CONSOLE_S3_ENDPOINT=${RUSTFS_CONSOLE_S3_ENDPOINT-http://127.0.0.1:9001}
+      - RUSTFS_CONSOLE_STS_ENDPOINT=${RUSTFS_CONSOLE_STS_ENDPOINT-http://127.0.0.1:9001}
+      - RUSTFS_CORS_ALLOWED_ORIGINS=${RUSTFS_CORS_ALLOWED_ORIGINS-http://127.0.0.1:${RUSTFS_NODE2_MANAGEMENT_PORT:-19002}}
+      - RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS=${RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS-}
       - RUSTFS_ACCESS_KEY=${RUSTFS_ACCESS_KEY:-rustfs-cluster-admin}
       - RUSTFS_SECRET_KEY=${RUSTFS_SECRET_KEY:-rustfs-cluster-secret}
       - RUSTFS_OBS_ENDPOINT=${RUSTFS_OBS_ENDPOINT:-http://host.docker.internal:4318}
@@ -120,6 +133,7 @@ services:
       - node2_data_3:/data/rustfs3
     ports:
       - "9001:9000"
+      - "127.0.0.1:${RUSTFS_NODE2_MANAGEMENT_PORT:-19002}:9001"
     networks:
       - rustfs-cluster-net
 
@@ -133,7 +147,13 @@ services:
     environment:
       - RUSTFS_VOLUMES=http://node{1...4}:9000/data/rustfs{0...3}
       - RUSTFS_ADDRESS=:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
       - RUSTFS_CONSOLE_ENABLE=true
+      - RUSTFS_ADMIN_LEGACY_ON_S3=false
+      - RUSTFS_CONSOLE_S3_ENDPOINT=${RUSTFS_CONSOLE_S3_ENDPOINT-http://127.0.0.1:9002}
+      - RUSTFS_CONSOLE_STS_ENDPOINT=${RUSTFS_CONSOLE_STS_ENDPOINT-http://127.0.0.1:9002}
+      - RUSTFS_CORS_ALLOWED_ORIGINS=${RUSTFS_CORS_ALLOWED_ORIGINS-http://127.0.0.1:${RUSTFS_NODE3_MANAGEMENT_PORT:-19003}}
+      - RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS=${RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS-}
       - RUSTFS_ACCESS_KEY=${RUSTFS_ACCESS_KEY:-rustfs-cluster-admin}
       - RUSTFS_SECRET_KEY=${RUSTFS_SECRET_KEY:-rustfs-cluster-secret}
       - RUSTFS_OBS_ENDPOINT=${RUSTFS_OBS_ENDPOINT:-http://host.docker.internal:4318}
@@ -167,6 +187,7 @@ services:
       - node3_data_3:/data/rustfs3
     ports:
       - "9002:9000"
+      - "127.0.0.1:${RUSTFS_NODE3_MANAGEMENT_PORT:-19003}:9001"
     networks:
       - rustfs-cluster-net
 
@@ -180,7 +201,13 @@ services:
     environment:
       - RUSTFS_VOLUMES=http://node{1...4}:9000/data/rustfs{0...3}
       - RUSTFS_ADDRESS=:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
       - RUSTFS_CONSOLE_ENABLE=true
+      - RUSTFS_ADMIN_LEGACY_ON_S3=false
+      - RUSTFS_CONSOLE_S3_ENDPOINT=${RUSTFS_CONSOLE_S3_ENDPOINT-http://127.0.0.1:9003}
+      - RUSTFS_CONSOLE_STS_ENDPOINT=${RUSTFS_CONSOLE_STS_ENDPOINT-http://127.0.0.1:9003}
+      - RUSTFS_CORS_ALLOWED_ORIGINS=${RUSTFS_CORS_ALLOWED_ORIGINS-http://127.0.0.1:${RUSTFS_NODE4_MANAGEMENT_PORT:-19004}}
+      - RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS=${RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS-}
       - RUSTFS_ACCESS_KEY=${RUSTFS_ACCESS_KEY:-rustfs-cluster-admin}
       - RUSTFS_SECRET_KEY=${RUSTFS_SECRET_KEY:-rustfs-cluster-secret}
       - RUSTFS_OBS_ENDPOINT=${RUSTFS_OBS_ENDPOINT:-http://host.docker.internal:4318}
@@ -214,6 +241,7 @@ services:
       - node4_data_3:/data/rustfs3
     ports:
       - "9003:9000"
+      - "127.0.0.1:${RUSTFS_NODE4_MANAGEMENT_PORT:-19004}:9001"
     networks:
       - rustfs-cluster-net
 

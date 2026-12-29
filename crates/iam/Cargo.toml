@@ -117,6 +117,7 @@ sha2 = { workspace = true }
 subtle = { workspace = true }
 
 [dev-dependencies]
+proptest.workspace = true
 pollster.workspace = true
 rcgen.workspace = true
 rustfs-test-utils = { workspace = true }

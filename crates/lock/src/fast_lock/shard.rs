@@ -826,9 +826,12 @@ impl LockShard {
     }
 
     pub(crate) fn list_locks_with_holder_counts(&self) -> Vec<(crate::fast_lock::types::ObjectLockInfo, u32)> {
-        let objects = self.objects.read();
+        Self::holder_counts(&self.objects.read())
+    }
+
+    fn holder_counts(objects: &HashMap<ObjectKey, Arc<ObjectLockState>>) -> Vec<(crate::fast_lock::types::ObjectLockInfo, u32)> {
         let mut infos = Vec::new();
-        for (key, state) in objects.iter() {
+        for (key, state) in objects {
             let Some(mode) = state.current_mode() else {
                 continue;
             };
@@ -880,10 +883,13 @@ impl LockShard {
     pub(crate) fn list_locks_with_holder_generations(
         &self,
     ) -> Vec<(crate::fast_lock::types::ObjectLockInfo, u32, Option<Vec<u64>>)> {
-        // Snapshot lock state before guard registrations. Acquires register after
-        // mutating state, while releases unregister before mutating state, so a
-        // concurrent transition can only make the cohort mismatch and fall back.
-        let infos = self.list_locks_with_holder_counts();
+        // A release followed by a same-owner acquisition can preserve the
+        // count. Sample state and registrations under the same shard fence.
+        let objects = self.objects.write();
+        if objects.is_empty() {
+            return Vec::new();
+        }
+        let infos = Self::holder_counts(&objects);
         let guards = self.active_guards.lock();
         let mut guard_ids_by_holder: HashMap<GuardHolderKey, Vec<u64>> = HashMap::with_capacity(guards.len());
         for (&guard_id, guard) in guards
@@ -901,6 +907,7 @@ impl LockShard {
                 .or_insert_with(|| vec![guard_id]);
         }
         drop(guards);
+        drop(objects);
         for guard_ids in guard_ids_by_holder.values_mut() {
             guard_ids.sort_unstable();
         }
@@ -919,6 +926,68 @@ impl LockShard {
                 (info, holder_count, generation)
             })
             .collect()
+    }
+
+    pub(super) fn force_release_holder(&self, holder: &crate::fast_lock::types::ObjectLockInfo, generation: &[u64]) -> bool {
+        if generation.is_empty() || !generation.windows(2).all(|pair| pair[0] < pair[1]) {
+            return false;
+        }
+        {
+            // All grants and releases take the objects lock before touching
+            // registrations. Compare and revoke under one exclusive fence.
+            let objects = self.objects.write();
+            let Some(state) = objects.get(&holder.key) else {
+                return false;
+            };
+            let count = match holder.mode {
+                LockMode::Exclusive => u32::from(
+                    state
+                        .current_owner
+                        .read()
+                        .as_ref()
+                        .is_some_and(|info| info.owner == holder.owner),
+                ),
+                LockMode::Shared => state
+                    .shared_owners
+                    .read()
+                    .iter()
+                    .find(|entry| entry.owner == holder.owner)
+                    .map_or(0, |entry| entry.count),
+            };
+            if state.current_mode() != Some(holder.mode) || u32::try_from(generation.len()).ok() != Some(count) {
+                return false;
+            }
+            let mut guards = self.active_guards.lock();
+            if !generation.iter().all(|id| {
+                guards
+                    .get(id)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|info| info.matches(&holder.key, holder.mode, &holder.owner))
+            }) {
+                return false;
+            }
+            for id in generation {
+                if let Some(Some(info)) = guards.remove(id)
+                    && let Some(signal) = info.loss_signal
+                {
+                    signal.mark_lost();
+                }
+                record_lock_held_release(holder.mode);
+            }
+            drop(guards);
+            for _ in 0..count {
+                let released = match holder.mode {
+                    LockMode::Exclusive => state.release_exclusive(&holder.owner),
+                    LockMode::Shared => state.release_shared(&holder.owner),
+                };
+                if !released {
+                    return false;
+                }
+                self.metrics.record_release();
+            }
+        }
+        self.schedule_cleanup(holder.key.clone());
+        true
     }
 
     /// Force-release every holder of a lock on `key`, regardless of owner.

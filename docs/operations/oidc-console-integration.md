@@ -5,15 +5,19 @@
 
 The RustFS side is vendor-neutral and is described once; what RustFS requires from any provider is tabulated in [oidc-provider-requirements.md](oidc-provider-requirements.md). The [Keycloak](#keycloak) and [Authing](#authing) sections contain only IdP-side steps and vendor caveats. Examples use provider id `default` and public origin `https://rustfs.example.com`.
 
+## Moving an existing deployment to V5
+
+Stop the old servers and Console together. For each provider, register the public management URL ending in `/rustfs/admin/auth/v5/oidc/callback/<provider_id>` at the identity provider and update the matching `redirect_uri` or `RUSTFS_IDENTITY_OPENID_REDIRECT_URI` override. RustFS sends an explicit redirect URI unchanged. Include `RUSTFS_CONSOLE_API_PREFIX` before `/rustfs` if the proxy exposes the API under that prefix. Update the proxy routes and any login bookmarks before starting the new deployment. Start a fresh login to verify the callback on the same node that issued the state. If you roll back, restore the previous callback registration and settings with the previous binaries.
+
 ## Integration model
 
 RustFS requires a standards-compliant OpenID Connect provider: discovery at `<issuer>/.well-known/openid-configuration`, authorization and token endpoints, a JWKS, and an authorization-code flow that returns an `id_token`. RustFS never calls a vendor's authorization API; access is decided by RustFS IAM policies after claim mapping. Protocol requirements for IdP vendors are collected in [oidc-provider-requirements.md](oidc-provider-requirements.md).
 
 Login flow:
 
-1. The browser opens `https://rustfs.example.com/rustfs/admin/v3/oidc/authorize/<provider_id>`.
+1. The browser opens `https://rustfs.example.com/rustfs/admin/auth/v5/oidc/authorize/<provider_id>`.
 2. RustFS creates `state`, `nonce`, and a PKCE S256 challenge, sets the `rustfs_oidc_state` cookie (`HttpOnly`, `SameSite=Lax`, five-minute `Max-Age`, `Secure` on HTTPS, scoped to the callback path), and redirects to the IdP.
-3. The IdP redirects back to `/rustfs/admin/v3/oidc/callback/<provider_id>?code=...&state=...`. RustFS rejects the callback unless the browser returns the matching `rustfs_oidc_state` cookie, and clears the cookie on completion.
+3. The IdP redirects back to `/rustfs/admin/auth/v5/oidc/callback/<provider_id>?code=...&state=...`. RustFS rejects the callback unless the browser returns the matching `rustfs_oidc_state` cookie, and clears the cookie on completion.
 4. RustFS exchanges the code at the token endpoint, sending `client_id` and `client_secret` in the request body (`client_secret_post`) together with the PKCE verifier.
 5. RustFS validates the ID token signature (JWKS), issuer, audience, expiry, and nonce.
 6. RustFS maps claim values to policy names and issues STS credentials to the Console with the lifetime set by `RUSTFS_CONSOLE_OIDC_SESSION_DURATION` (default 3600 seconds, one hour).
@@ -22,7 +26,7 @@ In-flight `state` and PKCE verifiers are node-local: the authorize and callback 
 
 ## Configuration keys
 
-Every provider key can be set as `RUSTFS_IDENTITY_OPENID_<KEY>` in the process environment or as `identity_openid` `<key>=<value>` through `mc admin config set`. Names are constants in `crates/config/src/constants/oidc.rs`.
+Every provider key can be set as `RUSTFS_IDENTITY_OPENID_<KEY>` in the process environment or as `identity_openid` `<key>=<value>` through `rc admin config set`. Names are constants in `crates/config/src/constants/oidc.rs`.
 
 | Provider key | Environment variable | Purpose |
 | --- | --- | --- |
@@ -35,7 +39,7 @@ Every provider key can be set as `RUSTFS_IDENTITY_OPENID_<KEY>` in the process e
 | `redirect_uri` | `RUSTFS_IDENTITY_OPENID_REDIRECT_URI` | Callback URL sent to the IdP; must equal the URL registered there. |
 | `redirect_uri_dynamic` | `RUSTFS_IDENTITY_OPENID_REDIRECT_URI_DYNAMIC` | `on` derives the callback from request headers. Keep `off` behind proxies. |
 | `claim_name`, `claim_prefix` | `RUSTFS_IDENTITY_OPENID_CLAIM_NAME`, `RUSTFS_IDENTITY_OPENID_CLAIM_PREFIX` | Policy claim name and a fixed string prepended to each value. `claim_prefix` is not a mapping table. |
-| `groups_claim`, `roles_claim` | `RUSTFS_IDENTITY_OPENID_GROUPS_CLAIM`, `RUSTFS_IDENTITY_OPENID_ROLES_CLAIM` | Flat top-level array claims whose values are RustFS policy names. |
+| `groups_claim`, `roles_claim` | `RUSTFS_IDENTITY_OPENID_GROUPS_CLAIM`, `RUSTFS_IDENTITY_OPENID_ROLES_CLAIM` | Top-level claims whose values are RustFS policy names, as an array of strings or one comma-separated string. Nested arrays and objects are ignored. |
 | `allowed_groups`, `allowed_groups_claim` | `RUSTFS_IDENTITY_OPENID_ALLOWED_GROUPS`, `RUSTFS_IDENTITY_OPENID_ALLOWED_GROUPS_CLAIM` | Optional comma-separated exact group allowlist and the claim to read it from (defaults to `groups_claim`). Authentication is rejected before STS credentials are issued, for both Console SSO and `AssumeRoleWithWebIdentity`, when the claim is missing, empty, or matches none of the listed groups; nested paths match only exactly (`company/devops` does not match `company/devops/child` or `company/devops-tools`). Leave `allowed_groups` unset to preserve existing behavior. |
 | `email_claim`, `username_claim` | `RUSTFS_IDENTITY_OPENID_EMAIL_CLAIM`, `RUSTFS_IDENTITY_OPENID_USERNAME_CLAIM` | Identity claims shown in the Console. |
 | `role_policy` | `RUSTFS_IDENTITY_OPENID_ROLE_POLICY` | One fixed policy for every login from this provider. Connectivity testing only. |
@@ -50,7 +54,7 @@ Process-level settings (environment only, never suffixed per provider):
 | `RUSTFS_OUTBOUND_ALLOW_ORIGINS` | Exact `scheme://host[:port]` origins RustFS may contact for discovery, JWKS, and token requests when the IdP resolves to a private, loopback, or container-network address. See [outbound-connection-policy.md](outbound-connection-policy.md). |
 | `RUSTFS_CONSOLE_OIDC_SESSION_DURATION` | Credential lifetime in seconds for Console credentials issued by this callback, for every provider. Default `3600`. Values that are missing, not a positive integer, or zero keep the default; values above `604800` (7 days) are clamped to `604800` with a warning. The same value also sets how long the Console logout token stays valid, so RP-initiated logout keeps working for the whole session. Note that `RUSTFS_CONSOLE_AUTH_TIMEOUT` does not control this: it is the Console HTTP request timeout. |
 
-Named providers: to use provider id `<id>`, suffix every provider env var with `_<id>` (for example `RUSTFS_IDENTITY_OPENID_CLIENT_ID_keycloak`) and register the callback `/rustfs/admin/v3/oidc/callback/<id>`. Suffix scanning is `parse_single_provider` in `crates/iam/src/oidc/config.rs`.
+Named providers: to use provider id `<id>`, suffix every provider env var with `_<id>` (for example `RUSTFS_IDENTITY_OPENID_CLIENT_ID_keycloak`) and register the callback `/rustfs/admin/auth/v5/oidc/callback/<id>`. Suffix scanning is `parse_single_provider` in `crates/iam/src/oidc/config.rs`.
 
 Restart RustFS after changing any of these settings.
 
@@ -64,7 +68,7 @@ export RUSTFS_IDENTITY_OPENID_CONFIG_URL="<ISSUER>"
 export RUSTFS_IDENTITY_OPENID_CLIENT_ID="<CLIENT_ID>"
 export RUSTFS_IDENTITY_OPENID_CLIENT_SECRET="<CLIENT_SECRET>"
 export RUSTFS_IDENTITY_OPENID_SCOPES="openid,profile,email"
-export RUSTFS_IDENTITY_OPENID_REDIRECT_URI="https://rustfs.example.com/rustfs/admin/v3/oidc/callback/default"
+export RUSTFS_IDENTITY_OPENID_REDIRECT_URI="https://rustfs.example.com/rustfs/admin/auth/v5/oidc/callback/default"
 export RUSTFS_IDENTITY_OPENID_REDIRECT_URI_DYNAMIC=off
 export RUSTFS_IDENTITY_OPENID_DISPLAY_NAME="<IdP name>"
 export RUSTFS_IDENTITY_OPENID_GROUPS_CLAIM="groups"
@@ -78,13 +82,13 @@ export RUSTFS_IDENTITY_OPENID_USERNAME_CLAIM="preferred_username"
 The same keys through admin config:
 
 ```bash
-mc admin config set rustfs identity_openid \
+rc admin config set rustfs identity_openid \
   enable=on config_url="<ISSUER>" client_id="<CLIENT_ID>" client_secret="<CLIENT_SECRET>" \
   scopes="openid,profile,email" \
-  redirect_uri="https://rustfs.example.com/rustfs/admin/v3/oidc/callback/default" \
+  redirect_uri="https://rustfs.example.com/rustfs/admin/auth/v5/oidc/callback/default" \
   redirect_uri_dynamic=off display_name="<IdP name>" \
   groups_claim="groups" roles_claim="roles" email_claim="email" username_claim="preferred_username"
-mc admin service restart rustfs
+rc admin service restart rustfs
 ```
 
 `RUSTFS_BROWSER_REDIRECT_URL` is not an `identity_openid` key; it must still be set in the process environment.
@@ -96,6 +100,31 @@ mc admin service restart rustfs
 3. Request headers (`Host`, `X-Forwarded-Proto`) are used only when `redirect_uri_dynamic=on` and no browser redirect URL is configured.
 
 Behind a reverse proxy or load balancer, set `RUSTFS_BROWSER_REDIRECT_URL` and keep session affinity for the authorize and callback requests.
+
+## IdP-initiated Console logout
+
+Register the following HTTPS back-channel logout URI on the same IdP client as the Console callback. Replace the host and provider ID for each deployment.
+
+```text
+https://rustfs.example.com/rustfs/admin/v3/oidc/backchannel-logout/default
+```
+
+When using the Console listener with `RUSTFS_CONSOLE_API_PREFIX`, include that prefix before `/rustfs/admin` in the registered URI.
+
+The IdP must be able to reach this endpoint directly. Forward the POST body and Content-Type through the reverse proxy. Use a separate client registration per environment for independent audiences. RustFS checks the discovered issuer and applies the same audience rules to ID Tokens and Logout Tokens. The configured client ID must appear in `aud`, and every additional audience must be listed in `other_audiences`.
+
+The endpoint accepts one form field named `logout_token` in an `application/x-www-form-urlencoded` request of at most 32 KiB. It validates the signed [OpenID Connect Back-Channel Logout Token](https://openid.net/specs/openid-connect-backchannel-1_0.html#LogoutToken) against the provider's advertised asymmetric algorithms and JWKS. A successful or already completed logout returns HTTP 200. Invalid notifications and failed revocations return HTTP 400. Rate limiting returns HTTP 429. Retry delivery after temporary failures while the signed event is valid.
+
+- If the IdP sends `sid`, configure it to include the same session ID in the login ID token. A notification with both `sid` and `sub` must match both. An unknown session leaves other devices signed in.
+- A notification with only `sub` ends Console sessions for that subject within the provider, issuer and client. Fractional timestamps are accepted. RustFS checks expiration with fractional precision and compares issuance times by whole second. Sessions issued in the logout second or earlier are affected.
+- The shared IAM store indexes new Console logins by hashed selectors and records logout events for retries. Existing logins from before the upgrade expire normally. Independent web identity grants and existing policy mappings are unchanged. Upgrade every node before relying on this feature.
+- Confirm that the IdP sends a logout event on administrative sign-out or account disablement. RustFS keeps no local account status. The IdP must also refuse subsequent authorization requests for disabled users. Without a notification, the existing session retains its normal lifetime.
+
+With site replication enabled, upgrade all participating RustFS sites before registering the URI. A receiving site indexes the hashed session and subject identifiers in each signed Console STS grant. The site that receives the notification distributes an `oidc-console-logout` IAM item to its peers. Each site retains the cutoff for at least the maximum Console credential lifetime plus the five-minute authorization window, so delayed grants cannot restore a revoked session. Earlier releases and MinIO peers do not support this item.
+
+An offline site can continue accepting its local credentials until it receives the event or they expire. A failed delivery returns HTTP 400 and uses the [IAM deletion retry queue](site-replication-operations.md#iam-convergence-and-repair-boundary). The queue holds up to 256 distinct deletion records per peer. If a retry escalates, verify affected credentials at that site and revoke any remaining sessions there.
+
+To verify the configuration, sign in from two browsers and end one session at the IdP. Check that the next authenticated request from that browser fails on each cluster node and at every site that received the credential. For a session-specific event, check that the second browser still works. Repeat with administrative account disablement and verify both event delivery and refusal of a new login.
 
 ## Policy mapping
 
@@ -147,11 +176,11 @@ curl -fsS "<ISSUER>/.well-known/openid-configuration" | jq '{issuer, authorizati
 
    `issuer` must equal `RUSTFS_IDENTITY_OPENID_ISSUER` when set, otherwise the issuer derived from `RUSTFS_IDENTITY_OPENID_CONFIG_URL`; `code_challenge_methods_supported` must include `S256`; `token_endpoint_auth_methods_supported` must include `client_secret_post`; `scopes_supported` must include every configured scope.
 
-2. Provider visibility: `curl -fsS https://rustfs.example.com/rustfs/admin/v3/oidc/providers | jq` lists the provider unless `hide_from_ui=on`.
+2. Provider visibility: `curl -fsS https://rustfs.example.com/rustfs/admin/auth/v5/oidc/providers | jq` lists the provider unless `hide_from_ui=on`.
 
-3. Browser login: open `https://rustfs.example.com/rustfs/admin/v3/oidc/authorize/default`. Expect a redirect to the IdP, sign-in, a redirect to `/rustfs/admin/v3/oidc/callback/default?code=...&state=...`, and then the Console with the mapped permissions.
+3. Browser login: open `https://rustfs.example.com/rustfs/admin/auth/v5/oidc/authorize/default`. Expect a redirect to the IdP, sign-in, a redirect to `/rustfs/admin/auth/v5/oidc/callback/default?code=...&state=...`, and then the Console with the mapped permissions.
 
-4. ID token claims (decode the token after a test login): `iss` matches the issuer, `aud` includes the client id, `email` and `preferred_username` are present when configured, `groups` or `roles` is a flat array of policy names.
+4. ID token claims (decode the token after a test login): `iss` matches the issuer, `aud` includes the client id, `email` and `preferred_username` are present when configured, `groups` or `roles` lists policy names as an array of strings or one comma-separated string.
 
 ## Troubleshooting
 
@@ -159,15 +188,16 @@ curl -fsS "<ISSUER>/.well-known/openid-configuration" | jq '{issuer, authorizati
 | --- | --- | --- |
 | `/oidc/providers` does not list the provider | provider failed to load, or RustFS was not restarted | Check env/admin config and restart RustFS. |
 | Provider or login button missing; startup logs `OIDC provider discovery blocked by outbound policy` | IdP origin is private/internal and not allowlisted | Add the exact origin to `RUSTFS_OUTBOUND_ALLOW_ORIGINS` on every node and restart. |
-| IdP reports a redirect mismatch (`invalid redirect_uri`) | registered callback differs from RustFS `redirect_uri` | Use the exact `/rustfs/admin/v3/oidc/callback/<provider_id>` URL on both sides. |
+| IdP reports a redirect mismatch (`invalid redirect_uri`) | registered callback differs from RustFS `redirect_uri` | Use the exact `/rustfs/admin/auth/v5/oidc/callback/<provider_id>` URL on both sides. |
 | Callback reports missing `code` or `state` | proxy dropped the query string | Preserve the full callback URL and query string. |
 | Token exchange fails | wrong secret, or the IdP rejects request-body client authentication | Confirm the client is confidential and accepts `client_secret_post`. |
 | No `id_token` in the token response | `openid` scope missing or a non-OIDC OAuth flow | Add `openid`; use the authorization-code flow. |
 | ID token verification fails | issuer, audience, algorithm, or JWKS mismatch | Compare discovery metadata with `CONFIG_URL`/`ISSUER`/`CLIENT_ID`; prefer `RS256`. |
-| Login succeeds, access denied | no claim value matches a policy name | Emit `groups` or `roles` as a flat array equal to policy names; check for `/` prefixes. |
+| `OIDC policy mapping did not resolve to current policies` after signing in at the IdP | the claim is missing or empty, or no value matches an existing policy name, for example because Keycloak's **Full group path** adds a `/` prefix | Emit `groups` or `roles` with values equal to policy names, without a path (disable **Full group path**); check the claim name and that the policy exists. |
+| `OIDC policy mapping includes policies whose names are not allowed in session claims` | a value names an existing IAM policy whose name has characters other than ASCII letters, digits, `_`, `-`, `:`, `.` (such as `team+deny`), or has no letter or digit | Recreate the policy under an allowed name, then update the claim values and IAM mappings that use it. |
 | Console redirects to an internal host | `RUSTFS_BROWSER_REDIRECT_URL` unset or proxy headers wrong | Set `RUSTFS_BROWSER_REDIRECT_URL` to the public origin. |
 | Invalid or expired OIDC state | callback reached a different node | Configure load-balancer session affinity for authorize and callback. |
-| Server logs `state_provider_mismatch` (`OIDC state was issued for a different provider`) | callback arrived on another provider's `/oidc/callback/<provider_id>` path than the login started on | Configure each provider with its own `/rustfs/admin/v3/oidc/callback/<provider_id>` redirect URI; do not share a callback across providers. |
+| Server logs `state_provider_mismatch` (`OIDC state was issued for a different provider`) | callback arrived on another provider's `/oidc/callback/<provider_id>` path than the login started on | Configure each provider with its own `/rustfs/admin/auth/v5/oidc/callback/<provider_id>` redirect URI; do not share a callback across providers. |
 | `OIDC login was not started by this browser` | the callback arrived without the `rustfs_oidc_state` cookie: the login was started on a different host than the callback URL, a proxy strips `Cookie`/`Set-Cookie`, or the callback link was opened in another browser | Open the Console on the public origin configured in `redirect_uri` / `RUSTFS_BROWSER_REDIRECT_URL` and pass `Cookie`/`Set-Cookie` headers through the proxy. |
 | Console session expires after about an hour | callback issues credentials with the default lifetime | Set `RUSTFS_CONSOLE_OIDC_SESSION_DURATION` to the desired lifetime in seconds (max `604800`, 7 days) and restart RustFS. `RUSTFS_CONSOLE_AUTH_TIMEOUT` is a request timeout and does not extend the session. |
 
@@ -198,7 +228,7 @@ Client setup in the Keycloak Admin Console:
 1. Create or select the realm and confirm discovery returns `issuer` equal to `https://keycloak.example.com/realms/rustfs`.
 2. `Clients` → create: `Client type` = `OpenID Connect`, `Client ID` = `rustfs-console`.
 3. Enable `Client authentication` and `Standard flow`; disable `Implicit flow`, `Direct access grants`, and `Service accounts roles`.
-4. `Valid redirect URIs` = `https://rustfs.example.com/rustfs/admin/v3/oidc/callback/default`; `Web origins` = `https://rustfs.example.com`.
+4. `Valid redirect URIs` = `https://rustfs.example.com/rustfs/admin/auth/v5/oidc/callback/default`; `Web origins` = `https://rustfs.example.com`.
 5. `Proof Key for Code Exchange Code Challenge Method` = `S256`.
 6. Save and copy the secret from `Credentials`. Do not apply a client policy that disables `client_secret_post`.
 
@@ -245,6 +275,6 @@ Application settings in the Authing console:
 | Token endpoint authentication | `client_secret_post` |
 | PKCE | allow or require `S256` |
 | ID token signing algorithm | `RS256` |
-| Redirect URL | `https://rustfs.example.com/rustfs/admin/v3/oidc/callback/default` (exact) |
+| Redirect URL | `https://rustfs.example.com/rustfs/admin/auth/v5/oidc/callback/default` (exact) |
 
 Assign Authing roles whose names equal RustFS policy names; a test user with role `consoleAdmin` should produce `"roles": ["consoleAdmin"]` in the ID token. `claim_prefix` only prepends a fixed string, so keep role values equal to policy names unless policies with that prefix already exist.

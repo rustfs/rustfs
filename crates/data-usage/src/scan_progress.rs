@@ -25,6 +25,22 @@ pub enum BucketScanStage {
     Completed,
 }
 
+/// Display-only boundary for a sweep that can span several partial attempts.
+#[derive(Clone, Copy, Debug)]
+pub struct BucketScanWindow {
+    pub epoch: u64,
+    pub cycle: u64,
+    /// The last successful completion, or zero for a known first sweep.
+    pub resumed_after_ms: Option<u64>,
+}
+
+impl BucketScanWindow {
+    pub fn contains(self, epoch: u64, cycle: u64, updated_at: u64) -> bool {
+        epoch == self.epoch
+            && (cycle == self.cycle || (cycle < self.cycle && self.resumed_after_ms.is_some_and(|after| updated_at > after)))
+    }
+}
+
 /// One replaceable sample from a logical erasure set, never a per-disk delta.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct BucketScanProgressSource {
@@ -53,6 +69,10 @@ pub struct BucketScanProgressSource {
     pub blocker: Option<String>,
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// Response-only progress, deliberately separate from a bucket's total usage.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct BucketScanProgress {
@@ -68,6 +88,17 @@ pub struct BucketScanProgress {
     /// True only when every expected source completed and agrees.
     #[serde(default)]
     pub converged: bool,
+    /// Oldest scanner generation among the contributing sources. A completed
+    /// sample from an earlier generation does not complete a later scan cycle.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub scanner_epoch: u64,
+    /// Oldest scanner cycle among the contributing sources.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub scanner_cycle: u64,
+    /// Newest scanner cycle among active (`Scanning | Enumerating`) sources only,
+    /// used to tell live work from completed sources and deferred prior-cycle checkpoints.
+    #[serde(default, skip_serializing)]
+    pub active_scanner_cycle_max: Option<u64>,
     /// The dominant incomplete stage, or `unknown` when no writer reported one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocker: Option<String>,
@@ -148,6 +179,15 @@ pub fn aggregate_bucket_scan_progress(
             _ => Some("multiple".to_owned()),
         }
     };
+    let (scanner_epoch, scanner_cycle) = selected
+        .values()
+        .map(|sample| (sample.scanner_epoch, sample.scanner_cycle))
+        .min()?;
+    let active_scanner_cycle_max = selected
+        .values()
+        .filter(|sample| matches!(sample.stage, BucketScanStage::Scanning | BucketScanStage::Enumerating))
+        .map(|sample| sample.scanner_cycle)
+        .max();
     Some(BucketScanProgress {
         stage: if complete {
             BucketScanStage::Completed
@@ -165,6 +205,9 @@ pub fn aggregate_bucket_scan_progress(
         sources_total: u64::try_from(expected.len()).ok()?,
         partial: !complete,
         converged: complete,
+        scanner_epoch,
+        scanner_cycle,
+        active_scanner_cycle_max,
         blocker,
     })
 }
@@ -201,6 +244,43 @@ mod tests {
         assert_eq!(progress.size, Some(77));
         assert_eq!(progress.stage, BucketScanStage::AwaitingSources);
         assert_eq!(progress.sources_observed, 1);
+        assert_eq!(progress.active_scanner_cycle_max, Some(4));
+    }
+
+    #[test]
+    fn partial_sources_await_missing_sources_while_recording_active_cycles() {
+        let scanning = sample(0);
+        let active = aggregate_bucket_scan_progress([scanning], &[(0, 0), (0, 1)]).expect("partial active");
+        assert_eq!(active.stage, BucketScanStage::AwaitingSources);
+        assert_eq!(active.sources_observed, 1);
+        assert_eq!(active.active_scanner_cycle_max, Some(4));
+
+        let mut enumerating = sample(0);
+        enumerating.stage = BucketScanStage::Enumerating;
+        enumerating.objects = None;
+        enumerating.size = None;
+        let enumerating = aggregate_bucket_scan_progress([enumerating], &[(0, 0), (0, 1)]).expect("partial enumerating");
+        assert_eq!(enumerating.stage, BucketScanStage::AwaitingSources);
+        assert_eq!(enumerating.active_scanner_cycle_max, Some(4));
+
+        let mut completed = sample(0);
+        completed.stage = BucketScanStage::Completed;
+        let waiting = aggregate_bucket_scan_progress([completed], &[(0, 0), (0, 1)]).expect("completed source only");
+        assert_eq!(waiting.stage, BucketScanStage::AwaitingSources);
+        assert_eq!(waiting.active_scanner_cycle_max, None);
+    }
+
+    #[test]
+    fn active_cycle_max_excludes_completed_sources() {
+        let mut deferred = sample(0);
+        deferred.scanner_cycle = 6;
+        let mut completed = sample(1);
+        completed.stage = BucketScanStage::Completed;
+        completed.scanner_cycle = 7;
+        let mixed = aggregate_bucket_scan_progress([deferred, completed], &[(0, 0), (0, 1)]).expect("mixed sources");
+        assert_eq!(mixed.stage, BucketScanStage::Scanning);
+        assert_eq!((mixed.scanner_epoch, mixed.scanner_cycle), (3, 6));
+        assert_eq!(mixed.active_scanner_cycle_max, Some(6));
     }
 
     #[test]
@@ -227,6 +307,51 @@ mod tests {
         let done = aggregate_bucket_scan_progress([one, two], &[(0, 0), (0, 1)]).expect("completed");
         assert_eq!((done.objects, done.size, done.updated_at), (Some(14), Some(154), 1000));
         assert_eq!(done.stage, BucketScanStage::Completed);
+        assert_eq!((done.scanner_epoch, done.scanner_cycle), (3, 4));
+    }
+
+    #[test]
+    fn scan_window_filters_prior_sets_before_counting_objects() {
+        let mut old = sample(0);
+        old.scanner_cycle = 3;
+        old.stage = BucketScanStage::Completed;
+        old.updated_at = 900;
+        let current = sample(1);
+        let window = BucketScanWindow {
+            epoch: 3,
+            cycle: 4,
+            resumed_after_ms: Some(950),
+        };
+        let aggregate = |window: BucketScanWindow| {
+            aggregate_bucket_scan_progress(
+                [old.clone(), current.clone()]
+                    .into_iter()
+                    .filter(|s| window.contains(s.scanner_epoch, s.scanner_cycle, s.updated_at)),
+                &[(0, 0), (0, 1)],
+            )
+            .expect("current set")
+        };
+        let active = aggregate(window);
+        assert_eq!((active.stage, active.objects), (BucketScanStage::AwaitingSources, Some(7)));
+        assert_eq!(active.active_scanner_cycle_max, Some(4));
+        let resumed = aggregate(BucketScanWindow {
+            resumed_after_ms: Some(800),
+            ..window
+        });
+        assert_eq!((resumed.stage, resumed.objects), (BucketScanStage::Scanning, Some(14)));
+        assert!(!window.contains(2, 4, 1100));
+        assert!(!window.contains(3, 5, 1100));
+    }
+
+    #[test]
+    fn aggregate_progress_keeps_the_oldest_contributing_generation() {
+        let mut old = sample(0);
+        old.scanner_cycle = 3;
+        let current = sample(1);
+        let mixed = aggregate_bucket_scan_progress([old, current], &[(0, 0), (0, 1)]).expect("mixed progress");
+        assert_eq!((mixed.scanner_epoch, mixed.scanner_cycle), (3, 3));
+        assert_eq!(mixed.active_scanner_cycle_max, Some(4));
+        assert_eq!(mixed.stage, BucketScanStage::Scanning);
     }
 
     #[test]
@@ -275,6 +400,8 @@ mod tests {
         assert!(!decoded.partial);
         assert!(!decoded.converged);
         assert_eq!(decoded.blocker, None);
+        assert_eq!((decoded.scanner_epoch, decoded.scanner_cycle), (0, 0));
+        assert_eq!(decoded.active_scanner_cycle_max, None);
     }
 
     #[test]

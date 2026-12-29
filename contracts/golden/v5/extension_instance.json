@@ -1,0 +1,5 @@
+{
+  "extension": "extensions/builtin:webhook",
+  "name": "extensionInstances/builtin:webhook:notify:primary",
+  "state": "UNKNOWN"
+}

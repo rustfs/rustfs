@@ -34,7 +34,7 @@ const PEER_CONVERGENCE_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn tier_stats(cluster: &RustFSTestClusterEnvironment, node: usize, query: &str) -> TestResult<(StatusCode, String)> {
     admin_request(
-        &cluster.nodes[node].url,
+        &cluster.nodes[node].admin_url(),
         Method::GET,
         &format!("{TIER_STATS_PATH}{query}"),
         None,

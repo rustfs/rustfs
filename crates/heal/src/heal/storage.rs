@@ -461,6 +461,41 @@ pub struct HealListItem {
     pub is_delete_marker: bool,
 }
 
+/// A storage readiness sample for accelerating MRF retries. An empty or
+/// incomplete sample cannot establish readiness for unscoped work.
+#[derive(Default)]
+pub struct MrfSetReadiness {
+    pub ready: HashSet<(u32, u32)>,
+    pub all_ready: bool,
+}
+
+impl MrfSetReadiness {
+    pub(crate) fn from_counts(
+        configured: impl IntoIterator<Item = ((u32, u32), usize)>,
+        online: Vec<((u32, u32), usize)>,
+    ) -> Self {
+        let count = online.len();
+        let online: std::collections::HashMap<_, _> = online.into_iter().collect();
+        if count == 0 || count != online.len() {
+            return Self::default();
+        }
+        let mut ready = HashSet::new();
+        let mut seen = HashSet::new();
+        for (scope, drives) in configured {
+            if !seen.insert(scope) {
+                return Self::default();
+            }
+            if drives > 0 && online.get(&scope) == Some(&drives) {
+                ready.insert(scope);
+            }
+        }
+        Self {
+            all_ready: ready.len() == count && ready.len() == seen.len(),
+            ready,
+        }
+    }
+}
+
 /// Heal storage layer interface
 #[async_trait]
 pub trait HealStorageAPI: Send + Sync {
@@ -633,6 +668,11 @@ pub trait HealStorageAPI: Send + Sync {
 
     async fn probe_mrf_unversioned_absence(&self, _anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor) -> Result<bool> {
         Ok(false)
+    }
+
+    /// Scheduling hint only. Providers without exact delete evidence retry normally.
+    fn mrf_delete_waiting_for_member(&self, _anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor) -> bool {
+        false
     }
 
     /// Heal object using ecstore
@@ -810,6 +850,12 @@ pub trait HealStorageAPI: Send + Sync {
     /// MRF backoff timers can wake immediately when an offline drive recovers.
     async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
         Vec::new()
+    }
+
+    /// Only backends without configured drive counts return `None`. A backend
+    /// with an unavailable topology returns an empty readiness sample.
+    async fn mrf_set_readiness(&self) -> Option<MrfSetReadiness> {
+        None
     }
 
     /// List versions for healing via a per-erasure-set DISK-WALK union enumerator
@@ -1725,6 +1771,10 @@ impl HealStorageAPI for ECStoreHealStorage {
         .await
     }
 
+    fn mrf_delete_waiting_for_member(&self, anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor) -> bool {
+        self.live_ecstore().mrf_delete_waiting_for_member(anchor)
+    }
+
     async fn probe_mrf_unversioned_absence(&self, anchor: &rustfs_common::mrf_channel::MrfDurableRepairAnchor) -> Result<bool> {
         let Some(scope) = anchor.scope else {
             return Ok(false);
@@ -2560,6 +2610,36 @@ impl HealStorageAPI for ECStoreHealStorage {
 
     async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
         self.live_ecstore().online_drive_counts_by_set().await
+    }
+
+    async fn mrf_set_readiness(&self) -> Option<MrfSetReadiness> {
+        let store = self.live_ecstore();
+        let online = store.online_drive_counts_by_set().await;
+        let mut configured = Vec::with_capacity(online.len());
+        for pool in &store.pools {
+            if pool.set_count == 0 || pool.set_count != pool.disk_set.len() {
+                return Some(MrfSetReadiness::default());
+            }
+            for set in &pool.disk_set {
+                let (Ok(pool_index), Ok(set_index)) = (u32::try_from(pool.pool_idx), u32::try_from(set.set_index)) else {
+                    return Some(MrfSetReadiness::default());
+                };
+                // A disk_info probe can succeed on a suspect or returning disk.
+                // Require the runtime to have admitted every slot as online too.
+                if set.pool_index == pool.pool_idx
+                    && set.set_drive_count == pool.set_drive_count
+                    && set.drive_membership_snapshot().await.online.len() == set.set_drive_count
+                {
+                    configured.push(((pool_index, set_index), set.set_drive_count));
+                } else {
+                    configured.push(((pool_index, set_index), 0));
+                }
+            }
+        }
+        if !Arc::ptr_eq(&store, &self.live_ecstore()) {
+            return Some(MrfSetReadiness::default());
+        }
+        Some(MrfSetReadiness::from_counts(configured, online))
     }
 
     async fn list_versions_for_heal_page_disk_walk(

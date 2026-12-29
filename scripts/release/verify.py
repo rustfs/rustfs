@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import hashlib
@@ -290,11 +291,10 @@ def _parse_json_response(method, path, content_type, body):
         raise ValueError(f"{method} {path} returned invalid JSON: {error}") from None
 
 
-def verify_console_api_contract(opener, console_endpoint, access, secret, bucket=CONSOLE_PERMISSIONS_DEFAULT_BUCKET):
-    """Probe Console backend and Admin v3/v4 API routes served on the Console listener."""
+def verify_console_version(opener, management_endpoint, access, secret):
     version_path = "/rustfs/console/version"
     try:
-        with opener.open(console_endpoint + version_path, timeout=10) as response:
+        with opener.open(management_endpoint + version_path, timeout=10) as response:
             version_status = response.status
             version_ct = response.headers.get("Content-Type", "")
             version_body = response.read(1024 * 1024)
@@ -311,14 +311,55 @@ def verify_console_api_contract(opener, console_endpoint, access, secret, bucket
     version_text = version_body.decode("utf-8", errors="replace")
     c.require(access not in version_text and secret not in version_text, f"GET {version_path} leaked credentials")
 
-    info_path = "/rustfs/admin/v3/info"
-    info_status, info_ct, info_body = signed_request(
-        opener, console_endpoint, "GET", info_path, access, secret, expected_statuses=(200,),
-    )
-    info_payload = _parse_json_response("GET", info_path, info_ct, info_body)
-    c.require(isinstance(info_payload, dict) and bool(info_payload), f"GET {info_path} did not return a non-empty JSON object")
+    return f"GET {version_path} HTTP {version_status} application/json"
 
-    permissions_path = "/rustfs/admin/v4/account/permissions"
+
+def _unique_strings(items):
+    return (isinstance(items, list) and all(isinstance(item, str) and item for item in items)
+            and len(set(items)) == len(items))
+
+
+def _verify_console_capabilities(opener, endpoint, access, secret):
+    path = "/rustfs/admin/v5/apiCapabilities"
+    _, content_type, body = signed_request(opener, endpoint, "GET", path, access, secret, expected_statuses=(200,))
+    offer = _parse_json_response("GET", path, content_type, body)
+    c.require(isinstance(offer, dict), f"GET {path} did not return a JSON object")
+    methods = offer.get("methods")
+    views = offer.get("supportedViews", [])
+    c.require(
+        offer.get("name") == "apiCapabilities" and offer.get("apiVersion") == "v5"
+        and _unique_strings(methods) and _unique_strings(offer.get("features", []))
+        and isinstance(views, list)
+        and all(isinstance(view, dict) and _unique_strings(view.get("views")) for view in views)
+        and _unique_strings([view.get("method") for view in views]),
+        f"GET {path} returned invalid capabilities",
+    )
+    for method in ("GetCluster", "CheckAccountPermissions"):
+        c.require(method in methods, f"GET {path} did not advertise {method}")
+
+
+def verify_management_api_contract(opener, management_endpoint, access, secret, bucket=CONSOLE_PERMISSIONS_DEFAULT_BUCKET):
+    """Exercise the Console's signed Admin V5 discovery, identity and permission checks."""
+    _verify_console_capabilities(opener, management_endpoint, access, secret)
+    info_path = "/rustfs/admin/v5/cluster"
+    info_status, info_ct, info_body = signed_request(
+        opener, management_endpoint, "GET", info_path, access, secret, expected_statuses=(200,),
+    )
+    info = _parse_json_response("GET", info_path, info_ct, info_body)
+    c.require(isinstance(info, dict) and bool(info), f"GET {info_path} did not return a non-empty JSON object")
+    c.require(
+        info.get("name") == "cluster"
+        and isinstance(info.get("deploymentId"), str)
+        and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", info["deploymentId"], re.IGNORECASE)
+        and isinstance(info.get("version"), str) and info.get("state") in ("ONLINE", "DEGRADED", "UNKNOWN")
+        and isinstance(info.get("etag"), str) and re.fullmatch(r'"[^"]+"', info["etag"])
+        and isinstance(info.get("nodes"), list)
+        and all(isinstance(node, dict) and isinstance(node.get("name"), str)
+                and re.fullmatch(r"nodes/[^/]+", node["name"]) for node in info["nodes"]),
+        f"GET {info_path} returned invalid cluster identity",
+    )
+
+    permissions_path = "/rustfs/admin/v5/account:checkPermissions"
     expected_checks = console_permissions_checks(bucket)
     permissions_request = json.dumps(
         {"checks": expected_checks},
@@ -326,7 +367,7 @@ def verify_console_api_contract(opener, console_endpoint, access, secret, bucket
     ).encode("utf-8")
     perm_status, perm_ct, perm_body = signed_request(
         opener,
-        console_endpoint,
+        management_endpoint,
         "POST",
         permissions_path,
         access,
@@ -344,18 +385,62 @@ def verify_console_api_contract(opener, console_endpoint, access, secret, bucket
     by_id = {
         item.get("id"): item.get("decision")
         for item in results
-        if isinstance(item, dict) and isinstance(item.get("id"), str)
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and "potential" not in item
     }
     c.require(
         len(by_id) == len(expected_checks)
-        and all(by_id.get(item["id"]) == "allowed" for item in expected_checks),
+        and all(by_id.get(item["id"]) == "ALLOWED" for item in expected_checks),
         f"POST {permissions_path} returned unexpected permission decision payload",
     )
     return (
-        f"GET {version_path} HTTP {version_status} application/json, "
         f"GET {info_path} HTTP {info_status} application/json, "
         f"POST {permissions_path} HTTP {perm_status} application/json ({CONSOLE_PERMISSIONS_CHECK_ID}=allowed)"
     )
+
+
+def verify_console_api_contract(opener, management_endpoint, access, secret, bucket=CONSOLE_PERMISSIONS_DEFAULT_BUCKET):
+    version = verify_console_version(opener, management_endpoint, access, secret)
+    management = verify_management_api_contract(opener, management_endpoint, access, secret, bucket)
+    return f"{version}, {management}"
+
+
+@contextmanager
+def native_server(binary, data, api, management, access, secret, opener, stream, *, console_enabled):
+    env = dict(os.environ, NO_PROXY="127.0.0.1,localhost,::1", no_proxy="127.0.0.1,localhost,::1",
+               RUSTFS_CONSOLE_ENABLE=str(console_enabled).lower(), RUSTFS_ADMIN_LEGACY_ON_S3="false")
+    console_args = ["--console-enable"] if console_enabled else []
+    process = subprocess.Popen([
+        str(binary), "server", *console_args, "--address", f"127.0.0.1:{api}", "--console-address", f"127.0.0.1:{management}",
+        "--access-key", access, "--secret-key", secret, str(data),
+    ], stdout=stream, stderr=subprocess.STDOUT, env=env)
+    try:
+        deadline = time.monotonic() + 60
+        management_path = "/rustfs/console/" if console_enabled else "/health/ready"
+        while time.monotonic() < deadline:
+            c.require(process.poll() is None, "candidate exited before becoming ready")
+            try:
+                with opener.open(f"http://127.0.0.1:{api}/health/ready", timeout=2) as response:
+                    c.require(response.status == 200, "S3 listener is not ready")
+                with opener.open(f"http://127.0.0.1:{management}{management_path}", timeout=2) as response:
+                    if console_enabled:
+                        c.require(response.status == 200 and "text/html" in response.headers.get("Content-Type", ""),
+                                  "Console did not return HTML")
+                    else:
+                        c.require(response.status == 200, "management listener is not ready")
+                break
+            except OSError:
+                time.sleep(0.5)
+        else:
+            raise ValueError("candidate did not become ready within 60 seconds")
+        yield
+        c.require(process.poll() is None, "candidate exited during startup verification")
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=15)
 
 
 def native(inputs, archive, target, output):
@@ -375,54 +460,36 @@ def native(inputs, archive, target, output):
         envelope(inputs, record, "identity", "artifact-identity", [log], started, output)
         data = Path(temp) / "data"
         data.mkdir()
-        api, console = port(), port()
-        while console == api:
-            console = port()
+        api, management = port(), port()
+        while management == api:
+            management = port()
         log = output / f"startup-{target}.log"
         access, secret = "release-" + os.urandom(8).hex(), os.urandom(24).hex()
-        env = dict(os.environ, NO_PROXY="127.0.0.1,localhost,::1", no_proxy="127.0.0.1,localhost,::1")
         opener = no_proxy_opener()
+        endpoint = f"http://127.0.0.1:{api}"
+        management_endpoint = f"http://127.0.0.1:{management}"
+        bucket = "/release-" + os.urandom(8).hex()
         with log.open("w", encoding="utf-8") as stream:
-            process = subprocess.Popen([str(binary), "server", "--address", f"127.0.0.1:{api}", "--console-enable",
-                                        "--console-address", f"127.0.0.1:{console}", "--access-key", access,
-                                        "--secret-key", secret, str(data)],
-                                       stdout=stream, stderr=subprocess.STDOUT, env=env)
-            try:
-                deadline = time.monotonic() + 60
-                while time.monotonic() < deadline:
-                    c.require(process.poll() is None, "candidate exited before becoming ready")
-                    try:
-                        with opener.open(f"http://127.0.0.1:{api}/health/ready", timeout=2) as response:
-                            c.require(response.status == 200, "S3 listener is not ready")
-                        with opener.open(f"http://127.0.0.1:{console}/rustfs/console/", timeout=2) as response:
-                            c.require(response.status == 200 and "text/html" in response.headers.get("Content-Type", ""), "Console did not return HTML")
-                        break
-                    except OSError:
-                        time.sleep(0.5)
-                else:
-                    raise ValueError("candidate did not become ready within 60 seconds")
-                bucket = "/release-" + os.urandom(8).hex()
-                endpoint = f"http://127.0.0.1:{api}"
+            with native_server(binary, data, api, management, access, secret, opener, stream, console_enabled=True):
                 content = os.urandom(1024)
                 s3_request(opener, endpoint, "PUT", bucket, access, secret)
-                console_api = verify_console_api_contract(
-                    opener, f"http://127.0.0.1:{console}", access, secret, bucket=bucket.lstrip("/"),
-                )
+                console_api = verify_console_api_contract(opener, management_endpoint, access, secret, bucket=bucket.lstrip("/"))
                 s3_request(opener, endpoint, "PUT", bucket + "/roundtrip", access, secret, content)
                 c.require(s3_request(opener, endpoint, "GET", bucket + "/roundtrip", access, secret) == content, "S3 round-trip bytes differ")
                 s3_request(opener, endpoint, "DELETE", bucket + "/roundtrip", access, secret)
                 s3_request(opener, endpoint, "DELETE", bucket, access, secret)
-                c.require(process.poll() is None, "candidate exited during startup verification")
-            finally:
-                process.terminate()
+            with native_server(binary, data, api, management, access, secret, opener, stream, console_enabled=False):
                 try:
-                    process.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=15)
+                    with opener.open(management_endpoint + "/rustfs/console/", timeout=10) as response:
+                        raise ValueError(f"disabled Console page responded with HTTP {response.status}")
+                except urllib.error.HTTPError as error:
+                    with error:
+                        c.require(error.code == 404, f"disabled Console page returned HTTP {error.code}, expected 404")
+                headless_api = verify_management_api_contract(opener, management_endpoint, access, secret)
         c.require(c.file_digest(binary) == record["binary_sha256"], "server bytes changed during native verification")
         with log.open("a", encoding="utf-8") as stream:
             stream.write(f"\nConsole: HTTP 200 text/html; Console API: {console_api}; S3: ready, bucket/object CRUD and byte-identical round trip\n")
+            stream.write(f"Management API with Console disabled: {headless_api}\n")
         envelope(inputs, record, "identity", "startup", [log], started, output)
 
 

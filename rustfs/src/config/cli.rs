@@ -117,6 +117,10 @@ pub struct HealthProbeOpts {
     )]
     pub address: String,
 
+    /// Verify HTTPS against this DNS name while connecting to the local loopback address
+    #[arg(long, conflicts_with = "insecure")]
+    pub server_name: Option<String>,
+
     /// TLS certificate directory (loads ca.crt, rustfs_cert.pem, and client_cert.pem/client_key.pem)
     #[arg(long = "tls-path", env = "RUSTFS_TLS_PATH")]
     pub tls_path: Option<String>,
@@ -473,7 +477,7 @@ pub struct ConnectPerformanceOpts {
 
 #[derive(Subcommand, Clone)]
 pub enum ConnectPerformanceCommands {
-    /// Measure bounded client-to-deployment transfer performance
+    /// Measure the management endpoint with a bounded transfer. S3 object bandwidth is not measured.
     Client(Box<ConnectClientPerformanceOpts>),
     /// Measure bounded S3 object throughput in a dedicated temporary namespace
     Object(Box<ConnectObjectPerformanceOpts>),
@@ -528,10 +532,16 @@ pub struct ConnectSiteReplicationPerformanceOpts {
     /// Directory containing an enrolled Connect device identity
     #[arg(long = "state-dir")]
     pub state_dir: PathBuf,
-    /// Source RustFS deployment endpoint
+    /// Source RustFS S3 endpoint
     #[arg(long = "source-endpoint", value_parser = NonEmptyStringValueParser::new())]
     pub source_endpoint: String,
-    /// Destination RustFS deployment endpoint
+    /// Source management endpoint for Admin V5 topology checks
+    #[arg(long = "source-admin-endpoint", value_parser = NonEmptyStringValueParser::new())]
+    pub source_admin_endpoint: String,
+    /// Optional PEM root certificate for the source management endpoint
+    #[arg(long = "source-admin-ca-file", requires = "source_admin_endpoint")]
+    pub source_admin_ca_file: Option<PathBuf>,
+    /// Destination RustFS S3 endpoint
     #[arg(long = "destination-endpoint", value_parser = NonEmptyStringValueParser::new())]
     pub destination_endpoint: String,
     /// Optional PEM root certificate for the source endpoint
@@ -642,11 +652,11 @@ pub struct ConnectClientPerformanceOpts {
     #[arg(long = "offline-key-id", value_parser = NonEmptyStringValueParser::new())]
     pub offline_key_id: Option<String>,
 
-    /// RustFS deployment endpoint
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub endpoint: String,
+    /// Management endpoint for the Admin V5 bandwidth probe
+    #[arg(long = "admin-endpoint", value_parser = NonEmptyStringValueParser::new())]
+    pub admin_endpoint: String,
 
-    /// Optional PEM root certificate for the deployment endpoint
+    /// Optional PEM root certificate for the selected management endpoint
     #[arg(long = "ca-file")]
     pub ca_file: Option<PathBuf>,
 
@@ -1595,10 +1605,20 @@ pub struct ServerOpts {
     )]
     pub console_enable: bool,
 
-    /// Console server bind address
+    /// Set false to isolate management or true to temporarily retain legacy Admin on S3.
+    /// Omit to keep existing listener behavior during the client migration.
+    #[arg(long, env = rustfs_config::ENV_RUSTFS_ADMIN_LEGACY_ON_S3, action = clap::ArgAction::Set)]
+    pub admin_legacy_on_s3: Option<bool>,
+
+    /// Disable individual Admin v5 operations (comma-separated IDs, e.g. GetBucketQuota,GetKvOverview).
+    #[arg(long, env = rustfs_config::ENV_RUSTFS_ADMIN_V5_DISABLED_METHODS, value_delimiter = ',')]
+    pub admin_v5_disabled_methods: Vec<String>,
+
+    /// Console and management bind address. Explicit migration defaults to loopback.
     #[arg(
         long,
         default_value_t = rustfs_config::DEFAULT_CONSOLE_ADDRESS.to_string(),
+        default_value_if("admin_legacy_on_s3", clap::builder::ArgPredicate::IsPresent, "127.0.0.1:9001"),
         env = "RUSTFS_CONSOLE_ADDRESS"
     )]
     pub console_address: String,
@@ -1738,6 +1758,8 @@ pub fn default_server_opts() -> ServerOpts {
         secret_key: None,
         secret_key_file: None,
         console_enable: DEFAULT_CONSOLE_ENABLE,
+        admin_legacy_on_s3: None,
+        admin_v5_disabled_methods: Vec::new(),
         console_address: DEFAULT_CONSOLE_ADDRESS.to_string(),
         obs_endpoint: DEFAULT_OBS_ENDPOINT.to_string(),
         tls_path: None,
@@ -2214,5 +2236,22 @@ mod tests {
         assert!(opts.ready);
         assert!(opts.insecure);
         assert_eq!(opts.timeout, 2);
+    }
+
+    #[test]
+    fn health_subcommand_parses_server_name_and_rejects_insecure() {
+        let args = ["rustfs", "health", "--server-name", "tenant-hl.default.svc.cluster.local"];
+        let cli = Cli::try_parse_from(args).expect("health probe must accept a TLS server name");
+        let Some(Commands::Health(opts)) = cli.command else {
+            panic!("expected Commands::Health");
+        };
+        assert_eq!(opts.server_name.as_deref(), Some(args[3]));
+
+        let mut insecure_args = args.to_vec();
+        insecure_args.push("--insecure");
+        let err = Cli::try_parse_from(insecure_args)
+            .err()
+            .expect("conflicting TLS options must fail");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 }

@@ -97,7 +97,10 @@ fn trace_assume_role_claims(claims: &std::collections::HashMap<String, Value>) {
 }
 
 /// Build the site-replication IAM item that mirrors an AssumeRole temporary credential to peers.
-fn assume_role_site_replication_item(cred: &rustfs_credentials::Credentials, updated_at: OffsetDateTime) -> SRIAMItem {
+fn assume_role_site_replication_item(
+    cred: &rustfs_credentials::Credentials,
+    publication: rustfs_iam::sys::StsPublication,
+) -> SRIAMItem {
     SRIAMItem {
         r#type: SR_IAM_ITEM_STS_ACC.to_string(),
         sts_credential: Some(SRSTSCredential {
@@ -105,10 +108,11 @@ fn assume_role_site_replication_item(cred: &rustfs_credentials::Credentials, upd
             secret_key: cred.secret_key.clone(),
             session_token: cred.session_token.clone(),
             parent_user: cred.parent_user.clone(),
+            parent_updated_at: publication.parent_updated_at,
             api_version: Some(SITE_REPL_API_VERSION.to_string()),
             ..Default::default()
         }),
-        updated_at: Some(updated_at),
+        updated_at: Some(publication.updated_at),
         api_version: Some(SITE_REPL_API_VERSION.to_string()),
         ..Default::default()
     }
@@ -379,14 +383,14 @@ fn handle_assume_role<'a>(
             "AssumeRole generated temporary credentials"
         );
 
-        let updated_at = iam_store
-            .set_temp_user_from_parent(&new_cred, &cred)
+        let publication = iam_store
+            .publish_parent_session(&new_cred, &cred)
             .await
             .map_err(sts_session_publication_error)?;
 
         let root_access_key = current_action_credentials().map(|cred| cred.access_key);
         if root_access_key.as_deref() != Some(new_cred.parent_user.as_str())
-            && let Err(err) = site_replication_iam_change_hook(assume_role_site_replication_item(&new_cred, updated_at)).await
+            && let Err(err) = site_replication_iam_change_hook(assume_role_site_replication_item(&new_cred, publication)).await
         {
             warn!("site replication STS hook failed, err: {err}");
         }
@@ -774,13 +778,23 @@ mod tests {
             ..Default::default()
         };
 
-        let item = assume_role_site_replication_item(&cred, OffsetDateTime::UNIX_EPOCH);
+        let parent_stamp = time::macros::datetime!(2025-01-02 03:04:05.123456789 UTC);
+        let item = assume_role_site_replication_item(
+            &cred,
+            rustfs_iam::sys::StsPublication {
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+                parent_updated_at: Some(parent_stamp),
+            },
+        );
+        let wire = serde_json::to_vec(&item).expect("serialize parent stamp");
+        let item: SRIAMItem = serde_json::from_slice(&wire).expect("decode parent stamp");
 
         // MinIO madmin-go `SRIAMItemSTSAcc`: any other value is rejected by MinIO peers.
         assert_eq!(item.r#type, "sts-account");
         assert_eq!(item.updated_at, Some(OffsetDateTime::UNIX_EPOCH));
         assert_eq!(item.api_version.as_deref(), Some(SITE_REPL_API_VERSION));
         let sts = item.sts_credential.expect("replication item should carry the STS credential");
+        assert_eq!(sts.parent_updated_at, Some(parent_stamp));
         assert_eq!(sts.access_key, cred.access_key);
         assert_eq!(sts.secret_key, cred.secret_key);
         assert_eq!(sts.session_token, cred.session_token);

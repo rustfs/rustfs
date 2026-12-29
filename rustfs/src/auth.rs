@@ -458,6 +458,58 @@ pub fn get_session_token<'a>(uri: &'a Uri, hds: &'a HeaderMap) -> Option<&'a str
     token
 }
 
+/// Extract and strictly validate an AWS S3 Express One Zone session token from
+/// `x-amz-s3session-token` header or `X-Amz-S3session-Token` presigned query parameter
+/// (strictly isolated from STS `x-amz-security-token`).
+///
+/// Rejects duplicate headers, duplicate query parameters, empty or non-UTF-8 values,
+/// and simultaneous header + query tokens per `API_CONTRACT.md`.
+pub fn extract_s3_express_session_token(uri: &Uri, hds: &HeaderMap) -> Result<Option<String>, &'static str> {
+    const AMZ_S3SESSION_TOKEN: http::HeaderName = http::HeaderName::from_static("x-amz-s3session-token");
+
+    let mut header_token: Option<String> = None;
+    let mut header_count = 0usize;
+    for val in hds.get_all(&AMZ_S3SESSION_TOKEN) {
+        header_count += 1;
+        if header_count > 1 {
+            return Err("Duplicate x-amz-s3session-token header is not allowed");
+        }
+        let s = val.to_str().map_err(|_| "Non-UTF-8 x-amz-s3session-token header")?;
+        if s.is_empty() {
+            return Err("Empty x-amz-s3session-token header is not allowed");
+        }
+        header_token = Some(s.to_owned());
+    }
+
+    let mut query_token: Option<String> = None;
+    let mut query_count = 0usize;
+    if let Some(q) = uri.query().filter(|q| !q.is_empty()) {
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            if k.eq_ignore_ascii_case("x-amz-s3session-token") {
+                query_count += 1;
+                if query_count > 1 {
+                    return Err("Duplicate X-Amz-S3session-Token query parameter is not allowed");
+                }
+                if v.is_empty() {
+                    return Err("Empty X-Amz-S3session-Token query parameter is not allowed");
+                }
+                query_token = Some(v.into_owned());
+            }
+        }
+    }
+
+    match (header_token, query_token) {
+        (Some(_), Some(_)) => Err("Conflicting x-amz-s3session-token in both header and query string"),
+        (Some(t), None) | (None, Some(t)) => Ok(Some(t)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Convenience wrapper returning `Some(token)` only when a valid unambiguous S3 Express token is present.
+pub fn get_s3_express_session_token(uri: &Uri, hds: &HeaderMap) -> Option<String> {
+    extract_s3_express_session_token(uri, hds).ok().flatten()
+}
+
 pub(crate) fn extract_string_list_claim(claims: &HashMap<String, Value>, claim_name: &str) -> Vec<String> {
     match get_claim_case_insensitive(claims, claim_name) {
         ClaimLookup::Found(Value::Array(values)) => values.iter().filter_map(|v| v.as_str().map(ToOwned::to_owned)).collect(),
@@ -528,16 +580,21 @@ pub fn get_condition_values_with_client_info(
     condition_values(header, &principal, version_id, region, remote_addr, None, client_info)
 }
 
-/// Derive admin policy conditions using the root of the serving instance.
+/// Derive admin policy conditions using the serving instance's root and IAM.
 pub(crate) fn get_scoped_admin_condition_values(
     header: &HeaderMap,
     cred: &Credentials,
     remote_addr: Option<SocketAddr>,
     client_info: Option<&ClientInfo>,
     root_access_key: &str,
+    groups_for: impl FnOnce(&str) -> Vec<String>,
 ) -> HashMap<String, Vec<String>> {
-    let principal = AuthzPrincipal::new(cred, root_access_key);
-    condition_values(header, &principal, None, None, remote_addr, None, client_info)
+    let principal = AuthzPrincipal::new(cred, root_access_key).with_live_groups(groups_for);
+    let mut conditions = condition_values(header, &principal, None, None, remote_addr, None, client_info);
+    // Admin inventory checks have no S3 listing query, even when the caller
+    // includes headers named like list parameters.
+    facts::clear_list_query_conditions(&mut conditions);
+    conditions
 }
 
 /// Get condition values for policy evaluation with optional query-string values.
@@ -1643,6 +1700,11 @@ mod tests {
                 "x-amz-server-side-encryption-context",
                 "eyJhIjoiYiJ9",
             ),
+            (
+                "X-Amz-Server-Side-Encryption-Bucket-Key-Enabled",
+                "x-amz-server-side-encryption-bucket-key-enabled",
+                "true",
+            ),
         ];
         let excluded_pairs = [
             ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
@@ -2711,6 +2773,25 @@ mod tests {
         let conditions = get_condition_values(&headers, &cred, None, None, None);
 
         assert_eq!(conditions.get("roles"), None);
+    }
+
+    #[test]
+    fn scoped_admin_conditions_use_parent_groups_from_the_serving_instance_only() {
+        let mut headers = HeaderMap::new();
+        for key in ["prefix", "delimiter", "max-keys", "groups"] {
+            headers.insert(key, "from-header".parse().unwrap());
+        }
+        let cred = create_temp_credentials();
+        let first = get_scoped_admin_condition_values(&headers, &cred, None, None, "root", |user| {
+            assert_eq!(user, "parent-user");
+            vec!["test-group".into(), "ops".into()]
+        });
+        assert_eq!(first["groups"], ["test-group", "ops"]);
+        let second = get_scoped_admin_condition_values(&headers, &cred, None, None, "other-root", |_| Vec::new());
+        assert_eq!(second["groups"], ["test-group"]);
+        for key in ["prefix", "delimiter", "max-keys"] {
+            assert!(!second.contains_key(key));
+        }
     }
 
     #[test]

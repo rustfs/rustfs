@@ -4,7 +4,8 @@
 Requires host Python 3.9+, Docker, and curl with --aws-sigv4. Supply a native
 Linux binary compiled with e2e-test-hooks and a Linux image containing Python 3
 and that binary's runtime libraries. All S3 requests target localhost with
-synthetic credentials. Container processes run as UID 10001. The harness labels
+synthetic credentials. Candidate admin requests use a separate localhost port.
+Container processes run as UID 10001. The harness labels
 its resources, refuses existing volumes, preserves JSON reports/server logs,
 and removes only containers, networks, and volumes it created.
 
@@ -25,6 +26,7 @@ ROOT = None
 PREFIX = None
 IMAGE = None
 PORT = 19010
+ADMIN_PORT = 19110
 CANDIDATE = None
 BASELINE = None
 ACCESS = 'recovery-test'
@@ -47,8 +49,10 @@ class S3:
     def __init__(self, port):
         self.url = f'http://127.0.0.1:{port}'
 
-    def request(self, method, path='', body=None, headers=None, expected=None, timeout=60):
-        call = ['curl', '--noproxy', '*', '--silent', '--show-error', '--max-time', str(timeout), '--aws-sigv4', 'aws:amz:us-east-1:s3', '--user', ACCESS + ':' + SECRET, '--request', method]
+    def request(self, method, path='', body=None, headers=None, expected=None, timeout=60, *, signed=True):
+        call = ['curl', '--noproxy', '*', '--silent', '--show-error', '--max-time', str(timeout), '--request', method]
+        if signed:
+            call += ['--aws-sigv4', 'aws:amz:us-east-1:s3', '--user', ACCESS + ':' + SECRET]
         for (key, value) in (headers or {}).items():
             call += ['--header', key + ': ' + value]
         if body is not None:
@@ -140,27 +144,54 @@ class S3:
         assert ET.fromstring(response).tag.rsplit('}', 1)[-1] == 'CompleteMultipartUploadResult', response
         return upload
 
+def valid_port_ranges(s3_port, admin_port, nodes):
+    for port in (s3_port, admin_port):
+        if not 1024 <= port <= 65536 - nodes:
+            return False
+    return abs(s3_port - admin_port) >= nodes
+
+
 class Cluster:
 
-    def __init__(self, case, nodes=1, drives=4, extra_env=None, binary_by_node=None):
+    def __init__(self, case, nodes=1, drives=4, extra_env=None, binary_by_node=None,
+                 legacy_admin_binaries=('baseline',)):
         self.case = case
         self.nodes = nodes
         self.drives = drives
         self.port = PORT
+        self.admin_port = ADMIN_PORT
         self.binary = 'candidate'
-        self.binary_by_node = binary_by_node or {}
+        self.binary_by_node = dict(binary_by_node or {})
+        self.legacy_admin_binaries = legacy_admin_binaries
         self.names = [f'{PREFIX}-{case}-n{i}' for i in range(1, nodes + 1)]
         self.network = f'{PREFIX}-{case}-net'
         self.env = extra_env or {}
         self.created_names = []
         self.created_network = False
         self.clients = [S3(self.port + i) for i in range(nodes)]
+        self.admin_clients = [S3(self.admin_port + i) for i in range(nodes)]
         self.volumes = []
-        self.run_args = {}
+        self.container_args = {}
         self.barriers = [ROOT / 'barriers' / case / f'n{i}' for i in range(1, nodes + 1)]
         for directory in self.barriers:
             directory.mkdir(parents=True, exist_ok=True)
             directory.chmod(511)
+
+    def has_dedicated_admin(self, binary):
+        return binary not in self.legacy_admin_binaries
+
+    def admin_client(self, index=0):
+        if self.has_dedicated_admin(self.binary_by_node.get(index, self.binary)):
+            return self.admin_clients[index]
+        return self.clients[index]
+
+    def node_run_args(self, index, binary):
+        args = self.container_args[index].copy()
+        if self.has_dedicated_admin(binary):
+            args += ['-p', f'127.0.0.1:{self.admin_port + index}:9001',
+                     '-e', 'RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001',
+                     '-e', 'RUSTFS_ADMIN_LEGACY_ON_S3=false']
+        return [*args, IMAGE, '/binaries/' + binary]
 
     def create(self):
         docker('network', 'create', '--label', 'rustfs.delete-recovery-test=' + PREFIX, self.network)
@@ -194,8 +225,9 @@ class Cluster:
             for (key, value) in values.items():
                 if value is not None:
                     args += ['-e', key + '=' + value]
-            self.run_args[idx] = [*args, IMAGE, '/binaries/' + self.binary_by_node.get(idx, self.binary)]
-            launch = docker(*self.run_args[idx], check=False)
+            self.container_args[idx] = args
+            binary = self.binary_by_node.get(idx, self.binary)
+            launch = docker(*self.node_run_args(idx, binary), check=False)
             if launch.returncode:
                 label = docker('inspect', '--format', '{{index .Config.Labels "rustfs.delete-recovery-test"}}', name, check=False)
                 if label.returncode == 0 and label.stdout.decode().strip() == PREFIX:
@@ -211,8 +243,14 @@ class Cluster:
             for idx in list(pending):
                 try:
                     (code, _) = self.clients[idx].request('GET', '', timeout=2)
-                    if code in (200, 403):
-                        pending.remove(idx)
+                    if code not in (200, 403):
+                        continue
+                    admin = self.admin_client(idx)
+                    if admin is not self.clients[idx]:
+                        (code, _) = admin.request('GET', 'health/ready', timeout=2, signed=False)
+                        if code != 200:
+                            continue
+                    pending.remove(idx)
                 except Exception:
                     pass
             if pending:
@@ -243,10 +281,8 @@ class Cluster:
     def replace_node(self, index, binary):
         docker('kill', '--signal', 'KILL', self.names[index], check=False)
         docker('rm', self.names[index])
-        args = self.run_args[index].copy()
-        args[-1] = '/binaries/' + binary
-        docker(*args)
-        self.run_args[index] = args
+        docker(*self.node_run_args(index, binary))
+        self.binary_by_node[index] = binary
         self.ready(indices=[index])
 
     def logs(self):
@@ -933,6 +969,7 @@ def admin_legacy_dry_run(direct=False):
     try:
         cluster.create()
         client = cluster.clients[0]
+        admin = cluster.admin_client()
         bucket = 'admin-legacy'
         client.put_bucket(bucket)
         for (key, payload) in [('inline', b'i' * 4096), ('external', b'e' * (2 * 1024 * 1024))]:
@@ -943,9 +980,9 @@ def admin_legacy_dry_run(direct=False):
         before = {key: residue_inventory(cluster, bucket, key) for key in ('inline', 'external')}
         cluster.restart()
         time.sleep(2)
-        dry = admin_heal(client, bucket, dry_run=True, remove=True)
+        dry = admin_heal(admin, bucket, dry_run=True, remove=True)
         assert {key: residue_inventory(cluster, bucket, key) for key in before} == before, 'dry run must never mutate ambiguous residue'
-        actual = [admin_heal(client, bucket, dry_run=False, remove=True, key=key) for key in before] if direct else admin_heal(client, bucket, dry_run=False, remove=True)
+        actual = [admin_heal(admin, bucket, dry_run=False, remove=True, key=key) for key in before] if direct else admin_heal(admin, bucket, dry_run=False, remove=True)
         for key in before:
             wait_inventory(cluster, bucket, key, lambda inventory: all((not drive['exists'] for node in inventory for drive in node)))
         client.delete_bucket(bucket)
@@ -953,7 +990,7 @@ def admin_legacy_dry_run(direct=False):
     finally:
         cluster.remove()
 
-def verify_delete_residue_api(client, bucket, keys):
+def verify_delete_residue_api(client, admin, bucket, keys):
     root = 'rustfs/admin/v4/heal/delete-residue'
     cursor = None
     seen = set()
@@ -961,7 +998,7 @@ def verify_delete_residue_api(client, bucket, keys):
         query = {'bucket': bucket, 'limit': 1}
         if cursor:
             query['cursor'] = cursor
-        _, body = client.request('GET', root + '?' + urlencode(query), expected=200)
+        _, body = admin.request('GET', root + '?' + urlencode(query), expected=200)
         page = json.loads(body)
         assert page['sourceStatus'] == 'scanned' and page['incompleteSources'] == 0, page
         seen.update((entry['object'], page['source']['drive']) for entry in page['candidates'])
@@ -974,7 +1011,7 @@ def verify_delete_residue_api(client, bucket, keys):
     assert seen == {(key, drive) for key in keys for drive in range(4)}, seen
 
     def inspect_key(target):
-        _, body = client.request('GET', root + '/inspect?' + urlencode(target), expected=200)
+        _, body = admin.request('GET', root + '/inspect?' + urlencode(target), expected=200)
         return json.loads(body)
 
     for key in keys:
@@ -987,13 +1024,13 @@ def verify_delete_residue_api(client, bucket, keys):
         headers = {'Content-Type': 'application/json'}
         if key == keys[0]:
             client.put(bucket, key, b'new current object')
-            client.request('POST', root + '/discard', action, headers, expected=412)
+            admin.request('POST', root + '/discard', action, headers, expected=412)
             assert client.get(bucket, key) == b'new current object'
             assert 'fingerprint' not in inspect_key(target)
         else:
-            _, body = client.request('POST', root + '/discard', action, headers, expected=200)
+            _, body = admin.request('POST', root + '/discard', action, headers, expected=200)
             assert json.loads(body)['reclaimed'] == 1
-            client.request('POST', root + '/discard', action, headers, expected=412)
+            admin.request('POST', root + '/discard', action, headers, expected=412)
             after = inspect_key(target)
             assert after['complete'] and not after['transactions'] and 'fingerprint' not in after, after
 
@@ -1012,7 +1049,7 @@ def admin_residue():
         for key in keys:
             seed_legacy(cluster, bucket, key, 'backup-only')
         cluster.restart()
-        verify_delete_residue_api(client, bucket, keys)
+        verify_delete_residue_api(client, cluster.admin_client(), bucket, keys)
         return {'case': 'admin-residue-inventory-preview-guarded-discard', 'status': 'passed'}
     finally:
         cluster.remove()
@@ -1022,6 +1059,7 @@ def admin_prefix_scoped():
     try:
         cluster.create()
         client = cluster.clients[0]
+        admin = cluster.admin_client()
         bucket, prefix = 'admin-prefix', 'selected/'
         selected = {'selected/inline': b'i' * 4096, 'selected/external': b'e' * (2 * 1024 * 1024)}
         outside = {'selected-neighbor/hidden': b'n' * 4096, 'outside/hidden': b'o' * 4096}
@@ -1035,10 +1073,10 @@ def admin_prefix_scoped():
             seed_legacy(cluster, bucket, key, 'reserved' if key == 'selected/external' else 'backup-only')
         before = {key: residue_inventory(cluster, bucket, key) for key in {**selected, **outside}}
         cluster.restart()
-        dry = admin_heal(client, bucket, dry_run=True, remove=True, key=prefix, recursive=True)
+        dry = admin_heal(admin, bucket, dry_run=True, remove=True, key=prefix, recursive=True)
         assert any('delete recovery (dry run)' in item.get('detail', '') and 'discovered=2' in item.get('detail', '') for item in dry.get('items', [])), 'prefix dry run must inspect the two matching hidden transactions'
         assert {key: residue_inventory(cluster, bucket, key) for key in before} == before, 'prefix dry run must preserve every hidden transaction'
-        actual = admin_heal(client, bucket, remove=True, key=prefix, recursive=True)
+        actual = admin_heal(admin, bucket, remove=True, key=prefix, recursive=True)
         after = {key: residue_inventory(cluster, bucket, key) for key in before}
         (ROOT / 'prefix-inventory.json').write_text(json.dumps({'before': before, 'after': after}, indent=2))
         for key in selected:
@@ -1309,12 +1347,15 @@ def admin_smoke():
     try:
         cluster.create()
         client = cluster.clients[0]
+        admin = cluster.admin_client()
         bucket, key = 'admin-smoke', 'payload'
         payload = b'healthy-admin-object' * 1000
         client.put_bucket(bucket)
         client.put(bucket, key, payload)
-        bucket_report = admin_heal(client, bucket, dry_run=True)
-        object_report = admin_heal(client, bucket, key=key)
+        client.request('GET', 'rustfs/admin/v3/storageinfo', expected=404)
+        assert 'location' not in client.last_headers
+        bucket_report = admin_heal(admin, bucket, dry_run=True)
+        object_report = admin_heal(admin, bucket, key=key)
         assert client.get(bucket, key) == payload
         client.delete(bucket, key)
         client.delete_bucket(bucket)
@@ -1558,7 +1599,7 @@ def unknown_predecessor_fresh_delete():
         cluster.remove()
 
 def main():
-    global ROOT, PREFIX, IMAGE, PORT, CANDIDATE, BASELINE
+    global ROOT, PREFIX, IMAGE, PORT, ADMIN_PORT, CANDIDATE, BASELINE
     import argparse, re, sys
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--binary', required=True, type=Path, help='Linux candidate; deterministic barrier cases require e2e-test-hooks')
@@ -1566,13 +1607,14 @@ def main():
     parser.add_argument('--image', required=True, help='Local Linux image with Python 3 and the binary runtime libraries')
     parser.add_argument('--artifact-dir', required=True, type=Path, help='New directory for logs and stage handshakes')
     parser.add_argument('--namespace', default='rustfs-delete-' + uuid.uuid4().hex[:12])
-    parser.add_argument('--port', type=int, default=19010, help='First of four sequential localhost ports')
+    parser.add_argument('--port', type=int, default=19010, help='First of four sequential S3 localhost ports')
+    parser.add_argument('--admin-port', type=int, default=19110, help='First of four sequential admin localhost ports')
     parser.add_argument('cases', nargs='*', default=['smoke'])
     options = parser.parse_args()
     if not re.fullmatch('[a-z][a-z0-9-]{0,45}', options.namespace):
         parser.error('namespace must be a short lowercase Docker name')
-    if not 1024 <= options.port <= 65532:
-        parser.error('port must leave room for four localhost ports')
+    if not valid_port_ranges(options.port, options.admin_port, nodes=4):
+        parser.error('S3 and admin ports must leave room for four nonoverlapping localhost ports each')
     CANDIDATE = options.binary.resolve(strict=True)
     if not CANDIDATE.is_file():
         parser.error('binary must be a regular file')
@@ -1584,6 +1626,7 @@ def main():
     PREFIX = options.namespace
     IMAGE = options.image
     PORT = options.port
+    ADMIN_PORT = options.admin_port
     for resource in ('container', 'volume', 'network'):
         existing = docker(resource, 'ls', '-q', '--filter', 'label=rustfs.delete-recovery-test=' + PREFIX).stdout.strip()
         if existing:

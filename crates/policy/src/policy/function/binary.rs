@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use super::Quantifier;
+use super::bool_null::key_is_present;
 use super::func::InnerFunc;
 
 pub type BinaryFunc = InnerFunc<BinaryFuncValue>;
@@ -159,15 +160,23 @@ impl BinaryFunc {
     /// condition to evaluate to false (fail-closed).
     #[cfg(test)]
     pub fn evaluate(&self, values: &HashMap<String, Vec<String>>) -> bool {
-        self.evaluate_with_quantifier(Quantifier::None, values)
+        self.evaluate_with_quantifier(Quantifier::None, false, values)
     }
 
     /// Quantified evaluation: `ForAllValues` requires every request value to
     /// match and is vacuously satisfied when the key is missing or empty;
     /// unqualified and `ForAnyValue` require at least one matching value.
     /// Any request value that is not valid base64 fails closed (`false`).
-    pub(crate) fn evaluate_with_quantifier(&self, quantifier: Quantifier, values: &HashMap<String, Vec<String>>) -> bool {
+    pub(crate) fn evaluate_with_quantifier(
+        &self,
+        quantifier: Quantifier,
+        if_exists: bool,
+        values: &HashMap<String, Vec<String>>,
+    ) -> bool {
         for inner in self.0.iter() {
+            if if_exists && !key_is_present(&inner.key, values) {
+                continue;
+            }
             let Some(rvalues) = values.get(inner.key.name().as_str()).filter(|v| !v.is_empty()) else {
                 if quantifier == Quantifier::ForAllValues {
                     continue;

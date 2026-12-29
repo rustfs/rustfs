@@ -1050,7 +1050,7 @@ impl Run {
         let mut drained = true;
         for &node in nodes {
             let (status, body) = admin_request(
-                &self.dist.cluster.nodes[node].url,
+                &self.dist.cluster.nodes[node].admin_url(),
                 Method::GET,
                 "/rustfs/admin/v3/top/locks?count=1000",
                 None,

@@ -37,7 +37,10 @@ use crate::disk::RUSTFS_META_BUCKET;
 use crate::error::{Error, Result as EcstoreResult};
 use crate::object_api::{ObjectInfo, ObjectOptions};
 use crate::services::notification_sys::acquire_remote_version_state_writer_fleet_proof;
-use crate::services::tier::{tier::TierConfigMgr, warm_backend::TransitionCandidateProbe};
+use crate::services::tier::{
+    tier::{TierConfigMgr, TierOperationLease},
+    warm_backend::TransitionCandidateProbe,
+};
 use crate::storage_api_contracts::{
     list::ListOperations as _,
     namespace::NamespaceLocking as _,
@@ -1213,16 +1216,11 @@ pub async fn inspect_transition_transaction_for_operator(
     })
 }
 
-pub async fn delete_transition_candidate_for_operator(
-    api: Arc<ECStore>,
-    transaction_id: Uuid,
+async fn exact_candidate_lease(
+    api: &ECStore,
+    transaction: &TransitionTransaction,
     remote_version_id: &str,
-) -> TransitionOperatorResult<TransitionOperatorDeleteResult> {
-    if remote_version_id.is_empty() {
-        return Err(TransitionOperatorError::RemoteVersionRequired);
-    }
-    let transaction = load_operator_reconcile_transaction(api.clone(), transaction_id).await?;
-    validate_operator_reconcile_transaction(&transaction, time::OffsetDateTime::now_utc().unix_timestamp_nanos())?;
+) -> TransitionOperatorResult<TierOperationLease> {
     let lease = TierConfigMgr::acquire_operation_lease_for_backend_identity(
         &api.tier_config_mgr(),
         &transaction.tier_name,
@@ -1250,6 +1248,88 @@ pub async fn delete_transition_candidate_for_operator(
             actual: before_delete_probe,
         });
     }
+    Ok(lease)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransitionReconcileStep {
+    DeleteCandidate,
+    FinalizeMissing,
+}
+
+fn verify_transition_observation(
+    deployment: Uuid,
+    transaction: &TransitionTransaction,
+    expected: &TransitionOperatorStatus,
+) -> TransitionOperatorResult<()> {
+    if transaction.deployment_id != deployment
+        || transaction.transaction_id != expected.transaction_id
+        || transaction.state != expected.state
+        || transaction.tier_name != expected.tier_name
+        || transaction.remote_object != expected.remote_object
+        || transaction.not_after_unix_nanos != expected.not_after_unix_nanos
+    {
+        return Err(TransitionOperatorError::StaleRecoveryControl);
+    }
+    Ok(())
+}
+
+/// Re-probe only the observed action. A successful exact delete must never
+/// authorize removing the journal on the strength of the same observation.
+pub async fn reconcile_transition_transaction_if_current(
+    api: Arc<ECStore>,
+    expected: &TransitionOperatorStatus,
+    validate_only: bool,
+) -> TransitionOperatorResult<TransitionReconcileStep> {
+    let transaction = load_operator_reconcile_transaction(api.clone(), expected.transaction_id).await?;
+    validate_operator_reconcile_transaction(&transaction, time::OffsetDateTime::now_utc().unix_timestamp_nanos())?;
+    verify_transition_observation(api.id, &transaction, expected)?;
+    match &expected.probe {
+        TransitionOperatorProbe::Missing => {
+            let current = operator_probe_transition_candidate(api.clone(), &transaction).await?;
+            if current != TransitionOperatorProbe::Missing {
+                return Err(TransitionOperatorError::CandidateNotMissing(current));
+            }
+            if !validate_only {
+                delete_transition_transaction_record(api, &transaction)
+                    .await
+                    .map_err(TransitionOperatorError::Store)?;
+            }
+            Ok(TransitionReconcileStep::FinalizeMissing)
+        }
+        TransitionOperatorProbe::VersionedPresent(version) if !version.is_empty() => {
+            let lease = exact_candidate_lease(&api, &transaction, version).await?;
+            // The remote check can outlive a local journal update. Fence the
+            // full revision and owner, not just its visible lifecycle state.
+            if load_operator_reconcile_transaction(api.clone(), expected.transaction_id).await? != transaction {
+                return Err(TransitionOperatorError::StaleRecoveryControl);
+            }
+            if !validate_only {
+                delete_confirmed_transition_candidate_exact_with_lease_idempotent(&transaction.remote_object, version, &lease)
+                    .await
+                    .map_err(TransitionOperatorError::Remote)?;
+                let current = operator_probe_transition_candidate(api, &transaction).await?;
+                if current != TransitionOperatorProbe::Missing {
+                    return Err(TransitionOperatorError::CandidateNotMissing(current));
+                }
+            }
+            Ok(TransitionReconcileStep::DeleteCandidate)
+        }
+        _ => Err(TransitionOperatorError::RemoteVersionRequired),
+    }
+}
+
+pub async fn delete_transition_candidate_for_operator(
+    api: Arc<ECStore>,
+    transaction_id: Uuid,
+    remote_version_id: &str,
+) -> TransitionOperatorResult<TransitionOperatorDeleteResult> {
+    if remote_version_id.is_empty() {
+        return Err(TransitionOperatorError::RemoteVersionRequired);
+    }
+    let transaction = load_operator_reconcile_transaction(api.clone(), transaction_id).await?;
+    validate_operator_reconcile_transaction(&transaction, time::OffsetDateTime::now_utc().unix_timestamp_nanos())?;
+    let lease = exact_candidate_lease(&api, &transaction, remote_version_id).await?;
     delete_confirmed_transition_candidate_exact_with_lease_idempotent(&transaction.remote_object, remote_version_id, &lease)
         .await
         .map_err(TransitionOperatorError::Remote)?;
@@ -2365,6 +2445,41 @@ mod tests {
                 Some(TransitionRemoteVersion::versioned(Uuid::new_v4().to_string())),
             )
             .expect("upload state change should succeed")
+    }
+
+    #[test]
+    fn transition_observation_cannot_be_rebound_to_another_journal() {
+        let mut transaction = new_transaction();
+        transaction
+            .advance(transaction.fence(), TransitionTransactionState::UploadOutcomeUnknown, None)
+            .expect("advance");
+        let mut observation = TransitionOperatorStatus {
+            transaction_id: transaction.transaction_id,
+            state: transaction.state,
+            tier_name: transaction.tier_name.clone(),
+            remote_object: transaction.remote_object.clone(),
+            not_after_unix_nanos: transaction.not_after_unix_nanos,
+            probe: TransitionOperatorProbe::Missing,
+        };
+        let verify =
+            |status: &TransitionOperatorStatus| verify_transition_observation(transaction.deployment_id, &transaction, status);
+        verify(&observation).expect("matching transaction");
+        assert!(verify_transition_observation(Uuid::new_v4(), &transaction, &observation).is_err());
+        let original = observation.clone();
+        observation.transaction_id = Uuid::new_v4();
+        assert!(verify(&observation).is_err());
+        observation = original.clone();
+        observation.tier_name.push('2');
+        assert!(verify(&observation).is_err());
+        observation = original.clone();
+        observation.remote_object.push('2');
+        assert!(verify(&observation).is_err());
+        observation = original.clone();
+        observation.state = TransitionTransactionState::CleanupPending;
+        assert!(verify(&observation).is_err());
+        observation = original;
+        observation.not_after_unix_nanos += 1;
+        assert!(verify(&observation).is_err());
     }
 
     #[test]

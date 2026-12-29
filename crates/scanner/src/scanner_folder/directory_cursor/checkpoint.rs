@@ -81,6 +81,13 @@ pub(crate) struct Physical {
 }
 
 impl Physical {
+    pub(super) fn apply_times(&self, stamp: &mut DirectoryStamp) {
+        stamp.modified = self.modified;
+        #[cfg(unix)]
+        {
+            stamp.changed = self.changed;
+        }
+    }
     #[cfg(unix)]
     pub(super) fn of(endpoint: &str, stamp: &DirectoryStamp) -> Option<Self> {
         Some(Self {
@@ -134,6 +141,12 @@ pub struct DirectoryCheckpoint {
     /// Diagnostic time of the last acknowledged aggregate, never a save time.
     #[serde(default)]
     pub(super) measured_at: Option<u64>,
+    /// Creation time of the listed directory. It lets a completed listing
+    /// survive a change of the directory's contents without trusting a reused
+    /// inode. It can only narrow adoption, so the coverage checksum omits it
+    /// and older readers keep requiring identical directory times.
+    #[serde(default)]
+    pub(super) birth: Option<SystemTime>,
     /// Versions two and three count (pivot, end] followed by [start, pivot].
     /// Version three records that a second coverage reanchor was used.
     #[serde(default)]
@@ -142,7 +155,7 @@ pub struct DirectoryCheckpoint {
 
 impl Serialize for DirectoryCheckpoint {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.measured_at.is_none() && self.pivot.is_none() {
+        if self.measured_at.is_none() && self.birth.is_none() && self.pivot.is_none() {
             // Enumeration-only receipts retain the compact version-one bytes
             // so optional diagnostics do not enlarge each name-budget quantum.
             let mut state = serializer.serialize_struct("DirectoryCheckpoint", 13)?;
@@ -161,10 +174,10 @@ impl Serialize for DirectoryCheckpoint {
             state.serialize_field("digest", &self.digest)?;
             return state.end();
         }
-        // Version-one readers accept named fields and ignore this additive
-        // diagnostic field. Keep the existing coverage checksum unchanged.
-        let mut map =
-            serializer.serialize_map(Some(13 + usize::from(self.measured_at.is_some()) + usize::from(self.pivot.is_some())))?;
+        // Version-one readers accept named fields and ignore the additive
+        // ones. Keep the existing coverage checksum unchanged.
+        let additive = [self.measured_at.is_some(), self.birth.is_some(), self.pivot.is_some()];
+        let mut map = serializer.serialize_map(Some(13 + additive.into_iter().filter(|present| *present).count()))?;
         map.serialize_entry("version", &self.version)?;
         map.serialize_entry("parent", &self.parent)?;
         map.serialize_entry("scope", &self.scope)?;
@@ -180,6 +193,9 @@ impl Serialize for DirectoryCheckpoint {
         map.serialize_entry("digest", &self.digest)?;
         if let Some(measured_at) = self.measured_at {
             map.serialize_entry("measured_at", &measured_at)?;
+        }
+        if let Some(birth) = &self.birth {
+            map.serialize_entry("birth", birth)?;
         }
         if let Some(pivot) = &self.pivot {
             map.serialize_entry("pivot", pivot)?;
@@ -268,8 +284,8 @@ impl DirectoryCheckpoint {
         self.version == RETRIED_REVALIDATION_VERSION
     }
 
-    /// Retain only authenticated directory membership and the scheduling
-    /// position. No object size or count crosses the writer generation.
+    /// Retain the scheduling position and membership only as long as the
+    /// directory stamp still matches. No count crosses the writer generation.
     pub(crate) fn restart_at_counted_child(
         &self,
         info: &DataUsageCacheInfo,
@@ -298,6 +314,7 @@ impl DirectoryCheckpoint {
         fresh.pivot = Some(pivot);
         fresh.aggregate = None;
         fresh.measured_at = None;
+        fresh.birth = None;
         fresh.digest = fresh.checksum(manifest)?;
         Some(fresh)
     }
@@ -451,11 +468,45 @@ impl DirectoryCheckpoint {
             }))
         .then_some(manifest)
     }
-    pub(super) fn restore_allowed(&self, parent: &str, owner: &Scope, physical: &Option<Physical>) -> bool {
+    pub(super) fn birth_conflicts(&self, birth: Option<SystemTime>) -> bool {
+        self.birth.zip(birth).is_some_and(|(listed, current)| listed != current)
+    }
+
+    pub(super) fn restore_allowed(
+        &self,
+        parent: &str,
+        owner: &Scope,
+        physical: &Option<Physical>,
+        birth: Option<SystemTime>,
+    ) -> bool {
         self.valid_for(parent, owner)
             && self.physical.is_some()
             && &self.physical == physical
+            && !self.birth_conflicts(birth)
             && (self.sealed || self.anchor.is_some())
+    }
+    /// The times at which a completed listing was taken, when the same
+    /// directory has only gained or lost children since then. A native read
+    /// position is never carried across such a change, and object data
+    /// directories are cheap to list again.
+    pub(super) fn listed_before_mutation(
+        &self,
+        parent: &str,
+        owner: &Scope,
+        current: &Physical,
+        birth: Option<SystemTime>,
+    ) -> Option<&Physical> {
+        let listed = self.physical.as_ref()?;
+        (self.sealed
+            && self.scope.mode == 0
+            && (self.pivot.is_none() || self.aggregate.is_some())
+            && self.birth.is_some()
+            && self.birth == birth
+            && listed != current
+            && listed.endpoint == current.endpoint
+            && (listed.device, listed.inode) == (current.device, current.inode)
+            && self.valid_for(parent, owner))
+        .then_some(listed)
     }
 }
 
@@ -466,6 +517,7 @@ pub(super) struct Recorder {
     pub(super) scope: Scope,
     parent: String,
     physical: Option<Physical>,
+    birth: Option<SystemTime>,
     pub(super) anchor: Option<native_io::DirectoryAnchor>,
     pub(super) entries_read: u64,
     pub(super) part: Option<String>,
@@ -483,6 +535,7 @@ impl Recorder {
         scope: Scope,
         endpoint: String,
         physical: Option<Physical>,
+        birth: Option<SystemTime>,
         previous: Option<&DirectoryCheckpoint>,
     ) -> Self {
         Self {
@@ -490,6 +543,7 @@ impl Recorder {
             scope,
             parent: parent.to_owned(),
             physical,
+            birth,
             endpoint,
             anchor: previous.and_then(|p| p.anchor.clone()),
             entries_read: previous.map_or(0, |p| p.entries_read),
@@ -504,14 +558,10 @@ impl Recorder {
         // An ordinary object directory is cheaper to reopen. Only a reader
         // which can actually resume or a closed directory can be checkpointed.
         let sealed = work.names.ready();
-        let aggregate = if work.compacted && !work.gap {
-            work.names.through().map(|through| Aggregate {
-                through: through.to_owned(),
-                value: work.compacted_total.clone(),
-            })
-        } else {
-            None
-        };
+        let aggregate = work.counted_through().map(|through| Aggregate {
+            through: through.to_owned(),
+            value: work.compacted_total.clone(),
+        });
         let snapshot = if self.valid_names
             && self.physical.as_ref().is_some_and(|source| source.endpoint == self.endpoint)
             && (sealed || self.anchor.is_some())
@@ -536,6 +586,7 @@ impl Recorder {
                 endpoint: self.endpoint.clone(),
                 digest: [0; 32],
                 measured_at: work.measured_at,
+                birth: self.birth.filter(|_| sealed),
             };
             checkpoint.checksum(checkpoint.manifest()).map(|digest| {
                 checkpoint.digest = digest;
@@ -545,6 +596,16 @@ impl Recorder {
             None
         };
         *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = snapshot;
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl DirectoryCheckpoint {
+    pub(in crate::scanner_folder) fn listing_position(&self) -> (u64, bool) {
+        (self.entries_read, self.sealed)
+    }
+    pub(in crate::scanner_folder) fn replace_birth(&mut self, birth: Option<SystemTime>) {
+        self.birth = birth;
     }
 }
 

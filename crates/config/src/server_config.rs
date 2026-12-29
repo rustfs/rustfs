@@ -96,6 +96,11 @@ impl KVS {
         });
     }
 
+    /// Remove a key from the KVS when present.
+    pub fn remove(&mut self, key: &str) {
+        self.0.retain(|kv| kv.key != key);
+    }
+
     /// Merge all entries from another KVS to the current instance
     pub fn extend(&mut self, other: KVS) {
         for KV { key, value, .. } in other.0.into_iter() {

@@ -77,7 +77,7 @@ Choose a prefix that does not collide with S3 bucket paths.
 
 The console routes, embedded frontend asset URLs, browser redirects, and OIDC
 console redirects use this prefix. Admin API paths and the identity provider's
-`/rustfs/admin/v3/oidc/callback/...` URL remain unchanged unless
+`/rustfs/admin/auth/v5/oidc/callback/...` URL remain unchanged unless
 `RUSTFS_CONSOLE_API_PREFIX` is set. `RUSTFS_CONSOLE_ADDRESS` continues to control only
 the listening address and port. The server adapts bundled console asset references
 from their build-time base path to the runtime prefix.
@@ -100,7 +100,21 @@ when restoring `/rustfs/console` for a custom OEM build.
 
 The API prefix follows the same syntax and reserved-route validation as `RUSTFS_CONSOLE_PREFIX`. It must not equal or be nested under the console prefix; the console may be nested under the API prefix. Console paths are matched first, so the console subtree is not stripped and belongs to the console rather than to an S3 bucket. Internode HTTP and gRPC paths are never served through the prefix. A request whose path matches the prefix only after percent-decoding is rejected with HTTP 400.
 
-The bundled console sends the prefix on the wire while signing the unprefixed path (`NEXT_PUBLIC_API_PREFIX`). The Console listener injects that runtime value into served HTML and strips the prefix before routing and signature verification, so SigV4 matches the path the console signed; the S3 listener never strips it, so S3 keys and presigned URLs remain unchanged. Clients that sign the prefixed path, such as stock AWS SDKs configured with a prefixed endpoint, are not supported by this option and must keep using the unprefixed endpoint. OIDC callback URLs, object ZIP download links, and ILM recovery export download links generated for Console-listener requests include the configured API prefix; requests served directly by the S3 listener receive unprefixed URLs. Object Lambda source URLs keep the configured S3 origin unprefixed because the webhook fetches the server-to-server S3 origin, not the console prefix. Two console features still use unprefixed URLs in current bundled console builds: OIDC provider discovery requests `/rustfs/admin/v3/oidc/...`, and browser presigned URLs request the S3 endpoint at the origin root for object previews and downloads. Forward those unprefixed paths to the same listener when using OIDC or browser presigned downloads behind a prefix-only proxy.
+The bundled console sends the prefix on the wire while signing the unprefixed path (`NEXT_PUBLIC_API_PREFIX`). The Console listener injects that runtime value into served HTML and strips the prefix before routing and signature verification, so SigV4 matches the path the console signed; the S3 listener never strips it, so S3 keys and presigned URLs remain unchanged. Clients that sign the prefixed path, such as stock AWS SDKs configured with a prefixed endpoint, are not supported by this option and must keep using the unprefixed endpoint. OIDC callback URLs, object ZIP download links, and ILM recovery export download links generated for Console-listener requests include the configured API prefix; requests served directly by the S3 listener receive unprefixed URLs. Object Lambda source URLs keep the configured S3 origin unprefixed because the webhook fetches the server-to-server S3 origin, not the console prefix.
+
+The V5 Console uses the configured API prefix for OIDC discovery, authorization, and logout. Register the callback with the same prefix at the identity provider. An explicit `redirect_uri` is sent unchanged. Browser presigned URLs use the unprefixed S3 endpoint for previews and downloads. Route those requests to the data listener in a split deployment.
+
+## Browser endpoints for the embedded Console
+
+Set `RUSTFS_CONSOLE_S3_ENDPOINT` and `RUSTFS_CONSOLE_STS_ENDPOINT` to the public HTTP or HTTPS URLs the browser should use for S3 and credential exchange. Set both explicitly when they share a data listener. RustFS never derives either URL from a bind address, a request header or a neighboring port. For a local split deployment, set the following environment variables before starting the server or the supplied Compose files.
+
+```sh
+export RUSTFS_CONSOLE_S3_ENDPOINT=http://127.0.0.1:9000
+export RUSTFS_CONSOLE_STS_ENDPOINT=http://127.0.0.1:9000
+export RUSTFS_CORS_ALLOWED_ORIGINS=http://127.0.0.1:9001
+```
+
+The URLs may include a path. Credentials, queries, fragments, wildcards and unspecified addresses such as `0.0.0.0` and `[::]` are rejected. RustFS adds the configured endpoints to the HTML head. Use a Console build that reads the `rustfs-s3-endpoint` and `rustfs-sts-endpoint` meta tags. Older builds ignore them. Leave the variables unset to retain an existing same-origin proxy configuration. These settings do not change listeners, OIDC callbacks or the management API address.
 
 ## Browser redirect environment variables
 

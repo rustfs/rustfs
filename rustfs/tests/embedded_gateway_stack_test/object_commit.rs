@@ -380,7 +380,7 @@ async fn completes_every_upload(server: rustfs::embedded::RustFSServer, divergen
 const GATEWAY_COMPLETION_DIVERGENCES: &[(&str, &str)] = &[
     (
         "checksum of the wrong width",
-        "Some(400) Some(\"InvalidDigest\") Some(\"The checksum value is not valid for the named algorithm\")",
+        "Some(400) Some(\"BadDigest\") Some(\"The checksum value is not valid for the named algorithm\")",
     ),
     ("NUL key", "Some(400) Some(\"InvalidArgument\") Some(\"the name contains a NUL byte\")"),
     (

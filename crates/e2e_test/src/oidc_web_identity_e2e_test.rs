@@ -70,14 +70,14 @@ const CLIENT_ID: &str = "rustfs-e2e-oidc-client";
 const EXTRA_AUDIENCE: &str = "trusted-extra-audience";
 const KEY_ID: &str = "e2e-es256-key-1";
 
-struct Es256Signer {
+pub(crate) struct Es256Signer {
     kid: String,
     pkcs8_der: Vec<u8>,
-    jwk: Value,
+    pub(crate) jwk: Value,
 }
 
 impl Es256Signer {
-    fn generate(kid: &str) -> Result<Self, BoxError> {
+    pub(crate) fn generate(kid: &str) -> Result<Self, BoxError> {
         let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
         let pub_raw = key_pair.public_key_raw();
         if pub_raw.len() != 65 || pub_raw[0] != 0x04 {
@@ -101,7 +101,7 @@ impl Es256Signer {
         })
     }
 
-    fn sign_jwt(&self, claims: &Value) -> Result<String, BoxError> {
+    pub(crate) fn sign_jwt(&self, claims: &Value) -> Result<String, BoxError> {
         let header = json!({
             "alg": "ES256",
             "typ": "JWT",
@@ -377,7 +377,7 @@ async fn oidc_assume_role_with_web_identity_full_e2e_matrix() -> TestResult {
     let idp = MockOidcIdp::start().await?;
     let discovery_url = format!("{}/.well-known/openid-configuration", idp.base);
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_without_cleanup_with_env(&[
         ("RUSTFS_IDENTITY_OPENID_ENABLE", "on"),
         ("RUSTFS_IDENTITY_OPENID_CONFIG_URL", discovery_url.as_str()),
@@ -468,8 +468,15 @@ async fn oidc_assume_role_with_web_identity_full_e2e_matrix() -> TestResult {
             }),
         ),
     ] {
-        admin_add_canned_policy_via(AdminTransport::Signed, &env.url, &env.access_key, &env.secret_key, name, &doc.to_string())
-            .await?;
+        admin_add_canned_policy_via(
+            AdminTransport::Signed,
+            &env.management_url()?,
+            &env.access_key,
+            &env.secret_key,
+            name,
+            &doc.to_string(),
+        )
+        .await?;
     }
 
     // STS client for AssumeRoleWithWebIdentity (unauthenticated at SigV4 layer; JWT is auth).
@@ -601,7 +608,7 @@ async fn oidc_assume_role_with_web_identity_full_e2e_matrix() -> TestResult {
     // E2E-07: Temporary OIDC credentials rejected with 403 on Admin API
     // -----------------------------------------------------------------------
     let (admin_status, admin_body) = admin_request_with_session_token(
-        &env.url,
+        &env.management_url()?,
         Method::GET,
         "/rustfs/admin/v3/info",
         None,

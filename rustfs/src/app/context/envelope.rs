@@ -192,6 +192,7 @@ pub struct RequestEnvelope {
     server_context: Option<Arc<ServerContextSlot>>,
     body_read_control: Option<BodyReadControl>,
     // Attached by routing and signature verification.
+    pub(crate) virtual_hosted_location: bool,
     verified_sigv4: Option<VerifiedSigV4Request>,
     verified_presigned: Option<VerifiedPresignedRequest>,
     /// S3 REST reads of the current object condition missing-key responses on ListBucket.
@@ -205,6 +206,8 @@ pub struct RequestEnvelope {
     bucket_generation: Option<BucketGenerationGuard>,
     pending_delete_bucket_generation: Option<PendingDeleteBucketGenerationGuard>,
     copy_source_bucket_generation: Option<CopySourceBucketGenerationGuard>,
+    /// A server-selected source generation for an internal copy. Never populated from the wire.
+    pub(crate) transfer_source_revision: Option<[u8; 32]>,
     odm_read_generation: Option<OdmReadGenerationGuard>,
     bucket_config_mutation: Option<BucketConfigMutationSnapshot>,
     table_publication_guards: Option<TableDataPlanePublicationGuards>,
@@ -282,6 +285,7 @@ impl RequestEnvelope {
             body_read_control: parts.body_read_control,
             verified_sigv4: signature.sigv4.then_some(VerifiedSigV4Request),
             verified_presigned: signature.presigned.then_some(VerifiedPresignedRequest),
+            virtual_hosted_location: false,
             check_list_bucket_on_missing_key: false,
             post_object: None,
             gateway_post: false,
@@ -291,6 +295,7 @@ impl RequestEnvelope {
             bucket_generation: None,
             pending_delete_bucket_generation: None,
             copy_source_bucket_generation: None,
+            transfer_source_revision: None,
             odm_read_generation: None,
             bucket_config_mutation: None,
             table_publication_guards: None,
@@ -336,6 +341,7 @@ impl RequestEnvelope {
             body_read_control: extensions.remove(),
             verified_sigv4: extensions.remove(),
             verified_presigned: extensions.remove(),
+            virtual_hosted_location: false,
             check_list_bucket_on_missing_key: false,
             post_object: extensions.remove(),
             gateway_post: false,
@@ -345,6 +351,7 @@ impl RequestEnvelope {
             bucket_generation: extensions.remove(),
             pending_delete_bucket_generation: extensions.remove(),
             copy_source_bucket_generation: extensions.remove(),
+            transfer_source_revision: None,
             odm_read_generation: extensions.remove(),
             bucket_config_mutation: extensions.remove(),
             table_publication_guards: extensions.remove(),
@@ -389,6 +396,7 @@ impl RequestEnvelope {
             body_read_control: self.body_read_control.clone(),
             verified_sigv4: self.verified_sigv4,
             verified_presigned: self.verified_presigned,
+            virtual_hosted_location: self.virtual_hosted_location,
             check_list_bucket_on_missing_key: self.check_list_bucket_on_missing_key,
             post_object: self.post_object.clone(),
             gateway_post: self.gateway_post,
@@ -398,6 +406,7 @@ impl RequestEnvelope {
             bucket_generation: self.bucket_generation.clone(),
             pending_delete_bucket_generation: self.pending_delete_bucket_generation.clone(),
             copy_source_bucket_generation: self.copy_source_bucket_generation.clone(),
+            transfer_source_revision: None,
             odm_read_generation: self.odm_read_generation.clone(),
             bucket_config_mutation: self.bucket_config_mutation.clone(),
             table_publication_guards: self.table_publication_guards.clone(),
@@ -418,6 +427,41 @@ impl RequestEnvelope {
             permission_probe_known_request_facts: self.permission_probe_known_request_facts,
             residual_extensions: self.residual_extensions.clone(),
         }
+    }
+
+    /// Start an object action from an authenticated administrative request. Each item
+    /// must obtain its own policy decision, generation guards and operation inputs.
+    pub(crate) fn fork_for_object_operation(&self, method: Method, uri: Uri, mut headers: HeaderMap) -> Self {
+        for name in ["authorization", "x-amz-date", "x-amz-security-token"] {
+            headers.remove(name);
+            if let Some(value) = self.headers.get(name) {
+                headers.insert(http::header::HeaderName::from_static(name), value.clone());
+            }
+        }
+        let mut item = Self::from_parts(
+            RequestHead {
+                method,
+                uri,
+                headers,
+                credentials: self.credentials.clone(),
+                region: self.region.clone(),
+                service: self.service.clone(),
+            },
+            Extensions::new(),
+        );
+        item.remote_addr = self.remote_addr;
+        item.client_info = self.client_info.clone();
+        item.native_tls_transport = self.native_tls_transport;
+        item.request_context = self.request_context.clone();
+        item.server_context = self.server_context.clone();
+        item.verified_sigv4 = self.verified_sigv4;
+        item.req_info = self.req_info.as_ref().map(|info| ReqInfo {
+            cred: info.cred.clone(),
+            is_owner: info.is_owner,
+            region: info.region.clone(),
+            ..Default::default()
+        });
+        item
     }
 
     /// A read-only policy query preserves verified connection and identity facts, without
@@ -502,6 +546,10 @@ impl RequestEnvelope {
 
     pub fn headers(&self) -> &HeaderMap {
         &self.headers
+    }
+
+    pub(crate) fn mutate_headers<T>(&mut self, f: impl FnOnce(&mut HeaderMap) -> T) -> T {
+        f(&mut self.headers)
     }
 
     /// `None` means the request is anonymous.
@@ -1473,6 +1521,37 @@ mod tests {
         let residual = envelope.residual_extensions();
         assert_eq!(residual.len(), 1, "only the unrelated type may remain");
         assert_eq!(residual.get::<UnrelatedPayload>(), Some(&UnrelatedPayload(9)));
+    }
+
+    #[test]
+    fn object_actions_keep_the_authenticated_transport_but_not_sibling_state() {
+        let mut head = default_head();
+        head.headers
+            .insert("x-amz-bypass-governance-retention", "true".parse().unwrap());
+        head.headers.insert("x-amz-date", "20260101T000000Z".parse().unwrap());
+        let mut request = RequestEnvelope::from_parts(head, Extensions::new());
+        request.native_tls_transport = Some(true);
+        request.remote_addr = Some("127.0.0.1:1234".parse().unwrap());
+        request.transfer_source_revision = Some([1; 32]);
+        request.install_req_info(ReqInfo {
+            bucket: Some("original".to_owned()),
+            object: Some("previous".to_owned()),
+            version_id: Some("old".to_owned()),
+            ..Default::default()
+        });
+        let uri: Uri = "/photos/one".parse().unwrap();
+        let item = request.fork_for_object_operation(Method::DELETE, uri.clone(), HeaderMap::new());
+        assert_eq!(item.method(), &Method::DELETE);
+        assert_eq!(item.uri(), &uri);
+        assert_eq!(item.native_tls_transport, Some(true));
+        assert_eq!(item.remote_addr, request.remote_addr);
+        assert_eq!(item.headers()["x-amz-date"], "20260101T000000Z");
+        assert!(!item.headers().contains_key("x-amz-bypass-governance-retention"));
+        assert!(item.transfer_source_revision.is_none());
+        assert!(request.fork_for_authorization().transfer_source_revision.is_none());
+        let info = item.req_info().unwrap();
+        assert!(info.bucket.is_none() && info.object.is_none() && info.version_id.is_none());
+        assert_eq!(request.req_info().unwrap().object.as_deref(), Some("previous"));
     }
 
     #[test]

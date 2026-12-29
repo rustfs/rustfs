@@ -69,6 +69,17 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+mod jobs_v5;
+pub(super) use jobs_v5::{CancelTransitionJobV5Handler, CreateTransitionJobV5Handler};
+mod reads_v5;
+pub(super) mod reconcile_v5;
+mod recovery_v5;
+pub(super) use reads_v5::{
+    GetRecoveryRecordV5Handler, GetTransitionJobV5Handler, GetTransitionStateV5Handler, GetTransitionTransactionV5Handler,
+    ListRecoveryRecordsV5Handler,
+};
+pub(super) use recovery_v5::{AbandonRemoteCleanupV5Handler, ExportRecoveryRecordV5Handler};
+
 const DEFAULT_MANUAL_TRANSITION_MAX_OBJECTS: u64 = 10_000;
 const MAX_MANUAL_TRANSITION_OBJECTS: u64 = 100_000;
 const MAX_MANUAL_TRANSITION_DURATION_SECONDS: u64 = 3600;
@@ -1562,7 +1573,7 @@ fn start_manual_transition_job(
     options: ManualTransitionRunOptions,
 ) -> BoxFuture<'static, S3Result<StartManualTransitionJobResult>> {
     async move {
-        let job_id = Uuid::new_v4();
+        let job_id = options.job_id.unwrap_or_else(Uuid::new_v4);
         let record = ManualTransitionJobRecord::new(job_id, &bucket, &options, manual_transition_owner_id());
         save_manual_transition_job_record(store.clone(), &record)
             .await

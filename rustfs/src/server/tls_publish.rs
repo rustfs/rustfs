@@ -31,8 +31,8 @@ use uuid::Uuid;
 pub(crate) const ENV_TLS_PUBLISH_DIR: &str = "RUSTFS_TLS_PUBLISH_DIR";
 pub(crate) const SCHEMA: &str = "rustfs.tls-publish/v1alpha1";
 pub(crate) const RESOURCE: &str = "server-default";
-const MAX_CERT: usize = 64 * 1024;
-const MAX_KEY: usize = 32 * 1024;
+pub(crate) const MAX_CERT: usize = 64 * 1024;
+pub(crate) const MAX_KEY: usize = 32 * 1024;
 const MANIFEST: &str = "manifest.json";
 const CURRENT: &str = "server-current";
 const INITIALIZED: &str = "initialized";
@@ -91,6 +91,10 @@ pub(crate) struct PublishRequest {
     pub issuance_id: Uuid,
     pub certificate_pem: String,
     pub private_key_pem: String,
+    // Only the host may reserve a generation, before a v5 operation consumes
+    // its upload. A lost reply can then be reconciled without replaying a key.
+    #[serde(skip)]
+    pub(crate) reserved_revision: Option<Uuid>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -541,7 +545,11 @@ fn publish_at_inner(
     let digest = payload_digest(request.certificate_pem.as_bytes(), request.private_key_pem.as_bytes());
     if state.last_issuance_id == Some(request.issuance_id) {
         let generation = current.as_ref().ok_or(PublishError::Invalid)?;
-        if generation.manifest.payload_digest != digest {
+        if generation.manifest.payload_digest != digest
+            || request
+                .reserved_revision
+                .is_some_and(|revision| revision != generation.manifest.target_revision)
+        {
             return Err(PublishError::Conflict);
         }
         // A prior response may have been lost after rename or directory sync.
@@ -585,7 +593,7 @@ fn publish_at_inner(
     if !fs::symlink_metadata(&generations)?.is_dir() {
         return Err(PublishError::Invalid);
     }
-    let revision = Uuid::new_v4();
+    let revision = request.reserved_revision.unwrap_or_else(Uuid::new_v4);
     let directory = generations.join(revision.to_string());
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -668,12 +676,16 @@ fn publish_at_inner(
     result
 }
 
+pub(crate) fn publication_enabled() -> bool {
+    cfg!(unix)
+        && rustfs_utils::get_env_bool(ENV_TLS_RELOAD_ENABLE, DEFAULT_TLS_RELOAD_ENABLE)
+        && !rustfs_utils::get_env_bool(rustfs_config::ENV_TRUST_LEAF_CERT_AS_CA, rustfs_config::DEFAULT_TRUST_LEAF_CERT_AS_CA)
+        && rustfs_utils::get_env_opt_str(ENV_TLS_PUBLISH_DIR).is_some_and(|path| !path.is_empty())
+}
+
 pub(crate) fn publish(tls_path: String, request: PublishRequest) -> BoxFuture<'static, Result<PublishReceipt, PublishError>> {
     async move {
-        if !rustfs_utils::get_env_bool(ENV_TLS_RELOAD_ENABLE, DEFAULT_TLS_RELOAD_ENABLE) {
-            return Err(PublishError::Disabled);
-        }
-        if rustfs_utils::get_env_bool(rustfs_config::ENV_TRUST_LEAF_CERT_AS_CA, rustfs_config::DEFAULT_TRUST_LEAF_CERT_AS_CA) {
+        if !publication_enabled() {
             return Err(PublishError::Disabled);
         }
         let root = configured_root()?.ok_or(PublishError::Disabled)?;
@@ -705,6 +717,7 @@ mod tests {
             issuance_id: Uuid::new_v4(),
             certificate_pem: certificate.cert.pem(),
             private_key_pem: certificate.signing_key.serialize_pem(),
+            reserved_revision: None,
         }
     }
 
@@ -716,6 +729,7 @@ mod tests {
             issuance_id: request.issuance_id,
             certificate_pem: request.certificate_pem.clone(),
             private_key_pem: request.private_key_pem.clone(),
+            reserved_revision: request.reserved_revision,
         }
     }
 
@@ -1018,8 +1032,12 @@ mod tests {
                         || matches!(two, Err(PublishError::Conflict | PublishError::Busy))
                 );
                 let latest = state_at(root.path(), path).expect("concurrent winner");
-                let interrupted = build_request(&latest.target_revision, &expanded);
+                let mut interrupted = build_request(&latest.target_revision, &expanded);
+                let generation = Uuid::new_v4();
+                interrupted.reserved_revision = Some(generation);
                 let retry = clone_request(&interrupted);
+                let mut unrelated = clone_request(&interrupted);
+                unrelated.reserved_revision = Some(Uuid::new_v4());
                 assert!(
                     matches!(
                         publish_at_inner(root.path(), path, interrupted, FailurePoint::AfterPointerRename),
@@ -1030,6 +1048,8 @@ mod tests {
                 let recovered =
                     publish_at(root.path(), path, retry).expect("same issuance recovers and syncs the installed generation");
                 assert_ne!(recovered.target_revision, latest.target_revision);
+                assert_eq!(recovered.target_revision, generation.to_string());
+                assert!(matches!(publish_at(root.path(), path, unrelated), Err(PublishError::Conflict)));
                 assert!(
                     current_directory(root.path())
                         .expect("installed generation survives error")

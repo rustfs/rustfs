@@ -292,7 +292,12 @@ async fn test_vault_kms_key_operations() -> Result<(), Box<dyn std::error::Error
     info!("Starting Vault KMS key operations test (CRUD)");
 
     let context = VaultKmsTestContext::start(VaultTestEnvironment::new().await?).await?;
-    test_vault_kms_key_crud(&context.base_env().url, &context.base_env().access_key, &context.base_env().secret_key).await?;
+    test_vault_kms_key_crud(
+        &context.base_env().management_url()?,
+        &context.base_env().access_key,
+        &context.base_env().secret_key,
+    )
+    .await?;
 
     info!("Vault KMS key operations test completed successfully");
     Ok(())

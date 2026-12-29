@@ -35,24 +35,25 @@ use crate::common::rustfs_binary_path_with_features;
 use crate::common::{
     AdminTransport, admin_add_canned_policy_via, admin_attach_user_policy_via, admin_create_user_via, signed_s3_request,
 };
-use crate::common::{FAST_DATA_USAGE_SCANNER_ENV, admin_request};
+use crate::common::{FAST_DATA_USAGE_SCANNER_ENV, RustFSTestEnvironment, admin_request, build_test_s3_config};
 use crate::protocols::test_env::{DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY, ProtocolTestEnvironment};
 use anyhow::Result;
 use http::Method;
 use reqwest::Client;
+use std::io::{Read, Write};
 use std::time::{Duration, Instant};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::time::sleep;
 use tracing::info;
 
 // Fixed WebDAV port for testing
-const WEBDAV_PORT: u16 = 9080;
 const WEBDAV_ADDRESS: &str = "127.0.0.1:9080";
 const S3_TEST_ADDRESS: &str = "127.0.0.1:9010";
 
 /// Create HTTP client with basic auth
 fn create_client() -> Client {
     Client::builder()
+        .no_proxy()
         .danger_accept_invalid_certs(true)
         .build()
         .expect("Failed to create HTTP client")
@@ -108,34 +109,321 @@ async fn admin_attach_policy_to_user(base_url: &str, policy_name: &str, username
     .map_err(|e| anyhow::anyhow!(e))
 }
 
+async fn start_webdav(
+    env: &ProtocolTestEnvironment,
+    s3_address: &str,
+    webdav_address: &str,
+    extra_env: &[(&str, &str)],
+) -> Result<(Child, String)> {
+    let s3_port = s3_address.parse::<std::net::SocketAddr>()?.port();
+    let webdav_port = webdav_address.parse::<std::net::SocketAddr>()?.port();
+    let reserved = [s3_port.saturating_sub(1), s3_port, s3_port.saturating_add(1), webdav_port];
+    let admin_port = RustFSTestEnvironment::find_available_port_excluding(&reserved)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let admin_address = format!("127.0.0.1:{admin_port}");
+    let child = Command::new(rustfs_binary_path_with_features(Some("webdav")))
+        .arg("--address")
+        .arg(s3_address)
+        .env("RUSTFS_CONSOLE_ENABLE", "false")
+        .env("RUSTFS_CONSOLE_ADDRESS", &admin_address)
+        .env("RUSTFS_ADMIN_LEGACY_ON_S3", "false")
+        .env("RUSTFS_WEBDAV_ENABLE", "true")
+        .env("RUSTFS_WEBDAV_ADDRESS", webdav_address)
+        .env("RUSTFS_WEBDAV_TLS_ENABLED", "false")
+        .envs(extra_env.iter().copied())
+        .arg(&env.temp_dir)
+        .kill_on_drop(true)
+        .spawn()?;
+    for port in [webdav_port, s3_port, admin_port] {
+        ProtocolTestEnvironment::wait_for_port_ready(port, 30)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+    }
+
+    let admin_url = format!("http://{admin_address}");
+    let s3_url = format!("http://{s3_address}");
+    // TCP can accept connections before the management handler has its store.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for (endpoint, expected) in [(&admin_url, http::StatusCode::OK), (&s3_url, http::StatusCode::NOT_FOUND)] {
+        loop {
+            let (status, _) = admin_request(
+                endpoint,
+                Method::GET,
+                "/rustfs/admin/v3/info",
+                None,
+                DEFAULT_ACCESS_KEY,
+                DEFAULT_SECRET_KEY,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+            if status == expected {
+                break;
+            }
+            anyhow::ensure!(
+                expected == http::StatusCode::OK && status == http::StatusCode::SERVICE_UNAVAILABLE && Instant::now() < deadline,
+                "GET /rustfs/admin/v3/info on {endpoint} returned {status}, expected {expected}"
+            );
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+    Ok((child, admin_url))
+}
+
+async fn check_unsupported_copy(client: &Client, base_url: &str, s3_url: &str) -> Result<()> {
+    let s3 = aws_sdk_s3::Client::from_conf(build_test_s3_config(s3_url, DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY, None, "webdav"));
+    let bucket = "dav-test";
+    s3.create_bucket().bucket(bucket).send().await?;
+    let objects = [("dst", "old"), ("folder/x", "x"), ("src", "new"), ("z/y", "y")];
+    for (key, value) in objects {
+        s3.put_object()
+            .bucket(bucket)
+            .key(key)
+            .metadata("label", key)
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(value.as_bytes()))
+            .send()
+            .await?;
+    }
+
+    let url = format!("{base_url}/{bucket}");
+    let options = client
+        .request(Method::OPTIONS, format!("{url}/src"))
+        .header("Authorization", basic_auth_header())
+        .send()
+        .await?
+        .error_for_status()?;
+    let allow = options.headers()["allow"]
+        .to_str()?
+        .split(',')
+        .map(str::trim)
+        .collect::<Vec<_>>();
+    assert!(allow.contains(&"MOVE"));
+    assert!(!allow.contains(&"COPY"));
+
+    for (source, destination, overwrite) in [
+        ("src", "dst", None),
+        ("src", "dst", Some("T")),
+        ("src", "dst", Some("F")),
+        ("folder/", "z/", Some("T")),
+        ("folder/", "fresh/", Some("T")),
+    ] {
+        let mut request = client
+            .request(Method::from_bytes(b"COPY")?, format!("{url}/{source}"))
+            .header("Authorization", basic_auth_header())
+            .header("Destination", format!("/{bucket}/{destination}"));
+        if let Some(value) = overwrite {
+            request = request.header("Overwrite", value);
+        }
+        let response = request.send().await?;
+        assert_eq!(
+            response.status(),
+            http::StatusCode::NOT_IMPLEMENTED,
+            "COPY {source} to {destination}, overwrite={overwrite:?}"
+        );
+    }
+
+    let listed = s3.list_objects_v2().bucket(bucket).send().await?;
+    assert_eq!(
+        listed.contents().len(),
+        objects.len(),
+        "COPY must not create directory markers or extra objects"
+    );
+    for (key, value) in objects {
+        let object = s3.get_object().bucket(bucket).key(key).send().await?;
+        assert_eq!(object.metadata().and_then(|m| m.get("label")).map(String::as_str), Some(key));
+        assert_eq!(object.body.collect().await?.into_bytes(), value, "{key}");
+    }
+    Ok(())
+}
+
+async fn check_move_metadata(client: &Client, s3_url: &str, bucket: &str) -> Result<()> {
+    let s3 = crate::protocols::sftp_helpers::build_test_s3_client(s3_url);
+    let plaintext = b"console.log('hello');";
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(plaintext)?;
+    let compressed = encoder.finish()?;
+
+    s3.put_object()
+        .bucket(bucket)
+        .key("assets/app.js")
+        .content_type("application/javascript")
+        .content_encoding("gzip")
+        .cache_control("max-age=90")
+        .content_disposition("inline")
+        .content_language("en")
+        .expires(aws_sdk_s3::primitives::DateTime::from_secs(1_893_456_000))
+        .metadata("author", "alice")
+        .metadata("mtime", "1234")
+        .metadata("rustfs-ec-block-size-hint", "262144")
+        .body(aws_sdk_s3::primitives::ByteStream::from(compressed.clone()))
+        .send()
+        .await?;
+
+    let head_url = format!("{s3_url}/{bucket}/assets/app.js");
+    let response = signed_s3_request(Method::HEAD, &head_url, None, None, DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    assert!(response.status().is_success());
+    assert_eq!(
+        response
+            .headers()
+            .get("x-rustfs-effective-ec-block-size")
+            .and_then(|v| v.to_str().ok()),
+        Some("262144"),
+        "the direct S3 PUT should apply the layout hint"
+    );
+
+    for (from, to, source, destination) in [
+        ("assets/app.js", "assets/live.js", "assets/app.js", "assets/live.js"),
+        ("assets/", "published/", "assets/live.js", "published/live.js"),
+    ] {
+        let before = s3.head_object().bucket(bucket).key(source).send().await?;
+        assert_eq!(before.content_type(), Some("application/javascript"));
+        assert_eq!(before.content_encoding(), Some("gzip"));
+        assert_eq!(before.cache_control(), Some("max-age=90"));
+        assert_eq!(before.content_disposition(), Some("inline"));
+        assert_eq!(before.content_language(), Some("en"));
+        assert_eq!(before.expires_string(), Some("Tue, 01 Jan 2030 00:00:00 GMT"));
+        assert_eq!(before.metadata().and_then(|m| m.get("author")).map(String::as_str), Some("alice"));
+        assert_eq!(before.metadata().and_then(|m| m.get("mtime")).map(String::as_str), Some("1234"));
+        assert_eq!(
+            before
+                .metadata()
+                .and_then(|m| m.get("rustfs-ec-block-size-hint"))
+                .map(String::as_str),
+            Some("262144")
+        );
+        let source_object = s3.get_object().bucket(bucket).key(source).send().await?;
+        let source_bytes = source_object.body.collect().await?.into_bytes();
+        assert_eq!(source_bytes.as_ref(), compressed);
+
+        let response = client
+            .request(Method::from_bytes(b"MOVE")?, format!("http://{WEBDAV_ADDRESS}/{bucket}/{from}"))
+            .header("Authorization", basic_auth_header())
+            .header("Destination", format!("/{bucket}/{to}"))
+            .send()
+            .await?;
+        assert_eq!(response.status().as_u16(), 201, "MOVE {from} to {to}");
+        let missing = s3
+            .head_object()
+            .bucket(bucket)
+            .key(source)
+            .send()
+            .await
+            .expect_err("source must be removed");
+        assert_eq!(missing.raw_response().map(|response| response.status().as_u16()), Some(404));
+
+        let after = s3.head_object().bucket(bucket).key(destination).send().await?;
+        assert_eq!(after.content_type(), before.content_type());
+        assert_eq!(after.content_encoding(), before.content_encoding());
+        assert_eq!(after.cache_control(), before.cache_control());
+        assert_eq!(after.content_disposition(), before.content_disposition());
+        assert_eq!(after.content_language(), before.content_language());
+        assert_eq!(after.expires_string(), before.expires_string());
+        assert_eq!(after.metadata(), before.metadata());
+        let head_url = format!("{s3_url}/{bucket}/{destination}");
+        let response = signed_s3_request(Method::HEAD, &head_url, None, None, DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        assert!(response.status().is_success());
+        assert_eq!(
+            response
+                .headers()
+                .get("x-rustfs-effective-ec-block-size")
+                .and_then(|v| v.to_str().ok()),
+            Some("1048576")
+        );
+        let object = s3.get_object().bucket(bucket).key(destination).send().await?;
+        assert_eq!(object.content_encoding(), Some("gzip"));
+        let bytes = object.body.collect().await?.into_bytes();
+        assert_eq!(bytes, source_bytes);
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(bytes.as_ref()).read_to_end(&mut decoded)?;
+        assert_eq!(decoded, plaintext);
+    }
+    Ok(())
+}
+
+async fn check_move_overwrite(client: &Client, s3_url: &str) -> Result<()> {
+    let s3 = crate::protocols::sftp_helpers::build_test_s3_client(s3_url);
+    let bucket = "webdav-move-overwrite";
+    s3.create_bucket().bucket(bucket).send().await?;
+    let objects = [("a/x", "x"), ("a/y", "y"), ("other/sub/data", "data")];
+    for (key, body) in objects {
+        s3.put_object()
+            .bucket(bucket)
+            .key(key)
+            .metadata("origin", key)
+            .content_type("text/plain")
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(body.as_bytes()))
+            .send()
+            .await?;
+    }
+
+    let move_request = |from: &str, to: &str| {
+        client
+            .request(
+                Method::from_bytes(b"MOVE").expect("valid MOVE method"),
+                format!("http://{WEBDAV_ADDRESS}/{bucket}/{from}"),
+            )
+            .header("Authorization", basic_auth_header())
+            .header("Destination", format!("/{bucket}/{to}"))
+    };
+    let response = move_request("a/", "a/x").header("Overwrite", "F").send().await?;
+    anyhow::ensure!(response.status() == 412, "Overwrite: F returned {}", response.status());
+
+    for (from, to) in [
+        ("a/", "a/x"),
+        ("other/", "other/sub/"),
+        ("a/x", "a/"),
+        ("other/sub/", "other/"),
+    ] {
+        let response = move_request(from, to).send().await?;
+        anyhow::ensure!(response.status() == 403, "MOVE {from} to {to} returned {}", response.status());
+
+        let listing = s3.list_objects_v2().bucket(bucket).send().await?;
+        let keys: Vec<_> = listing.contents().iter().filter_map(|object| object.key()).collect();
+        anyhow::ensure!(keys == objects.map(|(key, _)| key), "MOVE to {to} left keys {keys:?}");
+        for (key, body) in objects {
+            let object = s3.get_object().bucket(bucket).key(key).send().await?;
+            anyhow::ensure!(object.content_type() == Some("text/plain"), "content type changed for {key}");
+            anyhow::ensure!(
+                object.metadata().and_then(|m| m.get("origin")).map(String::as_str) == Some(key),
+                "metadata changed for {key}"
+            );
+            anyhow::ensure!(object.body.collect().await?.into_bytes() == body, "bytes changed for {key}");
+        }
+    }
+
+    let response = move_request("a/y", "a/x").send().await?;
+    anyhow::ensure!(response.status().is_success(), "sibling overwrite returned {}", response.status());
+    let replaced = s3.get_object().bucket(bucket).key("a/x").send().await?;
+    anyhow::ensure!(replaced.body.collect().await?.into_bytes() == "y", "overwrite did not replace a/x");
+    Ok(())
+}
+
 /// Test WebDAV: MKCOL (create bucket), PUT, GET, DELETE, PROPFIND operations
 pub async fn test_webdav_core_operations() -> Result<()> {
     let env = ProtocolTestEnvironment::new().map_err(|e| anyhow::anyhow!("{}", e))?;
-    let admin_base_url = format!("http://{}", S3_TEST_ADDRESS);
-
-    // Start server manually
     info!("Starting WebDAV server on {}", WEBDAV_ADDRESS);
-    let binary_path = rustfs_binary_path_with_features(Some("webdav"));
-    let mut server_process = Command::new(&binary_path)
-        .arg("--address")
-        .arg(S3_TEST_ADDRESS)
-        .env("RUSTFS_CONSOLE_ENABLE", "false")
-        .env("RUSTFS_WEBDAV_ENABLE", "true")
-        .env("RUSTFS_WEBDAV_ADDRESS", WEBDAV_ADDRESS)
-        .env("RUSTFS_WEBDAV_TLS_ENABLED", "false") // No TLS for testing
-        .arg(&env.temp_dir)
-        .spawn()?;
+    let (mut server_process, admin_base_url) = start_webdav(
+        &env,
+        S3_TEST_ADDRESS,
+        WEBDAV_ADDRESS,
+        &[
+            (rustfs_config::ENV_EC_BLOCK_SIZE_HINT_ENABLE, "true"),
+            (rustfs_config::ENV_EC_BLOCK_SIZE_HINT_FLEET_CONFIRMED, "true"),
+        ],
+    )
+    .await?;
 
-    // Ensure server is cleaned up even on failure
     let result = async {
-        // Wait for server to be ready
-        ProtocolTestEnvironment::wait_for_port_ready(WEBDAV_PORT, 30)
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-
         let client = create_client();
         let auth_header = basic_auth_header();
         let base_url = format!("http://{}", WEBDAV_ADDRESS);
+        let s3_base_url = format!("http://{S3_TEST_ADDRESS}");
+
+        check_unsupported_copy(&client, &base_url, &s3_base_url).await?;
 
         // Test PROPFIND at root (list buckets)
         info!("Testing WebDAV: PROPFIND at root (list buckets)");
@@ -597,6 +885,9 @@ pub async fn test_webdav_core_operations() -> Result<()> {
         );
         info!("PASS: File in renamed nested directory has correct content");
 
+        check_move_metadata(&client, &s3_base_url, bucket_name).await?;
+        check_move_overwrite(&client, &s3_base_url).await?;
+
         // Test directory MOVE authz failure does not create partial destination writes
         info!("Testing WebDAV: directory MOVE denied by missing DeleteObject must not create partial writes");
         let restricted_bucket = "webdav-authz-bucket";
@@ -759,6 +1050,7 @@ pub async fn test_webdav_core_operations() -> Result<()> {
         );
         info!("PASS: WebDAV authentication failure (GHSA-3p3x) test successful");
 
+        propfind_lists_all_s3_pages(&client, &base_url, &s3_base_url).await?;
         info!("WebDAV core tests passed");
         Ok(())
     }
@@ -776,26 +1068,98 @@ async fn test_webdav_core_operations_direct() -> Result<()> {
     test_webdav_core_operations().await
 }
 
+async fn propfind_lists_all_s3_pages(client: &Client, base_url: &str, s3_url: &str) -> Result<()> {
+    use crate::common::build_test_s3_config;
+    use aws_sdk_s3::primitives::ByteStream;
+    use futures::{StreamExt, TryStreamExt, stream};
+    use quick_xml::{Reader, events::Event};
+
+    let config = build_test_s3_config(s3_url, DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY, None, "webdav");
+    let s3 = aws_sdk_s3::Client::from_conf(config);
+    let bucket = "webdav-pages";
+    s3.create_bucket().bucket(bucket).send().await?;
+    let put = |key: String| {
+        s3.put_object()
+            .bucket(bucket)
+            .key(key)
+            .body(ByteStream::from_static(b"x"))
+            .send()
+    };
+    stream::iter((0..999).map(|i| put(format!("logs/rec{i:04}"))))
+        .buffer_unordered(16)
+        .try_for_each(|_| async { Ok(()) })
+        .await?;
+    put("logs/sub/one".into()).await?;
+    let list = || s3.list_objects_v2().bucket(bucket).prefix("logs/").delimiter("/");
+    assert_eq!(list().send().await?.key_count(), Some(1000));
+    put("logs/zz-new/leaf".into()).await?;
+    put("logs/zzz".into()).await?;
+
+    let first = list().send().await?;
+    let second = list()
+        .set_continuation_token(first.next_continuation_token().map(str::to_owned))
+        .send()
+        .await?;
+    assert_eq!((first.key_count(), second.key_count()), (Some(1000), Some(2)));
+    let path = format!("/{bucket}/logs/");
+    let mut expected = vec![(path.clone(), true)];
+    for page in [first, second] {
+        for object in page.contents() {
+            expected.push((format!("/{bucket}/{}", object.key().expect("S3 key")), false));
+        }
+        for dir in page.common_prefixes() {
+            expected.push((format!("/{bucket}/{}", dir.prefix().expect("S3 prefix")), true));
+        }
+    }
+    assert_eq!(expected.iter().filter(|(_, dir)| !dir).count(), 1000);
+    expected.sort();
+    expected.dedup();
+    assert_eq!(expected.len(), 1003);
+
+    for depth in ["0", "1"] {
+        let response = client
+            .request(Method::from_bytes(b"PROPFIND")?, format!("{base_url}{path}"))
+            .header("Authorization", basic_auth_header())
+            .header("Depth", depth)
+            .send()
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::MULTI_STATUS);
+        let body = response.text().await?;
+        let mut reader = Reader::from_str(&body);
+        let mut actual = Vec::new();
+        let mut href = None;
+        let mut collection = false;
+        loop {
+            match reader.read_event()? {
+                Event::Start(tag) if tag.local_name().as_ref() == "href" => {
+                    href = Some(reader.read_text(tag.name())?.to_string())
+                }
+                Event::Start(tag) | Event::Empty(tag) if tag.local_name().as_ref() == "collection" => collection = true,
+                Event::End(tag) if tag.local_name().as_ref() == "response" => {
+                    actual.push((href.take().expect("DAV response href"), collection));
+                    collection = false;
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        actual.sort();
+        if depth == "0" {
+            assert_eq!(actual, [(path.clone(), true)]);
+        } else {
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!(actual, expected);
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_webdav_content_type_directory_marker() -> Result<()> {
     let env = ProtocolTestEnvironment::new().map_err(|e| anyhow::anyhow!("{}", e))?;
-    let admin_base_url = format!("http://{}", S3_TEST_ADDRESS);
-    let binary_path = rustfs_binary_path_with_features(Some("webdav"));
-    let mut server_process = Command::new(&binary_path)
-        .arg("--address")
-        .arg(S3_TEST_ADDRESS)
-        .env("RUSTFS_CONSOLE_ENABLE", "false")
-        .env("RUSTFS_WEBDAV_ENABLE", "true")
-        .env("RUSTFS_WEBDAV_ADDRESS", WEBDAV_ADDRESS)
-        .env("RUSTFS_WEBDAV_TLS_ENABLED", "false")
-        .arg(&env.temp_dir)
-        .spawn()?;
+    let (mut server_process, _) = start_webdav(&env, S3_TEST_ADDRESS, WEBDAV_ADDRESS, &[]).await?;
 
     let result = async {
-        ProtocolTestEnvironment::wait_for_port_ready(WEBDAV_PORT, 30)
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-
         let client = create_client();
         let bucket_name = "webdav-content-type-bucket";
         let directory_name = "content-type-directory";
@@ -828,7 +1192,7 @@ async fn test_webdav_content_type_directory_marker() -> Result<()> {
             mkcol_directory.status()
         );
 
-        let head_url = format!("{}/{}/{}/", admin_base_url, bucket_name, directory_name);
+        let head_url = format!("http://{S3_TEST_ADDRESS}/{bucket_name}/{directory_name}/");
         let head = signed_s3_request(http::Method::HEAD, &head_url, None, None, DEFAULT_ACCESS_KEY, DEFAULT_SECRET_KEY)
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -935,38 +1299,17 @@ async fn set_bucket_quota_with_retry(admin_base_url: &str, bucket: &str, quota_b
 pub async fn test_webdav_quota_reporting() -> Result<()> {
     // Dedicated ports: the core WebDAV test owns 9010/9080.
     const QUOTA_S3_ADDRESS: &str = "127.0.0.1:9011";
-    const QUOTA_WEBDAV_PORT: u16 = 9081;
     const QUOTA_WEBDAV_ADDRESS: &str = "127.0.0.1:9081";
     const QUOTA_LIMIT: u64 = 1_073_741_824; // 1 GiB
     const OBJECT_CONTENT: &[u8] = b"Hello, WebDAV!";
 
     let env = ProtocolTestEnvironment::new().map_err(|e| anyhow::anyhow!("{}", e))?;
-    let admin_base_url = format!("http://{QUOTA_S3_ADDRESS}");
-
     info!("Starting WebDAV server on {}", QUOTA_WEBDAV_ADDRESS);
-    let binary_path = rustfs_binary_path_with_features(Some("webdav"));
-    let mut server_command = Command::new(&binary_path);
-    server_command
-        .arg("--address")
-        .arg(QUOTA_S3_ADDRESS)
-        .env("RUSTFS_CONSOLE_ENABLE", "false")
-        .env("RUSTFS_WEBDAV_ENABLE", "true")
-        .env("RUSTFS_WEBDAV_ADDRESS", QUOTA_WEBDAV_ADDRESS)
-        .env("RUSTFS_WEBDAV_TLS_ENABLED", "false") // No TLS for testing
-        .arg(&env.temp_dir);
-    // Quota-mode reporting reads the data-usage scanner cache; run the scanner
-    // on a fast cycle so the uploaded object converges quickly.
-    for (key, value) in FAST_DATA_USAGE_SCANNER_ENV {
-        server_command.env(key, value);
-    }
-    let mut server_process = server_command.spawn()?;
+    // Quota reporting reads the scanner cache. Keep its fast cycle for the uploaded object.
+    let (mut server_process, admin_base_url) =
+        start_webdav(&env, QUOTA_S3_ADDRESS, QUOTA_WEBDAV_ADDRESS, FAST_DATA_USAGE_SCANNER_ENV).await?;
 
-    // Ensure server is cleaned up even on failure
     let result = async {
-        ProtocolTestEnvironment::wait_for_port_ready(QUOTA_WEBDAV_PORT, 30)
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-
         let client = create_client();
         let auth_header = basic_auth_header();
         let base_url = format!("http://{QUOTA_WEBDAV_ADDRESS}");

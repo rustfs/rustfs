@@ -10,7 +10,8 @@ use crate::table_catalog::{
     METRIC_VECTOR_MAINTENANCE_MEMORY_PEAK_BYTES, METRIC_VECTOR_MAINTENANCE_MEMORY_REJECTIONS_TOTAL,
     METRIC_VECTOR_MAINTENANCE_QUEUE_EVENTS_TOTAL, METRIC_VECTOR_MAINTENANCE_RETRIES_TOTAL, METRIC_VECTOR_MAINTENANCE_TASKS_TOTAL,
     METRIC_VECTOR_QUERIES_TOTAL, METRIC_VECTOR_QUERY_BYTES_READ_TOTAL, METRIC_VECTOR_QUERY_FALLBACKS_TOTAL,
-    METRIC_VECTOR_QUERY_ROWS_READ_TOTAL, VectorIndexBuildEligibility, VectorIndexKind, VectorMaintenanceExecutionContext,
+    METRIC_VECTOR_QUERY_ROWS_READ_TOTAL, METRIC_VECTOR_QUERY_TEXT_FRAGMENTS_TOTAL, METRIC_VECTOR_QUERY_TEXT_ROWS_SCANNED_TOTAL,
+    METRIC_VECTOR_QUERY_TEXT_TOTAL, VectorIndexBuildEligibility, VectorIndexKind, VectorMaintenanceExecutionContext,
     VectorMaintenanceFailureCode, VectorMaintenanceInputV1, VectorMaintenanceJobState, VectorMaintenanceKind,
     VectorMaintenanceOrigin, VectorMaintenancePreparationAction, VectorMaintenanceResourceV1, VectorMaintenanceRuntimeConfig,
     VectorMaintenanceScheduler, VectorMaintenanceSemanticSpec, VectorMaintenanceSourceKind, VectorMaintenanceSourceV1,
@@ -149,7 +150,7 @@ async fn maintenance_execution_env(
 #[test]
 #[serial_test::serial]
 fn vector_query_modes_index_states_and_maintenance_lifecycle_emit_exact_telemetry() {
-    run_large_stack_test("vector-observability-query-and-maintenance-lifecycle", || async {
+    let run = || async {
         let recorder = DebuggingRecorder::new();
         let snapshotter = MetricsAccumulator::new(recorder.snapshotter());
         let _guard = metrics::set_default_local_recorder(&recorder);
@@ -980,11 +981,26 @@ fn vector_query_modes_index_states_and_maintenance_lifecycle_emit_exact_telemetr
         let q_ft = diagnostics.snapshot().queries.last().cloned().unwrap();
         assert_eq!(q_ft.mode, VectorQueryMode::FullText);
         assert_eq!(q_ft.outcome, VectorQueryOutcome::Success);
-        assert_eq!(q_ft.index_state, VectorQueryIndexState::QueryUsedIndex);
+        assert_eq!(q_ft.index_state, VectorQueryIndexState::NotEligible);
         assert_eq!(q_ft.ann_index_kind, Some(VectorIndexKind::FullText));
-        assert!(q_ft.index_built && q_ft.index_used);
+        assert!(!q_ft.index_built && !q_ft.index_used);
         assert_eq!(q_ft.returned_count, 100);
-        assert!(q_ft.rows_read >= 1040, "BM25 stats + candidate scan rows recorded");
+        assert_eq!(q_ft.text.path(), "scan");
+        assert_eq!(q_ft.text.text_rows_scanned, 2 * 1040);
+        assert_eq!(q_ft.rows_read, q_ft.text.text_rows_scanned);
+        let scan_labels = &[("mode", "full_text"), ("text_path", "scan")];
+        assert_eq!(
+            counter_value(&snapshotter, METRIC_VECTOR_QUERY_TEXT_ROWS_SCANNED_TOTAL, scan_labels),
+            q_ft.text.text_rows_scanned
+        );
+        assert_eq!(
+            counter_value(
+                &snapshotter,
+                METRIC_VECTOR_QUERY_TEXT_FRAGMENTS_TOTAL,
+                &[("mode", "full_text"), ("text_path", "scan"), ("source", "scanned")],
+            ),
+            q_ft.text.scanned_fragments
+        );
         assert!(q_ft.bytes_read > 0);
 
         // Pagination continuation query.
@@ -1008,6 +1024,8 @@ fn vector_query_modes_index_states_and_maintenance_lifecycle_emit_exact_telemetr
         let q_page = diagnostics.snapshot().queries.last().cloned().unwrap();
         assert_eq!(q_page.mode, VectorQueryMode::Pagination);
         assert_eq!(q_page.outcome, VectorQueryOutcome::Success);
+        assert_eq!(q_page.text, Default::default());
+        assert_eq!(counter_value(&snapshotter, METRIC_VECTOR_QUERY_TEXT_TOTAL, scan_labels), 1);
         assert_eq!(
             q_page.rows_read, 0,
             "pagination resume without returnMetadata deserializes .session candidates without reading dataset rows"
@@ -1036,7 +1054,8 @@ fn vector_query_modes_index_states_and_maintenance_lifecycle_emit_exact_telemetr
         assert_eq!(q_hybrid_hit.index_state, VectorQueryIndexState::QueryUsedIndex);
         assert!(q_hybrid_hit.index_built && q_hybrid_hit.index_used);
         assert_eq!(q_hybrid_hit.fallback_reason, VectorQueryFallbackReason::None);
-        assert!(q_hybrid_hit.rows_read > 1040);
+        assert_eq!(q_hybrid_hit.text, q_ft.text);
+        assert!(q_hybrid_hit.rows_read > q_hybrid_hit.text.text_rows_scanned);
 
         // Hybrid query falling back on vector leg (subnormal queryVector)!
         fixture
@@ -1056,6 +1075,12 @@ fn vector_query_modes_index_states_and_maintenance_lifecycle_emit_exact_telemetr
         assert_eq!(q_hybrid_fb.mode, VectorQueryMode::Hybrid);
         assert_eq!(q_hybrid_fb.index_state, VectorQueryIndexState::BuildCompletedUnused);
         assert_eq!(q_hybrid_fb.fallback_reason, VectorQueryFallbackReason::QueryNumericIneligible);
+        assert_eq!(q_hybrid_fb.text, q_ft.text);
+        assert_eq!(q_hybrid_fb.rows_read, 1040 + q_hybrid_fb.text.text_rows_scanned);
+        assert_eq!(
+            counter_value(&snapshotter, METRIC_VECTOR_QUERY_TEXT_TOTAL, &[("mode", "hybrid"), ("text_path", "scan")]),
+            2
+        );
         assert_eq!(
             counter_value(
                 &snapshotter,
@@ -1112,6 +1137,9 @@ fn vector_query_modes_index_states_and_maintenance_lifecycle_emit_exact_telemetr
             )
             .is_empty()
         );
+    };
+    temp_env::with_var(rustfs_config::ENV_S3VECTORS_INVERTED_INDEX_WRITE, Some("false"), || {
+        run_large_stack_test("vector-observability-query-and-maintenance-lifecycle", run)
     });
 }
 
@@ -1616,6 +1644,8 @@ fn vector_metrics_cardinality_stays_constant_and_never_leaks_sensitive_values() 
         let sentinel_vector_key = "SENTINEL_PRIVATE_DOC_KEY_9910";
         let sentinel_float_val: f32 = 0.731_951_24;
         let sentinel_float_str = format!("{sentinel_float_val}");
+        // Also catch shorter or widened float renderings without matching digits inside integer timings.
+        let sentinel_float_prefix = format!("{sentinel_float_val:.6}");
 
         let exercise_bucket_and_indexes = |bucket_name: String, index_names: Vec<String>| {
             let authed = &authed_fixture;
@@ -1821,14 +1851,16 @@ fn vector_metrics_cardinality_stays_constant_and_never_leaks_sensitive_values() 
         run_maintenance_pass().await;
 
         let scaled_vector_series = vector_series_keys();
-        assert_eq!(
-            scaled_vector_series, baseline_vector_series,
+        assert!(
+            scaled_vector_series == baseline_vector_series,
             "rustfs_vector_* metric series count MUST remain strictly constant when scaling from 2 indexes to 20 indexes across 7 buckets!"
         );
 
         // Verify every label key on every rustfs_vector_* metric belongs strictly to the closed enum schema.
         let allowed_label_keys: BTreeSet<&str> = BTreeSet::from([
             "mode",
+            "text_path",
+            "source",
             "outcome",
             "index_state",
             "index_used",
@@ -1841,12 +1873,9 @@ fn vector_metrics_cardinality_stays_constant_and_never_leaks_sensitive_values() 
             "failure_code",
             "direction",
         ]);
-        for (metric_name, labels) in &scaled_vector_series {
+        for (_, labels) in &scaled_vector_series {
             for key in labels.keys() {
-                assert!(
-                    allowed_label_keys.contains(key.as_str()),
-                    "unexpected label key {key:?} on metric {metric_name}"
-                );
+                assert!(allowed_label_keys.contains(key.as_str()), "unexpected vector metric label key");
             }
         }
 
@@ -1870,7 +1899,7 @@ fn vector_metrics_cardinality_stays_constant_and_never_leaks_sensitive_values() 
             sentinel_filter_value,
             sentinel_vector_key,
             sentinel_float_str.as_str(),
-            "731951",
+            sentinel_float_prefix.as_str(),
             "unconfigured_secret_field",
         ];
         for public_name in &all_public_names {
@@ -1880,16 +1909,13 @@ fn vector_metrics_cardinality_stays_constant_and_never_leaks_sensitive_values() 
         for sentinel in forbidden_sentinels {
             assert!(
                 !exported_series_json.contains(sentinel),
-                "sensitive sentinel {sentinel:?} leaked into exported metric series: {exported_series_json}"
+                "sensitive value leaked into exported metric series"
             );
             assert!(
                 !diag_json.contains(sentinel),
-                "sensitive sentinel {sentinel:?} leaked into serialized diagnostic snapshot: {diag_json}"
+                "sensitive value leaked into serialized diagnostic snapshot"
             );
-            assert!(
-                !diag_debug.contains(sentinel),
-                "sensitive sentinel {sentinel:?} leaked into Debug diagnostic snapshot"
-            );
+            assert!(!diag_debug.contains(sentinel), "sensitive value leaked into Debug diagnostic snapshot");
         }
         meter_provider.shutdown().unwrap();
     });

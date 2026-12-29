@@ -141,7 +141,7 @@ pub use profile_cpu::{
     save_signed_profile_export,
 };
 pub use profile_memory::export_memory_profile;
-pub use profile_threads::{capture_thread_profile, export_thread_profile};
+pub use profile_threads::{RuntimeThreadSampler, capture_thread_profile, export_thread_profile};
 pub(crate) use receipt_delivery::{DiagnosticReceiptDelivery, DiagnosticReceiptSender};
 pub use schedule::{
     DiagnosticCollectionPolicy, DiagnosticReceipt, DiagnosticScheduleError, DiagnosticScheduleRuntime, DiagnosticScheduleStatus,

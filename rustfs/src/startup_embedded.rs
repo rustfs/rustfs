@@ -20,7 +20,7 @@ use crate::{
     },
     startup_runtime_hooks::init_embedded_runtime_hooks,
     startup_server::{
-        EmbeddedStartupConfig, init_embedded_startup_listen_context, prepare_embedded_startup_config, start_embedded_http_server,
+        BoundHttpServers, EmbeddedStartupConfig, init_embedded_startup_listen_context, prepare_embedded_startup_config,
     },
     startup_services::{EmbeddedStartupServiceRuntime, init_embedded_startup_runtime_services},
     startup_shutdown::signal_embedded_startup_shutdown,
@@ -34,6 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) struct EmbeddedStartupArgs {
     address: String,
+    management_address: Option<String>,
     access_key: String,
     secret_key: String,
     volumes: Vec<String>,
@@ -44,6 +45,7 @@ impl EmbeddedStartupArgs {
     pub(crate) fn new_default() -> Self {
         Self {
             address: "127.0.0.1:9000".to_string(),
+            management_address: None,
             access_key: rustfs_credentials::DEFAULT_ACCESS_KEY.to_string(),
             secret_key: rustfs_credentials::DEFAULT_SECRET_KEY.to_string(),
             volumes: Vec::new(),
@@ -53,6 +55,10 @@ impl EmbeddedStartupArgs {
 
     pub(crate) fn set_address(&mut self, address: String) {
         self.address = address;
+    }
+
+    pub(crate) fn set_management_address(&mut self, address: String) {
+        self.management_address = Some(address);
     }
 
     pub(crate) fn set_access_key(&mut self, access_key: String) {
@@ -81,10 +87,11 @@ pub(crate) struct EmbeddedStartedServer {
     pub(crate) table_rename_recovery: crate::table_catalog::CatalogBackgroundTask,
     pub(crate) vector_maintenance: crate::table_catalog::CatalogBackgroundTask,
     pub(crate) bound_addr: SocketAddr,
+    pub(crate) management_addr: Option<SocketAddr>,
     pub(crate) access_key: String,
     pub(crate) secret_key: String,
     pub(crate) region: String,
-    pub(crate) shutdown_handle: ShutdownHandle,
+    pub(crate) shutdown_handles: Vec<ShutdownHandle>,
     pub(crate) cancel_token: CancellationToken,
     pub(crate) temp_dir: Option<PathBuf>,
     #[cfg(feature = "swift")]
@@ -108,6 +115,7 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
     async move {
         let EmbeddedStartupArgs {
             address,
+            management_address,
             access_key,
             secret_key,
             volumes,
@@ -132,12 +140,17 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
             bootstrap_instance_ctx()
         };
         let EmbeddedStartupConfig {
-            config,
+            mut config,
             identity,
             temp_dir_guard,
         } = prepare_embedded_startup_config(address, access_key, secret_key, volumes, region)
             .await
             .map_err(init_error)?;
+        if let Some(address) = management_address {
+            config.console_address = address;
+            config.admin_legacy_on_s3 = Some(false);
+        }
+        let listeners = BoundHttpServers::bind(&config)?;
 
         init_embedded_runtime_hooks(config.obs_endpoint.clone())
             .await
@@ -157,9 +170,13 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
                 .map_err(init_error)?;
 
         let server_ctx = ServerContextSlot::with_instance_context(instance_ctx.clone());
-        let http_server = start_embedded_http_server(&config, listen_context.readiness.clone(), server_ctx.clone()).await?;
-        let shutdown_handle = http_server.shutdown_handle;
-        let bound_addr = http_server.bound_addr;
+        let http_server = listeners.start(listen_context.readiness.clone(), server_ctx.clone()).await?;
+        let (data_shutdown, bound_addr) = http_server.data;
+        let mut shutdown_handles = vec![data_shutdown];
+        let management_addr = http_server.management.map(|(shutdown, addr)| {
+            shutdown_handles.push(shutdown);
+            addr
+        });
         let cancel_token = CancellationToken::new();
 
         crate::pool_reload::register_runtime(
@@ -186,7 +203,7 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
             Ok(runtime) => runtime,
             Err(err) => {
                 crate::pool_reload::unregister_runtime(&server_ctx);
-                signal_embedded_startup_shutdown(&shutdown_handle, &cancel_token);
+                signal_embedded_startup_shutdown(&shutdown_handles, &cancel_token);
                 return Err(init_error(err));
             }
         };
@@ -203,7 +220,7 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
         .await
         .map_err(|err| {
             crate::pool_reload::unregister_runtime(&credentials_slot);
-            signal_embedded_startup_shutdown(&shutdown_handle, &cancel_token);
+            signal_embedded_startup_shutdown(&shutdown_handles, &cancel_token);
             init_error(err)
         })?;
         let EmbeddedStartupServiceRuntime {
@@ -224,7 +241,7 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
             #[cfg(feature = "swift")]
             rustfs_protocols::swift::expiration_worker::stop_global_expiration_worker(swift_expiration_worker).await;
             crate::pool_reload::unregister_runtime(&credentials_slot);
-            signal_embedded_startup_shutdown(&shutdown_handle, &cancel_token);
+            signal_embedded_startup_shutdown(&shutdown_handles, &cancel_token);
             return Err(EmbeddedStartupError::Init(format!("runtime readiness: {err}")));
         }
 
@@ -239,10 +256,11 @@ pub(crate) async fn run_embedded_startup(args: EmbeddedStartupArgs) -> Result<Em
             table_rename_recovery,
             vector_maintenance,
             bound_addr,
+            management_addr,
             access_key: identity.access_key,
             secret_key: identity.secret_key,
             region: identity.region,
-            shutdown_handle,
+            shutdown_handles,
             cancel_token,
             temp_dir: temp_dir_guard.map(|guard| guard.keep()),
             #[cfg(feature = "swift")]
