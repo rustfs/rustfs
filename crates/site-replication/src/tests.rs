@@ -3487,6 +3487,82 @@ fn retry_identity_follows_the_deployment_across_moves_but_not_endpoint_reuse() {
 }
 
 #[test]
+fn persisted_v3_retries_fence_edits_and_classify_bucket_repairs_before_reconciliation() {
+    let legacy_edit = "/rustfs/admin/v3/site-replication/peer/edit";
+    let suffix = format!("?bucket=photos&operation={SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION}");
+    let legacy_bucket = format!("/rustfs/admin/v3/site-replication/peer/bucket-ops{suffix}");
+    let mut edit = drain_event("remote", legacy_edit, 2, None);
+    edit.edit_generation = Some(17);
+    let mut bucket = drain_event("remote", &legacy_bucket, 4, None);
+    bucket.id = "bucket-job".to_owned();
+    let state = SiteReplicationState {
+        retry_queue: vec![edit, bucket],
+        ..Default::default()
+    };
+    let bytes = serde_json::to_vec(&state).expect("persist queued deliveries");
+    let loaded = parse_site_replication_state(&bytes).expect("load before the first worker tick");
+    assert!(loaded.retry_queue_normalized);
+    let upgraded = serde_json::to_vec(&loaded).unwrap();
+    let persisted = parse_site_replication_state(&upgraded).unwrap();
+    assert!(!persisted.retry_queue_normalized);
+    assert_eq!(persisted.retry_queue.len(), 2);
+    assert_eq!(loaded.retry_queue.len(), 2);
+    let pending = &loaded.retry_queue[0];
+    assert_eq!(pending.path, SITE_REPLICATION_PEER_EDIT_PATH);
+    assert_eq!(pending.edit_generation, Some(17));
+    assert_eq!(pending.id, "evt-remote");
+    assert!(matches!(classify_site_replication_retry_event(pending), Some(RetryDrainAction::PeerEdit)));
+    let repair = &loaded.retry_queue[1];
+    assert_eq!(repair.path, format!("{SITE_REPLICATION_PEER_BUCKET_OPS_PATH}{suffix}"));
+    assert_eq!(repair.id, "bucket-job");
+    assert_eq!(repair.retry_count, 4);
+    assert!(matches!(
+        classify_site_replication_retry_event(repair),
+        Some(RetryDrainAction::BucketOpReplay { operation, bucket })
+            if operation == SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION && bucket == "photos"
+    ));
+}
+
+#[test]
+fn mixed_retry_keys_preserve_the_highest_edit_generation_after_a_late_failure() {
+    let remote = PeerInfo {
+        deployment_id: "remote".into(),
+        ..peer("remote", "https://remote.example.com")
+    };
+    let early = OffsetDateTime::UNIX_EPOCH;
+    let late = early + time::Duration::seconds(1);
+    let mut latest_edit = drain_event("remote", SITE_REPLICATION_PEER_EDIT_PATH, 2, Some(early));
+    latest_edit.edit_generation = Some(18);
+    let mut delayed_failure = drain_event("remote", "/rustfs/admin/v3/site-replication/peer/edit", 4, Some(late));
+    delayed_failure.edit_generation = Some(17);
+
+    for queue in [
+        vec![latest_edit.clone(), delayed_failure.clone()],
+        vec![delayed_failure, latest_edit],
+    ] {
+        let state = SiteReplicationState {
+            retry_queue: queue,
+            ..Default::default()
+        };
+        let mut queue = parse_site_replication_state(&serde_json::to_vec(&state).unwrap())
+            .unwrap()
+            .retry_queue;
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].updated_at, Some(late));
+        assert_eq!(queue[0].retry_count, 4);
+        assert_eq!(
+            settle_site_replication_retry_events(&mut queue, &remote, SITE_REPLICATION_PEER_EDIT_PATH, Some(17)),
+            0
+        );
+        assert_eq!(queue[0].edit_generation, Some(18));
+        assert_eq!(
+            settle_site_replication_retry_events(&mut queue, &remote, SITE_REPLICATION_PEER_EDIT_PATH, Some(18)),
+            1
+        );
+    }
+}
+
+#[test]
 fn retry_identity_keeps_legacy_rows_separate_when_the_endpoint_is_reused() {
     let mut queue = ["old", "new", "", ""]
         .map(|id| SiteReplicationRetryEvent {

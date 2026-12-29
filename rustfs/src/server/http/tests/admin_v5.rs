@@ -767,6 +767,43 @@ fn admin_v5_federated_service_account_uses_its_virtual_parent() {
 
 #[test]
 #[serial_test::serial]
+fn admin_v5_streams_client_and_peer_speed_tests_above_the_control_plane_limit() {
+    use crate::server::gateway_handlers::test_support::{CountedBody, signed_body_request};
+    use std::sync::atomic::Ordering;
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-speed-tests", || async {
+        let (_env, slot, _legacy) = admin_fixture().await;
+        let config = config::Config::new("127.0.0.1:9001", Vec::new());
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).expect("build the admin listener");
+        let payload = Bytes::from(vec![b'a'; 1024 * 1024 + 1]);
+        for (path, expected) in [
+            ("/rustfs/admin/media/v5/speedTest", StatusCode::OK),
+            ("/rustfs/admin/peer/v5/siteReplication/speedTest", StatusCode::NO_CONTENT),
+        ] {
+            let post = |user, secret| signed_body_request(Method::POST, path, "", user, secret, payload.clone());
+            // The streaming window bounds each frame, not the total request length.
+            let (oversized, _, _) = answer(edge.clone(), post(ROOT, ROOT_SECRET)).await;
+            assert_eq!(oversized, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+            let (frames, read) = CountedBody::new(payload.len());
+            let (status, _, body) = answer(edge.clone(), post(ROOT, ROOT_SECRET).map(|_| frames)).await;
+            assert_eq!(status, expected, "{path}");
+            assert_eq!(read.load(Ordering::SeqCst), payload.len(), "{path}");
+            if expected == StatusCode::OK {
+                let measured: Value = serde_json::from_slice(&body).expect("speed test result");
+                assert_eq!(measured["rx_bytes"], payload.len());
+            } else {
+                assert!(body.is_empty());
+            }
+            let (frames, read) = CountedBody::new(payload.len());
+            let (refused, _, _) = answer(edge.clone(), post("info-no-policy", USER_SECRET).map(|_| frames)).await;
+            assert_eq!(refused, StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(read.load(Ordering::SeqCst), 0, "{path}");
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn admin_v5_upload_preserves_early_refusals() {
     use crate::server::gateway_handlers::test_support::signed_body_request;
     use sha2::{Digest, Sha256};

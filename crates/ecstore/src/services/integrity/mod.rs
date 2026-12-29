@@ -165,7 +165,7 @@ async fn load(api: &Arc<ECStore>, bucket: &str, id: Uuid) -> Result<(Job, String
         Err(error) => return Err(error.into()),
     };
     let job: Job = serde_json::from_slice(&bytes)?;
-    job.request.validate()?;
+    job.request.validate_stored()?;
     if job.format_version != 1
         || job.bucket != bucket
         || job.id != id
@@ -269,6 +269,7 @@ async fn resume_current(api: Arc<ECStore>, bucket: &str, id: Uuid, expected: Opt
         save(&api, &job, Some(&etag), Some(&guard)).await?;
         return Ok(job);
     }
+    job.request.validate_execution_paths()?;
     if job.request.mode == JobMode::Migrate && !readiness().new_writes_enabled_here {
         return Err(IntegrityError::NotActivated);
     }

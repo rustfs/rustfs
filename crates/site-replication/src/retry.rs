@@ -93,6 +93,7 @@ pub fn collapsed_retry_queue_path(path: &str) -> Option<&'static str> {
 pub fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicationRetryEvent>) -> bool {
     let mut changed = false;
     let mut normalized: Vec<SiteReplicationRetryEvent> = Vec::with_capacity(queue.len());
+    let mut by_delivery = HashMap::with_capacity(queue.len());
     for mut event in queue.drain(..) {
         // Upgrade durable retry keys once, before deduplication. Old URLs
         // are never used for transport, even when recovering after a stop.
@@ -112,13 +113,19 @@ pub fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicationRetr
             changed = true;
         }
 
-        let duplicate = normalized.iter().position(|existing| {
-            existing.path == event.path && same_retry_deployment(&existing.peer_deployment_id, &event.peer_deployment_id)
-        });
-        let Some(index) = duplicate else {
+        // This now runs on every state read. Keep the first position for
+        // each bound delivery without merging historical, unbound rows.
+        let index = if event.peer_deployment_id.is_empty() {
+            normalized.len()
+        } else {
+            *by_delivery
+                .entry((event.peer_deployment_id.clone(), event.path.clone()))
+                .or_insert(normalized.len())
+        };
+        if index == normalized.len() {
             normalized.push(event);
             continue;
-        };
+        }
 
         changed = true;
         let existing = &mut normalized[index];
@@ -131,6 +138,9 @@ pub fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicationRetr
         // recording taints the merged entry, so only both-recorded merges
         // stay settleable.
         let deletions_recorded = existing.deletions_recorded && event.deletions_recorded;
+        // A delayed failure from an older edit may have the newest timestamp.
+        // Its diagnostics must not lower the generation required to settle.
+        let edit_generation = existing.edit_generation.max(event.edit_generation);
         if event_is_newer {
             let retry_count = existing.retry_count.max(event.retry_count);
             *existing = event;
@@ -139,6 +149,7 @@ pub fn normalize_collapsed_retry_queue_paths(queue: &mut Vec<SiteReplicationRetr
             existing.retry_count = existing.retry_count.max(event.retry_count);
         }
         existing.deletions_recorded = deletions_recorded;
+        existing.edit_generation = edit_generation;
         existing.failed = existing.retry_count >= SITE_REPLICATION_RETRY_FAILED_AFTER;
     }
     *queue = normalized;

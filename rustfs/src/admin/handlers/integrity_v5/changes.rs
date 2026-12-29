@@ -251,6 +251,10 @@ impl Change {
                 if job_etag(store.id, &job)? != *etag {
                     return Err(etag_mismatch());
                 }
+                // Reject legacy paths before reserving a request ID for a resume that cannot run.
+                if matches!(action, service::JobControl::Resume) {
+                    validate_manifest_admission(&job.request)?;
+                }
                 Ok(Pending::Control(job, *action))
             }
         }

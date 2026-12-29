@@ -86,26 +86,7 @@ impl IamSys<ObjectStore> {
                 return;
             };
             if let Some(references) = references {
-                self.store.retain_cached_groups(snapshot, name, &references.groups, now);
-                // A direct assignment miss can fall back to the legacy STS
-                // mapping. Force its next lookup to consult current storage.
-                snapshot.delete_sts_policy(name, now);
-                for (key, current) in references.services {
-                    if let Some(child) = current {
-                        snapshot.add_or_update_user(&key, &child, now);
-                    } else {
-                        snapshot.delete_user(&key, now);
-                        snapshot.delete_user_policy(&key, now);
-                    }
-                }
-                // A reset invalidates the issuing generation even on a peer
-                // whose session notification arrived after the parent's write.
-                let sessions = snapshot.state().sts_accounts.clone();
-                for (key, child) in sessions.iter() {
-                    if child.credentials.parent_user == name && user.sts_generation != child.sts_generation {
-                        snapshot.delete_sts_account(key, now);
-                    }
-                }
+                self.store.reconcile_owner_references(snapshot, name, user, references, now);
             }
             snapshot.add_or_update_user(name, user, now);
             match &mapping {

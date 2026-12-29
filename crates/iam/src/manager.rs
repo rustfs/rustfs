@@ -68,7 +68,7 @@ use tracing::{debug, error};
 
 const EVENT_USER_UPDATE_EXISTING: &str = "iam.user.update_existing";
 const LOG_COMPONENT_IAM: &str = "iam";
-const LOG_SUBSYSTEM_USERS: &str = "users";
+pub(crate) const LOG_SUBSYSTEM_USERS: &str = "users";
 
 const IAM_FORMAT_FILE: &str = "format.json";
 const IAM_FORMAT_VERSION_1: i32 = 1;
@@ -140,6 +140,15 @@ pub(crate) fn is_virtual_parent_id(name: &str) -> bool {
         && base64_simd::URL_SAFE_NO_PAD
             .decode_to_vec(name.as_bytes())
             .is_ok_and(|bytes| bytes.len() == 32)
+}
+
+pub(crate) fn external_derived_identity(identity: &UserIdentity, kind: UserType) -> bool {
+    let parent = &identity.credentials.parent_user;
+    let claims = identity.credentials.claims_or_empty();
+    crate::is_root_access_key(parent)
+        || is_virtual_parent_id(parent)
+        || crate::sys::is_verified_federated_service_account(claims, parent)
+        || (kind == UserType::Sts && crate::sys::is_rustfs_oidc_claims(claims))
 }
 
 impl<T> IamCache<T>
@@ -346,15 +355,15 @@ where
 
         let parent_user = users_map.get(access_key).map(|svc| svc.credentials.parent_user.clone());
 
-        if let Some(parent_user) = parent_user {
-            match self.api.load_user(&parent_user, UserType::Reg, &mut users_map).await {
+        if let Some(parent_user) = parent_user.as_deref() {
+            match self.api.load_user(parent_user, UserType::Reg, &mut users_map).await {
                 Ok(()) => {}
                 Err(err) if is_err_no_such_user(&err) => {}
                 Err(err) => return Err(err),
             }
             let _ = self
                 .api
-                .load_mapped_policy(&parent_user, UserType::Reg, false, &mut user_policy_map)
+                .load_mapped_policy(parent_user, UserType::Reg, false, &mut user_policy_map)
                 .await;
         } else {
             match self.api.load_user(access_key, UserType::Reg, &mut users_map).await {
@@ -410,8 +419,9 @@ where
             return Ok(());
         }
 
-        self.cache.with_write_lock(|cache| {
-            let now = OffsetDateTime::now_utc();
+        // An authentication lookup can reach storage before LoadUser.
+        let owner = parent_user.as_deref().unwrap_or(access_key);
+        self.publish_user_load(users_map.get(owner).map(|user| (owner, user)), |cache, now| {
             for (key, user) in users_map.iter() {
                 cache.add_or_update_user(key, user, now);
             }
@@ -427,9 +437,8 @@ where
             for (key, policy_doc) in policy_docs_map.iter() {
                 cache.add_or_update_policy_doc(key, policy_doc, now);
             }
-        });
-
-        Ok(())
+        })
+        .await
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
@@ -1840,9 +1849,20 @@ where
                 return Err(Error::AccessKeyAlreadyExists);
             }
         }
-        let observed = self.api.distributed().then(|| users.get(access_key).cloned());
+        let cached = users.get(access_key).cloned();
         drop(cache);
         drop(users);
+        // A standalone cold cache can miss an existing account. Establish
+        // absence before treating the upsert as a create, and require that
+        // absence again at the conditional write.
+        let observed = if self.api.distributed() {
+            Some(cached)
+        } else if self.api.owns_user_cascade() && cached.is_none() && self.api.regular_user_revision(access_key).await?.is_none()
+        {
+            Some(None)
+        } else {
+            None
+        };
 
         let status = {
             match &args.status {
@@ -1863,7 +1883,16 @@ where
             .upsert_observed_user(access_key, &mut user_entry, allow_status_change, observed.as_ref().map(Option::as_ref))
             .await?;
 
-        self.update_user_with_claims(access_key, user_entry, false)?;
+        if matches!(observed, Some(None)) {
+            // Only a confirmed create can discard orphan grants. Publish
+            // the new owner in the same cache transaction as their removal.
+            self.cache.with_write_lock(|cache| {
+                self.forget_regular_user(cache, access_key, updated_at);
+                cache.add_or_update_user(access_key, &user_entry, updated_at);
+            });
+        } else {
+            self.update_user_with_claims(access_key, user_entry, false)?;
+        }
 
         Ok((updated_at, secret_changed, parent_guard))
     }
@@ -1951,7 +1980,7 @@ where
             None
         };
 
-        if utype == UserType::Reg && self.api.distributed() {
+        if utype == UserType::Reg && self.api.owns_user_cascade() {
             let observed = self.cache.snapshot().users.get(access_key).cloned();
             self.api.delete_shared_user(access_key, Some(observed.as_ref())).await?;
             let now = OffsetDateTime::now_utc();
@@ -2712,17 +2741,98 @@ where
         }
     }
 
+    async fn publish_user_load(
+        &self,
+        owner: Option<(&str, &UserIdentity)>,
+        publish: impl Fn(&mut LockedCache, OffsetDateTime),
+    ) -> Result<()> {
+        // A lazy lookup already holds the STS and policy gates. Recheck the
+        // observed partitions at publication instead of reversing lock order.
+        for _ in 0..2 {
+            let replacement = if let Some((name, user)) = owner
+                && self.api.owns_user_cascade()
+                && self
+                    .cache
+                    .snapshot()
+                    .users
+                    .get(name)
+                    .is_none_or(|old| old.sts_generation != user.sts_generation)
+            {
+                // Grants and service keys can arrive before the first LoadUser.
+                Some((name, user, self.api.load_cached_owner_references(name, &self.cache).await?))
+            } else {
+                None
+            };
+            let published = self.cache.with_write_lock(|cache| {
+                let now = OffsetDateTime::now_utc();
+                if let Some((name, user, references)) = replacement {
+                    let current = cache.state();
+                    if (!references.services.is_empty() && !Arc::ptr_eq(&references.before.users, &current.users))
+                        || references.before.user_group_memberships.get(name) != current.user_group_memberships.get(name)
+                    {
+                        return false;
+                    }
+                    self.reconcile_owner_references(cache, name, user, references, now);
+                }
+                publish(cache, now);
+                true
+            });
+            if published {
+                return Ok(());
+            }
+        }
+        Err(Error::UserRevisionMismatch)
+    }
+
+    pub(crate) fn reconcile_owner_references(
+        &self,
+        snapshot: &mut LockedCache,
+        name: &str,
+        user: &UserIdentity,
+        references: crate::store::CachedOwnerReferences,
+        now: OffsetDateTime,
+    ) {
+        self.retain_cached_groups(snapshot, name, &references.groups, now);
+        // The caller publishes any current direct mapping in the same update.
+        snapshot.delete_user_policy(name, now);
+        // A direct assignment miss can fall back to the legacy STS
+        // mapping. Force its next lookup to consult current storage.
+        snapshot.delete_sts_policy(name, now);
+        for (key, current) in references.services {
+            if let Some(child) = current {
+                snapshot.add_or_update_user(&key, &child, now);
+            } else {
+                snapshot.delete_user(&key, now);
+                snapshot.delete_user_policy(&key, now);
+            }
+        }
+        // A reset invalidates the issuing generation even on a peer
+        // whose session notification arrived after the parent's write.
+        let sessions = snapshot.state().sts_accounts.clone();
+        for (key, child) in sessions.iter() {
+            if child.credentials.parent_user == name && user.sts_generation != child.sts_generation {
+                snapshot.delete_sts_account(key, now);
+            }
+        }
+    }
+
     pub(crate) fn forget_regular_user(&self, cache: &mut LockedCache, user: &str, now: OffsetDateTime) {
+        if crate::is_root_access_key(user) || is_virtual_parent_id(user) {
+            return;
+        }
         let identities = Arc::clone(&cache.state().users);
         for (key, child) in identities.iter() {
-            if child.credentials.parent_user == user && child.credentials.is_service_account() {
+            if child.credentials.parent_user == user
+                && child.credentials.is_service_account()
+                && !external_derived_identity(child, UserType::Svc)
+            {
                 cache.delete_user(key, now);
                 cache.delete_user_policy(key, now);
             }
         }
         let sessions = Arc::clone(&cache.state().sts_accounts);
         for (key, child) in sessions.iter() {
-            if child.credentials.parent_user == user {
+            if child.credentials.parent_user == user && !external_derived_identity(child, UserType::Sts) {
                 cache.delete_sts_account(key, now);
             }
         }
@@ -2893,7 +3003,8 @@ where
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
-        let _service_account_guard = if user_type == UserType::Svc {
+        let _service_account_guard = if user_type == UserType::Svc || (user_type == UserType::Reg && self.api.owns_user_cascade())
+        {
             Some(self.cache.service_account_mutation_lock().lock().await)
         } else {
             None
@@ -2905,7 +3016,7 @@ where
                 return Err(err);
             }
 
-            if user_type == UserType::Reg && self.api.distributed() {
+            if user_type == UserType::Reg && self.api.owns_user_cascade() {
                 // The writer already applied its cascade under the old owner.
                 // A delayed notification must never delete a new owner's keys.
                 self.cache
@@ -3043,8 +3154,7 @@ where
             UserType::None => {}
         }
 
-        self.cache.with_write_lock(|cache| {
-            let now = OffsetDateTime::now_utc();
+        self.publish_user_load((user_type == UserType::Reg).then_some((name, &u)), |cache, now| {
             match user_type {
                 UserType::Sts => {
                     cache.add_or_update_sts_account(name, &u, now);
@@ -3061,9 +3171,8 @@ where
             if let Some((name, policy)) = &sts_policy_update {
                 cache.add_or_update_sts_policy(name, policy, now);
             }
-        });
-
-        Ok(())
+        })
+        .await
     }
 }
 

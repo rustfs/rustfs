@@ -10,12 +10,11 @@ use super::{
     get_mapped_policy_path, get_user_identity_path, read_config_preserve_empty_with_metadata_opts, save_iam_config_with_opts,
     validate_iam_record_name, validate_regular_user_identity,
 };
-use crate::store::Store;
 use std::sync::Arc;
 
 #[cfg(test)]
 tokio::task_local! {
-    pub(crate) static FAIL_SECOND_IDENTITY_READ: std::cell::Cell<bool>;
+    pub(crate) static FAIL_IDENTITY_READ: std::cell::Cell<usize>;
 }
 
 #[derive(Clone)]
@@ -58,12 +57,7 @@ impl ObjectStore {
         // a generation marker, not an assignment.
         // A regular account with no direct mapping can also resolve an STS
         // parent mapping. A reused key must not inherit that fallback.
-        let kinds: &[UserType] = if self.distributed() {
-            &[UserType::Reg, UserType::Sts]
-        } else {
-            &[UserType::Reg]
-        };
-        for &kind in kinds {
+        for kind in [UserType::Reg, UserType::Sts] {
             let path = get_mapped_policy_path(name, kind, false);
             let record = read_config_preserve_empty_with_metadata_opts(self.api(), &path, &LoadMode::Locked.read_opts()).await;
             match record.map_err(Error::from) {
@@ -126,7 +120,14 @@ impl UserEdit {
 
     pub(crate) async fn current(&self, name: &str) -> Result<(UserIdentity, [u8; 16])> {
         #[cfg(test)]
-        if FAIL_SECOND_IDENTITY_READ.try_with(|seen| seen.replace(true)).unwrap_or(false) {
+        if FAIL_IDENTITY_READ
+            .try_with(|remaining| {
+                let count = remaining.get();
+                remaining.set(count.saturating_sub(1));
+                count == 1
+            })
+            .unwrap_or(false)
+        {
             return Err(Error::other("injected identity read-back failure"));
         }
         let (identity, revision) = read(self.api.clone(), name, &self.path, &self.options()?).await?;

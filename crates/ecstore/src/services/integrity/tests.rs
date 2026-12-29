@@ -645,6 +645,44 @@ async fn a_selected_audit_never_follows_a_replaced_null_version_or_accepts_a_sta
 
 #[tokio::test]
 #[serial_test::serial(shard_integrity_rollout)]
+async fn legacy_dot_segment_jobs_remain_readable_and_cancellable_but_cannot_run() {
+    let (_dirs, store, bucket) = fixture().await;
+    for mode in [JobMode::Audit, JobMode::Migrate] {
+        let created = create_job(store.clone(), &bucket, request(JobMode::Audit, "A".repeat(43) + "="))
+            .await
+            .expect("create");
+        let mut legacy = created;
+        legacy.request = request(mode, "A".repeat(43) + "=");
+        match mode {
+            JobMode::Audit => legacy.request.items[0].key = "inputs/./item.txt".into(),
+            JobMode::Migrate => legacy.request.items[0].target_key = Some("outputs/../item.txt".into()),
+        }
+        // Write the old format directly. The current save path reads the checkpoint back.
+        save_config_with_opts_quiet(
+            store.clone(),
+            &path(&bucket, legacy.id),
+            serde_json::to_vec(&legacy).expect("encode pre-upgrade checkpoint"),
+            &ObjectOptions::default(),
+        )
+        .await
+        .expect("write pre-upgrade checkpoint");
+        let observed = get_job(store.clone(), &bucket, legacy.id)
+            .await
+            .expect("read pre-upgrade job");
+        assert!(matches!(
+            control_if_current(store.clone(), &observed, JobControl::Resume).await,
+            Err(IntegrityError::Invalid("invalid object key"))
+        ));
+        let cancelled = control_if_current(store.clone(), &observed, JobControl::Cancel)
+            .await
+            .expect("cancel without changing the observed revision");
+        assert_eq!(cancelled.state, JobState::Cancelled);
+        assert_eq!(cancelled.revision, observed.revision + 1);
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(shard_integrity_rollout)]
 async fn conditional_pause_acknowledges_an_orphaned_worker_before_returning() {
     let (_dirs, store, bucket) = fixture().await;
     let created = create_job(store.clone(), &bucket, request(JobMode::Audit, "A".repeat(43) + "="))

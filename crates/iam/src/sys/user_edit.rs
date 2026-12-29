@@ -146,6 +146,7 @@ impl IamSys<ObjectStore> {
             Err(err) => return Err(err),
             Ok(_) => return Err(Error::AccessKeyAlreadyExists),
         }
+        self.store.api.finish_committed_removal(name, &edit).await?;
         self.ensure_unbound_user(name).await?;
         let mut identity = UserIdentity::new(Credentials {
             access_key: name.to_owned(),
@@ -473,6 +474,9 @@ impl PreparedUserChange<'_> {
                 cache.with_write_lock(|snapshot| {
                     let now = OffsetDateTime::now_utc();
                     snapshot.delete_user_policy(self.name, now);
+                    // The durable STS mapping is absent, but this node may
+                    // have missed the previous owner's removal notification.
+                    snapshot.delete_sts_policy(self.name, now);
                     snapshot.delete_user(self.name, now);
                 });
                 if let Some(site) = site
