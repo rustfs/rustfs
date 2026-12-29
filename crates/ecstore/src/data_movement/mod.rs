@@ -2229,7 +2229,7 @@ async fn inspect_system_record_targets(
         // Only an older migration-owned copy may be replaced in place.
         // Do not strand an interrupted write on a different pool.
         if let Some(owner) = owner {
-            store.check_decommission_system_record_capacity(owner, Some(idx)).await?;
+            store.check_decommission_system_record_capacity(owner, idx).await?;
         }
         return Ok(None);
     };
@@ -2237,16 +2237,27 @@ async fn inspect_system_record_targets(
         return Err(Error::ErasureWriteQuorum);
     }
     if let Some(owner) = owner {
-        let committed_pool = (copy == DataMovementCopy::Committed).then_some(idx);
-        let reserved = store.check_decommission_system_record_capacity(owner, committed_pool).await?;
-        if copy == DataMovementCopy::Committed {
-            if reserved {
+        let reserved = store.check_decommission_system_record_capacity(owner, idx).await?;
+        match copy {
+            DataMovementCopy::Superseded if reserved => {
+                // A later native overwrite can hide the result of an earlier
+                // attempt. Settle only this mutation on its original pool, using
+                // the size of the source and never that of the native update.
+                let bytes =
+                    usize::try_from(source.size).map_err(|_| Error::other("superseded system record has unknown source size"))?;
+                store
+                    .reconcile_decommission_capacity_after_overwrite_resume(owner, idx, bytes, true)
+                    .await?;
+            }
+            DataMovementCopy::Committed if reserved => {
                 store
                     .reconcile_decommission_capacity_for_preexisting_target(owner, idx, source, &target)
                     .await?;
-            } else if !is_owned_data_movement_target(&target) && !is_owned_data_movement_target(source) {
+            }
+            DataMovementCopy::Committed if !is_owned_data_movement_target(&target) && !is_owned_data_movement_target(source) => {
                 return Err(Error::PreconditionFailed);
             }
+            _ => {}
         }
     }
     Ok(Some(copy))
@@ -2263,9 +2274,15 @@ pub(crate) async fn verify_decommission_system_record_cleanup(
         name: object.to_owned(),
         ..Default::default()
     };
-    let source = find_data_movement_target_info(store, source_pool, bucket, &probe)
-        .await?
-        .ok_or(Error::ErasureWriteQuorum)?;
+    let Some(source) = find_data_movement_target_info(store, source_pool, bucket, &probe).await? else {
+        // A normal read can hide a dangling minority. Accept a clean
+        // deletion only after the same exact disk check used for cleanup.
+        let set = store.pools[source_pool].get_disks_by_key(object);
+        if set.load_file_info_versions_exact(bucket, object).await?.is_none() {
+            return Ok(());
+        }
+        return Err(Error::PreconditionFailed);
+    };
     if source.delete_marker
         || inspect_system_record_targets(store, source_pool, bucket, &source, None)
             .await?
@@ -2428,6 +2445,9 @@ async fn should_treat_data_movement_overwrite_as_complete(
     let requires_write_quorum = match copy {
         DataMovementCopy::Committed => true,
         DataMovementCopy::Superseded => {
+            // The winner of a racing create must obey the same incarnation
+            // boundary as a record observed before admission.
+            check_decommission_system_record(bucket, object_info, &target, src_pool_idx, target_pool_idx)?;
             !target.delete_marker
                 && !object_info.delete_marker
                 && decommission_system_record_kind(bucket, &object_info.name).is_some()
@@ -3268,10 +3288,13 @@ mod tests {
             ("config/iam/plugin-delegations/v1/app/owner.json", true),
             ("config/unrelated.json", false),
         ] {
+            verify_decommission_system_record_cleanup(&store, 0, bucket, key)
+                .await
+                .expect("a cleanly deleted source requires no target proof");
             let set = pool.get_disks_by_key(key);
             let disks = set.disk_inventory().await;
             assert_eq!(disks.len(), 2);
-            Box::pin(pool.put_object(
+            let published = Box::pin(pool.put_object(
                 bucket,
                 key,
                 &mut PutObjReader::from_vec(b"newer".to_vec()),
@@ -3286,8 +3309,30 @@ mod tests {
                 bucket: bucket.to_owned(),
                 name: key.to_owned(),
                 mod_time: Some(now - time::Duration::SECOND),
+                etag: published.etag,
                 ..Default::default()
             };
+            if key.ends_with(crate::bucket::metadata::BUCKET_INCARNATION_FILE) {
+                let conflicting = ObjectInfo {
+                    etag: Some("prior-incarnation".to_owned()),
+                    ..source.clone()
+                };
+                let error = should_treat_data_movement_overwrite_as_complete(
+                    &store,
+                    (0, 1),
+                    bucket,
+                    &conflicting,
+                    &Error::PreconditionFailed,
+                    true,
+                    DataMovementOverwriteCapacity {
+                        owner: None,
+                        expected_data_bytes: None,
+                    },
+                )
+                .await
+                .expect_err("a racing native write cannot replace the bucket incarnation");
+                assert!(matches!(data_movement_stage_source(&error), Some(Error::PreconditionFailed)));
+            }
             let adjudicate = || {
                 should_treat_data_movement_overwrite_as_complete(
                     &store,

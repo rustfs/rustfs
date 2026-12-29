@@ -12417,6 +12417,7 @@ pub struct DecommissionCapacityReservation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecommissionCapacityMutationMode {
     Durable,
+    SystemRecordPut,
     Temporary,
     NonGrowingReplacement,
     TemporaryRelease,
@@ -15224,6 +15225,31 @@ impl ECStore {
         .await
     }
 
+    /// A create-only system record PUT rejects a failed precondition before
+    /// publishing any target bytes. Multipart completion and other durable
+    /// mutations do not share this guarantee.
+    pub(crate) async fn run_decommission_capacity_system_record_put<T, F, Fut>(
+        &self,
+        target_pool_index: usize,
+        owner: DecommissionCapacityOwner,
+        expected_data_bytes: Option<usize>,
+        operation: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(Option<Arc<rustfs_lock::distributed_lock::LockLostSignal>>) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        self.run_decommission_capacity_mutation(
+            target_pool_index,
+            Some(owner),
+            expected_data_bytes,
+            DecommissionCapacityMutationMode::SystemRecordPut,
+            |_| None,
+            operation,
+        )
+        .await
+    }
+
     pub(crate) async fn reconcile_decommission_capacity_before_exact_delete(
         &self,
         bucket: &str,
@@ -15882,7 +15908,10 @@ impl ECStore {
         let mut operation = Some(operation);
 
         let fast_grant_key = if decommission_capacity_fast_batch_enabled()
-            && matches!(mode, DecommissionCapacityMutationMode::Durable)
+            && matches!(
+                mode,
+                DecommissionCapacityMutationMode::Durable | DecommissionCapacityMutationMode::SystemRecordPut
+            )
             && let Some(owner) = capacity_owner
             && let Some(data_bytes) = expected_data_bytes
             && data_bytes <= DECOMMISSION_CAPACITY_FAST_MAX_SINGLE_OBJECT_BYTES
@@ -16433,6 +16462,23 @@ impl ECStore {
                 now,
             )?
         } else {
+            // A rejection proves only this PUT did not publish. An equal-size
+            // retry adds nothing and a growing retry adds only the difference.
+            // Keep both earlier intents and any adopted inflight markers until
+            // an independent target quorum check can settle them.
+            let rejected_new_put = mode == DecommissionCapacityMutationMode::SystemRecordPut
+                && matches!(result, Err(Error::PreconditionFailed))
+                && pending_added > 0
+                && pending_added == expected_target_physical_bytes;
+            if rejected_new_put {
+                resolve_decommission_target_pending(
+                    &mut snapshot,
+                    source_pool_index,
+                    target_pool_index,
+                    pending_added,
+                    mutation_id,
+                )?;
+            }
             record_decommission_target_observation(
                 &mut snapshot,
                 source_pool_index,
@@ -16440,7 +16486,7 @@ impl ECStore {
                 observed_physical_bytes,
                 now,
             )?;
-            observed_physical_bytes > 0
+            rejected_new_put || observed_physical_bytes > 0
         };
         let capacity_result = if temporary_release {
             Ok(())
@@ -17877,12 +17923,12 @@ impl ECStore {
         }))
     }
 
-    /// A newer system record needs no new bytes. It cannot settle a prior
-    /// interrupted mutation, including an adopted intent on another pool.
+    /// A surviving system record can settle an earlier mutation on its own
+    /// pool only. Keep interrupted intents on other pools untouched.
     pub(crate) async fn check_decommission_system_record_capacity(
         &self,
         owner: DecommissionCapacityOwner,
-        resumable_pool: Option<usize>,
+        resumable_pool: usize,
     ) -> Result<bool> {
         let mutation_id = owner
             .mutation_id
@@ -17896,14 +17942,14 @@ impl ECStore {
             .filter(|reservation| reservation.admits_owner(owner, OffsetDateTime::now_utc()))
             .ok_or_else(|| decommission_capacity_blocked_error("system record reservation is stale"))?;
         if reservation.targets.iter().any(|t| {
-            (Some(t.pool_index) != resumable_pool)
+            t.pool_index != resumable_pool
                 && (t.pending_mutation_id == Some(mutation_id) || decommission_target_has_mutation_marker(t, mutation_id))
         }) {
             return Err(decommission_capacity_blocked_error(
                 "system record has an unresolved earlier capacity intent",
             ));
         }
-        Ok(reservation.targets.iter().any(|t| Some(t.pool_index) == resumable_pool))
+        Ok(reservation.targets.iter().any(|t| t.pool_index == resumable_pool))
     }
 
     pub(crate) async fn is_decommission_capacity_target_reserved(
@@ -25457,6 +25503,77 @@ mod tests {
         assert_superseding_system_record_requires_write_quorum("buckets/interop/.metadata.bin", 1).await;
     }
 
+    async fn reject_system_record_put_at_commit(store: &Arc<ECStore>, key: &str, id: uuid::Uuid) {
+        let owner = leftover_intent_test_owner(store, id).await;
+        let mut opts = ObjectOptions {
+            data_movement: true,
+            version_id: Some(data_movement::data_movement_exact_version_id(None)),
+            http_preconditions: Some(data_movement::data_movement_target_precondition()),
+            ..Default::default()
+        };
+        owner.apply_to(&mut opts);
+        // Enter after preflight as if a native PUT won while the migration was
+        // staging its body. Exercise the real locked If-None-Match rejection.
+        let mut data = crate::object_api::PutObjReader::from_vec(b"source".to_vec());
+        let (pool, result) = Box::pin(store.put_object_for_data_movement(RUSTFS_META_BUCKET, key, &mut data, &opts, None))
+            .await
+            .expect("admit the conditional PUT");
+        assert_eq!(pool, 1);
+        assert_eq!(result.expect_err("the newer record must win"), Error::PreconditionFailed);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11024_rejected_system_put_releases_new_intent_before_quorum_recheck() {
+        use crate::config::com::read_config;
+
+        let key = "config/iam/format.json";
+        let (_dirs, store, _peer) = Box::pin(system_record_decommission_fixture(key, 1, Duration::SECOND, &[0])).await;
+        reject_system_record_put_at_commit(&store, key, uuid::Uuid::new_v4()).await;
+        assert_no_system_record_capacity_charge(&store, key).await;
+
+        let set = store.pools[1].get_disks_by_key(key);
+        let disk = set.disks.write().await[1].take().expect("second target drive");
+        let deferred = run_system_record_decommission_entry(&store, key).await;
+        set.disks.write().await[1] = Some(disk);
+        let error = deferred.expect_err("read quorum alone must defer cleanup");
+        assert!(is_decommission_copy_quorum_deferral(&error), "{error:?}");
+        assert_eq!(read_config(store.pools[0].clone(), key).await.expect("retained source"), b"source");
+        assert_system_record_not_copied(&store, key, 1).await;
+        // An unrelated mutation must be able to reserve this target immediately.
+        Box::pin(leave_unfinalized_decommission_target_intent(&store, 1, uuid::Uuid::new_v4(), 1)).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11024_rejected_system_put_preserves_interrupted_and_adopted_intents() {
+        let key = "config/iam/format.json";
+        let (_dirs, store, _peer) = Box::pin(system_record_decommission_fixture(key, 1, Duration::SECOND, &[0])).await;
+        let id = uuid::Uuid::new_v4();
+        Box::pin(leave_unfinalized_decommission_target_intent(&store, 1, id, 1)).await;
+        // First grow the old intent, then reuse it at the same size.
+        for _ in 0..2 {
+            reject_system_record_put_at_commit(&store, key, id).await;
+            let pending = leftover_intent_test_target(&store, 1).await;
+            assert_eq!(pending.pending_mutation_id, Some(id));
+            assert_eq!(pending.pending_physical_bytes, 6);
+        }
+        let generation = store.active_decommission_generation(0).await.expect("generation");
+        Box::pin(store.adopt_previous_incarnation_decommission_capacity_intents(0, generation))
+            .await
+            .expect("adopt the interrupted intent");
+        reject_system_record_put_at_commit(&store, key, id).await;
+        assert_no_system_record_capacity_charge(&store, key).await;
+        let target = leftover_intent_test_target(&store, 1).await;
+        assert_eq!(target.inflight_physical_bytes, 6);
+        assert!(
+            target
+                .temporary_mutations
+                .iter()
+                .any(|m| m.mutation_id == decommission_adopted_intent_mutation_id(id))
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn issue_11024_unreserved_pool_conflict_prevents_copy_to_empty_pool() {
@@ -25605,16 +25722,14 @@ mod tests {
         let id = uuid::Uuid::new_v4();
         leave_unfinalized_decommission_target_intent(&store, 1, id, 6).await;
         let owner = leftover_intent_test_owner(&store, id).await;
-        for candidate in [None, Some(2)] {
-            let err = store
-                .check_decommission_system_record_capacity(owner, candidate)
-                .await
-                .expect_err("a different pool cannot settle an old intent");
-            assert!(is_decommission_capacity_blocked_error(&err));
-        }
+        let err = store
+            .check_decommission_system_record_capacity(owner, 2)
+            .await
+            .expect_err("a different pool cannot settle an old intent");
+        assert!(is_decommission_capacity_blocked_error(&err));
         assert!(
             store
-                .check_decommission_system_record_capacity(owner, Some(1))
+                .check_decommission_system_record_capacity(owner, 1)
                 .await
                 .expect("resume on the original pool")
         );
@@ -25622,7 +25737,7 @@ mod tests {
         let other = leftover_intent_test_owner(&store, uuid::Uuid::new_v4()).await;
         assert!(
             !store
-                .check_decommission_system_record_capacity(other, Some(2))
+                .check_decommission_system_record_capacity(other, 2)
                 .await
                 .expect("unrelated intent")
         );
@@ -25639,6 +25754,129 @@ mod tests {
     #[serial_test::serial]
     async fn issue_11024_superseding_replication_resync_record_requires_write_quorum() {
         assert_superseding_system_record_requires_write_quorum("buckets/interop/.replication/resync.bin", 1).await;
+    }
+
+    async fn assert_superseded_system_record_settles_interrupted_copy(adopt_before_resume: bool) {
+        use crate::config::com::read_config;
+        use crate::object_api::PutObjReader;
+
+        let (_dirs, store, _peer) =
+            Box::pin(crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None)).await;
+        let key = "config/iam/format.json";
+        let source = br#"{"version":1}"#;
+        let updated = br#"{"version":200}"#;
+        let now = OffsetDateTime::now_utc();
+        let write = async |pool: usize, body: &[u8], modified| {
+            Box::pin(store.pools[pool].put_object(
+                RUSTFS_META_BUCKET,
+                key,
+                &mut PutObjReader::from_vec(body.to_vec()),
+                &ObjectOptions {
+                    mod_time: Some(modified),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("publish system record");
+        };
+        write(0, source, now).await;
+        Box::pin(start_leftover_intent_test_decommission(
+            &store,
+            Vec::new(),
+            DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION,
+        ))
+        .await;
+        let generation = store.active_decommission_generation(0).await.expect("generation");
+        let owner = store
+            .decommission_capacity_owner_for_worker(0, generation)
+            .await
+            .expect("active worker")
+            .expect("capacity owner");
+        let versions = store.pools[0]
+            .get_disks_by_key(key)
+            .load_file_info_versions_exact(RUSTFS_META_BUCKET, key)
+            .await
+            .expect("read source versions")
+            .expect("source is present");
+        let id = decommission_capacity_version_mutation_id(owner, RUSTFS_META_BUCKET, &versions.versions[0]);
+        Box::pin(leave_unfinalized_decommission_target_intent(&store, 1, id, source.len())).await;
+        write(1, updated, now + Duration::SECOND).await;
+        if adopt_before_resume {
+            Box::pin(store.adopt_previous_incarnation_decommission_capacity_intents(0, generation))
+                .await
+                .expect("adopt the interrupted copy on restart");
+            let adopted = leftover_intent_test_target(&store, 1).await;
+            assert_eq!(adopted.pending_mutation_id, None);
+            assert_eq!(adopted.inflight_physical_bytes, source.len());
+            assert!(
+                adopted
+                    .temporary_mutations
+                    .iter()
+                    .any(|m| m.mutation_id == decommission_adopted_intent_mutation_id(id))
+            );
+        }
+
+        // Replay once after reconciliation but before source cleanup. The
+        // newer, differently sized record must neither be replaced nor charged.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let _fault = DecommissionTestFaultGuard::install(Arc::new({
+            let attempts = Arc::clone(&attempts);
+            move |stage, bucket, object, _, success| {
+                stage == DECOMMISSION_STAGE_MIGRATE_OBJECT
+                    && bucket == RUSTFS_META_BUCKET
+                    && object == key
+                    && success
+                    && attempts.fetch_add(1, Ordering::SeqCst) == 0
+            }
+        }));
+        run_system_record_decommission_entry(&store, key)
+            .await
+            .expect("resume on the same superseding target");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let missing = store.pools[0]
+            .get_object_info(RUSTFS_META_BUCKET, key, &ObjectOptions::default())
+            .await
+            .expect_err("retire the superseded source");
+        assert!(is_err_object_not_found(&missing), "{missing:?}");
+        assert_eq!(read_config(store.pools[1].clone(), key).await.expect("live update"), updated);
+
+        let mut persisted = PoolMeta::default();
+        Box::pin(persisted.load_no_lock_from_replicas(store.pools.clone()))
+            .await
+            .expect("reload the settled reservation");
+        let live = store.pool_meta.read().await;
+        let info = live.pools[0].decommission.as_ref().expect("entry counters");
+        assert_eq!((info.items_decommissioned, info.items_decommission_failed), (1, 0));
+        for meta in [&*live, &persisted] {
+            let reservation = meta.pools[0]
+                .decommission
+                .as_ref()
+                .and_then(|info| info.capacity_reservation.as_ref())
+                .expect("active reservation");
+            assert_eq!(reservation.committed_data_bytes, source.len());
+            assert_eq!(reservation.consumed_target_physical_bytes, source.len());
+            assert_eq!(reservation.pending_target_physical_bytes, 0);
+            assert_eq!(reservation.inflight_target_physical_bytes, 0);
+            let target = &reservation.targets[0];
+            assert_eq!(target.pool_index, 1);
+            assert_eq!(target.consumed_physical_bytes, source.len());
+            assert_eq!(target.pending_mutation_id, None);
+            assert_eq!(target.pending_physical_bytes, 0);
+            assert_eq!(target.inflight_physical_bytes, 0);
+            assert!(target.temporary_mutations.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11024_superseded_system_record_settles_pending_intent_on_same_target() {
+        assert_superseded_system_record_settles_interrupted_copy(false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11024_superseded_system_record_settles_adopted_intent_on_same_target() {
+        assert_superseded_system_record_settles_interrupted_copy(true).await;
     }
 
     #[tokio::test]

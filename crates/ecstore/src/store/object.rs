@@ -5471,6 +5471,20 @@ impl ECStore {
             };
             let result = if admit_at_commit {
                 publish(None).await
+            } else if let Some(owner) = capacity_owner
+                && !transition_opts.delete_marker
+                && crate::data_movement::decommission_system_record_kind(bucket, object_name).is_some()
+                && transition_opts
+                    .version_id
+                    .as_deref()
+                    .is_none_or(|id| Uuid::parse_str(id).is_ok_and(|version| version.is_nil()))
+                && transition_opts
+                    .http_preconditions
+                    .as_ref()
+                    .is_some_and(|p| p.if_none_match_value() == Some("*"))
+            {
+                self.run_decommission_capacity_system_record_put(idx, owner, expected_data_bytes, publish)
+                    .await
             } else {
                 self.run_decommission_capacity_admitted_mutation_with_capacity_lease(
                     idx,
