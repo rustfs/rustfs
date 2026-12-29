@@ -75,12 +75,24 @@ async fn monitor(target: rustfs_cgroup_resources::memory::MemoryTarget, cancel: 
         };
         pressure.publish();
         if rustfs_io_metrics::metrics_enabled() {
-            // The legacy split metrics can refer to the mount root in a nested cgroup.
+            // Leaf memory.current in bytes, including file cache. A missing sample yields NaN.
+            // In nested cgroups the legacy split metrics may describe the mount root.
             metrics::gauge!("rustfs_memory_usage_current_bytes").set(sample.map_or(f64::NAN, |s| s.current as f64));
+
+            // Effective soft target in bytes after applying both settings and the visible cap.
+            // Zero means the controller could not resolve a target for this sample.
             metrics::gauge!("rustfs_memory_usage_limit_bytes").set(limit.unwrap_or_default() as f64);
+
+            // Normal reports 0. Cold and High report 1 even if the kernel frees no pages.
             metrics::gauge!("rustfs_memory_reclaim_active").set(u8::from(pressure != MemoryPressure::Normal) as f64);
+
+            // Estimate the leaf working set as max(memory.current - inactive_file, 0) bytes.
+            // A missing sample yields NaN, distinct from a measured zero.
             metrics::gauge!("rustfs_memory_working_set_bytes").set(sample.map_or(f64::NAN, |s| s.working_set as f64));
+
             if over_since.is_some() {
+                // Count each sample strictly above the target, including the first one.
+                // Missed ticks are skipped and warning rate limits do not affect this count.
                 metrics::counter!("rustfs_memory_usage_over_limit_samples_total").increment(1);
             }
         }
