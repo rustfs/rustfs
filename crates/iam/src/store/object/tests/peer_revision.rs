@@ -8,6 +8,7 @@ use crate::{
     store::Store,
     sys::{BindingChange, IamSys, PolicyChange, UserChange},
 };
+use rustfs_test_utils::run_cascade_test;
 use serial_test::serial;
 
 #[tokio::test]
@@ -721,25 +722,6 @@ async fn initialized_dist_lock_user_store() -> (tempfile::TempDir, super::Object
         .await
         .expect("seed IAM format config");
     (temp, store)
-}
-
-// Real object deletion drives the full ECStore purge path. Keep the
-// larger stack local to these fixtures, including the runtime workers.
-fn run_cascade_test(test: impl AsyncFnOnce() + Send + 'static) {
-    std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_stack_size(8 * 1024 * 1024)
-                .enable_all()
-                .build()
-                .expect("build IAM cascade test runtime");
-            runtime.block_on(test());
-        })
-        .expect("spawn IAM cascade test thread")
-        .join()
-        .expect("IAM cascade test thread panicked");
 }
 
 #[test]

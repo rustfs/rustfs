@@ -915,6 +915,63 @@ async fn durable_iam_state_apply_iam_item_create_upsert_converges_expired_servic
 
 #[tokio::test]
 #[serial]
+async fn durable_iam_state_oidc_logout_blocks_late_console_grants() {
+    publish_ready_iam_context().await;
+    let iam = current_iam_handle().unwrap();
+    let now = OffsetDateTime::now_utc();
+    let subject = URL_SAFE_NO_PAD.encode_to_string(Uuid::new_v4().as_bytes().repeat(2));
+    let mut logout = sr_item(rustfs_madmin::SR_IAM_ITEM_CONSOLE_LOGOUT, now);
+    assert!(apply_iam_item(logout.clone()).await.is_err());
+    logout.console_logout = Some(rustfs_madmin::SRConsoleLogout {
+        target: subject.clone(),
+        subject: Some(subject.clone()),
+        id: URL_SAFE_NO_PAD.encode_to_string(Uuid::new_v4().as_bytes().repeat(2)),
+        issued_at: now.unix_timestamp(),
+        expires_at: now.unix_timestamp() + 3600,
+    });
+    apply_iam_item(logout).await.unwrap();
+
+    for delta in [0, 1] {
+        let parent = "replicated-console-parent";
+        let claims = HashMap::from([
+            ("iss".to_owned(), serde_json::json!("rustfs-oidc")),
+            ("oidc_provider".to_owned(), serde_json::json!("default")),
+            ("sub".to_owned(), serde_json::json!("alice")),
+            ("parent".to_owned(), serde_json::json!(parent)),
+            (OIDC_VIRTUAL_PARENT_CLAIM.to_owned(), serde_json::json!(parent)),
+            ("exp".to_owned(), serde_json::json!(now.unix_timestamp() + 3600)),
+            (
+                "x-rustfs-internal-oidc-console".to_owned(),
+                serde_json::json!({
+                    "subject": subject, "sid": null, "issued_at": now.unix_timestamp() + delta,
+                }),
+            ),
+        ]);
+        let cred =
+            rustfs_policy::auth::get_new_credentials_with_metadata(&claims, &current_token_signing_key().unwrap()).unwrap();
+        let mut item = sr_item(SR_IAM_ITEM_STS_ACC, now);
+        item.sts_credential = Some(SRSTSCredential {
+            access_key: cred.access_key.clone(),
+            secret_key: cred.secret_key,
+            session_token: cred.session_token,
+            parent_user: parent.to_owned(),
+            ..Default::default()
+        });
+        let mut stamped = item.clone();
+        stamped.sts_credential.as_mut().unwrap().parent_updated_at = Some(now);
+        let err = apply_iam_item(stamped)
+            .await
+            .expect_err("a Console grant cannot carry a regular parent revision");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidRequest);
+        assert!(!iam.check_key(&cred.access_key).await.unwrap().1);
+
+        apply_iam_item(item).await.unwrap();
+        assert_eq!(iam.check_key(&cred.access_key).await.unwrap().1, delta > 0);
+    }
+}
+
+#[tokio::test]
+#[serial]
 async fn durable_iam_state_apply_iam_item_accepts_minio_sts_account_item_type() {
     publish_ready_iam_context().await;
 
@@ -4050,6 +4107,226 @@ async fn test_site_replication_devnull_drains_body_beyond_admin_cap() {
     drain_site_replication_devnull(body)
         .await
         .expect("devnull must drain bodies larger than the admin body cap");
+}
+
+#[test]
+fn test_site_replication_devnull_rejects_invalid_and_oversized_content_length() {
+    use http::HeaderValue;
+
+    let mut exact = HeaderMap::new();
+    exact.insert(
+        CONTENT_LENGTH,
+        HeaderValue::from_str(&SITE_REPLICATION_DEVNULL_MAX_BYTES.to_string()).expect("valid header"),
+    );
+    validate_site_replication_devnull_content_length(&exact).expect("exact limit should succeed");
+
+    let mut invalid = HeaderMap::new();
+    invalid.insert(CONTENT_LENGTH, HeaderValue::from_static("not-a-number"));
+    let err = validate_site_replication_devnull_content_length(&invalid)
+        .expect_err("malformed content length must fail before reading the stream");
+    assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+
+    let mut oversized = HeaderMap::new();
+    oversized.insert(
+        CONTENT_LENGTH,
+        HeaderValue::from_str(&(SITE_REPLICATION_DEVNULL_MAX_BYTES + 1).to_string()).expect("valid header"),
+    );
+    let err = validate_site_replication_devnull_content_length(&oversized)
+        .expect_err("oversized content length must fail before reading the stream");
+    assert_eq!(err.code(), &S3ErrorCode::EntityTooLarge);
+
+    let mut conflicting = HeaderMap::new();
+    conflicting.append(CONTENT_LENGTH, HeaderValue::from_static("10"));
+    conflicting.append(CONTENT_LENGTH, HeaderValue::from_static("20"));
+    let err = validate_site_replication_devnull_content_length(&conflicting)
+        .expect_err("conflicting content lengths must fail before reading the stream");
+    assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+}
+
+#[tokio::test]
+async fn test_site_replication_devnull_enforces_byte_limit_while_streaming() {
+    use bytes::Bytes;
+    use rustfs_s3_types::StdError;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    drain_site_replication_devnull_with_limits(Body::from(vec![0u8; 4]), 4, Duration::from_secs(1))
+        .await
+        .expect("stream at the byte limit should succeed");
+
+    let err = drain_site_replication_devnull_with_limits(Body::from(vec![0u8; 5]), 4, Duration::from_secs(1))
+        .await
+        .expect_err("stream over the byte limit must fail");
+    assert_eq!(err.code(), &S3ErrorCode::EntityTooLarge);
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(2);
+    tx.send(Ok(Bytes::from_static(b"abcd"))).await.expect("send first chunk");
+    tx.send(Ok(Bytes::from_static(b"e"))).await.expect("send overflowing chunk");
+    let err = drain_site_replication_devnull_with_limits(Body::from_stream(ReceiverStream::new(rx)), 4, Duration::from_secs(1))
+        .await
+        .expect_err("chunked stream over the byte limit must fail");
+    assert_eq!(err.code(), &S3ErrorCode::EntityTooLarge);
+    assert!(
+        tx.send(Ok(Bytes::from_static(b"f"))).await.is_err(),
+        "overflow must drop the request body and cancel its upstream receiver"
+    );
+}
+
+#[tokio::test]
+async fn test_site_replication_devnull_enforces_duration_limit() {
+    use bytes::Bytes;
+    use rustfs_s3_types::StdError;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(1);
+    let body = Body::from_stream(ReceiverStream::new(rx));
+
+    let err = drain_site_replication_devnull_with_limits(body, 4, Duration::ZERO)
+        .await
+        .expect_err("stalled stream must time out");
+    assert_eq!(err.code(), &S3ErrorCode::RequestTimeout);
+    assert!(
+        tx.send(Ok(Bytes::from_static(b"late"))).await.is_err(),
+        "timeout must drop the request body and cancel its upstream receiver"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_site_replication_devnull_production_limits_enforce_advertised_timeout() {
+    use bytes::Bytes;
+    use rustfs_s3_types::StdError;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(1);
+    let task = tokio::spawn(drain_site_replication_devnull(Body::from_stream(ReceiverStream::new(rx))));
+
+    tokio::task::yield_now().await;
+    tokio::time::advance(SITE_REPLICATION_DEVNULL_MAX_DURATION + Duration::from_millis(1)).await;
+
+    let err = task
+        .await
+        .expect("production drain task must not panic")
+        .expect_err("stalled production stream must time out at the advertised limit");
+    assert_eq!(err.code(), &S3ErrorCode::RequestTimeout);
+    assert!(
+        tx.send(Ok(Bytes::from_static(b"late"))).await.is_err(),
+        "production timeout must drop the request body and cancel its upstream receiver"
+    );
+}
+
+#[test]
+#[serial]
+fn test_site_replication_devnull_admission_fails_fast_and_recovers() {
+    let permits = (0..SITE_REPLICATION_DEVNULL_MAX_CONCURRENCY)
+        .map(|_| acquire_site_replication_devnull_permit().expect("admission slot"))
+        .collect::<Vec<_>>();
+    let err = acquire_site_replication_devnull_permit().expect_err("exhausted admission must fail");
+    assert_eq!(err.code(), &S3ErrorCode::SlowDown);
+
+    drop(permits);
+    let _permit = acquire_site_replication_devnull_permit().expect("released admission slots must be reusable");
+}
+
+#[test]
+#[serial]
+fn test_site_replication_devnull_handler_enforces_content_length_and_concurrency() {
+    use crate::admin::operation::test_support::TestRequest;
+    use crate::admin::runtime_sources::{AppContext, publish_test_app_context};
+    use crate::app::gating_test_env::run_isolated_root_test;
+    use bytes::Bytes;
+    use rustfs_iam::store::{
+        Store as _,
+        object::{IAM_CONFIG_PREFIX, ObjectStore},
+    };
+    use rustfs_s3_types::StdError;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    run_isolated_root_test("site-replication-devnull-bounds", || async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(dir.path())
+            .disk_count(1)
+            .build()
+            .await;
+        ObjectStore::new(Arc::clone(&env.ecstore))
+            .save_iam_config(serde_json::json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .expect("seed IAM format");
+        let iam = rustfs_iam::build_iam_sys(Arc::clone(&env.ecstore)).await.expect("build IAM");
+        let root = rustfs_credentials::Credentials {
+            access_key: "sr-devnull-root".to_owned(),
+            secret_key: "srDevnullRootSecret123".to_owned(),
+            ..Default::default()
+        };
+        let app = Arc::new(AppContext::with_default_interfaces(
+            Arc::clone(&env.ecstore),
+            iam,
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
+        ));
+        assert!(app.publish_action_credentials(root.clone()));
+        publish_test_app_context(app);
+
+        // Oversized Content-Length fails before consuming the body or leaking permits.
+        let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(1);
+        let req = TestRequest::new(Method::POST, SITE_REPLICATION_DEVNULL_PATH)
+            .credentials(&root.access_key, &root.secret_key, None)
+            .header("content-length", &(SITE_REPLICATION_DEVNULL_MAX_BYTES + 1).to_string())
+            .body(Body::from_stream(ReceiverStream::new(rx)))
+            .build();
+        let err = SiteReplicationDevNullHandler {}
+            .call(req, Params::new())
+            .await
+            .expect_err("oversized Content-Length must be rejected");
+        assert_eq!(err.code(), &S3ErrorCode::EntityTooLarge);
+        assert!(
+            tx.send(Ok(Bytes::from_static(b"unread"))).await.is_err(),
+            "oversized rejection must drop unread body"
+        );
+        assert_eq!(
+            SITE_REPLICATION_DEVNULL_ADMISSION.available_permits(),
+            SITE_REPLICATION_DEVNULL_MAX_CONCURRENCY
+        );
+
+        // Exhausted concurrency rejects immediately with SlowDown without reading the body.
+        let permits = (0..SITE_REPLICATION_DEVNULL_MAX_CONCURRENCY)
+            .map(|_| acquire_site_replication_devnull_permit().expect("admission slot"))
+            .collect::<Vec<_>>();
+        let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(1);
+        let req = TestRequest::new(Method::POST, SITE_REPLICATION_DEVNULL_PATH)
+            .credentials(&root.access_key, &root.secret_key, None)
+            .body(Body::from_stream(ReceiverStream::new(rx)))
+            .build();
+        let err = SiteReplicationDevNullHandler {}
+            .call(req, Params::new())
+            .await
+            .expect_err("exhausted concurrency must return SlowDown");
+        assert_eq!(err.code(), &S3ErrorCode::SlowDown);
+        assert!(
+            tx.send(Ok(Bytes::from_static(b"unread"))).await.is_err(),
+            "concurrency rejection must drop unread body"
+        );
+        drop(permits);
+
+        // Once permits are released, a valid request succeeds and releases its permit.
+        let req = TestRequest::new(Method::POST, SITE_REPLICATION_DEVNULL_PATH)
+            .credentials(&root.access_key, &root.secret_key, None)
+            .header("content-length", "4")
+            .body(Body::from(vec![b'a'; 4]))
+            .build();
+        let resp = SiteReplicationDevNullHandler {}
+            .call(req, Params::new())
+            .await
+            .expect("valid request should succeed after permits recover");
+        assert_eq!(resp.into_parts().0, StatusCode::NO_CONTENT);
+        assert_eq!(
+            SITE_REPLICATION_DEVNULL_ADMISSION.available_permits(),
+            SITE_REPLICATION_DEVNULL_MAX_CONCURRENCY
+        );
+    });
 }
 
 #[tokio::test]

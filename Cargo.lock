@@ -11496,6 +11496,7 @@ dependencies = [
  "moka",
  "openidconnect",
  "pollster",
+ "proptest",
  "qrcode-rs",
  "rand 0.10.5",
  "rcgen",
