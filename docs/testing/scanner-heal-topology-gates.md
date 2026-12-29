@@ -34,6 +34,8 @@ A missing environment input (four distinct pool filesystems, the pinned upgrade 
 | versioned | 8 keys, each with an explicit null version written before versioning was enabled, three history versions and a current delete marker |
 | locked (Object Lock) | 2 objects under legal hold, 2 objects under COMPLIANCE retention |
 
+In the G-REB live-write case, the first external object is 16 MiB. The admission barrier keeps it on the seed pool until stop cancels the copy. On the four equal-capacity filesystems used in CI, this object alone exceeds the average planned usage per pool even after the concurrent writes. The seed pool therefore remains a source on restart, and the second run must reach the cleanup barrier for the same object. A larger seed filesystem can change which pools qualify as sources.
+
 `verify_manifest` runs through one client and `verify_from_every_node` repeats it on every node: the exact set of `(key, version id, marker)` per bucket must equal the manifest, every non-marker version must return its recorded length and SHA-256, a marker-covered key must return `NoSuchKey`, lock state must be unchanged and versioned deletes of locked versions must still be denied, and the plain listing must equal the manifest keys.
 
 Physical placement comes from `xl.meta` on the pool drives (`pools_holding`, `capture_seed_pool_census`): expansion must leave every seed-pool shard byte-identical, and after any movement every version must be held by exactly one pool. The `.rustfs.sys/buckets/<bucket>/.bucket-incarnation` sidecar is censused per pool drive; expansion and restart must leave the seed-pool census unchanged and decommission must leave a sidecar on a target pool.
@@ -71,7 +73,7 @@ The barrier directory is set for every node of a run; only the process whose ope
 ```bash
 export RUSTUP_TOOLCHAIN=stable
 export NO_PROXY=127.0.0.1,localhost
-export RUSTFS_E2E_POOL_ROOTS=/mnt/pool0:/mnt/pool1:/mnt/pool2:/mnt/pool3   # four distinct filesystems
+export RUSTFS_E2E_POOL_ROOTS=/mnt/pool0:/mnt/pool1:/mnt/pool2:/mnt/pool3   # four distinct filesystems of equal size
 python3 scripts/e2e_binary.py build --features e2e-test-hooks
 cargo nextest list -p e2e_test -E 'test(scanner_heal_topology_)'
 python3 scripts/e2e_binary.py run --features e2e-test-hooks -- cargo nextest run -p e2e_test -E 'test(scanner_heal_topology_)' --test-threads 1

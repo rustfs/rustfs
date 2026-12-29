@@ -173,6 +173,7 @@ fn is_oidc_sensitive_query_path(path: &str) -> bool {
         .is_some_and(|path| {
             path.starts_with("/v3/oidc/callback/")
                 || has_path_prefix(path, "/v3/oidc/logout")
+                || has_path_prefix(path, "/v3/oidc/backchannel-logout")
                 || path.starts_with("/auth/v5/oidc/callback/")
                 || has_path_prefix(path, "/auth/v5/oidc/logout")
         })
@@ -5008,6 +5009,10 @@ pub(in crate::server) mod tests {
                 "/rustfs/admin/v3/oidc/logout?logout_token=signed-logout-token",
                 "/rustfs/admin/v3/oidc/logout?logout_token=redacted",
             ),
+            (
+                "/minio/admin/v3/oidc/backchannel-logout/default?logout_token=signed-logout-token",
+                "/minio/admin/v3/oidc/backchannel-logout/default?logout_token=redacted",
+            ),
         ] {
             let request = Request::builder().method(Method::GET).uri(uri).body(()).expect("request");
             let context = RequestLogContext::from_request(&request);
@@ -5056,6 +5061,14 @@ pub(in crate::server) mod tests {
             (
                 "/tools/rustfs/api/rustfs/admin/v3/oidc/logout?logout_token=signed-logout-token",
                 "/tools/rustfs/api/rustfs/admin/v3/oidc/logout?logout_token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/backchannel-logout/default?logout_token=signed-logout-token",
+                "/tools/rustfs/api/rustfs/admin/v3/oidc/backchannel-logout/default?logout_token=redacted",
+            ),
+            (
+                "/tools/rustfs/api/minio/admin/v3/oidc/backchannel-logout/default?logout_token=signed-logout-token",
+                "/tools/rustfs/api/minio/admin/v3/oidc/backchannel-logout/default?logout_token=redacted",
             ),
             (
                 "/tools/rustfs/api/rustfs/admin/v3/oidc/logout/?logout_token=signed-logout-token",

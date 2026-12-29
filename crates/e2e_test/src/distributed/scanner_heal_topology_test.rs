@@ -33,8 +33,9 @@ use super::scanner_heal_topology_fixture::{
     assert_bucket_durability_strict, assert_every_node_serves, assert_probe_objects, assert_process_durability_strict,
     assert_seed_pool_census_unchanged, assert_single_pool_placement, cancel_decommission, capture_seed_pool_census,
     clear_decommission, expect_decommission_rejected, expected_live_state, incarnation_sidecar_census, pool_count, pools_holding,
-    put_probe_objects, rebalance_stopped, require_test_hooks, run_live_workload, seed_manifest, start_decommission_targets,
-    stop_rebalance, verify_from_every_node, verify_live_state, verify_manifest, wait_for_decommission_flag,
+    put_probe_objects, rebalance_stopped, require_test_hooks, run_live_workload, seed_manifest,
+    seed_manifest_with_first_external_size, start_decommission_targets, stop_rebalance, verify_from_every_node,
+    verify_live_state, verify_manifest, wait_for_decommission_flag,
 };
 use crate::common::{admin_request, init_logging};
 use http::Method;
@@ -276,7 +277,10 @@ async fn scanner_heal_topology_rebalance_survives_live_writes_stop_and_restart()
     init_logging();
     require_test_hooks();
     let mut run = TopologyRun::start("rebalance").await?;
-    let manifest = seed_manifest(&run).await?;
+    // Other workers can finish every unblocked entry before stop. Keep more
+    // than a quarter of the four equal pools' workload on the seed pool so
+    // the next plan must still select it, even after the live writes.
+    let manifest = seed_manifest_with_first_external_size(&run, 16 * 1024 * 1024).await?;
     assert_bucket_durability_strict(&run.dist.cluster, &manifest.buckets()).await?;
     verify_from_every_node(&run.dist, &manifest, "seeded").await?;
     let scratch = unique_bucket("sht-scratch");
@@ -291,9 +295,9 @@ async fn scanner_heal_topology_rebalance_survives_live_writes_stop_and_restart()
 
     // Keep an admitted entry on the source until stop cancels admission. Start
     // propagation may await that entry, so observe and stop before awaiting ACK.
-    let first_key = manifest.plain_key("external", 0)?;
+    let held_key = manifest.plain_key("external", 0)?;
     run.movement_barrier
-        .arm_movement("rebalance", &manifest.plain_bucket, &first_key, STAGE_AFTER_ENTRY_ADMISSION)?;
+        .arm_movement("rebalance", &manifest.plain_bucket, &held_key, STAGE_AFTER_ENTRY_ADMISSION)?;
     let observe_first = async {
         let (observed_id, reached) = tokio::time::timeout(MOVEMENT_ACTIVE_TIMEOUT, async {
             let reached = run.movement_barrier.wait_reached(MOVEMENT_ACTIVE_TIMEOUT).await?;
@@ -363,18 +367,15 @@ async fn scanner_heal_topology_rebalance_survives_live_writes_stop_and_restart()
     verify_from_every_node(&run.dist, &manifest, "after restart following the stop").await?;
     verify_live_state(&run.dist.client(0)?, &scratch, &live_state, "after restart following the stop").await?;
 
-    // A short second run can finish before the start response reaches us.
-    // Hold one remaining source entry until its active state is observed.
-    let mut second_key = None;
-    for entry in manifest.plain_entries() {
-        if pools_holding(&run.dist, &manifest.plain_bucket, &entry.key, None)?.contains(&SEED_POOL) {
-            second_key = Some(entry.key.clone());
-            break;
-        }
-    }
-    let second_key = second_key.ok_or("no seed-pool object remains for the second rebalance")?;
+    // The first barrier held this entry before its copy began. An arbitrary
+    // remaining key might never move if the pool reaches its goal first.
+    assert_eq!(
+        pools_holding(&run.dist, &manifest.plain_bucket, &held_key, None)?,
+        pools(&[SEED_POOL]),
+        "the entry stopped before copying must still belong to the seed pool"
+    );
     let second_barrier = run.movement_barrier.next_phase();
-    second_barrier.arm_movement("rebalance", &manifest.plain_bucket, &second_key, STAGE_BEFORE_SOURCE_CLEANUP)?;
+    second_barrier.arm_movement("rebalance", &manifest.plain_bucket, &held_key, STAGE_BEFORE_SOURCE_CLEANUP)?;
     let observe_second = async {
         let reached = second_barrier.wait_reached(MOVEMENT_ACTIVE_TIMEOUT).await?;
         let status = rebalance_status_json(&run.dist.cluster).await?;
@@ -413,8 +414,8 @@ async fn scanner_heal_topology_rebalance_survives_live_writes_stop_and_restart()
         &json!({
             "gate": "G-REB",
             "manifest": manifest_summary(&manifest),
-            "first_run": { "id": first_id, "outcome": first_outcome, "status": first_status, "versions_held_by_two_pools_after_stop": retained_after_stop, "barrier_object": first_key, "barrier": first_reached },
-            "second_run": { "id": second_id, "versions_off_seed_pool": moved, "barrier_object": second_key, "barrier": second_reached },
+            "first_run": { "id": first_id, "outcome": first_outcome, "status": first_status, "versions_held_by_two_pools_after_stop": retained_after_stop, "barrier_object": held_key, "barrier": first_reached },
+            "second_run": { "id": second_id, "versions_off_seed_pool": moved, "barrier_object": held_key, "barrier": second_reached },
             "live_ops": ops,
             "probe_placement_during_rebalance": during_placement,
             "process_durability_strict_nodes": strict_nodes,
