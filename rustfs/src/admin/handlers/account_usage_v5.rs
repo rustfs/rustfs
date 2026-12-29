@@ -267,7 +267,10 @@ async fn read_once(req: &AdminRequest, detail: bool) -> S3Result<Option<AdminRes
     owned_json_response(StatusCode::OK, &project(names, &samples)?).map(Some)
 }
 
-async fn read_consistent<T>(mut read: impl AsyncFnMut() -> S3Result<Option<T>>) -> S3Result<T> {
+async fn read_consistent<T, F>(mut read: impl FnMut() -> F) -> S3Result<T>
+where
+    F: Future<Output = S3Result<Option<T>>>,
+{
     if let Some(response) = read().await? {
         return Ok(response);
     }
@@ -282,7 +285,7 @@ impl Operation for GetAccountUsageV5Handler {
             Some("view=DETAIL") => true,
             _ => return Err(s3_error!(InvalidArgument)),
         };
-        tokio::time::timeout(Duration::from_secs(5), read_consistent(async || read_once(&req, detail).await))
+        tokio::time::timeout(Duration::from_secs(5), read_consistent(|| read_once(&req, detail)))
             .await
             .map_err(|_| s3_error!(ServiceUnavailable))?
     }
@@ -306,28 +309,30 @@ mod tests {
 
     #[tokio::test]
     async fn account_usage_restarts_one_stale_read_but_propagates_errors() {
+        use std::future::ready;
+
         let mut attempts = 0;
-        let value = read_consistent(async || {
+        let value = read_consistent(|| {
             attempts += 1;
-            Ok((attempts == 2).then_some("fresh"))
+            ready(Ok((attempts == 2).then_some("fresh")))
         })
         .await;
         assert_eq!(value.unwrap(), "fresh");
         assert_eq!(attempts, 2);
 
         attempts = 0;
-        let stale = read_consistent(async || {
+        let stale = read_consistent(|| {
             attempts += 1;
-            Ok(None::<()>)
+            ready(Ok(None::<()>))
         })
         .await;
         assert!(matches!(stale, Err(error) if error.code() == &S3ErrorCode::ServiceUnavailable));
         assert_eq!(attempts, 2);
 
         attempts = 0;
-        let denied = read_consistent::<()>(async || {
+        let denied = read_consistent::<(), _>(|| {
             attempts += 1;
-            Err(s3_error!(AccessDenied))
+            ready(Err(s3_error!(AccessDenied)))
         })
         .await;
         assert!(matches!(denied, Err(error) if error.code() == &S3ErrorCode::AccessDenied));
