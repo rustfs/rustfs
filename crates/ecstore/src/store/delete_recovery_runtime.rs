@@ -1052,7 +1052,22 @@ async fn recover_hint(
                 crate::error::StorageError::SlowDown | crate::error::StorageError::DeleteRecoveryLegacyAmbiguous => {
                     (&mut failures.blocked, FailureReason::Blocked)
                 }
-                crate::error::StorageError::FileCorrupt => (&mut failures.corrupt, FailureReason::Corrupt),
+                crate::error::StorageError::FileCorrupt => {
+                    if ticket.retry.is_none_or(|retry| retry.reason != FailureReason::Corrupt) {
+                        tracing::warn!(
+                            event = EVENT_DELETE_RECOVERY_STATUS,
+                            component = LOG_COMPONENT_ECSTORE,
+                            subsystem = LOG_SUBSYSTEM_DELETE_RECOVERY,
+                            state = "hint_recovery_corrupt",
+                            pool = key.pool,
+                            set = key.set,
+                            bucket = ?key.bucket,
+                            object = ?key.object,
+                            "Delete recovery found corrupt evidence"
+                        );
+                    }
+                    (&mut failures.corrupt, FailureReason::Corrupt)
+                }
                 _ => {
                     tracing::warn!(
                         event = EVENT_DELETE_RECOVERY_STATUS,

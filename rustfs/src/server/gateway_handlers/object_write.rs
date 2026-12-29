@@ -272,6 +272,7 @@ fn native_input(input: dto::PutObjectInput, retain_until: Option<time::OffsetDat
         frame_trailers: None,
         content_length: Some(input.content_length),
         metadata: Some(input.metadata.into_iter().collect()),
+        ignore_ec_block_size_hint: false,
         metadata_headers: None,
         checksum_headers: None,
         specific_if_none_match: input.if_none_match.as_deref().is_some_and(|value| value.trim() != "*"),

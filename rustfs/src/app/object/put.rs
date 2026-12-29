@@ -1490,6 +1490,7 @@ impl DefaultObjectUsecase {
             expires,
             tagging,
             metadata,
+            ignore_ec_block_size_hint,
             version_id,
             server_side_encryption,
             sse_customer_algorithm,
@@ -1507,9 +1508,9 @@ impl DefaultObjectUsecase {
         } = input;
 
         // POST form uploads share the storage path but are a distinct S3
-        // operation.  The V1 hint is defined for direct PutObject only, so a
-        // POST field remains ordinary user metadata and never selects layout.
-        let ec_block_size_hint = if is_post_object {
+        // operation. The V1 hint is defined for direct PutObject only. POST and
+        // protocol metadata remain ordinary user metadata and never select layout.
+        let ec_block_size_hint = if is_post_object || ignore_ec_block_size_hint {
             None
         } else {
             extract_ec_block_size_hint(envelope.headers(), metadata.as_ref())?
