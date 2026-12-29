@@ -581,6 +581,209 @@ async fn durable_iam_state_apply_iam_item_applies_delayed_in_order_updates_throu
     clear_seeded_state().await;
 }
 
+/// An entry of an earlier deletion stays until the later one has been carried out here.
+#[tokio::test]
+#[serial]
+async fn a_reserved_bucket_deletion_keeps_what_a_peer_already_missed() {
+    use crate::site_replication::{cancel_site_replication_delete_bucket, prepare_site_replication_delete_bucket};
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let entries = || async {
+        let state = load_site_replication_state().await.expect("state");
+        let owed = |event: &SiteReplicationRetryEvent| event.peer_deployment_id == "site-b";
+        let paths = state.retry_queue.into_iter().filter(owed).map(|event| event.path);
+        paths.collect::<Vec<_>>()
+    };
+    let reserve = || async {
+        let intent = prepare_site_replication_delete_bucket("again-and-again", false)
+            .await
+            .expect("reserve");
+        intent.expect("a peer is owed the deletion")
+    };
+    reserve().await;
+    let first = entries().await;
+    let second = reserve().await;
+    assert_eq!((first.len(), entries().await.len()), (1, 2));
+    cancel_site_replication_delete_bucket(second).await;
+    assert_eq!(entries().await, first, "a deletion that failed here leaves the earlier one");
+    clear_seeded_state().await;
+}
+
+/// The replay of a missed deletion must not take away what somebody set on the bucket since, on this site only or not.
+#[test]
+fn every_setting_that_a_user_can_make_keeps_a_bucket() {
+    use crate::admin::storage_api::bucket::metadata::BucketMetadata;
+    let since = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time");
+    let kept = |config: &str, document: &str, updated_at| {
+        let mut metadata = BucketMetadata::new("photos");
+        metadata
+            .update_config_at(config, document.as_bytes().to_vec(), updated_at)
+            .expect(config);
+        has_settings_since(&metadata, since)
+    };
+    let later = since + time::Duration::seconds(1);
+    for (config, document) in [
+        ("policy.json", "{}"),
+        (
+            "tagging.xml",
+            "<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Tagging>",
+        ),
+        ("bucket-encryption.xml", "<ServerSideEncryptionConfiguration/>"),
+        ("quota.json", "{}"),
+        ("cors.xml", "<CORSConfiguration/>"),
+        ("lifecycle.xml", "<LifecycleConfiguration/>"),
+        ("object-lock.xml", "<ObjectLockConfiguration/>"),
+        ("public-access-block.xml", "<PublicAccessBlockConfiguration/>"),
+        ("notification.xml", "<NotificationConfiguration/>"),
+        ("logging.xml", "<BucketLoggingStatus/>"),
+        ("website.xml", "<WebsiteConfiguration/>"),
+        ("bucket-acl.json", "{}"),
+        ("accelerate.xml", "<AccelerateConfiguration/>"),
+        ("request-payment.xml", "<RequestPaymentConfiguration/>"),
+        ("table-bucket.json", "{}"),
+        ("durability.json", "{}"),
+        ("on-demand-migration.json", "{}"),
+        ("etag.json", "{}"),
+        ("engine.json", "{}"),
+    ] {
+        assert!(kept(config, document, later), "{config}");
+        assert!(!kept(config, document, since), "{config} is not newer");
+        assert!(!kept(config, "", later), "{config} was removed");
+    }
+    // Site replication writes these itself. If they counted, no deletion would ever be replayed.
+    for (config, document) in [
+        (
+            "versioning.xml",
+            "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+        ),
+        ("bucket-targets.json", "{}"),
+    ] {
+        assert!(!kept(config, document, later), "{config}");
+    }
+    let mut metadata = BucketMetadata::new("photos");
+    metadata.replication_config_xml = b"<ReplicationConfiguration/>".to_vec();
+    metadata.replication_config_updated_at = later;
+    assert!(!has_settings_since(&metadata, since), "replication.xml");
+}
+
+/// Puts this site in a group. A test acts as a peer of it with the credentials.
+async fn join_group_as_seen_by_a_peer() -> rustfs_credentials::Credentials {
+    let context = crate::app::gating_test_env::shared_gating_ambient().await;
+    context.publish_action_credentials(rustfs_credentials::Credentials {
+        access_key: "site-peer-root".to_owned(),
+        secret_key: "site-peer-root-secret".to_owned(),
+        status: "on".to_owned(),
+        ..Default::default()
+    });
+    let root = context.action_credentials().get().expect("root credentials");
+    let replicator = root.access_key.clone();
+    seed_two_peer_state_for_iam_apply().await;
+    update_site_replication_state(move |state| {
+        state.service_account_access_key = replicator;
+        Ok(())
+    })
+    .await
+    .expect("let the test act as a peer");
+    root
+}
+
+async fn replay_bucket_deletion(
+    peer: &rustfs_credentials::Credentials,
+    bucket: &str,
+    deleted_at: OffsetDateTime,
+    recreated_at: Option<OffsetDateTime>,
+) -> S3Result<AdminResponse> {
+    let text = |at: OffsetDateTime| at.format(&time::format_description::well_known::Rfc3339).expect("time");
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    query
+        .append_pair("bucket", bucket)
+        .append_pair("operation", SITE_REPLICATION_BUCKET_OP_REPLAY_DELETE)
+        .append_pair("deletedAt", &text(deleted_at));
+    if let Some(recreated_at) = recreated_at {
+        query.append_pair("recreatedAt", &text(recreated_at));
+    }
+    let uri = format!("/rustfs/admin/peer/v5/siteReplication/bucketOperations?{}", query.finish());
+    let request = crate::admin::operation::test_support::TestRequest::new(Method::PUT, &uri)
+        .credentials(&peer.access_key, &peer.secret_key, None)
+        .body("{}".to_string())
+        .build();
+    SRPeerBucketOpsHandler {}.call(request, Params::new()).await
+}
+
+#[tokio::test]
+#[serial]
+async fn a_replayed_bucket_deletion_keeps_a_bucket_with_a_new_default_retention() {
+    let peer = join_group_as_seen_by_a_peer().await;
+    let store = crate::app::gating_test_env::shared_gating_ambient().await.object_store();
+    let bucket = "deleted-there-locked-here";
+    let locked = MakeBucketOptions {
+        lock_enabled: true,
+        ..Default::default()
+    };
+    store.make_bucket(bucket, &locked).await.expect("bucket");
+    let deleted_at = OffsetDateTime::now_utc();
+    let set_object_lock = |rule: &str| {
+        let document =
+            format!("<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled>{rule}</ObjectLockConfiguration>");
+        metadata_sys::update(bucket, "object-lock.xml", document.into_bytes())
+    };
+    set_object_lock("").await.expect("what the replay of a creation writes");
+    assert!(
+        !bucket_has_settings_since(bucket, deleted_at).await.expect("metadata"),
+        "Object Lock without a rule is no setting of a user"
+    );
+    set_object_lock("<Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>30</Days></DefaultRetention></Rule>")
+        .await
+        .expect("default retention");
+
+    let err = replay_bucket_deletion(&peer, bucket, deleted_at, Some(deleted_at))
+        .await
+        .expect_err("the bucket holds a setting that its deletion would lose");
+    assert_eq!(err.code(), &S3ErrorCode::BucketNotEmpty);
+    store
+        .get_bucket_info(bucket, &BucketOptions::default())
+        .await
+        .expect("the bucket stays");
+    clear_seeded_state().await;
+}
+
+/// The sender does not know that a third site has made the bucket again. This site keeps the creation time of the old one.
+#[tokio::test]
+#[serial]
+async fn a_replayed_bucket_deletion_keeps_a_bucket_that_a_third_site_uses_again() {
+    let peer = join_group_as_seen_by_a_peer().await;
+    let store = crate::app::gating_test_env::shared_gating_ambient().await.object_store();
+    let (used_again, unused) = ("deleted-there-used-again", "deleted-there-unused");
+    for bucket in [used_again, unused] {
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("bucket");
+        metadata_sys::update(bucket, "policy.json", br#"{"Version":"2012-10-17","Statement":[]}"#.to_vec())
+            .await
+            .expect("policy of the old bucket");
+    }
+    let deleted_at = OffsetDateTime::now_utc();
+    metadata_sys::update(used_again, "policy.json", br#"{"Version":"2012-10-17","Statement":[]}"#.to_vec())
+        .await
+        .expect("policy of the new bucket");
+
+    let err = replay_bucket_deletion(&peer, used_again, deleted_at, None)
+        .await
+        .expect_err("the policy is newer than the deletion");
+    assert_eq!(err.code(), &S3ErrorCode::BucketNotEmpty);
+    store
+        .get_bucket_info(used_again, &BucketOptions::default())
+        .await
+        .expect("the bucket stays");
+
+    for replay in ["nothing has happened to this one since", "it is gone already"] {
+        replay_bucket_deletion(&peer, unused, deleted_at, None).await.expect(replay);
+        assert!(store.get_bucket_info(unused, &BucketOptions::default()).await.is_err());
+    }
+    clear_seeded_state().await;
+}
+
 #[tokio::test]
 #[serial]
 async fn durable_iam_state_apply_group_member_add_preserves_a_disabled_group_status() {

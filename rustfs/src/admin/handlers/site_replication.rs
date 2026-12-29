@@ -8670,6 +8670,50 @@ async fn finalize_site_replication_bucket_delete(bucket: &str, envelope: &crate:
     crate::app::bucket_usecase::notify_bucket_metadata_delete(bucket.to_owned(), envelope.request_context().cloned());
 }
 
+/// Whether `metadata` holds a setting that somebody made after `since`. Versioning, replication and bucket targets do not
+/// count, because site replication itself writes them. Neither does Object Lock without a rule: replaying the creation of a
+/// locked bucket writes it.
+fn has_settings_since(metadata: &crate::admin::storage_api::bucket::metadata::BucketMetadata, since: OffsetDateTime) -> bool {
+    let object_lock_rule: &[u8] = match &metadata.object_lock_config {
+        Some(config) if config.rule.is_none() => &[],
+        _ => &metadata.object_lock_config_xml,
+    };
+    [
+        (metadata.policy_config_json.as_slice(), metadata.policy_config_updated_at),
+        (&metadata.tagging_config_xml, metadata.tagging_config_updated_at),
+        (&metadata.encryption_config_xml, metadata.encryption_config_updated_at),
+        (&metadata.quota_config_json, metadata.quota_config_updated_at),
+        (&metadata.cors_config_xml, metadata.cors_config_updated_at),
+        (&metadata.lifecycle_config_xml, metadata.lifecycle_config_updated_at),
+        (object_lock_rule, metadata.object_lock_config_updated_at),
+        (&metadata.public_access_block_config_xml, metadata.public_access_block_config_updated_at),
+        (&metadata.notification_config_xml, metadata.notification_config_updated_at),
+        (&metadata.logging_config_xml, metadata.logging_config_updated_at),
+        (&metadata.website_config_xml, metadata.website_config_updated_at),
+        (&metadata.bucket_acl_config_json, metadata.bucket_acl_config_updated_at),
+        (&metadata.accelerate_config_xml, metadata.accelerate_config_updated_at),
+        (&metadata.request_payment_config_xml, metadata.request_payment_config_updated_at),
+        (&metadata.table_bucket_config_json, metadata.table_bucket_config_updated_at),
+        (&metadata.durability_config_json, metadata.durability_config_updated_at),
+        (&metadata.on_demand_migration_config_json, metadata.on_demand_migration_config_updated_at),
+        (&metadata.etag_config_json, metadata.etag_config_updated_at),
+        (&metadata.engine_config_json, metadata.engine_config_updated_at),
+    ]
+    .into_iter()
+    .any(|(config, updated_at)| !config.is_empty() && updated_at > since)
+}
+
+/// Whether somebody has given the bucket a setting after `since` that its deletion would lose.
+fn bucket_has_settings_since<'a>(bucket: &'a str, since: OffsetDateTime) -> BoxFuture<'a, S3Result<bool>> {
+    Box::pin(async move {
+        match metadata_sys::get_config_from_disk(bucket).await {
+            Ok(metadata) => Ok(has_settings_since(&metadata, since)),
+            Err(err) if is_err_bucket_not_found(&err) || err == StorageError::ConfigNotFound => Ok(false),
+            Err(err) => Err(ApiError::from(err).into()),
+        }
+    })
+}
+
 pub struct SRPeerBucketOpsHandler {}
 
 #[async_trait::async_trait]
@@ -8700,6 +8744,34 @@ impl Operation for SRPeerBucketOpsHandler {
         let Some(store) = object_store_from_envelope(req.envelope()) else {
             return Err(S3Error::with_message(S3ErrorCode::InternalError, "Not init".to_string()));
         };
+
+        let deleted_at = queries
+            .get("deletedAt")
+            .and_then(|value| OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok());
+        if operation == SITE_REPLICATION_BUCKET_OP_REPLAY_DELETE && deleted_at.is_none() {
+            return Err(s3_error!(InvalidRequest, "a replayed bucket deletion needs its time"));
+        }
+        if matches!(
+            operation.as_str(),
+            "delete-bucket" | "force-delete-bucket" | SITE_REPLICATION_BUCKET_OP_REPLAY_DELETE
+        ) && let Some(deleted_at) = deleted_at
+            && let Ok(existing) = store.get_bucket_info(&bucket, &BucketOptions::default()).await
+            && existing.created.is_some_and(|created| created > deleted_at)
+        {
+            // The deletion was meant for an earlier bucket of this name.
+            return Ok(owned_empty_response(StatusCode::OK));
+        }
+        let recreated_at = queries
+            .get("recreatedAt")
+            .and_then(|value| OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok());
+        if operation == SITE_REPLICATION_BUCKET_OP_REPLAY_DELETE
+            && let Some(since) = recreated_at.or(deleted_at)
+            && bucket_has_settings_since(&bucket, since).await?
+        {
+            // A sender that has the bucket again then takes only those settings away that are older than its bucket. For
+            // any other one the bucket may have been made again on a third site, and the deletion stays queued there.
+            return Err(s3_error!(BucketNotEmpty, "the bucket was given settings after the deletion"));
+        }
 
         match operation.as_str() {
             "make-with-versioning" => {
@@ -8740,7 +8812,7 @@ impl Operation for SRPeerBucketOpsHandler {
                     .map_err(ApiError::from)?;
                 ensure_site_replication_bucket_setup(&bucket).await?;
             }
-            "delete-bucket" => {
+            "delete-bucket" | SITE_REPLICATION_BUCKET_OP_REPLAY_DELETE => {
                 store
                     .delete_bucket(
                         &bucket,

@@ -1195,12 +1195,31 @@ pub fn lightweight_retry_peer_rotation(peer_count: usize, round: i64) -> usize {
     (round.rem_euclid(peer_count as i64) as usize * window) % peer_count
 }
 
-/// The order in which one peer's entries are replayed: a bucket has to exist on the peer before a
-/// snapshot can deliver the metadata of all.
+/// The path that replays a bucket deletion. It names an operation of its own: a peer that does not
+/// compare the time of the deletion with that of its bucket does not know the operation and refuses
+/// it, and the entry stays.
+/// `recreated_at` is the time of the bucket that has the name here again. The peer keeps a bucket with settings made since.
+pub(crate) fn replayed_bucket_delete_path(path: &str, recreated_at: Option<OffsetDateTime>) -> String {
+    let mut path = path.replace(
+        &format!("operation={SITE_REPLICATION_BUCKET_OP_DELETE}"),
+        &format!("operation={SITE_REPLICATION_BUCKET_OP_REPLAY_DELETE}"),
+    );
+    if let Some(at) = recreated_at.and_then(|at| at.format(&time::format_description::well_known::Rfc3339).ok()) {
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair("recreatedAt", &at)
+            .finish();
+        path = format!("{path}&{query}");
+    }
+    path
+}
+
+/// The order in which one peer's entries are replayed: a bucket has to exist on the peer, and one
+/// that is gone here has to be gone there, before a snapshot can deliver the metadata of all.
 pub(crate) fn retry_replay_order(event: &SiteReplicationRetryEvent) -> u8 {
     match classify_site_replication_retry_event(event) {
         Some(RetryDrainAction::PeerEdit) => 0,
         Some(RetryDrainAction::IamSnapshot) => 1,
+        Some(RetryDrainAction::BucketDeleteReplay { .. }) => 2,
         Some(RetryDrainAction::BucketOpReplay { operation, .. })
             if operation == SITE_REPLICATION_BUCKET_OP_MAKE_WITH_VERSIONING =>
         {
@@ -1230,12 +1249,18 @@ pub enum RetryDrainAction {
     /// A self-contained bucket op the bootstrap plan can re-derive for its
     /// bucket (`make-with-versioning` / `configure-replication`).
     BucketOpReplay { operation: String, bucket: String },
+    /// Delete a bucket on the peer that no longer exists here. The peer refuses if the bucket holds
+    /// objects or was created after the deletion.
+    BucketDeleteReplay { bucket: String },
     /// Re-send the current peer records under a fresh edit generation.
     PeerEdit,
 }
 
 pub fn is_lightweight_retry_drain_action(action: &RetryDrainAction) -> bool {
-    matches!(action, RetryDrainAction::BucketOpReplay { .. })
+    matches!(
+        action,
+        RetryDrainAction::BucketOpReplay { .. } | RetryDrainAction::BucketDeleteReplay { .. }
+    )
 }
 
 #[derive(Clone)]
@@ -1583,13 +1608,18 @@ pub fn classify_site_replication_retry_event(event: &SiteReplicationRetryEvent) 
         SITE_REPLICATION_PEER_EDIT_PATH => Some(RetryDrainAction::PeerEdit),
         SITE_REPLICATION_PEER_BUCKET_OPS_PATH => {
             let operation = retry_bucket_operation(&event.path)?;
+            if operation == SITE_REPLICATION_BUCKET_OP_DELETE && event.path.contains("&deletedAt=") {
+                let bucket = retry_bucket_name(&event.path)?;
+                return Some(RetryDrainAction::BucketDeleteReplay { bucket });
+            }
             if !matches!(
                 operation.as_str(),
                 SITE_REPLICATION_BUCKET_OP_MAKE_WITH_VERSIONING | SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION
             ) {
-                // Destructive ops (delete-bucket / force-delete-bucket) are
-                // operator territory: replaying them against a peer whose
-                // bucket was since recreated is irreversible.
+                // A forced delete is operator territory: the peer may have
+                // accepted objects since, and removing them is irreversible.
+                // So is a delete that an older version recorded without its
+                // time, which could hit a bucket created again since.
                 return None;
             }
             let bucket = retry_bucket_name(&event.path)?;
@@ -1600,9 +1630,29 @@ pub fn classify_site_replication_retry_event(event: &SiteReplicationRetryEvent) 
 }
 
 pub fn retry_bucket_name(path: &str) -> Option<String> {
+    retry_path_value(path, "bucket")
+}
+
+fn retry_path_value(path: &str, name: &str) -> Option<String> {
     let (_, query) = path.split_once('?')?;
     form_urlencoded::parse(query.as_bytes())
-        .find_map(|(key, value)| (key == "bucket" && !value.is_empty()).then(|| value.into_owned()))
+        .find_map(|(key, value)| (key == name && !value.is_empty()).then(|| value.into_owned()))
+}
+
+fn retry_bucket_deleted_at(path: &str) -> Option<OffsetDateTime> {
+    let deleted_at = retry_path_value(path, "deletedAt")?;
+    OffsetDateTime::parse(&deleted_at, &time::format_description::well_known::Rfc3339).ok()
+}
+
+/// How long a recorded bucket deletion may take before it counts as failed.
+const BUCKET_DELETE_INTENT_ABANDONED_AFTER: time::Duration = time::Duration::minutes(10);
+
+/// Whether `existing` is not the bucket that the deletion in `path` was about.
+pub fn bucket_was_created_after(existing: &BucketSummary, path: &str) -> bool {
+    existing
+        .created
+        .zip(retry_bucket_deleted_at(path))
+        .is_some_and(|(created, deleted_at)| created > deleted_at)
 }
 
 pub fn bucket_op_retry_replay_tasks<'a>(
@@ -1661,6 +1711,7 @@ pub fn retry_drain_request_count(action: &RetryDrainAction, plan: Option<&SiteRe
         RetryDrainAction::BucketOpReplay { operation, bucket } => plan
             .and_then(|plan| bucket_op_retry_replay_tasks(plan, operation, bucket).ok())
             .map_or(0, |tasks| tasks.len()),
+        RetryDrainAction::BucketDeleteReplay { .. } => 1,
         RetryDrainAction::IamSnapshot
         | RetryDrainAction::BucketMetadataSnapshot
         | RetryDrainAction::BucketsSnapshot { .. }
@@ -2211,7 +2262,9 @@ fn drain_site_replication_retry_queue_lightweight_locked(
                     let Some((event, action, bucket)) = peer_events.into_iter().find_map(|event| {
                         let action = classify_site_replication_retry_event(&event)?;
                         let bucket = match &action {
-                            RetryDrainAction::BucketOpReplay { bucket, .. } => bucket.clone(),
+                            RetryDrainAction::BucketOpReplay { bucket, .. } | RetryDrainAction::BucketDeleteReplay { bucket } => {
+                                bucket.clone()
+                            }
                             _ => return None,
                         };
                         Some((event, action, bucket))
@@ -2578,6 +2631,117 @@ pub fn drain_one_site_replication_retry_event<'a>(
                     Vec::new()
                 };
                 Ok(dequeue_observed_replay(host, peer, event, covered).await)
+            }
+            RetryDrainAction::BucketDeleteReplay { bucket } => {
+                // Sent also if a bucket of this name exists here again. The peer still has the old one
+                // then, with its policy, and the creation alone does not replace it.
+                let existing = host.get_bucket_info(&bucket).await?;
+                if let Some(existing) = &existing
+                    && !bucket_was_created_after(existing, &event.path)
+                {
+                    // The deletion is recorded before it is carried out. Here it is still under way, or it
+                    // failed and this site keeps the bucket.
+                    let abandoned = event
+                        .updated_at
+                        .is_none_or(|recorded| recorded + BUCKET_DELETE_INTENT_ABANDONED_AFTER < OffsetDateTime::now_utc());
+                    if abandoned {
+                        // Also if the deletion was carried out and a peer that missed it has made the bucket again.
+                        warn!(
+                            event = EVENT_ADMIN_SITE_REPLICATION_STATE,
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_SITE_REPLICATION,
+                            peer = %peer.endpoint,
+                            bucket = %bucket,
+                            result = "bucket_delete_replay_abandoned",
+                            "admin site replication state"
+                        );
+                    }
+                    return Ok(abandoned && dequeue_observed_site_replication_retry_event(host, peer, event).await);
+                }
+                match send_retry_request_if_peer_current(
+                    host,
+                    peer,
+                    transport,
+                    &replayed_bucket_delete_path(&event.path, existing.as_ref().and_then(|bucket| bucket.created)),
+                    access_key,
+                    secret_key,
+                    serde_json::json!({}),
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(false),
+                    Err(err) if err.to_string().contains("NoSuchBucket") => {}
+                    // Objects of the new bucket have reached the old one on the peer, which goes on as the new one. What
+                    // is left of the old one are the settings that the new one does not have.
+                    Err(err) if err.to_string().contains("BucketNotEmpty") && existing.is_some() => {
+                        let created = existing.and_then(|bucket| bucket.created);
+                        let (Some(plan), Some(created)) = (plan, created) else {
+                            return Ok(false);
+                        };
+                        if plan.unreadable_buckets.contains(&bucket) {
+                            return Ok(false);
+                        }
+                        let replicate_ilm_expiry = site_replication_state_replicates_ilm_expiry(&runtime.state);
+                        for item in absent_bucket_config_items(plan, &bucket, created, replicate_ilm_expiry) {
+                            let task = SiteReplicationRepairTask::BucketMetadata(&item);
+                            match send_retry_task_if_peer_current(host, peer, &task, transport, access_key, secret_key).await {
+                                Ok(true) => {}
+                                Ok(false) => return Ok(false),
+                                Err(err) => {
+                                    enqueue_site_replication_retry_event(host, peer, &event.path, &err).await;
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        return Ok(dequeue_observed_site_replication_retry_event(host, peer, event).await);
+                    }
+                    Err(err) => {
+                        enqueue_site_replication_retry_event(host, peer, &event.path, &err).await;
+                        return Err(err);
+                    }
+                }
+                if host.get_bucket_info(&bucket).await?.is_none() {
+                    return Ok(dequeue_observed_site_replication_retry_event(host, peer, event).await);
+                }
+                // The delete has overtaken a creation of the same name. Owe the peer the bucket in the same
+                // write that settles the delete.
+                let (owed_peer, observed) = (peer.clone(), event.clone());
+                let make_path = make_with_versioning_bucket_op_path(&bucket, None, false);
+                let queued_path = make_path.clone();
+                update_site_replication_state(host, move |state| {
+                    if state.peers.contains_key(&owed_peer.deployment_id) {
+                        settle_observed_site_replication_retry_event(&mut state.retry_queue, &owed_peer, &observed);
+                        upsert_site_replication_retry_event(
+                            &mut state.retry_queue,
+                            &owed_peer,
+                            &queued_path,
+                            "bucket was created again after its deletion",
+                            None,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await?;
+                // Until then the peer refuses every write to the bucket, so do not wait for the next pass.
+                let tasks = plan
+                    .filter(|plan| !plan.unreadable_buckets.contains(&bucket))
+                    .and_then(|plan| {
+                        bucket_op_retry_replay_tasks(plan, SITE_REPLICATION_BUCKET_OP_MAKE_WITH_VERSIONING, &bucket).ok()
+                    })
+                    .unwrap_or_default();
+                for task in &tasks {
+                    if !matches!(
+                        send_retry_task_if_peer_current(host, peer, task, transport, access_key, secret_key).await,
+                        Ok(true)
+                    ) {
+                        return Ok(true);
+                    }
+                }
+                if !tasks.is_empty() {
+                    dequeue_site_replication_retry_event(host, peer, &make_path).await;
+                }
+                Ok(true)
             }
             RetryDrainAction::PeerEdit => {
                 // The recorded generation is stale by definition — the receiver

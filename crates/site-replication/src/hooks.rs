@@ -24,6 +24,11 @@ pub const SITE_REPLICATION_BUCKET_OP_MAKE_WITH_VERSIONING: &str = "make-with-ver
 
 pub const SITE_REPLICATION_BUCKET_OP_CONFIGURE_REPLICATION: &str = "configure-replication";
 
+pub const SITE_REPLICATION_BUCKET_OP_DELETE: &str = "delete-bucket";
+
+/// `delete-bucket` with a time that the receiver has to respect.
+pub const SITE_REPLICATION_BUCKET_OP_REPLAY_DELETE: &str = "replay-delete-bucket";
+
 pub static SITE_REPLICATION_BUCKET_OP_LOCK: LazyLock<RwLock<()>> = LazyLock::new(|| RwLock::new(()));
 
 const SITE_REPLICATION_BUCKET_MUTATION_LOCK_PREFIX: &str = "config/site-replication/bucket-mutation";
@@ -265,6 +270,33 @@ pub(crate) fn removed_bucket_configs(metadata: &BucketMetadataSnapshot) -> Vec<(
     .filter(|(_, document, updated_at)| document.is_empty() && *updated_at > metadata.created)
     .map(|(item_type, _, updated_at)| (item_type, updated_at))
     .collect()
+}
+
+/// Statements that `bucket` has none of the removable configs which `plan` does not list for it, as of `at`.
+pub(crate) fn absent_bucket_config_items(
+    plan: &SiteReplicationBootstrapPlan,
+    bucket: &str,
+    at: OffsetDateTime,
+    replicate_ilm_expiry: bool,
+) -> Vec<SRBucketMeta> {
+    ["policy", "tags", "sse-config", "quota-config", "cors-config", "lc-config"]
+        .into_iter()
+        .filter(|item_type| *item_type != "lc-config" || replicate_ilm_expiry)
+        .filter(|item_type| {
+            !plan
+                .bucket_items
+                .iter()
+                .any(|item| item.bucket == bucket && item.r#type == *item_type)
+        })
+        .map(|item_type| SRBucketMeta {
+            r#type: item_type.to_string(),
+            bucket: bucket.to_string(),
+            updated_at: Some(at),
+            expiry_updated_at: (item_type == "lc-config").then_some(at),
+            api_version: Some(SITE_REPL_API_VERSION.to_string()),
+            ..Default::default()
+        })
+        .collect()
 }
 
 pub fn group_status_from_desc(status: &str) -> GroupStatus {
@@ -737,19 +769,39 @@ pub struct SiteReplicationDeleteBucketIntent {
     displaced: Vec<SiteReplicationRetryEvent>,
 }
 
-fn site_replication_delete_bucket_path(bucket: &str, force_delete: bool) -> String {
+/// `deletedAt` keeps a delete that arrives late off a bucket that was created again since.
+pub(crate) fn site_replication_delete_bucket_path(bucket: &str, force_delete: bool, deleted_at: OffsetDateTime) -> String {
     let operation = if force_delete {
         "force-delete-bucket"
     } else {
-        "delete-bucket"
+        SITE_REPLICATION_BUCKET_OP_DELETE
     };
-    format!(
-        "/rustfs/admin/peer/v5/siteReplication/bucketOperations?{}",
-        form_urlencoded::Serializer::new(String::new())
-            .append_pair("bucket", bucket)
-            .append_pair("operation", operation)
-            .finish()
-    )
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    query.append_pair("bucket", bucket).append_pair("operation", operation);
+    if let Ok(deleted_at) = deleted_at.format(&time::format_description::well_known::Rfc3339) {
+        query.append_pair("deletedAt", &deleted_at);
+    }
+    format!("{SITE_REPLICATION_PEER_BUCKET_OPS_PATH}?{}", query.finish())
+}
+
+/// Drops what `peers` still miss of earlier deletions of the bucket at `path`, which has been deleted again now: the
+/// later deletion covers them. A bucket that is made and deleted again and again would fill the queue otherwise.
+pub(crate) fn drop_covered_bucket_deletions(state: &mut SiteReplicationState, path: &str, peers: &[PeerInfo]) -> bool {
+    let parts = |path: &str| -> (String, Option<OffsetDateTime>) {
+        let deleted_at = path.split_once('?').and_then(|(_, query)| {
+            let (_, value) = form_urlencoded::parse(query.as_bytes()).find(|(name, _)| name == "deletedAt")?;
+            OffsetDateTime::parse(&value, &time::format_description::well_known::Rfc3339).ok()
+        });
+        (path.split("&deletedAt=").next().unwrap_or(path).to_owned(), deleted_at)
+    };
+    let (deletion, deleted_at) = parts(path);
+    let before = state.retry_queue.len();
+    state.retry_queue.retain(|event| {
+        let (other, earlier) = parts(&event.path);
+        let owed = peers.iter().any(|peer| retry_event_matches(event, peer, &event.path));
+        !(owed && other == deletion && earlier < deleted_at)
+    });
+    state.retry_queue.len() != before
 }
 
 /// Reserve every destructive peer delivery before the local namespace is
@@ -761,7 +813,15 @@ pub fn prepare_site_replication_delete_bucket<'a>(
     force_delete: bool,
 ) -> BoxFuture<'a, S3Result<Option<SiteReplicationDeleteBucketIntent>>> {
     Box::pin(async move {
-        let path = site_replication_delete_bucket_path(bucket, force_delete);
+        // Never earlier than the creation: that time may come from another site's clock.
+        let created = host
+            .get_bucket_info(bucket)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|info| info.created);
+        let deleted_at = OffsetDateTime::now_utc().max(created.unwrap_or(OffsetDateTime::UNIX_EPOCH));
+        let path = site_replication_delete_bucket_path(bucket, force_delete, deleted_at);
         let reservation_path = path.clone();
         update_site_replication_state_when_changed(host, move |state| {
             if !state.enabled() {
@@ -954,9 +1014,9 @@ async fn broadcast_site_replication_delete_bucket(
                     None
                 }
                 Ok(Some((current_peer, Err(err)))) => {
-                    // Keep the failed deletion operator-visible, but never
-                    // replay it automatically: without a bucket-incarnation
-                    // fence, a delayed delete could erase a recreated bucket.
+                    // The drain replays a plain delete, which cannot remove
+                    // objects. A forced one stays operator-visible: the peer
+                    // may have accepted objects since.
                     enqueue_site_replication_retry_event(host, &current_peer, &request_path, &err).await;
                     Some(err)
                 }
@@ -993,6 +1053,16 @@ pub async fn commit_site_replication_delete_bucket(
         .map(|reservation| reservation.peer.clone())
         .collect::<Vec<_>>();
     let retry_path = intent.path.clone();
+    let (path, peers) = (retry_path.clone(), retry_peers.clone());
+    // They are replayed for nothing if this fails.
+    let _ = update_site_replication_state_when_changed(host, move |state| {
+        Ok(if drop_covered_bucket_deletions(state, &path, &peers) {
+            StateCommit::Changed(())
+        } else {
+            StateCommit::Unchanged(())
+        })
+    })
+    .await;
     let delivery_intent = SiteReplicationDeleteBucketIntent {
         path: intent.path.clone(),
         reservations: intent.reservations.clone(),
