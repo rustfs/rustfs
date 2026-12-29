@@ -340,6 +340,21 @@ impl Config {
         }
     }
 
+    /// Per-shard inline admission for writes. Versioned buckets normally use
+    /// one eighth of the per-shard budget so long version histories do not
+    /// grow `xl.meta` without bound. A single-drive deployment has no erasure
+    /// fan-out (one shard is the whole object) and its versioned histories are
+    /// already bounded by [`Self::versioned_inline_history_fits`], so a
+    /// versioned write may use the same per-shard budget as an unversioned
+    /// object. Multi-drive erasure layouts keep the existing one-eighth policy.
+    pub(crate) fn should_inline_write(&self, shard_size: i64, data_shards: usize, versioned: bool) -> bool {
+        if versioned && data_shards == 1 {
+            self.should_inline(shard_size, data_shards, false)
+        } else {
+            self.should_inline(shard_size, data_shards, versioned)
+        }
+    }
+
     /// Per-shard inline data budget, defaulting to 128 KiB across EC layouts.
     pub fn inline_block(&self) -> usize {
         if !self.initialized {
@@ -722,6 +737,10 @@ mod tests {
         assert!(!default.versioned_inline_history_fits(16 * 1024, 32));
         assert!(default.versioned_inline_history_fits(8 * 1024, 63));
         assert!(!default.versioned_inline_history_fits(8 * 1024, 64));
+        assert!(default.versioned_inline_history_fits(64 * 1024, 7));
+        assert!(!default.versioned_inline_history_fits(64 * 1024, 8));
+        assert!(default.versioned_inline_history_fits(128 * 1024, 3));
+        assert!(!default.versioned_inline_history_fits(128 * 1024, 4));
         assert!(default.versioned_inline_history_fits(0, usize::MAX));
         assert!(default.versioned_inline_history_fits(2048, usize::MAX));
         assert!(!default.versioned_inline_history_fits(16 * 1024, usize::MAX));
@@ -739,6 +758,26 @@ mod tests {
             ..Default::default()
         };
         assert!(explicit.versioned_inline_history_fits(16 * 1024, 128));
+    }
+
+    #[test]
+    fn single_drive_versioned_writes_use_the_full_inline_block_budget() {
+        let config = Config::default();
+        for size in [1, 16 * 1024, 16 * 1024 + 1, 64 * 1024, 128 * 1024] {
+            assert!(
+                config.should_inline_write(size, 1, true),
+                "single-drive versioned size {size} should inline"
+            );
+        }
+        assert!(!config.should_inline_write(128 * 1024 + 1, 1, true));
+        assert!(!config.should_inline_write(128 * 1024 + 1, 1, false));
+        // Multi-drive erasure layouts keep the MinIO-compatible one-eighth budget.
+        assert!(config.should_inline_write(16 * 1024, 8, true));
+        assert!(!config.should_inline_write(16 * 1024 + 1, 8, true));
+        // The read-side policy is unchanged; existing inline placement is read
+        // from persisted metadata, not recomputed from this write budget.
+        assert!(config.should_inline(16 * 1024, 1, true));
+        assert!(!config.should_inline(16 * 1024 + 1, 1, true));
     }
 
     #[test]
