@@ -136,7 +136,9 @@ fn project_detail(names: Vec<String>, mut view: AdminUsageSnapshot) -> AccountUs
     AccountUsageDetail { buckets }
 }
 
-async fn read(req: &AdminRequest, detail: bool) -> S3Result<AdminResponse> {
+// None means the local metadata generation changed during a detail read.
+// Discard the entire projection, including its authorization decisions.
+async fn read_once(req: &AdminRequest, detail: bool) -> S3Result<Option<AdminResponse>> {
     let context = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
     let credentials = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
     let (cred, owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
@@ -209,9 +211,8 @@ async fn read(req: &AdminRequest, detail: bool) -> S3Result<AdminResponse> {
         }
     }
     names.sort_unstable();
-    let current_view = || {
+    let current_store = || {
         store.topology_generation() == generation
-            && sys.summary_generation(&store) == metadata_generation
             && app_context_from_envelope(req.envelope()).is_some_and(|live| Arc::ptr_eq(&live, &context))
     };
     if detail {
@@ -223,10 +224,17 @@ async fn read(req: &AdminRequest, detail: bool) -> S3Result<AdminResponse> {
                 .map_err(|_| s3_error!(ServiceUnavailable))?;
             project_detail(names, view)
         };
-        if !current_view() {
+        if !current_store() {
             return Err(s3_error!(ServiceUnavailable));
         }
-        return owned_json_response(StatusCode::OK, &result);
+        let latest = sys.summary_generation(&store);
+        if latest != metadata_generation {
+            if latest.is_some() && metadata_generation.is_some() {
+                return Ok(None);
+            }
+            return Err(s3_error!(ServiceUnavailable));
+        }
+        return owned_json_response(StatusCode::OK, &result).map(Some);
     }
     let samples = if names.is_empty() {
         HashMap::new()
@@ -253,10 +261,17 @@ async fn read(req: &AdminRequest, detail: bool) -> S3Result<AdminResponse> {
                 .buckets_usage
         }
     };
-    if !current_view() {
+    if !current_store() || sys.summary_generation(&store) != metadata_generation {
         return Err(s3_error!(ServiceUnavailable));
     }
-    owned_json_response(StatusCode::OK, &project(names, &samples)?)
+    owned_json_response(StatusCode::OK, &project(names, &samples)?).map(Some)
+}
+
+async fn read_consistent<T>(mut read: impl AsyncFnMut() -> S3Result<Option<T>>) -> S3Result<T> {
+    if let Some(response) = read().await? {
+        return Ok(response);
+    }
+    read().await?.ok_or_else(|| s3_error!(ServiceUnavailable))
 }
 
 #[async_trait::async_trait]
@@ -267,7 +282,7 @@ impl Operation for GetAccountUsageV5Handler {
             Some("view=DETAIL") => true,
             _ => return Err(s3_error!(InvalidArgument)),
         };
-        tokio::time::timeout(Duration::from_secs(5), read(&req, detail))
+        tokio::time::timeout(Duration::from_secs(5), read_consistent(async || read_once(&req, detail).await))
             .await
             .map_err(|_| s3_error!(ServiceUnavailable))?
     }
@@ -287,6 +302,36 @@ mod tests {
         let req = TestRequest::new(Method::GET, "/rustfs/admin/v5/account/usage?view=SNAPSHOT&view=SNAPSHOT").build();
         let result = GetAccountUsageV5Handler.call(req, Params::new()).await;
         assert!(matches!(result, Err(error) if error.code() == &S3ErrorCode::InvalidArgument));
+    }
+
+    #[tokio::test]
+    async fn account_usage_restarts_one_stale_read_but_propagates_errors() {
+        let mut attempts = 0;
+        let value = read_consistent(async || {
+            attempts += 1;
+            Ok((attempts == 2).then_some("fresh"))
+        })
+        .await;
+        assert_eq!(value.unwrap(), "fresh");
+        assert_eq!(attempts, 2);
+
+        attempts = 0;
+        let stale = read_consistent(async || {
+            attempts += 1;
+            Ok(None::<()>)
+        })
+        .await;
+        assert!(matches!(stale, Err(error) if error.code() == &S3ErrorCode::ServiceUnavailable));
+        assert_eq!(attempts, 2);
+
+        attempts = 0;
+        let denied = read_consistent::<()>(async || {
+            attempts += 1;
+            Err(s3_error!(AccessDenied))
+        })
+        .await;
+        assert!(matches!(denied, Err(error) if error.code() == &S3ErrorCode::AccessDenied));
+        assert_eq!(attempts, 1);
     }
 
     fn measured(size: u64) -> BucketUsageInfo {
