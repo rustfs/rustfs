@@ -4240,6 +4240,26 @@ fn test_site_replication_state_does_not_serialize_service_account_secret() {
     assert!(json.get("service_account_access_key").is_some());
 }
 
+/// A site renamed itself, and another one that has not heard of it asks for its removal.
+#[test]
+fn a_renamed_site_is_still_removed_under_its_former_name() {
+    let peer = |name: &str| PeerInfo {
+        name: name.to_string(),
+        ..Default::default()
+    };
+    let mut state = SiteReplicationState {
+        name: "new-name".to_string(),
+        former_names: ["old-name".to_string()].into(),
+        peers: [("self".to_string(), peer("new-name")), ("other".to_string(), peer("other"))].into(),
+        ..Default::default()
+    };
+    assert!(state.is_named_in(["new-name"]));
+    assert!(state.is_named_in(["old-name"]));
+    assert!(!state.is_named_in(["other"]));
+    state.peers.insert("third".to_string(), peer("old-name"));
+    assert!(!state.is_named_in(["old-name"]), "another site has the name now");
+}
+
 #[test]
 fn test_pending_rotation_serializes_temporary_secret_until_cleanup() {
     let state = SiteReplicationState {

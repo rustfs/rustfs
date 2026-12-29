@@ -165,7 +165,7 @@ pub fn plan_site_removal(state: &SiteReplicationState, local: &PeerInfo, req: &S
             return Err(s3_error!(InvalidRequest, "operationId must be a UUID"));
         }
     }
-    if state.pending_rotation.is_some() || state.pending_endpoint_refresh.is_some() {
+    if state.pending_endpoint_refresh.is_some() {
         return Err(s3_error!(InvalidRequest, "another site replication operation is pending"));
     }
     let original_peers = state
@@ -187,6 +187,9 @@ pub fn plan_site_removal(state: &SiteReplicationState, local: &PeerInfo, req: &S
     if removed.is_empty() {
         return Err(s3_error!(InvalidRequest, "at least one site must be removed"));
     }
+    if !rotation_waits_only_for(state, &removed, &local.deployment_id) {
+        return Err(s3_error!(InvalidRequest, "another site replication operation is pending"));
+    }
     let decommissioned_names = if req.all { &req.decommissioned_sites } else { &req.sites };
     if !req.all && !req.decommissioned_sites.is_empty() {
         return Err(s3_error!(InvalidRequest, "decommissionedSites is only valid with all=true"));
@@ -196,7 +199,7 @@ pub fn plan_site_removal(state: &SiteReplicationState, local: &PeerInfo, req: &S
         return Err(s3_error!(InvalidRequest, "explicit decommissioned remote sites are required"));
     }
     if let Some(pending) = &state.pending_remove {
-        let legacy_removed = if pending.req.remove_all || pending.req.site_names.contains(&state.name) {
+        let legacy_removed = if pending.req.remove_all || state.is_named_in(pending.req.site_names.iter().map(String::as_str)) {
             original_peers.keys().cloned().collect()
         } else {
             resolve_removal_names(original_peers, &pending.req.site_names)?
@@ -222,6 +225,17 @@ pub fn plan_site_removal(state: &SiteReplicationState, local: &PeerInfo, req: &S
         decommissioned,
         topology_at,
         base_fingerprint,
+    })
+}
+
+/// Whether no site that stays still lacks the secret of a pending rotation. A site that is lost for
+/// good never takes it, and retiring that site is the only way to end the rotation.
+fn rotation_waits_only_for(state: &SiteReplicationState, removed: &BTreeSet<String>, local_id: &str) -> bool {
+    state.pending_rotation.as_ref().is_none_or(|rotation| {
+        rotation
+            .peers
+            .keys()
+            .all(|id| id == local_id || removed.contains(id) || rotation.acked_deployment_ids.contains(id))
     })
 }
 
@@ -334,7 +348,7 @@ pub fn admit_site_removal(
     if state.pending_remove_v2.is_some() || state.remove_v2_receipts.contains_key(&plan.id) {
         return Err(s3_error!(InvalidRequest, "site removal is already recorded"));
     }
-    if state.pending_rotation.is_some() || state.pending_endpoint_refresh.is_some() {
+    if state.pending_endpoint_refresh.is_some() || !rotation_waits_only_for(state, &plan.removed, local_id) {
         return Err(s3_error!(InvalidRequest, "another site replication operation is pending"));
     }
     if plan.decommissioned.is_empty() && (state.pending_remove.is_some() || state.peers.keys().ne(plan.original_peers.keys())) {
@@ -373,11 +387,22 @@ pub fn admit_site_removal(
         .as_ref()
         .map(|pending| pending.service_account_access_key.clone())
         .unwrap_or_else(|| state.service_account_access_key.clone());
-    let secret_candidates = state
+    let mut secret_candidates = state
         .pending_remove
         .as_ref()
         .map(|pending| pending.secret_candidates.clone())
         .unwrap_or_default();
+    let stays = !plan.removed.contains(local_id) && state.peers.keys().any(|id| id != local_id && !plan.removed.contains(id));
+    // A removed site that is still reachable may only know a secret from before the rotation.
+    for secret in state
+        .end_rotation_with_removal(stays)
+        .into_iter()
+        .flat_map(|rotation| rotation.secret_candidates)
+    {
+        if !secret_candidates.contains(&secret) {
+            secret_candidates.push(secret);
+        }
+    }
     state.peers.retain(|id, _| !plan.removed.contains(id));
     if plan.removed.contains(local_id) {
         state.peers.clear();
@@ -597,6 +622,69 @@ mod tests {
         finish_site_removal(&mut state, &plan.id).expect("finish");
         assert!(state.pending_remove_v2.is_none());
         assert_eq!(state.remove_v2_receipts[&plan.id].digest, site_removal_digest(&plan).expect("digest"));
+    }
+
+    /// A rotation cannot finish while a site is lost, and the lost site could not be retired either.
+    #[test]
+    fn decommission_ends_a_rotation_that_only_the_retired_site_holds_up() {
+        let (mut state, local, mut req) = fixture();
+        state.pending_rotation = Some(PendingRotation {
+            peers: state.peers.clone(),
+            secret_candidates: vec!["before".to_string()],
+            ..Default::default()
+        });
+        assert!(plan_site_removal(&state, &local, &req).is_err(), "c would stay without the new secret");
+        let acked = &mut state.pending_rotation.as_mut().expect("rotation").acked_deployment_ids;
+        acked.insert("c".to_string());
+        let plan = plan_site_removal(&state, &local, &req).expect("only the retired site is missing");
+        admit_site_removal(&mut state, plan, "a", true).expect("admit");
+        assert!(state.pending_rotation.is_none());
+        assert_eq!(state.pending_remove_v2.expect("removal").secret_candidates, ["before"]);
+
+        let (mut state, local, _) = fixture();
+        state.pending_rotation = Some(PendingRotation {
+            peers: state.peers.clone(),
+            acked_deployment_ids: ["c".to_string()].into(),
+            ..Default::default()
+        });
+        req.sites = vec!["c".to_string()];
+        assert!(plan_site_removal(&state, &local, &req).is_err(), "b would stay without the new secret");
+    }
+
+    /// Nothing else would ever settle the receipt, and the operation would stay unknown.
+    #[test]
+    fn a_rotation_that_ends_with_a_removal_settles_its_receipt() {
+        let id = Uuid::from_u128(1).to_string();
+        let admitted_at = OffsetDateTime::now_utc() + time::Duration::minutes(5);
+        let receipt_after = |retired: &[&str]| {
+            let (mut state, local, mut req) = fixture();
+            state.pending_rotation = Some(PendingRotation {
+                id: id.clone(),
+                peers: state.peers.clone(),
+                acked_deployment_ids: ["c".to_string()].into(),
+                ..Default::default()
+            });
+            state.rotation_receipts.insert(
+                id.clone(),
+                SiteRotationReceipt {
+                    deployment: Uuid::from_u128(2),
+                    owner: [0; 32],
+                    request_id: Uuid::from_u128(3),
+                    digest: [0; 32],
+                    admitted_at,
+                    completed_at: None,
+                    abandoned: false,
+                },
+            );
+            req.sites = retired.iter().map(|site| site.to_string()).collect();
+            let plan = plan_site_removal(&state, &local, &req).expect("plan");
+            admit_site_removal(&mut state, plan, "a", true).expect("admit");
+            let stored = serde_json::to_vec(&state).expect("encode state");
+            let receipt = parse_site_replication_state(&stored).expect("load").rotation_receipts[&id].clone();
+            (receipt.completed_at, receipt.abandoned)
+        };
+        assert_eq!(receipt_after(&["b"]), (Some(admitted_at), false), "a and c have the new secret");
+        assert_eq!(receipt_after(&["b", "c"]), (Some(admitted_at), true), "nobody is left to use it");
     }
 
     #[test]

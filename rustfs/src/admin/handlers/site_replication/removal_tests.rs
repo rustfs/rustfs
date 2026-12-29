@@ -324,6 +324,99 @@ async fn decommission_durable_cleanup_failure_retains_journal_until_retry_succee
     assert!(restored.remove_v2_receipts.contains_key(&plan.id));
 }
 
+/// C was decommissioned while it was away. It still knows the old group, and its operator dissolves that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn decommission_by_a_retired_site_is_acknowledged_and_changes_nothing() {
+    use crate::admin::operation::test_support::TestRequest;
+    use crate::admin::runtime_sources::{AppContext, publish_test_app_context};
+    use http_body_util::BodyExt as _;
+    use std::sync::Arc;
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .prefix("site_decommission_retired_coordinator")
+        .disk_count(1)
+        .init_bucket_metadata(false)
+        .build()
+        .await;
+    let iam = rustfs_iam::build_iam_sys(Arc::clone(&env.ecstore)).await.expect("IAM");
+    let context = Arc::new(AppContext::with_default_interfaces(
+        env.ecstore.clone(),
+        iam,
+        Arc::new(rustfs_kms::KmsServiceManager::new()),
+    ));
+    let (access_key, secret_key) = ("retired-site-root", "retired-site-root-secret");
+    context.publish_action_credentials(rustfs_credentials::Credentials {
+        access_key: access_key.to_owned(),
+        secret_key: secret_key.to_owned(),
+        status: "on".to_owned(),
+        ..Default::default()
+    });
+    publish_test_app_context(context);
+
+    let local = PeerInfo {
+        name: "a".to_string(),
+        ..current_local_runtime_peer(&SiteReplicationState::default())
+    };
+    let site = |name: &str| PeerInfo {
+        deployment_id: format!("{name}-dep"),
+        name: name.to_string(),
+        endpoint: format!("http://{name}.example.com:9000"),
+        ..Default::default()
+    };
+    let group = |peers: &[&PeerInfo]| SiteReplicationState {
+        peers: peers.iter().map(|&peer| (peer.deployment_id.clone(), peer.clone())).collect(),
+        ..Default::default()
+    };
+    let (b, c) = (site("b"), site("c"));
+    let retire_c = SRRemoveV2Req {
+        mode: "dry-run".to_string(),
+        sites: vec!["c".to_string()],
+        ..Default::default()
+    };
+    let mut state = group(&[&local, &b, &c]);
+    let retirement = plan_site_removal(&state, &local, &retire_c).expect("plan the retirement");
+    state.peers.remove(&c.deployment_id);
+    state.remove_v2_receipts.insert(
+        retirement.id.clone(),
+        rustfs_site_replication::SiteRemovalReceipt {
+            digest: site_removal_digest(&retirement).expect("digest"),
+            plan: retirement,
+        },
+    );
+    save_site_replication_state(&state).await.expect("the group without c");
+
+    let dissolve = SRRemoveV2Req {
+        mode: "dry-run".to_string(),
+        all: true,
+        decommissioned_sites: vec!["b".to_string()],
+        ..Default::default()
+    };
+    let plan = plan_site_removal(&group(&[&local, &b, &c]), &c, &dissolve).expect("c still knows the old group");
+    assert!(plan.removed.contains(&local.deployment_id) && plan.removed.contains(&b.deployment_id));
+    for phase in ["prepare", "commit"] {
+        let body = serde_json::to_string(&SiteRemovalPeerRequest {
+            phase: phase.to_string(),
+            plan: plan.clone(),
+        })
+        .expect("request");
+        let request = TestRequest::new(Method::PUT, SITE_PEER_REMOVE_V2_PATH)
+            .credentials(access_key, secret_key, None)
+            .body(body)
+            .build();
+        let response = removal::SiteRemovalV2PeerHandler
+            .call(request, Params::new())
+            .await
+            .expect(phase);
+        let (_, _, body) = response.into_parts();
+        let body = body.collect().await.expect("response body").to_bytes();
+        let answer: SiteRemovalPeerResponse = serde_json::from_slice(&body).expect("acknowledgement");
+        assert_eq!((answer.cleanup_complete, answer.committed), (true, phase == "commit"), "{phase}");
+        let after = load_site_replication_state().await.expect("state");
+        assert_eq!(after.peers.keys().collect::<Vec<_>>(), state.peers.keys().collect::<Vec<_>>(), "{phase}");
+        assert!(after.pending_remove_v2.is_none(), "{phase}");
+    }
+}
+
 #[test]
 fn decommission_ordinary_removal_timestamp_advances_both_retained_fences() {
     let now = OffsetDateTime::UNIX_EPOCH;

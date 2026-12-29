@@ -224,6 +224,10 @@ impl Operation for SiteRemovalV2PeerHandler {
                 if pending.coordinator || site_removal_digest(&pending.plan)? != digest {
                     return Err(s3_error!(PreconditionFailed, "another site removal is pending"));
                 }
+            } else if is_retired_site(&state, &input.plan.coordinator) {
+                // It was retired while it was away, and changes or dissolves the group that it still knows. The sites
+                // that stayed keep theirs. A refusal would leave its removal pending for good.
+                return peer_removal_response(&input.plan, true, input.phase == "commit");
             } else {
                 if input.phase == "commit" {
                     return Err(s3_error!(PreconditionFailed, "site removal was not prepared"));

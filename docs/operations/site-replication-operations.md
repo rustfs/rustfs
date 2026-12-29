@@ -94,7 +94,7 @@ or the remote endpoint.
 
 ### `remove`
 
-The original topology and each peer acknowledgement are persisted before the operation finalizes. Ordinary removal requires every original remote peer to acknowledge, including the removed peer. Repeating ordinary removal, including with `--all`, resumes the recorded operation and does not bypass that acknowledgement requirement.
+The original topology and each peer acknowledgement are persisted before the operation finalizes. Ordinary removal requires every original remote peer to acknowledge, including the removed peer. Repeating ordinary removal, including with `--all`, resumes the recorded operation and does not bypass that acknowledgement requirement. While a removal waits for an acknowledgement, the retry queue of the site that started it rests, so changes that another peer missed are not replayed either. Bring the missing site back, or decommission it.
 
 For a permanently retired peer, use durable decommissioning after upgrading every node in the surviving sites to support the v2 removal protocol:
 
@@ -116,6 +116,10 @@ Decommissioning cleans site-derived rules, unreferenced site-derived targets, co
 
 Completed v2 removal identities and the topology timestamp remain durable to fence delayed requests. Do not downgrade surviving nodes while a v2 removal is pending; older code does not understand its journal. A previously retired deployment may rejoin only through an explicit add after the removal completes. Decommissioning does not revoke shared site-replication credentials from a reachable former peer; isolate that peer before decommissioning and use the existing credential rotation procedure if credential revocation is required.
 
+A decommissioned site that comes back still has its old configuration. Run `rc admin replicate remove --all` on it. The surviving sites acknowledge that request, or a decommission of the whole group that is started there, without changing their own group. They refuse a credential rotation that the returned site starts.
+
+An ordinary removal names the sites by deployment ID to the peers, so a peer that missed a rename still removes the right site. Each peer answers once the removal is on record, and then removes the rules and targets from all of its buckets. With many buckets that takes a while; `remove_cleanup_completed` in its log shows the end. If a peer cannot clean a bucket, it logs `remove_cleanup_failed` with the bucket name and tries again with each reconcile pass.
+
 Do not re-add a site merely to hide this marker. First compare the topology on
 all reachable peers. If the same operation ID makes no progress for more than
 one heavyweight interval, collect `PeerErrors`, `RetryStats`, and the
@@ -128,6 +132,8 @@ until every current remote peer accepts the rotation. Restore the failing peer
 and allow the reconciler to resume it. Do not manually delete either candidate
 credential during this window: doing so can remove the only credential that a
 not-yet-acknowledged peer accepts.
+
+If the failing peer is lost for good, decommission it as described under [`remove`](#remove). A rotation that waits only for the retired site does not block this and ends with it. An ordinary removal of that peer is refused while the rotation is pending, because it needs the answer of the peer too.
 
 After the marker clears, verify `replicate status` from every site, then retire
 any separately retained old credential material according to local policy.
@@ -384,6 +390,8 @@ For the switch to Admin V5, schedule one outage across all participating sites. 
 Start every site with the matching server and Console builds. Use the V5 CLI, Operator and MCP server together with those builds. Verify the [management registrations](#register-separate-management-listeners) before resuming writes. Check a newly replicated object in each direction on the destination itself, including its metadata, and confirm that queued retries converge. An unavailable management endpoint must be repaired before retrying a write. Do not redirect it to the S3 listener.
 
 If rollback is necessary, stop the new services together and restore the matching application versions, endpoint configuration and client aliases. Reconcile the status of submitted operations before resuming automation. Restoring binaries does not undo committed mutations.
+
+Do not remove a site or dissolve the group while the nodes of a site run different versions. An older node can drop the record of buckets that still have to be cleaned. If it happened, look for leftover `site-repl-*` rules in the buckets.
 
 Current state additions are optional and defaulted, so older readers ignore
 them. The target-version ledger is stored as dual-prefixed internal object

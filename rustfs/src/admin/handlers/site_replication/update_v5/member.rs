@@ -305,8 +305,8 @@ fn stage(
         return Err(s3_error!(OperationAborted, "a site edit is still propagating"));
     }
     let edited = peer.deployment_id.clone();
-    if edited == local {
-        state.name.clone_from(&peer.name);
+    if edited == local && !peer.name.is_empty() {
+        state.rename_to(peer.name.clone());
     }
     *state = edit_state(std::mem::take(state), peer, None);
     state.updated_at = Some(stamp);

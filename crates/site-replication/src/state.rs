@@ -31,6 +31,14 @@ pub const SITE_REPLICATION_EDIT_GENERATION_QUERY: &str = "editGeneration";
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SiteReplicationState {
     pub name: String,
+    /// Names this site had before. A site that has not heard of the new name asks for the removal of
+    /// this one under the old name.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub former_names: BTreeSet<String>,
+    /// Deployments this site no longer replicates with whose rules and targets may still be in its
+    /// buckets. A removal that was cut off after the topology changed is finished from here.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pending_bucket_cleanup: BTreeSet<String>,
     pub service_account_access_key: String,
     #[serde(default, skip_serializing)]
     pub service_account_secret_key: String,
@@ -230,6 +238,9 @@ pub struct SiteRotationReceipt {
     pub admitted_at: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<OffsetDateTime>,
+    /// This site left its group before every site had the new secret, see [`SiteReplicationState::end_rotation_with_removal`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub abandoned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -299,6 +310,7 @@ pub fn parse_site_replication_state(data: &[u8]) -> S3Result<SiteReplicationStat
             || receipt.request_id.is_nil()
             || !requests.insert((receipt.deployment, receipt.owner, receipt.request_id))
             || receipt.completed_at.is_some_and(|finished| finished < receipt.admitted_at)
+            || (receipt.abandoned && receipt.completed_at.is_none())
             || (receipt.completed_at.is_some() && state.pending_rotation.as_ref().is_some_and(|pending| pending.id == *id))
         {
             return Err(s3_error!(InternalError, "invalid persisted rotation receipt"));
@@ -397,11 +409,42 @@ fn parse_local_site_replication_state(deployment_id: Option<&str>, data: &[u8]) 
     if let Some(name) = deployment_id
         .and_then(|id| state.peers.get(id))
         .map(|peer| peer.name.clone())
-        .filter(|name| !name.is_empty())
+        .filter(|name| !name.is_empty() && *name != state.name)
     {
-        state.name = name;
+        state.rename_to(name);
     }
     Ok(state)
+}
+
+impl SiteReplicationState {
+    /// Gives this site another name and keeps the present one as a former name.
+    pub fn rename_to(&mut self, name: String) {
+        let former = std::mem::replace(&mut self.name, name);
+        if !former.is_empty() && former != self.name {
+            self.former_names.insert(former);
+        }
+        self.former_names.remove(&self.name);
+    }
+
+    /// Ends the pending rotation together with a removal after which no site waits for it, and settles its receipt.
+    /// `stays` tells whether this site stays in a group. All sites of that group have the new secret then. Otherwise the
+    /// rotation is abandoned.
+    pub fn end_rotation_with_removal(&mut self, stays: bool) -> Option<PendingRotation> {
+        let rotation = self.pending_rotation.take()?;
+        if let Some(receipt) = self.rotation_receipts.get_mut(&rotation.id) {
+            receipt.completed_at = Some(OffsetDateTime::now_utc().max(receipt.admitted_at));
+            receipt.abandoned = !stays;
+        }
+        Some(rotation)
+    }
+
+    /// Whether one of `names`, as another site knows them, is this site. A former name counts unless
+    /// another site has it now.
+    pub fn is_named_in<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> bool {
+        names.into_iter().any(|name| {
+            name == self.name || (self.former_names.contains(name) && !self.peers.values().any(|peer| peer.name == name))
+        })
+    }
 }
 
 pub fn load_site_replication_state(host: &'static dyn SiteReplicationHost) -> BoxFuture<'static, S3Result<SiteReplicationState>> {
@@ -631,6 +674,13 @@ fn persist_state_with_origins(
             };
             origins.validate(&state.peers)?;
         }
+        // A site that joined again uses its rules and targets.
+        let peers = &state.peers;
+        state.pending_bucket_cleanup.retain(|id| !peers.contains_key(id));
+        // A former name that another site has taken means that site from then on, also after it left.
+        state
+            .former_names
+            .retain(|name| !peers.values().any(|peer| peer.name == *name));
         if state.peers.len() <= 1
             && state.pending_rotation.is_none()
             && !state.removal_pending()
@@ -638,6 +688,7 @@ fn persist_state_with_origins(
             && state.additions.is_empty()
             && state.remove_v2_receipts.is_empty()
             && state.removal_v2_fence.is_none()
+            && state.pending_bucket_cleanup.is_empty()
         {
             tx.delete_no_lock(SITE_REPLICATION_STATE_PATH)
                 .await
