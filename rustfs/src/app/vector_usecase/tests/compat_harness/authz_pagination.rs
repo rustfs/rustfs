@@ -1033,7 +1033,7 @@ fn vector_compat_pagination_token_parameter_changes_and_tampering_matrix() {
                 .send()
                 .await
                 .unwrap();
-            target.cleanup_retired_index_bucket(&bucket_1).await;
+            target.delete_empty_bucket(&bucket_1).await;
         })
         .catch_unwind()
         .await;
