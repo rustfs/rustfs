@@ -3300,7 +3300,12 @@ mod resume_loop_tests {
                     _ => {}
                 }
             }
-            Ok(crate::heal::storage::HealStorageObjectResult { item, error, receipt })
+            Ok(crate::heal::storage::HealStorageObjectResult {
+                item,
+                error,
+                receipt,
+                corrupt_index_discarded: false,
+            })
         }
 
         async fn object_exists(&self, _b: &str, _o: &str) -> Result<bool> {

@@ -16,6 +16,7 @@
 
 use http::HeaderMap;
 use rustfs_heal::heal::{
+    outcome::HealObjectDisposition,
     storage::{ECStoreHealStorage, HealObjectOptions as ObjectOptions, HealPutObjReader as PutObjReader},
     task::{HealOptions, HealPriority, HealRequest, HealTask, HealType},
 };
@@ -284,9 +285,65 @@ async fn assert_admin_remove_discards_corrupt_inline_index(prefix: bool) {
     task.execute()
         .await
         .expect("explicit admin remove should discard an inline object with a damaged payload");
-    assert_eq!(task.get_outcome().await.counters.failed, 0);
+    let outcome = task.get_outcome().await;
+    assert_eq!(outcome.counters.failed, 0);
+    assert!(
+        outcome
+            .objects
+            .iter()
+            .any(|object| { object.identity.version_id.is_none() && object.disposition == HealObjectDisposition::Repaired }),
+        "whole-index discard must record an unversioned repaired receipt: {outcome:?}"
+    );
     assert!(!meta_path.exists(), "corrupt inline xl.meta must be removed");
     assert!(!object_dir.exists(), "empty object directory should be pruned");
+}
+
+async fn assert_older_version_bitrot_is_not_swallowed() {
+    let bucket = "admin-bitrot-older-version";
+    let key = "target/multiversion.bin";
+    let fixture = single_disk_fixture(bucket).await;
+    put_versioned(&fixture.env, bucket, key, &vec![b'1'; 50_000]).await;
+    let latest = vec![b'2'; 50_000];
+    put_versioned(&fixture.env, bucket, key, &latest).await;
+
+    let object_dir = fixture.env.disk_paths[0].join(bucket).join(key);
+    let meta_path = object_dir.join("xl.meta");
+    let raw = tokio::fs::read(&meta_path).await.expect("read versioned xl.meta");
+    let meta = rustfs_filemeta::FileMeta::load(&raw).expect("decode versioned xl.meta");
+    let versions = meta
+        .get_file_info_versions(bucket, key, false)
+        .expect("read version infos")
+        .versions;
+    let older = versions.iter().find(|info| !info.is_latest).expect("older version");
+    let data_dir = older.data_dir.expect("non-inline older version data directory");
+    let part_path = object_dir.join(data_dir.to_string()).join("part.1");
+    let mut bytes = tokio::fs::read(&part_path).await.expect("read older version part");
+    assert!(!bytes.is_empty(), "older version part must be nonempty");
+    bytes[0] ^= 0xff;
+    tokio::fs::write(&part_path, bytes).await.expect("corrupt older version part");
+
+    let task = admin_task(
+        &fixture.storage,
+        HealType::Prefix {
+            bucket: bucket.to_string(),
+            prefix: "target/".to_string(),
+        },
+        true,
+        true,
+    );
+    let result = task.execute().await;
+    let outcome = task.get_outcome().await;
+    assert!(
+        outcome.counters.failed > 0,
+        "older version bitrot must not be masked by the healthy latest version: {outcome:?}"
+    );
+    assert!(result.is_err(), "prefix remove must report the unrecoverable older version: {outcome:?}");
+    assert!(meta_path.exists(), "index carrying the damaged version must not be discarded");
+    assert_eq!(
+        read_object(&fixture.env, bucket, key).await,
+        latest,
+        "healthy latest version must remain readable"
+    );
 }
 
 #[test]
@@ -330,4 +387,10 @@ fn admin_prefix_heal_remove_discards_corrupt_inline_payload() {
     run_with_large_stack("admin-prefix-heal-discard-corrupt-inline", || {
         assert_admin_remove_discards_corrupt_inline_index(true)
     });
+}
+
+#[test]
+#[serial]
+fn admin_prefix_heal_remove_reports_older_version_bitrot() {
+    run_with_large_stack("admin-prefix-heal-older-bitrot", assert_older_version_bitrot_is_not_swallowed);
 }

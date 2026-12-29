@@ -235,6 +235,7 @@ pub struct HealObjectAbsenceProof {
     pub set_index: Option<usize>,
     pub locations: Vec<(usize, usize)>,
     pub removed: bool,
+    pub corrupt_index_discarded: bool,
 }
 
 #[derive(Debug)]
@@ -2353,16 +2354,21 @@ impl ECStore {
             None
         };
         let absence = match (incarnation, proofs) {
-            (Some(incarnation), Some(proofs)) if !fence_is_lost() => Some(HealObjectAbsenceProof {
-                bucket: bucket.to_owned(),
-                object: object.to_owned(),
-                version_id: version_id.to_owned(),
-                bucket_incarnation_id: incarnation,
-                pool_index: opts.pool,
-                set_index: opts.set,
-                removed: proofs.iter().any(|proof| proof.removed),
-                locations: proofs.into_iter().map(|proof| (proof.pool_index, proof.set_index)).collect(),
-            }),
+            (Some(incarnation), Some(proofs)) if !fence_is_lost() => {
+                let removed = proofs.iter().any(|proof| proof.removed);
+                let corrupt_index_discarded = proofs.iter().any(|proof| proof.corrupt_index_discarded);
+                Some(HealObjectAbsenceProof {
+                    bucket: bucket.to_owned(),
+                    object: object.to_owned(),
+                    version_id: version_id.to_owned(),
+                    bucket_incarnation_id: incarnation,
+                    pool_index: opts.pool,
+                    set_index: opts.set,
+                    removed,
+                    corrupt_index_discarded,
+                    locations: proofs.into_iter().map(|proof| (proof.pool_index, proof.set_index)).collect(),
+                })
+            }
             _ => None,
         };
         if absence.is_some() {

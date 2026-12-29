@@ -822,18 +822,27 @@ impl HealTask {
                             // The listing keeps only the metadata block, so a damaged inline payload is
                             // first observed here. Retry with the empty selector so the single-drive
                             // discard check verifies whole-index unreadability and preserves healthy
-                            // sibling versions.
-                            self.await_with_control(async {
-                                match traversal_incarnation_id {
-                                    Some(expected) => {
-                                        self.storage
-                                            .heal_object_at_incarnation(bucket, object, None, expected, &heal_opts)
-                                            .await
+                            // sibling versions. Adopt that result only when it actually discarded the
+                            // whole corrupt index; otherwise the healthy latest version would mask the
+                            // requested version's failure.
+                            let retry = self
+                                .await_with_control(async {
+                                    match traversal_incarnation_id {
+                                        Some(expected) => {
+                                            self.storage
+                                                .heal_object_at_incarnation(bucket, object, None, expected, &heal_opts)
+                                                .await
+                                        }
+                                        None => self.storage.heal_object_with_receipt(bucket, object, None, &heal_opts).await,
                                     }
-                                    None => self.storage.heal_object_with_receipt(bucket, object, None, &heal_opts).await,
-                                }
-                            })
-                            .await
+                                })
+                                .await;
+                            if matches!(&retry, Ok(result) if result.error.is_none() && result.corrupt_index_discarded) {
+                                identity.version_id = None;
+                                retry
+                            } else {
+                                heal_attempt
+                            }
                         } else {
                             heal_attempt
                         };

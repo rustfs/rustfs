@@ -2807,7 +2807,12 @@ impl HealStorageAPI for MockStorage {
         if let Some(override_item) = &self.object_heal_item {
             item = override_item.clone();
         }
-        Ok(HealStorageObjectResult { item, error, receipt })
+        Ok(HealStorageObjectResult {
+            item,
+            error,
+            receipt,
+            corrupt_index_discarded: false,
+        })
     }
 
     async fn heal_bucket(&self, bucket: &str, opts: &HealOpts) -> Result<HealResultItem> {

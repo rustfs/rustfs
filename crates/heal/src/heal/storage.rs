@@ -86,6 +86,8 @@ pub struct HealStorageObjectResult {
     pub item: HealResultItem,
     pub error: Option<Error>,
     pub receipt: Option<HealObjectReceipt>,
+    /// An unversioned retry actually discarded the whole corrupt single-drive index.
+    pub corrupt_index_discarded: bool,
 }
 
 fn incarnation_storage_error(bucket: &str, expected: Uuid, error: StorageError) -> Error {
@@ -115,6 +117,7 @@ impl From<(HealResultItem, Option<Error>)> for HealStorageObjectResult {
             item,
             error,
             receipt: None,
+            corrupt_index_discarded: false,
         }
     }
 }
@@ -1448,6 +1451,7 @@ impl ECStoreHealStorage {
     ) -> HealStorageObjectResult {
         let item = result.item;
         let error = result.error.map(Error::Storage);
+        let mut corrupt_index_discarded = false;
         let receipt = if let Some(proof) = result.absence {
             if error.is_none()
                 && !opts.dry_run
@@ -1463,6 +1467,7 @@ impl ECStoreHealStorage {
                     opts.pool.is_none_or(|expected| expected == *pool) && opts.set.is_none_or(|expected| expected == *set)
                 })
             {
+                corrupt_index_discarded = proof.corrupt_index_discarded;
                 Some(HealObjectReceipt {
                     deep_check_observed: false,
                     quorum_selected_data_dir: None,
@@ -1499,7 +1504,13 @@ impl ECStoreHealStorage {
         } else {
             None
         };
-        HealStorageObjectResult { item, error, receipt }
+        let corrupt_index_discarded = corrupt_index_discarded && receipt.is_some();
+        HealStorageObjectResult {
+            item,
+            error,
+            receipt,
+            corrupt_index_discarded,
+        }
     }
 
     /// Read back an object's bytes, capped to bound memory.
@@ -1628,6 +1639,7 @@ impl HealStorageAPI for ECStoreHealStorage {
         Ok(HealStorageObjectResult {
             item: HealResultItem::default(),
             error: None,
+            corrupt_index_discarded: false,
             receipt: Some(HealObjectReceipt {
                 deep_check_observed: false,
                 quorum_selected_data_dir: None,

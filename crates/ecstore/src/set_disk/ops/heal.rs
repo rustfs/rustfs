@@ -183,6 +183,7 @@ pub(crate) struct HealedObjectAbsence {
     pub pool_index: usize,
     pub set_index: usize,
     pub removed: bool,
+    pub corrupt_index_discarded: bool,
 }
 
 /// Conditions under which a missing object may become a storage-owned proof.
@@ -1789,6 +1790,7 @@ impl SetDisks {
                         pool_index: self.pool_index,
                         set_index: self.set_index,
                         removed: false,
+                        corrupt_index_discarded: false,
                     });
                 }
             }
@@ -2284,6 +2286,7 @@ impl SetDisks {
                                             pool_index: self.pool_index,
                                             set_index: self.set_index,
                                             removed: true,
+                                            corrupt_index_discarded: false,
                                         });
                                     }
                                     Ok((
@@ -3159,6 +3162,7 @@ impl SetDisks {
                             pool_index: self.pool_index,
                             set_index: self.set_index,
                             removed: true,
+                            corrupt_index_discarded: false,
                         });
                     }
                     return Ok((item, cleanup.err()));
@@ -3287,6 +3291,7 @@ impl SetDisks {
                             pool_index: self.pool_index,
                             set_index: self.set_index,
                             removed: true,
+                            corrupt_index_discarded: true,
                         });
                         return Ok((result, None));
                     }
@@ -3325,6 +3330,7 @@ impl SetDisks {
                                 pool_index: self.pool_index,
                                 set_index: self.set_index,
                                 removed: true,
+                                corrupt_index_discarded: false,
                             });
                         }
                         Ok((
@@ -5396,6 +5402,7 @@ impl SetDisks {
                     pool_index: self.pool_index,
                     set_index: self.set_index,
                     removed: recovery_removed_version,
+                    corrupt_index_discarded: false,
                 });
             }
             return Ok((result, Some(err)));
@@ -5764,6 +5771,7 @@ mod heal_result_report_tests {
             pool_index: 2,
             set_index: 3,
             removed: true,
+            corrupt_index_discarded: false,
         });
         let result = rustfs_madmin::heal_commands::HealResultItem {
             integrity_verified: true,
