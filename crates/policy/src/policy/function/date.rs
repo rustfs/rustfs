@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::Quantifier;
+use super::bool_null::key_is_present;
 use super::func::InnerFunc;
 use super::key_name::{AwsKeyName, KeyName};
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -41,15 +42,14 @@ impl DateFunc {
         values: &HashMap<String, Vec<String>>,
     ) -> bool {
         for inner in self.0.iter() {
+            if if_exists && !key_is_present(&inner.key, values) {
+                continue;
+            }
             let Some(rvalues) = values.get(inner.key.name().as_str()).filter(|v| !v.is_empty()) else {
-                let holds = if if_exists {
-                    true
-                } else {
-                    match quantifier {
-                        Quantifier::ForAllValues => true,
-                        Quantifier::ForAnyValue => false,
-                        Quantifier::None => negated,
-                    }
+                let holds = match quantifier {
+                    Quantifier::ForAllValues => true,
+                    Quantifier::ForAnyValue => false,
+                    Quantifier::None => negated,
                 };
                 if !holds {
                     return false;
