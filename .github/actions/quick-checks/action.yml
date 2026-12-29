@@ -56,7 +56,7 @@ runs:
         ref: ${{ steps.gateway-pin.outputs.rev }}
         # The collector requires a clean RustFS checkout.
         path: target/gateway-admin-census
-        # The collector traces extension files back to their last change on the pin's first-parent history.
+        # The collector needs the pinned commit's history to trace extension files across merges.
         fetch-depth: 0
         persist-credentials: false
         sparse-checkout-cone-mode: false
