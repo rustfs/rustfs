@@ -526,6 +526,36 @@ pub fn complete_force_delete_intent<S: ReplicationStorage>(
     })
 }
 
+/// Whether `arn` is still to get a forced delete that covers `object`.
+pub(super) fn force_delete_pending<'a, S: ReplicationStorage>(
+    storage: &'a Arc<S>,
+    bucket: &'a str,
+    object: &'a str,
+    arn: &'a str,
+) -> BoxFuture<'a, Result<bool, EcstoreError>> {
+    Box::pin(async move {
+        let file = ReplicationMetadataStore::FORCE_DELETE_REPLICATION_FILE;
+        let entries = match ReplicationConfigStore::read(storage.clone(), file).await {
+            Ok(data) => decode_mrf_file(&data)?,
+            Err(EcstoreError::ConfigNotFound) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        // A forced delete follows path boundaries.
+        let covers = |prefix: &str| {
+            object == prefix
+                || object
+                    .strip_prefix(prefix.trim_end_matches('/'))
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        Ok(entries.iter().any(|entry| {
+            entry.bucket == bucket
+                && should_replay_force_delete_intent(entry)
+                && entry.target_arns.iter().any(|target| target == arn)
+                && covers(&entry.object)
+        }))
+    })
+}
+
 const FORCE_DELETE_INTENT_CAS_RETRIES: usize = 3;
 
 fn is_retryable_force_delete_error(error: &EcstoreError) -> bool {

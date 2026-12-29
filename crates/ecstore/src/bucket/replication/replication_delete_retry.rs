@@ -35,9 +35,13 @@ use super::replication_metadata_boundary::{
 use super::replication_object_decision_boundary::{
     delete_replication_creates_marker, is_version_delete_replication, purges_delete_marker,
 };
+use super::replication_pool::force_delete_pending;
 use super::replication_queue_boundary::DeletedObjectReplicationInfo;
 use super::replication_resync_boundary::{DeleteRetryRecord, DeleteRetryTarget, map_replication_error};
-use super::replication_resyncer::{DeleteReplicationAttempt, replicate_delete_retry_attempt};
+use super::replication_resyncer::{
+    DeleteReplicationAttempt, keeps_source_version_ids, marker_purge_decision, purge_matches_content,
+    replicate_delete_marker_purge_to_targets, replicate_delete_retry_attempt,
+};
 use super::replication_storage_boundary::{
     BucketIncarnationFenceGuard, ListOperations, ObjectInfo, ObjectOptions, ReplicationDeletedObject, ReplicationObjectStore,
     ReplicationStorage, StorageNamespaceLocking,
@@ -212,7 +216,9 @@ pub(crate) struct DeleteRetryFence {
     incarnation: Uuid,
     bucket: BucketIncarnationFenceGuard,
     metadata: Arc<NamespaceLockGuard>,
-    object: NamespaceLockGuard,
+    /// Held only if a target has to be searched for the content of the version,
+    /// see [`purge_matches_content`].
+    object: Option<NamespaceLockGuard>,
     targets: BTreeMap<String, DeleteRetryTarget>,
     configured: HashSet<String>,
     previous_version: Option<Uuid>,
@@ -239,15 +245,22 @@ impl DeleteRetryFence {
         self.previous_version
     }
 
+    /// Whether nothing can be written to the source key.
+    pub(crate) fn holds_object(&self) -> bool {
+        self.object.is_some()
+    }
+
     pub(crate) fn is_lost(&self) -> bool {
-        self.bucket.is_lock_lost() || self.metadata.is_lock_lost() || self.object.is_lock_lost()
+        self.bucket.is_lock_lost()
+            || self.metadata.is_lock_lost()
+            || self.object.as_ref().is_some_and(NamespaceLockGuard::is_lock_lost)
     }
 
     pub(crate) fn loss_signals(&self) -> Vec<Arc<LockLostSignal>> {
         [
             self.bucket.lock_lost_signal(),
             self.metadata.lock_lost_signal(),
-            self.object.lock_lost_signal(),
+            self.object.as_ref().and_then(NamespaceLockGuard::lock_lost_signal),
         ]
         .into_iter()
         .flatten()
@@ -275,6 +288,15 @@ fn current_source<'a>(record: &DeleteRetryRecord, history: &'a [ObjectInfo]) -> 
         return Err(Error::PreconditionFailed);
     }
     Ok(Some(info))
+}
+
+/// An older version of the key. A target that holds it under the same id keeps
+/// the version ids of the source.
+fn previous_version(history: &[ObjectInfo], source: &ObjectInfo) -> Option<Uuid> {
+    history
+        .iter()
+        .filter(|info| !info.delete_marker && info.version_purge_status.is_empty() && info.mod_time < source.mod_time)
+        .find_map(|info| info.version_id.filter(|id| !id.is_nil()))
 }
 
 fn target_pending(delete: &DeletedObjectReplicationInfo, arn: &str) -> bool {
@@ -471,9 +493,78 @@ fn replay_targets(
     (targets, conflicted)
 }
 
+/// Removes the marker of `record` from targets that may have received it after
+/// it was removed here, and returns whether the record is done.
+///
+/// The source key is not locked while a marker is sent. Another site can purge
+/// the marker then, here and on a target that does not have it yet, and does not
+/// repeat that once the marker has arrived there.
+async fn take_back_marker(
+    store: &Arc<ReplicationObjectStore>,
+    record: &DeleteRetryRecord,
+    version: Uuid,
+    history: &[ObjectInfo],
+    configured: &HashSet<String>,
+) -> Result<bool> {
+    let entry = &record.entry;
+    if !entry.delete_marker || entry.version_id.is_some() || history.iter().any(|info| info.version_id == Some(version)) {
+        return Ok(true);
+    }
+    let created = record.source_time().map_err(map_replication_error)?;
+    let older_version = history
+        .iter()
+        .filter(|info| !info.delete_marker && info.version_purge_status.is_empty())
+        .filter(|info| info.mod_time.is_some_and(|time| time < created))
+        .find_map(|info| info.version_id.filter(|id| !id.is_nil()));
+    let purge = DeletedObjectReplicationInfo {
+        delete_object: ReplicationDeletedObject {
+            object_name: entry.object.clone(),
+            delete_marker_version_id: Some(version),
+            delete_marker_mtime: Some(created),
+            ..Default::default()
+        },
+        bucket: entry.bucket.clone(),
+        op_type: ReplicationType::Heal,
+        event_type: REPLICATE_HEAL_DELETE.to_string(),
+        ..Default::default()
+    };
+    let decision = marker_purge_decision(&entry.bucket, &entry.object, version).await;
+    let (mut targets, mut done) = (Vec::new(), true);
+    for (arn, recorded) in &record.targets {
+        if !configured.contains(arn) || !decision.targets_map.get(arn).is_some_and(|target| target.replicate) {
+            continue;
+        }
+        let Some(client) = ReplicationTargetStore::remote_target_client(&entry.bucket, arn).await else {
+            done = false;
+            continue;
+        };
+        // Without an older version here the marker must not leave a target before
+        // the versions below it. Another target may keep those. A site peer gives
+        // them up as well, once no forced delete is owed to it.
+        if older_version.is_none() {
+            if !client.is_site_replication_peer() {
+                continue;
+            }
+            if force_delete_pending(store, &entry.bucket, &entry.object, arn).await? {
+                done = false;
+                continue;
+            }
+        }
+        // A replay sends a marker only to a target that keeps the version ids.
+        if delete_retry_target_matches(recorded, &client)
+            && keeps_source_version_ids(&client, &purge, recorded.adopts_source_version, older_version).await
+        {
+            targets.push(arn.clone());
+        }
+    }
+    let failed = replicate_delete_marker_purge_to_targets(&entry.bucket, &purge, &decision, Some(&targets)).await;
+    Ok(done && failed.is_empty())
+}
+
 /// `true` means this retry is terminal for the recorded identity. If the
 /// source disappeared or now belongs to a newer bucket generation, there is
-/// no ordinary delete to replay. Special marker purges keep their own journal.
+/// no ordinary delete to replay, but a marker may have to be taken back.
+/// Special marker purges keep their own journal.
 pub(super) async fn replay_one(record: &DeleteRetryRecord, store: Arc<ReplicationObjectStore>) -> Result<bool> {
     if store.ctx.lock_manager().is_disabled() {
         return Err(Error::PreconditionFailed);
@@ -501,7 +592,7 @@ pub(super) async fn replay_one(record: &DeleteRetryRecord, store: Arc<Replicatio
     };
     let mut opts = ObjectOptions::default();
     bucket.attach_to_object_options(&mut opts);
-    let mut opts =
+    let opts =
         capture_commit_metadata_snapshot_for_options_in(&store.ctx, &record.entry.bucket, Some(record.incarnation), opts).await?;
     let metadata_guard = opts
         .object_lock_config_snapshot
@@ -514,17 +605,40 @@ pub(super) async fn replay_one(record: &DeleteRetryRecord, store: Arc<Replicatio
     let namespace = store
         .new_ns_lock(&record.entry.bucket, &path::encode_dir_object(&record.entry.object))
         .await?;
-    let object = namespace.get_read_lock(ReplicationLockTiming::acquire_timeout()).await?;
-    opts.no_lock = true;
-    opts.add_namespace_lock_guard(&object);
-    let history = store
-        .get_object_versions_for_lifecycle(&record.entry.bucket, &record.entry.object, &opts, record.incarnation)
-        .await?;
+    let configured = configured_target_arns(&metadata);
+    let read = async || -> Result<(NamespaceLockGuard, Vec<ObjectInfo>)> {
+        let object = namespace.get_read_lock(ReplicationLockTiming::acquire_timeout()).await?;
+        let mut opts = opts.clone();
+        opts.no_lock = true;
+        opts.add_namespace_lock_guard(&object);
+        let history = store
+            .get_object_versions_for_lifecycle(&record.entry.bucket, &record.entry.object, &opts, record.incarnation)
+            .await?;
+        Ok((object, history))
+    };
+    let (object, mut history) = read().await?;
+    drop(object);
+    // The key is not locked while a target is asked. Only if the replica on one
+    // of them has to be found by its content, it is locked until all are done.
+    let search = match current_source(record, &history)? {
+        Some(source) => {
+            let delete = reconstruct(record, source);
+            purge_matches_content(&delete, source, &record.targets, &configured, previous_version(&history, source)).await
+        }
+        None => return take_back_marker(&store, record, version, &history, &configured).await,
+    };
+    let object = if search {
+        let (object, current) = read().await?;
+        history = current;
+        Some(object)
+    } else {
+        None
+    };
+    drop(opts);
     let Some(source) = current_source(record, &history)? else {
-        return Ok(true);
+        return take_back_marker(&store, record, version, &history, &configured).await;
     };
     let mut delete = reconstruct(record, source);
-    let configured = configured_target_arns(&metadata);
     let (targets, conflicted) = replay_targets(record, &delete, &configured, |arn| stored_target(&metadata, arn));
     if targets.is_empty() {
         return if conflicted {
@@ -535,13 +649,7 @@ pub(super) async fn replay_one(record: &DeleteRetryRecord, store: Arc<Replicatio
     }
     // The targets on the source do not name one that has lost its status.
     delete.heal_target_arns = targets.keys().cloned().collect();
-    let previous_version = {
-        history
-            .iter()
-            .filter(|info| !info.delete_marker && info.version_purge_status.is_empty() && info.mod_time < source.mod_time)
-            .find_map(|info| info.version_id.filter(|id| !id.is_nil()))
-    };
-    drop(opts);
+    let previous_version = previous_version(&history, source);
     let fence = DeleteRetryFence {
         incarnation: record.incarnation,
         bucket,

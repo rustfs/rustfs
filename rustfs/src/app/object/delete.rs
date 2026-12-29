@@ -1657,7 +1657,14 @@ impl DefaultObjectUsecase {
                     }
 
                     if is_err_object_not_found(&err) || is_err_version_not_found(&err) {
-                        let (result, _helper) = complete_delete_noop(helper, bucket, key, version_id_clone);
+                        let purged_here = matches!(&err, StorageError::ObjectVersionPurged { .. });
+                        let (mut result, _helper) = complete_delete_noop(helper, bucket, key, version_id_clone.clone());
+                        // Another site purges a version that this one is purging too.
+                        // An answer without a version id would mean that it never got
+                        // here, and the other site would ask once more.
+                        if purged_here && let Ok(output) = result.as_mut() {
+                            output.version_id = version_id_clone;
+                        }
                         return result;
                     }
 
