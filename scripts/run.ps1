@@ -28,11 +28,6 @@ if (-not (Test-Path "./rustfs/static/index.html"))
     Remove-Item "tempfile.zip"
 }
 
-if (-not $env:SKIP_BUILD)
-{
-    cargo build -p rustfs --bins
-}
-
 $current_dir = Get-Location
 Write-Host "Current directory: $current_dir"
 
