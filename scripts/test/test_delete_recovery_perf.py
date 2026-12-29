@@ -1,5 +1,7 @@
 """Regression checks for benchmark evidence and drift verdicts."""
 
+import base64
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -28,6 +30,17 @@ class AdminV5Tests(unittest.TestCase):
     @staticmethod
     def response(value):
         return 200, json.dumps(value).encode()
+
+    def test_bucket_versioning_signs_the_serialized_xml_checksum(self):
+        client = perf.harness.S3(19010)
+        with patch.object(client, "request") as request:
+            for state in ("Enabled", "Suspended"):
+                client.versioning("assets", state)
+                method, path, xml, headers, expected = request.call_args.args
+                self.assertEqual((method, path, expected), ("PUT", "assets?versioning", 200))
+                self.assertIn(f"<Status>{state}</Status>".encode(), xml)
+                self.assertEqual(base64.b64decode(headers["Content-MD5"], validate=True),
+                                 hashlib.md5(xml, usedforsecurity=False).digest())
 
     def test_storage_uses_v5_and_only_explicit_old_baselines_use_v3(self):
         disk = {"api_calls": {}, "last_minute": {"discover_delete_transactions": {"count": 1, "acc_time_ns": 5}}}

@@ -95,7 +95,8 @@ class S3:
 
     def versioning(self, bucket, state='Enabled'):
         xml = f'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>{state}</Status></VersioningConfiguration>'.encode()
-        return self.request('PUT', bucket + '?versioning', xml, {'Content-Type': 'application/xml'}, 200)
+        checksum = base64.b64encode(hashlib.md5(xml, usedforsecurity=False).digest()).decode()
+        return self.request('PUT', bucket + '?versioning', xml, {'Content-Type': 'application/xml', 'Content-MD5': checksum}, 200)
 
     def batch_delete(self, bucket, keys, version_ids=None):
         if version_ids is not None:
