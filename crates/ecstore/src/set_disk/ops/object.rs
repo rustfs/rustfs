@@ -4409,7 +4409,7 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
         // more drives than data shards are online, parity already cross-checks
         // any reconstruction and healthy sinks keep the zero-copy emitter and
         // the segmented fan-out.
-        let online_shards = disks.iter().filter(|disk| disk.is_some()).count();
+        let online_shards = disks.iter().flatten().count();
         let has_reconstruction_surplus = online_shards > fi.erasure.data_blocks;
         let verify_parts = caller_sink.is_some()
             && !has_reconstruction_surplus
