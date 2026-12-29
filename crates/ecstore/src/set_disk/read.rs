@@ -3039,52 +3039,28 @@ impl SetDisks {
             // or `Offline` (e.g. immediately after a peer restarted in a rolling upgrade/rollback),
             // or speculatively fast-failed by host-timeout degradation, probe those bypassed
             // drives on demand once before failing with 503.
-            if reader_setup.available_shards() < erasure.data_shards {
-                let mut probes = None;
-                let mut probed_degraded_addrs = std::collections::HashSet::new();
-                for (index, err) in reader_setup.errors.iter().enumerate() {
-                    if matches!(err, Some(DiskError::FaultyDisk | DiskError::FaultyRemoteDisk | DiskError::Timeout))
-                        && let Some(disk) = disks.get(index).and_then(Option::as_ref)
-                        && disk.is_quorum_recovery_bypassed()
-                    {
-                        if !disk.is_faulty()
-                            && let Some(addr) = disk.remote_peer_addr()
-                            && !probed_degraded_addrs.insert(addr.to_owned())
-                        {
-                            continue;
-                        }
-                        probes
-                            .get_or_insert_with(FuturesUnordered::new)
-                            .push(disk.probe_quorum_recovery_if_bypassed());
-                    }
-                }
-                if let Some(mut probes) = probes {
-                    let mut recovered_any = false;
-                    while let Some(recovered) = probes.next().await {
-                        recovered_any |= recovered;
-                    }
-                    if recovered_any {
-                        let (retried_setup, retried_elapsed) = setup_multipart_part_readers(
-                            &files,
-                            &disks,
-                            bucket,
-                            object,
-                            &sync_spec,
-                            erasure.shard_size(),
-                            erasure.data_shards,
-                            erasure.parity_shards,
-                            skip_verify_bitrot,
-                            use_mmap_read,
-                            prefer_data_blocks_first_reader_setup,
-                            metrics_path,
-                            metrics_object_class,
-                            metrics_size_bucket,
-                        )
-                        .await;
-                        reader_setup = retried_setup;
-                        reader_setup_elapsed = reader_setup_elapsed.saturating_add(retried_elapsed);
-                    }
-                }
+            if reader_setup.available_shards() < erasure.data_shards
+                && Self::probe_bypassed_quorum_recovery_peers(disks.as_slice(), &reader_setup.errors).await
+            {
+                let (retried_setup, retried_elapsed) = setup_multipart_part_readers(
+                    &files,
+                    &disks,
+                    bucket,
+                    object,
+                    &sync_spec,
+                    erasure.shard_size(),
+                    erasure.data_shards,
+                    erasure.parity_shards,
+                    skip_verify_bitrot,
+                    use_mmap_read,
+                    prefer_data_blocks_first_reader_setup,
+                    metrics_path,
+                    metrics_object_class,
+                    metrics_size_bucket,
+                )
+                .await;
+                reader_setup = retried_setup;
+                reader_setup_elapsed = reader_setup_elapsed.saturating_add(retried_elapsed);
             }
 
             // Kick off the next part's reader setup before decoding this one
@@ -4151,6 +4127,40 @@ impl SetDisks {
         )))
     }
 
+    /// Probe remote drives that the metadata fan-out bypassed on error (still
+    /// `Returning`/`Offline` after a peer restart, or fast-failed by host-timeout
+    /// degradation) once before a data read fails with `ErasureReadQuorum`.
+    /// Returns `true` when at least one peer reported recovered, so the caller
+    /// can retry reader setup (backlog#10179).
+    async fn probe_bypassed_quorum_recovery_peers(disks: &[Option<DiskStore>], errors: &[Option<DiskError>]) -> bool {
+        let mut probes = None;
+        let mut probed_degraded_addrs = std::collections::HashSet::new();
+        for (index, err) in errors.iter().enumerate() {
+            if matches!(err, Some(DiskError::FaultyDisk | DiskError::FaultyRemoteDisk | DiskError::Timeout))
+                && let Some(disk) = disks.get(index).and_then(Option::as_ref)
+                && disk.is_quorum_recovery_bypassed()
+            {
+                if !disk.is_faulty()
+                    && let Some(addr) = disk.remote_peer_addr()
+                    && !probed_degraded_addrs.insert(addr.to_owned())
+                {
+                    continue;
+                }
+                probes
+                    .get_or_insert_with(FuturesUnordered::new)
+                    .push(disk.probe_quorum_recovery_if_bypassed());
+            }
+        }
+        let Some(mut probes) = probes else {
+            return false;
+        };
+        let mut recovered_any = false;
+        while let Some(recovered) = probes.next().await {
+            recovered_any |= recovered;
+        }
+        recovered_any
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[hotpath::measure(impl_type = "SetDisks")]
     async fn build_codec_streaming_part_reader(
@@ -4255,6 +4265,40 @@ impl SetDisks {
             }),
         )
         .await;
+        // A distributed GET can arrive through cached metadata while remote
+        // drives are still `Returning`/`Offline` after a peer restart, or were
+        // fast-failed by host-timeout degradation. Mirror the legacy reader
+        // setup (backlog#10179): probe the bypassed peers once and retry before
+        // failing the codec streaming GET with 503.
+        if reader_setup.available_shards() < erasure.data_shards
+            && Self::probe_bypassed_quorum_recovery_peers(disks, &reader_setup.errors).await
+        {
+            reader_setup = create_bitrot_readers_until_quorum_with_preference_and_frame_size(
+                files,
+                disks,
+                bucket,
+                object,
+                part_number,
+                read_offset,
+                read_length,
+                shard_size,
+                frame_size,
+                checksum_algo,
+                skip_verify_bitrot,
+                object_mmap_read_enabled(),
+                erasure.data_shards,
+                erasure.parity_shards,
+                BitrotReaderSetupMode::VerifyReconstruction,
+                prefer_data_blocks_first_reader_setup,
+                reader_stage_metrics,
+                Some(BitrotReaderSetupAttribution {
+                    path: metrics_path,
+                    object_class: metrics_object_class,
+                    size_bucket: metrics_size_bucket,
+                }),
+            )
+            .await;
+        }
         let expected = part.integrity.as_ref();
         reader_setup.bind_integrity(
             expected,

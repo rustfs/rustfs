@@ -1089,12 +1089,14 @@ const DEFAULT_RUSTFS_GET_CODEC_STREAMING_ENGINE: &str = GET_CODEC_STREAMING_ENGI
 const ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT: &str = "RUSTFS_GET_CODEC_STREAMING_ROLLOUT";
 const DEFAULT_RUSTFS_GET_CODEC_STREAMING_ROLLOUT: &str = "auto";
 
-// Auto-rollout selection bounds. A single large-object stream through the
-// legacy duplex reader sustains only about 130-210 MiB/s on erasure sets with
-// at most two data shards and parity (1+1, 2+1 and 2+2 layouts), while codec
-// streaming sustains several times that rate. Sets with three or more data
-// shards and parity-free EC:0 already sustain 770-1350 MiB/s through the legacy
-// reader and were neutral-to-slower with codec streaming at low concurrency.
+// Auto-rollout selection bounds. On a 2+2 erasure set a single 64 MiB stream
+// through the legacy duplex reader sustains roughly 165-180 MiB/s while codec
+// streaming sustains roughly 185-195 MiB/s with the exact-quorum part digest
+// on the decode path (measured on the corrected head; the eager digest now
+// dominates decode CPU). At four concurrent streams the legacy reader is
+// faster, so auto is a narrow single-stream win until that digest cost is
+// reduced. Sets with three or more data shards and parity-free EC:0 already
+// sustain 770-1350 MiB/s through the legacy reader and stay on it.
 const CODEC_STREAMING_AUTO_MAX_DATA_SHARDS: usize = 2;
 const CODEC_STREAMING_AUTO_MIN_OBJECT_BYTES: i64 = 64 * 1024 * 1024;
 
@@ -4347,13 +4349,14 @@ pub(in crate::set_disk) fn codec_streaming_rollout_applies(bucket: &str, object:
 /// Whether the default `auto` rollout prefers codec streaming for this erasure
 /// layout and object size.
 ///
-/// The legacy duplex reader sustains only about 130-210 MiB/s for a single
-/// 64 MiB or larger stream on erasure sets with at most two data shards and at
-/// least one parity shard (1+1, 2+1 and 2+2 layouts), while codec streaming
-/// sustains about 500-720 MiB/s and also uses less CPU per MiB. Sets with three
-/// or more data shards and parity-free EC:0 already sustain 770-1350 MiB/s
-/// through the legacy reader and were neutral-to-slower with codec streaming at
-/// low concurrency, so auto keeps the legacy reader for them.
+/// With the exact-quorum part digest on the decode path, codec streaming
+/// sustains roughly 185-195 MiB/s for a single 64 MiB or larger stream on
+/// erasure sets with at most two data shards and at least one parity shard
+/// (1+1, 2+1 and 2+2 layouts), against roughly 165-180 MiB/s for the legacy
+/// duplex reader; at four concurrent streams the legacy reader is faster.
+/// Sets with three or more data shards and parity-free EC:0 already sustain
+/// 770-1350 MiB/s through the legacy reader, so auto keeps the legacy reader
+/// for them.
 fn codec_streaming_auto_preferred(fi: &FileInfo, object_size: i64) -> bool {
     fi.erasure.data_blocks > 0
         && fi.erasure.data_blocks <= CODEC_STREAMING_AUTO_MAX_DATA_SHARDS

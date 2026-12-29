@@ -4403,8 +4403,16 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
         // produced, erasure-block-aligned ranges (each segment writer knows its
         // offset), so one GET keeps several stripes in flight across cores.
         // Both segment writers and direct shard emission bypass the ordered
-        // part digest. Keep the sequential sink when the request needs it.
+        // part digest, so they are only given up when the part digest is the
+        // remaining proof: a read that comes up with no surplus source shard
+        // beyond the data-shard decode quorum (exact quorum / degraded). When
+        // more drives than data shards are online, parity already cross-checks
+        // any reconstruction and healthy sinks keep the zero-copy emitter and
+        // the segmented fan-out.
+        let online_shards = disks.iter().filter(|disk| disk.is_some()).count();
+        let has_reconstruction_surplus = online_shards > fi.erasure.data_blocks;
         let verify_parts = caller_sink.is_some()
+            && !has_reconstruction_surplus
             && crate::set_disk::read::covers_checkable_part(
                 fi,
                 offset,
@@ -6831,13 +6839,28 @@ impl SetDisks {
             } else {
                 false
             };
-            // A migrated object's public ETag may be an opaque source token.
-            // Retain the locally computed content digest for shard verification.
-            let part_etag = if opts.preserve_etag.is_some() && !opts.data_movement && !opts.restore_copyback
-                && data.stream.is_content_md5_reader()
-                && contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_ODM_SOURCE_ETAG)
+            // A preserved public ETag (object data movement, S3 replication,
+            // lifecycle tier restore, ...) may be an opaque source token that
+            // is not the content digest. Keep the locally computed content
+            // digest (MD5 or XXH3-128) in the part record so exact-quorum GET
+            // and heal still verify decoded bytes; the public ETag stays in
+            // `fi.metadata["etag"]`. Encrypted streams keep their attested
+            // ETag, compressed objects are not part-digest checked, and object
+            // data movement restores its own per-part ETags below.
+            let has_encryption_marker = fi
+                .metadata
+                .keys()
+                .any(|key| rustfs_utils::http::is_object_encryption_marker(key));
+            let part_etag = if opts.preserve_etag.is_some()
+                && !opts.data_movement
+                && !data.stream.encrypted_etag
+                && !has_encryption_marker
+                && !fi.is_compressed()
             {
-                data.stream.try_resolve_etag().unwrap_or_default()
+                data.stream
+                    .try_resolve_etag()
+                    .filter(|digest| !digest.is_empty())
+                    .unwrap_or_else(|| etag.clone())
             } else {
                 etag
             };
