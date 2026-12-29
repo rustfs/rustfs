@@ -131,6 +131,7 @@ pub(crate) fn assemble(
         server: assembly.server_ctx.clone(),
         limits,
         max_write_attempts,
+        local_mutation_locks: Arc::new(crate::vector::service::LocalIndexMutationLocks::default()),
     };
     let service = register(builder, Arc::new(Backend::new(usecase, region.to_owned())))
         .map_err(VectorAssemblyError::Dialect)?
@@ -148,6 +149,7 @@ struct LiveVectorUsecase {
     server: Arc<ServerContextSlot>,
     limits: ManifestIoLimits,
     max_write_attempts: NonZeroUsize,
+    local_mutation_locks: Arc<crate::vector::service::LocalIndexMutationLocks>,
 }
 
 impl VectorGatewayService for LiveVectorUsecase {
@@ -159,7 +161,8 @@ impl VectorGatewayService for LiveVectorUsecase {
         request: &'a Request,
     ) -> BoxFuture<'a, Result<Self::Authorization, ProtocolError>> {
         Box::pin(async move {
-            let usecase = DefaultVectorUsecase::new(self.server.clone(), self.limits, self.max_write_attempts)?;
+            let usecase = DefaultVectorUsecase::new(self.server.clone(), self.limits, self.max_write_attempts)?
+                .with_local_mutation_locks(self.local_mutation_locks.clone());
             let authorization = usecase.authorize(context, request).await?;
             Ok((usecase, authorization))
         })

@@ -54,29 +54,27 @@ fi
   exit 1
 }
 
-free_port() {
-  python3 - <<'PY'
+# Keep all six sockets bound until their ports have been selected.
+read -r KEYCLOAK_PORT KEYCLOAK_MGMT_PORT RUSTFS_PORT RUSTFS_PEER_PORT ADMIN_PORT PEER_ADMIN_PORT < <(python3 - <<'PY'
 import socket
 
-with socket.socket() as sock:
-    sock.bind(("127.0.0.1", 0))
-    print(sock.getsockname()[1])
+listeners = [socket.socket() for _ in range(6)]
+for listener in listeners:
+    listener.bind(("127.0.0.1", 0))
+print(*(listener.getsockname()[1] for listener in listeners))
 PY
-}
-
-KEYCLOAK_PORT="$(free_port)"
-KEYCLOAK_MGMT_PORT="$(free_port)"
-RUSTFS_PORT="$(free_port)"
-RUSTFS_PEER_PORT="$(free_port)"
+)
 KEYCLOAK_ORIGIN="http://127.0.0.1:${KEYCLOAK_PORT}"
 ISSUER="${KEYCLOAK_ORIGIN}/realms/rustfs-ci"
 DISCOVERY_URL="${ISSUER}/.well-known/openid-configuration"
 RUSTFS_ORIGIN="http://127.0.0.1:${RUSTFS_PORT}"
 RUSTFS_PEER_ORIGIN="http://127.0.0.1:${RUSTFS_PEER_PORT}"
-OUTBOUND_ALLOW_ORIGINS="${KEYCLOAK_ORIGIN},${RUSTFS_ORIGIN},${RUSTFS_PEER_ORIGIN}"
+ADMIN_ORIGIN="http://127.0.0.1:${ADMIN_PORT}"
+PEER_ADMIN_ORIGIN="http://127.0.0.1:${PEER_ADMIN_PORT}"
+OUTBOUND_ALLOW_ORIGINS="${KEYCLOAK_ORIGIN},${RUSTFS_ORIGIN},${RUSTFS_PEER_ORIGIN},${ADMIN_ORIGIN},${PEER_ADMIN_ORIGIN}"
 
 if [[ "$(uname -s)" == "Linux" ]]; then
-  RUSTFS_BACKCHANNEL_ORIGIN="${RUSTFS_ORIGIN}"
+  RUSTFS_BACKCHANNEL_ORIGIN="${ADMIN_ORIGIN}"
   "${DOCKER[@]}" run --detach --rm \
     --name "${KEYCLOAK_CONTAINER}" \
     --memory 1g \
@@ -92,7 +90,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     --volume "${REALM_FIXTURE}:/opt/keycloak/data/import/rustfs-ci-realm.json:ro" \
     "${KEYCLOAK_IMAGE}" start-dev --import-realm >/dev/null
 else
-  RUSTFS_BACKCHANNEL_ORIGIN="http://host.docker.internal:${RUSTFS_PORT}"
+  RUSTFS_BACKCHANNEL_ORIGIN="http://host.docker.internal:${ADMIN_PORT}"
   "${DOCKER[@]}" run --detach --rm \
     --name "${KEYCLOAK_CONTAINER}" \
     --memory 1g \
@@ -131,14 +129,16 @@ PY
 
 start_rustfs_site() {
   local port="$1"
-  local data_dir="$2"
-  local log_file="$3"
+  local admin_port="$2"
+  local data_dir="$3"
+  local log_file="$4"
   mkdir -p "${data_dir}"
   env \
     NO_PROXY=127.0.0.1,localhost \
     RUSTFS_ACCESS_KEY=rustfsadmin \
     RUSTFS_SECRET_KEY=rustfsadmin \
-    RUSTFS_CONSOLE_ADDRESS=127.0.0.1:0 \
+    RUSTFS_CONSOLE_ADDRESS="127.0.0.1:${admin_port}" \
+    RUSTFS_ADMIN_LEGACY_ON_S3=false \
     RUSTFS_REPLICATION_ALLOW_LOOPBACK_TARGET=true \
     RUSTFS_OUTBOUND_ALLOW_ORIGINS="${OUTBOUND_ALLOW_ORIGINS}" \
     RUSTFS_IDENTITY_OPENID_ENABLE=on \
@@ -172,26 +172,25 @@ wait_rustfs_ready() {
 
 # Start both processes as children of this shell so stop_pid can wait for shutdown.
 start_origin() {
-  start_rustfs_site "${RUSTFS_PORT}" "${WORK_DIR}/rustfs-data" "${WORK_DIR}/rustfs.log"
+  start_rustfs_site "${RUSTFS_PORT}" "${ADMIN_PORT}" "${WORK_DIR}/rustfs-data" "${WORK_DIR}/rustfs.log"
   RUSTFS_PID=$!
   wait_rustfs_ready "${RUSTFS_ORIGIN}" "${RUSTFS_PID}" "${WORK_DIR}/rustfs.log"
+  wait_rustfs_ready "${ADMIN_ORIGIN}" "${RUSTFS_PID}" "${WORK_DIR}/rustfs.log"
 }
 
 start_peer() {
-  start_rustfs_site "${RUSTFS_PEER_PORT}" "${WORK_DIR}/rustfs-peer-data" "${WORK_DIR}/rustfs-peer.log"
+  start_rustfs_site "${RUSTFS_PEER_PORT}" "${PEER_ADMIN_PORT}" "${WORK_DIR}/rustfs-peer-data" "${WORK_DIR}/rustfs-peer.log"
   RUSTFS_PEER_PID=$!
   wait_rustfs_ready "${RUSTFS_PEER_ORIGIN}" "${RUSTFS_PEER_PID}" "${WORK_DIR}/rustfs-peer.log"
+  wait_rustfs_ready "${PEER_ADMIN_ORIGIN}" "${RUSTFS_PEER_PID}" "${WORK_DIR}/rustfs-peer.log"
 }
 
 start_origin
 start_peer
 
-# Configure the Keycloak client's exact Console callback URI and back-channel logout endpoint,
-# and pair the two RustFS sites in a site-replication group using stdlib SigV4 signing.
-python3 - "${KEYCLOAK_ORIGIN}" "${RUSTFS_ORIGIN}" "${RUSTFS_PEER_ORIGIN}" "${RUSTFS_BACKCHANNEL_ORIGIN}" <<'PY'
-import datetime
-import hashlib
-import hmac
+# Configure Console callbacks on the management listener and register both sites before pairing.
+PYTHONPATH="${ROOT_DIR}/scripts/test" python3 - "${KEYCLOAK_ORIGIN}" "${RUSTFS_BACKCHANNEL_ORIGIN}" \
+  "${RUSTFS_PORT}" "${ADMIN_PORT}" "${RUSTFS_PEER_PORT}" "${PEER_ADMIN_PORT}" <<'PY'
 import json
 import sys
 import time
@@ -199,7 +198,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-keycloak_origin, site1_origin, site2_origin, backchannel_origin = sys.argv[1:5]
+from site_replication_smoke import Site, add_pair, pair_state
+
+keycloak_origin, backchannel_origin = sys.argv[1:3]
+site1 = Site("site1", int(sys.argv[3]), int(sys.argv[4]), "rustfsadmin", "rustfsadmin")
+site2 = Site("site2", int(sys.argv[5]), int(sys.argv[6]), "rustfsadmin", "rustfsadmin")
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -212,52 +215,6 @@ def http_json(method, url, headers=None, body=None):
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"{method} {url} failed with HTTP {exc.code}: {detail}") from exc
-
-
-def sigv4_admin(method, origin, path, query="", payload=b""):
-    parsed = urllib.parse.urlsplit(origin)
-    now = datetime.datetime.now(datetime.timezone.utc)
-    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
-    date_stamp = now.strftime("%Y%m%d")
-    payload_hash = hashlib.sha256(payload).hexdigest()
-    canonical_headers = (
-        f"host:{parsed.netloc}\n"
-        f"x-amz-content-sha256:{payload_hash}\n"
-        f"x-amz-date:{amz_date}\n"
-    )
-    signed_headers = "host;x-amz-content-sha256;x-amz-date"
-    canonical_request = "\n".join([
-        method,
-        path,
-        query,
-        canonical_headers,
-        signed_headers,
-        payload_hash,
-    ])
-    scope = f"{date_stamp}/us-east-1/s3/aws4_request"
-    string_to_sign = "\n".join([
-        "AWS4-HMAC-SHA256",
-        amz_date,
-        scope,
-        hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
-    ])
-    key = b"AWS4rustfsadmin"
-    for part in (date_stamp, "us-east-1", "s3", "aws4_request"):
-        key = hmac.new(key, part.encode("utf-8"), hashlib.sha256).digest()
-    signature = hmac.new(key, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
-    headers = {
-        "Host": parsed.netloc,
-        "x-amz-date": amz_date,
-        "x-amz-content-sha256": payload_hash,
-        "Authorization": (
-            f"AWS4-HMAC-SHA256 Credential=rustfsadmin/{scope}, "
-            f"SignedHeaders={signed_headers}, Signature={signature}"
-        ),
-    }
-    if payload:
-        headers["Content-Type"] = "application/json"
-    url = f"{origin}{path}" + (f"?{query}" if query else "")
-    return http_json(method, url, headers=headers, body=payload if payload else None)
 
 
 token_body = urllib.parse.urlencode({
@@ -284,7 +241,7 @@ _, clients = http_json(
 assert len(clients) == 1, f"expected one rustfs-ci client, got {len(clients)}"
 client = clients[0]
 client["standardFlowEnabled"] = True
-client["redirectUris"] = [f"{site1_origin}/rustfs/admin/v3/oidc/callback/default"]
+client["redirectUris"] = [f"{site1.admin_endpoint}/rustfs/admin/v3/oidc/callback/default"]
 attrs = client.setdefault("attributes", {})
 attrs["backchannel.logout.url"] = f"{backchannel_origin}/rustfs/admin/v3/oidc/backchannel-logout/default"
 attrs["backchannel.logout.session.required"] = "true"
@@ -297,34 +254,13 @@ status, _ = http_json(
 )
 assert status == 204, f"unexpected Keycloak client update status: {status}"
 
-sites_payload = json.dumps([
-    {
-        "name": "site1",
-        "endpoints": site1_origin,
-        "accessKey": "rustfsadmin",
-        "secretKey": "rustfsadmin",
-    },
-    {
-        "name": "site2",
-        "endpoints": site2_origin,
-        "accessKey": "rustfsadmin",
-        "secretKey": "rustfsadmin",
-    },
-]).encode("utf-8")
-status, add_resp = sigv4_admin(
-    "PUT",
-    site1_origin,
-    "/rustfs/admin/v3/site-replication/add",
-    query="replicateILMExpiry=false",
-    payload=sites_payload,
-)
-assert status == 200 and add_resp and add_resp.get("success"), f"site-replication add failed: {status} {add_resp}"
+add_pair(site1, site2)
 
 deadline = time.time() + 30
 while True:
     ready = True
-    for origin in (site1_origin, site2_origin):
-        _, info = sigv4_admin("GET", origin, "/rustfs/admin/v3/site-replication/info")
+    for site in (site1, site2):
+        info = pair_state(site)
         sites = (info or {}).get("sites") or []
         if not ((info or {}).get("enabled") and len(sites) == 2 and all(s.get("sync") == "enable" for s in sites)):
             ready = False
@@ -480,7 +416,7 @@ grep -q '"Buckets"' "${WORK_DIR}/list-buckets.json"
 assert_session_active "${RUSTFS_PEER_ORIGIN}" "${STS_ACCESS_KEY}" "${STS_SECRET_KEY}" "${STS_SESSION_TOKEN}" "web-identity-peer-initial"
 
 console_auth_code_login() {
-  python3 - "${RUSTFS_ORIGIN}" "${KEYCLOAK_ORIGIN}" <<'PY'
+  python3 - "${ADMIN_ORIGIN}" "${KEYCLOAK_ORIGIN}" <<'PY'
 import datetime
 import html
 import html.parser
