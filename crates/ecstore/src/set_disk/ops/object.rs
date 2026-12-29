@@ -6094,7 +6094,7 @@ impl SetDisks {
         // Data movement skips the advisory read: its staleness predicate is
         // only meaningful at commit time. Multi-pool conditional
         // PUTs run a cross-pool advisory check in ECStore before pool selection.
-        if opts.http_preconditions.is_some()
+        if opts.should_preflight_put()
             && !opts.data_movement
             && multipool_store.is_none()
             && let Some(err) = self.check_write_precondition(bucket, object, opts).await

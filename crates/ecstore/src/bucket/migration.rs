@@ -414,7 +414,7 @@ struct RecordWritePause {
 static RECORD_WRITE_PAUSES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, RecordWritePause>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Parks the next import of `path` after its checks, right before its write.
+/// Pause the import at the next conditional write or its post-conflict probe.
 #[cfg(test)]
 fn pause_next_record_write(path: &str) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
@@ -543,7 +543,10 @@ where
         no_lock: true,
         ..Default::default()
     };
-    let create_opts = migration_create_options();
+    let create_opts = ObjectOptions {
+        iam_migration_create: true,
+        ..migration_create_options()
+    };
     let h = HeaderMap::new();
     let prefix = format!("{IAM_CONFIG_PREFIX}/");
     let mut continuation: Option<String> = None;
@@ -605,8 +608,14 @@ where
                 .await
             {
                 Ok(_) => {}
-                // A conflict alone cannot establish that native metadata is visible.
-                Err(Error::PreconditionFailed) if migration_target_exists(store.as_ref(), path).await? => continue,
+                Err(Error::PreconditionFailed) => {
+                    #[cfg(test)]
+                    pause_record_write(path).await;
+                    // The native writer won. It may already have purged an expired
+                    // mapping. Respect that deletion, but propagate an ambiguous read.
+                    migration_target_exists(store.as_ref(), path).await?;
+                    continue;
+                }
                 Err(err) => return Err(migration_write_error(err, path)),
             }
             info!("Migrated IAM config: {path}");
@@ -864,14 +873,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn minio_iam_migration_waits_for_a_provisional_record_to_roll_back() {
+        use crate::config::com::{delete_config_no_lock, read_config, save_config_no_lock, with_config_object_write_lock};
+        use crate::disk::RUSTFS_META_BUCKET;
+        use crate::set_disk::{PutObjectCommitBarrier, PutObjectCommitPause};
+        use std::time::Duration;
+
+        let path = "config/iam/policydb/sts-users/provisional.json";
+        let (_dirs, store, peer) = legacy_iam_stores(path, br#"{"version":1,"policy":"legacy"}"#).await;
+        let (writing, resume_write) = super::pause_next_record_write(path);
+        let import = super::try_migrate_iam_config(store.clone(), None);
+        let rollback = async {
+            writing.await.expect("import reached conditional PUT");
+            with_config_object_write_lock(peer.clone(), path.to_owned(), move |guard| async move {
+                // Model the readable interval before a failed rename is rolled back.
+                // The peer retains the namespace lock for that entire interval.
+                save_config_no_lock(peer.clone(), path, br#"{"version":1,"policy":"pending"}"#.to_vec(), &guard)
+                    .await
+                    .expect("stage peer record");
+                let staged = PutObjectCommitBarrier::install(RUSTFS_META_BUCKET, path, PutObjectCommitPause::BeforeNamespace);
+                resume_write.send(()).expect("resume conditional PUT");
+                staged.wait_until_paused().await;
+                delete_config_no_lock(peer, path)
+                    .await
+                    .expect("roll back before releasing the lock");
+                staged.release();
+            })
+            .await
+            .expect("hold the native write lock");
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(40), async { tokio::join!(import, rollback) })
+            .await
+            .expect("a provisional write must not block migration");
+        result.expect("import after rollback");
+        let record = read_config(store, path)
+            .await
+            .expect("the legacy mapping must have been imported");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&record).unwrap()["policy"], "legacy");
+    }
+
+    #[tokio::test]
+    async fn minio_iam_migration_respects_peer_deletion_after_create_conflict() {
+        use crate::config::com::{delete_config, save_config};
+        use std::time::Duration;
+
+        let path = "config/iam/policydb/sts-users/expired-temp.json";
+        let legacy = br#"{"version":1,"policy":"legacy"}"#;
+        let (_dirs, store, peer) = legacy_iam_stores(path, legacy).await;
+        let (writing, resume_write) = super::pause_next_record_write(path);
+        let import = super::try_migrate_iam_config(store.clone(), None);
+        let publish_then_purge = async {
+            writing.await.expect("import reached conditional PUT");
+            save_config(peer.clone(), path, legacy.to_vec())
+                .await
+                .expect("peer publishes the mapping");
+            let (conflict, resume_probe) = super::pause_next_record_write(path);
+            resume_write.send(()).expect("resume conditional PUT");
+            conflict.await.expect("create-only PUT lost to peer");
+            delete_config(peer, path).await.expect("peer purges expired mapping");
+            resume_probe.send(()).expect("resume authoritative probe");
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(import, publish_then_purge) })
+            .await
+            .expect("peer deletion must not block startup");
+        result.expect("a subsequent native deletion wins");
+        assert!(!super::migration_target_exists(store.as_ref(), path).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn minio_iam_migration_rejects_ambiguous_native_records() {
+        assert_ambiguous_iam_import("config/iam/policydb/users/conflicting.json", false).await;
+    }
+
+    #[tokio::test]
+    async fn minio_iam_migration_rejects_ambiguity_after_create_conflict() {
+        assert_ambiguous_iam_import("config/iam/policydb/users/conflicting-on-recheck.json", true).await;
+    }
+
+    async fn assert_ambiguous_iam_import(path: &str, conflict_during_import: bool) {
         use crate::config::com::read_config;
         use crate::disk::RUSTFS_META_BUCKET;
         use crate::error::Error;
         use crate::object_api::{ObjectOptions, PutObjReader};
         use crate::storage_api_contracts::object::ObjectIO;
 
-        let path = "config/iam/policydb/users/conflicting.json";
         let (_dirs, store, peer) = legacy_iam_stores(path, br#"{"version":1,"policy":"legacy"}"#).await;
         let records = [
             br#"{"version":1,"policy":"first"}"#.as_slice(),
@@ -881,14 +966,37 @@ mod tests {
             mod_time: Some(OffsetDateTime::now_utc()),
             ..Default::default()
         };
-        for (pool, record) in peer.pools.iter().zip(records) {
-            pool.put_object(RUSTFS_META_BUCKET, path, &mut PutObjReader::from_vec(record.to_vec()), &opts)
+        let publish = |index: usize| {
+            let pool = &peer.pools[index];
+            let opts = &opts;
+            async move {
+                pool.put_object(RUSTFS_META_BUCKET, path, &mut PutObjReader::from_vec(records[index].to_vec()), opts)
+                    .await
+                    .expect("seed conflicting native records at the same revision time");
+            }
+        };
+        let import = super::try_migrate_iam_config(store.clone(), None);
+        let result = if conflict_during_import {
+            let (writing, resume_write) = super::pause_next_record_write(path);
+            let race = async {
+                writing.await.expect("import reached conditional PUT");
+                publish(0).await;
+                let (conflict, resume_probe) = super::pause_next_record_write(path);
+                resume_write.send(()).expect("resume conditional PUT");
+                conflict.await.expect("create-only PUT lost to peer");
+                publish(1).await;
+                resume_probe.send(()).expect("resume authoritative probe");
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(15), async { tokio::join!(import, race) })
                 .await
-                .expect("seed conflicting native records at the same revision time");
-        }
-        let err = super::try_migrate_iam_config(store.clone(), None)
-            .await
-            .expect_err("no authoritative native record can be selected");
+                .expect("conflict recheck must finish")
+                .0
+        } else {
+            publish(0).await;
+            publish(1).await;
+            import.await
+        };
+        let err = result.expect_err("no authoritative native record can be selected");
         assert!(matches!(err, Error::ErasureReadQuorum | Error::InsufficientReadQuorum(_, _)), "{err}");
         for (pool, expected) in store.pools.iter().zip(records) {
             assert_eq!(read_config(pool.clone(), path).await.expect("read original record"), expected);
