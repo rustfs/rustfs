@@ -76,6 +76,29 @@ async fn call(client: &Client, server: &RustFSServer, body: Option<&[u8]>, expec
     value
 }
 
+async fn assert_license_methods(client: &Client, server: &RustFSServer, writable: bool) {
+    let capabilities: Value = signed_admin_request(
+        client,
+        &server.management_endpoint().expect("v5 endpoint"),
+        Method::GET,
+        "/rustfs/admin/v5/apiCapabilities",
+        server.access_key(),
+        server.secret_key(),
+        b"",
+    )
+    .send()
+    .await
+    .expect("send capabilities request")
+    .error_for_status()
+    .expect("read capabilities")
+    .json()
+    .await
+    .expect("capability response");
+    let methods = capabilities["methods"].as_array().expect("advertised methods");
+    assert!(methods.iter().any(|method| method == "GetServerLicense"));
+    assert_eq!(methods.iter().any(|method| method == "ImportServerLicense"), writable);
+}
+
 async fn data_access(server: &RustFSServer) {
     let client = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
     let result = client.list_buckets().send().await;
@@ -159,7 +182,18 @@ fn service_credential_is_local_to_its_embedded_server_and_survives_restart() {
                 // Restart and inspection must leave the same data-plane decision in place.
                 data_access(&restarted).await;
                 assert_eq!(call(&client, &restarted, None, StatusCode::OK).await, installed);
+                assert_license_methods(&client, &restarted, true).await;
                 restarted.shutdown().await;
+                let renewal = grant(&signer, second["deploymentId"].as_str().expect("B ID"), organization, expires + 3600);
+                temp_env::async_with_vars([("RUSTFS_LOCK_ENABLED", Some("false"))], async {
+                    let read_only = second_server(directory).await;
+                    call(&client, &read_only, Some(&renewal), StatusCode::SERVICE_UNAVAILABLE).await;
+                    assert_license_methods(&client, &read_only, false).await;
+                    assert_eq!(call(&client, &read_only, None, StatusCode::OK).await, installed);
+                    data_access(&read_only).await;
+                    read_only.shutdown().await;
+                })
+                .await;
                 data_access(&a).await;
                 a.shutdown().await;
                 return;

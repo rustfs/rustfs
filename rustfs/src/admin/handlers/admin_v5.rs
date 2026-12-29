@@ -196,6 +196,7 @@ use crate::admin::runtime_sources::{
     app_context_from_envelope, current_notification_system_for_context, object_store_from_envelope,
 };
 use crate::admin::storage_api::runtime::ECStore;
+pub(super) use crate::admin::storage_api::runtime::supports_revisioned_writes;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use matchit::Params;
@@ -2015,15 +2016,6 @@ pub(super) fn can_write_local_settings(store: &ECStore) -> bool {
     single_node_deployment(store) && supports_revisioned_writes(store)
 }
 
-pub(super) fn supports_revisioned_writes(store: &ECStore) -> bool {
-    !store.id.is_nil()
-        && store.instance_endpoint_snapshot().is_some()
-        && store
-            .weak_instance_ctx()
-            .upgrade()
-            .is_some_and(|ctx| !ctx.lock_manager().is_disabled())
-}
-
 fn is_conditional_kms_key_write(name: &str) -> bool {
     matches!(
         name,
@@ -2800,6 +2792,7 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                 !matches!(
                     *method,
                     "UpdateStorageUnits"
+                        | "ImportServerLicense"
                         | "GetConfiguration"
                         | "UpdateConfiguration"
                         | "UpdateConfigurationDirectives"
@@ -2863,7 +2856,13 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
             !is_iam_write(method)
                 && !matches!(
                     *method,
-                    "CreateDecommission" | "CancelDecommission" | "ClearDecommission" | "CreateTier" | "UpdateTier" | "ReloadKms"
+                    "CreateDecommission"
+                        | "CancelDecommission"
+                        | "ClearDecommission"
+                        | "CreateTier"
+                        | "UpdateTier"
+                        | "ReloadKms"
+                        | "ImportServerLicense"
                 )
         });
     }

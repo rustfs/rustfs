@@ -17,8 +17,8 @@
 
 use super::now_epoch_secs;
 use crate::storage_api::license::{
-    ECStore, StorageError, read_config_limited_no_lock, save_config_no_lock, with_config_object_read_lock,
-    with_config_object_write_lock,
+    ECStore, StorageError, read_config_limited_no_lock, save_config_no_lock, supports_revisioned_writes,
+    with_config_object_read_lock, with_config_object_write_lock,
 };
 use base64_simd::URL_SAFE_NO_PAD;
 use jsonwebtoken::{Algorithm, DecodingKey, Header, Validation, decode};
@@ -228,6 +228,9 @@ pub(crate) async fn inspect(store: Arc<ECStore>) -> Result<Report, Error> {
 }
 
 pub(crate) async fn install(store: Arc<ECStore>, bytes: Vec<u8>) -> Result<Report, Error> {
+    if !supports_revisioned_writes(&store) {
+        return Err(Error::Unavailable);
+    }
     let trust = Trust::configured()?;
     let deployment = store.id;
     let term = trust.verify(&bytes, deployment)?;
@@ -309,12 +312,19 @@ mod tests {
         let env = rustfs_test_utils::TestECStoreEnv::builder()
             .base_dir(dir.path())
             .disk_count(1)
+            .distributed_locks()
             .init_bucket_metadata(false)
             .build()
             .await;
         let store = env.ecstore;
         let (signer, trust, key, mut claims) = active_fixture(store.id);
         let first = sign(&signer, &trust, &claims);
+        assert!(matches!(install(store.clone(), first.clone()).await, Err(Error::Unavailable)));
+        store
+            .weak_instance_ctx()
+            .upgrade()
+            .expect("test instance")
+            .set_endpoints(env.endpoint_pools);
         temp_env::async_with_vars([(rustfs_config::ENV_RUSTFS_SERVER_LICENSE_PUBLIC_KEY, Some(key))], async {
             if option_env!("RUSTFS_SERVER_LICENSE_PUBLIC_KEY").is_some() {
                 // A runtime key must never override a distributor's build pin.

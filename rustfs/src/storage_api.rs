@@ -114,7 +114,7 @@ pub(crate) mod error {
 
 pub(crate) mod license {
     pub(crate) use crate::storage::storage_api::{
-        ECStore, StorageError, ecstore_config::com::read_config_limited_no_lock, save_config_no_lock,
+        ECStore, StorageError, ecstore_config::com::read_config_limited_no_lock, save_config_no_lock, supports_revisioned_writes,
         with_config_object_read_lock, with_config_object_write_lock,
     };
 }

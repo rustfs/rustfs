@@ -811,9 +811,15 @@ async fn build_typed_admin_fixture() -> (rustfs_test_utils::TestECStoreEnv, Gate
     let env = rustfs_test_utils::TestECStoreEnv::builder()
         .prefix("typed_admin_routes")
         .disk_count(1)
+        .distributed_locks()
         .init_bucket_metadata(true)
         .build()
         .await;
+    env.ecstore
+        .weak_instance_ctx()
+        .upgrade()
+        .expect("test instance")
+        .set_endpoints(env.endpoint_pools.clone());
     for bucket in [TYPED_ADMIN_ALLOWED_BUCKET, TYPED_ADMIN_DENIED_BUCKET] {
         env.ecstore
             .make_bucket(bucket, &MakeBucketOptions::default())

@@ -58,8 +58,15 @@ impl Operation for GetServerLicenseV5Handler {
 impl Operation for ImportServerLicenseV5Handler {
     async fn call(&self, mut req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
         let app = cluster_v5::authorize(&req, AdminAction::ConfigUpdateAdminAction).await?;
+        let store = app.object_store();
+        if !admin_v5::deployment_methods(&req, &store)
+            .await
+            .contains(&"ImportServerLicense")
+        {
+            return response(Err(Error::Unavailable));
+        }
         // Leave room for the JSON wrapper. The verifier caps the decoded JWT separately.
         let body: ImportServerLicenseRequest = admin_v5::read_limited_json_body(&mut req, cluster::MAX_BYTES + 1024).await?;
-        response(cluster::install(app.object_store(), body.license.into_bytes()).await)
+        response(cluster::install(store, body.license.into_bytes()).await)
     }
 }
