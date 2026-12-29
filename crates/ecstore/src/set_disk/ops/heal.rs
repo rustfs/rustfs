@@ -192,6 +192,8 @@ pub(crate) struct AbsenceProofRequest<'a> {
     pub allow_unversioned: bool,
 }
 
+const NULL_VERSION_SLOT: &str = "00000000-0000-0000-0000-000000000000";
+
 fn heal_rollback_backup_dir(response: &disk::RenameDataResp) -> Option<Uuid> {
     // A dedicated cleanup directory identifies a current response whose absent
     // rollback is intentional. Older peers report only old_data_dir.
@@ -1769,6 +1771,10 @@ impl SetDisks {
             }
             // Nothing to do, file is already gone.
             if uses_shared_lock {
+                // A missing historical null slot alone does not prove that the key is gone.
+                let key_absent = !allow_unversioned_absence
+                    || version_id != NULL_VERSION_SLOT
+                    || Self::probe_all_drives_missing(&disks, bucket, object, false).await.is_some();
                 let lock_lost = _read_repair_read_lock_guard
                     .as_ref()
                     .is_some_and(|guard| guard.is_lock_lost())
@@ -1778,6 +1784,7 @@ impl SetDisks {
                 }
                 if !opts.dry_run
                     && !opts.read_repair
+                    && key_absent
                     && (allow_unversioned_absence || !version_id.is_empty())
                     && !disks.is_empty()
                     && disks.iter().all(Option::is_some)
@@ -4844,6 +4851,13 @@ impl SetDisks {
     ) -> Result<(HealResultItem, Option<Error>)> {
         async move {
         *absence = None;
+        // Durable MRF binds an unversioned write to the null slot. An empty
+        // selector would instead heal the newest version and walk its history.
+        let version_id = if proof.allow_unversioned && version_id.is_empty() {
+            NULL_VERSION_SLOT
+        } else {
+            version_id
+        };
         if opts.read_repair && !opts.no_lock && !opts.dry_run && !opts.remove && !has_suffix(object, SLASH_SEPARATOR) {
             // Read repair may stage under a shared lock (including `.rustfs.sys`
             // metadata like `.bucket-incarnation` and `config.json` so a hung
@@ -5205,6 +5219,9 @@ impl SetDisks {
                 && errs
                     .iter()
                     .all(|err| matches!(err, Some(DiskError::FileNotFound | DiskError::FileVersionNotFound)))
+                && (!proof.allow_unversioned
+                    || version_id != NULL_VERSION_SLOT
+                    || Self::probe_all_drives_missing(&disks, bucket, object, false).await.is_some())
                 && !locks_lost()
             {
                 *absence = Some(HealedObjectAbsence {
