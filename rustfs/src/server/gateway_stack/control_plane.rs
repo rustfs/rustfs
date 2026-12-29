@@ -23,7 +23,6 @@
 //! (the admin router), or the ten system reads `admin.rs` serves natively.
 //! Upstream: `server/stack.rs`. Downstream: the gateway signature verifier and the admin router.
 
-mod license;
 mod native_authority;
 mod native_routes;
 
@@ -39,7 +38,6 @@ use crate::storage_api::server::http::access::{DenialAuditor, ReqInfo, VerifiedS
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Uri};
 use http_body::Body as _;
-use license::License;
 use pin_project_lite::pin_project;
 use rustfs_audit::{
     AuditLogger,
@@ -253,28 +251,6 @@ const SPEEDTEST_SHADOWS: &[ShadowingDecl] = &[ShadowingDecl {
     evidence: &[ROUTER],
 }];
 
-#[cfg(test)]
-pub(crate) fn host_license_routes() -> Vec<(Method, &'static str)> {
-    use rustfs_gateway_core::route::Predicate;
-    let dialect = dialect().expect("assemble admin dialect");
-    let mut routes = Vec::new();
-    for name in [license::GET, license::PUT] {
-        let operation = dialect
-            .claimed_operations()
-            .iter()
-            .find(|op| op.name() == name)
-            .expect("license operation");
-        assert_eq!(operation.entries().len(), 2);
-        for entry in operation.entries() {
-            let [Predicate::Method(method)] = entry.entry().selector.predicates() else {
-                panic!("license routes require a single method predicate");
-            };
-            routes.push((method.clone(), entry.template().as_str()));
-        }
-    }
-    routes
-}
-
 fn dialect() -> Result<Dialect, GatewayAssemblyError> {
     static ROWS: OnceLock<Vec<OverlayRow>> = OnceLock::new();
     static SELECTOR: OnceLock<String> = OnceLock::new();
@@ -310,7 +286,6 @@ fn dialect() -> Result<Dialect, GatewayAssemblyError> {
     );
     rows.extend_from_slice(control_plane::ROWS);
     native_routes::append_rows(&mut rows);
-    rows.extend([License::<false>::overlay(), License::<true>::overlay()]);
     let record = RECORD.get_or_init(|| DialectOverlay {
         name: "rustfs-control-plane",
         vendor: OVERLAY.vendor,
@@ -319,8 +294,6 @@ fn dialect() -> Result<Dialect, GatewayAssemblyError> {
     });
     let builder = Dialect::assemble(record)
         .declare_claimed::<ControlPlane>(ROUTE)
-        .declare_claimed::<License<false>>(License::<false>::ROUTE)
-        .declare_claimed::<License<true>>(License::<true>::ROUTE)
         .declare_claimed::<PostV3SpeedtestClientDevnull>(ClaimedRoute {
             precedence: PostV3SpeedtestClientDevnull::PRECEDENCE,
             rows: PostV3SpeedtestClientDevnull::rows(),
@@ -499,8 +472,6 @@ pub(super) fn assemble(
         .hand_caller_secret_to_every_operation_after_listing_in_the_posture_report()
         .dialect(&dialect()?)
         .register::<ControlPlane, _>(Arc::clone(&host))
-        .register::<License<false>, _>(Arc::clone(&host))
-        .register::<License<true>, _>(Arc::clone(&host))
         .register::<PostV3SpeedtestClientDevnull, _>(Arc::clone(&host))
         .register::<StsForm, _>(Arc::clone(&host))
         .register::<ResetBucketReplication, _>(Arc::clone(&host))

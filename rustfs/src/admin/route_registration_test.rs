@@ -2123,10 +2123,6 @@ fn admin_route_census() {
         let path = super::route_table::canonicalize_admin_path(path);
         declared.insert(format!("{method}|{path}"));
     };
-    // The host also declares operations in its assembled gateway dialect.
-    for (method, path) in crate::server::gateway_stack::host_license_routes() {
-        register(method.as_str(), path);
-    }
     for row in native::host_routes() {
         register(row.method, row.path);
         if let Some(alias) = row.alias {
