@@ -424,38 +424,41 @@ async fn inline_cleanup_defers_an_oversized_single_candidate_without_reading_it(
 }
 
 #[tokio::test]
-async fn rollback_commit_revalidates_direct_history_during_publication() {
-    let table = CleanupTable::new().await;
-    let target = table.key("rollback.metadata.json");
-    let missing = table.key("missing.metadata.json");
-    let mut metadata = table.metadata.clone();
-    metadata["metadata-log"] = json!([{"timestamp-ms": 10, "metadata-file": missing}]);
-    table.backend.put_json(CLEANUP_BUCKET, &target, metadata).await;
-    let result = table
-        .store
-        .commit_table(TableCommitRequest {
-            table_bucket: CLEANUP_BUCKET.to_string(),
-            namespace: table.entry.namespace.clone(),
-            table: table.entry.table.clone(),
-            commit_id: "rollback-missing-history".to_string(),
-            idempotency_key: None,
-            operation: "rollback".to_string(),
-            expected_version_token: table.entry.version_token.clone(),
-            expected_metadata_location: table.entry.metadata_location.clone(),
-            new_metadata_location: target,
-            requirements: vec![],
-            writer: None,
-            request_fingerprint: None,
-        })
-        .await;
-    assert_matches!(result, Err(TableCatalogStoreError::Conflict(message)) if message.contains(&missing));
-    let live = table
-        .store
-        .load_table(CLEANUP_BUCKET, "sales", "orders")
-        .await
-        .expect("load table")
-        .expect("table exists");
-    assert_eq!(live.version_token, table.entry.version_token);
+async fn metadata_commit_revalidates_direct_history_during_publication() {
+    for operation in ["rollback", "update-metadata-location", "commit"] {
+        let table = CleanupTable::new().await;
+        let target = table.key("candidate.metadata.json");
+        let missing = table.key("missing.metadata.json");
+        let mut metadata = table.metadata.clone();
+        metadata["metadata-log"] = json!([{"timestamp-ms": 10, "metadata-file": missing}]);
+        table.backend.put_json(CLEANUP_BUCKET, &target, metadata).await;
+        let result = table
+            .store
+            .commit_table(TableCommitRequest {
+                table_bucket: CLEANUP_BUCKET.to_string(),
+                namespace: table.entry.namespace.clone(),
+                table: table.entry.table.clone(),
+                commit_id: format!("{operation}-missing-history"),
+                idempotency_key: None,
+                operation: operation.to_string(),
+                expected_version_token: table.entry.version_token.clone(),
+                expected_metadata_location: table.entry.metadata_location.clone(),
+                new_metadata_location: target,
+                requirements: vec![],
+                writer: None,
+                request_fingerprint: None,
+            })
+            .await;
+        assert_matches!(result, Err(TableCatalogStoreError::Conflict(message)) if message.contains(&missing));
+        let live = table
+            .store
+            .load_table(CLEANUP_BUCKET, "sales", "orders")
+            .await
+            .expect("load table")
+            .expect("table exists");
+        assert_eq!(live.version_token, table.entry.version_token);
+        assert_eq!(live.metadata_location, table.entry.metadata_location);
+    }
 }
 
 #[tokio::test]

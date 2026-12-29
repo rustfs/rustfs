@@ -91,8 +91,63 @@ pub fn table_catalog_recovery_summary(
     (metadata_status.unwrap_or(TableCatalogRecoveryStatus::Healthy), actions)
 }
 
+fn metadata_history_locations_to_revalidate(
+    candidate: &serde_json::Value,
+    target: &TableEntry,
+    base: Option<(&serde_json::Value, &TableEntry)>,
+    new_metadata_location: &str,
+    expected_metadata_location: &str,
+    full_history_check: bool,
+) -> TableCatalogStoreResult<BTreeSet<String>> {
+    let Some((base_meta, current)) = base.filter(|_| !full_history_check) else {
+        let mut locations = backup_reference_metadata_log_locations(candidate, target)?;
+        locations.remove(new_metadata_location);
+        return Ok(locations);
+    };
+    let base_raw_files: BTreeSet<&str> = base_meta
+        .get("metadata-log")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("metadata-file").and_then(serde_json::Value::as_str))
+        .collect();
+    let base_history = metadata_log_locations_matching(base_meta, &current.table_bucket, |location| {
+        is_valid_table_metadata_location_for_entry(current, location)
+    });
+    let Some(metadata_log) = candidate.get("metadata-log") else {
+        return Ok(BTreeSet::new());
+    };
+    let entries = metadata_log
+        .as_array()
+        .ok_or_else(|| TableCatalogStoreError::Invalid("table metadata-log must be an array for a catalog backup".to_string()))?;
+    let mut introduced = BTreeSet::new();
+    for log_entry in entries {
+        let location = log_entry
+            .get("metadata-file")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                TableCatalogStoreError::Invalid("catalog backup metadata-log entry requires a metadata-file".to_string())
+            })?;
+        if base_raw_files.contains(location) {
+            continue;
+        }
+        let key = table_catalog_object_key_from_location(&target.table_bucket, location).ok_or_else(|| {
+            TableCatalogStoreError::Invalid("catalog backup metadata history is outside its table bucket".to_string())
+        })?;
+        if !is_valid_table_metadata_location_for_entry(target, &key) {
+            return Err(TableCatalogStoreError::Invalid(
+                "catalog backup metadata history is outside its metadata directory".to_string(),
+            ));
+        }
+        if key != new_metadata_location && key != expected_metadata_location && !base_history.contains(&key) {
+            introduced.insert(key);
+        }
+    }
+    Ok(introduced)
+}
+
 /// Validate the exact base, candidate, and graph evidence under publication protection.
-fn rollback_history_conflict(err: TableCatalogStoreError) -> TableCatalogStoreError {
+fn metadata_history_conflict(err: TableCatalogStoreError) -> TableCatalogStoreError {
     match err {
         TableCatalogStoreError::Invalid(message) => TableCatalogStoreError::Conflict(message),
         err => err,
@@ -157,7 +212,7 @@ fn prepare_iceberg_commit<'a, B: TableCatalogObjectBackend>(
             let candidate = decode_table_metadata_json(&parse_request.new_metadata_location, &candidate_object.data)?;
             validate_supported_table_metadata(&candidate).map_err(|err| {
                 if parse_request.operation == "rollback" {
-                    rollback_history_conflict(err)
+                    metadata_history_conflict(err)
                 } else {
                     err
                 }
@@ -204,30 +259,33 @@ fn prepare_iceberg_commit<'a, B: TableCatalogObjectBackend>(
         if let Some(version) = state.format_version {
             target.format_version = version;
         }
-        if request.operation == "rollback" {
-            for history_object in
-                backup_reference_metadata_log_locations(&candidate, &target).map_err(rollback_history_conflict)?
-            {
-                if history_object == request.new_metadata_location {
-                    continue;
-                }
-                let historical = reader
-                    .read_object_limited(&request.table_bucket, &history_object, TABLE_METADATA_JSON_MAX_SIZE)
-                    .await
-                    .or_else(|err| match err {
-                        TableCatalogStoreError::NotFound(_) => Ok(None),
-                        err => Err(rollback_history_conflict(err)),
-                    })?
-                    .ok_or_else(|| {
-                        TableCatalogStoreError::Conflict(format!(
-                            "rollback target required metadata history object is missing: {history_object}"
-                        ))
-                    })?;
-                let historical =
-                    decode_table_metadata_json(&history_object, &historical.data).map_err(rollback_history_conflict)?;
-                validate_backup_reference_table_metadata(&target, &history_object, &historical, false)
-                    .map_err(rollback_history_conflict)?;
-            }
+        let full_history_check = request.operation == "rollback" || base.is_none();
+        // Inherited history and the already-read base need no additional prepared reader observations.
+        for history_object in metadata_history_locations_to_revalidate(
+            &candidate,
+            &target,
+            base.as_ref().map(|base_meta| (base_meta, current)),
+            &request.new_metadata_location,
+            &request.expected_metadata_location,
+            full_history_check,
+        )
+        .map_err(metadata_history_conflict)?
+        {
+            let historical = reader
+                .read_object_limited(&request.table_bucket, &history_object, TABLE_METADATA_JSON_MAX_SIZE)
+                .await
+                .or_else(|err| match err {
+                    TableCatalogStoreError::NotFound(_) => Ok(None),
+                    err => Err(metadata_history_conflict(err)),
+                })?
+                .ok_or_else(|| {
+                    TableCatalogStoreError::Conflict(format!(
+                        "target required metadata history object is missing: {history_object}"
+                    ))
+                })?;
+            let historical = decode_table_metadata_json(&history_object, &historical.data).map_err(metadata_history_conflict)?;
+            validate_backup_reference_table_metadata(&target, &history_object, &historical, false)
+                .map_err(metadata_history_conflict)?;
         }
         if let Some((graph, publication)) = graph {
             graph.validate_for_commit(&target, base.as_ref(), &candidate, publication)?;
