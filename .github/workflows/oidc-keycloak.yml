@@ -28,6 +28,7 @@ on:
       - "rustfs/src/admin/service/oidc_config.rs"
       - "rustfs/src/admin/handlers/sts.rs"
       - "scripts/test/oidc_keycloak_live.sh"
+      - "scripts/test/site_replication_smoke.py"
       - "scripts/test/fixtures/keycloak-rustfs-ci-realm.json"
   push:
     branches: [main]
@@ -43,6 +44,7 @@ on:
       - "rustfs/src/admin/service/oidc_config.rs"
       - "rustfs/src/admin/handlers/sts.rs"
       - "scripts/test/oidc_keycloak_live.sh"
+      - "scripts/test/site_replication_smoke.py"
       - "scripts/test/fixtures/keycloak-rustfs-ci-realm.json"
   schedule:
     - cron: "23 2 * * 1"

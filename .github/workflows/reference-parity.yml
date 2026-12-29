@@ -408,7 +408,7 @@ jobs:
           echo "::error::the dual-stack differential failed; see the job summary for every (op, field, a, b)"
           exit 1
 
-      - name: Verify observability and middleware on the pinned reference and candidate
+      - name: Verify comparison rules, observability and middleware
         if: ${{ !cancelled() && (steps.differential.outcome == 'success' || steps.differential.outcome == 'failure') }}
         env:
           RUSTFS_E2E_REFERENCE_BINARY: ${{ steps.reference.outputs.path }}
@@ -416,9 +416,10 @@ jobs:
           set -euo pipefail
           export no_proxy="$NO_PROXY"
           test -x "$RUSTFS_E2E_REFERENCE_BINARY"
-          # Hold one verified binary receipt across all four exact selections.
+          # Use the same verified binary receipt for the comparator and both stacks.
           python3 scripts/e2e_binary.py run --features e2e-test-hooks -- bash -seuo pipefail <<'CONTRACTS'
           failed=0
+          cargo nextest run --locked -p e2e_test --lib --no-tests fail -E 'test(/^dual_stack_differential::compare::tests::/)' </dev/null || failed=1
           for contract in observability middleware; do
             for side in reference current; do
               name="dual_stack_differential::${contract}_contract::${side}_${contract}_contract"

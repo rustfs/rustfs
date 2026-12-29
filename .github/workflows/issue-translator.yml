@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: usthe/issues-translate-action@af53517fed9ee52907193239fb88ddf72f51a07d # v2.8
+      - uses: dromara/issues-translate-action@af53517fed9ee52907193239fb88ddf72f51a07d # v2.8
         with:
           IS_MODIFY_TITLE: false
           # not require, default false. Decide whether to modify the issue title
