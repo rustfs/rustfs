@@ -14602,16 +14602,21 @@ impl LocalDisk {
                 if let Some(check) = &multipart_check_for_old {
                     check.callback()()?;
                 }
-                if let Some((root, data_dir)) = &user_data_dir {
+                // The live metadata may describe a successor. Only a reference to
+                // this retired directory prevents its marker from being released.
+                let retired_root = if let Some((root, data_dir)) = &user_data_dir {
                     check_retired_generation(root, data_path.parent().ok_or(ErrorKind::InvalidInput)?, *data_dir)?;
-                }
+                    Some(root)
+                } else {
+                    None
+                };
                 #[cfg(target_os = "macos")]
                 if data_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
                     return macos_rollback::remove_old_data_dir_std(
                         &data_path,
                         &publication_root,
                         transaction,
-                        user_data_dir.is_some(),
+                        retired_root.is_some(),
                         keep_rollback_witnesses,
                         sync,
                         recovery_scope.as_ref().map(|scope| scope.budget.as_ref()),
@@ -14622,66 +14627,23 @@ impl LocalDisk {
                     Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
                     Err(err) => return Err(err),
                 };
-                let committed = format!("{DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
-                let recovery_committed = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
-                let reserved = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
-                let corrupt =
-                    || std::io::Error::new(ErrorKind::InvalidData, "delete data directory contains unrecognized entries");
-                let mut parts = Vec::new();
-                let mut markers = Vec::new();
-                let mut has_committed_marker = false;
-                let mut has_legacy_reservation = false;
-                let mut has_user_entries = false;
+                let mut cleanup = delete_recovery::RetiredDataCleanup::new(transaction);
                 for entry in
                     delete_recovery::recovery_entries(entries, recovery_scope.as_ref().map(|scope| scope.budget.as_ref()))
                 {
                     let entry = entry?;
                     let name = entry.file_name();
-                    let name = name.to_str().ok_or_else(corrupt)?;
                     let kind = entry.file_type()?;
-                    let legacy_reservation =
-                        name != reserved && is_delete_transaction_marker(name, RESERVED_DELETE_DATA_DIR_MARKER_PREFIX);
-                    if user_data_dir.is_some()
-                        && !legacy_reservation
-                        && ((kind.is_dir() && name != committed && name != recovery_committed && name != reserved)
-                            || (kind.is_file() && name == STORAGE_FORMAT_FILE))
-                    {
-                        has_user_entries = true;
-                        continue;
-                    }
-                    if !kind.is_file() {
-                        return Err(corrupt());
-                    }
-                    if delete_recovery_part_file(name) || legacy_reservation {
-                        has_legacy_reservation |= legacy_reservation;
-                        // An interrupted legacy delete can reserve a still-live
-                        // data dir. Only this transaction's commit marker below
-                        // authorizes reclaiming it; remove the old reservation
-                        // with the payload before dropping that proof.
-                        parts.push(entry.path());
-                    } else if name == committed || name == recovery_committed || name == reserved {
-                        has_committed_marker |= name == committed || name == recovery_committed;
-                        markers.push(entry.path());
-                    } else if keep_rollback_witnesses
-                        && [
-                            STORAGE_FORMAT_FILE_BACKUP,
-                            DELETE_MARKER_ROLLBACK_FILE,
-                            DELETE_QUORUM_COMMITTED_FILE,
-                        ]
-                        .contains(&name)
-                    {
-                        // Explicit legacy deletion keeps rollback witnesses until
-                        // every snapshot-protected payload has disappeared.
-                    } else {
-                        return Err(corrupt());
-                    }
+                    cleanup.inspect(
+                        name.to_str().ok_or(ErrorKind::InvalidData)?,
+                        kind.is_file(),
+                        kind.is_dir(),
+                        retired_root.is_some(),
+                        keep_rollback_witnesses,
+                        || entry.path(),
+                    )?;
                 }
-                // A current commit can retire its own parts beside child keys.
-                // An older reservation also needs an unshared payload directory.
-                if (has_legacy_reservation && has_user_entries) || (!parts.is_empty() && !has_committed_marker) {
-                    return Err(corrupt());
-                }
-                for files in [parts, markers] {
+                for files in cleanup.finish(&data_path, retired_root)? {
                     for entry in files {
                         #[cfg(any(all(test, not(windows)), feature = "test-util"))]
                         os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &entry);
