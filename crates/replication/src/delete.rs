@@ -157,6 +157,11 @@ pub fn delete_replication_creates_marker(dobj: &DeletedObject) -> bool {
     dobj.delete_marker && !is_version_delete_replication(dobj)
 }
 
+/// True for `DELETE ?versionId=<marker>`: the purged version is a delete marker.
+pub fn purges_delete_marker(dobj: &DeletedObject) -> bool {
+    !dobj.delete_marker && dobj.delete_marker_version_id.is_some()
+}
+
 pub fn should_retry_delete_marker_purge(dobj: &DeletedObject) -> bool {
     dobj.delete_marker_version_id.is_some()
 }
@@ -317,8 +322,9 @@ mod tests {
     use super::{
         DeletedObjectReplicationInfo, delete_marker_purge_mrf_entry, delete_marker_purge_version_id,
         delete_replication_creates_marker, delete_replication_target_version_id, is_object_lock_denied_delete,
-        is_retryable_delete_replication_head_error, is_version_delete_replication, replicate_delete_outcome,
-        resync_existing_delete_replication_info, should_retry_delete_marker_purge, target_delete_version_id,
+        is_retryable_delete_replication_head_error, is_version_delete_replication, purges_delete_marker,
+        replicate_delete_outcome, resync_existing_delete_replication_info, should_retry_delete_marker_purge,
+        target_delete_version_id,
     };
     use crate::storage_api::DeletedObject;
     use crate::{
@@ -343,6 +349,26 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    /// Such a purge leaves nothing on the source, so its failures need an entry of their own.
+    #[test]
+    fn only_a_delete_by_the_version_of_a_marker_purges_a_marker() {
+        let marker = Some(Uuid::new_v4());
+        let undelete = DeletedObject {
+            version_id: marker,
+            delete_marker_version_id: marker,
+            ..Default::default()
+        };
+        assert!(purges_delete_marker(&undelete));
+        assert!(!purges_delete_marker(&DeletedObject {
+            delete_marker: true,
+            ..undelete.clone()
+        }));
+        assert!(!purges_delete_marker(&DeletedObject {
+            delete_marker_version_id: None,
+            ..undelete
+        }));
     }
 
     #[test]

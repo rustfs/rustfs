@@ -32,7 +32,9 @@ use super::replication_metadata_boundary::{
     BucketMetadata, ReplicationMetadataStore, capture_commit_metadata_snapshot_for_options_in,
     get_cached_bucket_incarnation_id_in, load_bucket_metadata_parse_with_presence,
 };
-use super::replication_object_decision_boundary::{delete_replication_creates_marker, is_version_delete_replication};
+use super::replication_object_decision_boundary::{
+    delete_replication_creates_marker, is_version_delete_replication, purges_delete_marker,
+};
 use super::replication_queue_boundary::DeletedObjectReplicationInfo;
 use super::replication_resync_boundary::{DeleteRetryRecord, DeleteRetryTarget, map_replication_error};
 use super::replication_resyncer::{DeleteReplicationAttempt, replicate_delete_retry_attempt};
@@ -351,15 +353,19 @@ pub(crate) fn is_live_client_delete(delete: &DeletedObjectReplicationInfo) -> bo
 /// journaled. The source drops that marker in the commit that accepts the
 /// delete and keeps no tombstone for it, so a replay finds no source
 /// generation and retires the record without sending the purge. The ordinary
-/// worker sends it from the replication state captured at that commit.
+/// worker sends it from the replication state captured at that commit, and
+/// leaves an entry for the targets that did not confirm it.
 fn journaled_version(delete: &DeletedObjectReplicationInfo) -> Option<Uuid> {
     let object = &delete.delete_object;
     let version = object
         .version_id
         .or(object.delete_marker_version_id)
         .filter(|id| !id.is_nil())?;
-    let purges_delete_marker = !object.delete_marker && object.delete_marker_version_id.is_some();
-    if object.force_delete || object.delete_marker_mtime.is_none() || !is_live_client_delete(delete) || purges_delete_marker {
+    if object.force_delete
+        || object.delete_marker_mtime.is_none()
+        || !is_live_client_delete(delete)
+        || purges_delete_marker(object)
+    {
         return None;
     }
     Some(version)
@@ -468,7 +474,7 @@ fn replay_targets(
 /// `true` means this retry is terminal for the recorded identity. If the
 /// source disappeared or now belongs to a newer bucket generation, there is
 /// no ordinary delete to replay. Special marker purges keep their own journal.
-async fn replay_one(record: &DeleteRetryRecord, store: Arc<ReplicationObjectStore>) -> Result<bool> {
+pub(super) async fn replay_one(record: &DeleteRetryRecord, store: Arc<ReplicationObjectStore>) -> Result<bool> {
     if store.ctx.lock_manager().is_disabled() {
         return Err(Error::PreconditionFailed);
     }
