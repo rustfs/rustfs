@@ -212,14 +212,12 @@ pub(super) async fn rename_stream_client(
         .map_err(|err| DiskErrorType::RemoteClientUnavailable(err.to_string()))?;
     let state = channel.connection_state().ok_or(DiskErrorType::UnsupportedDisk)?;
     let (channel, interceptor) = authenticated_channel(channel, interceptor);
-    let limit = rustfs_protos::RENAME_STREAM_LIMIT.min(rustfs_protos::internode_rpc_max_message_size());
     let client =
         rustfs_protos::proto_gen::node_service::rename_stream_service_client::RenameStreamServiceClient::with_interceptor(
             channel,
             interceptor,
         )
-        .max_encoding_message_size(limit)
-        .max_decoding_message_size(limit);
+        .with_rename_limits();
     Ok((client, state))
 }
 

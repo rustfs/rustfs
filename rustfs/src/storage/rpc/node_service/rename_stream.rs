@@ -18,7 +18,7 @@
 use super::{NodeService, ResponseStream};
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use rustfs_protos::{
-    RENAME_STREAM_LIFETIME, RENAME_STREAM_LIMIT, RENAME_STREAM_WINDOW,
+    RENAME_STREAM_LIFETIME, RENAME_STREAM_WINDOW,
     proto_gen::node_service::{
         RenameStreamRequest, RenameStreamResponse,
         rename_stream_response::Result as Outcome,
@@ -106,14 +106,12 @@ impl NodeService {
         shutdown: CancellationToken,
         rotation: CancellationToken,
     ) -> RenameStreamServiceServer<Service> {
-        let limit = RENAME_STREAM_LIMIT.min(rustfs_protos::internode_rpc_max_message_size());
         RenameStreamServiceServer::new(Service {
             node: Arc::new(self),
             shutdown,
             rotation,
         })
-        .max_decoding_message_size(limit)
-        .max_encoding_message_size(limit)
+        .with_rename_limits()
     }
 }
 

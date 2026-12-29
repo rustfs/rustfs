@@ -284,9 +284,34 @@ pub const READ_STREAM_REQUEST_LIMIT: usize = 16 * 1024;
 pub const READ_STREAM_RESPONSE_LIMIT: usize = 256 * 1024;
 pub const READ_STREAM_VERSION: u32 = 1;
 pub const RENAME_STREAM_PATH: &str = "/node_service.RenameStreamService/RenameDataStream";
+/// Admission bound for a new rename request, not for the overwritten metadata.
 pub const RENAME_STREAM_LIMIT: usize = 128 * 1024;
 pub const RENAME_STREAM_WINDOW: usize = 32;
 pub const RENAME_STREAM_LIFETIME: Duration = Duration::from_secs(300);
+
+// A small overwrite can return a large transitioned source after publication.
+// Match the normal internode reply budget while retaining the smaller request cap.
+impl<T> proto_gen::node_service::rename_stream_service_server::RenameStreamServiceServer<T> {
+    pub fn with_rename_limits(self) -> Self {
+        let max = internode_rpc_max_message_size();
+        self.max_decoding_message_size(RENAME_STREAM_LIMIT.min(max))
+            .max_encoding_message_size(max)
+    }
+}
+
+impl<T> proto_gen::node_service::rename_stream_service_client::RenameStreamServiceClient<T>
+where
+    T: tonic::client::GrpcService<tonic::body::Body>,
+    T::Error: Into<tonic::codegen::StdError>,
+    T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
+    <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
+{
+    pub fn with_rename_limits(self) -> Self {
+        let max = internode_rpc_max_message_size();
+        self.max_encoding_message_size(RENAME_STREAM_LIMIT.min(max))
+            .max_decoding_message_size(max)
+    }
+}
 
 pub fn rename_stream_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
