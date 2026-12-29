@@ -571,10 +571,67 @@ async fn assert_already_absent_discard_reclaims_orphan_data_dirs() {
     );
 }
 
+async fn assert_versioned_heal_retry_reclaims_orphan_data_dir_after_partial_discard() {
+    let bucket = "discard-retry-orphan-versioned";
+    let key = "target/object.bin";
+    let fixture = single_disk_fixture(bucket).await;
+    put_versioned(&fixture.env, bucket, key, &vec![b'r'; 200 * 1024]).await;
+    let object_dir = fixture.env.disk_paths[0].join(bucket).join(key);
+    let meta_path = object_dir.join("xl.meta");
+    let raw = tokio::fs::read(&meta_path).await.expect("read object xl.meta");
+    let meta = rustfs_filemeta::FileMeta::load(&raw).expect("decode object xl.meta");
+    let versions = meta
+        .get_file_info_versions(bucket, key, false)
+        .expect("read object versions")
+        .versions;
+    let version_id = versions
+        .iter()
+        .find(|info| info.is_latest)
+        .and_then(|info| info.version_id)
+        .expect("versioned object version id")
+        .to_string();
+    let incarnation = fixture
+        .env
+        .ecstore
+        .bucket_incarnation_id_from_disk(bucket)
+        .await
+        .expect("read bucket incarnation");
+    tokio::fs::remove_file(&meta_path)
+        .await
+        .expect("simulate partial discard that unlinked xl.meta before data directories");
+    assert!(object_dir.exists(), "orphaned data directory must exist before retry");
+
+    let result = fixture
+        .storage
+        .heal_object_at_incarnation(bucket, key, Some(&version_id), incarnation, &discard_opts())
+        .await
+        .expect("versioned heal retry must reclaim the orphan directory");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(result.corrupt_index_discarded, "retry must certify the whole-index discard");
+    let receipt = result.receipt.expect("authoritative absence receipt");
+    assert_eq!(
+        receipt.identity.version_id, None,
+        "whole-index discard must record an unversioned receipt"
+    );
+    assert!(
+        !object_dir.exists(),
+        "orphaned metadata-less data directories must be reclaimed before certifying absence"
+    );
+}
+
 #[test]
 #[serial]
 fn discard_volume_not_found_is_not_authoritative_absence() {
     run_with_large_stack("discard-volume-not-found", assert_volume_not_found_is_not_authoritative_absence);
+}
+
+#[test]
+#[serial]
+fn discard_versioned_heal_retry_reclaims_orphan_data_dirs() {
+    run_with_large_stack(
+        "discard-retry-orphan-versioned",
+        assert_versioned_heal_retry_reclaims_orphan_data_dir_after_partial_discard,
+    );
 }
 
 #[test]

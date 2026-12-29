@@ -864,6 +864,9 @@ impl HealTask {
                                 match unavailable_recreate_error(&storage_result.item, &heal_opts) {
                                     Some(error) => Some(error),
                                     None => {
+                                        if storage_result.corrupt_index_discarded {
+                                            identity.version_id = None;
+                                        }
                                         #[cfg(test)]
                                         super::pause_storage_receipt(&self.id).await;
                                         recorded_authoritative_outcome =

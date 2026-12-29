@@ -2478,14 +2478,21 @@ impl ECStore {
         else {
             return Ok(None);
         };
-        let incarnation = if proofs.is_some() && !fence_is_lost() {
+        if fence_is_lost() {
+            return Err(Error::NamespaceLockQuorumUnavailable {
+                mode: "write",
+                bucket: bucket.to_owned(),
+                object: object.to_owned(),
+                required: 1,
+                achieved: 0,
+            });
+        }
+        let incarnation = if proofs.is_some() {
             if let Some(scope) = &scope {
                 Some(scope.incarnation)
             } else {
-                self.bucket_incarnation_id_from_disk(bucket)
-                    .await
-                    .ok()
-                    .filter(|id| !id.is_nil())
+                let id = self.bucket_incarnation_id_from_disk(bucket).await?;
+                (!id.is_nil()).then_some(id)
             }
         } else {
             None

@@ -1504,6 +1504,7 @@ impl ECStoreHealStorage {
         let item = result.item;
         let error = result.error.map(Error::Storage);
         let mut corrupt_index_discarded = false;
+        let mut receipt_version_id = version_id.map(ToOwned::to_owned);
         let receipt = if let Some(proof) = result.absence {
             if error.is_none()
                 && !opts.dry_run
@@ -1520,6 +1521,9 @@ impl ECStoreHealStorage {
                 })
             {
                 corrupt_index_discarded = proof.corrupt_index_discarded;
+                if corrupt_index_discarded {
+                    receipt_version_id = None;
+                }
                 Some(HealObjectReceipt {
                     deep_check_observed: false,
                     quorum_selected_data_dir: None,
@@ -1527,7 +1531,7 @@ impl ECStoreHealStorage {
                         kind: HealObjectKind::Object,
                         bucket: proof.bucket,
                         object: proof.object,
-                        version_id: version_id.map(ToOwned::to_owned),
+                        version_id: receipt_version_id,
                         bucket_incarnation_id: Some(proof.bucket_incarnation_id),
                         pool_index: proof.pool_index,
                         set_index: proof.set_index,

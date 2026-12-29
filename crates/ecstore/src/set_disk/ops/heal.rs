@@ -3308,12 +3308,13 @@ impl SetDisks {
                     ));
                 }
 
+                let lock_owned = _write_lock_guard.is_some() || namespace_owner.is_some();
                 if err == DiskError::FileCorrupt
                     && self.set_drive_count == 1
                     && version_id.is_empty()
+                    && lock_owned
                     && matches!(active_errs.as_slice(), [Some(DiskError::FileCorrupt)])
                 {
-                    let lock_owned = _write_lock_guard.is_some() || namespace_owner.is_some();
                     let can_commit = || {
                         lock_owned
                             && _write_lock_guard.as_ref().is_none_or(|guard| !guard.is_lock_lost())
@@ -4132,12 +4133,7 @@ impl SetDisks {
                 Ok(DataDirDeleteStatus::Deleted) => {
                     cleanup.removed = cleanup.removed.saturating_add(1);
                 }
-                Ok(DataDirDeleteStatus::Deferred) => {
-                    let err = DiskError::FileAccessDenied;
-                    cleanup.first_error.get_or_insert_with(|| err.clone());
-                    cleanup.delete_errs[0] = Some(err);
-                    return Ok(cleanup);
-                }
+                Ok(DataDirDeleteStatus::Deferred) => return Err(DiskError::DiskOngoingReq),
                 Err(DiskError::FileNotFound | DiskError::PathNotFound) => {
                     cleanup.removed = cleanup.removed.saturating_add(1);
                 }
@@ -5581,6 +5577,51 @@ impl SetDisks {
             } else {
                 Error::FileNotFound
             };
+            if opts.remove
+                && !opts.dry_run
+                && self.set_drive_count == 1
+                && _write_lock_guard.is_some()
+                && !crate::bucket::utils::is_meta_bucketname(bucket)
+            {
+                let bucket_heal_scope = crate::store::bucket_heal_scope_for_object(bucket, object);
+                let can_commit = || {
+                    !locks_lost() && bucket_heal_scope.as_ref().is_none_or(|scope| scope.check().is_ok())
+                };
+                let outcome = self
+                    .discard_corrupt_single_drive_index(bucket, object, &disks, &can_commit)
+                    .await?;
+                if let Some((cleanup, already_absent)) = outcome.into_parts()
+                    && (!already_absent || cleanup.matched > 0)
+                {
+                    let mut result = self
+                        .metadata_less_data_dir_heal_result(bucket, object, &cleanup, false)
+                        .await;
+                    result.detail = single_drive_corrupt_discard_detail(&cleanup, already_absent);
+                    if let Some(cleanup_error) = cleanup.first_error {
+                        return Ok((result, Some(Error::from(cleanup_error))));
+                    }
+                    if !can_commit() {
+                        return Err(Error::from(DiskError::DiskOngoingReq));
+                    }
+                    if !opts.dry_run
+                        && (proof.allow_unversioned || !version_id.is_empty())
+                        && !disks.is_empty()
+                        && disks.iter().all(Option::is_some)
+                        && errs
+                            .iter()
+                            .all(|err| matches!(err, Some(DiskError::FileNotFound | DiskError::FileVersionNotFound)))
+                        && !locks_lost()
+                    {
+                        *absence = Some(HealedObjectAbsence {
+                            pool_index: self.pool_index,
+                            set_index: self.set_index,
+                            removed: recovery_removed_version,
+                            corrupt_index_discarded: true,
+                        });
+                    }
+                    return Ok((result, Some(err)));
+                }
+            }
             if version_id.is_empty()
                 && (opts.remove || opts.dry_run)
                 && let Some(cleanup) = self

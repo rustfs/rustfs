@@ -212,7 +212,12 @@ pub(super) async fn heal_object_with_runtime(
                     Some(Error::Storage(crate::heal::StorageError::FileCorrupt))
                 )
         ) || matches!(&result, Err(Error::Storage(crate::heal::StorageError::FileCorrupt)));
-        if options.remove && !options.dry_run && identity.version_id.is_some() && corrupt_result {
+        if options.remove
+            && !options.dry_run
+            && identity.version_id.is_some()
+            && corrupt_result
+            && storage.heal_erasure_set_is_single_drive(options)
+        {
             let discard = match identity.bucket_incarnation_id {
                 Some(expected) => {
                     storage
@@ -247,10 +252,19 @@ pub(super) async fn heal_object_with_runtime(
                 Ok(None) => {}
             }
         }
-        let (size, receipt, error, storage_detail) = match result {
-            Ok(result) => (result_object_size_u64(&result.item), result.receipt, result.error, result.item.detail),
-            Err(error) => (0, None, Some(error), String::new()),
+        let (size, receipt, error, storage_detail, corrupt_index_discarded) = match result {
+            Ok(result) => (
+                result_object_size_u64(&result.item),
+                result.receipt,
+                result.error,
+                result.item.detail,
+                result.corrupt_index_discarded,
+            ),
+            Err(error) => (0, None, Some(error), String::new(), false),
         };
+        if error.is_none() && corrupt_index_discarded {
+            identity.version_id = None;
+        }
         if matches!(error, Some(Error::TaskCancelled | Error::TaskTimeout)) {
             return ((size, Err(error.unwrap_or(Error::TaskCancelled))), None);
         }
