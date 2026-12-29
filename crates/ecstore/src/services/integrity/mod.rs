@@ -13,8 +13,8 @@ mod tests;
 
 pub use checked::{AuditPlan, JobControl, control_if_current, plan_audit};
 pub use model::{
-    InventoryItem, InventoryPage, ItemRequest, ItemResult, ItemState, Job, JobMode, JobRequest, JobState, Protection, Readiness,
-    readiness,
+    InventoryItem, InventoryPage, ItemRequest, ItemResult, ItemState, Job, JobMode, JobRequest, JobState, MAX_ITEMS, Protection,
+    Readiness, readiness,
 };
 
 use crate::config::com::{read_config_limited_preserve_empty_with_metadata, save_config_with_opts_quiet};
@@ -75,7 +75,12 @@ pub async fn inventory(
     limit: i32,
 ) -> Result<InventoryPage> {
     check_bucket(bucket)?;
-    if !(1..=100).contains(&limit) || prefix.len() > 1024 || (version_marker.is_some() && key_marker.is_none()) {
+    if !(1..=100).contains(&limit)
+        || prefix.len() > 1024
+        || prefix.contains('\0')
+        || crate::bucket::utils::has_bad_path_component(prefix)
+        || (version_marker.is_some() && key_marker.is_none())
+    {
         return Err(IntegrityError::Invalid("invalid inventory page"));
     }
     let incarnation = api.bucket_incarnation_id_from_disk(bucket).await?;
@@ -160,7 +165,7 @@ async fn load(api: &Arc<ECStore>, bucket: &str, id: Uuid) -> Result<(Job, String
         Err(error) => return Err(error.into()),
     };
     let job: Job = serde_json::from_slice(&bytes)?;
-    job.request.validate()?;
+    job.request.validate_stored()?;
     if job.format_version != 1
         || job.bucket != bucket
         || job.id != id
@@ -264,6 +269,7 @@ async fn resume_current(api: Arc<ECStore>, bucket: &str, id: Uuid, expected: Opt
         save(&api, &job, Some(&etag), Some(&guard)).await?;
         return Ok(job);
     }
+    job.request.validate_execution_paths()?;
     if job.request.mode == JobMode::Migrate && !readiness().new_writes_enabled_here {
         return Err(IntegrityError::NotActivated);
     }

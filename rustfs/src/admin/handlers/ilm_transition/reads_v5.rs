@@ -91,6 +91,21 @@ pub(super) fn job_view(deployment: Uuid, record: &ManualTransitionJobRecord, los
     Ok(json!({"name":name,"bucket":record.bucket,"progress":progress,"etag":tag}))
 }
 
+fn transition_detail(mut record: ManualTransitionJobRecord, lost_lease: bool) -> S3Result<Value> {
+    if lost_lease {
+        record.state = ManualTransitionJobState::Unknown;
+    }
+    record.error = if lost_lease {
+        Some("TRANSITION_LEASE_LOST".to_owned())
+    } else {
+        record.error.map(|_| "TRANSITION_FAILED".to_owned())
+    };
+    let mut detail = manual_transition_job_response(record);
+    detail.status_endpoint = format!("/rustfs/admin/v5/transitionJobs/{}?view=DETAIL", detail.job_id);
+    detail.cancel_endpoint = format!("/rustfs/admin/v5/transitionJobs/{}:cancel", detail.job_id);
+    serde_json::to_value(detail).map_err(|_| unavailable())
+}
+
 #[async_trait::async_trait]
 impl Operation for GetTransitionJobV5Handler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
@@ -99,7 +114,7 @@ impl Operation for GetTransitionJobV5Handler {
         access
             .authorize(&req, AdminAction::SetTierAction, AdminResourceScope::bucket_object("", ""))
             .await?;
-        if !req.body_is_known_empty() || req.uri().query().is_some_and(|q| !q.is_empty()) {
+        if !req.body_is_known_empty() || !matches!(req.uri().query(), None | Some("" | "view=DETAIL")) {
             return Err(invalid());
         }
         let id = identifier(params.get("job"))?;
@@ -121,6 +136,9 @@ impl Operation for GetTransitionJobV5Handler {
         } else {
             false
         };
+        if req.uri().query() == Some("view=DETAIL") {
+            return reply(&req, &store, transition_detail(record, lost_lease)?);
+        }
         reply(&req, &store, job_view(store.id, &record, lost_lease)?)
     }
 }
@@ -155,6 +173,7 @@ impl Operation for GetTransitionTransactionV5Handler {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ListQuery {
+    protocol: Option<IlmRecoveryProtocol>,
     filter: Option<String>,
     page_size: Option<String>,
     page_token: Option<String>,
@@ -197,7 +216,7 @@ fn class_filter(raw: Option<&str>) -> S3Result<Option<IlmRecoveryClassification>
 }
 
 fn record_view(row: &IlmRecoveryControlView) -> Value {
-    json!({"name":format!("recoveryRecords/{}",row.control_id),"state":state(row.classification),
+    json!({"name":format!("recoveryRecords/{}",row.control_id),"state":state(row.classification),"protocol":row.protocol.as_str(),
            "revision":row.revision.to_string(),"sourceGenerationSha256":row.source_generation_sha256})
 }
 
@@ -208,9 +227,10 @@ impl Operation for ListRecoveryRecordsV5Handler {
         let query: ListQuery = parse_query(req.uri().query())?;
         let size = page_size(query.page_size.as_deref())?;
         let classification = class_filter(query.filter.as_deref())?;
-        let scope = PageScope::new(&req, "ListRecoveryRecords", &classification)?;
+        let scope = PageScope::new(&req, "ListRecoveryRecords", &(classification, query.protocol))?;
         let mut cursor: Cursor = scope.decode(query.page_token.as_deref())?.unwrap_or_default();
-        let protocols = IlmRecoveryProtocol::all();
+        let all = IlmRecoveryProtocol::all();
+        let protocols = query.protocol.as_ref().map_or(all.as_slice(), std::slice::from_ref);
         if cursor.protocol >= protocols.len() {
             return Err(invalid_page_token());
         }
@@ -402,6 +422,17 @@ mod tests {
         ] {
             assert!(class_filter(Some(raw)).is_err());
         }
+        for protocol in IlmRecoveryProtocol::all() {
+            let query = format!("protocol={}&pageSize=1", protocol.as_str());
+            assert_eq!(parse_query::<ListQuery>(Some(&query)).unwrap().protocol, Some(protocol));
+        }
+        for query in [
+            "protocol=",
+            "protocol=other",
+            "protocol=tier_delete_journal&protocol=tier_delete_manifest",
+        ] {
+            assert!(parse_query::<ListQuery>(Some(query)).is_err());
+        }
         for query in ["filter=A&filter=B", "pageSize=1&pageSize=2", "marker=1", "pageToken=%zz"] {
             assert!(parse_query::<ListQuery>(Some(query)).is_err());
         }
@@ -429,6 +460,12 @@ mod tests {
         let lost = job_view(deployment, &record, true).unwrap();
         assert_eq!(lost["progress"]["state"], "UNKNOWN");
         assert_ne!(live["etag"], lost["etag"]);
+        let detail = transition_detail(record.clone(), true).unwrap();
+        assert_eq!(detail["failure_reason"], "TRANSITION_LEASE_LOST");
+        assert!(!detail.to_string().contains("unfiltered backend"));
+        assert!(!detail.to_string().contains("sensitive-owner"));
+        assert!(detail["status_endpoint"].as_str().unwrap().starts_with("/rustfs/admin/v5/"));
+        assert!(detail["cancel_endpoint"].as_str().unwrap().ends_with(":cancel"));
         record.report.transition_completed = 1;
         assert_eq!(live["etag"], job_view(deployment, &record, false).unwrap()["etag"]);
         record.lease_id = Uuid::new_v4();

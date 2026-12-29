@@ -535,9 +535,9 @@ pub struct ConnectSiteReplicationPerformanceOpts {
     /// Source RustFS S3 endpoint
     #[arg(long = "source-endpoint", value_parser = NonEmptyStringValueParser::new())]
     pub source_endpoint: String,
-    /// Source management endpoint for topology checks (defaults to the source S3 endpoint for shared listeners)
+    /// Source management endpoint for Admin V5 topology checks
     #[arg(long = "source-admin-endpoint", value_parser = NonEmptyStringValueParser::new())]
-    pub source_admin_endpoint: Option<String>,
+    pub source_admin_endpoint: String,
     /// Optional PEM root certificate for the source management endpoint
     #[arg(long = "source-admin-ca-file", requires = "source_admin_endpoint")]
     pub source_admin_ca_file: Option<PathBuf>,
@@ -652,13 +652,9 @@ pub struct ConnectClientPerformanceOpts {
     #[arg(long = "offline-key-id", value_parser = NonEmptyStringValueParser::new())]
     pub offline_key_id: Option<String>,
 
-    /// RustFS deployment endpoint used for the probe when --admin-endpoint is omitted
-    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-    pub endpoint: String,
-
-    /// Explicit Admin API endpoint for the entire probe on split deployments
+    /// Management endpoint for the Admin V5 bandwidth probe
     #[arg(long = "admin-endpoint", value_parser = NonEmptyStringValueParser::new())]
-    pub admin_endpoint: Option<String>,
+    pub admin_endpoint: String,
 
     /// Optional PEM root certificate for the selected management endpoint
     #[arg(long = "ca-file")]

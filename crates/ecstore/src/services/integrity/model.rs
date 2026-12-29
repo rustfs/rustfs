@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 use super::{IntegrityError, Result};
+use crate::bucket::utils::has_bad_path_component;
 use crate::object_api::ObjectInfo;
 use rustfs_rio::{Checksum, read_checksums};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,21 @@ pub struct JobRequest {
 
 impl JobRequest {
     pub(crate) fn validate(&self) -> Result<()> {
+        self.validate_stored()?;
+        self.validate_execution_paths()
+    }
+
+    pub(super) fn validate_execution_paths(&self) -> Result<()> {
+        for item in &self.items {
+            if has_bad_path_component(&item.key) || item.target_key.as_deref().is_some_and(has_bad_path_component) {
+                return Err(IntegrityError::Invalid("invalid object key"));
+            }
+        }
+        Ok(())
+    }
+
+    // Version 1 checkpoints can contain dot segments. Keep them readable for inspection and cancellation.
+    pub(super) fn validate_stored(&self) -> Result<()> {
         if self.items.is_empty() || self.items.len() > MAX_ITEMS {
             return Err(IntegrityError::Invalid("a job requires 1..=64 explicit source versions"));
         }

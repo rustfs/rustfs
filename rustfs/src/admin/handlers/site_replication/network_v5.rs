@@ -181,7 +181,7 @@ async fn sample(
     deadline: Instant,
     guard: &WriteCommitGuard,
 ) -> S3Result<Sample> {
-    let uri = Uri::from_static("/rustfs/admin/v3/site-replication/metainfo?peer-state=true");
+    let uri = Uri::from_static("/rustfs/admin/peer/v5/siteReplication/metadata?peer-state=true");
     let mut total = Duration::ZERO;
     let mut count = 0u32;
     // Space probes from their actual start. A delayed request must never

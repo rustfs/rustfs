@@ -38,7 +38,11 @@ pub(crate) struct RouteTable<T> {
 pub(crate) fn is_admin_v5_path(path: &str) -> bool {
     path.strip_prefix(ADMIN_PREFIX)
         .or_else(|| path.strip_prefix(MINIO_ADMIN_PREFIX))
-        .is_some_and(|suffix| has_path_prefix(suffix, "/v5") || has_path_prefix(suffix, "/media/v5"))
+        .is_some_and(|suffix| {
+            ["/v5", "/media/v5", "/auth/v5", "/peer/v5"]
+                .iter()
+                .any(|prefix| has_path_prefix(suffix, prefix))
+        })
 }
 
 pub(crate) fn canonicalize_admin_path(path: &str) -> std::borrow::Cow<'_, str> {

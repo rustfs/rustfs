@@ -19,6 +19,7 @@ use matchit::Params;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rustfs_kms::{
     KeyImpactReport, KmsAuditOperation, KmsError,
+    backends::KeyListAccess,
     types::{KeyInfo, KeyState, KeyStatus, KeyUsage, ListKeysRequest},
 };
 use rustfs_policy::policy::action::{Action, KmsAction};
@@ -139,6 +140,7 @@ struct ListQuery {
     filter: Option<String>,
     page_size: Option<String>,
     page_token: Option<String>,
+    delete_revision_for: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -149,6 +151,11 @@ struct DetailQuery {
 }
 
 fn list_request(query: &ListQuery) -> S3Result<ListKeysRequest> {
+    if let Some(key) = &query.delete_revision_for
+        && (!valid_id(key) || query.page_size.is_some() || query.page_token.is_some() || query.filter.is_some())
+    {
+        return Err(s3_error!(InvalidArgument));
+    }
     let mut req = ListKeysRequest {
         limit: Some(page_size(query.page_size.as_deref())? as u32),
         ..Default::default()
@@ -228,6 +235,33 @@ impl Operation for ListKmsKeysV5Handler {
         if service.admin_snapshot(false).revision != revision {
             return Err(s3_error!(ServiceUnavailable));
         }
+        // A list user may be allowed to delete a specific key without
+        // DescribeKey. Return only the conditional token and list fields.
+        if let Some(id) = query.delete_revision_for {
+            if !access.allows(&id).await.map_err(provider_error)? {
+                return Err(s3_error!(AccessDenied));
+            }
+            let allowed = authorize_authenticated_admin_envelope_with_context_and_scope(
+                access.envelope,
+                access.cred,
+                access.owner,
+                vec![Action::KmsAction(KmsAction::DeleteKeyAction)],
+                AdminResourceScope::kms_key(&id),
+            )
+            .await;
+            audit.gate(allowed, KmsAuditOperation::ListKeys, Some(&id))?;
+            let seen = manager
+                .observe_key_with_context(&id, audit.context())
+                .await
+                .map_err(provider_error)?;
+            let meta = seen.metadata;
+            if meta.key_id != id || service.admin_snapshot(false).revision != revision {
+                return Err(s3_error!(ServiceUnavailable));
+            }
+            let mut key = key_summary(&id, &meta.key_state, &meta.key_usage);
+            key["etag"] = Value::String(super::metadata::revision_etag(&seen.revision));
+            return owned_json_response(StatusCode::OK, &json!({"kmsKeys":[key]}));
+        }
         let result = manager
             .list_keys_with_access(request, audit.context(), Some(&access))
             .await
@@ -272,6 +306,9 @@ impl Operation for GetKmsKeyV5Handler {
         let etag = super::metadata::revision_etag(&response.revision);
         let mut result = with_labels(key_summary(&id, &meta.key_state, &meta.key_usage), meta.description, meta.tags);
         result["etag"] = Value::String(etag);
+        result["createTime"] = Value::String(meta.creation_date.timestamp().to_string());
+        result["origin"] = Value::String(meta.origin);
+        result["keyManager"] = Value::String(meta.key_manager);
         if let Some(date) = meta.deletion_date {
             result["deleteTime"] = Value::String(date.timestamp().to_string());
         }
@@ -326,9 +363,21 @@ mod tests {
                 filter: Some(value.into()),
                 page_size: None,
                 page_token: None,
+                delete_revision_for: None,
             };
             assert!(list_request(&query).is_err());
         }
+        for value in [
+            "deleteRevisionFor=",
+            "deleteRevisionFor=..",
+            "deleteRevisionFor=foo&pageSize=0",
+            "deleteRevisionFor=foo&pageToken=t",
+            "deleteRevisionFor=foo&filter=state%3D%22ENABLED%22",
+        ] {
+            let query = parse_query::<ListQuery>(Some(value)).expect("well formed query");
+            assert!(list_request(&query).is_err());
+        }
+        assert!(parse_query::<ListQuery>(Some("deleteRevisionFor=a&deleteRevisionFor=b")).is_err());
         assert!(parse_query::<ListQuery>(Some("filter=A&filter=B")).is_err());
         assert!(parse_query::<DetailQuery>(Some("includeImpact=1")).is_err());
     }
@@ -371,7 +420,7 @@ mod tests {
 
         #[test]
         fn kms_list_rejects_trailing_unknown_clauses(suffix in "[a-zA-Z0-9_.]{1,48}") {
-            let query=ListQuery{filter:Some(format!("state=\"ENABLED\" AND {suffix}")),page_size:None,page_token:None};
+            let query=ListQuery{filter:Some(format!("state=\"ENABLED\" AND {suffix}")),page_size:None,page_token:None,delete_revision_for:None};
             prop_assert!(list_request(&query).is_err());
         }
     }

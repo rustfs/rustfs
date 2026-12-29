@@ -19,8 +19,8 @@ use rustfs_madmin::{SRRemoveV2Req, SRRemoveV2Status};
 use rustfs_s3_types::s3_error;
 use sha2::{Digest, Sha256};
 
-pub const SITE_PEER_REMOVE_V2_PATH: &str = "/rustfs/admin/v3/site-replication/peer/remove-v2";
-pub const SITE_REMOVE_V2_CAPABILITY_PATH: &str = "/rustfs/admin/v3/site-replication/remove-v2/capabilities";
+pub const SITE_PEER_REMOVE_V2_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/removeMember";
+pub const SITE_REMOVE_V2_CAPABILITY_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/removalCapabilities";
 /// This lock precedes bucket admission and the state transaction. Join admission uses the same lock.
 pub const SITE_REMOVE_V2_ADMISSION_LOCK: &str = "config/site-replication/join-admission.lock";
 

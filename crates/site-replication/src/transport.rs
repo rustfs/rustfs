@@ -26,13 +26,9 @@ pub const MAX_PEER_CA_CERT_PEM_SIZE: usize = 256 * 1024;
 pub const ALLOW_LOOPBACK_REPLICATION_TARGET_ENV: &str = "RUSTFS_REPLICATION_ALLOW_LOOPBACK_TARGET";
 
 pub const SITE_REPLICATION_PEER_DERIVED_RULE_CONTRACT_CAPABILITY_PATH: &str =
-    "/rustfs/admin/v3/site-replication/peer/edit-capabilities?capability=derived-rule-contract";
+    "/rustfs/admin/peer/v5/siteReplication/editCapabilities?capability=derived-rule-contract";
 
-pub const RUSTFS_ADMIN_V3_PREFIX: &str = "/rustfs/admin/v3";
-
-pub const MINIO_ADMIN_V3_PREFIX: &str = "/minio/admin/v3";
-
-pub const MINIO_SITE_REPLICATION_PEER_JOIN_PATH: &str = "/minio/admin/v3/site-replication/peer/join";
+const PEER_JOIN_PATH: &str = "/rustfs/admin/peer/v5/siteReplication/join";
 
 #[derive(Clone)]
 pub enum SiteReplicationPeerClientCacheEntry {
@@ -393,7 +389,7 @@ pub fn runtime_peer_connection(peer: &PeerInfo) -> S3Result<PeerConnection> {
 }
 
 /// Resolves the verified management endpoint for a stored peer. Peers without
-/// a registration still use the legacy shared listener.
+/// a registration cannot be contacted through the data listener.
 ///
 /// # Errors
 ///
@@ -407,7 +403,10 @@ pub async fn runtime_peer_admin_connection(host: &dyn SiteReplicationHost, peer:
         return binding.admin_connection(peer);
     }
 
-    runtime_peer_connection(peer)
+    Err(s3_error!(
+        PreconditionFailed,
+        "site replication peer management endpoint is not registered"
+    ))
 }
 
 #[derive(Clone)]
@@ -436,7 +435,7 @@ impl PeerTransport {
         let (status, body) = PeerAdminRequest::get(
             host,
             &transport.connection,
-            "/rustfs/admin/v3/site-replication/metainfo?peer-state=true",
+            "/rustfs/admin/peer/v5/siteReplication/metadata?peer-state=true",
             access_key,
         )
         .with_client(&transport.client)
@@ -627,37 +626,15 @@ pub fn validate_peer_connection_inner(
     })
 }
 
-pub fn site_replication_peer_wire_path(path: &str) -> String {
-    let (path_only, query) = path
-        .split_once('?')
-        .map(|(path, query)| (path, Some(query)))
-        .unwrap_or((path, None));
-    let wire_path = if let Some(suffix) = path_only.strip_prefix(RUSTFS_ADMIN_V3_PREFIX) {
-        format!("{MINIO_ADMIN_V3_PREFIX}{suffix}")
-    } else {
-        path_only.to_string()
-    };
-
-    match query {
-        Some(query) => format!("{wire_path}?{query}"),
-        None => wire_path,
-    }
-}
-
 pub fn site_replication_peer_payload_encrypted(wire_path: &str) -> bool {
-    // MinIO's SRPeerJoin handler force-decrypts the request body, so the
-    // peer/join payload must always travel encrypted.
-    wire_path.split_once('?').map(|(path, _)| path).unwrap_or(wire_path) == MINIO_SITE_REPLICATION_PEER_JOIN_PATH
+    // The join envelope contains the replication service account secret.
+    wire_path.split_once('?').map(|(path, _)| path).unwrap_or(wire_path) == PEER_JOIN_PATH
 }
 
 pub fn site_replication_peer_payload(path: &str, secret_key: &str, payload: Vec<u8>) -> S3Result<(Vec<u8>, &'static str)> {
     if site_replication_peer_payload_encrypted(path) {
-        // The encrypted branch fires only for the `/minio/admin/...` peer-join
-        // wire path, where `crate::admin::utils::encode_compatible_admin_payload`
-        // unconditionally takes its compat-encryption arm — inlined here so
-        // this module does not import the interface layer.
         let encrypted = rustfs_crypto::encrypt_stream_io(secret_key.as_bytes(), &payload)
-            .map_err(|e| s3_error!(InternalError, "failed to encrypt MinIO admin payload: {}", e))?;
+            .map_err(|e| s3_error!(InternalError, "failed to encrypt peer join payload: {}", e))?;
         Ok((encrypted, "application/octet-stream"))
     } else {
         Ok((payload, "application/json"))
@@ -666,7 +643,22 @@ pub fn site_replication_peer_payload(path: &str, secret_key: &str, payload: Vec<
 
 pub fn site_replication_peer_url(connection: &PeerConnection, wire_path: &str) -> S3Result<Url> {
     let path = wire_path.split_once('?').map_or(wire_path, |(path, _)| path);
-    if !path.starts_with('/') || path.starts_with("//") {
+    if !matches!(
+        path,
+        "/rustfs/admin/peer/v5/siteReplication/removalCapabilities"
+            | "/rustfs/admin/peer/v5/siteReplication/removeMember"
+            | "/rustfs/admin/peer/v5/siteReplication/metadata"
+            | "/rustfs/admin/peer/v5/siteReplication/speedTest"
+            | "/rustfs/admin/peer/v5/siteReplication/join"
+            | "/rustfs/admin/peer/v5/siteReplication/bucketOperations"
+            | "/rustfs/admin/peer/v5/siteReplication/iamItem"
+            | "/rustfs/admin/peer/v5/siteReplication/bucketMetadata"
+            | "/rustfs/admin/peer/v5/siteReplication/identityProviderSettings"
+            | "/rustfs/admin/peer/v5/siteReplication/editCapabilities"
+            | "/rustfs/admin/peer/v5/siteReplication/edit"
+            | "/rustfs/admin/peer/v5/siteReplication/remove"
+    ) || wire_path.contains('#')
+    {
         return Err(s3_error!(InvalidRequest, "invalid site replication peer path"));
     }
     connection
@@ -676,7 +668,7 @@ pub fn site_replication_peer_url(connection: &PeerConnection, wire_path: &str) -
 }
 
 /// One peer admin request, collapsing the formerly-duplicated PUT/GET
-/// dispatch bodies (backlog#1840 PR2): wire-path mapping, URL/authority
+/// dispatch bodies (backlog#1840 PR2): URL/authority
 /// derivation, payload wire-encoding, SigV4 signing, transport-error
 /// classification, and the response read live here once. The option axes are
 /// the method, an optional pre-resolved client, the service-account secret
@@ -782,8 +774,8 @@ impl<'a> PeerAdminRequest<'a> {
     ) -> BoxFuture<'b, S3Result<(StatusCode, Vec<u8>)>> {
         Box::pin(async move {
             let client = self.resolved_client().await?;
-            let path = site_replication_peer_wire_path(self.path);
-            let url = site_replication_peer_url(self.connection, &path)?;
+            let path = self.path;
+            let url = site_replication_peer_url(self.connection, path)?;
             let uri = url
                 .as_str()
                 .parse::<Uri>()
@@ -794,7 +786,7 @@ impl<'a> PeerAdminRequest<'a> {
                 .to_string();
             let payload = serialized_body
                 .map_err(|msg| S3Error::with_message(S3ErrorCode::InternalError, msg))?
-                .map(|payload| site_replication_peer_payload(&path, secret_key, payload))
+                .map(|payload| site_replication_peer_payload(path, secret_key, payload))
                 .transpose()?;
 
             let mut request = http::Request::builder()
@@ -874,7 +866,7 @@ impl<'a> PeerAdminRequest<'a> {
         Box::pin(async move {
             let (status, body) = self.send_raw_serialized(secret_key, Ok(None)).await?;
             if !status.is_success() {
-                let url = site_replication_peer_url(self.connection, &site_replication_peer_wire_path(self.path))?;
+                let url = site_replication_peer_url(self.connection, self.path)?;
                 let detail = String::from_utf8_lossy(&body).into_owned();
                 return Err(S3Error::with_message(
                     S3ErrorCode::InternalError,
@@ -1186,19 +1178,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_peer_admin_connection_preserves_legacy_ids_and_refuses_failed_registration_reads() {
+    async fn runtime_peer_admin_connection_rejects_unregistered_ids_and_failed_registration_reads() {
         let mut peer = PeerInfo {
             endpoint: "https://site.example.com:9000".to_string(),
             deployment_id: "legacy-deployment".to_string(),
             ..Default::default()
         };
-        assert_eq!(
-            runtime_peer_admin_connection(&TEST_HOST, &peer)
-                .await
-                .expect("legacy peer origin")
-                .endpoint(),
-            peer.endpoint
-        );
+        let error = runtime_peer_admin_connection(&TEST_HOST, &peer)
+            .await
+            .expect_err("a non-UUID peer cannot identify a management origin");
+        assert_eq!(error.code(), &S3ErrorCode::PreconditionFailed);
 
         peer.deployment_id = Uuid::new_v4().to_string();
         let error = runtime_peer_admin_connection(&TEST_HOST, &peer)
@@ -1222,9 +1211,14 @@ mod tests {
             scope: None,
         };
         let client = reqwest::Client::builder().no_proxy().build().expect("build loopback client");
-        let request = PeerAdminRequest::get(&TEST_HOST, &connection, "/capabilities?local=true", "test-access-key")
-            .with_session_token("test-session-token")
-            .with_client(&client);
+        let request = PeerAdminRequest::get(
+            &TEST_HOST,
+            &connection,
+            "/rustfs/admin/peer/v5/siteReplication/removalCapabilities?local=true",
+            "test-access-key",
+        )
+        .with_session_token("test-session-token")
+        .with_client(&client);
         let peer = async {
             let (socket, _) = listener.accept().await.expect("accept peer probe");
             let mut socket = BufReader::new(socket);

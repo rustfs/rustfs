@@ -17,6 +17,7 @@ use serde::Serialize;
 
 const BODY_LIMIT: usize = 16 * 1024;
 
+pub(in crate::admin::handlers) struct CreateIntegrityJobFromManifestV5Handler;
 pub(in crate::admin::handlers) struct CreateIntegrityJobV5Handler;
 pub(in crate::admin::handlers) struct PauseIntegrityJobV5Handler;
 pub(in crate::admin::handlers) struct ResumeIntegrityJobV5Handler;
@@ -62,7 +63,8 @@ enum Change {
 
 impl Create {
     fn change(self) -> S3Result<Change> {
-        if self.mode != "AUDIT" || self.prefix.len() > 1024 || self.prefix.contains('\0') {
+        if self.mode != "AUDIT" || self.prefix.len() > 1024 || self.prefix.contains('\0') || has_bad_path_component(&self.prefix)
+        {
             return Err(s3_error!(InvalidArgument));
         }
         if let Some(version) = &self.version_id
@@ -75,6 +77,26 @@ impl Create {
             version: self.version_id,
         })
     }
+}
+
+fn validate_manifest_key(key: &str) -> S3Result<()> {
+    if key.is_empty() || key.len() > 1024 || key.ends_with('/') || key.contains('\0') || has_bad_path_component(key) {
+        return Err(s3_error!(InvalidArgument));
+    }
+    Ok(())
+}
+
+fn validate_manifest_admission(request: &service::JobRequest) -> S3Result<()> {
+    if request.items.is_empty() || request.items.len() > service::MAX_ITEMS {
+        return Err(s3_error!(InvalidArgument));
+    }
+    for item in &request.items {
+        validate_manifest_key(&item.key)?;
+        if let Some(target) = item.target_key.as_deref() {
+            validate_manifest_key(target)?;
+        }
+    }
+    Ok(())
 }
 
 fn unavailable() -> S3Error {
@@ -98,6 +120,29 @@ async fn authorize(req: &AdminRequest, bucket: &str) -> S3Result<[u8; 32]> {
     )
     .await?;
     Ok(credential_digest(&credential))
+}
+
+#[async_trait::async_trait]
+impl Operation for CreateIntegrityJobFromManifestV5Handler {
+    async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidBucketName))?;
+        let caller = authorize(&req, bucket).await?;
+        let app = app_context_from_envelope(req.envelope()).ok_or_else(unavailable)?;
+        let store = app.object_store();
+        let deployment = store.id;
+        recovery_identity::check(req.headers(), req.uri().query(), deployment)?;
+        let request: service::JobRequest = read_limited_json_body(&mut req, 128 * 1024).await?;
+        if authorize(&req, bucket).await? != caller {
+            return Err(s3_error!(AccessDenied));
+        }
+        validate_manifest_admission(&request)?;
+        authorize_objects(&req, AdminAction::StartBatchJobAction, bucket, request_object_keys(&request)).await?;
+        recovery_identity::require_active(&req, &app)?;
+        // The manifest names exact versions. Never substitute a prefix-based audit.
+        let job = service::create_job(store, bucket, request).await.map_err(map_error)?;
+        let detail = job_detail(deployment, bucket, job.id, &job)?;
+        owned_json_response(StatusCode::CREATED, &detail).map(|response| recovery_identity::attach(response, deployment))
+    }
 }
 
 #[async_trait::async_trait]
@@ -182,16 +227,33 @@ enum Pending {
 }
 
 impl Change {
-    async fn prepare(&self, store: &Arc<ECStore>, bucket: &str, id: Uuid) -> S3Result<Pending> {
+    async fn prepare(&self, req: &AdminRequest, store: &Arc<ECStore>, bucket: &str, id: Uuid) -> S3Result<Pending> {
         match self {
-            Self::Create { prefix, version } => service::plan_audit(store.clone(), bucket, prefix, version.as_deref(), id)
-                .await
-                .map(Pending::Create)
-                .map_err(map_error),
+            Self::Create { prefix, version } => {
+                if !prefix.is_empty() {
+                    authorize_objects(req, AdminAction::StartBatchJobAction, bucket, [prefix.as_str()]).await?;
+                }
+                let plan = service::plan_audit(store.clone(), bucket, prefix, version.as_deref(), id)
+                    .await
+                    .map_err(map_error)?;
+                authorize_objects(
+                    req,
+                    AdminAction::StartBatchJobAction,
+                    bucket,
+                    request_object_keys(&plan.snapshot().request),
+                )
+                .await?;
+                Ok(Pending::Create(plan))
+            }
             Self::Control { etag, action, .. } => {
                 let job = service::get_job(store.clone(), bucket, id).await.map_err(map_error)?;
+                authorize_objects(req, AdminAction::StartBatchJobAction, bucket, request_object_keys(&job.request)).await?;
                 if job_etag(store.id, &job)? != *etag {
                     return Err(etag_mismatch());
+                }
+                // Reject legacy paths before reserving a request ID for a resume that cannot run.
+                if matches!(action, service::JobControl::Resume) {
+                    validate_manifest_admission(&job.request)?;
                 }
                 Ok(Pending::Control(job, *action))
             }
@@ -213,9 +275,10 @@ impl Change {
         if let Some(retry) = &claim
             && let Some(job) = retry.replay(&store, bucket).await?
         {
+            authorize_objects(req, AdminAction::StartBatchJobAction, bucket, request_object_keys(&job.request)).await?;
             return respond(req, app, bucket, id, &job);
         }
-        let pending = self.prepare(&store, bucket, id).await?;
+        let pending = self.prepare(req, &store, bucket, id).await?;
         if let Some(retry) = &mut claim {
             retry.admit(&store, &pending).await?;
         }

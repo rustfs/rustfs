@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+mod publication;
+pub(super) use publication::IamWrite;
+
 pub(super) async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<Arc<IamSys<ObjectStore>>> {
     let directory = DirectoryRequest::resolve(req).await?;
     directory.require(action, None).await?;

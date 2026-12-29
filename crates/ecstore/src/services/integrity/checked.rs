@@ -24,7 +24,7 @@ impl AuditPlan {
 /// the exact object key, including for a literal S3 null-version selector.
 pub async fn plan_audit(api: Arc<ECStore>, bucket: &str, prefix: &str, version: Option<&str>, id: Uuid) -> Result<AuditPlan> {
     check_bucket(bucket)?;
-    if id.is_nil() || prefix.len() > 1024 || prefix.contains('\0') {
+    if id.is_nil() || prefix.len() > 1024 || prefix.contains('\0') || crate::bucket::utils::has_bad_path_component(prefix) {
         return Err(IntegrityError::Invalid("invalid integrity selection"));
     }
     let (incarnation, observed) = if let Some(version) = version {

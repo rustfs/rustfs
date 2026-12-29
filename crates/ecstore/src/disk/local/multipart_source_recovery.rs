@@ -2639,6 +2639,7 @@ mod tests {
             lineage: publication.lineage.clone(),
             generation: publication.source_generation,
             attempt: forged_data_dir,
+            movement_part_etags_sha256: None,
         };
         let forged_publication = condition.attach(&mut incoming).expect("caller-authored common FI marker");
         let mut rebound: UntrustedAnchorBlob = rmp_serde::from_slice(&original_anchor).expect("untrusted record value");

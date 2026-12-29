@@ -8,6 +8,20 @@ use std::io::Cursor;
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 
+#[tokio::test]
+async fn restart_keeps_the_configuration_and_requires_a_running_publication() {
+    let (_dir, owner) = local().await;
+    let mut guard = owner.admin_write().await;
+    let before = guard.admin_snapshot(false);
+    guard.restart().await.expect("restart running service");
+    let after = guard.admin_snapshot(false);
+    assert_ne!(before.revision, after.revision);
+    assert_eq!(before.config_revision, after.config_revision);
+    guard.stop().await.expect("stop service");
+    assert!(guard.restart().await.is_err());
+    assert!(guard.admin_snapshot(false).service.is_none());
+}
+
 fn no_persistence(_: KmsConfig, _: Uuid) -> Ready<Result<()>> {
     panic!("an invalid or unchanged key must not be persisted");
 }

@@ -14,32 +14,19 @@
 
 //! On-Demand Migration admin API contract (ODM-07, rustfs/backlog#2154).
 //!
-//! Wire types for `PUT`/`GET`/`DELETE /v3/on-demand-migration/{bucket}`,
-//! `GET .../status`, `POST .../backfill?op=start|cancel` and
-//! `GET .../backfill` (ODM-12), mirroring the server's config model
-//! (`crates/on-demand-migration/src/config.rs`) and handler
-//! responses (`rustfs/src/admin/handlers/on_demand_migration.rs`). The SDK
-//! owns its own copies, madmin-go style; the fixtures under
-//! `fixtures/on_demand_migration/` are the contract both sides pin
-//! byte-for-byte, so field order, defaults and `null` handling here must
-//! match the server exactly.
+//! The configuration model follows the storage schema. The HTTP adapter maps
+//! provider settings, write-only credentials, conditional writes and operations
+//! to the management listener's bucket resources.
 
-use crate::client::{AdminClient, AdminClientError, percent_encode_path_segment};
-use http::Method;
+mod v5;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+pub use v5::*;
 
 /// Config schema version this client speaks.
 pub const ON_DEMAND_MIGRATION_CONFIG_VERSION: u32 = 1;
 
-/// Query flag that validates and probes a config without saving it.
-const DRY_RUN_QUERY: &str = "dry-run";
-/// `POST .../backfill?op=` selector.
-const BACKFILL_OP_QUERY: &str = "op";
-
-/// Bucket-level on-demand migration configuration (request body of the
-/// `PUT`, redacted copy in every response).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnDemandMigrationConfig {
     #[serde(default = "default_version")]
@@ -564,92 +551,9 @@ pub struct OnDemandMigrationBackfillSummary {
     pub updated_at: String,
 }
 
-fn config_path(bucket: &str) -> String {
-    format!("/v3/on-demand-migration/{}", percent_encode_path_segment(bucket))
-}
-
-impl AdminClient {
-    /// Configure the on-demand migration source of `bucket`. With `dry_run`
-    /// the server validates and probes the source but saves nothing.
-    pub async fn set_on_demand_migration(
-        &self,
-        bucket: &str,
-        config: &OnDemandMigrationConfig,
-        dry_run: bool,
-    ) -> Result<OnDemandMigrationSetResponse, AdminClientError> {
-        let body = serde_json::to_vec(config).map_err(|err| AdminClientError::Decode {
-            message: err.to_string(),
-        })?;
-        let mut query = Vec::new();
-        if dry_run {
-            query.push((DRY_RUN_QUERY, "true".to_string()));
-        }
-        let url = self.url_for(&config_path(bucket), &query)?;
-        let request = self.sign_and_build(Method::PUT, url, body, Some("application/json")).await?;
-        self.execute(request).await
-    }
-
-    /// Read the (redacted) on-demand migration config of `bucket`. A bucket
-    /// without one answers HTTP 404 `NoSuchConfiguration`.
-    pub async fn get_on_demand_migration(&self, bucket: &str) -> Result<OnDemandMigrationGetResponse, AdminClientError> {
-        self.get_json(&config_path(bucket)).await
-    }
-
-    /// Clear the on-demand migration config of `bucket`; already-pulled
-    /// objects stay. Idempotent: a bucket without a config still answers 204.
-    pub async fn delete_on_demand_migration(&self, bucket: &str) -> Result<(), AdminClientError> {
-        let url = self.url_for(&config_path(bucket), &[])?;
-        let request = self.sign_and_build(Method::DELETE, url, Vec::new(), None).await?;
-        self.execute_no_content(request).await
-    }
-
-    /// Read the on-demand migration status of `bucket`.
-    pub async fn on_demand_migration_status(&self, bucket: &str) -> Result<OnDemandMigrationStatus, AdminClientError> {
-        self.get_json(&format!("{}/status", config_path(bucket))).await
-    }
-
-    /// Start the backfill job of `bucket`. A job that still holds its lease
-    /// answers HTTP 409 `OnDemandMigrationBackfillRunning`.
-    pub async fn start_on_demand_migration_backfill(
-        &self,
-        bucket: &str,
-        request: &OnDemandMigrationBackfillRequest,
-    ) -> Result<OnDemandMigrationBackfillResponse, AdminClientError> {
-        let body = serde_json::to_vec(request).map_err(|err| AdminClientError::Decode {
-            message: err.to_string(),
-        })?;
-        self.post_json(&backfill_path(bucket), &[(BACKFILL_OP_QUERY, "start".to_string())], body)
-            .await
-    }
-
-    /// Cancel the backfill job of `bucket`; idempotent on a finished job. A
-    /// bucket that never had a job answers HTTP 404 `NoSuchBackfillJob`.
-    pub async fn cancel_on_demand_migration_backfill(
-        &self,
-        bucket: &str,
-    ) -> Result<OnDemandMigrationBackfillResponse, AdminClientError> {
-        self.post_json(&backfill_path(bucket), &[(BACKFILL_OP_QUERY, "cancel".to_string())], Vec::new())
-            .await
-    }
-
-    /// Read the backfill checkpoint of `bucket` (404 `NoSuchBackfillJob`
-    /// when none was ever started).
-    pub async fn on_demand_migration_backfill(
-        &self,
-        bucket: &str,
-    ) -> Result<OnDemandMigrationBackfillResponse, AdminClientError> {
-        self.get_json(&backfill_path(bucket)).await
-    }
-}
-
-fn backfill_path(bucket: &str) -> String {
-    format!("{}/backfill", config_path(bucket))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TestServer;
 
     mod before_native_sources {
         include!("../fixtures/on_demand_migration/source_config_e2a.rs");
@@ -801,65 +705,6 @@ mod tests {
         assert_eq!(full, r#"{"prefix":"photos/","skip_existing":"etag_or_size","dry_run":true}"#);
     }
 
-    #[tokio::test]
-    async fn backfill_start_cancel_and_get_use_the_registered_route() {
-        let server = TestServer::spawn(BACKFILL_JOB_FIXTURE, 200).await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
-        let response = client
-            .start_on_demand_migration_backfill(
-                "photos",
-                &OnDemandMigrationBackfillRequest {
-                    prefix: Some("photos/".to_string()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("start decodes");
-        assert_eq!(response.job.state, OnDemandMigrationBackfillState::Running);
-        let request = server.recorded();
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.path, "/rustfs/admin/v3/on-demand-migration/photos/backfill");
-        assert_eq!(request.query, "op=start");
-        assert_eq!(request.header("content-type").as_deref(), Some("application/json"));
-        assert_eq!(request.body, r#"{"prefix":"photos/","dry_run":false}"#);
-
-        let server = TestServer::spawn(BACKFILL_JOB_FIXTURE, 200).await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
-        client
-            .cancel_on_demand_migration_backfill("photos")
-            .await
-            .expect("cancel decodes");
-        let request = server.recorded();
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.query, "op=cancel");
-        assert_eq!(request.body, "", "cancel sends no body");
-
-        let server = TestServer::spawn(BACKFILL_JOB_FIXTURE, 200).await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
-        client.on_demand_migration_backfill("photos").await.expect("get decodes");
-        let request = server.recorded();
-        assert_eq!(request.method, "GET");
-        assert_eq!(request.path, "/rustfs/admin/v3/on-demand-migration/photos/backfill");
-
-        let server = TestServer::spawn(
-            r#"{"code":"OnDemandMigrationBackfillRunning","message":"a backfill job is already running"}"#,
-            409,
-        )
-        .await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
-        match client
-            .start_on_demand_migration_backfill("photos", &OnDemandMigrationBackfillRequest::default())
-            .await
-            .unwrap_err()
-        {
-            AdminClientError::HttpStatus { status, body } => {
-                assert_eq!(status, 409);
-                assert!(body.contains("OnDemandMigrationBackfillRunning"));
-            }
-            other => panic!("expected HttpStatus, got {other:?}"),
-        }
-    }
-
     #[test]
     fn minimal_config_expands_to_the_server_defaults() {
         let config = OnDemandMigrationConfig::new(OnDemandMigrationSource {
@@ -948,96 +793,5 @@ mod tests {
         assert!(rendered.contains("AKIASOURCE"));
         assert!(!rendered.contains("sourceSecretKey123"));
         assert!(!rendered.contains("token-value"));
-    }
-
-    #[tokio::test]
-    async fn set_sends_the_config_as_the_signed_put_body() {
-        let server = TestServer::spawn(SET_RESPONSE_FIXTURE, 200).await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
-        let config: OnDemandMigrationConfig = serde_json::from_str(SET_REQUEST_FIXTURE.trim()).unwrap();
-
-        let response = client
-            .set_on_demand_migration("photos", &config, false)
-            .await
-            .expect("set decodes");
-        assert_eq!(response.config.source.credentials.unwrap().secret_key, "REDACTED");
-
-        let request = server.recorded();
-        assert_eq!(request.method, "PUT");
-        assert_eq!(request.path, "/rustfs/admin/v3/on-demand-migration/photos");
-        assert_eq!(request.query, "", "dry-run must not be sent unless requested");
-        assert_eq!(request.header("content-type").as_deref(), Some("application/json"));
-        assert!(
-            request
-                .header("authorization")
-                .is_some_and(|auth| auth.starts_with("AWS4-HMAC-SHA256"))
-        );
-        assert_eq!(request.body, SET_REQUEST_FIXTURE.trim(), "the body is the canonical config document");
-        let body: serde_json::Value = serde_json::from_str(&request.body).expect("signed admin request JSON");
-        let old_source: before_native_sources::SourceConfig = serde_json::from_value(body["source"].clone())
-            .expect("the strict pre-native server must accept the actual signed PUT source");
-        assert_eq!(old_source.provider, before_native_sources::Provider::Minio);
-    }
-
-    #[tokio::test]
-    async fn dry_run_adds_the_query_flag_and_tolerates_a_null_timestamp() {
-        let dry_run_body = SET_RESPONSE_FIXTURE
-            .trim()
-            .replace(r#""dry_run":false"#, r#""dry_run":true"#)
-            .replace(r#""updated_at":"2026-09-02T10:00:00Z""#, r#""updated_at":null"#);
-        let leaked: &'static str = Box::leak(dry_run_body.into_boxed_str());
-        let server = TestServer::spawn(leaked, 200).await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
-        let config: OnDemandMigrationConfig = serde_json::from_str(SET_REQUEST_FIXTURE.trim()).unwrap();
-
-        let response = client
-            .set_on_demand_migration("my bucket", &config, true)
-            .await
-            .expect("dry run decodes");
-        assert!(response.dry_run);
-        assert_eq!(response.updated_at, None);
-
-        let request = server.recorded();
-        assert_eq!(request.path, "/rustfs/admin/v3/on-demand-migration/my%20bucket");
-        assert_eq!(request.query, "dry-run=true");
-    }
-
-    #[tokio::test]
-    async fn get_and_status_use_the_registered_routes() {
-        let server = TestServer::spawn(GET_RESPONSE_FIXTURE, 200).await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
-        let response = client.get_on_demand_migration("photos").await.expect("get decodes");
-        assert_eq!(response.updated_at, "2026-09-02T10:00:00Z");
-        let request = server.recorded();
-        assert_eq!(request.method, "GET");
-        assert_eq!(request.path, "/rustfs/admin/v3/on-demand-migration/photos");
-
-        let server = TestServer::spawn(STATUS_FIXTURE, 200).await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
-        let status = client.on_demand_migration_status("photos").await.expect("status decodes");
-        assert!(status.configured);
-        let request = server.recorded();
-        assert_eq!(request.method, "GET");
-        assert_eq!(request.path, "/rustfs/admin/v3/on-demand-migration/photos/status");
-    }
-
-    #[tokio::test]
-    async fn delete_accepts_an_empty_204_and_surfaces_other_statuses() {
-        let server = TestServer::spawn("", 204).await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
-        client.delete_on_demand_migration("photos").await.expect("204 is success");
-        let request = server.recorded();
-        assert_eq!(request.method, "DELETE");
-        assert_eq!(request.path, "/rustfs/admin/v3/on-demand-migration/photos");
-
-        let server = TestServer::spawn(r#"{"code":"NoSuchConfiguration","message":"not configured"}"#, 404).await;
-        let client = AdminClient::new(&format!("http://{}", server.addr), "ak", "sk").unwrap();
-        match client.get_on_demand_migration("photos").await.unwrap_err() {
-            AdminClientError::HttpStatus { status, body } => {
-                assert_eq!(status, 404);
-                assert!(body.contains("NoSuchConfiguration"));
-            }
-            other => panic!("expected HttpStatus, got {other:?}"),
-        }
     }
 }

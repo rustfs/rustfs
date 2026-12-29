@@ -24,8 +24,56 @@ fn audit_scope_has_no_implicit_migration_and_versions_need_an_exact_key() {
         json!({"mode":"AUDIT","prefix":"file","versionId":version.to_ascii_uppercase()}),
         json!({"mode":"AUDIT","prefix":"é".repeat(513)}),
         json!({"mode":"AUDIT","prefix":"bad\0key"}),
+        json!({"mode":"AUDIT","prefix":"public/../private"}),
+        json!({"mode":"AUDIT","prefix":"../private"}),
+        json!({"mode":"AUDIT","prefix":"public/./ok"}),
     ] {
         assert!(serde_json::from_value::<Create>(value).unwrap().change().is_err());
+    }
+}
+
+#[test]
+fn manifest_admission_rejects_oversized_and_traversal_keys() {
+    let valid_item = |key: &str, target_key: Option<&str>| {
+        json!({
+            "key": key,
+            "version_id": null,
+            "expected_sha256": null,
+            "target_key": target_key,
+        })
+    };
+    let parse = |mode: &str, items: Vec<Value>| -> service::JobRequest {
+        serde_json::from_value(json!({
+            "mode": mode,
+            "items": items,
+            "bytes_per_second": 65536,
+            "max_object_bytes": 1024,
+        }))
+        .unwrap()
+    };
+
+    assert!(validate_manifest_admission(&parse("audit", vec![valid_item("public/ok.bin", None)])).is_ok());
+    assert!(validate_manifest_admission(&parse("audit", vec![])).is_err());
+
+    let max_items = (0..service::MAX_ITEMS)
+        .map(|i| valid_item(&format!("public/k-{i}"), None))
+        .collect();
+    assert!(validate_manifest_admission(&parse("audit", max_items)).is_ok());
+
+    let over_max = (0..=service::MAX_ITEMS)
+        .map(|i| valid_item(&format!("public/k-{i}"), None))
+        .collect();
+    assert!(validate_manifest_admission(&parse("audit", over_max)).is_err());
+
+    for bad in ["", "trailing/", "null\0byte", "public/../private/secret", "public/./ok", ".."] {
+        assert!(
+            validate_manifest_admission(&parse("audit", vec![valid_item(bad, None)])).is_err(),
+            "{bad:?}"
+        );
+        assert!(
+            validate_manifest_admission(&parse("migrate", vec![valid_item("public/ok.bin", Some(bad))])).is_err(),
+            "target={bad:?}"
+        );
     }
 }
 
@@ -84,7 +132,10 @@ proptest! {
     fn version_selectors_and_json_reject_malformed_input(key in ".{0,30}", selector in ".{0,40}", raw in prop::collection::vec(any::<u8>(),0..512)) {
         let parsed = Create { mode:"AUDIT".into(),prefix:key.clone(),version_id:Some(selector.clone()) }.change();
         let canonical = selector == "null" || Uuid::parse_str(&selector).is_ok_and(|id| !id.is_nil() && id.to_string() == selector);
-        prop_assert_eq!(parsed.is_ok(), !key.is_empty() && !key.ends_with('/') && !key.contains('\0') && canonical);
+        prop_assert_eq!(
+            parsed.is_ok(),
+            !key.is_empty() && !key.ends_with('/') && !key.contains('\0') && !has_bad_path_component(&key) && canonical
+        );
         if let Ok(body) = serde_json::from_slice::<Create>(&raw) {
             prop_assert!(body.change().is_err() || serde_json::from_slice::<Value>(&raw).unwrap()["mode"] == "AUDIT");
         }

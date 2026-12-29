@@ -10,8 +10,15 @@
       "enabled": true,
       "protocol": "openid-connect",
       "publicClient": false,
-      "standardFlowEnabled": false,
-      "directAccessGrantsEnabled": true
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "redirectUris": [
+        "http://127.0.0.1:*/rustfs/admin/v3/oidc/callback/default"
+      ],
+      "attributes": {
+        "backchannel.logout.session.required": "true",
+        "backchannel.logout.revoke.offline.tokens": "false"
+      }
     },
     {
       "clientId": "wrong-audience",
