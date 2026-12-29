@@ -302,6 +302,7 @@ struct CacheReadStore {
     backup: Option<Vec<u8>>,
     legacy: Option<Vec<u8>>,
     puts: AtomicUsize,
+    read_options: Mutex<Vec<(bool, bool)>>,
     #[cfg(feature = "diagnostic-read-version-caller")]
     entry_sources: Mutex<Vec<Option<crate::storage_api::ecstore_diagnostic::ReadVersionEntrySource>>>,
 }
@@ -319,6 +320,7 @@ impl CacheReadStore {
             backup,
             legacy: None,
             puts: AtomicUsize::new(0),
+            read_options: Mutex::new(Vec::new()),
             #[cfg(feature = "diagnostic-read-version-caller")]
             entry_sources: Mutex::new(Vec::new()),
         }
@@ -362,8 +364,9 @@ impl ObjectIO for CacheReadStore {
         object: &str,
         _range: Option<Self::RangeSpec>,
         _h: Self::HeaderMap,
-        _opts: &Self::ObjectOptions,
+        opts: &Self::ObjectOptions,
     ) -> StorageResult<Self::GetObjectReader> {
+        self.read_options.lock().await.push((opts.no_lock, opts.suppress_read_repair));
         #[cfg(feature = "diagnostic-read-version-caller")]
         self.entry_sources
             .lock()
@@ -597,6 +600,22 @@ fn cache_revisions_map_to_compare_and_swap_preconditions() {
     assert!(missing.if_match_value().is_none());
     assert_eq!(existing.if_match_value(), Some("etag-1"));
     assert!(existing.if_none_match_value().is_none());
+}
+
+#[tokio::test]
+async fn cache_config_reads_suppress_read_repair() {
+    let path = path_join_buf(&[BUCKET_META_PREFIX, DATA_USAGE_CACHE_NAME]);
+    let store = Arc::new(CacheReadStore::new(CacheReadBody::Bytes(b"cache payload".to_vec()), None));
+    let (body, _) = read_config_with_revision(store.clone(), &path)
+        .await
+        .expect("revision and body read");
+    assert_eq!(body.as_deref(), Some(&b"cache payload"[..]));
+    let _ = read_config_revision(store.clone(), &path).await.expect("revision-only read");
+    assert_eq!(
+        *store.read_options.lock().await,
+        vec![(true, true), (true, true)],
+        "scanner cache reads must stay unlocked and suppress read repair"
+    );
 }
 
 #[cfg(feature = "diagnostic-read-version-caller")]
