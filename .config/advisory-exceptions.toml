@@ -3,7 +3,8 @@
 # Validated by `scripts/security/check_advisories.py` in both `ci.yml`
 # (`security-advisories`, required via `Test and Lint`) and daily `audit.yml`.
 #
-# Rules (rustfs/backlog#2668):
+# Review remaining dependencies on 2027-01-15 in rustfs/rustfs#11045.
+# Rules:
 # - Every `[advisories].ignore` entry in `deny.toml` must match an entry here
 #   bidirectionally; comment-only or untracked ignores fail closed.
 # - Timestamps use strict UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
@@ -19,9 +20,9 @@ advisory_id = "RUSTSEC-2026-0543"
 crate = "chrono"
 affected_versions = "=0.4.45"
 owner = "rustfs-maintainers"
-tracking_issue = "https://github.com/rustfs/backlog/issues/2668"
-reason = "chrono is marked unmaintained with no patched release; retained temporarily at compatibility boundaries and transitive datafusion/arrow/openidconnect dependencies during the jiff 1.0 migration reviewed in PR #9492."
-mitigation = "Informational unmaintained advisory with no CVE or memory-safety vulnerability; core server timestamp paths already migrated to jiff 1.0 in PR #9492 while remaining compatibility boundaries and upstream crates transition off chrono."
+tracking_issue = "https://github.com/rustfs/rustfs/issues/11045"
+reason = "RustFS compatibility APIs and transitive consumers including chrono-tz, Arrow, DataFusion and Lance still require chrono 0.4.45."
+mitigation = "Recheck direct Jiff migrations and upstream releases on 2027-01-15. Remove chrono or obtain a separate maintainer decision before 2027-02-01. The other two renewals do not extend this deadline."
 approved_at = "2026-11-18T12:17:44Z"
 expires_at = "2027-02-01T23:59:59Z"
 approval_reference = "https://github.com/rustfs/rustfs/pull/9492"
@@ -31,9 +32,9 @@ advisory_id = "RUSTSEC-2026-0555"
 crate = "chrono-tz"
 affected_versions = "=0.10.4"
 owner = "rustfs-maintainers"
-tracking_issue = "https://github.com/rustfs/backlog/issues/2668"
-reason = "chrono-tz is marked unmaintained with no patched release; pulled transitively by arrow-array 59.3.3 and datafusion-functions 55.3.0 during the jiff migration reviewed in PR #9492."
-mitigation = "Informational unmaintained advisory with no known security vulnerability; confined to transitive DataFusion/Arrow SQL timezone handling until upstream removes chrono-tz."
+tracking_issue = "https://github.com/rustfs/rustfs/issues/11045"
+reason = "arrow-array 59.3.3 and datafusion-functions 55.3.0 still require chrono-tz 0.10.4 for timezone handling. It also requires chrono."
+mitigation = "Review the locked Arrow and DataFusion dependency paths on 2027-01-15. Check SQL timezone behavior before upgrading and retire this exception when the dependency is removed."
 approved_at = "2026-11-18T12:17:44Z"
 expires_at = "2027-08-01T23:59:59Z"
 approval_reference = "https://github.com/rustfs/rustfs/pull/9492"
@@ -43,9 +44,9 @@ advisory_id = "RUSTSEC-2026-0542"
 crate = "humantime"
 affected_versions = "=2.4.0"
 owner = "rustfs-maintainers"
-tracking_issue = "https://github.com/rustfs/backlog/issues/2668"
-reason = "humantime is marked unmaintained through chrono with no patched release; used by rustfs-madmin and transitively by object_store 0.13.2 / datafusion 55.3.0 as temporarily reviewed in PR #9492."
-mitigation = "Informational unmaintained advisory with no known security vulnerability; limited to duration formatting and tracked for removal alongside the remaining chrono/jiff migration."
+tracking_issue = "https://github.com/rustfs/rustfs/issues/11045"
+reason = "lance 15.0.0, lance-table-runtime 15.0.0, object_store 0.13.2 and object_store 0.14.2 directly depend on humantime 2.4.0."
+mitigation = "Recheck both object_store versions and the Lance release graph on 2027-01-15. Verify duration handling and retire the exception when the last dependency is removed."
 approved_at = "2026-11-18T12:17:44Z"
 expires_at = "2027-08-01T23:59:59Z"
 approval_reference = "https://github.com/rustfs/rustfs/pull/9492"
