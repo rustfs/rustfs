@@ -5136,8 +5136,10 @@ pub(in crate::set_disk) fn replication_lww_applicable(opts: &ObjectOptions) -> b
 ///   (`parse_object_lock_retention` / `parse_object_lock_legal_hold` insert
 ///   `now()` via `eval_metadata`), which would make the replica's clock the
 ///   LWW authority and wedge later convergence;
-/// - no stored timestamp (pre-P1-6 data) or no inbound timestamp: the current
-///   overwrite behavior is preserved.
+/// - no inbound timestamp: the sender knows of no change of the category, so
+///   one made here to the same version is kept;
+/// - no stored timestamp (pre-P1-6 data): the current overwrite behavior is
+///   preserved.
 ///
 /// Returns whether `inbound` was modified. Callers must hold the object write
 /// lock so the stored values compared here are the ones being replaced.
@@ -5167,13 +5169,20 @@ pub(in crate::set_disk) fn merge_replication_metadata_lww(
         ),
     ];
 
+    // A null version is replaced by a new object, whose metadata is all its own.
+    let same_version =
+        existing.is_some_and(|existing| existing.version_id.is_some_and(|id| !id.is_nil()) || existing.mod_time == opts.mod_time);
     let mut changed = false;
     for (inbound_timestamp, timestamp_suffix, value_keys) in categories {
-        let Some(inbound_timestamp) = inbound_timestamp else { continue };
+        let removes_tags = opts.replication_tag_removal_unstamped && timestamp_suffix == SUFFIX_TAGGING_TIMESTAMP;
+        if inbound_timestamp.is_none() && (!same_version || removes_tags) {
+            continue;
+        }
         let is_category_value_key = |key: &str| value_keys.iter().any(|value_key| key.eq_ignore_ascii_case(value_key));
         if let Some(existing) = existing
             && let Some(stored_value) = get_str_ref(&existing.user_defined, timestamp_suffix)
-            && OffsetDateTime::parse(stored_value, &Rfc3339).is_ok_and(|stored| stored > inbound_timestamp)
+            && OffsetDateTime::parse(stored_value, &Rfc3339)
+                .is_ok_and(|stored| inbound_timestamp.is_none_or(|inbound_timestamp| stored > inbound_timestamp))
         {
             inbound.retain(|key, _| !is_category_value_key(key));
             remove_str(inbound, timestamp_suffix);
@@ -5192,12 +5201,15 @@ pub(in crate::set_disk) fn merge_replication_metadata_lww(
             // write to produce both keys.
             rustfs_utils::http::insert_str(inbound, timestamp_suffix, stored_value.to_owned());
             changed = true;
-        } else if let Ok(source_authored) = inbound_timestamp.format(&Rfc3339)
+        } else if let Some(Ok(source_authored)) = inbound_timestamp.map(|timestamp| timestamp.format(&Rfc3339))
             && get_str_ref(inbound, timestamp_suffix) != Some(source_authored.as_str())
         {
             rustfs_utils::http::insert_str(inbound, timestamp_suffix, source_authored);
             changed = true;
         }
+    }
+    if same_version && let Some(existing) = existing {
+        changed |= keep_owed_replication(inbound, &existing.user_defined);
     }
     changed
 }
@@ -5206,6 +5218,40 @@ fn rotate_tag_revision(metadata: &mut HashMap<String, String>) {
     let suffix = crate::object_api::TAG_REVISION_SUFFIX;
     rustfs_utils::http::remove_str(metadata, suffix);
     insert_str(metadata, suffix, Uuid::new_v4().to_string());
+}
+
+/// A change made here may still have to reach other sites when a peer writes the same version. The peer does not know
+/// of it, so the write must not erase what this site owes. An attempt that is under way does not count for the new
+/// payload. A version that records an owed target is read with that status and not as a replica, so the scanner
+/// delivers it again.
+fn keep_owed_replication(inbound: &mut HashMap<String, String>, existing: &HashMap<String, String>) -> bool {
+    use rustfs_utils::http::{
+        SUFFIX_REPLICATION_GENERATION, SUFFIX_REPLICATION_STATUS, SUFFIX_REPLICATION_TIMESTAMP, get_str, insert_str,
+    };
+
+    let is_owed = |statuses: &str| {
+        crate::bucket::replication::replication_statuses_map(statuses)
+            .values()
+            .any(|status| {
+                use crate::bucket::replication::ReplicationStatusType::{Failed, Pending};
+                matches!(status, Pending | Failed)
+            })
+    };
+    if get_str(inbound, SUFFIX_REPLICATION_STATUS).is_some()
+        || !get_str(existing, SUFFIX_REPLICATION_STATUS).is_some_and(|statuses| is_owed(&statuses))
+    {
+        return false;
+    }
+    for suffix in [
+        SUFFIX_REPLICATION_STATUS,
+        SUFFIX_REPLICATION_TIMESTAMP,
+        SUFFIX_REPLICATION_GENERATION,
+    ] {
+        if let Some(value) = get_str(existing, suffix) {
+            insert_str(inbound, suffix, value);
+        }
+    }
+    true
 }
 
 /// Applies only the LWW-judged replication metadata categories (tags, Object
@@ -7296,7 +7342,7 @@ impl SetDisks {
                         // category (tags / retention / legal hold) modified
                         // more recently on this site is kept instead of being
                         // overwritten by the inbound replication metadata.
-                        if replication_lww_applicable(opts) {
+                        if opts.replication_request {
                             let (earlier_slots, response_and_later) = parts_metadatas.split_at_mut(response_metadata_slot);
                             let response_metadata = &mut response_and_later[0].metadata;
                             if merge_replication_metadata_lww(response_metadata, Some(existing), opts) {
@@ -13377,7 +13423,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                             return Err(StorageError::PrefixAccessDenied(dst_bucket.to_string(), dst_object.to_string()));
                         }
                         replication_update = Some(ReplicationCopyUpdate::Locked(dst_version_id));
-                    } else if replication_metadata_update && replication_lww_applicable(dst_opts) {
+                    } else if replication_metadata_update {
                         replication_update = Some(ReplicationCopyUpdate::Unlocked(Box::new(existing)));
                     }
                 }
@@ -19166,6 +19212,78 @@ mod replication_lww_tests {
             .get_object_info(bucket, object, &versioned_opts(version_id, HashMap::new()))
             .await
             .expect("version should be readable")
+    }
+
+    /// Two sites change different things of one version at the same time. The write that carries the
+    /// legal hold says nothing about tags, and must not remove the tag set here.
+    #[tokio::test]
+    async fn a_replica_without_a_tag_time_keeps_local_tags() {
+        let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
+        let (bucket, object) = ("lww-tagging-unknown", "object");
+        make_bucket(&disk_stores, bucket).await;
+        let version_id = Uuid::new_v4().to_string();
+        seed_local_tagged_version(&set_disks, bucket, object, &version_id).await;
+        for legal_hold_timestamp in [Some(parse_ts(T_NEW)), None] {
+            let inbound = ObjectOptions {
+                replication_request: true,
+                replication_legalhold_timestamp: legal_hold_timestamp,
+                ..versioned_opts(&version_id, HashMap::from([("x-amz-meta-from".to_string(), "peer".to_string())]))
+            };
+            put_version(&set_disks, bucket, object, &version_id, &inbound).await;
+            let info = version_info(&set_disks, bucket, object, &version_id).await;
+            assert_eq!(info.user_tags.as_str(), "site=local");
+            assert_eq!(get_str(&info.user_defined, SUFFIX_TAGGING_TIMESTAMP).as_deref(), Some(T_LOCAL));
+        }
+
+        // MinIO sends no time when it removes the last tag.
+        let removed = ObjectOptions {
+            replication_request: true,
+            replication_tag_removal_unstamped: true,
+            ..versioned_opts(&version_id, HashMap::new())
+        };
+        put_version(&set_disks, bucket, object, &version_id, &removed).await;
+        assert!(
+            version_info(&set_disks, bucket, object, &version_id)
+                .await
+                .user_tags
+                .is_empty()
+        );
+    }
+
+    /// The tag set here has not reached the other site when that site sends its legal hold.
+    #[test]
+    fn a_replica_does_not_erase_what_is_still_to_be_sent() {
+        use rustfs_utils::http::{SUFFIX_REPLICATION_GENERATION, SUFFIX_REPLICATION_STATUS, insert_str};
+        let version = |statuses: &str| {
+            let mut metadata = HashMap::new();
+            insert_str(&mut metadata, SUFFIX_REPLICATION_STATUS, statuses.to_string());
+            insert_str(&mut metadata, SUFFIX_REPLICATION_GENERATION, "generation".to_string());
+            ObjectInfo {
+                version_id: Some(Uuid::from_u128(1)),
+                user_defined: Arc::new(metadata),
+                ..Default::default()
+            }
+        };
+        let opts = ObjectOptions {
+            replication_request: true,
+            ..Default::default()
+        };
+        let after = |existing: &ObjectInfo, mut inbound: HashMap<String, String>| {
+            merge_replication_metadata_lww(&mut inbound, Some(existing), &opts);
+            let value = |suffix| get_str(&inbound, suffix);
+            (value(SUFFIX_REPLICATION_STATUS), value(SUFFIX_REPLICATION_GENERATION))
+        };
+
+        let owed = "arn:a=COMPLETED;arn:b=PENDING;";
+        assert_eq!(
+            after(&version(owed), HashMap::new()),
+            (Some(owed.to_string()), Some("generation".to_string()))
+        );
+        assert_eq!(after(&version("arn:a=COMPLETED;"), HashMap::new()), (None, None));
+        // A site that forwards replicas has recorded what it owes for this write.
+        let mut forwarded = HashMap::new();
+        insert_str(&mut forwarded, SUFFIX_REPLICATION_STATUS, "arn:c=PENDING;".to_string());
+        assert_eq!(after(&version(owed), forwarded), (Some("arn:c=PENDING;".to_string()), None));
     }
 
     #[tokio::test]

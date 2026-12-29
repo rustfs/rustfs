@@ -7285,9 +7285,8 @@ impl SetDisks {
             && !opts.restore_copyback
             && !crate::bucket::utils::is_meta_bucketname(bucket)
             && snapshot_state.is_some_and(|state| !matches!(state, ObjectLockConfigState::ConfirmedAbsent));
-        let replication_lww_applicable = crate::set_disk::ops::object::replication_lww_applicable(opts);
         let target_version_id = fi.version_id.or_else(|| need_worm_lookup.then(Uuid::nil));
-        if (need_worm_lookup || replication_lww_applicable)
+        if (need_worm_lookup || opts.replication_request)
             && let Some(version_id) = target_version_id
         {
             let local;
@@ -7436,7 +7435,7 @@ impl SetDisks {
                             ));
                         }
                     }
-                    if replication_lww_applicable {
+                    if opts.replication_request {
                         crate::set_disk::ops::object::merge_replication_metadata_lww(&mut fi.metadata, Some(existing), opts);
                     }
                 }

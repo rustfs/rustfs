@@ -19101,6 +19101,65 @@ mod tests {
         assert!(!roi.existing_obj_resync.targets.contains_key(current_role));
     }
 
+    /// A peer writes a version whose local change has not reached every
+    /// target. The version is stored with the marker of a replica, but it is
+    /// read with the status it still owes, so a heal delivers it. A replica
+    /// that owes nothing is not forwarded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_replica_is_healed_as_long_as_this_site_owes_the_version() {
+        use super::super::replication_queue_boundary::{ReplicationHealQueueAction, replication_heal_queue_action};
+        use super::super::replication_storage_boundary::{ObjectIO as _, ObjectOperations as _, PutObjReader};
+
+        let bucket = format!("heal-owing-replica-{}", Uuid::new_v4());
+        let target = "arn:rustfs:replication::owed:dst";
+        let (_dirs, store) = install_owed_targets(&bucket, &[target]).await;
+        for (recorded, merged, queued) in [
+            (Some("PENDING"), ReplicationStatusType::Pending, true),
+            (Some("FAILED"), ReplicationStatusType::Failed, true),
+            (Some("COMPLETED"), ReplicationStatusType::Replica, false),
+            (None, ReplicationStatusType::Replica, false),
+        ] {
+            let object = recorded.unwrap_or("plain");
+            let version = ObjectOptions {
+                versioned: true,
+                version_id: Some(Uuid::new_v4().to_string()),
+                mod_time: Some(OffsetDateTime::now_utc()),
+                ..Default::default()
+            };
+            let mut local = version.clone();
+            if let Some(recorded) = recorded {
+                insert_str(&mut local.user_defined, SUFFIX_REPLICATION_STATUS, format!("{target}={recorded};"));
+            }
+            let mut replica = ObjectOptions {
+                replication_request: true,
+                ..version.clone()
+            };
+            replica.user_defined.insert(
+                metadata_keys::REPLICATION_STATUS.to_owned(),
+                ReplicationStatusType::Replica.as_str().to_owned(),
+            );
+            for opts in [&local, &replica] {
+                store
+                    .put_object(&bucket, object, &mut PutObjReader::from_vec(b"body".to_vec()), opts)
+                    .await
+                    .expect("write the version");
+            }
+            let source = store
+                .get_object_info(&bucket, object, &version)
+                .await
+                .expect("read the merged version");
+            assert_eq!(source.replication_status, merged, "{object}");
+
+            let mut roi = get_heal_replicate_object_info(&source, &ReplicationConfig::new(None, None))
+                .await
+                .expect("heal classification");
+            let action = replication_heal_queue_action(&mut roi);
+            assert_eq!(matches!(action, ReplicationHealQueueAction::QueueObject), queued, "{object}: {action:?}");
+            assert_eq!(roi.admitted_target_arns().contains(&target.to_owned()), queued, "{object}");
+        }
+    }
+
     #[derive(Clone, Copy)]
     enum HealDeleteKind {
         Marker,
