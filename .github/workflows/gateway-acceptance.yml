@@ -67,7 +67,7 @@ jobs:
       ceph-rev: ${{ steps.pin.outputs.ceph-rev }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
 
@@ -85,7 +85,7 @@ jobs:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
 
@@ -102,7 +102,7 @@ jobs:
         run: python3 scripts/e2e_binary.py build --bins --features e2e-test-hooks
 
       - name: Upload candidate binary
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: gateway-acceptance-candidate-binary
           overwrite: true
@@ -121,7 +121,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout rustfs/gateway at the pinned rev
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           repository: rustfs/gateway
           ref: ${{ needs.plan.outputs.gateway-rev }}
@@ -135,7 +135,7 @@ jobs:
             --bin rustfs-gateway-conformance --bin compat-sut --bin corpus
 
       - name: Upload tools
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: gateway-acceptance-tools
           overwrite: true
@@ -166,12 +166,12 @@ jobs:
       SECRET_KEY: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
 
       - name: Checkout rustfs/gateway at the pinned rev
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           repository: rustfs/gateway
           ref: ${{ needs.plan.outputs.gateway-rev }}
@@ -179,13 +179,13 @@ jobs:
           persist-credentials: false
 
       - name: Download candidate binary
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: gateway-acceptance-candidate-binary
           path: target/debug
 
       - name: Download gateway tools
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: gateway-acceptance-tools
           path: tools
@@ -241,24 +241,24 @@ jobs:
           tail -n 20 lane/conformance.log
 
       - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
 
       # Toolchains for the matrix's SDK driver programs, as the gateway's own
       # client-matrix.yml sets them up; the client versions come from
       # gateway/compat/versions.toml.
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - uses: actions/setup-go@41dfa10bad2bb2ae585af6ee5bb4d7d973ad74ed # v5.1.0
         with:
           go-version: "1.26"
           cache: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "22"
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: "8.0.x"
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: "21"
@@ -280,7 +280,7 @@ jobs:
         working-directory: gateway
         run: |
           set -uo pipefail
-          python3 -m pip install --disable-pip-version-check "pyyaml==6.0.5"
+          python3 -m pip install --disable-pip-version-check "pyyaml==6.0.2"
           install_client() {
             local client="$1" log="$2"
             if bash ci/compat/install_clients.sh --clients "$client" > "$log" 2>&1; then
@@ -379,7 +379,7 @@ jobs:
 
       - name: Upload lane results
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: gateway-acceptance-lane
           overwrite: true
@@ -404,7 +404,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
 
@@ -418,7 +418,7 @@ jobs:
 
       # Keep external source and tools outside the verified server's source inventory.
       - name: Checkout gateway's independent secret scanner
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           repository: rustfs/gateway
           ref: ${{ needs.plan.outputs.gateway-rev }}
@@ -426,7 +426,7 @@ jobs:
           persist-credentials: false
 
       - name: Checkout pinned Ceph tests
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           repository: ceph/s3-tests
           ref: ${{ needs.plan.outputs.ceph-rev }}
@@ -434,7 +434,7 @@ jobs:
           persist-credentials: false
 
       - name: Download matching corpus tools
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: gateway-acceptance-tools
           path: target/wire/tools
@@ -463,7 +463,7 @@ jobs:
       # Only publish after the enclosing binary verifier also succeeds. A size shortfall still has valid counts.
       - name: Upload validated counts
         if: ${{ !cancelled() && steps.capture.outcome == 'success' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: gateway-capture-summary
           path: ${{ runner.temp }}/gateway-capture-summary.json
@@ -507,7 +507,7 @@ jobs:
 
       - name: Upload validated difference counts and case IDs
         if: ${{ !cancelled() && steps.wire_compare.outcome == 'success' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: gateway-wire-differences
           path: ${{ runner.temp }}/gateway-wire-differences.json

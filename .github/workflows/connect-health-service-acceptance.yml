@@ -42,14 +42,14 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout exact RustFS source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           path: rustfs-source
           persist-credentials: false
           ref: ${{ inputs.source_sha }}
 
       - name: Checkout exact Connect harness
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           repository: rustfs/connect
           path: connect-harness
@@ -61,14 +61,14 @@ jobs:
         uses: ./.github/actions/setup-docker-compose
 
       - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
 
       - name: Set up Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 26.15.1
+          node-version: 25.8.1
           cache: npm
           cache-dependency-path: connect-harness/web/package-lock.json
 
@@ -80,7 +80,7 @@ jobs:
             exit 0
           fi
 
-          gh_version="2.108.0"
+          gh_version="2.101.0"
           case "$(uname -m)" in
             x86_64) gh_arch="amd64" ;;
             aarch64|arm64) gh_arch="arm64" ;;
@@ -236,7 +236,7 @@ jobs:
           node connect-harness/tests/connectivity/health-service-evidence.mjs health-service-evidence.json --bound
 
       - name: Upload only verified sanitized evidence
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: connect-health-service-evidence-${{ github.run_id }}
           path: health-service-evidence.json

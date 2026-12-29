@@ -19,7 +19,7 @@ jobs:
       matrix:
         target: [linux-x86_64-musl, linux-aarch64-musl, linux-x86_64-gnu, linux-aarch64-gnu]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           ref: ${{ fromJson(inputs.candidate_manifest).source_sha }}
           persist-credentials: false
@@ -35,7 +35,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ruby ruby-dev build-essential rpm fakeroot cpio
-          sudo gem install fpm --version 1.18.0 --no-document
+          sudo gem install fpm --version 1.17.0 --no-document
       - name: Package accepted executable and verify contents
         if: steps.reuse.outputs.reused != 'true'
         env:
@@ -43,7 +43,7 @@ jobs:
           CANDIDATE_MANIFEST: ${{ inputs.candidate_manifest }}
           TARGET: ${{ matrix.target }}
         run: python3 scripts/release/deliver.py package --target "$TARGET" --output delivery
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: steps.reuse.outputs.reused != 'true'
         with:
           name: packages-${{ matrix.target }}

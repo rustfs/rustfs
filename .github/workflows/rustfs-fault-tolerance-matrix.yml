@@ -94,14 +94,14 @@ jobs:
           } >> "${GITHUB_ENV}"
 
       - name: Checkout environment guard
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
           path: rustfs-tools
 
       - name: Checkout auto-testing scripts
         timeout-minutes: 5
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           repository: rustfs/auto-testing
           ref: ${{ inputs.auto_testing_ref }}
@@ -218,7 +218,7 @@ jobs:
       - name: Upload test logs & evidence
         timeout-minutes: 2
         if: ${{ always() && steps.evidence.outcome == 'success' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: rustfs-fault-tolerance-matrix-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -245,7 +245,7 @@ jobs:
 
       - name: Retain environment ownership and cleanup receipt
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: functional-environment-matrix-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/environment-matrix.json

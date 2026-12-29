@@ -57,7 +57,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      KANI_VERSION: "0.69.0"
+      KANI_VERSION: "0.68.0"
     steps:
       - name: Reclaim hosted runner disk space
         run: |
@@ -65,7 +65,7 @@ jobs:
           df -h
 
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
 
@@ -218,7 +218,7 @@ jobs:
 
       - name: Upload Kani verification logs
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: kani-verification-logs-${{ github.run_number }}-${{ github.run_attempt }}
           path: artifacts/kani
@@ -242,7 +242,7 @@ jobs:
           df -h
 
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
 
@@ -260,7 +260,7 @@ jobs:
         run: rustup component add llvm-tools-preview --toolchain nightly
 
       - name: Install pinned cargo-llvm-cov
-        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        uses: taiki-e/install-action@7623a79cdfecb99d681017af368ca353d9f49bb5 # v2
         with:
           tool: cargo-llvm-cov@0.9.4
 
@@ -416,7 +416,7 @@ jobs:
 
       - name: Upload MC/DC coverage artifacts
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: mcdc-coverage-${{ github.run_number }}-${{ github.run_attempt }}
           path: |

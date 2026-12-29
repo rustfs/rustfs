@@ -85,7 +85,7 @@ jobs:
       - name: Create token for rustfs/cla
         if: github.event_name != 'merge_group'
         id: registry-token
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
         with:
           app-id: ${{ vars.CLA_BOT_APP_ID }}
           private-key: ${{ secrets.CLA_BOT_APP_PRIVATE_KEY }}
