@@ -27954,14 +27954,127 @@ fn memory_target_reclaims_small_synced_files_and_preserves_reads() {
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial]
+async fn memory_target_reclaims_unaligned_subpage_reads_across_backends() {
+    let dir = tempfile::tempdir().expect("disk");
+    let path = dir.path().join("bucket/part.1");
+    std::fs::create_dir(dir.path().join("bucket")).expect("bucket");
+    let page = usize::try_from(mmap_page_size().expect("page size")).expect("page fits usize");
+    let data: Vec<_> = (0..page).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &data).expect("shard");
+    os::sync_file(&path).expect("clean the page");
+    assert_eq!(resident_pages(&path), 1);
+    let backend = StdBackend::new(dir.path().to_owned());
+    let (offset, length) = (32, 64);
+    let expected = &data[offset..offset + length];
+    MemoryPressure::High.publish();
+    let positioned = backend
+        .pread_bytes("bucket", "part.1", offset, length, None)
+        .await
+        .expect("pread");
+    let after_positioned = resident_pages(&path);
+    let batch = batch_shard_pread(vec![(path.clone(), offset, length)]).await;
+    let after_batch = resident_pages(&path);
+    let mut stream = backend
+        .open_read_stream("bucket", "part.1", offset, length)
+        .await
+        .expect("stream");
+    let mut streamed = [0; 64];
+    stream.read_exact(&mut streamed).await.expect("stream read");
+    drop(stream);
+    let after_stream = resident_pages(&path);
+    let (resources, _gates) = crate::disk::io_admission::test_resource_units(1);
+    let mut background = backend
+        .open_resource_reader(path.clone(), Some((offset, length)), resources)
+        .await
+        .expect("background");
+    let mut resource_bytes = [0; 64];
+    background.read_exact(&mut resource_bytes).await.expect("background read");
+    drop(background);
+    MemoryPressure::Normal.publish();
+    assert_eq!(positioned.as_ref(), expected);
+    assert_eq!(batch[0].as_ref().expect("batch read").as_ref(), expected);
+    assert_eq!(streamed, expected);
+    assert_eq!(resource_bytes, expected);
+    assert_eq!([after_positioned, after_batch, after_stream, resident_pages(&path)], [0; 4]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial]
+fn memory_target_skips_new_prefetch_and_reclaims_an_unread_window() {
+    let file = tempfile::NamedTempFile::new().expect("shard");
+    let len = 128 * 1024;
+    std::fs::write(file.path(), vec![9; len]).expect("seed pages");
+    file.as_file().sync_data().expect("clean pages");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("read-ahead runtime");
+    let open = || FileCacheReclaimReader::new(File::from_std(file.reopen().expect("read fd")), 0, len, false, len);
+    let (normal, high) = runtime.block_on(async {
+        let normal = open();
+        MemoryPressure::High.publish();
+        (normal, open())
+    });
+    drop(runtime); // Drain queued advice before observing the early drop.
+    let high_end = high.advised_until;
+    let normal_end = normal.advised_until;
+    let before = resident_pages(file.path());
+    drop(normal);
+    let after = resident_pages(file.path());
+    drop(high);
+    MemoryPressure::Normal.publish();
+    assert_eq!(normal_end, len as u64);
+    assert!(before > 0);
+    assert_eq!((high_end, after), (0, 0), "no new prefetch and no retained prefix after cancellation");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial]
+fn memory_target_queued_prefetch_cannot_rewarm_a_cancelled_stream() {
+    use std::sync::mpsc;
+
+    let file = tempfile::NamedTempFile::new().expect("shard");
+    let len = 128 * 1024;
+    std::fs::write(file.path(), vec![7; len]).expect("seed pages");
+    file.as_file().sync_data().expect("clean pages");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .expect("single worker runtime");
+    let (entered, ready) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let worker = runtime.spawn_blocking(move || {
+        entered.send(()).expect("signal worker occupied");
+        blocked.recv_timeout(Duration::from_secs(10)).expect("release worker");
+    });
+    ready.recv_timeout(Duration::from_secs(10)).expect("worker running");
+    let reader = runtime
+        .block_on(async { FileCacheReclaimReader::new(File::from_std(file.reopen().expect("stream fd")), 0, len, false, len) });
+    assert_eq!(reader.advised_until, len as u64);
+    MemoryPressure::High.publish();
+    drop(reader);
+    MemoryPressure::Normal.publish();
+    assert_eq!(resident_pages(file.path()), 0, "drop reclaimed the pending window");
+    release.send(()).expect("resume prefetch queue");
+    runtime.block_on(worker).expect("worker completed");
+    drop(runtime);
+    assert_eq!(resident_pages(file.path()), 0, "late WILLNEED repopulated the cancelled stream");
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[serial_test::serial]
 fn memory_target_advises_the_read_page_not_just_the_inline_envelope() {
+    let page = usize::try_from(mmap_page_size().expect("page size")).expect("page fits usize");
+    let inline_len = 32768.max(2 * page);
     let mut info = FileInfo::new("inline", 1, 1);
-    info.size = 32768;
+    info.size = i64::try_from(inline_len).expect("inline length fits i64");
     info.data_dir = Some(Uuid::new_v4());
     info.mod_time = Some(OffsetDateTime::now_utc());
-    info.data = Some(Bytes::from(vec![7; 32768]));
+    info.data = Some(Bytes::from(vec![7; inline_len]));
     info.set_inline_data();
     let mut meta = FileMeta::default();
     meta.add_version(info).expect("inline version");
@@ -27970,20 +28083,30 @@ fn memory_target_advises_the_read_page_not_just_the_inline_envelope() {
     assert!(expected.len() < LISTING_META_INITIAL_READ_BYTES);
     let file = tempfile::NamedTempFile::new().expect("metadata file");
     std::fs::write(file.path(), full).expect("write metadata");
+    file.as_file().sync_data().expect("clean inline pages");
+    let evict = || {
+        rustix::fs::fadvise(file.as_file(), 0, None, rustix::fs::Advice::DontNeed).expect("evict metadata");
+        assert_eq!(resident_pages(file.path()), 0, "start with cold inline metadata");
+    };
+    evict();
     let recorder = crate::test_metrics::CapturingRecorder::default();
     let previous = rustfs_io_metrics::metrics_enabled();
     rustfs_io_metrics::set_metrics_enabled(true);
     MemoryPressure::High.publish();
-    let (read, listing) = metrics::with_local_recorder(&recorder, || {
-        (read_metadata_only_std(file.reopen()), read_listing_metadata_bytes_std(file.reopen()))
+    let (read, after_read, listing) = metrics::with_local_recorder(&recorder, || {
+        let read = read_metadata_only_std(file.reopen());
+        let after_read = resident_pages(file.path());
+        evict();
+        (read, after_read, read_listing_metadata_bytes_std(file.reopen()))
     });
     MemoryPressure::Normal.publish();
     rustfs_io_metrics::set_metrics_enabled(previous);
     assert_eq!(read.expect("metadata").0, expected);
     assert_eq!(listing.ok().expect("listing").0, expected);
+    assert_eq!((after_read, resident_pages(file.path())), (0, 0), "inline tail must stay cold");
     assert_eq!(
         recorder.counter_value("rustfs_page_cache_reclaim_bytes_total", &[("kind", "read")]),
-        2 * LISTING_META_INITIAL_READ_BYTES as u64
+        2 * LISTING_META_INITIAL_READ_BYTES.next_multiple_of(page) as u64
     );
 }
 
@@ -28045,11 +28168,13 @@ fn memory_target_rejected_advice_is_counted_without_a_read_error() {
     metrics::with_local_recorder(&recorder, || {
         reclaim_read_range(&file, 0, 0);
         reclaim_read_range(&file, 1, 8192);
+        reclaim_read_range(&file, u64::MAX, 1);
+        reclaim_read_range(&file, u64::MAX - 1, 1);
     });
     rustfs_io_metrics::set_metrics_enabled(previous);
     assert_eq!(
         recorder.counter_value("rustfs_page_cache_reclaim_requests_total", &[("kind", "read"), ("result", "err")]),
-        1
+        3
     );
 }
 

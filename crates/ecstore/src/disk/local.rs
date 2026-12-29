@@ -868,6 +868,8 @@ fn read_metadata_only_from_reader<R: std::io::Read>(
 
 fn read_metadata_only_std(opened: std::io::Result<std::fs::File>) -> Result<(Vec<u8>, Option<OffsetDateTime>)> {
     let mut f = opened.map_err(to_file_error)?;
+    #[cfg(target_os = "linux")]
+    suppress_read_ahead_under_pressure(&f);
     let res = read_metadata_only_from_reader(&mut f, |file| {
         let meta = file.metadata().map_err(to_file_error)?;
         if meta.is_dir() {
@@ -886,7 +888,7 @@ fn read_metadata_only_std(opened: std::io::Result<std::fs::File>) -> Result<(Vec
         && let Ok(len) = usize::try_from(end)
     {
         // A short envelope can be returned from the first page of an inline file.
-        advise_cache_drop(&f, 0, len, "read");
+        reclaim_read_range(&f, 0, len);
     }
     Ok((bytes, None))
 }
@@ -900,6 +902,8 @@ fn read_listing_metadata_bytes_std(
     opened: std::io::Result<std::fs::File>,
 ) -> core::result::Result<(Vec<u8>, Option<OffsetDateTime>), ReadAllError> {
     let mut file = opened.map_err(ReadAllError::Open)?;
+    #[cfg(target_os = "linux")]
+    suppress_read_ahead_under_pressure(&file);
     let mut initial_buf = [0u8; LISTING_META_INITIAL_READ_BYTES];
     let mut n = 0;
     let mut reached_eof = false;
@@ -5844,7 +5848,6 @@ struct FileCacheReclaimReader {
     reclaim_offset: u64,
     reclaim_len: usize,
     reclaim_on_drop: bool,
-    reclaimed: bool,
     /// Current read position, advanced by every successful poll.
     pos: u64,
     /// End of the ranged read (`reclaim_offset + reclaim_len`).
@@ -5853,6 +5856,9 @@ struct FileCacheReclaimReader {
     advised_until: u64,
     /// Read-ahead window in bytes; `0` disables.
     read_ahead: u64,
+    /// Created only when a read-ahead job is queued. Jobs outlive the reader.
+    #[cfg(target_os = "linux")]
+    reclaim_pending: Option<Arc<AtomicBool>>,
 }
 
 /// Largest single read a ranged stream hands the blocking pool; one RDMA chunk.
@@ -6367,6 +6373,8 @@ impl FileCacheReclaimReader {
 
     fn new(mut inner: File, reclaim_offset: u64, reclaim_len: usize, reclaim_on_drop: bool, read_ahead: usize) -> Self {
         inner.set_max_buf_size(SHARD_FILE_MAX_BUF_SIZE);
+        #[cfg(target_os = "linux")]
+        suppress_read_ahead_under_pressure(&inner);
         #[cfg(target_os = "macos")]
         if reclaim_on_drop {
             let _ = set_fd_nocache(&inner);
@@ -6377,11 +6385,12 @@ impl FileCacheReclaimReader {
             reclaim_offset,
             reclaim_len,
             reclaim_on_drop,
-            reclaimed: false,
             pos: reclaim_offset,
             end: reclaim_offset.saturating_add(reclaim_len as u64),
             advised_until: reclaim_offset,
             read_ahead: read_ahead as u64,
+            #[cfg(target_os = "linux")]
+            reclaim_pending: None,
         };
         reader.advise_read_ahead();
         reader
@@ -6401,6 +6410,9 @@ impl FileCacheReclaimReader {
         let Some((start, stop)) = next_read_ahead_range(self.pos, self.advised_until, self.end, self.read_ahead) else {
             return;
         };
+        if MemoryPressure::current() == MemoryPressure::High {
+            return;
+        }
         let Some(len) = NonZeroU64::new(stop - start) else {
             return;
         };
@@ -6409,38 +6421,24 @@ impl FileCacheReclaimReader {
             return;
         };
         self.advised_until = stop;
+        let reclaim = Arc::clone(self.reclaim_pending.get_or_insert_with(Arc::default));
         tokio::task::spawn_blocking(move || {
-            // Best effort: a refused range only costs the read-ahead.
+            // A queued job can outlive both the reader and the pressure spike.
+            if reclaim.load(Ordering::Acquire) || MemoryPressure::current() == MemoryPressure::High {
+                return;
+            }
             let _ = fadvise(&fd, start, Some(len), Advice::WillNeed);
+            // Drop may have issued DONTNEED while WILLNEED was in flight.
+            if reclaim.load(Ordering::Acquire)
+                && let Ok(bytes) = usize::try_from(len.get())
+            {
+                reclaim_read_range(&fd, start, bytes);
+            }
         });
     }
 
     #[cfg(not(target_os = "linux"))]
     fn advise_read_ahead(&mut self) {}
-
-    #[cfg(target_os = "linux")]
-    fn reclaim_file_cache(&mut self) -> std::io::Result<()> {
-        if self.reclaimed {
-            return Ok(());
-        }
-        let length = if self.reclaim_on_drop {
-            self.reclaim_len
-        } else {
-            match MemoryPressure::current() {
-                MemoryPressure::Normal => return Ok(()),
-                MemoryPressure::Cold if self.reclaim_len != 0 => return Ok(()),
-                _ => usize::try_from(self.pos.saturating_sub(self.reclaim_offset)).unwrap_or(self.reclaim_len),
-            }
-        };
-        reclaim_stream_file_cache(&self.inner, self.reclaim_offset, length, "read")?;
-        self.reclaimed = true;
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn reclaim_file_cache(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -6469,12 +6467,28 @@ fn set_std_fd_nocache(file: &std::fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for FileCacheReclaimReader {
     fn drop(&mut self) {
-        if let Err(err) = self.reclaim_file_cache() {
-            record_file_cache_reclaim_error("read");
-            debug!(error = ?err, reclaim_offset = self.reclaim_offset, reclaim_len = self.reclaim_len, "failed to reclaim file cache after read");
+        let length = if self.reclaim_on_drop {
+            self.reclaim_len
+        } else {
+            match MemoryPressure::current() {
+                MemoryPressure::Normal => return,
+                MemoryPressure::Cold if self.reclaim_len != 0 => return,
+                _ => {}
+            }
+            // A cancelled read can leave an entire prefetched window behind.
+            let end = self.pos.max(self.advised_until);
+            let Ok(length) = usize::try_from(end.saturating_sub(self.reclaim_offset)) else {
+                return record_file_cache_reclaim_error("read");
+            };
+            length
+        };
+        if let Some(reclaim) = &self.reclaim_pending {
+            reclaim.store(true, Ordering::Release);
         }
+        reclaim_read_range(&self.inner, self.reclaim_offset, length);
     }
 }
 
@@ -6517,11 +6531,11 @@ impl Drop for ResourceReadInner {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         if let Some(length) = self.reclaim_len {
-            advise_cache_drop(&self.file, self.offset, length, "read");
+            reclaim_read_range(&self.file, self.offset, length);
         } else if MemoryPressure::current() != MemoryPressure::Normal {
             // One hint for the contiguous bytes consumed. Individual bitrot
             // headers and small reads often span less than one cache page.
-            advise_cache_drop(&self.file, self.offset, self.read_bytes, "read");
+            reclaim_read_range(&self.file, self.offset, self.read_bytes);
         }
     }
 }
@@ -6537,6 +6551,8 @@ struct ResourceFileReader {
 
 impl ResourceFileReader {
     fn new(file: std::fs::File, resources: ResourceIoUnit, range: Option<(usize, usize)>) -> Self {
+        #[cfg(target_os = "linux")]
+        suppress_read_ahead_under_pressure(&file);
         let reclaim_len = range
             .map(|(_, len)| len)
             .filter(|len| should_reclaim_file_cache_after_read(*len));
@@ -6836,10 +6852,42 @@ fn advise_cache_drop(file: &impl std::os::fd::AsFd, offset: u64, length: usize, 
     }
 }
 
+// Only use this on private descriptors. RANDOM persists for the open file
+// description and would affect unrelated readers on a cached descriptor.
+#[cfg(target_os = "linux")]
+fn suppress_read_ahead_under_pressure(file: &impl std::os::fd::AsFd) {
+    if MemoryPressure::current() == MemoryPressure::High {
+        let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::Random);
+    }
+}
+
+/// Linux ignores partial pages for DONTNEED. Cover both edges of a bitrot
+/// window, including reads shorter than one page, without touching adjacent pages.
+#[cfg(target_os = "linux")]
+fn reclaim_read_range(file: &impl std::os::fd::AsFd, offset: u64, length: usize) {
+    if length == 0 {
+        return;
+    }
+    let Ok(page) = mmap_page_size() else {
+        return record_file_cache_reclaim_error("read");
+    };
+    let start = offset - offset % page;
+    let Some(end) = offset
+        .checked_add(length as u64)
+        .and_then(|end| end.checked_next_multiple_of(page))
+    else {
+        return record_file_cache_reclaim_error("read");
+    };
+    let Ok(len) = usize::try_from(end - start) else {
+        return record_file_cache_reclaim_error("read");
+    };
+    advise_cache_drop(file, start, len, "read");
+}
+
 fn reclaim_metadata_read(file: &std::fs::File, length: usize) {
     #[cfg(target_os = "linux")]
     if MemoryPressure::current() == MemoryPressure::High {
-        advise_cache_drop(file, 0, length, "read");
+        reclaim_read_range(file, 0, length);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (file, length);
@@ -7978,8 +8026,6 @@ impl StdBackend {
                 let mut mmap_map_fault_delta = MmapPageFaultDelta::default();
                 let mut mmap_copy_fault_delta = MmapPageFaultDelta::default();
                 let mut direct_read_copy_fault_delta = MmapPageFaultDelta::default();
-                let mut _reclaim_offset = offset_u64;
-                let mut _reclaim_len = length;
 
                 #[cfg(target_os = "linux")]
                 let mut direct_io_bytes: Option<Bytes> = None;
@@ -8035,8 +8081,6 @@ impl StdBackend {
                             let map_len = logical_offset
                                 .checked_add(length)
                                 .ok_or_else(|| DiskError::other("mmap length overflow"))?;
-                            _reclaim_offset = aligned_offset;
-                            _reclaim_len = map_len;
 
                             // SAFETY: The file is opened as read-only, and we're mapping a region
                             // that we've already verified exists and is within file bounds. The
@@ -8116,7 +8160,7 @@ impl StdBackend {
 
                 #[cfg(target_os = "linux")]
                 if should_reclaim_after_read || (!used_direct_io && MemoryPressure::current() == MemoryPressure::High) {
-                    advise_cache_drop(file, _reclaim_offset, _reclaim_len, "read");
+                    reclaim_read_range(file, offset_u64, length);
                 }
 
                 let blocking_task_duration = blocking_task_start.map_or(StdDuration::ZERO, |started_at| started_at.elapsed());
@@ -8689,38 +8733,6 @@ fn rlimit_allows_fd_cache(soft: Option<u64>) -> bool {
 #[cfg(target_os = "linux")]
 fn nofile_limit_label(limit: Option<u64>) -> String {
     limit.map_or_else(|| "unlimited".to_owned(), |value| value.to_string())
-}
-
-/// Drop `offset..offset+length` from the page cache after an io_uring read,
-/// mirroring what `StdBackend::pread_bytes` does for the same range
-/// (backlog#1145).
-///
-/// The reclaim is a deliberate policy — large object reads are usually cold, and
-/// keeping them resident evicts everything else — gated by
-/// `RUSTFS_OBJECT_FILE_CACHE_RECLAIM_READ_ENABLE` (opt-in) above
-/// `RUSTFS_OBJECT_FILE_CACHE_RECLAIM_THRESHOLD` (4 MiB). It is not an artifact of
-/// how StdBackend happens to read, so enabling io_uring must not silently turn it
-/// off. A rejected cache hint cannot invalidate a successful read.
-#[cfg(target_os = "linux")]
-fn reclaim_read_range(file: &std::fs::File, offset: u64, length: usize) {
-    if length == 0 {
-        return;
-    }
-    // Page-align the reclaim window down to the containing page, matching
-    // StdBackend's mmap reclaim `[aligned_offset, offset + length)`
-    // (rustfs/backlog#1173). fadvise(DONTNEED) only drops fully-covered pages, so
-    // reclaiming the raw unaligned range would leave the head partial page
-    // resident that the mmap path drops — divergent residency for the same read
-    // (bitrot shards' 32-byte block headers keep offsets off page boundaries, so
-    // this is the common case, not a corner case).
-    let Ok(page) = mmap_page_size() else {
-        return record_file_cache_reclaim_error("read");
-    };
-    let head = offset % page;
-    let Some(len) = usize::try_from(head).ok().and_then(|n| length.checked_add(n)) else {
-        return record_file_cache_reclaim_error("read");
-    };
-    advise_cache_drop(file, offset - head, len, "read");
 }
 
 /// A cached descriptor is keyed by the open flags too: the O_DIRECT and buffered
@@ -19575,18 +19587,19 @@ async fn batch_shard_pread_blocking(requests: Vec<PermittedShardPreadRequest>) -
                         metrics.as_deref(),
                         LocalBatchReadStage::Read,
                         || {
-                            // Preload just this window and disable automatic readahead
-                            // on this descriptor. Leave the rest of the shard resident:
-                            // a subsequent range read may need pages warmed by another request.
+                            // Disable speculative reads and only preload this window
+                            // when the cgroup has room for it.
                             #[cfg(target_os = "linux")]
-                            if let (Ok(start), Ok(len)) = (u64::try_from(offset), u64::try_from(length)) {
+                            {
                                 let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::Random);
-                                let _ = rustix::fs::fadvise(
-                                    &file,
-                                    start,
-                                    std::num::NonZeroU64::new(len),
-                                    rustix::fs::Advice::WillNeed,
-                                );
+                                if MemoryPressure::current() != MemoryPressure::High {
+                                    let _ = rustix::fs::fadvise(
+                                        &file,
+                                        offset as u64,
+                                        std::num::NonZeroU64::new(length as u64),
+                                        rustix::fs::Advice::WillNeed,
+                                    );
+                                }
                             }
                             // `with_capacity` reserves exactly `length` bytes, so each
                             // positioned read fills only the remaining requested span
@@ -19605,7 +19618,7 @@ async fn batch_shard_pread_blocking(requests: Vec<PermittedShardPreadRequest>) -
                             }
                             #[cfg(target_os = "linux")]
                             if MemoryPressure::current() == MemoryPressure::High {
-                                advise_cache_drop(&file, end - length as u64, length, "read");
+                                reclaim_read_range(&file, offset as u64, length);
                             }
                             Ok::<_, DiskError>(())
                         }
