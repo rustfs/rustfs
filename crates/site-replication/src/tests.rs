@@ -142,6 +142,10 @@ impl ConfigObjectWriteTx for StubConfigWriteTx {
 
 #[async_trait]
 impl SiteReplicationHost for StubSiteReplicationHost {
+    async fn record_own_iam_change(&self, _item: &SRIAMItem) -> S3Result<()> {
+        Ok(())
+    }
+
     fn current_region(&self) -> Option<String> {
         None
     }
@@ -897,6 +901,7 @@ fn test_iam_item_deletion_entity_shapes() {
                 is_remove: true,
             },
             api_version: None,
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -966,6 +971,7 @@ fn test_iam_item_deletion_mark_entities_shapes() {
                 is_remove: true,
             },
             api_version: None,
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -4238,6 +4244,138 @@ fn test_site_replication_state_does_not_serialize_service_account_secret() {
 
     assert!(json.get("service_account_secret_key").is_none());
     assert!(json.get("service_account_access_key").is_some());
+}
+
+/// A bulk import restores a member without a change of its own, and a peer still knows of the removal.
+#[test]
+fn a_listed_member_counts_as_added_after_its_removal() {
+    let removed = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time");
+    let mut state = SiteReplicationState::default();
+    record_iam_deletion_marks_at(&mut state, &[iam_group_member_deletion_mark_entity("ops", "alice")], removed, removed);
+    let mut item = SRGroupInfo {
+        update_req: GroupAddRemove {
+            group: "ops".to_string(),
+            members: vec!["alice".to_string(), "bob".to_string()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    describe_group_times(&state, &mut item);
+    let added = item.member_added_at.expect("times");
+    assert!(i128::from(added["alice"]) > removed.unix_timestamp_nanos());
+    assert!(!added.contains_key("bob"), "nothing is known about bob");
+}
+
+/// A peer creates a group that it does not have with the status of the first change that arrives.
+#[test]
+fn a_change_of_members_tells_when_the_status_of_the_group_was_set() {
+    let (disabled_at, changed_at) = (OffsetDateTime::UNIX_EPOCH, OffsetDateTime::now_utc());
+    let mut marks = SiteReplicationState::default();
+    record_iam_deletion_marks_at(&mut marks, &[iam_group_status_mark_entity("ops")], disabled_at, disabled_at);
+    let dated = |members: &[&str], is_remove: bool, members_only: bool| {
+        let mut item = SRIAMItem {
+            r#type: "group-info".to_string(),
+            updated_at: Some(changed_at),
+            group_info: Some(SRGroupInfo {
+                update_req: GroupAddRemove {
+                    group: "ops".to_string(),
+                    members: members.iter().map(|member| member.to_string()).collect(),
+                    status: GroupStatus::Disabled,
+                    is_remove,
+                },
+                member_added_at: members_only.then(Default::default),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        stamp_group_change(&mut item);
+        date_group_status(&marks, &mut item);
+        item.group_info.expect("group").status_changed_at
+    };
+    let nanos = |at: OffsetDateTime| i64::try_from(at.unix_timestamp_nanos()).ok();
+    assert_eq!(dated(&["alice"], false, true), nanos(disabled_at));
+    assert_eq!(dated(&[], false, false), nanos(changed_at), "this one sets the status");
+    assert_eq!(dated(&["alice"], true, false), None);
+}
+
+/// What disappears between two snapshots was deleted at the time on record, not when that was noticed.
+#[test]
+fn deletions_found_during_a_replay_carry_their_own_time() {
+    let (deleted_at, noticed_at) = (OffsetDateTime::UNIX_EPOCH, OffsetDateTime::now_utc());
+    let group = |name: &str| SRIAMItem {
+        r#type: "group-info".to_string(),
+        group_info: Some(SRGroupInfo {
+            update_req: GroupAddRemove {
+                group: name.to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mapping = |name: &str, is_group: bool| SRIAMItem {
+        r#type: "policy-mapping".to_string(),
+        policy_mapping: Some(SRPolicyMapping {
+            user_or_group: name.to_string(),
+            is_group,
+            policy: "readonly".to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let account = |parent: &str| SRIAMItem {
+        r#type: "service-account".to_string(),
+        svc_acc_change: Some(SRSvcAccChange {
+            create: Some(rustfs_madmin::SRSvcAccCreate {
+                parent: parent.to_string(),
+                access_key: format!("{parent}-account"),
+                secret_key: String::new(),
+                groups: Vec::new(),
+                claims: HashMap::new(),
+                session_policy: Default::default(),
+                status: "on".to_string(),
+                name: String::new(),
+                description: String::new(),
+                expiration: None,
+                api_version: None,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // The mapping and the account of a user, and the mapping of a group, go without a mark of their own.
+    let items = |name: &str| vec![group(name), mapping(name, true), mapping(name, false), account(name)];
+    let previous = RetrySnapshot::Iam([items("marked"), items("unmarked")].concat());
+    let mut replay = RetrySnapshot::replay_after_change(&previous, &RetrySnapshot::Iam(Vec::new()), noticed_at);
+    let mut marks = SiteReplicationState::default();
+    let marked = [
+        iam_group_deletion_mark_entity("marked"),
+        iam_user_deletion_mark_entity("marked"),
+    ];
+    record_iam_deletion_marks_at(&mut marks, &marked, deleted_at, deleted_at);
+    replay.date_iam_deletions(&previous, &marks);
+    let RetrySnapshot::Iam(items) = replay else {
+        panic!("an IAM snapshot");
+    };
+    assert_eq!(
+        items.iter().map(|item| item.updated_at).collect::<Vec<_>>(),
+        [[Some(deleted_at); 4], [Some(noticed_at); 4]].concat()
+    );
+}
+
+/// The members of one item were added at different times.
+#[test]
+fn the_marks_of_one_item_keep_their_own_times() {
+    let now = OffsetDateTime::now_utc();
+    let ago = |days| now - time::Duration::days(days);
+    let mut state = SiteReplicationState::default();
+    record_iam_deletion_marks_at(&mut state, &["old".to_string()], ago(40), ago(40));
+    let marks = |alice, bob| vec![("alice".to_string(), ago(alice)), ("bob".to_string(), ago(bob))];
+    assert!(record_iam_marks(&mut state, marks(3, 2)));
+    assert!(!record_iam_marks(&mut state, marks(4, 2)), "nothing is newer");
+    assert!(record_iam_marks(&mut state, marks(4, 1)));
+    let expected = BTreeMap::from([("alice".to_string(), ago(3)), ("bob".to_string(), ago(1))]);
+    assert_eq!(state.iam_deletion_marks, expected);
 }
 
 #[test]

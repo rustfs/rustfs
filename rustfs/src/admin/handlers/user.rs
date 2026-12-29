@@ -1182,21 +1182,47 @@ impl Operation for ImportIam {
                         return Err(s3_error!(InvalidArgument, "group not found or has space be"));
                     }
 
-                    if let Err(e) = iam_store.add_users_to_group(&group_name, group_info.members.clone()).await {
-                        failed.groups.push(IAMErrEntity {
-                            name: group_name.clone(),
-                            error: e.to_string(),
-                        });
-                    } else {
-                        if should_restore_group_as_disabled(&group_info.status) {
-                            iam_store.set_group_status(&group_name, false).await.map_err(|e| {
-                                S3Error::with_message(
-                                    S3ErrorCode::InternalError,
-                                    format!("set group status failed, name: {group_name}, err: {e}"),
-                                )
-                            })?;
+                    let mut imported_at = match iam_store.add_users_to_group(&group_name, group_info.members.clone()).await {
+                        Ok(imported_at) => imported_at,
+                        Err(e) => {
+                            failed.groups.push(IAMErrEntity {
+                                name: group_name.clone(),
+                                error: e.to_string(),
+                            });
+                            continue;
                         }
-                        added.groups.push(group_name.clone());
+                    };
+                    let disabled = should_restore_group_as_disabled(&group_info.status);
+                    if disabled {
+                        imported_at = iam_store.set_group_status(&group_name, false).await.map_err(|e| {
+                            S3Error::with_message(
+                                S3ErrorCode::InternalError,
+                                format!("set group status failed, name: {group_name}, err: {e}"),
+                            )
+                        })?;
+                    }
+                    added.groups.push(group_name.clone());
+                    // Now, and not at the end: a peer may delete the group while the import goes on.
+                    let group = rustfs_madmin::GroupAddRemove {
+                        status: if disabled {
+                            rustfs_madmin::GroupStatus::Disabled
+                        } else {
+                            rustfs_madmin::GroupStatus::Enabled
+                        },
+                        group: group_name,
+                        members: group_info.members,
+                        is_remove: false,
+                    };
+                    if let Err(err) = crate::site_replication::record_imported_group(group, imported_at).await {
+                        warn!(
+                            component = LOG_COMPONENT_ADMIN,
+                            subsystem = LOG_SUBSYSTEM_USER,
+                            event = EVENT_ADMIN_USER_STATE,
+                            action = "import_iam",
+                            result = "group_marks_not_recorded",
+                            error = ?err,
+                            "admin user state"
+                        );
                     }
                 }
             }

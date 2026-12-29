@@ -230,6 +230,9 @@ pub trait SiteReplicationHost: Send + Sync {
     async fn get_site_replicator_service_account_secret(&self, access_key: &str) -> S3Result<String>;
     async fn load_raw_iam_credentials(&self) -> S3Result<RawIamCredentials>;
     async fn load_iam_info_snapshot(&self) -> S3Result<Option<SiteReplicationIamInfoSnapshot>>;
+    /// Puts the marks of a change made on this site on record. An older change from a peer that was under way at that moment
+    /// may have undone it; then it is made once more.
+    async fn record_own_iam_change(&self, item: &rustfs_madmin::SRIAMItem) -> S3Result<()>;
 
     // --- Buckets, Bucket Metadata & Targets ---
     /// Lists non-vector-storage user buckets.

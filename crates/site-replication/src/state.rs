@@ -97,11 +97,26 @@ pub struct SiteReplicationState {
     /// exactly the window the marks exist to close.
     #[serde(default, with = "rfc3339_map", skip_serializing_if = "BTreeMap::is_empty")]
     pub iam_deletion_marks: BTreeMap<String, OffsetDateTime>,
+    /// The policy that a peer attached to a user who is not here: the user was made, or made again, on another site, and
+    /// that arrives later. It is attached then. A stored mapping without its user would keep the name in use. Kept as
+    /// long as a mark.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub early_user_policies: BTreeMap<String, EarlyUserPolicy>,
     /// Tracks whether `parse_site_replication_state` normalized legacy V3
     /// retry-queue paths in memory so `migrate_collapsed_retry_queue_paths`
     /// still persists the upgraded queue to storage.
     #[serde(skip)]
     pub retry_queue_normalized: bool,
+    /// Since when this site keeps all marks. A missing mark says nothing about what happened before.
+    #[serde(default, with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
+    pub iam_marks_since: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EarlyUserPolicy {
+    pub policy: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub attached_at: OffsetDateTime,
 }
 
 /// How long an IAM deletion mark outlives the deletion it records.
@@ -121,31 +136,33 @@ pub struct SiteReplicationState {
 /// entity, which is the very hole the marks close.
 pub const SITE_REPLICATION_IAM_DELETION_MARK_RETENTION: time::Duration = time::Duration::days(30);
 
-/// Record that deletions of `entities` with source timestamp `deleted_at`
-/// were committed here. Newest wins per entity: an older deletion never
-/// lowers a mark. Marks older than the retention are pruned in the same
-/// pass. Returns whether the state changed.
-pub fn record_iam_deletion_marks(state: &mut SiteReplicationState, entities: &[String], deleted_at: OffsetDateTime) -> bool {
-    record_iam_deletion_marks_at(state, entities, deleted_at, OffsetDateTime::now_utc())
+/// Record the source timestamp of each entity in `marks`. Newest wins per
+/// entity: an older deletion never lowers a mark. Marks older than the
+/// retention are pruned in the same pass, over the whole map: record all marks
+/// of one item together. Returns whether the state changed.
+pub fn record_iam_marks(state: &mut SiteReplicationState, marks: Vec<(String, OffsetDateTime)>) -> bool {
+    record_iam_marks_at(state, marks, OffsetDateTime::now_utc())
 }
 
-/// [`record_iam_deletion_marks`] pruning against an explicit `now`.
+/// [`record_iam_marks`] for deletions of `entities` with the same source
+/// timestamp, pruning against an explicit `now`.
 pub fn record_iam_deletion_marks_at(
     state: &mut SiteReplicationState,
     entities: &[String],
     deleted_at: OffsetDateTime,
     now: OffsetDateTime,
 ) -> bool {
+    let marks = entities.iter().map(|entity| (entity.clone(), deleted_at)).collect();
+    record_iam_marks_at(state, marks, now)
+}
+
+fn record_iam_marks_at(state: &mut SiteReplicationState, marks: Vec<(String, OffsetDateTime)>, now: OffsetDateTime) -> bool {
     let mut changed = false;
-    for entity in entities {
-        if state
-            .iam_deletion_marks
-            .get(entity)
-            .is_some_and(|existing| *existing >= deleted_at)
-        {
+    for (entity, at) in marks {
+        if state.iam_deletion_marks.get(&entity).is_some_and(|existing| *existing >= at) {
             continue;
         }
-        state.iam_deletion_marks.insert(entity.clone(), deleted_at);
+        state.iam_deletion_marks.insert(entity, at);
         changed = true;
     }
     let expired_before = now - SITE_REPLICATION_IAM_DELETION_MARK_RETENTION;
@@ -598,6 +615,13 @@ fn persist_state_with_origins(
                 None => load_registered_origins(tx.read_no_lock(ENDPOINTS_PATH)).await?,
             };
             origins.validate(&state.peers)?;
+        }
+        if state.enabled() {
+            state.iam_marks_since.get_or_insert_with(OffsetDateTime::now_utc);
+        } else {
+            // Outside a group this site does not hear of a detachment or deletion, so no policy may wait for its user.
+            state.iam_marks_since = None;
+            state.early_user_policies.clear();
         }
         if state.peers.len() <= 1
             && state.pending_rotation.is_none()

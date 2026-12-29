@@ -317,14 +317,24 @@ family, then verify users, service accounts, groups, policies, and mappings on
 both sides. Repair is the operator's explicit accountability transfer and
 clears the saved deletion bodies only after the IAM repair succeeds.
 
+A group item changes some members of a group. When it arrives after a newer
+change of the same group, each of its members is judged by the last change of
+that member, so a delayed removal still takes effect. The status is judged the
+same way. This works for changes made after the site joined the group and
+within the 30 days for which marks are kept; an older item is ignored. If a member
+was removed, and added again on a site while that site was outside the group,
+add the member once more after the site has joined again.
+
 Sites order the changes of one setting or identity by the time at which each was made. Keep the clocks synchronized. If the clock of one site is ahead, a change that another site makes to the same record within that difference can be ignored by the peers. That matters most for a revocation: a user, policy, group member or service account that was created or changed on the site with the fast clock and is removed elsewhere shortly afterwards can stay on the other sites, and `retryStats` does not show it.
 
-A group's status converges in one direction. An explicit disable is applied
-everywhere, including through a snapshot, but a membership change never
-carries an enable - it would otherwise re-enable a group frozen on the
-receiving site. If a group ended up disabled on one site only, re-enable it
-there explicitly with `mc admin group enable`; a snapshot or repair will not
-do it.
+A policy that a peer attaches to a user whom this site does not have waits for up to 30 days and is attached when the user arrives. Until then the site shows neither the user nor the policy.
+
+A group's status follows the last explicit enable or disable, also through a
+snapshot. A membership change never carries an enable - it would otherwise
+re-enable a group frozen on the receiving site. A site that does not know when
+the status was set, for example because it was set before an upgrade, only
+passes on a disable. If a group ended up disabled on one site only, re-enable
+it there explicitly with `mc admin group enable`.
 
 The managed `site-replicator-0` service account carries an embedded policy
 that the server owns. It names `s3:ForceDeleteObject` explicitly because a

@@ -15,6 +15,7 @@ use super::{IamObjectInfo, NamespaceLocking, ObjectOperations, get_lock_acquire_
 use crate::cache::CacheState;
 use crate::mfa::store::{EnrollmentRevision, admin_enrollment_with_revision, read_enrollment_with_opts, record_path};
 use crate::store::CachedOwnerReferences;
+use crate::sys::SITE_REPLICATOR_SERVICE_ACCOUNT;
 use rustfs_policy::policy::default::DEFAULT_POLICIES;
 use std::collections::{BTreeSet, HashSet};
 use tokio::sync::mpsc;
@@ -215,7 +216,8 @@ impl ObjectStore {
             return Err(Error::UserInUse);
         }
         for kind in [UserType::Svc, UserType::Sts] {
-            self.visit_child_revisions(name, kind, |_, _| Err(Error::UserInUse)).await?;
+            self.visit_child_revisions(name, kind, |_, _, _| Err(Error::UserInUse))
+                .await?;
         }
         Ok(())
     }
@@ -226,7 +228,7 @@ impl ObjectStore {
         &self,
         name: &str,
         kind: UserType,
-        mut visit: impl FnMut(String, ReferenceRevision) -> Result<()> + Send,
+        mut visit: impl FnMut(String, &UserIdentity, ReferenceRevision) -> Result<()> + Send,
     ) -> Result<()> {
         let prefix = match kind {
             UserType::Svc => &*IAM_CONFIG_SERVICE_ACCOUNTS_PREFIX,
@@ -265,7 +267,7 @@ impl ObjectStore {
             {
                 return Err(Error::UserRevisionMismatch);
             }
-            visit(key, ReferenceRevision::read(metadata)?)?;
+            visit(key, &identity, ReferenceRevision::read(metadata)?)?;
         }
         Ok(())
     }
@@ -308,18 +310,23 @@ impl ObjectStore {
         Ok(())
     }
 
+    // `made_until` limits the removal to children that are not newer. The
+    // replication account belongs to the site and is not removed that way.
     pub(crate) async fn remove_children(
         &self,
         name: &str,
         kind: UserType,
         owner: &UserEdit,
         site: Option<&WriteCommitGuard>,
+        made_until: Option<time::OffsetDateTime>,
     ) -> Result<usize> {
         // Finish validating the walk before removing anything. Only retain
         // matching revisions, never all of the cluster's session keys.
         let mut children = Vec::new();
-        self.visit_child_revisions(name, kind, |key, revision| {
-            children.push((key, revision));
+        self.visit_child_revisions(name, kind, |key, identity, revision| {
+            if made_until.is_none_or(|until| identity.update_at <= Some(until) && key != SITE_REPLICATOR_SERVICE_ACCOUNT) {
+                children.push((key, revision));
+            }
             Ok(())
         })
         .await?;
@@ -354,12 +361,16 @@ impl ObjectStore {
         Ok(removed)
     }
 
+    // Without the user (`orphaned`) an account that is newer than the deletion
+    // belongs to a user that is made again, and stays. A mapping never does:
+    // it would keep the name in use.
     async fn retire_user_grants(
         &self,
         name: &str,
         owner: &UserEdit,
         transactions: super::initial_access::GroupTransactions,
         deleted_at: time::OffsetDateTime,
+        orphaned: bool,
     ) -> Result<()> {
         let parents = if distributed(&self.api()) {
             std::slice::from_ref(&owner.guard)
@@ -375,7 +386,7 @@ impl ObjectStore {
             edit.save_with_parents(&current, parents).await?;
         }
         for kind in [UserType::Svc, UserType::Sts] {
-            Box::pin(self.remove_children(name, kind, owner, None)).await?;
+            Box::pin(self.remove_children(name, kind, owner, None, orphaned.then_some(deleted_at))).await?;
         }
         // STS policies use the parent key, not the individual session key.
         for kind in [UserType::Reg, UserType::Sts] {
@@ -461,24 +472,19 @@ impl ObjectStore {
 
         // Group writers acquire .txn before the parent. Discover candidates
         // optimistically, then verify the entire set under that same order.
-        let groups = if revision.is_some() {
-            self.durable_memberships(name).await?
-        } else {
-            Vec::new()
-        };
+        let groups = self.durable_memberships(name).await?;
         let (_, enrollment) = admin_enrollment_with_revision(self.api(), name).await?;
         let enrollment = enrollment.ok_or(Error::UserRevisionMismatch)?;
         let transactions = self.lock_initial_groups(&groups).await?;
         let owner = self.lock_user(name).await?;
         match owner.current(name).await {
-            Ok((_, current)) if Some(current) == revision => {
-                if self.durable_memberships(name).await? != groups {
-                    return Err(Error::UserRevisionMismatch);
-                }
-            }
+            Ok((_, current)) if Some(current) == revision => {}
             Err(Error::NoSuchUser(_)) if revision.is_none() => {}
             Ok(_) | Err(Error::NoSuchUser(_)) => return Err(Error::UserRevisionMismatch),
             Err(error) => return Err(error),
+        }
+        if self.durable_memberships(name).await? != groups {
+            return Err(Error::UserRevisionMismatch);
         }
         let path = record_path(name);
         let (mfa_opts, mfa_target) = self.lock_removal_target(&path, &[&owner.guard]).await?;
@@ -505,7 +511,7 @@ impl ObjectStore {
             return Err(Error::UserRevisionMismatch);
         }
         if let Some(identity) = revision {
-            Box::pin(self.retire_user_grants(name, &owner, transactions, deleted_at)).await?;
+            Box::pin(self.retire_user_grants(name, &owner, transactions, deleted_at, false)).await?;
             if let EnrollmentRevision::Stored(enrollment) = enrollment {
                 if intent_tag.is_none() {
                     let intent = MfaRemoval {
@@ -540,13 +546,17 @@ impl ObjectStore {
                 return Err(Error::UserRevisionMismatch);
             }
             Box::pin(owner.delete(distributed(&self.api()).then_some(&mfa_target))).await?;
-        } else if enrollment != EnrollmentRevision::Absent {
-            // A cold replay may finish only a proven deletion, never infer
-            // ownership from a matching name or an old in-memory identity.
-            if intent_tag.is_none() {
-                return Err(Error::UserRevisionMismatch);
+        } else {
+            if enrollment != EnrollmentRevision::Absent {
+                // A cold replay may finish only a proven deletion, never infer
+                // ownership from a matching name or an old in-memory identity.
+                if intent_tag.is_none() {
+                    return Err(Error::UserRevisionMismatch);
+                }
+                self.ensure_no_derived_user(name).await?;
             }
-            self.ensure_no_derived_user(name).await?;
+            // An older change that was under way can end after the deletion.
+            Box::pin(self.retire_user_grants(name, &owner, transactions, deleted_at, true)).await?;
         }
         if let Some(tag) = intent_tag {
             // A successful identity delete commits revocation. Its readback

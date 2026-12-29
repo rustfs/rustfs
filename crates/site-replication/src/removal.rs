@@ -673,6 +673,40 @@ mod tests {
         assert!(loaded.peers.contains_key("b"), "a late request must not tear down the rejoined site");
     }
 
+    /// While the site is outside it does not hear that the policy was detached, so it must not attach it after a new join.
+    #[tokio::test]
+    async fn a_policy_that_waits_for_its_user_does_not_outlast_the_membership() {
+        let (mut state, _, _) = fixture();
+        let peers = state.peers.clone();
+        let early = crate::state::EarlyUserPolicy {
+            policy: "readonly".into(),
+            attached_at: OffsetDateTime::now_utc(),
+        };
+        state.early_user_policies.insert("user".into(), early);
+        let tx = crate::identity::tests::StateTx::default();
+        let persist = async |state| {
+            crate::state::persist_site_replication_state_no_lock(&tx, state)
+                .await
+                .expect("persist");
+            let stored = crate::host::ConfigObjectWriteTx::read_no_lock(&tx, crate::state_lock::SITE_REPLICATION_STATE_PATH);
+            parse_site_replication_state(&stored.await.expect("read").expect("a stored state")).expect("load")
+        };
+        let mut state = persist(state).await;
+        assert!(state.early_user_policies.contains_key("user"));
+
+        let plan = plan_ordinary_site_removal(&state, "a", BTreeSet::from(["b".into()])).expect("plan");
+        admit_site_removal(&mut state, plan.clone(), "b", false).expect("admit");
+        let mut state = persist(state).await;
+        let pending = state.pending_remove_v2.as_mut().expect("pending");
+        pending.local_cleanup_complete = true;
+        pending.commit_decided = true;
+        finish_site_removal(&mut state, &plan.id).expect("finish");
+        let mut state = persist(state).await;
+        assert!(state.remove_v2_receipts.contains_key(&plan.id), "the state outlasts the membership");
+        state.peers = peers;
+        assert!(persist(state).await.early_user_policies.is_empty());
+    }
+
     #[test]
     fn decommission_fence_survives_receipt_eviction_and_clock_rollback() {
         let (state, local, req) = fixture();

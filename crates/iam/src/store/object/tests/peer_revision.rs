@@ -891,6 +891,71 @@ async fn peer_revision_a_policy_keeps_the_newest_edit_of_two_nodes() {
     );
 }
 
+/// A change that was under way when its user was deleted can end after that. Only the store knows of it after a restart.
+#[test]
+#[serial]
+fn peer_revision_a_repeated_user_deletion_removes_what_older_changes_left() {
+    use super::test_service_account_identity;
+    use crate::{
+        store::{GroupInfo, MappedPolicy, UserType},
+        sys::SITE_REPLICATOR_SERVICE_ACCOUNT,
+    };
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+
+    run_cascade_test(async || {
+        let (_temp, store) = initialized_user_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.expect("create IAM cache"));
+        let start = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+        let at = |minutes| start + time::Duration::minutes(minutes);
+        let (name, group) = ("left-behind-owner", "left-behind-group");
+        let user = AddOrUpdateUserReq {
+            secret_key: "left-behind-fixture".to_owned(),
+            policy: None,
+            status: AccountStatus::Enabled,
+        };
+        iam.create_user_at(name, &user, at(1)).await.expect("create user");
+        assert!(iam.delete_user_at(name, false, at(3)).await.expect("delete user"));
+
+        for kind in [UserType::Reg, UserType::Sts] {
+            let mut mapping = MappedPolicy::new("readonly");
+            mapping.update_at = at(2);
+            store
+                .save_mapped_policy(name, kind, false, mapping, None)
+                .await
+                .expect("older mapping");
+        }
+        store
+            .save_group_info(group, GroupInfo::new(vec![name.to_owned()]))
+            .await
+            .expect("older membership");
+        let accounts = [
+            ("left-behind-older", at(2), false),
+            ("left-behind-newer", at(4), true),
+            (SITE_REPLICATOR_SERVICE_ACCOUNT, at(2), true),
+        ];
+        for (key, changed_at, _) in accounts {
+            let mut account = test_service_account_identity(key, name, "service-fixture");
+            account.update_at = Some(changed_at);
+            store
+                .save_user_identity(key, UserType::Svc, account, None)
+                .await
+                .expect("service account");
+        }
+
+        assert!(iam.delete_user_at(name, false, at(3)).await.expect("repeated deletion"));
+        for kind in [UserType::Reg, UserType::Sts] {
+            let stored = store.mapping_updated_at(name, kind, false).await;
+            assert_eq!(stored.expect("read mapping"), None, "{kind:?}");
+        }
+        assert!(store.durable_memberships(name).await.expect("memberships").is_empty());
+        for (key, _, stays) in accounts {
+            let stored = store.service_account_revision(key).await.expect("read account");
+            assert_eq!(stored.is_some(), stays, "{key}");
+        }
+        iam.create_user_at(name, &user, at(5)).await.expect("the name is free");
+    });
+}
+
 async fn initialized_dist_lock_user_store() -> (tempfile::TempDir, super::ObjectStore) {
     let temp = tempfile::tempdir().expect("distributed delete fixture directory");
     let env = Box::pin(

@@ -335,6 +335,14 @@ where
 pub struct SRGroupInfo {
     #[serde(rename = "updateReq", default)]
     pub update_req: GroupAddRemove,
+    /// The time at which each listed member was last added, in nanoseconds since the epoch, as far as
+    /// the sender knows it. An item can describe a whole group, whose own time says nothing about a
+    /// single member. Other products and older versions leave the field out.
+    #[serde(rename = "memberAddedAtNanos", default, skip_serializing_if = "Option::is_none")]
+    pub member_added_at: Option<BTreeMap<String, i64>>,
+    /// The same for the status of the group.
+    #[serde(rename = "statusChangedAtNanos", default, skip_serializing_if = "Option::is_none")]
+    pub status_changed_at: Option<i64>,
     #[serde(rename = "apiVersion", skip_serializing_if = "Option::is_none")]
     pub api_version: Option<String>,
 }
@@ -734,6 +742,12 @@ pub struct SRStateInfo {
     pub api_version: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SRGroupTimes {
+    pub member_added_at: BTreeMap<String, i64>,
+    pub status_changed_at: Option<i64>,
+}
+
 // madmin-go's SRInfo top-level fields carry no json tags (except APIVersion),
 // so MinIO emits them in PascalCase; the aliases below accept that on
 // deserialization while serialization stays camelCase. Nested structs
@@ -818,6 +832,9 @@ pub struct SRInfo {
     pub state: SRStateInfo,
     #[serde(rename = "apiVersion", skip_serializing_if = "Option::is_none")]
     pub api_version: Option<String>,
+    /// When the members of each group were added and its status was set. Only for the items that are built from this.
+    #[serde(skip)]
+    pub group_times: BTreeMap<String, SRGroupTimes>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

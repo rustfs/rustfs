@@ -27,6 +27,7 @@ pub use user_edit::{PreparedUserAccess, PreparedUserChange, PreparedUserCreation
 use crate::error::Error as IamError;
 use crate::error::is_err_no_such_account;
 use crate::error::is_err_no_such_temp_account;
+use crate::error::is_err_undecodable;
 use crate::error::{Error, Result};
 use crate::federation::OIDC_VIRTUAL_PARENT_CLAIM;
 use crate::manager::extract_jwt_claims;
@@ -1052,6 +1053,36 @@ where
             }
             Ok(deleted)
         })
+    }
+
+    /// Whether a regular policy mapping of `name` would be one without its user. The virtual parent of federated accounts
+    /// has no identity of its own either, but can have policies. A record that this node cannot decode shows that the user
+    /// exists.
+    ///
+    /// # Errors
+    /// Fails if the store cannot tell.
+    pub fn lacks_regular_user<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            if crate::manager::is_virtual_parent_id(name) {
+                return Ok(false);
+            }
+            let known = match self.check_key(name).await {
+                // The lookup takes a record that it cannot decrypt for a missing one.
+                Ok((None, _)) => self.store.api.regular_user_revision(name).await.map(|user| user.is_some()),
+                Ok(_) => Ok(true),
+                Err(err) => Err(err),
+            };
+            match known {
+                Ok(known) => Ok(!known),
+                Err(err) if is_err_undecodable(&err) => Ok(false),
+                Err(err) => Err(err),
+            }
+        })
+    }
+
+    /// See `IamCache::has_traces_of_user`.
+    pub fn has_traces_of_user(&self, name: &str) -> bool {
+        self.store.has_traces_of_user(name)
     }
 
     fn notify_for_deleted_user<'a>(&'a self, name: &'a str, notify: bool) -> BoxFuture<'a, ()> {
