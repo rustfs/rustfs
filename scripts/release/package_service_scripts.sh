@@ -137,6 +137,14 @@ fi
 SCRIPT
     else
     cat <<'SCRIPT'
+if [ "$#" -gt 0 ]; then
+    if [ "$#" -eq 1 ] && { [ "$1" = -h ] || [ "$1" = --help ]; }; then
+        echo "Usage: refresh-systemd-paths"
+        exit 0
+    fi
+    echo "Usage: refresh-systemd-paths" >&2
+    exit 2
+fi
 if [ "$(id -u)" -ne 0 ]; then
     echo "error: run this command as root" >&2
     exit 1
@@ -178,13 +186,16 @@ SCRIPT
 input_snapshot=
 filtered_paths_file=
 path_check_cache=
+dropin_tmp=
 cleanup_path_temp() {
     if [ -n "${input_snapshot:-}" ]; then rm -rf "$input_snapshot"; fi
     if [ -n "${filtered_paths_file:-}" ]; then rm -rf "$filtered_paths_file"; fi
     if [ -n "${path_check_cache:-}" ]; then rm -rf "$path_check_cache"; fi
+    if [ -n "${dropin_tmp:-}" ]; then rm -f "$dropin_tmp"; fi
     input_snapshot=
     filtered_paths_file=
     path_check_cache=
+    dropin_tmp=
 }
 trap cleanup_path_temp EXIT
 trap 'cleanup_path_temp; trap - HUP; kill -s HUP $$' HUP
@@ -192,6 +203,7 @@ trap 'cleanup_path_temp; trap - INT; kill -s INT $$' INT
 trap 'cleanup_path_temp; trap - TERM; kill -s TERM $$' TERM
 path_has_symlink_component() {
     path=$1
+    symlinks_only=${2:-0}
     prefix=
     rest=${path#/}
     while [ -n "$rest" ]; do
@@ -201,7 +213,7 @@ path_has_symlink_component() {
         esac
         [ -n "$component" ] || continue
         prefix="$prefix/$component"
-        if [ -n "$rest" ] && [ -n "${path_check_cache:-}" ] && [ -e "$path_check_cache$prefix" ]; then
+        if [ "$symlinks_only" -eq 0 ] && [ -n "$rest" ] && [ -n "${path_check_cache:-}" ] && [ -e "$path_check_cache$prefix" ]; then
             continue
         fi
         if [ -L "$prefix" ]; then
@@ -209,6 +221,9 @@ path_has_symlink_component() {
         fi
         if [ ! -e "$prefix" ]; then
             return 1
+        fi
+        if [ "$symlinks_only" -eq 1 ]; then
+            continue
         fi
         if [ -z "$rest" ]; then
             continue
@@ -484,7 +499,7 @@ function emit_token(token, is_url,    path, slash, count, k, ok, p, new_count, t
         p = tmp_paths[k]
         if (p in printed) continue
         printed[p] = 1
-        if (!(strict_refresh && base_writable(p))) print p
+        print p
     }
     for (p in token_seen) seen[p] = 1
     budget -= new_count
@@ -498,7 +513,7 @@ function emit_literal_path(token,    path) {
     if (budget <= 0) return 0
     seen[path] = 1
     printed[path] = 1
-    if (!(strict_refresh && base_writable(path))) print path
+    print path
     budget--
     return 1
 }
@@ -613,7 +628,7 @@ function parse_tokens(raw,    i, n, ch, next_ch, j, c) {
     }
     return 1
 }
-function process_assignment(key, raw,    kind, k, count, words, j, word, accepted) {
+function process_assignment(key, raw,    kind, k, count, words, j, word, accepted, relative_path) {
     kind = (key == "RUSTFS_VOLUMES" || key == "MINIO_VOLUMES") ? "volumes" : "path"
     if (!parse_tokens(raw)) {
         if (strict_refresh) parse_fatal = 1
@@ -631,7 +646,15 @@ function process_assignment(key, raw,    kind, k, count, words, j, word, accepte
                 }
                 if (word ~ /^https?:\/\//) accepted = emit_token(word, 1)
                 else if (substr(word, 1, 1) == "/") accepted = emit_token(word, 0)
-                else accepted = (word !~ /(^|\/)\.\.(\/|$)/ && word !~ /:\/\//)
+                else {
+                    accepted = (word !~ /(^|\/)\.\.(\/|$)/ && word !~ /:\/\//)
+                    if (strict_refresh && accepted) {
+                        relative_path = "/opt/rustfs/" word
+                        while (gsub(/\/\.\//, "/", relative_path)) {}
+                        sub(/\/\.$/, "", relative_path)
+                        accepted = emit_token(relative_path, 0)
+                    }
+                }
                 if (strict_refresh && !accepted) parse_fatal = 1
             }
         }
@@ -763,14 +786,17 @@ if [ "$parse_failed" -eq 0 ] && [ -n "$configured_paths" ]; then
     path_check_cache=$(mktemp -d "${TMPDIR:-/tmp}/rustfs-path-cache.XXXXXX")
     while IFS= read -r path; do
         [ -n "$path" ] || continue
+        base_path=0
         case $path in
-            /data/rustfs|/data/rustfs/*|/opt/rustfs|/opt/rustfs/*|/var/lib/rustfs|/var/lib/rustfs/*|/var/log/rustfs|/var/log/rustfs/*|/etc/default/rustfs) continue ;;
+            /data/rustfs|/data/rustfs/*|/opt/rustfs|/opt/rustfs/*|/var/lib/rustfs|/var/lib/rustfs/*|/var/log/rustfs|/var/log/rustfs/*|/etc/default/rustfs) base_path=1 ;;
         esac
-        if path_has_symlink_component "$path"; then
+        if [ "$base_path" -eq 1 ] && [ "${require_parse:-0}" -ne 1 ]; then continue; fi
+        if path_has_symlink_component "$path" "$base_path"; then
             echo "warning: ignoring configured path with unsafe or symlinked component: $path" >&2
             if [ "${require_parse:-0}" -eq 1 ]; then exit 1; fi
             continue
         fi
+        if [ "$base_path" -eq 1 ]; then continue; fi
         printf '%s\n' "$path" >> "$filtered_paths_file"
     done <<EOF
 $configured_paths
@@ -784,6 +810,18 @@ if [ "${require_parse:-0}" -eq 1 ] && {
 }; then
     echo "error: configuration file changed during refresh; retry" >&2
     exit 1
+fi
+dropin_managed=0
+if [ -f "$dropin_file" ] && [ ! -L "$dropin_file" ] && [ ! -L "$dropin_dir" ]; then
+    IFS= read -r first_line < "$dropin_file" || first_line=
+    if [ "$first_line" != "$dropin_marker" ]; then
+        echo "warning: refusing to replace unmanaged systemd drop-in: $dropin_file" >&2
+        if [ "${require_parse:-0}" -eq 1 ]; then exit 1; fi
+        configured_paths=
+        parse_failed=1
+    else
+        dropin_managed=1
+    fi
 fi
 if [ -n "$configured_paths" ]; then
     if [ ! -L "$dropin_dir" ] && { [ ! -e "$dropin_dir" ] || [ -d "$dropin_dir" ]; } && [ ! -L "$dropin_file" ]; then
@@ -808,10 +846,19 @@ EOF
             rm -f "$dropin_tmp"
         else
             mark_unit_changed
-            mv -f "$dropin_tmp" "$dropin_file"
+            if [ "$dropin_managed" -eq 1 ]; then
+                mv -f "$dropin_tmp" "$dropin_file"
+            else
+                if ! ln -T "$dropin_tmp" "$dropin_file"; then
+                    echo "error: unable to create systemd drop-in without replacing an existing file: $dropin_file" >&2
+                    exit 1
+                fi
+                rm -f "$dropin_tmp"
+            fi
         fi
+        dropin_tmp=
     fi
-elif [ "$parse_failed" -eq 0 ] && [ -f "$dropin_file" ] && [ ! -L "$dropin_file" ] && [ ! -L "$dropin_dir" ] && grep -Fq "$dropin_marker" "$dropin_file"; then
+elif [ "$parse_failed" -eq 0 ] && [ "$dropin_managed" -eq 1 ] && [ -f "$dropin_file" ] && [ ! -L "$dropin_file" ] && [ ! -L "$dropin_dir" ]; then
     mark_unit_changed
     rm -f "$dropin_file"
 fi
