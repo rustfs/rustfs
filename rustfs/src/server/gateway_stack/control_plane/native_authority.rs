@@ -119,6 +119,7 @@ pub(super) async fn authorize(
             | ops::get_v5_kms_config::NAME
             | ops::get_v5_kms_keys::NAME
             | ops::get_v5_kms_keys_by_key::NAME
+            | ops::get_v5_kms_local_backup_status::NAME
             | ops::get_v5_kms_rekey_status::NAME
             | ops::get_v5_kms_status::NAME
             | ops::get_v5_legacy_replica_metadata::NAME
@@ -292,6 +293,10 @@ pub(super) async fn authorize(
             | ops::post_v5_kms_keys_by_key_remove_tags::NAME
             | ops::post_v5_kms_keys_by_key_rotate::NAME
             | ops::post_v5_kms_keys_by_key_schedule_deletion::NAME
+            | ops::post_v5_kms_local_backups::NAME
+            | ops::post_v5_kms_local_restores::NAME
+            | ops::post_v5_kms_local_restores_abort::NAME
+            | ops::post_v5_kms_local_restores_validate::NAME
             | ops::post_v5_kms_reconfigure::NAME
             | ops::post_v5_kms_rekey::NAME
             | ops::post_v5_kms_reload::NAME
@@ -667,6 +672,7 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::get_v5_kms_config::NAME => Some((ops::get_v5_kms_config::AUTH, None)),
         ops::get_v5_kms_keys::NAME => Some((ops::get_v5_kms_keys::AUTH, None)),
         ops::get_v5_kms_keys_by_key::NAME => Some((ops::get_v5_kms_keys_by_key::AUTH, None)),
+        ops::get_v5_kms_local_backup_status::NAME => Some((ops::get_v5_kms_local_backup_status::AUTH, None)),
         ops::get_v5_kms_rekey_status::NAME => Some((ops::get_v5_kms_rekey_status::AUTH, None)),
         ops::get_v5_kms_status::NAME => Some((ops::get_v5_kms_status::AUTH, None)),
         ops::get_v5_legacy_replica_metadata::NAME => {
@@ -969,6 +975,10 @@ fn permission<'a>(request: &AuthzRequest<'a>) -> S3Result<Permission<'a>> {
         ops::post_v5_kms_keys_by_key_schedule_deletion::NAME => {
             Some((ops::post_v5_kms_keys_by_key_schedule_deletion::AUTH, None))
         }
+        ops::post_v5_kms_local_backups::NAME => Some((ops::post_v5_kms_local_backups::AUTH, None)),
+        ops::post_v5_kms_local_restores::NAME => Some((ops::post_v5_kms_local_restores::AUTH, None)),
+        ops::post_v5_kms_local_restores_abort::NAME => Some((ops::post_v5_kms_local_restores_abort::AUTH, None)),
+        ops::post_v5_kms_local_restores_validate::NAME => Some((ops::post_v5_kms_local_restores_validate::AUTH, None)),
         ops::post_v5_kms_reconfigure::NAME => Some((ops::post_v5_kms_reconfigure::AUTH, None)),
         ops::post_v5_kms_rekey::NAME => Some((ops::post_v5_kms_rekey::AUTH, None)),
         ops::post_v5_kms_reload::NAME => Some((ops::post_v5_kms_reload::AUTH, None)),
@@ -2062,6 +2072,36 @@ mod tests {
 
         for (name, auth, action, permission_expected) in [
             (config::NAME, config::AUTH, "kms:Configure", Permission::SectionRead),
+            (
+                ops::get_v5_kms_local_backup_status::NAME,
+                ops::get_v5_kms_local_backup_status::AUTH,
+                "kms:Backup",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_kms_local_backups::NAME,
+                ops::post_v5_kms_local_backups::AUTH,
+                "kms:Backup",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_kms_local_restores::NAME,
+                ops::post_v5_kms_local_restores::AUTH,
+                "kms:Restore",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_kms_local_restores_abort::NAME,
+                ops::post_v5_kms_local_restores_abort::AUTH,
+                "kms:Restore",
+                Permission::SectionRead,
+            ),
+            (
+                ops::post_v5_kms_local_restores_validate::NAME,
+                ops::post_v5_kms_local_restores_validate::AUTH,
+                "kms:Restore",
+                Permission::SectionRead,
+            ),
             (
                 ops::post_v5_kms_backups::NAME,
                 ops::post_v5_kms_backups::AUTH,
