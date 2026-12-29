@@ -25,6 +25,7 @@ use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
 pub(in crate::admin) mod configuration;
+pub(in crate::admin) mod directives;
 mod request;
 #[cfg(test)]
 mod tests;

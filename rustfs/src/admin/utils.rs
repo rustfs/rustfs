@@ -66,7 +66,8 @@ pub(super) async fn read_admin_body(input: impl Into<rustfs_s3_types::Body>, max
 }
 
 async fn decode_compatible_admin_body(body: bytes::Bytes, path: &str, secret_key: &str) -> S3Result<Vec<u8>> {
-    if is_compat_admin_request(path) {
+    let peer_join = path == "/rustfs/admin/peer/v5/siteReplication/join";
+    if peer_join || is_compat_admin_request(path) {
         let permit = ADMIN_DECRYPT_PERMITS.acquire();
         let permit = tokio::time::timeout(ADMIN_DECRYPT_WAIT, permit)
             .await
@@ -77,6 +78,10 @@ async fn decode_compatible_admin_body(body: bytes::Bytes, path: &str, secret_key
             // Cancellation of the request must not release admission while the
             // non-cancellable derivation is still running.
             let _permit = permit;
+            if peer_join {
+                return decrypt_stream_io(secret_key.as_bytes(), body.as_ref())
+                    .map_err(|_| s3_error!(InvalidRequest, "failed to decrypt peer join payload"));
+            }
             decrypt_stream_io(secret_key.as_bytes(), body.as_ref())
                 .or_else(|_| decrypt_data(secret_key.as_bytes(), body.as_ref()))
                 .map_err(|e| s3_error!(InvalidRequest, "failed to decrypt MinIO admin payload: {}", e))

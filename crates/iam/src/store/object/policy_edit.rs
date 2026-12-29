@@ -9,6 +9,7 @@ use super::{
     NamespaceLocking, ObjectOperations, ObjectStore, PolicyDoc, Result, WriteCommitGuard, get_lock_acquire_timeout,
     get_policy_doc_path, read_config_preserve_empty_with_metadata_opts, save_iam_config_with_opts, validate_iam_record_name,
 };
+use crate::store::Store;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -16,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct PolicyEdit {
     api: Arc<IamStore>,
     path: String,
-    guard: WriteCommitGuard,
+    pub(super) guard: WriteCommitGuard,
 }
 
 pub(crate) struct Record {
@@ -45,6 +46,13 @@ impl ObjectStore {
     // identities that may not be in this instance's cache. Never infer absence
     // from a listing, decode or storage failure.
     pub(crate) async fn ensure_policy_unbound(&self, name: &str) -> Result<()> {
+        // Distributed reference writers pin the policy before saving a
+        // mapping. Never wait for their mapping lock while holding this one.
+        let mode = if self.distributed() {
+            LoadMode::BootstrapNoLock
+        } else {
+            LoadMode::Locked
+        };
         let cancel = CancellationToken::new();
         let _stop = cancel.clone().drop_guard();
         let (tx, mut rx) = mpsc::channel(100);
@@ -55,8 +63,7 @@ impl ObjectStore {
             }
             let key = entry.item.ok_or_else(|| Error::other("missing IAM mapping path"))?;
             let path = format!("{}{key}", *IAM_CONFIG_POLICY_DB_PREFIX);
-            let (data, _) =
-                read_config_preserve_empty_with_metadata_opts(self.api(), &path, &LoadMode::Locked.read_opts()).await?;
+            let (data, _) = read_config_preserve_empty_with_metadata_opts(self.api(), &path, &mode.read_opts()).await?;
             let mapping: MappedPolicy = Self::decode_iam_config_strict(&data)?;
             if mapping.policies.split(',').any(|id| id.trim() == name) {
                 return Err(Error::PolicyInUse);
@@ -87,9 +94,7 @@ async fn read(api: Arc<IamStore>, path: &str, opts: &IamObjectOptions) -> Result
 
 impl PolicyEdit {
     fn options(&self) -> Result<IamObjectOptions> {
-        if self.guard.is_lock_lost() {
-            return Err(Error::other("policy object lock lost"));
-        }
+        self.ensure_live()?;
         let mut opts = IamObjectOptions::default();
         opts.add_write_commit_guard(&self.guard);
         Ok(opts)
@@ -99,10 +104,20 @@ impl PolicyEdit {
         read(self.api.clone(), &self.path, &self.options()?).await
     }
 
-    pub(crate) async fn save(&self, doc: &PolicyDoc, create: bool) -> Result<()> {
+    pub(crate) fn ensure_live(&self) -> Result<()> {
+        if self.guard.is_lock_lost() {
+            return Err(Error::other("policy object lock lost"));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn save(&self, doc: &PolicyDoc, create: bool, site: Option<&WriteCommitGuard>) -> Result<()> {
         let data = ObjectStore::prepare_data_for_storage(&serde_json::to_vec(doc)?)?;
         let mut opts = self.options()?;
         opts.max_parity = true;
+        if let Some(site) = site {
+            super::references::fence(&mut opts, site)?;
+        }
         if create {
             opts.http_preconditions = Some(HTTPPreconditions {
                 if_none_match: Some("*".into()),

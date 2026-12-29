@@ -475,7 +475,16 @@ impl LockedCache {
         );
     }
 
-    pub(crate) fn add_or_update_user(&mut self, key: &str, value: &UserIdentity, _t: OffsetDateTime) {
+    pub(crate) fn add_or_update_user(&mut self, key: &str, value: &UserIdentity, t: OffsetDateTime) {
+        // STS grants can be cached without their parent. When publishing a
+        // newly seen regular user, resolve any fallback from storage again.
+        if value.credentials.parent_user.is_empty()
+            && value.credentials.session_token.is_empty()
+            && !self.state.users.contains_key(key)
+            && (self.reload_changes.is_some() || self.state.sts_policies.contains_key(key))
+        {
+            self.delete_sts_policy(key, t);
+        }
         self.dirty |= Self::exec(&mut self.state.users, self.reload_changes.as_ref(), CachePartition::Users, key, |map| {
             map.insert(key.to_string(), value.clone());
         });
