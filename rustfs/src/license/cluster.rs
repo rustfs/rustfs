@@ -83,6 +83,7 @@ struct Feature {
 
 #[derive(Clone, Debug, PartialEq)]
 struct VerifiedLicense {
+    key_id: String,
     deployment: Uuid,
     organization: Uuid,
     id: Uuid,
@@ -179,6 +180,7 @@ impl Trust {
             return Err(Error::Invalid);
         }
         Ok(VerifiedLicense {
+            key_id: self.id.clone(),
             deployment,
             organization: c.sub,
             id: c.jti,
@@ -198,17 +200,61 @@ pub(crate) struct Report {
     expires_at: Option<String>,
 }
 
+struct CachedLicense {
+    latest: VerifiedLicense,
+    previous: Vec<VerifiedLicense>,
+}
+
+impl CachedLicense {
+    fn at(&self, now: u64) -> &VerifiedLicense {
+        if now < self.latest.issued
+            && let Some(current) = self
+                .previous
+                .get(self.previous.partition_point(|grant| grant.issued > now))
+                .filter(|grant| grant.active(now))
+        {
+            return current;
+        }
+        &self.latest
+    }
+}
+
 /// The cache follows one server's installed context across pool reloads.
 /// Reads never touch storage or the network.
 #[derive(Default)]
-pub(crate) struct ServerLicense(arc_swap::ArcSwapOption<VerifiedLicense>);
+pub(crate) struct ServerLicense(arc_swap::ArcSwapOption<CachedLicense>);
 
 impl ServerLicense {
+    fn stage(&self, latest: VerifiedLicense, now: u64) -> CachedLicense {
+        // A peer may already have observed several renewals before our clock
+        // reaches their start times. Keep distinct pending terms newest first,
+        // stopping at the current one. Normal refreshes retain no history.
+        let mut previous = Vec::new();
+        if now < latest.issued
+            && let Some(cached) = self.0.load().as_ref()
+        {
+            for old in std::iter::once(&cached.latest).chain(&cached.previous) {
+                if old.issued >= latest.issued
+                    || old.expires <= now
+                    || old.deployment != latest.deployment
+                    || old.key_id != latest.key_id
+                    || latest.check_replacement(old, now).is_err()
+                {
+                    continue;
+                }
+                previous.push(old.clone());
+                if old.active(now) {
+                    break;
+                }
+            }
+        }
+        CachedLicense { latest, previous }
+    }
+
     pub(crate) fn active(&self, deployment: Uuid) -> bool {
-        self.0
-            .load()
-            .as_ref()
-            .is_some_and(|grant| grant.deployment == deployment && now_epoch_secs().is_ok_and(|now| grant.active(now)))
+        self.0.load().as_ref().is_some_and(|cached| {
+            cached.latest.deployment == deployment && now_epoch_secs().is_ok_and(|now| cached.at(now).active(now))
+        })
     }
 }
 
@@ -219,7 +265,9 @@ fn publish(
     license: Option<VerifiedLicense>,
 ) -> Result<Report, Error> {
     let now = now_epoch_secs().map_err(|_| Error::Unavailable)?;
-    let status = match &license {
+    let staged = license.map(|latest| cache.stage(latest, now));
+    let license = staged.as_ref().map(|cached| cached.at(now));
+    let status = match license {
         None if trust.is_none() => "UNCONFIGURED",
         None => "MISSING",
         Some(l) if now < l.issued => "NOT_YET_VALID",
@@ -230,15 +278,15 @@ fn publish(
         deployment_id: deployment,
         status,
         key_id: trust.map(|k| k.id),
-        license_id: license.as_ref().map(|l| l.id),
-        expires_at: license.as_ref().and_then(|l| {
+        license_id: license.map(|l| l.id),
+        expires_at: license.and_then(|l| {
             OffsetDateTime::from_unix_timestamp(i64::try_from(l.expires).ok()?)
                 .ok()?
                 .format(&Rfc3339)
                 .ok()
         }),
     };
-    cache.0.store(license.map(Arc::new));
+    cache.0.store(staged.map(Arc::new));
     Ok(report)
 }
 
@@ -255,8 +303,24 @@ pub(crate) async fn inspect(cache: Arc<ServerLicense>, store: Arc<ECStore>) -> R
     let Ok(trust) = Trust::configured() else {
         return publish(&cache, deployment, None, None);
     };
-    with_config_object_read_lock(store.clone(), OBJECT.into(), move || async move {
-        let license = read(store).await?.map(|bytes| trust.verify(&bytes, deployment)).transpose();
+    inspect_with_reader(cache, store.clone(), trust, read(store)).await
+}
+
+async fn inspect_with_reader(
+    cache: Arc<ServerLicense>,
+    store: Arc<ECStore>,
+    trust: Trust,
+    reader: impl Future<Output = Result<Option<Vec<u8>>, Error>> + Send + 'static,
+) -> Result<Report, Error> {
+    let deployment = store.id;
+    // The lock helper detaches the transaction if its caller goes away.
+    // Bound the read inside that transaction so a stalled peer releases the lock.
+    let deadline = tokio::time::Instant::now() + REFRESH_TIMEOUT;
+    with_config_object_read_lock(store, OBJECT.into(), move || async move {
+        let bytes = tokio::time::timeout_at(deadline, reader)
+            .await
+            .map_err(|_| Error::Unavailable)??;
+        let license = bytes.map(|bytes| trust.verify(&bytes, deployment)).transpose();
         match license {
             Ok(license) => publish(&cache, deployment, Some(trust), license),
             Err(_) => {
@@ -274,7 +338,9 @@ pub(crate) async fn install(cache: Arc<ServerLicense>, store: Arc<ECStore>, byte
     let deployment = store.id;
     let license = trust.verify(&bytes, deployment)?;
     with_config_object_write_lock(store.clone(), OBJECT.into(), move |guard| async move {
-        let current = read(store.clone()).await?;
+        let current = tokio::time::timeout(REFRESH_TIMEOUT, read(store.clone()))
+            .await
+            .map_err(|_| Error::Unavailable)??;
         let now = now_epoch_secs().map_err(|_| Error::Unavailable)?;
         if !license.active(now) {
             return Err(Error::Inactive);
@@ -309,7 +375,7 @@ pub(crate) async fn start(store: Arc<ECStore>, slot: Arc<ServerContextSlot>, shu
                 .0
                 .load()
                 .as_ref()
-                .and_then(|grant| now_epoch_secs().ok().map(|now| grant.refresh_delay(now)))
+                .and_then(|cached| now_epoch_secs().ok().map(|now| cached.at(now).refresh_delay(now)))
                 .unwrap_or(REFRESH_INTERVAL);
             tokio::select! {
                 _ = shutdown.cancelled() => return,
@@ -319,7 +385,7 @@ pub(crate) async fn start(store: Arc<ECStore>, slot: Arc<ServerContextSlot>, shu
                 let refresh = inspect(slot.server_license.clone(), store);
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
-                    _ = tokio::time::timeout(REFRESH_TIMEOUT, refresh) => {}
+                    _ = refresh => {}
                 }
             }
         }
@@ -327,7 +393,7 @@ pub(crate) async fn start(store: Arc<ECStore>, slot: Arc<ServerContextSlot>, shu
 }
 
 #[cfg(test)]
-pub(crate) use tests::with_test_grant;
+pub(crate) use tests::{publish_test_grant, with_test_grant};
 
 #[cfg(test)]
 mod tests {
@@ -367,6 +433,16 @@ mod tests {
         claims["nbf"] = json!(now);
         claims["exp"] = json!(now + 3600);
         (signer, trust, key, claims)
+    }
+
+    pub(crate) fn publish_test_grant(app: &crate::runtime_sources::AppContext) {
+        let deployment = app.object_store().id;
+        let (signer, trust, _, claims) = active_fixture(deployment);
+        let grant = trust
+            .verify(&sign(&signer, &trust, &claims), deployment)
+            .expect("signed grant");
+        publish(&app.server_license, deployment, Some(trust), Some(grant)).expect("publish grant");
+        assert!(app.has_server_license());
     }
 
     pub(crate) async fn with_test_grant(deployment: Uuid, exercise: impl AsyncFnOnce(Vec<u8>)) {
@@ -434,6 +510,146 @@ mod tests {
             }
         })
         .await;
+    }
+
+    #[test]
+    fn peer_keeps_current_term_until_the_renewal_starts() {
+        let deployment = Uuid::new_v4();
+        let (signer, trust, key, mut claims) = active_fixture(deployment);
+        let first = trust.verify(&sign(&signer, &trust, &claims), deployment).expect("first term");
+        let cache = ServerLicense::default();
+        publish(&cache, deployment, Some(trust), Some(first.clone())).expect("current");
+        assert!(cache.active(deployment));
+
+        // Another node has already installed a renewal, but our clock is behind.
+        claims["iat"] = json!(first.issued + 60);
+        claims["nbf"] = claims["iat"].clone();
+        claims["exp"] = json!(first.expires + 3600);
+        claims["jti"] = json!(Uuid::now_v7());
+        for _ in 0..2 {
+            let trust = Trust::new(&key).expect("key");
+            let next = trust.verify(&sign(&signer, &trust, &claims), deployment).expect("renewal");
+            let report = publish(&cache, deployment, Some(trust), Some(next)).expect("refresh");
+            assert_eq!(report.status, "ACTIVE");
+            assert_eq!(report.license_id, Some(first.id));
+            assert!(cache.active(deployment));
+        }
+    }
+
+    #[test]
+    fn pending_renewal_neither_extends_a_term_nor_crosses_trust_boundaries() {
+        let (signer, trust, deployment, claims) = fixture();
+        let first = trust.verify(&sign(&signer, &trust, &claims), deployment).expect("first term");
+        let cache = ServerLicense::default();
+        let mut next = VerifiedLicense {
+            id: Uuid::now_v7(),
+            issued: 180,
+            expires: 300,
+            ..first.clone()
+        };
+        assert!(!cache.stage(next.clone(), 150).at(150).active(150));
+        cache.0.store(Some(Arc::new(cache.stage(first.clone(), 100))));
+        let staged = cache.stage(next.clone(), 150);
+        assert_eq!(staged.at(179), &first);
+        assert_eq!(staged.at(180), &next);
+        assert!(!staged.at(300).active(300));
+        assert!(cache.stage(next.clone(), 180).previous.is_empty());
+
+        next.issued = 210;
+        let gap = cache.stage(next.clone(), 150);
+        assert!(gap.at(199).active(199));
+        assert!(!gap.at(200).active(200));
+        assert!(!gap.at(209).active(209));
+        assert!(gap.at(210).active(210));
+        for unrelated in [
+            VerifiedLicense {
+                key_id: "other".into(),
+                ..next.clone()
+            },
+            VerifiedLicense {
+                deployment: Uuid::new_v4(),
+                ..next.clone()
+            },
+            VerifiedLicense {
+                organization: Uuid::now_v7(),
+                ..next
+            },
+        ] {
+            assert!(cache.stage(unrelated, 150).previous.is_empty());
+        }
+    }
+
+    #[test]
+    fn consecutive_pending_renewals_keep_the_bridge_between_signed_periods() {
+        let (signer, trust, deployment, mut claims) = fixture();
+        let mut term = |issued: u64, expires: u64| {
+            claims["iat"] = json!(issued);
+            claims["nbf"] = json!(issued);
+            claims["exp"] = json!(expires);
+            claims["jti"] = json!(Uuid::now_v7());
+            trust
+                .verify(&sign(&signer, &trust, &claims), deployment)
+                .expect("signed grant")
+        };
+        let first = term(90, 105);
+        let second = term(104, 200);
+        let third = term(107, 300);
+        let cache = ServerLicense::default();
+        for (grant, now) in [(&first, 90), (&second, 100), (&third, 103), (&third, 103)] {
+            cache.0.store(Some(Arc::new(cache.stage(grant.clone(), now))));
+        }
+        let staged = cache.0.load_full().expect("cached");
+        assert_eq!(staged.previous.len(), 2);
+        assert_eq!(staged.at(103), &first);
+        assert_eq!(staged.at(104), &second);
+        assert_eq!(staged.at(105), &second);
+        assert_eq!(staged.at(107), &third);
+        assert_eq!(cache.stage(third.clone(), 105).previous, [second]);
+        assert!(cache.stage(third, 107).previous.is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cancelled_refresh_releases_the_config_lock_and_preserves_the_cached_term() {
+        let dir = tempfile::tempdir().expect("temporary store");
+        let store = rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(dir.path())
+            .disk_count(1)
+            .init_bucket_metadata(false)
+            .build()
+            .await
+            .ecstore;
+        let (signer, trust, key, claims) = active_fixture(store.id);
+        let first = trust.verify(&sign(&signer, &trust, &claims), store.id).expect("current");
+        let cache = Arc::new(ServerLicense::default());
+        publish(&cache, store.id, Some(trust), Some(first)).expect("install");
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (held, released) = tokio::sync::oneshot::channel::<()>();
+        let refresh = tokio::spawn(inspect_with_reader(
+            cache.clone(),
+            store.clone(),
+            Trust::new(&key).expect("key"),
+            async move {
+                let _held = held;
+                entered.send(()).expect("signal lock acquired");
+                std::future::pending().await
+            },
+        ));
+        tokio::time::timeout(REFRESH_TIMEOUT, started)
+            .await
+            .expect("read deadline")
+            .expect("lock acquired");
+        refresh.abort();
+        assert!(matches!(refresh.await, Err(e) if e.is_cancelled()));
+        tokio::time::timeout(REFRESH_TIMEOUT + Duration::from_secs(2), released)
+            .await
+            .expect("detached read must time out")
+            .expect_err("reader dropped");
+        assert!(cache.active(store.id));
+        tokio::time::timeout(REFRESH_TIMEOUT, with_config_object_write_lock(store, OBJECT.into(), |_| async {}))
+            .await
+            .expect("renewal can acquire lock")
+            .expect("lock");
     }
 
     #[test]

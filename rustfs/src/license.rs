@@ -295,7 +295,7 @@ pub fn init_license(license: Option<String>) {
     initialize_license(license);
 }
 
-/// Return the current license information.
+/// Return legacy provider metadata. Paid grants belong to individual server instances.
 pub fn get_license() -> Option<Token> {
     let metadata = license_provider().metadata()?;
     Some(Token {
@@ -304,7 +304,7 @@ pub fn get_license() -> Option<Token> {
     })
 }
 
-/// New name for compatibility with external integrations.
+/// Compatibility alias for legacy provider metadata.
 pub fn current_license() -> Option<Token> {
     get_license()
 }

@@ -398,8 +398,15 @@ mod access_phase_tests {
         }
     }
 
-    #[test]
-    fn admission_rejects_unsigned_extension_headers_and_presigned_replication_headers() {
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn admission_rejects_unsigned_extension_headers_and_presigned_replication_headers() {
+        // AccessDenied must come from header checks, even on a license-enforcing build.
+        let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+        let slot = crate::storage::authorization::tests::fixture::server_context(store);
+        crate::license::cluster::publish_test_grant(&slot.installed_app_context().expect("serving instance"));
+        let ctx = Some(slot.as_ref());
+
         let presigned_host_only = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20260827T000000Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Credential=test/20260827/us-east-1/s3/aws4_request&X-Amz-Signature=signature";
 
         for header in [
@@ -411,7 +418,7 @@ mod access_phase_tests {
             let mut headers = http::HeaderMap::new();
             headers.insert(header, "true".parse().unwrap());
             let err = super::admit_operation(
-                None,
+                ctx,
                 &http::Method::PUT,
                 &headers,
                 Some(presigned_host_only),
@@ -435,7 +442,7 @@ mod access_phase_tests {
             let mut headers = http::HeaderMap::new();
             headers.insert(header_name, header_value.parse().unwrap());
             let err = super::admit_operation(
-                None,
+                ctx,
                 &http::Method::PUT,
                 &headers,
                 Some(&signed_replication),
@@ -463,15 +470,9 @@ mod access_phase_tests {
                 .replace("SignedHeaders=host", "SignedHeaders=host%3Bx-rustfs-replication-part-actual-size");
             let mut headers = http::HeaderMap::new();
             headers.insert("x-rustfs-replication-part-actual-size", "1024".parse().unwrap());
-            let err = super::admit_operation(
-                None,
-                &http::Method::PUT,
-                &headers,
-                Some(&signed_v4a_replication),
-                "UploadPart",
-                signature,
-            )
-            .expect_err("presigned SigV4a UploadPart must never pass replication-only headers");
+            let err =
+                super::admit_operation(ctx, &http::Method::PUT, &headers, Some(&signed_v4a_replication), "UploadPart", signature)
+                    .expect_err("presigned SigV4a UploadPart must never pass replication-only headers");
             assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied, "{signature:?}");
         }
 
@@ -479,7 +480,7 @@ mod access_phase_tests {
         let mut post_headers = http::HeaderMap::new();
         post_headers.insert("x-rustfs-source-version-id", "v1".parse().unwrap());
         let err =
-            super::admit_operation(None, &http::Method::POST, &post_headers, None, "PostObject", VerifiedSignature::default())
+            super::admit_operation(ctx, &http::Method::POST, &post_headers, None, "PostObject", VerifiedSignature::default())
                 .expect_err("PostObject must never pass replication-only HTTP headers");
         assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied);
 
@@ -488,7 +489,7 @@ mod access_phase_tests {
         let mut headers = http::HeaderMap::new();
         headers.insert("x-rustfs-meta-owner", "alice".parse().unwrap());
         super::admit_operation(
-            None,
+            ctx,
             &http::Method::PUT,
             &headers,
             Some(&signed_meta),

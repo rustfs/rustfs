@@ -102,7 +102,7 @@ rustfs-heal-contracts = { path = "../crates/heal-contracts" }
 rustfs-iam = { path = "../crates/iam", optional = true }
 rustfs-io-metrics = { path = "../crates/io-metrics" }
 rustfs-filemeta = { path = "../crates/filemeta", optional = true }
-rustfs-gateway-sig = { git = "https://github.com/rustfs/gateway.git", rev = "9effa1be55f7bf0d20e04ba6fb0cdcf1b5732696", version = "0.19.0", default-features = false, optional = true }
+rustfs-gateway-sig = { git = "https://github.com/rustfs/gateway.git", rev = "28c7bafdffb635e03d39b8666e66d0e63f6ddef8", version = "0.19.0", default-features = false, optional = true }
 rustfs-keystone = { path = "../crates/keystone", optional = true }
 rustfs-kms = { path = "../crates/kms", default-features = false, features = ["fuzzing"], optional = true }
 rustfs-kvcache = { path = "../crates/kvcache", optional = true }

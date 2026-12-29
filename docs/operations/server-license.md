@@ -50,6 +50,8 @@ rc admin license show prod --json
 
 Look for `data.status` equal to `ACTIVE`, the expected deployment and license IDs, and `data.expiresAt` in UTC. The receiving node updates after the shared write succeeds. Other nodes reload on startup and poll about every 30 seconds. They check once a second within a minute of the cached expiry. Allow time for propagation and verify each node before the previous grant expires. Inspecting a node also refreshes its status from shared storage.
 
+Keep node clocks synchronized. If a peer sees a renewal before its start time, it keeps using the verified grant in memory until the renewal starts or the old grant expires, whichever comes first. A storage timeout also leaves that cache intact. Neither case extends the signed period. A restarted node needs to read the installed grant from shared storage.
+
 Use **Manage billing** in Connect to manage the subscription. After renewal, download and import the new license before the old one expires. An earlier expiry or a change of organization during an active period is rejected. Refunds and cancellations can stop new downloads. A previously installed offline file remains valid until its signed expiry.
 
 | Status or error | What to check |

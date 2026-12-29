@@ -501,8 +501,8 @@ mod tests {
             .iter()
             .copied()
             .partition::<Vec<&RouteRecord>, _>(|record| crate::admin::route_table::is_admin_v5_path(record.path));
-        assert_eq!(legacy.iter().filter(|record| record.method == "GET").count(), 16);
-        assert_eq!(legacy.iter().filter(|record| record.method != "GET").count(), 25);
+        assert_eq!(legacy.iter().filter(|record| record.method == "GET").count(), 17);
+        assert_eq!(legacy.iter().filter(|record| record.method != "GET").count(), 26);
 
         // A newly declared method must reach the native dialect on its exact verb and path.
         let spec: serde_json::Value = serde_json::from_str(include_str!("../../../admin/openapi.v5.json")).unwrap();
