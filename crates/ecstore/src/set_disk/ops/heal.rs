@@ -3323,7 +3323,7 @@ impl SetDisks {
                             && bucket_heal_scope.as_ref().is_none_or(|scope| scope.check().is_ok())
                     };
                     if let Some((cleanup, already_absent)) = self
-                        .discard_corrupt_single_drive_index(bucket, object, &disks, &can_commit)
+                        .discard_corrupt_single_drive_index(bucket, object, &disks, &can_commit, true)
                         .await?
                         .into_parts()
                     {
@@ -4158,6 +4158,7 @@ impl SetDisks {
         object: &str,
         disks: &[Option<DiskStore>],
         can_commit: &(dyn Fn() -> bool + Sync),
+        allow_live_discard: bool,
     ) -> disk::error::Result<DiscardCorruptSingleDriveIndexOutcome> {
         let disk = match disks {
             [Some(disk)] => disk,
@@ -4190,6 +4191,9 @@ impl SetDisks {
                 }
                 data_dir_paths.push(data_dir_path);
             } else if entry == crate::disk::STORAGE_FORMAT_FILE {
+                if !allow_live_discard {
+                    return Ok(DiscardCorruptSingleDriveIndexOutcome::NotApplicable);
+                }
                 has_metadata = true;
             } else {
                 return Ok(DiscardCorruptSingleDriveIndexOutcome::NotApplicable);
@@ -5186,7 +5190,7 @@ impl SetDisks {
         }
         let disks = self.get_disks_internal().await;
         let Some((cleanup, already_absent)) = self
-            .discard_corrupt_single_drive_index(bucket, object, &disks, &can_commit)
+            .discard_corrupt_single_drive_index(bucket, object, &disks, &can_commit, true)
             .await?
             .into_parts()
         else {
@@ -5577,6 +5581,8 @@ impl SetDisks {
             } else {
                 Error::FileNotFound
             };
+            // Orphan reclaim only: a live xl.meta belongs to the direct FileCorrupt
+            // path, never to an absent version selector in is_all_not_found.
             if opts.remove
                 && !opts.dry_run
                 && self.set_drive_count == 1
@@ -5588,7 +5594,7 @@ impl SetDisks {
                     !locks_lost() && bucket_heal_scope.as_ref().is_none_or(|scope| scope.check().is_ok())
                 };
                 let outcome = self
-                    .discard_corrupt_single_drive_index(bucket, object, &disks, &can_commit)
+                    .discard_corrupt_single_drive_index(bucket, object, &disks, &can_commit, false)
                     .await?;
                 if let Some((cleanup, already_absent)) = outcome.into_parts()
                     && (!already_absent || cleanup.matched > 0)
@@ -5616,7 +5622,7 @@ impl SetDisks {
                         *absence = Some(HealedObjectAbsence {
                             pool_index: self.pool_index,
                             set_index: self.set_index,
-                            removed: recovery_removed_version,
+                            removed: recovery_removed_version || cleanup.removed > 0,
                             corrupt_index_discarded: true,
                         });
                     }

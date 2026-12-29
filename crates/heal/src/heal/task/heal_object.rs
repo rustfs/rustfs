@@ -381,6 +381,9 @@ impl HealTask {
                     let mut progress = self.progress.write().await;
                     progress.update_object_progress(1, 1, 0, 0, object_size);
                 }
+                if storage_result.corrupt_index_discarded {
+                    expected_identity.version_id = None;
+                }
                 if !self
                     .record_verified_storage_receipt(&expected_identity, storage_result.receipt)
                     .await

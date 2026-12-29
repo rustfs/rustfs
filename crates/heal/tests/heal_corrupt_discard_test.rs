@@ -670,6 +670,122 @@ async fn assert_unversioned_heal_retry_reclaims_orphan_data_dir_after_partial_di
     );
 }
 
+async fn assert_absent_version_heal_preserves_corrupt_trailing_inline_index() {
+    let bucket = "discard-absent-version-live-inline";
+    let key = "target/small-inline.txt";
+    let fixture = single_disk_fixture(bucket).await;
+    put_versioned(&fixture.env, bucket, key, &[b'z'; 64]).await;
+    let object_dir = fixture.env.disk_paths[0].join(bucket).join(key);
+    let meta_path = object_dir.join("xl.meta");
+    let raw = tokio::fs::read(&meta_path).await.expect("read inline xl.meta");
+    assert!(raw.len() > 2, "inline xl.meta must carry a trailing payload");
+    let damaged = raw[..raw.len() - 2].to_vec();
+    tokio::fs::write(&meta_path, &damaged)
+        .await
+        .expect("truncate trailing inline payload");
+    let absent_version = Uuid::new_v4().to_string();
+    let incarnation = fixture
+        .env
+        .ecstore
+        .bucket_incarnation_id_from_disk(bucket)
+        .await
+        .expect("read bucket incarnation");
+
+    let result = fixture
+        .storage
+        .heal_object_at_incarnation(bucket, key, Some(&absent_version), incarnation, &discard_opts())
+        .await
+        .expect("absent version heal must not discard the live corrupt index");
+    assert!(
+        !result.corrupt_index_discarded,
+        "an unrelated absent version must not authorize whole-index discard: {:?}",
+        result.error
+    );
+    let receipt = result.receipt.expect("absent-version receipt");
+    assert_eq!(receipt.identity.version_id.as_deref(), Some(absent_version.as_str()));
+    assert_eq!(
+        tokio::fs::read(&meta_path).await.expect("read preserved xl.meta"),
+        damaged,
+        "the live version's xl.meta must remain untouched"
+    );
+    assert!(object_dir.exists(), "the live object directory must remain");
+}
+
+async fn assert_versioned_admin_retry_accepts_whole_index_receipt_after_partial_discard() {
+    let bucket = "admin-discard-retry-versioned";
+    let key = "target/object.bin";
+    let fixture = single_disk_fixture(bucket).await;
+    put_versioned(&fixture.env, bucket, key, &vec![b'r'; 200 * 1024]).await;
+    let object_dir = fixture.env.disk_paths[0].join(bucket).join(key);
+    let meta_path = object_dir.join("xl.meta");
+    let raw = tokio::fs::read(&meta_path).await.expect("read object xl.meta");
+    let meta = rustfs_filemeta::FileMeta::load(&raw).expect("decode object xl.meta");
+    let versions = meta
+        .get_file_info_versions(bucket, key, false)
+        .expect("read object versions")
+        .versions;
+    let version_id = versions
+        .iter()
+        .find(|info| info.is_latest)
+        .and_then(|info| info.version_id)
+        .expect("versioned object version id")
+        .to_string();
+    tokio::fs::remove_file(&meta_path)
+        .await
+        .expect("simulate partial discard that unlinked xl.meta before data directories");
+    assert!(object_dir.exists(), "orphaned data directory must exist before retry");
+
+    let task = admin_task(
+        &fixture.storage,
+        HealType::Object {
+            bucket: bucket.to_string(),
+            object: key.to_string(),
+            version_id: Some(version_id),
+        },
+        true,
+        false,
+    );
+    task.execute()
+        .await
+        .expect("versioned admin retry must finish orphan reclaim");
+    let outcome = task.get_outcome().await;
+    assert_eq!(outcome.counters.failed, 0, "{outcome:?}");
+    assert_eq!(outcome.counters.unknown, 0, "{outcome:?}");
+    assert!(
+        outcome
+            .objects
+            .iter()
+            .all(|object| object.disposition != HealObjectDisposition::Unknown),
+        "a whole-index discard receipt must verify on versioned admin retry: {outcome:?}"
+    );
+    assert!(
+        outcome
+            .objects
+            .iter()
+            .any(|object| { object.identity.version_id.is_none() && object.disposition == HealObjectDisposition::Repaired }),
+        "orphan reclaim must record an unversioned repaired receipt: {outcome:?}"
+    );
+    assert!(!object_dir.exists(), "orphaned data directory must be reclaimed");
+}
+
+#[test]
+#[serial]
+fn discard_absent_version_preserves_live_corrupt_inline_index() {
+    run_with_large_stack(
+        "discard-absent-version-live-inline",
+        assert_absent_version_heal_preserves_corrupt_trailing_inline_index,
+    );
+}
+
+#[test]
+#[serial]
+fn discard_versioned_admin_retry_accepts_whole_index_receipt() {
+    run_with_large_stack(
+        "admin-discard-retry-versioned",
+        assert_versioned_admin_retry_accepts_whole_index_receipt_after_partial_discard,
+    );
+}
+
 #[test]
 #[serial]
 fn discard_unversioned_heal_retry_reclaims_orphan_data_dirs() {

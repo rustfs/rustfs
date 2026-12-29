@@ -2386,11 +2386,26 @@ impl ECStore {
                 },
             )
             .await?;
+        let corrupt_index_discarded = proofs
+            .as_ref()
+            .is_some_and(|proofs| proofs.iter().any(|proof| proof.corrupt_index_discarded));
+        if corrupt_index_discarded && fence_is_lost() {
+            return Err(Error::NamespaceLockQuorumUnavailable {
+                mode: "write",
+                bucket: bucket.to_owned(),
+                object: object.to_owned(),
+                required: 1,
+                achieved: 0,
+            });
+        }
         // Read the authoritative incarnation only for an absence candidate.
         // The lifecycle guard has pinned it throughout the storage operation.
         let incarnation = if proofs.is_some() && !fence_is_lost() {
             if let Some(scope) = &scope {
                 Some(scope.incarnation)
+            } else if corrupt_index_discarded {
+                let id = self.bucket_incarnation_id_from_disk(bucket).await?;
+                (!id.is_nil()).then_some(id)
             } else {
                 self.bucket_incarnation_id_from_disk(bucket)
                     .await
@@ -2403,7 +2418,6 @@ impl ECStore {
         let absence = match (incarnation, proofs) {
             (Some(incarnation), Some(proofs)) if !fence_is_lost() => {
                 let removed = proofs.iter().any(|proof| proof.removed);
-                let corrupt_index_discarded = proofs.iter().any(|proof| proof.corrupt_index_discarded);
                 Some(HealObjectAbsenceProof {
                     bucket: bucket.to_owned(),
                     object: object.to_owned(),
