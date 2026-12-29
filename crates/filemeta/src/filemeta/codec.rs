@@ -48,13 +48,18 @@ impl FileMeta {
         Ok((xl, inline_buf))
     }
 
-    /// Parses the CRC-checked `meta` block without validating trailing `InlineData`.
+    /// Parses the CRC-checked `meta` block and retains trailing `InlineData` without validating it.
     ///
     /// A damaged trailing inline payload must not hide otherwise decodable version metadata
     /// when an explicit corrupt-index check decides whether the whole index is unreadable.
+    /// Callers must use [`FileMeta::has_recoverable_version`] rather than decoding version
+    /// metadata alone, so an inline version with a damaged payload is not treated as healthy.
     pub fn load_without_inline_validation(buf: &[u8]) -> Result<FileMeta> {
         let mut xl = FileMeta::default();
-        let (meta, _inline_buf) = Self::parse_checked_xl_envelope(buf)?;
+        let (meta, inline_buf) = Self::parse_checked_xl_envelope(buf)?;
+        if !inline_buf.is_empty() {
+            xl.data.update(inline_buf);
+        }
         if !meta.is_empty() {
             let (versions_len, header_ver, meta_ver, meta) = Self::decode_validated_xl_headers(meta)?;
             xl.meta_ver = meta_ver;

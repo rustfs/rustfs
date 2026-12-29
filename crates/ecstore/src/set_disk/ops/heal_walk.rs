@@ -151,10 +151,7 @@ impl HealWalkCollector {
         let Ok(meta) = FileMeta::load_without_inline_validation(&entry.metadata) else {
             return true;
         };
-        !meta
-            .versions
-            .iter()
-            .any(|version| version.into_fileinfo(bucket, &entry.name, true).is_ok())
+        !meta.has_recoverable_version(bucket, &entry.name)
     }
 
     /// An unreadable whole-index entry has no exact version selector; keep it

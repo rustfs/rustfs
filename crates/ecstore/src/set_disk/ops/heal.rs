@@ -4109,10 +4109,7 @@ impl SetDisks {
             Err(err) => return Err(err),
         };
         if let Ok(file_meta) = rustfs_filemeta::FileMeta::load_without_inline_validation(&raw_metadata)
-            && file_meta
-                .versions
-                .iter()
-                .any(|version| version.into_fileinfo(bucket, object, true).is_ok())
+            && file_meta.has_recoverable_version(bucket, object)
         {
             return Ok(None);
         }

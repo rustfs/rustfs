@@ -789,7 +789,7 @@ impl HealTask {
                     let error = if age_exhausted {
                         Some(Error::other("heal object retry age exhausted"))
                     } else {
-                        match self
+                        let heal_attempt = self
                             .await_with_control(async {
                                 match traversal_incarnation_id {
                                     Some(expected) => {
@@ -810,8 +810,34 @@ impl HealTask {
                                     }
                                 }
                             })
+                            .await;
+                        let corrupt_attempt = match &heal_attempt {
+                            Err(Error::Storage(StorageError::FileCorrupt)) => true,
+                            Ok(storage_result) => {
+                                matches!(storage_result.error.as_ref(), Some(Error::Storage(StorageError::FileCorrupt)))
+                            }
+                            _ => false,
+                        };
+                        let heal_attempt = if emit_corrupt_entries && item.version_id.is_some() && corrupt_attempt {
+                            // The listing keeps only the metadata block, so a damaged inline payload is
+                            // first observed here. Retry with the empty selector so the single-drive
+                            // discard check verifies whole-index unreadability and preserves healthy
+                            // sibling versions.
+                            self.await_with_control(async {
+                                match traversal_incarnation_id {
+                                    Some(expected) => {
+                                        self.storage
+                                            .heal_object_at_incarnation(bucket, object, None, expected, &heal_opts)
+                                            .await
+                                    }
+                                    None => self.storage.heal_object_with_receipt(bucket, object, None, &heal_opts).await,
+                                }
+                            })
                             .await
-                        {
+                        } else {
+                            heal_attempt
+                        };
+                        match heal_attempt {
                             Ok(storage_result) if storage_result.error.is_none() => {
                                 match unavailable_recreate_error(&storage_result.item, &heal_opts) {
                                     Some(error) => Some(error),

@@ -251,6 +251,44 @@ async fn assert_corrupt_trailing_inline_preserves_healthy_index() {
     assert!(object_dir.exists(), "the healthy version's object directory must remain");
 }
 
+async fn assert_admin_remove_discards_corrupt_inline_index(prefix: bool) {
+    let bucket = if prefix {
+        "admin-discard-inline-prefix"
+    } else {
+        "admin-discard-inline-object"
+    };
+    let key = "target/small-inline.txt";
+    let fixture = single_disk_fixture(bucket).await;
+    put_versioned(&fixture.env, bucket, key, &[b'z'; 64]).await;
+    let object_dir = fixture.env.disk_paths[0].join(bucket).join(key);
+    let meta_path = object_dir.join("xl.meta");
+    let raw = tokio::fs::read(&meta_path).await.expect("read inline xl.meta");
+    assert!(raw.len() > 2, "inline xl.meta must carry a trailing payload");
+    tokio::fs::write(&meta_path, &raw[..raw.len() - 2])
+        .await
+        .expect("truncate trailing inline payload");
+
+    let heal_type = if prefix {
+        HealType::Prefix {
+            bucket: bucket.to_string(),
+            prefix: "target/".to_string(),
+        }
+    } else {
+        HealType::Object {
+            bucket: bucket.to_string(),
+            object: key.to_string(),
+            version_id: None,
+        }
+    };
+    let task = admin_task(&fixture.storage, heal_type, true, prefix);
+    task.execute()
+        .await
+        .expect("explicit admin remove should discard an inline object with a damaged payload");
+    assert_eq!(task.get_outcome().await.counters.failed, 0);
+    assert!(!meta_path.exists(), "corrupt inline xl.meta must be removed");
+    assert!(!object_dir.exists(), "empty object directory should be pruned");
+}
+
 #[test]
 #[serial]
 fn admin_object_heal_remove_discards_corrupt_single_drive_index() {
@@ -276,4 +314,20 @@ fn admin_heal_remove_preserves_healthy_index_with_corrupt_trailing_inline_data()
         "admin-heal-preserves-corrupt-trailing-inline",
         assert_corrupt_trailing_inline_preserves_healthy_index,
     );
+}
+
+#[test]
+#[serial]
+fn admin_object_heal_remove_discards_corrupt_inline_payload() {
+    run_with_large_stack("admin-object-heal-discard-corrupt-inline", || {
+        assert_admin_remove_discards_corrupt_inline_index(false)
+    });
+}
+
+#[test]
+#[serial]
+fn admin_prefix_heal_remove_discards_corrupt_inline_payload() {
+    run_with_large_stack("admin-prefix-heal-discard-corrupt-inline", || {
+        assert_admin_remove_discards_corrupt_inline_index(true)
+    });
 }
