@@ -70,14 +70,14 @@ jobs:
           [[ "${AUTO_TESTING_SHA}" =~ ^[0-9a-f]{40}$ ]]
 
       - name: Checkout exact manager candidate source
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.candidate_sha }}
           path: candidate
           persist-credentials: false
 
       - name: Checkout exact manager collector source
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rustfs/auto-testing
           ref: ${{ inputs.auto_testing_sha }}
@@ -107,7 +107,7 @@ jobs:
 
       - name: Upload manager executable identities and original diagnostics
         if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustfs-validation-manager-native-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -134,14 +134,14 @@ jobs:
           [[ "${AUTO_TESTING_SHA}" =~ ^[0-9a-f]{40}$ ]]
 
       - name: Checkout exact native candidate source
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.candidate_sha }}
           path: candidate
           persist-credentials: false
 
       - name: Checkout exact native collector source
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rustfs/auto-testing
           ref: ${{ inputs.auto_testing_sha }}
@@ -212,7 +212,7 @@ jobs:
 
       - name: Upload native executable identities and original diagnostics
         if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustfs-validation-native-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -240,14 +240,14 @@ jobs:
           [[ "${AUTO_TESTING_SHA}" =~ ^[0-9a-f]{40}$ ]]
 
       - name: Checkout exact candidate source
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.candidate_sha }}
           path: candidate
           persist-credentials: false
 
       - name: Checkout exact inspector source
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rustfs/auto-testing
           ref: ${{ inputs.auto_testing_sha }}
@@ -329,14 +329,14 @@ jobs:
 
       - name: Upload controlled C10 fixture encoder evidence
         if: ${{ always() && inputs.build_shared_heal }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustfs-validation-shared-${{ github.run_id }}-${{ github.run_attempt }}
           path: shared-tools/
           if-no-files-found: warn
 
       - name: Upload immutable validation tools
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustfs-validation-tools-${{ github.run_id }}-${{ github.run_attempt }}
           path: validation-tools/

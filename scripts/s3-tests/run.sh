@@ -1080,7 +1080,7 @@ install_python_package() {
 }
 
 if ! command -v awscurl >/dev/null 2>&1; then
-    install_python_package "awscurl==0.44" || {
+    install_python_package "awscurl==0.45" || {
         log_error "Failed to install awscurl"
         exit 1
     }
@@ -1102,7 +1102,7 @@ fi
 # Provision alt user (required by suite)
 log_info "Provisioning alt user..."
 provision_error_element='<([[:alnum:]_.-]+:)?Error([[:space:]/>])'
-# awscurl 0.44 encodes '%' again when signing a pre-escaped query. Sign
+# Avoid double-encoding '%' in pre-escaped queries. Sign
 # management URLs exactly as sent, including literal '+' and '&' in user IDs.
 admin_put() {
     local desc="$1"
@@ -1175,15 +1175,15 @@ cd "${PROJECT_ROOT}/s3-tests"
 
 # Match the weekly compatibility workflow even on runners with an older tox.
 TOX_VERSION="$(tox --version 2>/dev/null || true)"
-if [[ "${TOX_VERSION%% *}" != "4.60.0" ]]; then
-    install_python_package "tox==4.60.0" || {
-        log_error "Failed to install tox 4.60.0"
+if [[ "${TOX_VERSION%% *}" != "4.71.1" ]]; then
+    install_python_package "tox==4.71.1" || {
+        log_error "Failed to install tox 4.71.1"
         exit 1
     }
 fi
 TOX_VERSION="$(tox --version 2>/dev/null || true)"
-if [[ "${TOX_VERSION%% *}" != "4.60.0" ]]; then
-    log_error "Expected tox 4.60.0, found: ${TOX_VERSION:-unavailable}"
+if [[ "${TOX_VERSION%% *}" != "4.71.1" ]]; then
+    log_error "Expected tox 4.71.1, found: ${TOX_VERSION:-unavailable}"
     exit 1
 fi
 
@@ -1198,7 +1198,7 @@ if [ "${XDIST}" != "0" ]; then
     XDIST_ARGS="-n ${XDIST} --dist=loadgroup -o pythonpath=../scripts/s3-tests -p rustfs_s3_scheduler"
 fi
 grep -qxF "pytest-timeout==2.4.0" requirements.txt || echo "pytest-timeout==2.4.0" >> requirements.txt
-grep -qxF "tox==4.60.0" requirements.txt || echo "tox==4.60.0" >> requirements.txt
+grep -qxF "tox==4.71.1" requirements.txt || echo "tox==4.71.1" >> requirements.txt
 
 # Resolve config path (absolute path for tox)
 if [[ "${S3TESTS_CONF}" = /* ]]; then

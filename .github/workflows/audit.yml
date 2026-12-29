@@ -117,7 +117,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -129,7 +129,7 @@ jobs:
       # materialised into ~/.cargo/git — a cold clone is hundreds of MB, so the
       # cache stays.
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       # Was relying on the composite's default, which used to be "true": every
       # PR touching Cargo.toml/Cargo.lock saved a second, PR-scoped copy of this
@@ -137,7 +137,7 @@ jobs:
       # default is now "false", but state it explicitly — see
       # scripts/security/check_cache_save_if.sh.
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Same reasoning as the setup composite: true archives every
           # dependency's unpacked source tree.
@@ -148,9 +148,9 @@ jobs:
 
       - name: Install cargo-deny
         id: install-cargo-deny
-        uses: taiki-e/install-action@7623a79cdfecb99d681017af368ca353d9f49bb5 # v2
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
-          tool: cargo-deny@0.20.2
+          tool: cargo-deny@0.22.3
 
       - name: Run cargo-deny
         run: cargo deny --locked check --hide-inclusion-graph advisories sources bans licenses
@@ -171,7 +171,7 @@ jobs:
 
       - name: Upload advisory audit evidence
         if: "!cancelled() && steps.install-cargo-deny.outcome == 'success'"
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: audit-advisories-${{ github.run_number }}-${{ github.run_attempt }}
           path: artifacts/advisories
@@ -190,7 +190,7 @@ jobs:
       release_changed: ${{ steps.scope.outputs.release_changed }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -235,7 +235,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/release-transport"
           printf '{"purpose":"transport contract, not release evidence"}\n' > "$RUNNER_TEMP/release-transport/transport.json"
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-transport-contract-${{ github.run_attempt }}
           path: ${{ runner.temp }}/release-transport/transport.json
@@ -276,14 +276,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install real package managers
         run: |
           sudo apt-get update
           sudo apt-get install -y ruby ruby-dev build-essential rpm fakeroot cpio
-          sudo gem install fpm --version 1.17.0 --no-document
+          sudo gem install fpm --version 1.18.0 --no-document
       - name: Exercise accepted and substituted payloads through both recipes
         run: python3 scripts/test_release_packages.py
 
@@ -301,7 +301,7 @@ jobs:
       RELEASE_IMAGE_VARIANT: ${{ matrix.variant }}
       NO_PROXY: 127.0.0.1,localhost,::1
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install OCI tools
@@ -311,8 +311,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y skopeo
           go version
-      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Exercise real OCI packaging, startup, registry retry and conflicts
         run: python3 scripts/test_release_images.py
       - name: Verify GNU package updates reject unavailable indexes
@@ -369,12 +369,12 @@ jobs:
       pull-requests: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Dependency Review
-        uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: moderate
           allow-ghsas: GHSA-2f9f-gq7v-9h6m
@@ -402,7 +402,7 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Open or update failure-tracking issue

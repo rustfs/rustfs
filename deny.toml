@@ -20,6 +20,8 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "deny"
+# Keep transitive dependencies in scope after cargo-deny changed its default.
+unmaintained = "all"
 ignore = [
     # Review the locked reverse dependencies on 2027-01-15 in rustfs/rustfs#11045.
     # The chrono decision is independent of the two proposed transitive renewals.

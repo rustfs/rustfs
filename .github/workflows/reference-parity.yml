@@ -89,7 +89,7 @@ jobs:
       targets: ${{ steps.targets.outputs.targets }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -111,7 +111,7 @@ jobs:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -128,7 +128,7 @@ jobs:
         run: python3 scripts/e2e_binary.py build --bins --features e2e-test-hooks
 
       - name: Upload candidate binary
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reference-parity-candidate-binary
           overwrite: true
@@ -155,7 +155,7 @@ jobs:
       RERUN_CAP: "50"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -166,7 +166,7 @@ jobs:
 
       - name: Download candidate binary
         if: matrix.target.binary == 'candidate'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: reference-parity-candidate-binary
           path: target/debug
@@ -274,7 +274,7 @@ jobs:
 
       - name: Upload target report
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reference-parity-report-${{ matrix.target.name }}
           overwrite: true
@@ -294,7 +294,7 @@ jobs:
       NO_PROXY: 127.0.0.1,localhost,::1
     steps:
       - name: Checkout repository
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -312,7 +312,7 @@ jobs:
         uses: ./.github/actions/reference-binary
 
       - name: Download candidate binary
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: reference-parity-candidate-binary
           path: target/debug
@@ -392,7 +392,7 @@ jobs:
 
       - name: Upload differential reports
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reference-differential-report
           overwrite: true
@@ -408,7 +408,7 @@ jobs:
           echo "::error::the dual-stack differential failed; see the job summary for every (op, field, a, b)"
           exit 1
 
-      - name: Verify observability and middleware on the pinned reference and candidate
+      - name: Verify comparison rules, observability and middleware
         if: ${{ !cancelled() && (steps.differential.outcome == 'success' || steps.differential.outcome == 'failure') }}
         env:
           RUSTFS_E2E_REFERENCE_BINARY: ${{ steps.reference.outputs.path }}
@@ -416,9 +416,10 @@ jobs:
           set -euo pipefail
           export no_proxy="$NO_PROXY"
           test -x "$RUSTFS_E2E_REFERENCE_BINARY"
-          # Hold one verified binary receipt across all four exact selections.
+          # Use the same verified binary receipt for the comparator and both stacks.
           python3 scripts/e2e_binary.py run --features e2e-test-hooks -- bash -seuo pipefail <<'CONTRACTS'
           failed=0
+          cargo nextest run --locked -p e2e_test --lib --no-tests fail -E 'test(/^dual_stack_differential::compare::tests::/)' </dev/null || failed=1
           for contract in observability middleware; do
             for side in reference current; do
               name="dual_stack_differential::${contract}_contract::${side}_${contract}_contract"
@@ -436,12 +437,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Download target reports
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: reference-parity-report-*
           path: parity-download
@@ -469,7 +470,7 @@ jobs:
 
       - name: Upload parity diff
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reference-parity-diff
           overwrite: true

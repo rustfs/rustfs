@@ -34,8 +34,8 @@ mod scenarios;
 
 use crate::common::{RustFSTestEnvironment, init_logging, rustfs_binary_path, workspace_root};
 use compare::{
-    ACCEPTED_REFERENCE_CHANGES, ComparisonMode, Difference, Observation, PairedReceipts, Report, compare, compared_cases,
-    compared_ops, partition_differences, render, render_accepted,
+    ComparisonMode, Difference, Observation, PairedReceipts, Report, compare_stacks, compared_cases, compared_ops, render,
+    render_accepted,
 };
 use reference::{SideA, binary_version};
 use std::path::{Path, PathBuf};
@@ -164,8 +164,7 @@ async fn run_differential(label: &str, config: &PairConfig) -> Run {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis());
-    let (differences, accepted_differences) =
-        partition_differences(compare(&a, &b), config.comparison_mode(), ACCEPTED_REFERENCE_CHANGES);
+    let (differences, accepted_differences) = compare_stacks(&a, &b, config.comparison_mode(), &version_a);
     let report = Report {
         schema: 2,
         run: format!("{label}-{millis}-{}", std::process::id()),
