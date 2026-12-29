@@ -179,6 +179,21 @@ pub fn enroll<'a>(
     current_code: Option<&'a str>,
     now: OffsetDateTime,
 ) -> BoxFuture<'a, Result<MfaEnrollResponse, MfaServiceError>> {
+    enroll_for_owner(api, access_key, current_code, now, None)
+}
+
+/// Like [`enroll`], binding distributed IAM writes to the regular user's
+/// revision observed before accepting the request body. Root has no record.
+///
+/// # Errors
+/// Also rejects a changed, disabled, missing or unversioned IAM owner.
+pub fn enroll_for_owner<'a>(
+    api: Arc<IamStore>,
+    access_key: &'a str,
+    current_code: Option<&'a str>,
+    now: OffsetDateTime,
+    owner: Option<[u8; 16]>,
+) -> BoxFuture<'a, Result<MfaEnrollResponse, MfaServiceError>> {
     Box::pin(async move {
         if !store::at_rest_protection_available() {
             return Err(MfaServiceError::EnrollmentUnavailable(store::ENROLLMENT_UNAVAILABLE_REASON));
@@ -190,7 +205,7 @@ pub fn enroll<'a>(
 
         let secret_for_store = secret.clone();
         let current_code = current_code.map(str::to_string);
-        let expires_at = store::update(api, access_key, now, move |record| {
+        let expires_at = store::update_for_owner(api, access_key, now, owner, move |record| {
             authorize_enrollment(record, current_code.as_deref(), now)?;
             record.begin_enrollment(&secret_for_store, now);
             Ok::<_, MfaServiceError>(record.pending_expires_at)
@@ -221,10 +236,25 @@ pub fn activate<'a>(
     code: &'a str,
     now: OffsetDateTime,
 ) -> BoxFuture<'a, Result<RecoveryCodesResponse, MfaServiceError>> {
+    activate_for_owner(api, access_key, code, now, None)
+}
+
+/// Like [`activate`], binding distributed IAM writes to the regular user's
+/// revision observed before accepting the request body. Root has no record.
+///
+/// # Errors
+/// Also rejects a changed, disabled, missing or unversioned IAM owner.
+pub fn activate_for_owner<'a>(
+    api: Arc<IamStore>,
+    access_key: &'a str,
+    code: &'a str,
+    now: OffsetDateTime,
+    owner: Option<[u8; 16]>,
+) -> BoxFuture<'a, Result<RecoveryCodesResponse, MfaServiceError>> {
     Box::pin(async move {
         let code = code.to_string();
 
-        let plaintext = store::update(api, access_key, now, move |record| {
+        let plaintext = store::update_for_owner(api, access_key, now, owner, move |record| {
             if !record.has_pending_enrollment(now) {
                 return Err(MfaServiceError::NoPendingEnrollment);
             }

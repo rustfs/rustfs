@@ -1644,6 +1644,8 @@ fn vector_metrics_cardinality_stays_constant_and_never_leaks_sensitive_values() 
         let sentinel_vector_key = "SENTINEL_PRIVATE_DOC_KEY_9910";
         let sentinel_float_val: f32 = 0.731_951_24;
         let sentinel_float_str = format!("{sentinel_float_val}");
+        // Also catch shorter or widened float renderings without matching digits inside integer timings.
+        let sentinel_float_prefix = format!("{sentinel_float_val:.6}");
 
         let exercise_bucket_and_indexes = |bucket_name: String, index_names: Vec<String>| {
             let authed = &authed_fixture;
@@ -1849,8 +1851,8 @@ fn vector_metrics_cardinality_stays_constant_and_never_leaks_sensitive_values() 
         run_maintenance_pass().await;
 
         let scaled_vector_series = vector_series_keys();
-        assert_eq!(
-            scaled_vector_series, baseline_vector_series,
+        assert!(
+            scaled_vector_series == baseline_vector_series,
             "rustfs_vector_* metric series count MUST remain strictly constant when scaling from 2 indexes to 20 indexes across 7 buckets!"
         );
 
@@ -1871,12 +1873,9 @@ fn vector_metrics_cardinality_stays_constant_and_never_leaks_sensitive_values() 
             "failure_code",
             "direction",
         ]);
-        for (metric_name, labels) in &scaled_vector_series {
+        for (_, labels) in &scaled_vector_series {
             for key in labels.keys() {
-                assert!(
-                    allowed_label_keys.contains(key.as_str()),
-                    "unexpected label key {key:?} on metric {metric_name}"
-                );
+                assert!(allowed_label_keys.contains(key.as_str()), "unexpected vector metric label key");
             }
         }
 
@@ -1900,7 +1899,7 @@ fn vector_metrics_cardinality_stays_constant_and_never_leaks_sensitive_values() 
             sentinel_filter_value,
             sentinel_vector_key,
             sentinel_float_str.as_str(),
-            "731951",
+            sentinel_float_prefix.as_str(),
             "unconfigured_secret_field",
         ];
         for public_name in &all_public_names {
@@ -1910,16 +1909,13 @@ fn vector_metrics_cardinality_stays_constant_and_never_leaks_sensitive_values() 
         for sentinel in forbidden_sentinels {
             assert!(
                 !exported_series_json.contains(sentinel),
-                "sensitive sentinel {sentinel:?} leaked into exported metric series: {exported_series_json}"
+                "sensitive value leaked into exported metric series"
             );
             assert!(
                 !diag_json.contains(sentinel),
-                "sensitive sentinel {sentinel:?} leaked into serialized diagnostic snapshot: {diag_json}"
+                "sensitive value leaked into serialized diagnostic snapshot"
             );
-            assert!(
-                !diag_debug.contains(sentinel),
-                "sensitive sentinel {sentinel:?} leaked into Debug diagnostic snapshot"
-            );
+            assert!(!diag_debug.contains(sentinel), "sensitive value leaked into Debug diagnostic snapshot");
         }
         meter_provider.shutdown().unwrap();
     });

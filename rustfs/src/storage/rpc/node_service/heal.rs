@@ -345,6 +345,11 @@ struct NodeHealStatusVersion {
 }
 
 impl NodeHealStatusSnapshot {
+    pub(crate) fn reports_completed_healed_objects(&self) -> bool {
+        // Older payloads decode to a compatibility zero, not a measurement.
+        self.version == NODE_HEAL_STATUS_VERSION
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(
         services_enabled: bool,

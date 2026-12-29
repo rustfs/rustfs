@@ -7,6 +7,7 @@ TIER_SERVICE_NAME="${TIER_SERVICE_NAME:-rustfs-decommission-tier}"
 MC_ALIAS_NAME="${MC_ALIAS_NAME:-rustfs-decom}"
 TIER_ALIAS_NAME="${TIER_ALIAS_NAME:-rustfs-decom-tier}"
 S3_ENDPOINT="${S3_ENDPOINT:-http://127.0.0.1:9100}"
+export DECOM_ADMIN_ENDPOINT="${DECOM_ADMIN_ENDPOINT:-http://127.0.0.1:9101}"
 TIER_ENDPOINT="${TIER_ENDPOINT:-http://127.0.0.1:9200}"
 TIER_ENDPOINT_FROM_RUSTFS="${TIER_ENDPOINT_FROM_RUSTFS:-http://rustfs-decommission-tier:9000}"
 ACCESS_KEY="${ACCESS_KEY:-rustfsadmin}"
@@ -16,7 +17,7 @@ TIER_SECRET_KEY="${TIER_SECRET_KEY:-minioadmin}"
 TIER_NAME="${TIER_NAME:-COLDTIER}"
 TIER_BUCKET="${TIER_BUCKET:-rustfs-tier}"
 TIER_PREFIX="${TIER_PREFIX:-decommission-tier}"
-POOL_CMDLINE="${POOL_CMDLINE:-/data/pool1/disk{1...4}}"
+POOL_CMDLINE="${POOL_CMDLINE:-"/data/pool1/disk{1...4}"}"
 STATE_DIR="${DECOM_TIER_STATE_DIR:-.tmp/decommission-tier-lifecycle}"
 OBJECT_COUNT="${OBJECT_COUNT:-12}"
 TRANSITION_DAYS="${TRANSITION_DAYS:-0}"
@@ -47,6 +48,7 @@ Environment:
   MC_ALIAS_NAME             RustFS mc alias. Default: rustfs-decom
   TIER_ALIAS_NAME           tier backend mc alias. Default: rustfs-decom-tier
   S3_ENDPOINT               RustFS endpoint from host. Default: http://127.0.0.1:9100
+  DECOM_ADMIN_ENDPOINT      RustFS management URL. Default: http://127.0.0.1:9101
   TIER_ENDPOINT             MinIO tier endpoint from host. Default: http://127.0.0.1:9200
   TIER_ENDPOINT_FROM_RUSTFS MinIO endpoint reachable by RustFS container.
   TIER_NAME                 RustFS tier name. Must be uppercase. Default: COLDTIER
@@ -160,7 +162,7 @@ admin_request() {
     local method="$1"
     local path="$2"
     local body_file="${3:-}"
-    local url="${S3_ENDPOINT%/}/rustfs/admin/v3${path}"
+    local url="${DECOM_ADMIN_ENDPOINT%/}/rustfs/admin/v3${path}"
 
     if [[ -n "$body_file" ]]; then
         local body
@@ -200,7 +202,7 @@ wait_container_ready() {
     while (( elapsed < WAIT_TIMEOUT_SECONDS )); do
         local status
         status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$container_id")"
-        if [[ "$status" == "healthy" || "$status" == "running" ]]; then
+        if [[ "$status" == "healthy" || ( "$service" == "$TIER_SERVICE_NAME" && "$status" == "running" ) ]]; then
             echo "$service is $status"
             return
         fi
@@ -279,45 +281,59 @@ write_tier_config() {
 EOF
 }
 
-write_lifecycle_config() {
+apply_lifecycle_config() {
     local file="$1"
     local include_expiry="$2"
-    local expiry_block=""
-    if [[ "$include_expiry" == "true" ]]; then
-        expiry_block='
-      "Expiration": {
-        "Days": '"${EXPIRY_DAYS}"'
-      },'
-    fi
+    local checksum
+    require_bin python3
+    require_bin awscurl
 
-    cat >"$file" <<EOF
-{
-  "Rules": [
-    {
-      "ID": "transition-expire-prefix",
-      "Status": "Enabled",
-      "Filter": {
-        "Prefix": "${EXPIRY_PREFIX}"
-      },${expiry_block}
-      "Transition": {
-        "Days": ${TRANSITION_DAYS},
-        "StorageClass": "${TIER_NAME}"
-      }
-    },
-    {
-      "ID": "transition-decommission-prefix",
-      "Status": "Enabled",
-      "Filter": {
-        "Prefix": "${DECOM_PREFIX}"
-      },
-      "Transition": {
-        "Days": ${TRANSITION_DAYS},
-        "StorageClass": "${TIER_NAME}"
-      }
-    }
-  ]
-}
-EOF
+    # Write the S3 wire format so a zero-day transition survives client serialization.
+    checksum="$(python3 - "$file" "$include_expiry" "$EXPIRY_PREFIX" "$DECOM_PREFIX" "$TIER_NAME" "$TRANSITION_DAYS" "$EXPIRY_DAYS" <<'PY'
+from base64 import b64encode
+from hashlib import sha256
+from pathlib import Path
+from sys import argv
+from xml.etree.ElementTree import Element, SubElement, tostring
+
+path, include_expiry, expiry_prefix, decom_prefix, tier, transition_days, expiry_days = argv[1:]
+config = Element("LifecycleConfiguration", xmlns="http://s3.amazonaws.com/doc/2006-03-01/")
+for rule_id, prefix in (("transition-expire-prefix", expiry_prefix), ("transition-decommission-prefix", decom_prefix)):
+    rule = SubElement(config, "Rule")
+    SubElement(rule, "ID").text = rule_id
+    SubElement(rule, "Status").text = "Enabled"
+    condition = SubElement(SubElement(rule, "Filter"), "And")
+    SubElement(condition, "Prefix").text = prefix
+    # Keep the fixture's small objects eligible regardless of the bucket's default minimum.
+    SubElement(condition, "ObjectSizeGreaterThan").text = "0"
+    if prefix == expiry_prefix and include_expiry == "true":
+        expiration = SubElement(rule, "Expiration")
+        if int(expiry_days) == 0:
+            # S3 requires positive expiration Days. A past midnight is immediately due.
+            SubElement(expiration, "Date").text = "1970-01-02T00:00:00Z"
+        else:
+            SubElement(expiration, "Days").text = expiry_days
+    transition = SubElement(rule, "Transition")
+    SubElement(transition, "Days").text = transition_days
+    SubElement(transition, "StorageClass").text = tier
+
+body = tostring(config, encoding="utf-8")
+Path(path).write_bytes(body)
+print(b64encode(sha256(body).digest()).decode("ascii"))
+PY
+)" || return
+
+    awscurl \
+        --fail-with-body \
+        --service s3 \
+        --region us-east-1 \
+        --access_key "$ACCESS_KEY" \
+        --secret_key "$SECRET_KEY" \
+        -H "Content-Type: application/xml" \
+        -H "x-amz-checksum-sha256: ${checksum}" \
+        -X PUT \
+        --data-binary -d "@${file}" \
+        "${S3_ENDPOINT%/}/${TEST_BUCKET}?lifecycle"
 }
 
 prepare() {
@@ -339,7 +355,7 @@ prepare() {
 
     local tier_config lifecycle_config payload
     tier_config="${dir}/tier-config.json"
-    lifecycle_config="${dir}/lifecycle-transition.json"
+    lifecycle_config="${dir}/lifecycle-transition.xml"
     payload="${dir}/payload.txt"
 
     write_tier_config "$tier_config"
@@ -348,8 +364,7 @@ prepare() {
     admin_request GET "/tier/$(urlencode "$TIER_NAME")" >/dev/null
 
     mc mb --ignore-existing "${MC_ALIAS_NAME}/${TEST_BUCKET}"
-    write_lifecycle_config "$lifecycle_config" false
-    mc ilm import "${MC_ALIAS_NAME}/${TEST_BUCKET}" <"$lifecycle_config"
+    apply_lifecycle_config "$lifecycle_config" false
 
     for i in $(seq 1 "$OBJECT_COUNT"); do
         printf 'expiry object %s run %s\n' "$i" "$RUN_ID" >"$payload"
@@ -363,7 +378,8 @@ prepare() {
 
 remote_count() {
     load_state
-    mc find "${TIER_ALIAS_NAME}/${TIER_BUCKET}/${TIER_PREFIX}/${RUN_ID}" --type f 2>/dev/null | wc -l | tr -d ' '
+    mc ls --recursive --json "${TIER_ALIAS_NAME}/${TIER_BUCKET}/${TIER_PREFIX}/${RUN_ID}/" |
+        python3 -c 'import json, sys; print(sum(json.loads(line).get("type") == "file" for line in sys.stdin if line.strip()))'
 }
 
 wait_transition() {
@@ -458,11 +474,10 @@ wait_expiry_and_cleanup() {
     load_state
     local dir lifecycle_config before expected_max elapsed expired count
     dir="$(work_dir)"
-    lifecycle_config="${dir}/lifecycle-expire.json"
-    write_lifecycle_config "$lifecycle_config" true
+    lifecycle_config="${dir}/lifecycle-expire.xml"
 
     before="$(remote_count)"
-    mc ilm import "${MC_ALIAS_NAME}/${TEST_BUCKET}" <"$lifecycle_config"
+    apply_lifecycle_config "$lifecycle_config" true
     restart_rustfs
     start_get_load
 
@@ -506,7 +521,7 @@ verify_decommission() {
     load_state
     local after
     for i in $(seq 1 "$OBJECT_COUNT"); do
-        mc stat "${MC_ALIAS_NAME}/${TEST_BUCKET}/${DECOM_PREFIX}obj-${i}.txt" >/dev/null
+        mc cat "${MC_ALIAS_NAME}/${TEST_BUCKET}/${DECOM_PREFIX}obj-${i}.txt" >/dev/null
     done
 
     after="$(remote_count)"
@@ -543,8 +558,10 @@ capture_decommission_status() {
 
 status() {
     load_state
+    local count
+    count="$(remote_count)"
     echo "bucket: ${TEST_BUCKET}"
-    echo "tier backend objects: $(remote_count)"
+    echo "tier backend objects: ${count}"
     admin_request GET "/tier-stats?tier=$(urlencode "$TIER_NAME")" || true
     echo
     ./scripts/test/decommission_validation.sh status "$MC_ALIAS_NAME" "$POOL_CMDLINE" || true

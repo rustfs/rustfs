@@ -109,7 +109,7 @@ mod tests {
             "/rustfs/admin/v3/target/list",
         ] {
             let (status, body) = admin_request(
-                &harness.env.url,
+                &harness.env.management_url()?,
                 http::Method::GET,
                 path,
                 None,
@@ -191,7 +191,7 @@ mod tests {
         .await?;
 
         let heal_body = r#"{"recursive":true,"dryRun":false,"remove":false,"recreate":true,"scanMode":2,"updateParity":false,"nolock":false}"#;
-        let heal_url = format!("{}/rustfs/admin/v3/heal/{}?forceStart=true", harness.env.url, bucket);
+        let heal_url = format!("{}/rustfs/admin/v3/heal/{}?forceStart=true", harness.env.management_url()?, bucket);
         start_root_heal_when_control_ready(&heal_url, heal_body, &harness.env.access_key, &harness.env.secret_key).await?;
 
         let keys_to_verify: Vec<String> = manifest.iter().map(|(k, _)| k.clone()).collect();
@@ -259,7 +259,7 @@ mod tests {
         assert_ready_and_admin_endpoints(&harness, "after replaced-disk restart").await?;
 
         let heal_body = r#"{"recursive":true,"dryRun":false,"remove":false,"recreate":true,"scanMode":2,"updateParity":false,"nolock":false}"#;
-        let heal_url = format!("{}/rustfs/admin/v3/heal/{}?forceStart=true", harness.env.url, bucket);
+        let heal_url = format!("{}/rustfs/admin/v3/heal/{}?forceStart=true", harness.env.management_url()?, bucket);
         start_root_heal_when_control_ready(&heal_url, heal_body, &harness.env.access_key, &harness.env.secret_key).await?;
 
         let mut remaining: HashSet<String> = manifest.iter().map(|(k, _)| k.clone()).collect();

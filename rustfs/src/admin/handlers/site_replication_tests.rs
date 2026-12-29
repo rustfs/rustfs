@@ -319,6 +319,7 @@ fn replicated_sts_item(item_type: &str) -> SRIAMItem {
             session_token: "not-a-valid-session-token".to_string(),
             parent_user: "replicated-sts-parent".to_string(),
             parent_policy_mapping: String::new(),
+            parent_updated_at: None,
             api_version: Some(SITE_REPL_API_VERSION.to_string()),
         }),
         updated_at: Some(OffsetDateTime::UNIX_EPOCH),
@@ -914,6 +915,63 @@ async fn durable_iam_state_apply_iam_item_create_upsert_converges_expired_servic
 
 #[tokio::test]
 #[serial]
+async fn durable_iam_state_oidc_logout_blocks_late_console_grants() {
+    publish_ready_iam_context().await;
+    let iam = current_iam_handle().unwrap();
+    let now = OffsetDateTime::now_utc();
+    let subject = URL_SAFE_NO_PAD.encode_to_string(Uuid::new_v4().as_bytes().repeat(2));
+    let mut logout = sr_item(rustfs_madmin::SR_IAM_ITEM_CONSOLE_LOGOUT, now);
+    assert!(apply_iam_item(logout.clone()).await.is_err());
+    logout.console_logout = Some(rustfs_madmin::SRConsoleLogout {
+        target: subject.clone(),
+        subject: Some(subject.clone()),
+        id: URL_SAFE_NO_PAD.encode_to_string(Uuid::new_v4().as_bytes().repeat(2)),
+        issued_at: now.unix_timestamp(),
+        expires_at: now.unix_timestamp() + 3600,
+    });
+    apply_iam_item(logout).await.unwrap();
+
+    for delta in [0, 1] {
+        let parent = "replicated-console-parent";
+        let claims = HashMap::from([
+            ("iss".to_owned(), serde_json::json!("rustfs-oidc")),
+            ("oidc_provider".to_owned(), serde_json::json!("default")),
+            ("sub".to_owned(), serde_json::json!("alice")),
+            ("parent".to_owned(), serde_json::json!(parent)),
+            (OIDC_VIRTUAL_PARENT_CLAIM.to_owned(), serde_json::json!(parent)),
+            ("exp".to_owned(), serde_json::json!(now.unix_timestamp() + 3600)),
+            (
+                "x-rustfs-internal-oidc-console".to_owned(),
+                serde_json::json!({
+                    "subject": subject, "sid": null, "issued_at": now.unix_timestamp() + delta,
+                }),
+            ),
+        ]);
+        let cred =
+            rustfs_policy::auth::get_new_credentials_with_metadata(&claims, &current_token_signing_key().unwrap()).unwrap();
+        let mut item = sr_item(SR_IAM_ITEM_STS_ACC, now);
+        item.sts_credential = Some(SRSTSCredential {
+            access_key: cred.access_key.clone(),
+            secret_key: cred.secret_key,
+            session_token: cred.session_token,
+            parent_user: parent.to_owned(),
+            ..Default::default()
+        });
+        let mut stamped = item.clone();
+        stamped.sts_credential.as_mut().unwrap().parent_updated_at = Some(now);
+        let err = apply_iam_item(stamped)
+            .await
+            .expect_err("a Console grant cannot carry a regular parent revision");
+        assert_eq!(*err.code(), S3ErrorCode::InvalidRequest);
+        assert!(!iam.check_key(&cred.access_key).await.unwrap().1);
+
+        apply_iam_item(item).await.unwrap();
+        assert_eq!(iam.check_key(&cred.access_key).await.unwrap().1, delta > 0);
+    }
+}
+
+#[tokio::test]
+#[serial]
 async fn durable_iam_state_apply_iam_item_accepts_minio_sts_account_item_type() {
     publish_ready_iam_context().await;
 
@@ -1253,6 +1311,12 @@ async fn spawn_recording_tls_server(
             }
         }
         let method = std::str::from_utf8(&request).ok()?.split_whitespace().next()?.to_string();
+        if method == "HEAD" {
+            let headers = std::str::from_utf8(&request).unwrap().to_ascii_lowercase();
+            assert!(headers.starts_with("head / http/"));
+            assert!(!headers.contains("authorization:"));
+            assert!(!headers.contains("x-amz-security-token:"));
+        }
         stream.write_all(response).await.ok()?;
         Some(method)
     });
@@ -1284,10 +1348,12 @@ fn persisted_peer_connection_errors_are_internal_and_refresh_can_use_valid_candi
         },
         ..Default::default()
     };
-    let candidates = endpoint_refresh_route_endpoints(&invalid_peer, &pending)
-        .expect("valid replacement endpoint must survive invalid persisted endpoint");
-    assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0].endpoint(), "https://replacement.example.com");
+    assert!(std::ptr::eq(endpoint_refresh_peer(&invalid_peer, &pending), &pending.peer));
+    let other = PeerInfo {
+        deployment_id: "other".into(),
+        ..Default::default()
+    };
+    assert!(std::ptr::eq(endpoint_refresh_peer(&other, &pending), &other));
 }
 
 #[tokio::test]
@@ -1300,7 +1366,7 @@ async fn peer_admin_transport_uses_full_connection_for_get_and_put() {
                 .await;
         let ca_connection =
             PeerConnection::new(&ca_endpoint, false, &ca_identity.cert_pem).expect("production custom-CA peer connection");
-        let get_body = PeerAdminRequest::get(&ca_connection, "/rustfs/admin/v3/site-replication/metainfo", "ak")
+        let get_body = PeerAdminRequest::get(&ca_connection, "/rustfs/admin/peer/v5/siteReplication/metadata", "ak")
             .send_get("sk")
             .await
             .expect("production custom-CA GET");
@@ -1312,7 +1378,7 @@ async fn peer_admin_transport_uses_full_connection_for_get_and_put() {
             spawn_recording_tls_server(&skip_identity, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
                 .await;
         let skip_connection = PeerConnection::new(&skip_endpoint, true, "").expect("production skip-verify peer connection");
-        let (status, put_body) = PeerAdminRequest::put(&skip_connection, "/rustfs/admin/v3/site-replication/peer/edit", "ak")
+        let (status, put_body) = PeerAdminRequest::put(&skip_connection, "/rustfs/admin/peer/v5/siteReplication/edit", "ak")
             .send_raw("sk", Some(&serde_json::json!({"peer": "test"})))
             .await
             .expect("production skip-verify PUT");
@@ -1854,7 +1920,7 @@ fn test_pending_endpoint_refresh_ack_merge_is_monotonic() {
 fn a_pending_endpoint_refresh_still_drains_the_retry_queue() {
     let source = include_str!("site_replication.rs");
     let body = source
-        .split("fn reconcile_site_replication_wiring()")
+        .split("fn reconcile_site_replication_wiring(")
         .nth(1)
         .and_then(|rest| rest.split("fn send_site_replication_bootstrap_plan").next())
         .expect("reconcile function body");
@@ -1878,7 +1944,7 @@ fn a_pending_endpoint_refresh_still_drains_the_retry_queue() {
 fn reconcile_redrives_a_pending_endpoint_refresh() {
     let source = include_str!("site_replication.rs");
     let body = source
-        .split("fn reconcile_site_replication_wiring()")
+        .split("fn reconcile_site_replication_wiring(")
         .nth(1)
         .and_then(|rest| rest.split("fn send_site_replication_bootstrap_plan").next())
         .expect("reconcile function body");
@@ -1916,6 +1982,33 @@ fn test_internal_endpoint_refresh_retry_is_strictly_idempotent() {
             ..committed
         }
     ));
+}
+
+#[tokio::test]
+async fn proposed_data_tls_is_checked_without_admin_credentials_or_fallback() {
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        let identity = test_tls_identity();
+        for (response, accepted) in [
+            (
+                b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".as_slice(),
+                true,
+            ),
+            (
+                b"HTTP/1.1 307 Temporary Redirect\r\nlocation: /other\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .as_slice(),
+                false,
+            ),
+        ] {
+            let (endpoint, server) = spawn_recording_tls_server(&identity, response).await;
+            let proposed = PeerInfo {
+                ca_cert_pem: identity.cert_pem.clone(),
+                ..peer("remote", &endpoint)
+            };
+            assert_eq!(probe_peer_data_transport(&proposed).await.is_ok(), accepted);
+            assert_eq!(server.await.unwrap().as_deref(), Some("HEAD"));
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -2053,109 +2146,118 @@ fn test_tls_capability_gates_run_before_add_or_edit_state_side_effects() {
     );
     assert!(
         edit.find("require_edit_peer_tls_capability").expect("edit capability gate")
-            < edit.find("update_site_replication_state(").expect("state commit"),
+            < edit.find("update_site_replication_topology(").expect("state commit"),
         "edit capability gate must run before the state is committed"
     );
 }
 
 #[derive(Clone, Default)]
-struct LegacyPeerTestState {
+struct RefreshPeerTestState {
     requests: Arc<StdMutex<Vec<String>>>,
-    minio_operation_supported: Arc<AtomicBool>,
+    supported: Arc<AtomicBool>,
 }
 
-async fn legacy_peer_test_handler(State(state): State<LegacyPeerTestState>, method: Method, uri: Uri) -> (StatusCode, String) {
-    state
-        .requests
-        .lock()
-        .expect("legacy peer request log")
-        .push(format!("{method} {}", uri.path_and_query().map_or("/", |value| value.as_str())));
-    match (method, uri.path()) {
-        (Method::GET, "/minio/admin/v3/site-replication/metainfo") => {
-            (StatusCode::OK, r#"{"Buckets":{"photos":{}}}"#.to_string())
-        }
-        (Method::PUT, "/minio/admin/v3/site-replication/peer/edit") => (StatusCode::OK, String::new()),
-        (Method::PUT, "/minio/admin/v3/site-replication/peer/bucket-ops")
-            if !uri
-                .query()
-                .is_some_and(|query| query.contains("operation=ConfigureReplication"))
-                || state.minio_operation_supported.load(Ordering::Relaxed) =>
-        {
-            (StatusCode::OK, String::new())
-        }
-        _ => (StatusCode::NOT_FOUND, String::new()),
+async fn refresh_peer_test_handler(State(state): State<RefreshPeerTestState>, method: Method, uri: Uri) -> (StatusCode, String) {
+    let path = uri.path_and_query().map_or("/", |value| value.as_str());
+    state.requests.lock().unwrap().push(format!("{method} {path}"));
+    if method == Method::PUT
+        && state.supported.load(Ordering::Relaxed)
+        && matches!(path, SITE_REPLICATION_PEER_EDIT_CAPABILITY_PATH | SITE_REPLICATION_PEER_EDIT_REFRESH_PATH)
+    {
+        return (StatusCode::OK, r#"{"success":true}"#.to_owned());
     }
+    (StatusCode::NOT_FOUND, String::new())
 }
 
 #[tokio::test]
 #[serial]
-async fn legacy_endpoint_refresh_executes_peer_edit_and_bucket_repair() {
-    temp_env::async_with_vars(
-        [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))],
-        legacy_endpoint_refresh_executes_peer_edit_and_bucket_repair_inner(),
-    )
-    .await;
-}
-
-async fn legacy_endpoint_refresh_executes_peer_edit_and_bucket_repair_inner() {
-    let listener = match TcpListener::bind("127.0.0.1:0").await {
-        Ok(listener) => listener,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
-        Err(err) => panic!("bind legacy peer test server: {err}"),
-    };
-    let endpoint = format!("http://{}", listener.local_addr().expect("legacy peer test address"));
-    let state = LegacyPeerTestState::default();
-    state.minio_operation_supported.store(true, Ordering::Relaxed);
-    let requests = state.requests.clone();
-    let minio_operation_supported = state.minio_operation_supported.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, Router::new().fallback(any(legacy_peer_test_handler)).with_state(state))
-            .await
-            .expect("serve legacy peer test requests");
-    });
-
-    let target = PeerInfo {
-        deployment_id: "remote".to_string(),
-        endpoint: endpoint.clone(),
-        ..Default::default()
-    };
-    let pending = PendingEndpointRefresh {
-        id: "refresh-legacy".to_string(),
-        peer: PeerInfo {
-            deployment_id: "remote".to_string(),
-            endpoint,
+async fn endpoint_refresh_uses_one_registered_origin_and_never_replays_bucket_edits() {
+    temp_env::async_with_vars([(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))], async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let data = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let state = RefreshPeerTestState::default();
+        let requests = state.requests.clone();
+        let supported = state.supported.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(any(refresh_peer_test_handler)).with_state(state))
+                .await
+                .unwrap();
+        });
+        let peer = PeerInfo {
+            deployment_id: "unregistered".into(),
+            endpoint: format!("http://{}", data.local_addr().unwrap()),
             ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    refresh_legacy_peer_bucket_targets(&target, &pending, "site-replicator-0", "test-secret")
+        };
+        let pending = PendingEndpointRefresh {
+            id: "refresh".into(),
+            peer: peer.clone(),
+            ..Default::default()
+        };
+        assert!(
+            send_endpoint_refresh_admin_request_raw(
+                &peer,
+                &pending,
+                SITE_REPLICATION_PEER_EDIT_CAPABILITY_PATH,
+                "site-replicator-0",
+                "test-secret",
+                &()
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), data.accept())
+                .await
+                .is_err()
+        );
+        let connection = PeerConnection::new(&endpoint, false, "").unwrap();
+        let client = site_replication_client_for(&connection).await.unwrap();
+        let transport = PeerTransport { connection, client };
+        let probe = || {
+            send_refresh(
+                &transport,
+                SITE_REPLICATION_PEER_EDIT_CAPABILITY_PATH,
+                "site-replicator-0",
+                "test-secret",
+                &(),
+            )
+        };
+        let (status, body) = probe().await.unwrap();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(require_endpoint_refresh(&peer, status, &body).is_err());
+        assert_eq!(
+            requests.lock().unwrap().as_slice(),
+            [format!("PUT {SITE_REPLICATION_PEER_EDIT_CAPABILITY_PATH}")]
+        );
+        requests.lock().unwrap().clear();
+        supported.store(true, Ordering::Relaxed);
+        let (status, body) = probe().await.unwrap();
+        require_endpoint_refresh(&peer, status, &body).unwrap();
+        let request = EndpointRefreshRequest {
+            id: pending.id,
+            peer: peer.clone(),
+        };
+        let (status, body) = send_refresh(
+            &transport,
+            SITE_REPLICATION_PEER_EDIT_REFRESH_PATH,
+            "site-replicator-0",
+            "test-secret",
+            &request,
+        )
         .await
-        .expect("legacy peer endpoint refresh");
-    assert_eq!(
-        *requests.lock().expect("legacy peer request log"),
-        vec![
-            "PUT /minio/admin/v3/site-replication/peer/edit".to_string(),
-            "GET /minio/admin/v3/site-replication/metainfo?buckets=true".to_string(),
-            "PUT /minio/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=ConfigureReplication".to_string(),
-        ]
-    );
-
-    requests.lock().expect("legacy peer request log").clear();
-    minio_operation_supported.store(false, Ordering::Relaxed);
-    refresh_legacy_peer_bucket_targets(&target, &pending, "site-replicator-0", "test-secret")
-        .await
-        .expect("legacy RustFS peer endpoint refresh");
-    server.abort();
-    assert_eq!(
-        *requests.lock().expect("legacy peer request log"),
-        vec![
-            "PUT /minio/admin/v3/site-replication/peer/edit".to_string(),
-            "GET /minio/admin/v3/site-replication/metainfo?buckets=true".to_string(),
-            "PUT /minio/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=ConfigureReplication".to_string(),
-            "PUT /minio/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=configure-replication".to_string(),
-        ]
-    );
+        .unwrap();
+        parse_endpoint_refresh_status(&peer, &endpoint_refresh_response(&peer, status, body).unwrap()).unwrap();
+        assert_eq!(
+            requests.lock().unwrap().as_slice(),
+            [
+                format!("PUT {SITE_REPLICATION_PEER_EDIT_CAPABILITY_PATH}"),
+                format!("PUT {SITE_REPLICATION_PEER_EDIT_REFRESH_PATH}"),
+            ]
+        );
+        server.abort();
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -2774,7 +2876,7 @@ fn test_sr_peer_edit_handler_uses_site_replication_operation_action() {
     // lock would let the check pass on one snapshot and the write land on
     // another — which is the interleaving the fence exists to reject.
     assert!(
-        handler_block.contains("update_site_replication_state_when_changed(move |state| {"),
+        handler_block.contains("update_site_replication_topology_when_changed(move |state| {"),
         "SRPeerEditHandler must take the fence decision inside the state transaction"
     );
     assert!(
@@ -3706,6 +3808,67 @@ fn ghsa_99r2_peer_join_handler_enforces_owner_bootstrap_and_replicator_rotation(
 }
 
 #[test]
+fn test_peer_state_metainfo_matches_filtered_inventory() {
+    let uri: Uri = "/rustfs/admin/v3/site-replication/metainfo?peer-state=true"
+        .parse()
+        .expect("peer state URI");
+    let (local, mut state) = ilm_expiry_group_state(true);
+    state.updated_at = Some(OffsetDateTime::UNIX_EPOCH);
+
+    let mut full = SRInfo {
+        enabled: true,
+        name: local.name.clone(),
+        deployment_id: local.deployment_id.clone(),
+        state: SRStateInfo {
+            name: local.name.clone(),
+            peers: state.peers.clone(),
+            updated_at: state.updated_at,
+            api_version: Some(SITE_REPL_API_VERSION.to_string()),
+        },
+        api_version: Some(SITE_REPL_API_VERSION.to_string()),
+        ..Default::default()
+    };
+    full.buckets.entry("photos".to_string()).or_default();
+    full.replication_cfg.entry("photos".to_string()).or_default();
+    full.ilm_expiry_rules.entry("expire".to_string()).or_default();
+    full.policies.entry("readonly".to_string()).or_default();
+    full.user_info_map.entry("alice".to_string()).or_default();
+    full.user_policies.entry("alice".to_string()).or_default();
+    full.group_desc_map.entry("readers".to_string()).or_default();
+    full.group_policies.entry("readers".to_string()).or_default();
+
+    let expected = filter_sr_info(full, &sr_status_options(&uri));
+    let actual = peer_state_metainfo(&uri, &state, &local).expect("peer state needs no inventory");
+    assert_eq!(
+        serde_json::to_value(actual).expect("peer state response"),
+        serde_json::to_value(expected).expect("filtered inventory response")
+    );
+}
+
+#[test]
+fn test_peer_state_metainfo_requires_standalone_probe() {
+    let (local, state) = ilm_expiry_group_state(false);
+    for suffix in [
+        "",
+        "?peer-state=false",
+        "?peer-state",
+        "?peer-state=true&peer-state=false",
+        "?buckets=true&peer-state=true",
+        "?peer-state=true&policies=true",
+        "?peer-state=true&users=true",
+        "?peer-state=true&groups=true",
+        "?peer-state=true&metrics=true",
+        "?peer-state=true&ilm-expiry-rules=true",
+        "?peer-state=true&entity=bucket&entityvalue=photos",
+    ] {
+        let uri: Uri = format!("/rustfs/admin/v3/site-replication/metainfo{suffix}")
+            .parse()
+            .expect("metainfo URI");
+        assert!(peer_state_metainfo(&uri, &state, &local).is_none(), "inventory required for {uri}");
+    }
+}
+
+#[test]
 fn test_sr_metainfo_path_preserves_status_query() {
     let uri: Uri = "/rustfs/admin/v3/site-replication/status?buckets=true&entity=bucket&entityvalue=photos"
         .parse()
@@ -3713,7 +3876,7 @@ fn test_sr_metainfo_path_preserves_status_query() {
 
     assert_eq!(
         sr_metainfo_path(&uri),
-        "/rustfs/admin/v3/site-replication/metainfo?buckets=true&entity=bucket&entityvalue=photos"
+        "/rustfs/admin/peer/v5/siteReplication/metadata?buckets=true&entity=bucket&entityvalue=photos"
     );
 }
 
@@ -3946,6 +4109,226 @@ async fn test_site_replication_devnull_drains_body_beyond_admin_cap() {
         .expect("devnull must drain bodies larger than the admin body cap");
 }
 
+#[test]
+fn test_site_replication_devnull_rejects_invalid_and_oversized_content_length() {
+    use http::HeaderValue;
+
+    let mut exact = HeaderMap::new();
+    exact.insert(
+        CONTENT_LENGTH,
+        HeaderValue::from_str(&SITE_REPLICATION_DEVNULL_MAX_BYTES.to_string()).expect("valid header"),
+    );
+    validate_site_replication_devnull_content_length(&exact).expect("exact limit should succeed");
+
+    let mut invalid = HeaderMap::new();
+    invalid.insert(CONTENT_LENGTH, HeaderValue::from_static("not-a-number"));
+    let err = validate_site_replication_devnull_content_length(&invalid)
+        .expect_err("malformed content length must fail before reading the stream");
+    assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+
+    let mut oversized = HeaderMap::new();
+    oversized.insert(
+        CONTENT_LENGTH,
+        HeaderValue::from_str(&(SITE_REPLICATION_DEVNULL_MAX_BYTES + 1).to_string()).expect("valid header"),
+    );
+    let err = validate_site_replication_devnull_content_length(&oversized)
+        .expect_err("oversized content length must fail before reading the stream");
+    assert_eq!(err.code(), &S3ErrorCode::EntityTooLarge);
+
+    let mut conflicting = HeaderMap::new();
+    conflicting.append(CONTENT_LENGTH, HeaderValue::from_static("10"));
+    conflicting.append(CONTENT_LENGTH, HeaderValue::from_static("20"));
+    let err = validate_site_replication_devnull_content_length(&conflicting)
+        .expect_err("conflicting content lengths must fail before reading the stream");
+    assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+}
+
+#[tokio::test]
+async fn test_site_replication_devnull_enforces_byte_limit_while_streaming() {
+    use bytes::Bytes;
+    use rustfs_s3_types::StdError;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    drain_site_replication_devnull_with_limits(Body::from(vec![0u8; 4]), 4, Duration::from_secs(1))
+        .await
+        .expect("stream at the byte limit should succeed");
+
+    let err = drain_site_replication_devnull_with_limits(Body::from(vec![0u8; 5]), 4, Duration::from_secs(1))
+        .await
+        .expect_err("stream over the byte limit must fail");
+    assert_eq!(err.code(), &S3ErrorCode::EntityTooLarge);
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(2);
+    tx.send(Ok(Bytes::from_static(b"abcd"))).await.expect("send first chunk");
+    tx.send(Ok(Bytes::from_static(b"e"))).await.expect("send overflowing chunk");
+    let err = drain_site_replication_devnull_with_limits(Body::from_stream(ReceiverStream::new(rx)), 4, Duration::from_secs(1))
+        .await
+        .expect_err("chunked stream over the byte limit must fail");
+    assert_eq!(err.code(), &S3ErrorCode::EntityTooLarge);
+    assert!(
+        tx.send(Ok(Bytes::from_static(b"f"))).await.is_err(),
+        "overflow must drop the request body and cancel its upstream receiver"
+    );
+}
+
+#[tokio::test]
+async fn test_site_replication_devnull_enforces_duration_limit() {
+    use bytes::Bytes;
+    use rustfs_s3_types::StdError;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(1);
+    let body = Body::from_stream(ReceiverStream::new(rx));
+
+    let err = drain_site_replication_devnull_with_limits(body, 4, Duration::ZERO)
+        .await
+        .expect_err("stalled stream must time out");
+    assert_eq!(err.code(), &S3ErrorCode::RequestTimeout);
+    assert!(
+        tx.send(Ok(Bytes::from_static(b"late"))).await.is_err(),
+        "timeout must drop the request body and cancel its upstream receiver"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_site_replication_devnull_production_limits_enforce_advertised_timeout() {
+    use bytes::Bytes;
+    use rustfs_s3_types::StdError;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(1);
+    let task = tokio::spawn(drain_site_replication_devnull(Body::from_stream(ReceiverStream::new(rx))));
+
+    tokio::task::yield_now().await;
+    tokio::time::advance(SITE_REPLICATION_DEVNULL_MAX_DURATION + Duration::from_millis(1)).await;
+
+    let err = task
+        .await
+        .expect("production drain task must not panic")
+        .expect_err("stalled production stream must time out at the advertised limit");
+    assert_eq!(err.code(), &S3ErrorCode::RequestTimeout);
+    assert!(
+        tx.send(Ok(Bytes::from_static(b"late"))).await.is_err(),
+        "production timeout must drop the request body and cancel its upstream receiver"
+    );
+}
+
+#[test]
+#[serial]
+fn test_site_replication_devnull_admission_fails_fast_and_recovers() {
+    let permits = (0..SITE_REPLICATION_DEVNULL_MAX_CONCURRENCY)
+        .map(|_| acquire_site_replication_devnull_permit().expect("admission slot"))
+        .collect::<Vec<_>>();
+    let err = acquire_site_replication_devnull_permit().expect_err("exhausted admission must fail");
+    assert_eq!(err.code(), &S3ErrorCode::SlowDown);
+
+    drop(permits);
+    let _permit = acquire_site_replication_devnull_permit().expect("released admission slots must be reusable");
+}
+
+#[test]
+#[serial]
+fn test_site_replication_devnull_handler_enforces_content_length_and_concurrency() {
+    use crate::admin::operation::test_support::TestRequest;
+    use crate::admin::runtime_sources::{AppContext, publish_test_app_context};
+    use crate::app::gating_test_env::run_isolated_root_test;
+    use bytes::Bytes;
+    use rustfs_iam::store::{
+        Store as _,
+        object::{IAM_CONFIG_PREFIX, ObjectStore},
+    };
+    use rustfs_s3_types::StdError;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    run_isolated_root_test("site-replication-devnull-bounds", || async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(dir.path())
+            .disk_count(1)
+            .build()
+            .await;
+        ObjectStore::new(Arc::clone(&env.ecstore))
+            .save_iam_config(serde_json::json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .expect("seed IAM format");
+        let iam = rustfs_iam::build_iam_sys(Arc::clone(&env.ecstore)).await.expect("build IAM");
+        let root = rustfs_credentials::Credentials {
+            access_key: "sr-devnull-root".to_owned(),
+            secret_key: "srDevnullRootSecret123".to_owned(),
+            ..Default::default()
+        };
+        let app = Arc::new(AppContext::with_default_interfaces(
+            Arc::clone(&env.ecstore),
+            iam,
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
+        ));
+        assert!(app.publish_action_credentials(root.clone()));
+        publish_test_app_context(app);
+
+        // Oversized Content-Length fails before consuming the body or leaking permits.
+        let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(1);
+        let req = TestRequest::new(Method::POST, SITE_REPLICATION_DEVNULL_PATH)
+            .credentials(&root.access_key, &root.secret_key, None)
+            .header("content-length", &(SITE_REPLICATION_DEVNULL_MAX_BYTES + 1).to_string())
+            .body(Body::from_stream(ReceiverStream::new(rx)))
+            .build();
+        let err = SiteReplicationDevNullHandler {}
+            .call(req, Params::new())
+            .await
+            .expect_err("oversized Content-Length must be rejected");
+        assert_eq!(err.code(), &S3ErrorCode::EntityTooLarge);
+        assert!(
+            tx.send(Ok(Bytes::from_static(b"unread"))).await.is_err(),
+            "oversized rejection must drop unread body"
+        );
+        assert_eq!(
+            SITE_REPLICATION_DEVNULL_ADMISSION.available_permits(),
+            SITE_REPLICATION_DEVNULL_MAX_CONCURRENCY
+        );
+
+        // Exhausted concurrency rejects immediately with SlowDown without reading the body.
+        let permits = (0..SITE_REPLICATION_DEVNULL_MAX_CONCURRENCY)
+            .map(|_| acquire_site_replication_devnull_permit().expect("admission slot"))
+            .collect::<Vec<_>>();
+        let (tx, rx) = mpsc::channel::<Result<Bytes, StdError>>(1);
+        let req = TestRequest::new(Method::POST, SITE_REPLICATION_DEVNULL_PATH)
+            .credentials(&root.access_key, &root.secret_key, None)
+            .body(Body::from_stream(ReceiverStream::new(rx)))
+            .build();
+        let err = SiteReplicationDevNullHandler {}
+            .call(req, Params::new())
+            .await
+            .expect_err("exhausted concurrency must return SlowDown");
+        assert_eq!(err.code(), &S3ErrorCode::SlowDown);
+        assert!(
+            tx.send(Ok(Bytes::from_static(b"unread"))).await.is_err(),
+            "concurrency rejection must drop unread body"
+        );
+        drop(permits);
+
+        // Once permits are released, a valid request succeeds and releases its permit.
+        let req = TestRequest::new(Method::POST, SITE_REPLICATION_DEVNULL_PATH)
+            .credentials(&root.access_key, &root.secret_key, None)
+            .header("content-length", "4")
+            .body(Body::from(vec![b'a'; 4]))
+            .build();
+        let resp = SiteReplicationDevNullHandler {}
+            .call(req, Params::new())
+            .await
+            .expect("valid request should succeed after permits recover");
+        assert_eq!(resp.into_parts().0, StatusCode::NO_CONTENT);
+        assert_eq!(
+            SITE_REPLICATION_DEVNULL_ADMISSION.available_permits(),
+            SITE_REPLICATION_DEVNULL_MAX_CONCURRENCY
+        );
+    });
+}
+
 #[tokio::test]
 #[serial]
 async fn test_add_bootstrap_scope_only_allows_expected_bucket_setup_until_guard_drops() {
@@ -3997,8 +4380,10 @@ fn test_add_bootstrap_token_round_trips_from_join_to_bucket_operation() {
     let join_path = with_site_replication_bootstrap_token(SITE_REPLICATION_PEER_JOIN_PATH, &token);
     let join_uri: Uri = join_path.parse().expect("parse peer join path");
     let received_token = site_replication_bootstrap_token(&join_uri).expect("peer join bootstrap token");
-    let bucket_path =
-        with_site_replication_bootstrap_token(&bootstrap_bucket_op_path("photos", "configure-replication"), &received_token);
+    let bucket_path = with_site_replication_bootstrap_token(
+        &rustfs_site_replication::bootstrap_bucket_op_path("photos", "configure-replication"),
+        &received_token,
+    );
     let bucket_uri: Uri = bucket_path.parse().expect("parse bucket operation path");
     let query = query_pairs(&bucket_uri);
 
@@ -4073,6 +4458,54 @@ async fn test_lifecycle_guard_acquire_times_out_with_retryable_503() {
         .expect("acquire after release");
 }
 
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn test_heavy_reconcile_waits_for_lifecycle_lock() {
+    let holder = SiteReplicationLifecycleGuard::acquire().await.expect("hold lifecycle lock");
+    let mut heavy = reconcile_site_replication_wiring(CancellationToken::new());
+    assert!(futures::poll!(heavy.as_mut()).is_pending());
+
+    let mut light = reconcile_site_replication_retry_drain(CancellationToken::new());
+    assert!(futures::poll!(light.as_mut()).is_ready());
+
+    drop(holder);
+    tokio::time::timeout(Duration::from_secs(1), heavy)
+        .await
+        .expect("heavy reconcile should resume on the same tick after the lock is released");
+}
+
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn test_heavy_reconcile_times_out_waiting_for_lifecycle_lock() {
+    let _holder = SiteReplicationLifecycleGuard::acquire().await.expect("hold lifecycle lock");
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(
+        SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT + Duration::from_secs(1),
+        reconcile_site_replication_wiring(CancellationToken::new()),
+    )
+    .await
+    .expect("heavy reconcile must stop waiting at the lifecycle deadline");
+    assert!(started.elapsed() >= SITE_REPLICATION_LIFECYCLE_LOCK_TIMEOUT);
+}
+
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn test_heavy_reconcile_cancels_while_waiting_for_lifecycle_lock() {
+    let holder = SiteReplicationLifecycleGuard::acquire().await.expect("hold lifecycle lock");
+    let shutdown = CancellationToken::new();
+    let mut heavy = reconcile_site_replication_wiring(shutdown.clone());
+    assert!(futures::poll!(heavy.as_mut()).is_pending());
+
+    shutdown.cancel();
+    assert!(
+        futures::poll!(heavy.as_mut()).is_ready(),
+        "shutdown must end the wait while the lifecycle lock is still held"
+    );
+
+    drop(holder);
+    assert!(SiteReplicationLifecycleGuard::try_acquire().is_some());
+}
+
 /// The 30-second retry drain holds the lifecycle lock for its admission check
 /// at every instant the 600-second reconciler fires. The reconciler must wait
 /// that out; giving up skipped every pass after startup, so IAM and
@@ -4081,7 +4514,7 @@ async fn test_lifecycle_guard_acquire_times_out_with_retryable_503() {
 #[serial]
 async fn heavyweight_reconcile_waits_out_a_concurrent_retry_drain() {
     let drain = SiteReplicationLifecycleGuard::try_acquire().expect("the retry drain takes the lock first");
-    let mut reconcile = reconcile_site_replication_wiring();
+    let mut reconcile = reconcile_site_replication_wiring(CancellationToken::new());
     assert!(
         futures::poll!(reconcile.as_mut()).is_pending(),
         "a held lifecycle lock must delay the heavyweight pass, not cancel it"
@@ -4100,51 +4533,79 @@ async fn heavyweight_reconcile_waits_out_a_concurrent_retry_drain() {
 #[derive(Clone)]
 struct PreflightFanoutTestState {
     metainfo_barrier: Arc<tokio::sync::Barrier>,
+    deployment_id: Uuid,
 }
 
 async fn preflight_fanout_test_handler(State(state): State<PreflightFanoutTestState>, uri: Uri) -> (StatusCode, String) {
-    if uri.path().ends_with("/site-replication/metainfo") {
-        state.metainfo_barrier.wait().await;
+    match uri.path() {
+        "/rustfs/admin/peer/v5/siteReplication/metadata" => {
+            state.metainfo_barrier.wait().await;
+            let info = SRInfo {
+                deployment_id: state.deployment_id.to_string(),
+                ..Default::default()
+            };
+            (StatusCode::OK, serde_json::to_string(&info).unwrap())
+        }
+        "/rustfs/admin/peer/v5/siteReplication/identityProviderSettings" => (StatusCode::OK, "{}".to_string()),
+        _ => (StatusCode::NOT_FOUND, String::new()),
     }
-    (StatusCode::OK, "{}".to_string())
 }
 
-#[tokio::test]
+#[test]
 #[serial]
-async fn test_add_preflight_probes_sites_concurrently() {
-    temp_env::async_with_vars(
-        [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))],
-        add_preflight_probes_sites_concurrently_inner(),
-    )
-    .await;
+fn test_add_preflight_probes_sites_concurrently() {
+    crate::app::gating_test_env::run_large_stack_test("site-add-preflight-fanout", || async {
+        let _context = crate::app::gating_test_env::shared_gating_ambient().await;
+        temp_env::async_with_vars(
+            [(ALLOW_LOOPBACK_REPLICATION_TARGET_ENV, Some("true"))],
+            add_preflight_probes_sites_concurrently_inner(),
+        )
+        .await;
+    });
 }
 
 async fn add_preflight_probes_sites_concurrently_inner() {
-    const REMOTE_SITES: usize = 3;
-    let listener = match TcpListener::bind("127.0.0.1:0").await {
-        Ok(listener) => listener,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
-        Err(err) => panic!("bind preflight test server: {err}"),
-    };
-    let endpoint = format!("http://{}", listener.local_addr().expect("preflight test address"));
-    let state = PreflightFanoutTestState {
-        metainfo_barrier: Arc::new(tokio::sync::Barrier::new(REMOTE_SITES)),
-    };
-    let server = tokio::spawn(async move {
-        axum::serve(listener, Router::new().fallback(any(preflight_fanout_test_handler)).with_state(state))
-            .await
-            .expect("serve preflight test requests");
-    });
+    use crate::site_replication::HOST;
+    use rustfs_site_replication::admin_endpoint::save_verified_site_admin_endpoint;
 
-    let sites: Vec<PeerSite> = (0..REMOTE_SITES)
-        .map(|index| PeerSite {
-            name: format!("site-{index}"),
-            endpoint: endpoint.clone(),
+    const REMOTE_SITES: usize = 3;
+    let barrier = Arc::new(tokio::sync::Barrier::new(REMOTE_SITES));
+    let mut servers = tokio::task::JoinSet::new();
+    let mut sites = Vec::new();
+    let mut data_listeners = Vec::new();
+    let mut deployments = Vec::new();
+    for index in 0..REMOTE_SITES {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind management listener");
+        let admin = format!("http://{}", listener.local_addr().unwrap());
+        // Keep each data port reserved. Only the registered management port serves probes.
+        let data = TcpListener::bind("127.0.0.1:0").await.expect("bind data listener");
+        let endpoint = format!("http://{}", data.local_addr().unwrap());
+        data_listeners.push(data);
+        let id = Uuid::new_v4();
+        let name = format!("site-{index}");
+        let mut remote = peer(&name, &endpoint);
+        remote.deployment_id = id.to_string();
+        save_verified_site_admin_endpoint(&HOST, &remote, &admin, "", id, id, 0)
+            .await
+            .expect("register management origin");
+        deployments.push(remote.deployment_id);
+        let state = PreflightFanoutTestState {
+            metainfo_barrier: barrier.clone(),
+            deployment_id: id,
+        };
+        servers.spawn(async move {
+            axum::serve(listener, Router::new().fallback(any(preflight_fanout_test_handler)).with_state(state))
+                .await
+                .expect("serve preflight test requests");
+        });
+        sites.push(PeerSite {
+            name,
+            endpoint,
             access_key: "test-access".to_string(),
             secret_key: "test-secret".to_string(),
             ..Default::default()
-        })
-        .collect();
+        });
+    }
     let local_peer = PeerInfo {
         deployment_id: "local".to_string(),
         endpoint: "http://192.0.2.1:9000".to_string(),
@@ -4159,13 +4620,14 @@ async fn add_preflight_probes_sites_concurrently_inner() {
     // which is what caps k unreachable sites at one timeout, not k.
     let infos = tokio::time::timeout(
         SITE_REPLICATION_PEER_REQUEST_TIMEOUT / 2,
-        add_preflight_infos(&sites, &current_state, &local_peer),
+        add_preflight_infos(&sites, &current_state, &local_peer, None),
     )
     .await
     .expect("preflight probes must fan out concurrently, not serially")
     .expect("preflight infos");
     assert_eq!(infos.len(), REMOTE_SITES);
-    server.abort();
+    assert!(infos.iter().map(|info| &info.deployment_id).eq(&deployments));
+    servers.shutdown().await;
 }
 
 #[test]
@@ -5804,6 +6266,43 @@ fn test_remove_sites_prunes_retry_queue_for_removed_peer() {
 }
 
 #[test]
+fn remove_sites_preserves_pending_work_for_another_deployment_at_the_same_address() {
+    let endpoint = "https://remote.example.com";
+    let mut state = SiteReplicationState::default();
+    state.peers.insert(
+        "current".to_owned(),
+        PeerInfo {
+            deployment_id: "current".to_owned(),
+            ..peer("remote", endpoint)
+        },
+    );
+    for id in ["previous", "current"] {
+        state.retry_queue.push(SiteReplicationRetryEvent {
+            peer_deployment_id: id.to_owned(),
+            peer_endpoint: endpoint.to_owned(),
+            ..Default::default()
+        });
+        state.iam_deletion_replays.push(SiteReplicationIamDeletionReplay {
+            peer_deployment_id: id.to_owned(),
+            peer_endpoint: endpoint.to_owned(),
+            ..Default::default()
+        });
+    }
+    let state = remove_sites(
+        state,
+        SRRemoveReq {
+            site_names: vec!["remote".to_owned()],
+            ..Default::default()
+        },
+    );
+    assert!(state.peers.is_empty());
+    assert_eq!(state.retry_queue.len(), 1);
+    assert_eq!(state.retry_queue[0].peer_deployment_id, "previous");
+    assert_eq!(state.iam_deletion_replays.len(), 1);
+    assert_eq!(state.iam_deletion_replays[0].peer_deployment_id, "previous");
+}
+
+#[test]
 fn test_removed_deployment_ids_for_remove_req_uses_pre_remove_state() {
     let state = SiteReplicationState {
         name: "site-c".to_string(),
@@ -7402,16 +7901,15 @@ fn test_reconcile_site_replication_bucket_targets_upserts_remote_peer_targets() 
     assert!(parse_endpoint_refresh_status(&mismatched, b"").is_err());
     assert!(parse_endpoint_refresh_status(&mismatched, br#"{"success":false,"errorDetail":"refresh failed"}"#).is_err());
     assert!(parse_endpoint_refresh_status(&mismatched, br#"{"success":true}"#).is_ok());
-    assert!(
-        endpoint_refresh_capability_supported(&mismatched, StatusCode::OK, br#"{"success":true}"#)
-            .expect("current peer capability response")
-    );
-    assert!(!endpoint_refresh_capability_supported(&mismatched, StatusCode::OK, b"").expect("legacy empty response"));
-    assert!(
-        !endpoint_refresh_capability_supported(&mismatched, StatusCode::BAD_REQUEST, b"unsupported")
-            .expect("legacy bad request response")
-    );
-    assert!(endpoint_refresh_capability_supported(&mismatched, StatusCode::UNAUTHORIZED, b"denied").is_err());
+    require_endpoint_refresh(&mismatched, StatusCode::OK, br#"{"success":true}"#).unwrap();
+    for status in [
+        StatusCode::OK,
+        StatusCode::BAD_REQUEST,
+        StatusCode::NOT_FOUND,
+        StatusCode::UNAUTHORIZED,
+    ] {
+        assert!(require_endpoint_refresh(&mismatched, status, b"").is_err());
+    }
 
     let old_target = PeerInfo {
         deployment_id: "remote".to_string(),
@@ -7427,19 +7925,7 @@ fn test_reconcile_site_replication_bucket_targets_upserts_remote_peer_targets() 
         },
         ..Default::default()
     };
-    let route_endpoints = endpoint_refresh_route_endpoints(&old_target, &pending)
-        .expect("endpoint refresh routes")
-        .into_iter()
-        .map(|connection| connection.endpoint().to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        route_endpoints,
-        vec![
-            "http://old.example.com:9000".to_string(),
-            "https://new.example.com:9001".to_string()
-        ]
-    );
-
+    assert_eq!(endpoint_refresh_peer(&old_target, &pending).endpoint, "https://new.example.com:9001");
     let tls_changed = PendingEndpointRefresh {
         peer: PeerInfo {
             deployment_id: "remote".to_string(),
@@ -7454,12 +7940,7 @@ fn test_reconcile_site_replication_bucket_targets_upserts_remote_peer_targets() 
         endpoint: "https://same.example.com".to_string(),
         ..Default::default()
     };
-    assert_eq!(
-        endpoint_refresh_route_endpoints(&old_tls_target, &tls_changed)
-            .expect("TLS-only endpoint refresh routes")
-            .len(),
-        2
-    );
+    assert!(std::ptr::eq(endpoint_refresh_peer(&old_tls_target, &tls_changed), &tls_changed.peer));
     let routing_peers = BTreeMap::from([
         (
             "local".to_string(),
@@ -7484,16 +7965,6 @@ fn test_reconcile_site_replication_bucket_targets_upserts_remote_peer_targets() 
         .expect("endpoint refresh request object")
         .insert("unexpected".to_string(), Value::Bool(true));
     assert!(serde_json::from_value::<EndpointRefreshRequest>(request).is_err());
-    assert_eq!(
-        peer_bucket_names_from_metainfo("https://minio.example.com", br#"{"Buckets":{"archive":{},"photos":{}}}"#)
-            .expect("MinIO metainfo bucket inventory"),
-        vec!["archive".to_string(), "photos".to_string()]
-    );
-    assert_eq!(
-        peer_bucket_names_from_metainfo("https://rustfs.example.com", br#"{"buckets":{"photos":{}}}"#)
-            .expect("RustFS metainfo bucket inventory"),
-        vec!["photos".to_string()]
-    );
 }
 
 #[test]
@@ -7813,19 +8284,13 @@ fn test_status_peer_error_summarizes_details() {
 }
 
 #[test]
-fn test_site_replication_peer_wire_path_matches_minio_routes() {
+fn peer_control_paths_use_the_management_protocol() {
+    assert_eq!(SITE_REPLICATION_PEER_JOIN_PATH, "/rustfs/admin/peer/v5/siteReplication/join");
     assert_eq!(
-        site_replication_peer_wire_path(SITE_REPLICATION_PEER_JOIN_PATH),
-        "/minio/admin/v3/site-replication/peer/join"
+        SITE_REPLICATION_PEER_EDIT_REFRESH_PATH,
+        "/rustfs/admin/peer/v5/siteReplication/edit?refresh-targets=true"
     );
-    assert_eq!(
-        site_replication_peer_wire_path("/rustfs/admin/v3/site-replication/peer/bucket-meta"),
-        "/minio/admin/v3/site-replication/peer/bucket-meta"
-    );
-    assert_eq!(
-        site_replication_peer_wire_path("/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos"),
-        "/minio/admin/v3/site-replication/peer/bucket-ops?bucket=photos"
-    );
+    assert_eq!(SITE_REPLICATION_DEVNULL_PATH, "/rustfs/admin/peer/v5/siteReplication/speedTest");
 }
 
 #[test]
@@ -9119,6 +9584,158 @@ fn test_remove_all_purges_local_state_unconditionally() {
         status.err_detail.contains("403 Forbidden"),
         "peer errors are included in err_detail for diagnostics"
     );
+}
+
+fn site_resync_read_fixture() -> SiteReplicationState {
+    let mut state = state_with_peer("remote", "http://data.example:9000");
+    state
+        .peers
+        .extend(state_with_peer("local", "http://local.example:9000").peers);
+    state.resync_status.insert(
+        "remote".into(),
+        SRResyncOpStatus {
+            resync_id: "run-1".into(),
+            op_type: SITE_REPL_RESYNC_START.into(),
+            state: "running".into(),
+            generation: 7,
+            updated_at: Some(OffsetDateTime::UNIX_EPOCH),
+            buckets: vec![
+                ResyncBucketStatus {
+                    bucket: "photos".into(),
+                    target_arn: "arn:minio:replication::remote:photos".into(),
+                    generation: 7,
+                    status: "running".into(),
+                    updated_at: Some(OffsetDateTime::UNIX_EPOCH),
+                    ..Default::default()
+                },
+                ResyncBucketStatus {
+                    bucket: "pending".into(),
+                    status: "pending".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    );
+    state
+}
+
+#[test]
+fn site_resync_read_matches_only_the_exact_run_and_returns_the_full_manifest() {
+    let state = site_resync_read_fixture();
+    for id in ["", "run", "run-1 ", "RUN-1", "remote", "http://data.example:9000"] {
+        let error = recorded_site_resync_status(state.clone(), "local", id).expect_err("unknown run");
+        assert_eq!(error.code(), &S3ErrorCode::NoSuchKey);
+    }
+    let (peer_id, status) = recorded_site_resync_status(state, "local", "run-1").expect("recorded run");
+    assert_eq!(peer_id, "remote");
+    assert_eq!(status.generation, 7);
+    assert_eq!(status.buckets.len(), 2);
+    assert_eq!(status.buckets[1].status, "pending");
+    assert_eq!(status.buckets[1].generation, 0);
+    assert!(status.buckets[1].target_arn.is_empty());
+}
+
+#[test]
+fn site_resync_read_rejects_ambiguous_local_or_reassigned_runs() {
+    let rejected = |state| {
+        let error = recorded_site_resync_status(state, "local", "run-1").expect_err("unsafe identity");
+        assert_eq!(error.code(), &S3ErrorCode::ServiceUnavailable);
+    };
+    let mut duplicate = site_resync_read_fixture();
+    duplicate
+        .peers
+        .extend(state_with_peer("other", "http://other.example:9000").peers);
+    duplicate
+        .resync_status
+        .insert("other".into(), duplicate.resync_status["remote"].clone());
+    rejected(duplicate);
+
+    let mut orphan = site_resync_read_fixture();
+    orphan.peers.remove("remote");
+    orphan
+        .peers
+        .extend(state_with_peer("replacement", "http://data.example:9000").peers);
+    rejected(orphan);
+
+    let mut local = site_resync_read_fixture();
+    let mut run = local.resync_status.remove("remote").expect("run");
+    run.buckets.clear();
+    local.resync_status.insert("local".into(), run);
+    rejected(local);
+
+    let mut wrong_generation = site_resync_read_fixture();
+    wrong_generation.resync_status.get_mut("remote").expect("run").buckets[0].generation = 6;
+    rejected(wrong_generation);
+    let mut wrong_target = site_resync_read_fixture();
+    wrong_target.resync_status.get_mut("remote").expect("run").buckets[0].target_arn =
+        "arn:rustfs:replication::other:photos".into();
+    rejected(wrong_target);
+}
+
+#[test]
+fn site_resync_read_ignores_progress_for_another_target_bucket_or_run() {
+    let (_, status) = recorded_site_resync_status(site_resync_read_fixture(), "local", "run-1").expect("run");
+    let mut bucket = status.buckets[0].clone();
+    let original = serde_json::to_value(&bucket).expect("bucket");
+    for (arn, name, id) in [
+        ("other", "photos", "run-1"),
+        (bucket.target_arn.as_str(), "other", "run-1"),
+        (bucket.target_arn.as_str(), "photos", "run-2"),
+    ] {
+        let mut live = replication::BucketReplicationResyncStatus::default();
+        live.targets_map.insert(
+            arn.into(),
+            replication::TargetReplicationResyncStatus {
+                resync_id: id.into(),
+                bucket: name.into(),
+                replicated_count: 999,
+                resync_status: replication::ResyncStatusType::ResyncCompleted,
+                ..Default::default()
+            },
+        );
+        let mut observed = bucket.clone();
+        assert!(!observe_site_resync_bucket(&mut observed, "run-1", &live));
+        assert_eq!(serde_json::to_value(&observed).expect("bucket"), original);
+    }
+    assert!(!observe_site_resync_bucket(
+        &mut bucket,
+        "run-1",
+        &replication::BucketReplicationResyncStatus::default()
+    ));
+}
+
+#[test]
+fn site_resync_read_uses_observed_progress_without_changing_the_snapshot_clock() {
+    let (_, mut status) = recorded_site_resync_status(site_resync_read_fixture(), "local", "run-1").expect("run");
+    status.buckets.pop();
+    let timestamp = OffsetDateTime::from_unix_timestamp(123).expect("observation time");
+    let mut live = replication::BucketReplicationResyncStatus::default();
+    live.targets_map.insert(
+        status.buckets[0].target_arn.clone(),
+        replication::TargetReplicationResyncStatus {
+            resync_id: "run-1".into(),
+            bucket: "photos".into(),
+            replicated_count: 9,
+            replicated_size: 72,
+            last_update: Some(timestamp),
+            resync_status: replication::ResyncStatusType::ResyncCompleted,
+            ..Default::default()
+        },
+    );
+    let mut snapshot = None;
+    for _ in 0..2 {
+        assert!(observe_site_resync_bucket(&mut status.buckets[0], "run-1", &live));
+        status.updated_at = status.updated_at.max(status.buckets[0].updated_at);
+        summarize_site_resync_progress(&mut status);
+        assert_eq!((status.completed_buckets, status.replicated_objects, status.replicated_bytes), (1, 9, 72));
+        assert_eq!(status.updated_at, Some(timestamp));
+        assert_eq!(status.completed_at, Some(timestamp));
+        let encoded = serde_json::to_vec(&status).expect("snapshot");
+        if let Some(previous) = snapshot.replace(encoded.clone()) {
+            assert_eq!(previous, encoded);
+        }
+    }
 }
 
 #[test]

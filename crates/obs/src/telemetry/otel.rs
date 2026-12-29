@@ -370,6 +370,7 @@ pub(super) fn init_observability_http(
     let filter = build_env_filter(logger_level, None);
     tracing_subscriber::registry()
         .with(filter)
+        .with(crate::observations::LogLayer)
         .with(super::http2_ping_timeout_layer())
         .with(pyroscope_log_filter())
         .with(s3_dependency_log_filter())

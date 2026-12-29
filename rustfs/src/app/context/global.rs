@@ -41,6 +41,7 @@ use rustfs_iam::{federation::FederatedIdentityService, oidc::OidcConfigQuery, st
 use rustfs_kms::KmsServiceManager;
 use std::num::NonZeroU16;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn object_retention_admission_from_env() -> Option<Arc<AdaptiveAdmission>> {
     let default = rustfs_config::DEFAULT_OBJECT_RETENTION_MAX_IN_FLIGHT;
@@ -85,6 +86,9 @@ pub struct AppContext {
     buffer_config: Arc<dyn BufferConfigInterface>,
     object_data_cache: Arc<ObjectDataCacheAdapter>,
     object_traffic_health: Arc<ObjectTrafficHealth>,
+    // Shared by clones and topology rebinds of this node only. Odd revisions
+    // reject new S3 writes. Each transition advances the same atomic fence.
+    s3_freeze_revision: Arc<AtomicU64>,
     object_retention_admission: Option<Arc<AdaptiveAdmission>>,
     table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache,
     vector_numeric_proof_cache: Arc<crate::vector::lance::LanceNumericProofCache>,
@@ -141,6 +145,7 @@ impl AppContext {
             buffer_config: default_buffer_config_interface(),
             object_data_cache,
             object_traffic_health: Arc::new(ObjectTrafficHealth::from_env()),
+            s3_freeze_revision: Arc::default(),
             object_retention_admission: object_retention_admission_from_env(),
             table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache::default(),
             vector_numeric_proof_cache: Arc::default(),
@@ -174,6 +179,23 @@ impl AppContext {
 
     pub fn object_store(&self) -> Arc<ECStore> {
         self.object_store.clone()
+    }
+
+    pub(crate) fn s3_freeze_revision(&self) -> u64 {
+        self.s3_freeze_revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn s3_writes_frozen(&self) -> bool {
+        self.s3_freeze_revision() & 1 != 0
+    }
+
+    pub(crate) fn set_s3_writes_frozen(&self, expected: u64, frozen: bool) -> bool {
+        let Some(next) = expected.checked_add(1) else { return false };
+        next & 1 == u64::from(frozen)
+            && self
+                .s3_freeze_revision
+                .compare_exchange(expected, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
     }
 
     pub(crate) fn object_traffic_health(&self) -> Arc<ObjectTrafficHealth> {
@@ -417,6 +439,7 @@ impl AppContext {
             buffer_config: interfaces.buffer_config,
             object_data_cache: ObjectDataCacheAdapter::disabled_arc(),
             object_traffic_health: Arc::new(ObjectTrafficHealth::from_env()),
+            s3_freeze_revision: Arc::default(),
             object_retention_admission: object_retention_admission_from_env(),
             table_catalog_registration_cache: crate::table_catalog::TableCatalogRegistrationCache::default(),
             vector_numeric_proof_cache: Arc::default(),

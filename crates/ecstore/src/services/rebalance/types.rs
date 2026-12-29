@@ -136,6 +136,11 @@ pub struct RebalanceStopPropagationRecord {
 }
 
 impl RebalanceStopPropagationRecord {
+    /// A stop without a verified final metadata reload is still in progress.
+    pub fn needs_confirmation(&self) -> bool {
+        self.terminal_reload_attempt_at.is_none() || self.has_failures()
+    }
+
     pub fn has_failures(&self) -> bool {
         !self.stop_failures.is_empty() || !self.terminal_reload_failures.is_empty()
     }

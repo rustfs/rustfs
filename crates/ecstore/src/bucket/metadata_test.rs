@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::metadata::BucketMetadata;
+use super::quota::BucketQuota;
 use time::OffsetDateTime;
 
 /// Full BucketMetadata hex (all fields populated).
@@ -96,6 +97,21 @@ async fn unmarshal_test_bucket_metadata() {
     assert!(bm.cors_config_xml.is_empty());
     assert!(bm.public_access_block_config_xml.is_empty());
     assert!(bm.bucket_acl_config_json.is_empty());
+}
+
+#[test]
+fn quota_edits_advance_past_a_later_source_clock() {
+    let mut metadata = BucketMetadata::new("quota-test");
+    let source_time = OffsetDateTime::now_utc() + time::Duration::hours(1);
+    let quota = BucketQuota::new(Some(4096)).marshal_msg().expect("encode quota");
+    metadata
+        .update_config_at(rustfs_config::QUOTA_CONFIG_FILE, quota.clone(), source_time)
+        .expect("apply replicated quota");
+    let updated = metadata
+        .update_config(rustfs_config::QUOTA_CONFIG_FILE, quota)
+        .expect("save the same quota locally");
+    assert!(updated > source_time);
+    assert_eq!(metadata.quota_config_updated_at, updated);
 }
 
 #[test]

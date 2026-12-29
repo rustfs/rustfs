@@ -183,9 +183,10 @@ async fn wait_for_admin_success(
     path: &str,
     body: Option<String>,
 ) -> TestResult {
+    let management_url = env.base_env.management_url()?;
     let deadline = tokio::time::Instant::now() + IAM_PROPAGATION;
     loop {
-        let (status, response) = admin_request(&env.base_env.url, method.clone(), path, body.clone(), user, SECRET).await?;
+        let (status, response) = admin_request(&management_url, method.clone(), path, body.clone(), user, SECRET).await?;
         if status.is_success() {
             return Ok(());
         }
@@ -204,7 +205,7 @@ async fn assert_admin_denied(
     body: Option<String>,
     what: &str,
 ) -> TestResult {
-    let (status, response) = admin_request(&env.base_env.url, method, path, body, user, SECRET).await?;
+    let (status, response) = admin_request(&env.base_env.management_url()?, method, path, body, user, SECRET).await?;
     assert_eq!(status.as_u16(), 403, "{what} must be denied, got {status}: {response}");
     assert!(response.contains("AccessDenied"), "{what} must carry AccessDenied: {response}");
     Ok(())
@@ -392,7 +393,7 @@ async fn kms_admin_per_key_authorization_negative_matrix() -> TestResult {
     )
     .await?;
     admin_request(
-        &env.base_env.url,
+        &env.base_env.management_url()?,
         http::Method::POST,
         "/rustfs/admin/v3/kms/keys/enable",
         Some(disable_body(OTHER_KEY)),

@@ -15,7 +15,7 @@
 //! End-to-end verification of AWS S3 Express One Zone (Directory Buckets) & S3 Control APIs
 //! covering E2E-01 through E2E-11 against a real spawned RustFS server.
 
-use crate::common::{RustFSTestEnvironment, init_logging};
+use crate::common::{RustFSTestEnvironment, admin_ok, init_logging};
 use hmac::{Hmac, KeyInit, Mac};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use reqwest::Client;
@@ -875,47 +875,34 @@ async fn test_s3_express_full_lifecycle_e2e() -> Result<(), Box<dyn std::error::
     // ------------------------------------------------------------------
     // E2E-10: Unsupported Operations Matrix (501 NotImplemented with zero side effects)
     // ------------------------------------------------------------------
-    let unsup_ver = client
-        .signed_request(
-            Method::GET,
-            &regional_host,
-            &format!("/{dir_bucket}"),
-            &[("versioning", "")],
-            &[],
-            b"",
-            "s3express",
-            &client.access_key,
-            &client.secret_key,
-            None,
-        )
-        .await;
-    assert_eq!(
-        unsup_ver.status,
-        501,
-        "GetBucketVersioning on directory bucket must be 501: {}",
-        unsup_ver.text()
-    );
-
-    let unsup_acl = client
-        .signed_request(
-            Method::GET,
-            &regional_host,
-            &format!("/{dir_bucket}"),
-            &[("acl", "")],
-            &[],
-            b"",
-            "s3express",
-            &client.access_key,
-            &client.secret_key,
-            None,
-        )
-        .await;
-    assert_eq!(
-        unsup_acl.status,
-        501,
-        "GetBucketAcl on directory bucket must be 501: {}",
-        unsup_acl.text()
-    );
+    for subresource in ["versioning", "acl"] {
+        // Both operations use the S3 signing service, even at the Express control endpoint.
+        for (service, status, code) in [
+            ("s3express", 400, "AuthorizationHeaderMalformed"),
+            ("s3", 501, "NotImplemented"),
+        ] {
+            let response = client
+                .signed_request(
+                    Method::GET,
+                    &regional_host,
+                    &format!("/{dir_bucket}"),
+                    &[(subresource, "")],
+                    &[],
+                    b"",
+                    service,
+                    &client.access_key,
+                    &client.secret_key,
+                    None,
+                )
+                .await;
+            assert_eq!(response.status, status, "{subresource} signed with {service}: {}", response.text());
+            assert_eq!(
+                xml_extract(&response.text(), "Code").as_deref(),
+                Some(code),
+                "{subresource} signed with {service}"
+            );
+        }
+    }
 
     // ------------------------------------------------------------------
     // E2E-08: Conditional DeleteObject (wrong size -> 412, right size -> 204) & Cleanup
@@ -1792,51 +1779,90 @@ async fn verify_paged_append_reads(client: &ExpressHttpClient, host: &str, key: 
     etag.to_owned()
 }
 
+async fn verify_admin_revocation_replay(env: &RustFSTestEnvironment) -> TestResult {
+    let create = serde_json::json!({"secretKey": uuid::Uuid::new_v4().simple().to_string()});
+    let created = admin_ok(env, Method::POST, "/rustfs/admin/v5/users?userId=express-test", Some(create.to_string())).await?;
+    let user: serde_json::Value = serde_json::from_str(&created)?;
+    let body = serde_json::json!({"etag": user["etag"], "requestId": uuid::Uuid::new_v4().to_string()}).to_string();
+
+    // Disable must publish the Express watermark before returning. Replaying
+    // its receipt must not publish another revocation.
+    let path = std::path::Path::new(&env.temp_dir).join(".rustfs.sys/s3express/revocation.json/xl.meta");
+    let before = path.try_exists()?.then(|| std::fs::read(&path)).transpose()?;
+    let disable = "/rustfs/admin/v5/users/express-test:disable";
+    let response = admin_ok(env, Method::POST, disable, Some(body.clone())).await?;
+    let published = std::fs::read(&path)?;
+    assert!(!published.is_empty() && before.as_ref() != Some(&published));
+    let replay = admin_ok(env, Method::POST, disable, Some(body)).await?;
+    assert_eq!(response, replay);
+    let disabled: serde_json::Value = serde_json::from_str(&response)?;
+    assert_ne!(user["etag"], disabled["etag"]);
+    let no_op = serde_json::json!({"etag": disabled["etag"], "requestId": uuid::Uuid::new_v4().to_string()});
+    assert_eq!(admin_ok(env, Method::POST, disable, Some(no_op.to_string())).await?, response);
+    assert!(std::fs::read(&path)? == published);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_s3_express_paged_append_rename_restart_e2e() -> TestResult {
     init_logging();
     let mut env = RustFSTestEnvironment::new().await?;
     let master_key = base64_simd::STANDARD.encode_to_string(rand::random::<[u8; 32]>());
     let custom_account_id = "987654321098";
+    let data_origin = "http://127.0.0.1:9001";
+    let management_origin = "http://127.0.0.1:9002";
     let settings = [
         ("RUSTFS_ZONE_ID", AZ_ID),
         ("RUSTFS_ACCOUNT_ID", custom_account_id),
         ("RUSTFS_SSE_S3_MASTER_KEY", master_key.as_str()),
-        ("RUSTFS_CORS_ALLOWED_ORIGINS", "http://127.0.0.1:9001"),
+        ("RUSTFS_CORS_ALLOWED_ORIGINS", data_origin),
+        ("RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS", management_origin),
     ];
     env.start_rustfs_server_with_env(vec![], &settings).await?;
-    let client = ExpressHttpClient::new(&env);
-    let caps_resp = client
-        .signed_request(
-            Method::GET,
-            &env.address,
-            "/rustfs/admin/v4/runtime/capabilities",
-            &[],
-            &[("origin", "http://127.0.0.1:9001")],
-            b"",
-            "s3",
-            &env.access_key,
-            &env.secret_key,
-            None,
-        )
-        .await;
+    let management = ExpressHttpClient {
+        base_url: env.management_url()?,
+        ..ExpressHttpClient::new(&env)
+    };
+    let capabilities = async |origin: &str| {
+        management
+            .signed_request(
+                Method::GET,
+                env.admin_address(),
+                "/rustfs/admin/v4/runtime/capabilities",
+                &[],
+                &[("origin", origin)],
+                b"",
+                "s3",
+                &env.access_key,
+                &env.secret_key,
+                None,
+            )
+            .await
+    };
+    let data_only = capabilities(data_origin).await;
+    assert_eq!(data_only.status, 200);
+    assert!(data_only.header("access-control-allow-origin").is_none());
+    assert!(data_only.header("access-control-allow-credentials").is_none());
+    let caps_resp = capabilities(management_origin).await;
     assert_eq!(caps_resp.status, 200, "runtime capabilities: {}", caps_resp.text());
     let caps_json: serde_json::Value = serde_json::from_slice(&caps_resp.body)?;
     assert_eq!(caps_json["s3_express"]["contract_version"], 1);
     assert_eq!(caps_json["s3_express"]["account_id"], custom_account_id);
-    assert_eq!(caps_resp.header("access-control-allow-origin"), Some("http://127.0.0.1:9001"));
+    assert_eq!(caps_resp.header("access-control-allow-origin"), Some(management_origin));
+    assert!(caps_resp.header("access-control-allow-credentials").is_none());
     let exposed_cors = caps_resp.header("access-control-expose-headers").unwrap_or_default();
     assert!(exposed_cors.contains("x-amz-bucket-location-name"), "{exposed_cors}");
     assert!(exposed_cors.contains("x-amz-object-size"), "{exposed_cors}");
     assert!(!exposed_cors.contains("x-amz-s3session-token"), "{exposed_cors}");
 
+    let client = ExpressHttpClient::new(&env);
     let ctrl_list = client
         .signed_request(
             Method::GET,
             &env.address,
             "/v20180820/accesspointfordirectory",
             &[],
-            &[("x-amz-account-id", custom_account_id), ("origin", "http://127.0.0.1:9001")],
+            &[("x-amz-account-id", custom_account_id), ("origin", data_origin)],
             b"",
             "s3control",
             &env.access_key,
@@ -1845,11 +1871,12 @@ async fn test_s3_express_paged_append_rename_restart_e2e() -> TestResult {
         )
         .await;
     assert_eq!(ctrl_list.status, 200, "S3 Control with custom account_id: {}", ctrl_list.text());
-    assert_eq!(ctrl_list.header("access-control-allow-origin"), Some("http://127.0.0.1:9001"));
+    assert_eq!(ctrl_list.header("access-control-allow-origin"), Some(data_origin));
     let regional = format!("s3express-control.{REGION}.amazonaws.com");
     let bucket = format!("e2e-paged--{AZ_ID}--x-s3");
     let host = format!("{bucket}.s3express-{AZ_ID}.{REGION}.amazonaws.com");
     create_directory(&client, &regional, &bucket).await;
+    verify_admin_revocation_replay(&env).await?;
     let source = "/paged/source.bin";
     let target = "/archive/renamed.bin";
     let mut expected = Vec::new();

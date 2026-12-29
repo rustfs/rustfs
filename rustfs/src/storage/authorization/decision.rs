@@ -29,7 +29,7 @@
 use super::conditions::{
     LoadedBucketPolicy, authorization_conditions_with_internal, bucket_policy_needs_existing_object_tag_from_hint,
     load_bucket_policy_and_tag_hint, loaded_bucket_policy_needs_multipart_sse, maybe_merge_multipart_sse_conditions,
-    maybe_merge_object_tag_conditions, request_authz_facts, request_principal, root_access_key,
+    maybe_merge_object_tag_conditions, request_authz_facts, request_principal, with_request_root_credentials,
 };
 use super::guards::load_bucket_config_mutation_snapshot;
 use super::table_data_plane::{
@@ -40,6 +40,7 @@ use crate::auth::facts::{AuthzFacts, AuthzTarget, base_conditions, build_args};
 use crate::error::ApiError;
 use crate::storage::authorization_actions::versioned_read_action;
 use crate::storage::denial_audit::DenialAuditor;
+use crate::storage::storage_api::ecstore_bucket::metadata_sys::BucketSettingsSnapshot;
 use crate::storage::storage_api::ecstore_bucket::utils::is_meta_bucketname;
 use crate::storage::storage_api::runtime_sources_consumer::ServerContextSlot;
 use crate::storage::{ECStore, PolicySys, StorageError, is_err_bucket_not_found};
@@ -331,6 +332,110 @@ pub(crate) async fn authorize_bucket_request<R: AuthorizationRequest + ?Sized>(
     authorize_request(req, action).await
 }
 
+/// A signed, query-validated admin settings read uses the policy from the
+/// same authoritative metadata revision as its response. No caller-supplied
+/// policy or object, mutation, anonymous or probe action is accepted.
+pub(crate) async fn authorize_bucket_setting_read(
+    req: &mut dyn AuthorizationRequest,
+    bucket: &str,
+    action: S3Action,
+    snapshot: &BucketSettingsSnapshot,
+) -> S3Result<()> {
+    if !matches!(
+        action,
+        S3Action::GetBucketPolicyAction
+            | S3Action::GetBucketEncryptionAction
+            | S3Action::GetBucketCorsAction
+            | S3Action::GetBucketTaggingAction
+            | S3Action::GetBucketObjectLockConfigurationAction
+            | S3Action::GetBucketNotificationAction
+            | S3Action::GetBucketLifecycleAction
+            | S3Action::GetBucketVersioningAction
+            | S3Action::GetReplicationConfigurationAction
+    ) {
+        return Err(s3_error!(AccessDenied));
+    }
+    authorize_bucket_setting_snapshot(req, bucket, action, snapshot).await
+}
+
+/// Navigation hints only. A possible upload never grants access to an object.
+pub(crate) async fn bucket_navigation_hint(
+    req: &mut dyn AuthorizationRequest,
+    action: S3Action,
+    snapshot: &BucketSettingsSnapshot,
+) -> bool {
+    if !req.permission_probe() || req.internal_object_authorization() || req.server_context().is_none() {
+        return false;
+    }
+    let Some(info) = req.req_info() else { return false };
+    if info.cred.is_none()
+        || info.bucket.as_deref().is_none_or(str::is_empty)
+        || info.object.is_some()
+        || info.version_id.is_some()
+    {
+        return false;
+    }
+    match action {
+        S3Action::PutObjectAction => {
+            super::discovery::s3_action_potential_with_settings(req, Action::S3Action(action), Some(snapshot))
+                .await
+                .unwrap_or(false)
+        }
+        S3Action::ListBucketAction
+        | S3Action::GetBucketNotificationAction
+        | S3Action::GetBucketLifecycleAction
+        | S3Action::GetReplicationConfigurationAction => {
+            let Ok(facts) = policy_request_facts(req, Action::S3Action(action), None) else { return false };
+            authorize_request_with_facts(req, &facts, false, Some(snapshot)).await.is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// Authorizes one settings mutation against the snapshot the write will compare.
+pub(crate) async fn authorize_bucket_setting_write(
+    req: &mut dyn AuthorizationRequest,
+    bucket: &str,
+    action: S3Action,
+    snapshot: &BucketSettingsSnapshot,
+) -> S3Result<()> {
+    if !matches!(
+        action,
+        S3Action::PutBucketTaggingAction
+            | S3Action::PutBucketCorsAction
+            | S3Action::DeleteBucketCorsAction
+            | S3Action::PutBucketEncryptionAction
+            | S3Action::PutBucketPolicyAction
+            | S3Action::DeleteBucketPolicyAction
+            | S3Action::PutBucketObjectLockConfigurationAction
+            | S3Action::PutBucketVersioningAction
+            | S3Action::PutBucketLifecycleAction
+            | S3Action::PutBucketNotificationAction
+            | S3Action::PutReplicationConfigurationAction
+    ) {
+        return Err(s3_error!(AccessDenied));
+    }
+    authorize_bucket_setting_snapshot(req, bucket, action, snapshot).await
+}
+
+async fn authorize_bucket_setting_snapshot(
+    req: &mut dyn AuthorizationRequest,
+    bucket: &str,
+    action: S3Action,
+    snapshot: &BucketSettingsSnapshot,
+) -> S3Result<()> {
+    if req.server_context().is_none() || req.internal_object_authorization() || req.permission_probe() {
+        return Err(s3_error!(AccessDenied));
+    }
+    let info = req_info_mut(req)?;
+    if info.cred.is_none() || info.object.is_some() || info.version_id.is_some() {
+        return Err(s3_error!(AccessDenied));
+    }
+    info.bucket = Some(bucket.to_owned());
+    let facts = policy_request_facts(req, Action::S3Action(action), None)?;
+    authorize_request_with_facts(req, &facts, false, Some(snapshot)).await
+}
+
 /// Authorizes `action` on one object version for either edge: the whole access hook of an
 /// operation that names a bucket, a key and an optional version and asks one action, such as
 /// GetObjectAcl. A caller whose action depends on the version picks it first
@@ -409,7 +514,7 @@ pub(crate) async fn authorize_request_core<R: AuthorizationRequest + ?Sized>(
         return Ok(());
     }
     let facts = policy_request_facts(req, action, location_constraint.as_deref())?;
-    authorize_request_with_facts(req.as_dyn_mut(), &facts, internal_object_authorization).await
+    authorize_request_with_facts(req.as_dyn_mut(), &facts, internal_object_authorization, None).await
 }
 
 /// Checks whether a root/owner object read, multipart, or staged-part action can be decided
@@ -517,7 +622,7 @@ fn authorize_missing_object_disclosure_erased<'a>(
         let mut facts = policy_request_facts(req, Action::S3Action(S3Action::ListBucketAction), None)?;
         // The caller made an object read. Only actual listings supply prefix, delimiter and max-keys.
         facts.clear_list_query();
-        authorize_request_with_facts(req, &facts, false).await
+        authorize_request_with_facts(req, &facts, false, None).await
     })
 }
 
@@ -571,8 +676,9 @@ fn authorize_request_with_facts<'a>(
     req: &'a mut dyn AuthorizationRequest,
     facts: &'a AuthzFacts,
     internal_object_authorization: bool,
+    settings: Option<&'a BucketSettingsSnapshot>,
 ) -> futures::future::BoxFuture<'a, S3Result<()>> {
-    Box::pin(async move {
+    Box::pin(with_request_root_credentials(req.server_context().cloned(), async move {
         let action = facts.action();
         let req_info = req.req_info().ok_or_else(missing_req_info_error)?;
         let cred = req_info.cred.clone();
@@ -610,8 +716,7 @@ fn authorize_request_with_facts<'a>(
         if let Some(cred) = &cred {
             let iam_store = request_iam_store(req)?;
 
-            let root_access_key = root_access_key();
-            let principal = request_principal(req, cred, &root_access_key).with_owner(is_owner);
+            let principal = request_principal(req, cred).with_owner(is_owner);
             let mut conditions = authorization_conditions_with_internal(req, &principal, facts, internal_object_authorization)?;
 
             let action_args = build_args(&principal, facts, &conditions);
@@ -619,7 +724,16 @@ fn authorize_request_with_facts<'a>(
             let needs_tag_from_iam = prepared.needs_existing_object_tag;
 
             let deny_accounts = bucket_policy_deny_accounts(cred);
-            let mut cached_bucket_policy: Option<LoadedBucketPolicy> = None;
+            let mut cached_bucket_policy = match settings {
+                Some(snapshot) => Some(
+                    snapshot
+                        .policy_for_authorization(&store, &bucket)
+                        .map_err(|_| s3_error!(ServiceUnavailable, "bucket policy unavailable"))?
+                        .cloned()
+                        .map_or(LoadedBucketPolicy::Missing, LoadedBucketPolicy::Present),
+                ),
+                None => None,
+            };
             let bucket_tag_hint = if !bucket.is_empty() && !object.is_empty() {
                 let (hint, loaded) = load_bucket_policy_and_tag_hint(store.as_ref(), bucket.as_str(), action).await;
                 cached_bucket_policy = Some(loaded);
@@ -843,15 +957,20 @@ fn authorize_request_with_facts<'a>(
             let evaluation_conditions = probe_evaluation_conditions.as_ref().unwrap_or(&conditions);
             let iam_allowed = {
                 let mut final_args = build_args(&principal, facts, evaluation_conditions);
+                let bucket_tags = settings
+                    .filter(|_| prepared.uses_opa())
+                    .map(BucketSettingsSnapshot::tags_for_authorization)
+                    .transpose()
+                    .map_err(|_| s3_error!(ServiceUnavailable, "bucket tags unavailable"))?;
                 let allowed = iam_store
-                    .try_eval_prepared(&prepared, &final_args)
+                    .try_eval_prepared_with_bucket_tags(&prepared, &final_args, bucket_tags.as_ref())
                     .await
                     .map_err(iam_authorization_error)?;
                 if !allowed && check_explicit_iam_deny {
                     // Only an implicit IAM denial may fall back to a bucket policy Allow.
                     final_args.deny_only = true;
                     if !iam_store
-                        .try_eval_prepared(&prepared, &final_args)
+                        .try_eval_prepared_with_bucket_tags(&prepared, &final_args, bucket_tags.as_ref())
                         .await
                         .map_err(iam_authorization_error)?
                     {
@@ -944,8 +1063,7 @@ fn authorize_request_with_facts<'a>(
             }
         } else {
             let default_cred = rustfs_credentials::Credentials::default();
-            let root_access_key = root_access_key();
-            let principal = request_principal(req, &default_cred, &root_access_key);
+            let principal = request_principal(req, &default_cred);
             let mut conditions = authorization_conditions_with_internal(req, &principal, facts, internal_object_authorization)?;
 
             let no_groups: Option<Vec<String>> = None;
@@ -1074,7 +1192,7 @@ fn authorize_request_with_facts<'a>(
         }
 
         Err(denial.deny(req, "no_policy_allows_action", action))
-    })
+    }))
 }
 
 // Multipart parts are staged and become visible only after CompleteMultipartUpload,

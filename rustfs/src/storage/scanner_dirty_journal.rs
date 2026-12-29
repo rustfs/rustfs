@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::{ECStore, Error, ObjectOptions, ecstore_config};
+use rustfs_data_usage::DURABLE_DIRTY_USAGE_REPLAY_PREFIX;
 use rustfs_scanner::{
     ScannerDirtyUsageBucket, ScannerDurableDirtyUsageReplayEntry, ScannerDurableDirtyUsageReplayRecord,
     ScannerDurableDirtyUsageReplayScope, SegmentInvalidationProducerIdentity,
@@ -28,7 +29,6 @@ use tracing::{debug, info, warn};
 const LOG_COMPONENT_STORAGE: &str = "storage";
 const LOG_SUBSYSTEM_SCANNER: &str = "scanner";
 const EVENT_SCANNER_DIRTY_USAGE_JOURNAL: &str = "scanner_dirty_usage_journal";
-const DURABLE_DIRTY_USAGE_REPLAY_PREFIX: &str = "scanner/durable-dirty-producer-replay";
 const DURABLE_DIRTY_USAGE_REPLAY_MAX_BYTES: usize = 64 * 1024;
 const DURABLE_DIRTY_USAGE_REPLAY_MAX_ENTRIES: usize = 1024;
 const DURABLE_DIRTY_USAGE_REPLAY_MAX_TOP_LEVEL_ENTRIES: usize = 128;

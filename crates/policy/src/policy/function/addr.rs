@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::Quantifier;
+use super::bool_null::key_is_present;
 use super::func::{FuncKeyValue, InnerFunc};
 use ipnetwork::IpNetwork;
 use serde::{Deserialize, Serialize, de::Visitor};
@@ -38,26 +39,21 @@ impl AddrFunc {
 
     #[cfg(test)]
     pub(crate) fn evaluate(&self, values: &HashMap<String, Vec<String>>) -> bool {
-        self.evaluate_with_quantifier(Quantifier::None, false, values)
-    }
-
-    pub(crate) fn evaluate_with_quantifier(
-        &self,
-        quantifier: Quantifier,
-        negate: bool,
-        values: &HashMap<String, Vec<String>>,
-    ) -> bool {
-        self.evaluate_for_effect(quantifier, negate, false, values)
+        self.evaluate_for_effect(Quantifier::None, false, false, false, values)
     }
 
     pub(crate) fn evaluate_for_effect(
         &self,
         quantifier: Quantifier,
+        if_exists: bool,
         negate: bool,
         deny: bool,
         values: &HashMap<String, Vec<String>>,
     ) -> bool {
         for inner in self.0.iter() {
+            if if_exists && !key_is_present(&inner.key, values) {
+                continue;
+            }
             let Some(rvalues) = values.get(inner.key.name().as_str()).filter(|v| !v.is_empty()) else {
                 let holds = match quantifier {
                     Quantifier::ForAllValues => true,

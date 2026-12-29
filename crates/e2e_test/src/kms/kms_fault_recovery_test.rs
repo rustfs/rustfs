@@ -572,7 +572,8 @@ async fn test_reads_under_a_deleted_kms_key_report_key_not_found() -> Result<(),
     let s3_client = base.create_s3_client();
     base.create_test_bucket(TEST_BUCKET).await?;
 
-    let doomed_key_id = create_default_key(&base.url, &base.access_key, &base.secret_key).await?;
+    let management_url = base.management_url()?;
+    let doomed_key_id = create_default_key(&management_url, &base.access_key, &base.secret_key).await?;
     let object_key = "wrapped-under-doomed-key";
     let payload = b"readable only while the key exists".to_vec();
     let put = s3_client
@@ -590,7 +591,7 @@ async fn test_reads_under_a_deleted_kms_key_report_key_not_found() -> Result<(),
     // pending key without waiting out its window.
     info!("🗑️ scheduling {doomed_key_id} for deletion, then destroying it");
     kms_admin_request(
-        &base.url,
+        &management_url,
         http::Method::DELETE,
         "/rustfs/admin/v3/kms/keys/delete",
         Some(&serde_json::json!({ "key_id": doomed_key_id }).to_string()),
@@ -599,7 +600,7 @@ async fn test_reads_under_a_deleted_kms_key_report_key_not_found() -> Result<(),
     )
     .await?;
     kms_admin_request(
-        &base.url,
+        &management_url,
         http::Method::DELETE,
         "/rustfs/admin/v3/kms/keys/delete",
         Some(
@@ -615,7 +616,7 @@ async fn test_reads_under_a_deleted_kms_key_report_key_not_found() -> Result<(),
     )
     .await?;
     kms_admin_request(
-        &base.url,
+        &management_url,
         http::Method::POST,
         "/rustfs/admin/v3/kms/clear-cache",
         Some("{}"),

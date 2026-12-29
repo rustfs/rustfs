@@ -156,6 +156,8 @@ pub(crate) struct CallerIdentity {
     /// The verified credentials of the presented key.
     pub(crate) credentials: Credentials,
     pub(crate) is_owner: bool,
+    /// A service account may also have an externally managed parent.
+    pub(crate) federated: bool,
     /// Set when this credential kind may not rotate its own secret.
     pub(crate) mutation_denial: Option<CredentialMutationDenial>,
     /// Set when this credential kind may not manage its own second factor.
@@ -294,6 +296,7 @@ impl CallerIdentity {
             credentials_source,
             credentials,
             is_owner,
+            federated,
             mutation_denial,
             mfa_denial,
         }

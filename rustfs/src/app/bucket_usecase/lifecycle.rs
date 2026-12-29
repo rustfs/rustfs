@@ -166,6 +166,144 @@ fn lifecycle_has_abort_multipart_rules(config: &PersistedLifecycleConfiguration)
         .any(|rule| rule.status == "Enabled" && rule.abort_incomplete_multipart_upload.is_some())
 }
 
+async fn publish_standard_lifecycle_update(
+    bucket: &str,
+    input_cfg: &PersistedLifecycleConfiguration,
+    store: Option<Arc<ECStore>>,
+    request_context: Option<request_context::RequestContext>,
+) -> S3Result<()> {
+    let mut item = sr_bucket_meta_item(bucket.to_owned(), "lc-config");
+    item.expiry_lc_config =
+        Some(serialize_config(input_cfg).and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?);
+    // The item travels with the expiry axis, not the wall clock: a site
+    // whose expiry knowledge is old (or absent — UNIX_EPOCH) must not
+    // out-rank newer peer expiry state at the receivers.
+    item.expiry_updated_at = input_cfg
+        .expiry_updated_at
+        .as_deref()
+        .map(|value| time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339))
+        .transpose()
+        .map_err(to_internal_error)?
+        .or(Some(time::OffsetDateTime::UNIX_EPOCH));
+    if let Err(err) = site_replication_bucket_meta_hook(item).await {
+        warn!(bucket = %bucket, error = ?err, "site replication bucket lifecycle hook failed");
+    }
+
+    if lifecycle_has_transition_rules(input_cfg)
+        && let Some(store) = store.as_ref()
+    {
+        let bucket_name = bucket.to_owned();
+        let store = Arc::clone(store);
+        spawn_bounded_lifecycle_scan(&TRANSITION_SCAN_ADMISSION, request_context.clone(), async move {
+            if let Err(err) = enqueue_transition_for_existing_objects(store, &bucket_name).await {
+                warn!(bucket = %bucket_name, error = ?err, "failed to enqueue transition for existing objects");
+            }
+        });
+    }
+
+    if lifecycle_has_expiry_rules(input_cfg)
+        && let Some(store) = store.as_ref()
+    {
+        spawn_expiry_scan(Arc::clone(store), bucket.to_owned(), request_context.clone());
+    }
+
+    if lifecycle_has_abort_multipart_rules(input_cfg)
+        && let Some(store) = store.as_ref()
+    {
+        let bucket_name = bucket.to_owned();
+        let store = Arc::clone(store);
+        spawn_bounded_lifecycle_scan(&ABORT_SCAN_ADMISSION, request_context, async move {
+            let deleted = run_stale_multipart_upload_cleanup_once(store).await;
+            debug!(bucket = %bucket_name, deleted, "completed lifecycle abort multipart cleanup trigger");
+        });
+    }
+    Ok(())
+}
+
+async fn publish_standard_lifecycle_delete(bucket: &str) {
+    let item = sr_bucket_meta_item(bucket.to_owned(), "lc-config");
+    if let Err(err) = site_replication_bucket_meta_hook(item).await {
+        warn!(bucket = %bucket, error = ?err, "site replication bucket lifecycle delete hook failed");
+    }
+}
+
+fn replicated_expiry_rules(configuration: &PersistedLifecycleConfiguration) -> impl Iterator<Item = impl PartialEq + '_> {
+    configuration.rules.iter().filter_map(|rule| {
+        (rule.expiration.is_some() || rule.noncurrent_version_expiration.is_some()).then_some((
+            &rule.id,
+            &rule.status,
+            &rule.prefix,
+            &rule.filter,
+            &rule.expiration,
+            &rule.noncurrent_version_expiration,
+        ))
+    })
+}
+
+pub(crate) async fn replace_bucket_standard_lifecycle(
+    envelope: &RequestEnvelope,
+    bucket: &str,
+    snapshot: &metadata_sys::BucketSettingsSnapshot,
+    previous: &PersistedLifecycleConfiguration,
+    mut next: PersistedLifecycleConfiguration,
+) -> S3Result<()> {
+    let context = envelope
+        .server_context()
+        .and_then(|server| server.installed_app_context())
+        .ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    let is_clear = next.rules.is_empty();
+    let data = if is_clear {
+        Vec::new()
+    } else {
+        validate_lifecycle_rule_status(next.rules.iter().map(|rule| rule.status.as_str()))
+            .map_err(|message| s3_error!(InvalidArgument, "{message}"))?;
+        let lock = snapshot.object_lock().map_err(ApiError::from)?.unwrap_or_default();
+        validate_lifecycle_config(&next, &lock)
+            .await
+            .map_err(|error| lifecycle_validation_error(&error))?;
+        validate_transition_tier(&next)
+            .await
+            .map_err(|error| s3_error!(InvalidArgument, "{error}"))?;
+        if !replicated_expiry_rules(previous).eq(replicated_expiry_rules(&next)) {
+            next.expiry_updated_at = Some(
+                lifecycle_expiry_time()
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .map_err(to_internal_error)?,
+            );
+        }
+        serialize_config(&next)?
+    };
+    snapshot.replace_standard_lifecycle(data).await.map_err(|error| match error {
+        StorageError::PreconditionFailed | StorageError::BucketNotFound(_) => {
+            let mut conflict = S3Error::new(S3ErrorCode::Custom("EtagMismatch".into()));
+            conflict.set_status_code(StatusCode::CONFLICT);
+            conflict
+        }
+        _ => ApiError::from(error).into(),
+    })?;
+
+    let request_context = envelope.request_context().cloned();
+    let operation = if is_clear {
+        "delete bucket lifecycle"
+    } else {
+        "put bucket lifecycle"
+    };
+    notify_bucket_metadata_reload_with_context(
+        bucket.to_owned(),
+        operation,
+        request_context.clone(),
+        true,
+        Some(context.clone()),
+    )
+    .await;
+    if is_clear {
+        publish_standard_lifecycle_delete(bucket).await;
+    } else {
+        publish_standard_lifecycle_update(bucket, &next, Some(context.object_store()), request_context).await?;
+    }
+    Ok(())
+}
+
 impl DefaultBucketUsecase {
     #[instrument(level = "debug", skip(self, envelope, bucket))]
     pub(crate) async fn execute_delete_bucket_lifecycle(
@@ -194,10 +332,7 @@ impl DefaultBucketUsecase {
 
                     notify_bucket_metadata_reload(bucket.to_owned(), "delete bucket lifecycle", request_context, true).await;
 
-                    let item = sr_bucket_meta_item(bucket.to_owned(), "lc-config");
-                    if let Err(err) = site_replication_bucket_meta_hook(item).await {
-                        warn!(bucket = %bucket, error = ?err, "site replication bucket lifecycle delete hook failed");
-                    }
+                    publish_standard_lifecycle_delete(bucket).await;
 
                     Ok(gateway_dto::DeleteBucketLifecycleOutput::default())
                 }
@@ -284,10 +419,16 @@ impl DefaultBucketUsecase {
                                 return Err(rustfs_s3_types::s3_error!(MissingRequestBodyError, "Request body is empty."));
                             }
                             PreparedLifecycleConfiguration::InvalidStatus => {
-                                return Err(rustfs_s3_types::s3_error!(MalformedXML, "Malformed XML: {ERR_LIFECYCLE_RULE_STATUS}"));
+                                return Err(rustfs_s3_types::s3_error!(
+                                    MalformedXML,
+                                    "Malformed XML: {ERR_LIFECYCLE_RULE_STATUS}"
+                                ));
                             }
                             PreparedLifecycleConfiguration::InvalidTransitionMinimum => {
-                                return Err(rustfs_s3_types::s3_error!(InvalidArgument, "Invalid x-amz-transition-default-minimum-object-size"));
+                                return Err(rustfs_s3_types::s3_error!(
+                                    InvalidArgument,
+                                    "Invalid x-amz-transition-default-minimum-object-size"
+                                ));
                             }
                             PreparedLifecycleConfiguration::Prepared(result) => result,
                         };
@@ -362,52 +503,13 @@ impl DefaultBucketUsecase {
 
                         notify_bucket_metadata_reload(bucket.to_owned(), "put bucket lifecycle", request_context, true).await;
 
-                        let mut item = sr_bucket_meta_item(bucket.to_owned(), "lc-config");
-                        item.expiry_lc_config = Some(
-                            serialize_config(&input_cfg).and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,
-                        );
-                        // The item travels with the expiry axis, not the wall clock: a site
-                        // whose expiry knowledge is old (or absent — UNIX_EPOCH) must not
-                        // out-rank newer peer expiry state at the receivers.
-                        item.expiry_updated_at = input_cfg
-                            .expiry_updated_at
-                            .as_deref()
-                            .map(|value| time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339))
-                            .transpose()
-                            .map_err(to_internal_error)?
-                            .or(Some(time::OffsetDateTime::UNIX_EPOCH));
-                        if let Err(err) = site_replication_bucket_meta_hook(item).await {
-                            warn!(bucket = %bucket, error = ?err, "site replication bucket lifecycle hook failed");
-                        }
-
-                        if lifecycle_has_transition_rules(&input_cfg)
-                            && let Some(store) = self.object_store()
-                        {
-                            let bucket_name = bucket.to_owned();
-                            let request_context = envelope.request_context().cloned();
-                            spawn_bounded_lifecycle_scan(&TRANSITION_SCAN_ADMISSION, request_context, async move {
-                                if let Err(err) = enqueue_transition_for_existing_objects(store, &bucket_name).await {
-                                    warn!(bucket = %bucket_name, error = ?err, "failed to enqueue transition for existing objects");
-                                }
-                            });
-                        }
-
-                        if lifecycle_has_expiry_rules(&input_cfg)
-                            && let Some(store) = self.object_store()
-                        {
-                            spawn_expiry_scan(store, bucket.to_owned(), envelope.request_context().cloned());
-                        }
-
-                        if lifecycle_has_abort_multipart_rules(&input_cfg)
-                            && let Some(store) = self.object_store()
-                        {
-                            let bucket_name = bucket.to_owned();
-                            let request_context = envelope.request_context().cloned();
-                            spawn_bounded_lifecycle_scan(&ABORT_SCAN_ADMISSION, request_context, async move {
-                                let deleted = run_stale_multipart_upload_cleanup_once(store).await;
-                                debug!(bucket = %bucket_name, deleted, "completed lifecycle abort multipart cleanup trigger");
-                            });
-                        }
+                        publish_standard_lifecycle_update(
+                            bucket,
+                            &input_cfg,
+                            self.object_store(),
+                            envelope.request_context().cloned(),
+                        )
+                        .await?;
 
                         Ok(gateway_dto::PutBucketLifecycleConfigurationOutput {
                             transition_default_minimum_object_size: input_cfg

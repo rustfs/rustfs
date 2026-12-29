@@ -321,6 +321,10 @@ impl NotifyConfigManager {
         .await
     }
 
+    pub(crate) async fn is_target_bound(&self, id: &TargetID) -> bool {
+        self.rule_engine.is_target_bound_to_any_bucket(id).await
+    }
+
     pub async fn remove_target_config(&self, target_type: &str, target_name: &str) -> Result<(), NotificationError> {
         debug!(
             event = EVENT_NOTIFY_CONFIG_UPDATE,
@@ -336,7 +340,7 @@ impl NotifyConfigManager {
         let tname = target_name.to_lowercase();
         let target_id = runtime_target_id_for_subsystem(&ttype, &tname);
 
-        if self.rule_engine.is_target_bound_to_any_bucket(&target_id).await {
+        if self.is_target_bound(&target_id).await {
             return Err(NotificationError::Configuration(format!(
                 "Target is still bound to bucket rules and deletion is prohibited: type={} name={}",
                 ttype, tname

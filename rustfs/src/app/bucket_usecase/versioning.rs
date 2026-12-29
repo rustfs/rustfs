@@ -17,7 +17,7 @@
 use super::*;
 use crate::app::Answered;
 use crate::app::storage_api::bucket_usecase::bucket::{ObjectLockConfigExt as _, VersioningConfigExt as _};
-use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result};
+use rustfs_s3_types::{S3Error, S3ErrorCode, S3Result, s3_error};
 
 /// Maximum number of excluded prefixes accepted in a bucket versioning configuration.
 const MAX_EXCLUDED_PREFIXES: usize = 100;
@@ -108,6 +108,47 @@ fn validate_bucket_versioning_update<'a>(
     .boxed()
 }
 
+pub(crate) async fn replace_bucket_versioning_status(
+    envelope: &RequestEnvelope,
+    bucket: &str,
+    snapshot: &metadata_sys::BucketSettingsSnapshot,
+    status: &str,
+) -> S3Result<time::OffsetDateTime> {
+    let (updated, xml) = snapshot.replace_versioning_status(status).await.map_err(|error| {
+        let code = match error {
+            StorageError::ConfigNotFound => "VersioningPrecondition",
+            StorageError::PreconditionFailed | StorageError::BucketNotFound(_) => "EtagMismatch",
+            _ => return s3_error!(ServiceUnavailable, "Versioning update could not be confirmed"),
+        };
+        let mut error = S3Error::new(S3ErrorCode::Custom(code.into()));
+        error.set_status_code(StatusCode::CONFLICT);
+        error
+    })?;
+
+    let mut item = sr_bucket_meta_item(bucket.to_owned(), "version-config");
+    item.updated_at = Some(updated);
+    item.versioning = Some(xml);
+    let context = envelope.server_context().and_then(|context| context.installed_app_context());
+    publish_versioning_configuration(bucket, item, envelope.request_context().cloned(), context).await;
+    Ok(updated)
+}
+
+async fn publish_versioning_configuration(
+    bucket: &str,
+    item: SRBucketMeta,
+    request_context: Option<request_context::RequestContext>,
+    context: Option<Arc<AppContext>>,
+) {
+    notify_bucket_metadata_reload_with_context(bucket.to_owned(), "put bucket versioning", request_context, false, context).await;
+    if let Err(err) = site_replication_bucket_meta_hook(item).await {
+        warn!(bucket = %bucket, error = ?err, "site replication bucket versioning hook failed");
+    }
+    rustfs_scanner::record_dirty_usage_bucket_from_producer(
+        bucket,
+        rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
+    );
+}
+
 impl DefaultBucketUsecase {
     /// The bucket's versioning status. A bucket that never configured versioning answers no status.
     pub(crate) fn execute_get_bucket_versioning<'a>(
@@ -168,21 +209,12 @@ impl DefaultBucketUsecase {
                         .await
                         .map_err(ApiError::from)?;
 
-                    notify_bucket_metadata_reload(bucket.to_owned(), "put bucket versioning", request_context, false).await;
-
                     let mut item = sr_bucket_meta_item(bucket.to_owned(), "version-config");
                     item.versioning = Some(
                         serialize_config(&versioning_configuration)
                             .and_then(|bytes| String::from_utf8(bytes).map_err(to_internal_error))?,
                     );
-                    if let Err(err) = site_replication_bucket_meta_hook(item).await {
-                        warn!(bucket = %bucket, error = ?err, "site replication bucket versioning hook failed");
-                    }
-
-                    rustfs_scanner::record_dirty_usage_bucket_from_producer(
-                        bucket,
-                        rustfs_scanner::SegmentInvalidationProducerIdentity::BucketMetadata,
-                    );
+                    publish_versioning_configuration(bucket, item, request_context, None).await;
                     Ok(gateway_dto::PutBucketVersioningOutput::default())
                 }
                 .boxed()

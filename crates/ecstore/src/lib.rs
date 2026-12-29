@@ -102,6 +102,7 @@ pub mod fuzz_exports {
         CapabilityHistoryEntry, ClusterCapabilityManifest, FleetCapabilityError, FleetCapabilityRuntime, TriStateOverride,
         required_reader_floor_for_format_bits, resolve_effective,
     };
+    pub use crate::cluster::rpc::http_auth::clock_fuzz::fuzz_rpc_replay_clock;
     pub use crate::cluster::rpc::http_auth::{
         AuthenticatedPeerCapabilityBitset, CapabilityBitsetAdvertisement, PeerCapabilityBitsetObservation,
         RPC_CAPABILITY_BITSET_HEADER, RPC_CAPABILITY_BITSET_PROOF_HEADER, RPC_CAPABILITY_BITSET_VERSION_V1,

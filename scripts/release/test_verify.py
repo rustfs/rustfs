@@ -22,6 +22,11 @@ import verify
 from test_candidate import archive, inputs
 
 ROOT = c.ROOT
+CAPABILITIES = {"name": "apiCapabilities", "apiVersion": "v5", "methods": ["GetCluster", "CheckAccountPermissions"]}
+CLUSTER = {
+    "name": "cluster", "deploymentId": "01234567-89ab-4def-8123-456789abcdef",
+    "version": "1.2.3", "state": "ONLINE", "nodes": [{"name": "nodes/one"}], "etag": '"current"',
+}
 
 
 def _verify_sigv4(method, path, headers, body, access, secret):
@@ -56,7 +61,7 @@ def _verify_sigv4(method, path, headers, body, access, secret):
     return True, "ok"
 
 
-def _fixture_server(target, value, *, permissions_status=200):
+def _fixture_server(target, value, *, permissions_status=200, headless_permissions_status=200):
     version = (
         f"rustfs {value['version']}\n"
         f"build target : {verify.TRIPLES[target]}\n"
@@ -64,9 +69,10 @@ def _fixture_server(target, value, *, permissions_status=200):
         f"rust version : {value['toolchain']}\n"
     )
     return f'''#!/usr/bin/env python3
-import json, sys, threading
+import json, os, sys, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 store = {{}}
+console_enabled = os.environ.get('RUSTFS_CONSOLE_ENABLE') == 'true'
 if '--version' in sys.argv:
     print({version!r}, end='')
 else:
@@ -74,6 +80,8 @@ else:
         def log_message(self, format, *args):
             pass
         def do_GET(self):
+            if self.path.startswith('/rustfs/console/') and not console_enabled:
+                self.send_response(404); self.end_headers(); return
             if self.path == '/rustfs/console/version':
                 payload = json.dumps({{'version': {value['version']!r}, 'version_info': 'RELEASE.fixture', 'date': '2026-01-01T00:00:00Z'}}).encode()
                 self.send_response(200)
@@ -81,13 +89,13 @@ else:
                 self.end_headers()
                 self.wfile.write(payload)
                 return
-            if self.path == '/rustfs/admin/v3/info':
+            if self.path in ('/rustfs/admin/v5/apiCapabilities', '/rustfs/admin/v5/cluster'):
                 if not self.headers.get('Authorization', '').startswith('AWS4-HMAC-SHA256 '):
                     self.send_response(403); self.end_headers(); return
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
-                self.wfile.write(b'{{"mode":"local"}}')
+                self.wfile.write({json.dumps(CAPABILITIES).encode()!r} if self.path.endswith('/apiCapabilities') else {json.dumps(CLUSTER).encode()!r})
                 return
             self.send_response(200)
             self.send_header('Content-Type', 'text/html')
@@ -96,12 +104,13 @@ else:
         def do_POST(self):
             length = int(self.headers.get('Content-Length', '0'))
             body = json.loads(self.rfile.read(length).decode())
-            if self.path == '/rustfs/admin/v4/account/permissions':
-                if {permissions_status} != 200:
-                    self.send_response({permissions_status})
+            if self.path == '/rustfs/admin/v5/account:checkPermissions' and self.headers.get('Authorization', '').startswith('AWS4-HMAC-SHA256 '):
+                status = {permissions_status} if console_enabled else {headless_permissions_status}
+                if status != 200:
+                    self.send_response(status)
                     self.end_headers()
                     return
-                results = [{{'id': item['id'], 'decision': 'allowed'}} for item in body.get('checks', [])]
+                results = [{{'id': item['id'], 'decision': 'ALLOWED'}} for item in body.get('checks', [])]
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
@@ -333,38 +342,42 @@ class ConsoleApiContractTests(unittest.TestCase):
             }).encode()
             return 200, "application/json", payload, {}
 
-        def info_handler(headers, body, access, secret):
-            ok, reason = _verify_sigv4("GET", "/rustfs/admin/v3/info", headers, body, access, secret)
-            if not ok:
-                return 403, "application/xml", reason.encode(), {}
-            return 200, "application/json", json.dumps({"mode": "local", "servers": []}).encode(), {}
+        def signed_get(path, value):
+            def handler(headers, body, access, secret):
+                ok, reason = _verify_sigv4("GET", path, headers, body, access, secret)
+                if not ok:
+                    return 403, "application/xml", reason.encode(), {}
+                return 200, "application/json", json.dumps(value).encode(), {}
+            return handler
 
         def permissions_handler(headers, body, access, secret):
-            ok, reason = _verify_sigv4("POST", "/rustfs/admin/v4/account/permissions", headers, body, access, secret)
+            ok, reason = _verify_sigv4("POST", "/rustfs/admin/v5/account:checkPermissions", headers, body, access, secret)
             if not ok:
                 return 403, "application/xml", reason.encode(), {}
             request = json.loads(body.decode())
-            results = [{"id": item["id"], "decision": "allowed"} for item in request["checks"]]
+            results = [{"id": item["id"], "decision": "ALLOWED"} for item in reversed(request["checks"])]
             return 200, "application/json", json.dumps({"results": results}).encode(), {}
 
         return {
             ("GET", "/rustfs/console/version"): version_handler,
-            ("GET", "/rustfs/admin/v3/info"): info_handler,
-            ("POST", "/rustfs/admin/v4/account/permissions"): permissions_handler,
+            ("GET", "/rustfs/admin/v5/apiCapabilities"): signed_get("/rustfs/admin/v5/apiCapabilities", CAPABILITIES),
+            ("GET", "/rustfs/admin/v5/cluster"): signed_get("/rustfs/admin/v5/cluster", CLUSTER),
+            ("POST", "/rustfs/admin/v5/account:checkPermissions"): permissions_handler,
         }
 
-    def test_valid_console_and_admin_v3_v4_contract_passes_with_verified_sigv4(self):
+    def test_valid_console_and_admin_v5_contract_passes_with_verified_sigv4(self):
         endpoint, access, secret, seen = self._serve(self._valid_routes())
         summary = verify.verify_console_api_contract(verify.no_proxy_opener(), endpoint, access, secret)
         self.assertIn("GET /rustfs/console/version HTTP 200 application/json", summary)
-        self.assertIn("GET /rustfs/admin/v3/info HTTP 200 application/json", summary)
-        self.assertIn("POST /rustfs/admin/v4/account/permissions HTTP 200 application/json (console-smoke=allowed)", summary)
+        self.assertIn("GET /rustfs/admin/v5/cluster HTTP 200 application/json", summary)
+        self.assertIn("POST /rustfs/admin/v5/account:checkPermissions HTTP 200 application/json (console-smoke=allowed)", summary)
         self.assertEqual([(method, path) for method, path, _, _ in seen], [
             ("GET", "/rustfs/console/version"),
-            ("GET", "/rustfs/admin/v3/info"),
-            ("POST", "/rustfs/admin/v4/account/permissions"),
+            ("GET", "/rustfs/admin/v5/apiCapabilities"),
+            ("GET", "/rustfs/admin/v5/cluster"),
+            ("POST", "/rustfs/admin/v5/account:checkPermissions"),
         ])
-        post_headers, post_body = seen[2][2], seen[2][3]
+        post_headers, post_body = seen[3][2], seen[3][3]
         self.assertEqual(post_headers.get("Content-Type"), "application/json")
         bucket = {"bucket": "console-contract-probe", "authType": "REST-HEADER"}
         self.assertEqual(json.loads(post_body.decode()), {"checks": [
@@ -380,13 +393,50 @@ class ConsoleApiContractTests(unittest.TestCase):
             {"id": "bucket-object-lock", "action": "s3:PutBucketObjectLockConfiguration", **bucket},
         ]})
 
+    def test_rejects_missing_or_invalid_v5_discovery_before_other_requests(self):
+        for change in ({"methods": ["GetCluster"]}, {"methods": ["CheckAccountPermissions"]},
+                       {"apiVersion": "v4"}, {"methods": CAPABILITIES["methods"] * 2},
+                       {"supportedViews": [{"method": "GetCluster", "views": [None]}]}):
+            with self.subTest(change=change):
+                routes = self._valid_routes()
+                payload = json.dumps({**CAPABILITIES, **change}).encode()
+                routes[("GET", "/rustfs/admin/v5/apiCapabilities")] = lambda *args: (200, "application/json", payload, {})
+                endpoint, access, secret, seen = self._serve(routes)
+                with self.assertRaisesRegex(ValueError, "apiCapabilities"):
+                    verify.verify_management_api_contract(verify.no_proxy_opener(), endpoint, access, secret)
+                self.assertEqual([path for _, path, _, _ in seen], ["/rustfs/admin/v5/apiCapabilities"])
+
+    def test_rejects_legacy_or_invalid_cluster_identity(self):
+        for value in ({"mode": "local"}, {**CLUSTER, "deploymentId": "unknown"}, {**CLUSTER, "etag": "unquoted"},
+                      {**CLUSTER, "nodes": [{"name": "not-a-node"}]}, {**CLUSTER, "state": "online"}):
+            with self.subTest(cluster=value):
+                routes = self._valid_routes()
+                routes[("GET", "/rustfs/admin/v5/cluster")] = lambda *args: (200, "application/json", json.dumps(value).encode(), {})
+                endpoint, access, secret, seen = self._serve(routes)
+                with self.assertRaisesRegex(ValueError, "cluster"):
+                    verify.verify_management_api_contract(verify.no_proxy_opener(), endpoint, access, secret)
+                self.assertNotIn("POST", [method for method, _, _, _ in seen])
+
+    def test_every_named_v5_permission_must_be_allowed_without_potential(self):
+        for result in ({"decision": "allowed"}, {"decision": "DENIED"}, {"decision": "UNKNOWN"},
+                       {"potential": True}, {"id": "bucket-quota"}, {"id": "unrequested"}):
+            with self.subTest(result=result):
+                decisions = [{"id": check["id"], "decision": "ALLOWED"} for check in verify.console_permissions_checks()]
+                decisions[-1].update(result)
+                routes = self._valid_routes()
+                payload = json.dumps({"results": decisions}).encode()
+                routes[("POST", "/rustfs/admin/v5/account:checkPermissions")] = lambda *args: (200, "application/json", payload, {})
+                endpoint, access, secret, _ = self._serve(routes)
+                with self.assertRaisesRegex(ValueError, "unexpected permission decision"):
+                    verify.verify_management_api_contract(verify.no_proxy_opener(), endpoint, access, secret)
+
     def test_rejects_426_upgrade_required_and_route_skew_on_account_permissions(self):
         for status in (400, 426, 404, 405, 403, 500, 501):
             with self.subTest(status=status):
                 routes = self._valid_routes()
-                routes[("POST", "/rustfs/admin/v4/account/permissions")] = lambda h, b, a, s, code=status: (code, "text/plain", b"", {})
+                routes[("POST", "/rustfs/admin/v5/account:checkPermissions")] = lambda h, b, a, s, code=status: (code, "text/plain", b"", {})
                 endpoint, access, secret, _ = self._serve(routes)
-                with self.assertRaisesRegex(ValueError, rf"POST /rustfs/admin/v4/account/permissions returned HTTP {status}"):
+                with self.assertRaisesRegex(ValueError, rf"POST /rustfs/admin/v5/account:checkPermissions returned HTTP {status}"):
                     verify.verify_console_api_contract(verify.no_proxy_opener(), endpoint, access, secret)
 
     def test_rejects_malformed_or_denied_account_permissions_payload(self):
@@ -401,22 +451,22 @@ class ConsoleApiContractTests(unittest.TestCase):
         for response in bad_responses:
             with self.subTest(response=response):
                 routes = self._valid_routes()
-                routes[("POST", "/rustfs/admin/v4/account/permissions")] = lambda h, b, a, s, r=response: r
+                routes[("POST", "/rustfs/admin/v5/account:checkPermissions")] = lambda h, b, a, s, r=response: r
                 endpoint, access, secret, _ = self._serve(routes)
                 with self.assertRaises(ValueError):
                     verify.verify_console_api_contract(verify.no_proxy_opener(), endpoint, access, secret)
 
-    def test_rejects_broken_admin_v3_info_and_console_version(self):
+    def test_rejects_broken_admin_v5_cluster_and_console_version(self):
         for status in (404, 405, 426, 500):
-            with self.subTest(route="v3/info", status=status):
+            with self.subTest(route="v5/cluster", status=status):
                 routes = self._valid_routes()
-                routes[("GET", "/rustfs/admin/v3/info")] = lambda h, b, a, s, code=status: (code, "application/json", b"{}", {})
+                routes[("GET", "/rustfs/admin/v5/cluster")] = lambda h, b, a, s, code=status: (code, "application/json", b"{}", {})
                 endpoint, access, secret, _ = self._serve(routes)
-                with self.assertRaisesRegex(ValueError, rf"GET /rustfs/admin/v3/info returned HTTP {status}"):
+                with self.assertRaisesRegex(ValueError, rf"GET /rustfs/admin/v5/cluster returned HTTP {status}"):
                     verify.verify_console_api_contract(verify.no_proxy_opener(), endpoint, access, secret)
 
         routes = self._valid_routes()
-        routes[("GET", "/rustfs/admin/v3/info")] = lambda h, b, a, s: (200, "application/json", b"{}", {})
+        routes[("GET", "/rustfs/admin/v5/cluster")] = lambda h, b, a, s: (200, "application/json", b"{}", {})
         endpoint, access, secret, _ = self._serve(routes)
         with self.assertRaisesRegex(ValueError, "non-empty JSON object"):
             verify.verify_console_api_contract(verify.no_proxy_opener(), endpoint, access, secret)
@@ -499,7 +549,8 @@ class NativeCliHardeningTests(unittest.TestCase):
         )
         self.assertIn("== linkage (readelf -d --wide) ==", identity_log)
         self.assertIn("There is no dynamic section in this file.", identity_log)
-        self.assertIn("POST /rustfs/admin/v4/account/permissions HTTP 200", startup_log)
+        self.assertIn("POST /rustfs/admin/v5/account:checkPermissions HTTP 200", startup_log)
+        self.assertIn("Management API with Console disabled: GET /rustfs/admin/v5/cluster HTTP 200", startup_log)
 
         dynamic_readelf = (
             "#!/bin/sh\n"
@@ -523,8 +574,18 @@ class NativeCliHardeningTests(unittest.TestCase):
         )
         result, receipts, _, _ = self._run_native("macos-aarch64", source, {"otool": clean_otool})
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("POST /rustfs/admin/v4/account/permissions returned HTTP 426", result.stderr)
+        self.assertIn("POST /rustfs/admin/v5/account:checkPermissions returned HTTP 426", result.stderr)
         self.assertNotIn("identity-macos-aarch64-startup.json", receipts)
+
+
+    def test_cli_rejects_missing_permissions_when_console_is_disabled(self):
+        value = inputs()
+        source = _fixture_server("linux-x86_64-musl", value, headless_permissions_status=404)
+        static_readelf = "#!/bin/sh\nprintf 'There is no dynamic section in this file.\\n'\n"
+        result, receipts, _, _ = self._run_native("linux-x86_64-musl", source, {"readelf": static_readelf})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("POST /rustfs/admin/v5/account:checkPermissions returned HTTP 404", result.stderr)
+        self.assertNotIn("identity-linux-x86_64-musl-startup.json", receipts)
 
 
 if __name__ == "__main__":

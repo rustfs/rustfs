@@ -5,6 +5,7 @@ from http.client import BadStatusLine, IncompleteRead, RemoteDisconnected
 from io import BytesIO
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import MagicMock, Mock
@@ -63,6 +64,7 @@ class BatchTest(unittest.TestCase):
         transport = batch.Client.__new__(batch.Client)
         transport.opener = Mock()
         transport.timeout = 1
+        transport.source_deployment_id = None
         request = Request(SCOPE["endpoint"])
         self.client.inspect.side_effect = lambda key, version, evidence=None: transport._read_report(request, version)
         return transport.opener.open
@@ -86,6 +88,87 @@ class BatchTest(unittest.TestCase):
             self.assertEqual(batch.summarize_actions(db), {"ready": {"count": 2, "payload_bytes_per_copy": 14}})
             self.assertEqual(self.client.inspect.call_count, 2)
             self.assertTrue(all(len(call.args) == 2 for call in self.client.inspect.call_args_list))
+
+    def test_state_lock_excludes_a_second_controller_without_blocking_sqlite(self):
+        with batch.open_state(self.state, create=True) as db:
+            batch.initialize(db, SCOPE, None)
+            with self.assertRaisesRegex(batch.BatchError, "already has an active process"):
+                with batch.open_state(self.state):
+                    self.fail("second controller opened the checkpoint")
+        with batch.open_state(self.state) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM job").fetchone()[0], 1)
+
+    def test_bind_old_checkpoint_verifies_endpoints_and_preserves_job_rows(self):
+        self.import_receipts(receipt("first"))
+        self.client.list_page.return_value = {
+            "IsTruncated": True, "NextKeyMarker": "first", "NextVersionIdMarker": SOURCE,
+            "Versions": [{"Key": "first", "VersionId": SOURCE}],
+        }
+        deployment = str(UUID(int=17))
+        management = "https://admin.source.example"
+        binding = Mock(admin_endpoint=management, source_deployment_id=deployment)
+        with batch.open_state(self.state) as db:
+            self.assertTrue(batch.scan_page(db, self.client, 1))
+            tables = ("job", "versions", "actions")
+            original = [list(map(tuple, db.execute(f"SELECT * FROM {table}"))) for table in tables]
+            self.assertIsNone(batch.stored_admin(db))
+            binding.verify_admin.side_effect = batch.BatchError("wrong management site")
+            with self.assertRaisesRegex(batch.BatchError, "wrong management"):
+                batch.bind_admin(db, binding)
+            self.assertIsNone(batch.stored_admin(db))
+
+            binding.verify_admin.side_effect = None
+            batch.bind_admin(db, binding)
+            self.assertEqual(batch.stored_admin(db), (management, deployment))
+
+            binding.source_deployment_id = str(UUID(int=34))
+            binding.verify_admin.reset_mock()
+            with self.assertRaisesRegex(batch.BatchError, "differs from the stored binding"):
+                batch.bind_admin(db, binding)
+            binding.verify_admin.assert_not_called()
+            self.assertEqual(batch.stored_admin(db), (management, deployment))
+            self.assertEqual([list(map(tuple, db.execute(f"SELECT * FROM {table}"))) for table in tables], original)
+
+    def test_guarded_management_operations_omit_the_unchecked_legacy_version_parameter(self):
+        transport = batch.Client.__new__(batch.Client)
+        transport.scope = SCOPE
+        transport.source_deployment_id = str(UUID(int=17))
+        transport.admin_request = Mock()
+        transport._read_report = Mock()
+        transport.inspect("a + b", SOURCE)
+        transport.inspect("a + b", SOURCE, b"original-receipt")
+        method, preview, evidence = transport.admin_request.call_args_list[0].args
+        self.assertEqual((method, evidence), ("GET", None))
+        self.assertEqual(preview, {"bucket": SCOPE["bucket"], "key": "a + b", "arn": SCOPE["arn"],
+                                   "sourceVersionId": SOURCE, "sourceDeploymentId": transport.source_deployment_id})
+        self.assertEqual(transport.admin_request.call_args.args, ("POST", preview, b"original-receipt"))
+        original = SimpleNamespace(url="https://source.example:443/bucket?versions", headers={})
+        transport.sign_source_deployment(original)
+        self.assertEqual(original.headers, {batch.EXPECTED_DEPLOYMENT: transport.source_deployment_id})
+        redirected = SimpleNamespace(url="https://wrong.example/bucket?versions", headers={})
+        with self.assertRaisesRegex(batch.BatchError, "changed origin"):
+            transport.sign_source_deployment(redirected)
+        self.assertEqual(redirected.headers, {})
+
+    def test_misrouted_guarded_requests_leave_actions_ready(self):
+        self.import_receipts(receipt("first"))
+        self.client.list_page.return_value = {
+            "IsTruncated": False, "Versions": [{"Key": "first", "VersionId": SOURCE}],
+        }
+        with batch.open_state(self.state) as db:
+            batch.scan_page(db, self.client, 1)
+            transport = batch.Client.__new__(batch.Client)
+            transport.source_deployment_id = str(UUID(int=17))
+            transport.opener = Mock()
+            transport.timeout = 1
+            self.client.inspect.side_effect = lambda key, version, evidence=None: transport._read_report(
+                Request(SCOPE["endpoint"]), version)
+            for code in (302, 400, 404, 412):
+                with self.subTest(code=code):
+                    transport.opener.open.side_effect = http_denied(code)
+                    with self.assertRaisesRegex(batch.BatchError, "guarded source management request rejected"):
+                        batch.apply_batch(db, self.client, 1)
+                    self.assertEqual(batch.summarize_actions(db), {"ready": {"count": 1, "payload_bytes_per_copy": 7}})
 
     def test_interruption_after_request_keeps_in_progress_and_replay_is_bounded(self):
         self.import_receipts(receipt("first"), receipt("second"))

@@ -85,7 +85,25 @@ struct RebalanceEntryCleanupContext<'a> {
     object: &'a str,
     stats_updates: &'a [&'a FileInfo],
     expected_id: &'a str,
+    all_versions_committed: bool,
     cancel: &'a CancellationToken,
+}
+
+impl RebalanceEntryCleanupContext<'_> {
+    // Worker failures cancel the same token. Only an explicit stop of this run
+    // waits for the entry to drain before persisting the stopped snapshot.
+    fn matches_stopping_run(&self, meta: Option<&super::RebalanceMeta>) -> bool {
+        meta.is_some_and(|run| {
+            run.id == self.expected_id
+                && run.stop_requested
+                && run.stopped_at.is_none()
+                && run.cancel.as_ref() == Some(self.cancel)
+                && run
+                    .pool_stats
+                    .get(self.pool_index)
+                    .is_some_and(|pool| pool.participating && pool.info.status == super::RebalStatus::Started)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -154,12 +172,39 @@ impl ECStore {
         context: &RebalanceEntryCleanupContext<'_>,
         cleanup: impl std::future::Future<Output = std::result::Result<ObjectInfo, data_movement::SourceCleanupError>>,
     ) -> Result<RebalanceEntryCleanupResult> {
-        // Persisted stats can complete a pool on restart, so source cleanup must resolve first.
-        ensure_rebalance_entry_active(context.cancel)?;
+        // Stop cancels admission, then waits for our activation read guard. Drain just
+        // this fully committed entry while its original run and bucket fences are held.
+        if context.cancel.is_cancelled()
+            && !(context.all_versions_committed && context.matches_stopping_run(self.rebalance_meta.read().await.as_ref()))
+        {
+            return Err(Error::OperationCanceled);
+        }
         context.run_guard.ensure_held("rebalance source cleanup")?;
         let cleanup_result = cleanup.await;
-        ensure_rebalance_entry_active(context.cancel)?;
         context.run_guard.ensure_held("rebalance source cleanup")?;
+        if context.cancel.is_cancelled() {
+            // A stopped worker will not retry transient failures. Include them in the
+            // stop snapshot without advancing progress or treating a changed source
+            // as a failed delete.
+            if let Err(data_movement::SourceCleanupError::Storage(err)) = &cleanup_result
+                && !super::worker::is_source_cleanup_not_found(err)
+            {
+                let mut meta = self.rebalance_meta.write().await;
+                if context.matches_stopping_run(meta.as_ref()) {
+                    context.run_guard.ensure_held("record stopped rebalance cleanup warning")?;
+                    super::meta::record_rebalance_cleanup_warning_in_meta(
+                        meta.as_mut(),
+                        context.pool_index,
+                        context.bucket,
+                        context.object,
+                        "Source cleanup failed during rebalance stop. Verify both copies.".to_owned(),
+                        OffsetDateTime::now_utc(),
+                    )?;
+                }
+            }
+            return Err(Error::OperationCanceled);
+        }
+        // Persisted stats can complete a pool on restart, so source cleanup must resolve first.
         let cleanup_result = resolve_rebalance_entry_cleanup_delete_result(cleanup_result, context.bucket, context.object);
         let RebalanceEntryCleanupResult::Completed { warning } = cleanup_result else {
             return Ok(cleanup_result);
@@ -320,6 +365,7 @@ impl ECStore {
 
             use crate::core::pools::MovementExpiry;
             let mut rebalanced: usize = 0;
+            let mut committed_versions = 0;
             let mut expired: usize = 0;
             let mut cleanup_preflight_allowed_missing = Vec::new();
             let mut cleanup_preflight_vanished = Vec::new();
@@ -443,8 +489,12 @@ impl ECStore {
                     &mut delete_marker,
                 )
                 .await;
-                ensure_rebalance_entry_active(&cancel)?;
                 run_guard.ensure_held("rebalance version migration")?;
+                if result.moved && !result.failed && !result.superseded {
+                    committed_versions += 1;
+                } else {
+                    ensure_rebalance_entry_active(&cancel)?;
+                }
 
                 if result.ignored {
                     if result.cleanup_ignored {
@@ -552,7 +602,9 @@ impl ECStore {
                 }
                 if !cfg!(any(test, feature = "test-util")) && result.moved && self.ctx.is_dist_erasure().await {
                     tokio::select! {
-                        _ = cancel.cancelled() => return Err(Error::OperationCanceled),
+                        // Interrupt pacing, not the cleanup of the last committed
+                        // version. The loop checks cancellation before the next one.
+                        _ = cancel.cancelled() => {}
                         _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
                     }
                 }
@@ -573,6 +625,7 @@ impl ECStore {
                             object: entry.name.as_str(),
                             stats_updates: stats_updates.as_slice(),
                             expected_id: rebalance_id.as_ref(),
+                            all_versions_committed: committed_versions > 0 && committed_versions == fivs.versions.len(),
                             cancel: &cancel,
                         },
                         data_movement::cleanup_source_entry_if_unchanged(
@@ -1404,6 +1457,7 @@ mod tests {
                 object: "object.bin",
                 stats_updates: &stats_updates,
                 expected_id: rebalance_id,
+                all_versions_committed: true,
                 cancel: &cancel,
             };
             finish_store
@@ -1466,6 +1520,7 @@ mod tests {
             object: "object.bin",
             stats_updates: &warning_stats_updates,
             expected_id: rebalance_id,
+            all_versions_committed: true,
             cancel: &warning_cancel,
         };
         let warning_result = store
@@ -1497,6 +1552,7 @@ mod tests {
             object: "object.bin",
             stats_updates: &deferred_stats_updates,
             expected_id: rebalance_id,
+            all_versions_committed: true,
             cancel: &deferred_cancel,
         };
         let deferred = store
@@ -1525,6 +1581,7 @@ mod tests {
             object: "object.bin",
             stats_updates: &transient_stats_updates,
             expected_id: rebalance_id,
+            all_versions_committed: true,
             cancel: &transient_cancel,
         };
         let transient = store
@@ -1819,6 +1876,7 @@ mod tests {
     /// fixtures (backlog#2873).
     #[derive(Clone, Copy, Debug)]
     enum NullVersionTop {
+        Unversioned,
         DeleteMarker,
         NewerVersion,
     }
@@ -1826,7 +1884,7 @@ mod tests {
     const NULL_VERSION_REBALANCE_ID: &str = "rebalance-null-version";
 
     /// One rebalancing entry: a null version written before versioning was
-    /// enabled, with a delete marker or a newer version above it, on pool 0 of a
+    /// enabled, optionally covered by a delete marker or a newer version, on a
     /// two-pool store with an active run.
     struct NullVersionRebalance {
         _temp_dirs: Vec<tempfile::TempDir>,
@@ -1875,6 +1933,7 @@ mod tests {
                 ..Default::default()
             };
             match top {
+                NullVersionTop::Unversioned => {}
                 NullVersionTop::DeleteMarker => {
                     let marker = Box::pin(source_set.delete_object(bucket, object, versioned))
                         .await
@@ -1897,10 +1956,15 @@ mod tests {
                 .await
                 .expect("read seeded versions")
                 .expect("seeded versions must exist");
-            assert_eq!(seeded.versions.len(), 2);
-            assert_eq!(seeded.versions[0].deleted, matches!(top, NullVersionTop::DeleteMarker));
-            assert!(seeded.versions[0].version_id.is_some(), "the latest version must have a real id");
-            assert!(seeded.versions[1].version_id.is_none(), "the oldest version must be the null version");
+            if matches!(top, NullVersionTop::Unversioned) {
+                assert_eq!(seeded.versions.len(), 1);
+                assert!(seeded.versions[0].version_id.is_none());
+            } else {
+                assert_eq!(seeded.versions.len(), 2);
+                assert_eq!(seeded.versions[0].deleted, matches!(top, NullVersionTop::DeleteMarker));
+                assert!(seeded.versions[0].version_id.is_some(), "the latest version must have a real id");
+                assert!(seeded.versions[1].version_id.is_none(), "the oldest version must be the null version");
+            }
             Self {
                 _temp_dirs: temp_dirs,
                 store,
@@ -1914,6 +1978,12 @@ mod tests {
         }
 
         async fn run_entry(&self) -> RebalanceEntryOutcome {
+            self.run_entry_with_cancel(CancellationToken::new())
+                .await
+                .expect("rebalance entry")
+        }
+
+        async fn run_entry_with_cancel(&self, cancel: CancellationToken) -> Result<RebalanceEntryOutcome> {
             let entry = metacache_entry_from_source(&self.source_set, self.bucket, self.object).await;
             Box::pin(Arc::clone(&self.store).rebalance_entry(
                 RebalanceEntryTarget {
@@ -1927,10 +1997,9 @@ mod tests {
                     ..Default::default()
                 }),
                 Arc::from(NULL_VERSION_REBALANCE_ID),
-                CancellationToken::new(),
+                cancel,
             ))
             .await
-            .expect("rebalance entry")
         }
 
         async fn source_versions(&self) -> Option<rustfs_filemeta::FileInfoVersions> {
@@ -1984,6 +2053,138 @@ mod tests {
                 "the source entry must be removed only after both versions moved"
             );
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum EntryInterruption {
+        AdminStop,
+        WorkerFailure,
+    }
+
+    async fn interrupt_rebalance_after_target_commit(top: NullVersionTop, interruption: EntryInterruption) {
+        let fixture = NullVersionRebalance::new(top).await;
+        let store = &fixture.store;
+        let cancel = store.rebalance_meta.read().await.as_ref().unwrap().cancel.clone().unwrap();
+        let barrier = PutObjectCommitBarrier::install(fixture.bucket, fixture.object, PutObjectCommitPause::AfterRenameQuorum);
+        let interrupt = async {
+            barrier.wait_until_paused().await;
+            match interruption {
+                EntryInterruption::AdminStop => {
+                    let stop = store.stop_rebalance_for_id(Some(NULL_VERSION_REBALANCE_ID));
+                    let release = async {
+                        cancel.cancelled().await;
+                        barrier.release();
+                    };
+                    let (result, ()) = tokio::join!(stop, release);
+                    result.expect("stop should drain the admitted entry");
+                }
+                EntryInterruption::WorkerFailure => {
+                    cancel.cancel();
+                    barrier.release();
+                }
+            }
+        };
+        let (result, ()) = tokio::time::timeout(StdDuration::from_secs(30), async {
+            tokio::join!(fixture.run_entry_with_cancel(cancel.clone()), interrupt)
+        })
+        .await
+        .expect("the entry and stop must not wait on one another");
+        assert!(matches!(result, Err(Error::OperationCanceled)), "{result:?}");
+
+        let target = store.pools[1]
+            .get_disks_by_key(fixture.object)
+            .load_file_info_versions_exact(fixture.bucket, fixture.object)
+            .await
+            .expect("read target")
+            .expect("target commit must be visible");
+        assert_eq!(target.versions.len(), 1, "stop must not start another version");
+        assert_eq!(target.versions[0].version_id, fixture.seeded.versions[0].version_id);
+        assert_eq!(target.versions[0].mod_time, fixture.seeded.versions[0].mod_time);
+        let source = fixture.source_versions().await;
+        if matches!(interruption, EntryInterruption::WorkerFailure) || fixture.seeded.versions.len() > 1 {
+            let retained = source.expect("partial migration or worker failure must preserve the source");
+            assert_eq!(retained.versions.len(), fixture.seeded.versions.len());
+            for (actual, expected) in retained.versions.iter().zip(&fixture.seeded.versions) {
+                assert_eq!(actual.version_id, expected.version_id);
+                assert_eq!(actual.mod_time, expected.mod_time);
+            }
+        } else {
+            assert!(source.is_none(), "stop left the committed null version in both pools");
+            let mut reader = store.pools[1]
+                .get_object_reader(fixture.bucket, fixture.object, None, HeaderMap::new(), &ObjectOptions::default())
+                .await
+                .expect("read the committed target");
+            let mut actual = Vec::new();
+            reader.stream.read_to_end(&mut actual).await.expect("read payload");
+            assert_eq!(actual, fixture.payload);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn real_rebalance_stop_drains_committed_entry() {
+        interrupt_rebalance_after_target_commit(NullVersionTop::Unversioned, EntryInterruption::AdminStop).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn real_rebalance_stop_retains_partially_migrated_entry() {
+        interrupt_rebalance_after_target_commit(NullVersionTop::NewerVersion, EntryInterruption::AdminStop).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn real_rebalance_worker_failure_retains_committed_entry() {
+        interrupt_rebalance_after_target_commit(NullVersionTop::Unversioned, EntryInterruption::WorkerFailure).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn real_rebalance_stop_persists_cleanup_failure_without_progress() {
+        let fixture = NullVersionRebalance::new(NullVersionTop::Unversioned).await;
+        let store = &fixture.store;
+        let cancel = store.rebalance_meta.read().await.as_ref().unwrap().cancel.clone().unwrap();
+        let guard = store
+            .rebalance_run_guard(NULL_VERSION_REBALANCE_ID, "stop test")
+            .await
+            .unwrap();
+        let drain = async move {
+            cancel.cancelled().await;
+            let context = RebalanceEntryCleanupContext {
+                run_guard: &guard,
+                pool_index: 0,
+                bucket: fixture.bucket,
+                object: fixture.object,
+                stats_updates: &[&fixture.seeded.versions[0]],
+                expected_id: NULL_VERSION_REBALANCE_ID,
+                all_versions_committed: true,
+                cancel: &cancel,
+            };
+            for failure in [
+                data_movement::SourceCleanupError::SourceChanged,
+                Error::FileNotFound.into(),
+                Error::SlowDown.into(),
+                Error::FileAccessDenied.into(),
+            ] {
+                let result = store
+                    .finish_rebalance_entry_after_cleanup(&context, async { Err(failure) })
+                    .await;
+                assert!(matches!(result, Err(Error::OperationCanceled)), "{result:?}");
+            }
+        };
+        let ((), stopped) = tokio::time::timeout(StdDuration::from_secs(30), async {
+            tokio::join!(drain, store.stop_rebalance_for_id(Some(NULL_VERSION_REBALANCE_ID)))
+        })
+        .await
+        .expect("stop must drain cleanup errors");
+        stopped.expect("persist stopped run");
+        let mut persisted = RebalanceMeta::default();
+        persisted.load(Arc::clone(&store.pools[0])).await.expect("reload stopped run");
+        let stats = &persisted.pool_stats[0];
+        assert_eq!(stats.info.status, RebalStatus::Stopped);
+        assert_eq!(stats.bytes, 0);
+        assert_eq!(stats.cleanup_warnings.count, 2, "only storage failures need warnings");
+        assert_eq!(stats.cleanup_warnings.last_object.as_deref(), Some(fixture.object));
     }
 
     /// A pre-versioning null version hidden behind a delete marker must reach

@@ -107,7 +107,7 @@ pub(super) fn resolve_rebalance_save_task_result(
     }
 }
 
-pub(super) fn resolve_rebalance_meta_save_result(result: Result<()>, stage: &str) -> Result<()> {
+pub(super) fn resolve_rebalance_meta_save_result<T>(result: Result<T>, stage: &str) -> Result<T> {
     // Keep the source error reachable: the metadata retry policy classifies
     // transient lock timeouts by inspecting the source chain, so collapsing the
     // failure into a plain string here would make that retry a no-op.
@@ -204,7 +204,7 @@ pub(super) fn resolve_rebalance_entry_cleanup_delete_result(
     }
 }
 
-fn is_source_cleanup_not_found(err: &Error) -> bool {
+pub(super) fn is_source_cleanup_not_found(err: &Error) -> bool {
     let err = rebalance_error_source(err);
     is_err_object_not_found(err) || is_err_version_not_found(err)
 }
@@ -899,7 +899,7 @@ mod error_source_tests {
         let mut attempts = 0;
         let result = retry_rebalance_metadata_access(None, 3, || {
             attempts += 1;
-            std::future::ready(resolve_rebalance_meta_save_result(
+            std::future::ready(resolve_rebalance_meta_save_result::<()>(
                 Err(rebalance_meta_lock_error(
                     rustfs_lock::LockError::timeout(".rustfs.sys/rebalance.bin@latest", Duration::from_secs(5)),
                     "write",

@@ -39,6 +39,49 @@ class EvidenceTests(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     cluster.stop_clean()
 
+    def test_port_ranges_fit_without_overlapping(self):
+        ports = perf.harness.valid_port_ranges
+        self.assertTrue(ports(65532, 19010, nodes=4))
+        self.assertTrue(ports(19010, 19014, nodes=4))
+        self.assertFalse(ports(19010, 19013, nodes=4))
+        self.assertFalse(ports(65533, 19010, nodes=4))
+
+    def test_replacing_legacy_node_publishes_its_admin_port(self):
+        harness = perf.harness
+        with tempfile.TemporaryDirectory() as directory, patch.multiple(
+                harness, ROOT=Path(directory), PREFIX="test", IMAGE="image", PORT=19010, ADMIN_PORT=19110):
+            cluster = harness.Cluster("mixed", nodes=2, binary_by_node={1: "baseline"})
+            cluster.container_args[1] = ["run", "-d", "-p", "127.0.0.1:19011:9000"]
+            baseline = cluster.node_run_args(1, "baseline")
+            self.assertEqual(baseline, [*cluster.container_args[1], "image", "/binaries/baseline"])
+            self.assertIs(cluster.admin_client(1), cluster.clients[1])
+
+            with patch.object(harness, "docker") as docker, patch.object(cluster, "ready") as ready:
+                cluster.replace_node(1, "candidate")
+                docker.assert_called_with(*cluster.container_args[1],
+                                          "-p", "127.0.0.1:19111:9001",
+                                          "-e", "RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001",
+                                          "-e", "RUSTFS_ADMIN_LEGACY_ON_S3=false",
+                                          "image", "/binaries/candidate")
+                ready.assert_called_once_with(indices=[1])
+            self.assertEqual(cluster.admin_client(1).url, "http://127.0.0.1:19111")
+
+            split_baseline = harness.Cluster("split", binary_by_node={0: "baseline"}, legacy_admin_binaries=())
+            self.assertIs(split_baseline.admin_client(), split_baseline.admin_clients[0])
+
+    def test_restart_waits_for_dedicated_admin_readiness(self):
+        harness = perf.harness
+        with tempfile.TemporaryDirectory() as directory, patch.multiple(
+                harness, ROOT=Path(directory), PREFIX="test", PORT=19010, ADMIN_PORT=19110):
+            cluster = harness.Cluster("restart")
+            with patch.object(cluster.clients[0], "request", return_value=(200, b"")), patch.object(
+                    cluster.admin_client(), "request", side_effect=[(503, b""), (200, b"")]) as admin, patch.object(
+                    harness, "docker", return_value=SimpleNamespace(returncode=0, stdout=b"true")), patch.object(
+                    harness.time, "sleep"):
+                cluster.restart()
+                self.assertEqual(admin.call_count, 2)
+                admin.assert_called_with("GET", "health/ready", timeout=2, signed=False)
+
     def test_expired_operation_window_cannot_be_attributed_to_the_candidate(self):
         with self.assertRaisesRegex(ValueError, "expired"):
             perf.stage_delta({"prepare": {"count": 4, "ns": 100}}, {"prepare": {"count": 3, "ns": 90}})

@@ -512,7 +512,7 @@ fn prepare_table_data_plane_list_access<'a>(
     bucket: &'a str,
     action: S3Action,
 ) -> BoxFuture<'a, S3Result<()>> {
-    Box::pin(async move {
+    Box::pin(with_request_root_credentials(req.server_context().cloned(), async move {
         if !table_bucket_enabled_for_data_plane(req, bucket).await? {
             return Ok(());
         }
@@ -527,8 +527,7 @@ fn prepare_table_data_plane_list_access<'a>(
         };
         let default_cred = rustfs_credentials::Credentials::default();
         let condition_cred = cred.as_ref().unwrap_or(&default_cred);
-        let root_access_key = root_access_key();
-        let principal = request_principal(req, condition_cred, &root_access_key);
+        let principal = request_principal(req, condition_cred);
         let facts = request_authz_facts(
             req,
             AuthzTarget {
@@ -598,5 +597,5 @@ fn prepare_table_data_plane_list_access<'a>(
         };
         req.install_table_list_access(access);
         Ok(())
-    })
+    }))
 }

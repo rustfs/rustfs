@@ -2819,8 +2819,8 @@ pub(super) async fn execute_get_object_attributes(
             .collect();
         let is_truncated = marker + parts.len() < entry.segments.len();
         Some(dto::GetObjectAttributesParts {
-            is_truncated,
-            max_parts: max_parts as i32,
+            is_truncated: Some(is_truncated),
+            max_parts: Some(max_parts as i32),
             part_number_marker: Some(marker.to_string()),
             next_part_number_marker: is_truncated.then(|| (marker + parts.len()).to_string()),
             total_parts_count: entry.segments.len() as i32,

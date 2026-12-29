@@ -38,6 +38,9 @@ impl ObservedBucketUsage {
             sources_total: self.sources,
             partial: false,
             converged: true,
+            scanner_epoch: 0,
+            scanner_cycle: 0,
+            active_scanner_cycle_max: None,
             blocker: None,
         })
     }
@@ -53,6 +56,32 @@ pub struct AdminUsageSnapshot {
     pub observed_buckets: HashMap<String, ObservedBucketUsage>,
     pub initial_scan_progress: HashMap<String, BucketScanProgress>,
     pub unmeasured_buckets: Vec<String>,
+}
+
+impl AdminUsageSnapshot {
+    /// Select completed measurements for an authorized page whose live bucket
+    /// identities were obtained in one read of the serving metadata index.
+    /// Unlike a progress view, this does not probe individual buckets or objects.
+    ///
+    /// # Errors
+    /// Fails when the persisted snapshot cannot be read or validated.
+    pub async fn load_for_page(
+        store: Arc<ECStore>,
+        incarnations: &HashMap<String, String>,
+    ) -> Result<HashMap<String, BucketUsageInfo>, Error> {
+        if incarnations.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (raw, source) = load_data_usage_snapshot(store.clone()).await?;
+        let certified =
+            if source.is_authoritative() && (raw.is_completed_usage_baseline() || raw.has_usage_bootstrap_marker_shape()) {
+                load_certified_buckets(store, &raw).await?
+            } else {
+                None
+            };
+        let names = incarnations.keys().cloned().collect::<Vec<_>>();
+        Ok(project_completed_bucket_usage(raw, source, certified, incarnations, &names)?.buckets_usage)
+    }
 }
 
 pub(super) fn initial_progress_allowed(previous: Option<&BucketUsageInfo>, incarnation: uuid::Uuid) -> bool {

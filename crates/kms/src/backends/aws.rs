@@ -647,6 +647,14 @@ impl KmsBackend for AwsKmsBackend {
     /// and creation date every caller relies on costs one `DescribeKey` per
     /// listed key. The page size is bounded by the caller's `limit`.
     async fn list_keys(&self, request: ListKeysRequest) -> Result<ListKeysResponse> {
+        self.list_keys_with_access(request, None).await
+    }
+
+    async fn list_keys_with_access(
+        &self,
+        request: ListKeysRequest,
+        access: Option<&dyn super::KeyListAccess>,
+    ) -> Result<ListKeysResponse> {
         // AWS rejects a `Limit` of zero, and clamping it up to one would return
         // a key to a caller that asked for none; the empty page is answered
         // here instead.
@@ -685,6 +693,13 @@ impl KmsBackend for AwsKmsBackend {
             let Some(key_id) = entry.key_id() else {
                 continue;
             };
+            // AWS owns the opaque continuation token. Filter the page before
+            // making any DescribeKey calls, including on an all-hidden page.
+            if let Some(access) = access
+                && (key_id.is_empty() || !access.allows(key_id).await?)
+            {
+                continue;
+            }
             let metadata = match self.describe(key_id).await {
                 Ok(metadata) => metadata,
                 // AWS `ListKeys` is eventually consistent, so a key destroyed
@@ -696,6 +711,9 @@ impl KmsBackend for AwsKmsBackend {
                 Err(KmsError::KeyNotFound { .. }) => continue,
                 Err(error) => return Err(error),
             };
+            if access.is_some() && metadata.key_id != key_id {
+                return Err(KmsError::backend_error("AWS KMS listed and described different keys"));
+            }
             if request
                 .usage_filter
                 .as_ref()
@@ -1570,6 +1588,52 @@ mod tests {
             .await
             .expect_err("AWS cannot create a key under a caller-assigned name");
         assert!(matches!(error, KmsError::UnsupportedCapability { .. }), "unexpected error: {error:?}");
+    }
+
+    #[tokio::test]
+    async fn list_keys_skips_hidden_describes_and_keeps_the_aws_cursor() {
+        struct Hidden;
+        #[async_trait::async_trait]
+        impl crate::backends::KeyListAccess for Hidden {
+            async fn allows(&self, key_id: &str) -> crate::Result<bool> {
+                assert_eq!(key_id, "hidden");
+                Ok(false)
+            }
+        }
+
+        let (http_client, backend) = scripted_backend(vec![ok_event(serde_json::json!({
+            "Keys": [{"KeyId": "hidden"}], "Truncated": true, "NextMarker": "opaque"
+        }))]);
+        let page = backend
+            .list_keys_with_access(ListKeysRequest::default(), Some(&Hidden))
+            .await
+            .expect("filtered list");
+        assert!(page.keys.is_empty() && page.unreadable_key_ids.is_empty());
+        assert!(page.truncated);
+        assert_eq!(page.next_marker.as_deref(), Some("opaque"));
+        assert_eq!(http_client.actual_requests().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_keys_rejects_metadata_for_a_different_identifier() {
+        struct Reader;
+        #[async_trait::async_trait]
+        impl crate::backends::KeyListAccess for Reader {
+            async fn allows(&self, key_id: &str) -> crate::Result<bool> {
+                Ok(key_id == "allowed")
+            }
+        }
+
+        let (_, backend) = scripted_backend(vec![
+            ok_event(serde_json::json!({"Keys": [{"KeyId": "allowed"}]})),
+            ok_event(key_metadata_json("other-key", "Enabled")),
+        ]);
+        let error = backend
+            .list_keys_with_access(ListKeysRequest::default(), Some(&Reader))
+            .await
+            .expect_err("identity mismatch");
+        assert!(error.to_string().contains("listed and described different keys"));
+        assert!(!error.to_string().contains("other-key"));
     }
 
     /// AWS rejects `Limit: 0` outright, so the request cannot be forwarded as

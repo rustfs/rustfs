@@ -513,6 +513,14 @@ fn log_list_path_finished(
     );
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) enum CurrentEntryProjection {
+    #[default]
+    Native,
+    NativeWithDeleted,
+    AdminWithDeleted,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ListPathOptions {
     pub caller: ListObjectsGatherCaller,
@@ -551,6 +559,8 @@ pub struct ListPathOptions {
 
     // InclDeleted will keep all entries where latest version is a delete marker.
     pub incl_deleted: bool,
+    // Admin listings can request current markers even on recursive scans.
+    pub(crate) current_entry_projection: CurrentEntryProjection,
 
     // Authoritative bucket metadata proves that delete markers cannot exist.
     pub skip_hidden_prefix_check: bool,
@@ -1136,6 +1146,62 @@ fn build_list_versions_next_marker(objects: &[ObjectInfo], prefixes: &[String]) 
     }
 }
 
+// Preserve filemeta's newest-first order, including its tie order across live
+// versions and delete markers. A missing marker must never restart page one.
+fn exact_version_page(
+    bucket: &str,
+    object: &str,
+    versions: Vec<rustfs_filemeta::FileInfo>,
+    page_size: usize,
+    after: Option<(&str, i128, Option<Uuid>)>,
+) -> Result<ListObjectVersionsInfo> {
+    let mut visible = versions.into_iter().filter(|fi| fi.version_purge_status().is_empty());
+    if let Some((raw, modified_nanos, revision)) = after {
+        let marker = parse_version_marker(bucket, Some(object), raw.to_owned())?;
+        let expected = match marker {
+            VersionMarker::Null => None,
+            VersionMarker::Version(id) => Some(id),
+        };
+        let previous = visible.find(|fi| fi.version_id.filter(|id| !id.is_nil()) == expected);
+        // Suspended buckets reuse the literal null version ID for a different body.
+        if !previous.is_some_and(|fi| {
+            fi.mod_time.is_some_and(|time| time.unix_timestamp_nanos() == modified_nanos)
+                && (expected.is_some()
+                    || ObjectInfo::from_owned_file_info(fi, bucket, object, false).logical_body_revision() == revision)
+        }) {
+            return Err(StorageError::InvalidVersionID(bucket.to_owned(), object.to_owned(), raw.to_owned()));
+        }
+    }
+    let objects: Vec<_> = visible
+        .by_ref()
+        .take(page_size)
+        .map(|fi| ObjectInfo::from_owned_file_info(fi, bucket, object, false))
+        .collect();
+    let is_truncated = visible.next().is_some();
+    let (next_marker, next_version_idmarker) = if is_truncated {
+        build_list_versions_next_marker(&objects, &[])
+    } else {
+        (None, None)
+    };
+    Ok(ListObjectVersionsInfo {
+        objects,
+        is_truncated,
+        next_marker,
+        next_version_idmarker,
+        prefixes: Vec::new(),
+    })
+}
+
+fn v2_page(info: ListObjectsInfo, continuation_token: Option<String>) -> ListObjectsV2Info {
+    ListObjectsV2Info {
+        is_truncated: info.is_truncated,
+        continuation_token,
+        next_continuation_token: info.next_marker,
+        objects: info.objects,
+        prefixes: info.prefixes,
+    }
+}
+
 fn list_objects_paginate(
     get_objects: Vec<ObjectInfo>,
     delimiter: &Option<String>,
@@ -1510,26 +1576,33 @@ impl ECStore {
         start_after: Option<String>,
         incl_deleted: bool,
     ) -> Result<ListObjectsV2Info> {
-        let marker = {
-            if continuation_token.is_none() {
-                // StartAfter is a literal object key, even if it resembles a
-                // legacy cursor. Protect it from the compatibility parser.
-                start_after.map(escape_list_marker)
-            } else {
-                continuation_token.clone()
-            }
-        };
-
-        let loi = self
+        let marker = continuation_token.clone().or_else(|| start_after.map(escape_list_marker));
+        let info = self
             .list_objects_generic(bucket, prefix, marker, delimiter, max_keys, incl_deleted)
             .await?;
-        Ok(ListObjectsV2Info {
-            is_truncated: loi.is_truncated,
-            continuation_token,
-            next_continuation_token: loi.next_marker,
-            objects: loi.objects,
-            prefixes: loi.prefixes,
-        })
+        Ok(v2_page(info, continuation_token))
+    }
+
+    /// List current objects and delete markers for an authorized management
+    /// listing. Unlike the native S3 extension this also retains markers on
+    /// recursive walks, including those used to filter protected table keys.
+    ///
+    /// # Errors
+    /// Returns the same validation and storage errors as a native object listing.
+    pub async fn list_admin_entries_with_delete_markers(
+        self: Arc<Self>,
+        bucket: &str,
+        prefix: &str,
+        continuation_token: Option<String>,
+        delimiter: Option<String>,
+        max_keys: i32,
+        start_after: Option<String>,
+    ) -> Result<ListObjectsV2Info> {
+        let marker = continuation_token.clone().or_else(|| start_after.map(escape_list_marker));
+        let info = self
+            .list_projected_objects(bucket, prefix, marker, delimiter, max_keys, CurrentEntryProjection::AdminWithDeleted)
+            .await?;
+        Ok(v2_page(info, continuation_token))
     }
 
     pub async fn list_objects_generic(
@@ -1540,6 +1613,24 @@ impl ECStore {
         delimiter: Option<String>,
         max_keys: i32,
         incl_deleted: bool,
+    ) -> Result<ListObjectsInfo> {
+        let projection = if incl_deleted {
+            CurrentEntryProjection::NativeWithDeleted
+        } else {
+            CurrentEntryProjection::Native
+        };
+        self.list_projected_objects(bucket, prefix, marker, delimiter, max_keys, projection)
+            .await
+    }
+
+    async fn list_projected_objects(
+        self: Arc<Self>,
+        bucket: &str,
+        prefix: &str,
+        marker: Option<String>,
+        delimiter: Option<String>,
+        max_keys: i32,
+        projection: CurrentEntryProjection,
     ) -> Result<ListObjectsInfo> {
         // Stored keys cannot contain repeated separators. Keep the query literal
         // and avoid walking or cleaning up an aliased filesystem path.
@@ -1557,7 +1648,8 @@ impl ECStore {
             // Always request max_keys + 1 to detect if there are more results
             limit: effective_max_keys,
             marker,
-            incl_deleted,
+            incl_deleted: !matches!(projection, CurrentEntryProjection::Native),
+            current_entry_projection: projection,
             ask_disks: list_objects_quorum_from_env(),
             ..Default::default()
         };
@@ -1704,6 +1796,52 @@ impl ECStore {
             .iter()
             .map(|version| ObjectInfo::from_file_info(version, bucket, object, versioned))
             .collect())
+    }
+
+    /// Read one authorized key's version page without walking any sibling keys.
+    /// The caller must authorize ListBucketVersions and table access on each page.
+    ///
+    /// # Errors
+    /// Returns InvalidVersionID for a stale marker. Invalid keys, unavailable
+    /// metadata and a lost bucket or object fence also fail the read.
+    pub async fn list_admin_object_versions(
+        &self,
+        bucket: &str,
+        bucket_incarnation: Uuid,
+        object: &str,
+        page_size: usize,
+        after: Option<(&str, i128, Option<Uuid>)>,
+    ) -> Result<ListObjectVersionsInfo> {
+        crate::bucket::utils::check_object_args(bucket, object)?;
+        if !(1..=MAX_OBJECT_LIST as usize).contains(&page_size) {
+            return Err(StorageError::InvalidArgument(
+                bucket.to_owned(),
+                object.to_owned(),
+                "version page size is out of range".to_owned(),
+            ));
+        }
+        // As for writes, fence the bucket generation before locking the key.
+        let mut opts = ObjectOptions::default();
+        let bucket_guard = self
+            .acquire_bucket_incarnation_fence_with_options(bucket, bucket_incarnation, Some(&opts))
+            .await?;
+        bucket_guard.attach_to_object_options(&mut opts);
+        let disk_object = path::encode_dir_object(object);
+        let object_guard = self
+            .acquire_object_read_lock_if_needed("admin_object_versions", bucket, &disk_object, &mut opts)
+            .await?;
+        let retired = self.completed_decommission_pools().await;
+        let versions = self
+            .read_object_version_history(bucket, object, &retired, KeyAbsence::Quorum)
+            .await?;
+        if self.pools.is_empty()
+            || bucket_guard.is_lock_lost()
+            || object_guard.as_ref().is_some_and(|guard| guard.is_lock_lost())
+            || opts.namespace_lock_fence.as_ref().is_some_and(|fence| fence.is_lock_lost())
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        exact_version_page(bucket, object, versions, page_size, after)
     }
 
     /// Every version of `object`, including those with a pending purge, which
@@ -2866,7 +3004,11 @@ async fn gather_results(
         let is_object = entry.is_object();
         let is_latest_delete_marker = is_object && entry.is_latest_delete_marker();
 
-        let hidden = is_latest_delete_marker && (!opts.incl_deleted || (!opts.include_directories && !opts.versioned));
+        let hidden = is_latest_delete_marker
+            && (!opts.incl_deleted
+                || (!opts.include_directories
+                    && !opts.versioned
+                    && !matches!(opts.current_entry_projection, CurrentEntryProjection::AdminWithDeleted)));
         if hidden {
             if opts.limit <= 0 || opts.versioned {
                 continue;
@@ -5624,6 +5766,55 @@ mod test {
     }
 
     #[tokio::test]
+    async fn admin_object_entries_keep_current_delete_markers_without_changing_native_listings() {
+        use super::CurrentEntryProjection::{AdminWithDeleted, NativeWithDeleted};
+
+        let modified = time::OffsetDateTime::from_unix_timestamp(1_705_312_500).expect("valid marker time");
+        for (projection, directory, expected) in [
+            (NativeWithDeleted, false, false),
+            (NativeWithDeleted, true, true),
+            (AdminWithDeleted, false, true),
+            (AdminWithDeleted, true, true),
+        ] {
+            let (tx, rx) = mpsc::channel(2);
+            let (result_tx, mut result_rx) = mpsc::channel(1);
+            tx.send(test_delete_marker_meta_entry("deleted", modified))
+                .await
+                .expect("queue marker");
+            tx.send(test_object_meta_entry("live")).await.expect("queue live object");
+            drop(tx);
+            gather_results(
+                CancellationToken::new(),
+                ListPathOptions {
+                    bucket: "bucket".to_owned(),
+                    incl_deleted: true,
+                    current_entry_projection: projection,
+                    separator: Some("/".to_owned()),
+                    include_directories: directory,
+                    recursive: !directory,
+                    limit: 3,
+                    ..Default::default()
+                },
+                rx,
+                result_tx,
+            )
+            .await
+            .expect("gather listing");
+            let page = result_rx.recv().await.expect("listing result");
+            let names = page
+                .entries()
+                .into_iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                names,
+                if expected { vec!["deleted", "live"] } else { vec!["live"] },
+                "{projection:?}, directory={directory}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn list_path_gather_results_skips_directory_delete_marker_by_default() {
         let (entry_tx, entry_rx) = mpsc::channel(4);
         let (result_tx, mut result_rx) = mpsc::channel(1);
@@ -6040,6 +6231,55 @@ mod test {
     // literal `null` continuation marker: a nil UUID parses to
     // `VersionMarker::Version(nil)`, which no stored version matches, so the
     // resumed page would replay every version (issue #6745).
+    #[test]
+    fn exact_version_page_keeps_ties_and_rejects_missing_or_replaced_markers() {
+        let id = uuid::Uuid::new_v4();
+        let body = uuid::Uuid::new_v4();
+        let instant = time::OffsetDateTime::UNIX_EPOCH;
+        let history = vec![
+            FileInfo {
+                name: "key".into(),
+                version_id: Some(id),
+                deleted: true,
+                is_latest: true,
+                mod_time: Some(instant),
+                ..Default::default()
+            },
+            FileInfo {
+                name: "key".into(),
+                data_dir: Some(body),
+                mod_time: Some(instant),
+                ..Default::default()
+            },
+            FileInfo {
+                name: "key".into(),
+                version_id: Some(uuid::Uuid::new_v4()),
+                mod_time: Some(instant),
+                ..Default::default()
+            },
+        ];
+        let page = |marker| super::exact_version_page("bucket", "key", history.clone(), 1, marker);
+        let first = page(None).unwrap();
+        assert!(first.is_truncated && first.objects[0].delete_marker && first.objects[0].is_latest);
+        assert_eq!(first.next_marker.as_deref(), Some("key"));
+        let id = id.to_string();
+        assert_eq!(first.next_version_idmarker.as_deref(), Some(id.as_str()));
+        let second = page(Some((&id, 0, None))).unwrap();
+        assert_eq!(second.next_version_idmarker.as_deref(), Some("null"));
+        assert!(!second.objects[0].is_latest && !second.objects[0].delete_marker);
+        let last = page(Some(("null", 0, Some(body)))).unwrap();
+        assert!(!last.is_truncated && last.next_marker.is_none() && last.next_version_idmarker.is_none());
+        assert_eq!(last.objects[0].version_id, history[2].version_id);
+        let gone = uuid::Uuid::new_v4().to_string();
+        for marker in [
+            (gone.as_str(), 0, None),
+            ("null", 1, Some(body)),
+            ("null", 0, Some(uuid::Uuid::new_v4())),
+        ] {
+            assert!(matches!(page(Some(marker)), Err(StorageError::InvalidVersionID(..))));
+        }
+    }
+
     #[test]
     fn build_list_versions_next_marker_reports_null_for_nil_version_id() {
         let null_version = ObjectInfo {

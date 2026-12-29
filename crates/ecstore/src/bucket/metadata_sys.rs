@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use super::metadata::{
-    BUCKET_ACCELERATE_CONFIG, BUCKET_CORS_CONFIG, BUCKET_LIFECYCLE_CONFIG, BUCKET_LOGGING_CONFIG, BUCKET_REQUEST_PAYMENT_CONFIG,
-    BUCKET_TAGGING_CONFIG, BUCKET_TARGETS_FILE, BUCKET_WEBSITE_CONFIG, BucketMetadata, ConfigState, load_bucket_incarnation,
-    load_bucket_metadata, save_bucket_incarnation, unreadable_config_error,
+    BUCKET_ACCELERATE_CONFIG, BUCKET_CORS_CONFIG, BUCKET_LIFECYCLE_CONFIG, BUCKET_LOGGING_CONFIG, BUCKET_NOTIFICATION_CONFIG,
+    BUCKET_REQUEST_PAYMENT_CONFIG, BUCKET_TAGGING_CONFIG, BUCKET_TARGETS_FILE, BUCKET_WEBSITE_CONFIG, BucketMetadata,
+    ConfigState, load_bucket_incarnation, load_bucket_metadata, save_bucket_incarnation, unreadable_config_error,
 };
 use super::quota::BucketQuota;
 use super::target::BucketTargets;
@@ -32,7 +32,9 @@ use crate::storage_api_contracts::namespace::NamespaceLocking as _;
 use crate::store::{ECStore, await_bucket_namespace_operation};
 use futures::future::{BoxFuture, join_all};
 use futures::{FutureExt as _, StreamExt, stream::FuturesUnordered};
-use rustfs_gateway_types::cors_tagging::{PersistedCorsConfiguration as CORSConfiguration, PersistedTagging as Tagging};
+use rustfs_gateway_types::cors_tagging::{
+    PersistedCorsConfiguration as CORSConfiguration, PersistedTag as Tag, PersistedTagging as Tagging,
+};
 use rustfs_gateway_types::persistence::{
     PersistedAccelerateConfiguration as AccelerateConfiguration,
     PersistedBucketEncryptionConfiguration as ServerSideEncryptionConfiguration,
@@ -58,6 +60,8 @@ use tracing::{error, warn};
 use uuid::Uuid;
 
 mod hourly_lifecycle;
+mod metadata_import;
+mod quota_migration;
 
 pub(crate) use hourly_lifecycle::{HOURLY_LIFECYCLE_CONFIG_PREFIX, get_hourly_lifecycle_config_in};
 pub use hourly_lifecycle::{
@@ -1538,7 +1542,9 @@ async fn update_quota_if_incarnation_stamped(
     proof: &crate::services::notification_sys::CrossPoolFenceFleetProofToken,
     updated_at: Option<OffsetDateTime>,
 ) -> Result<OffsetDateTime> {
-    if BucketQuota::unmarshal(&data).is_ok_and(|quota| quota.uses_sharded_reservations()) {
+    if BucketQuota::unmarshal(&data)
+        .is_ok_and(|quota| quota.reservation_protocol == Some(super::quota::QUOTA_RESERVATION_PROTOCOL_V2))
+    {
         let _ = crate::services::notification_sys::acquire_or_probe_sharded_quota_fleet_proof().await;
     }
     let sys = get_bucket_metadata_sys()?;
@@ -1604,6 +1610,105 @@ pub fn update_quota_with_sys_if_incarnation_and_revision<'a>(
         }
         update_under_config_write_guard(sys, &guard, rustfs_config::QUOTA_CONFIG_FILE, data, None).await
     })
+}
+
+pub(crate) async fn replace_quota_if_current(
+    store: &Arc<ECStore>,
+    bucket: &str,
+    current: &super::quota::checker::BucketQuotaSnapshot,
+    quota: &BucketQuota,
+    receipt: Option<(Uuid, &crate::object_api::WriteCommitGuard)>,
+) -> Result<OffsetDateTime> {
+    let sys = require_bucket_metadata_sys_in(&store.ctx)?;
+    if !sys
+        .read()
+        .await
+        .object_store_if_live()
+        .is_some_and(|owner| Arc::ptr_eq(store, &owner))
+    {
+        return Err(Error::other("bucket quota metadata belongs to another store"));
+    }
+    let proof = if quota.get_quota_limit().is_some() {
+        use crate::services::notification_sys as fleet;
+        if quota.uses_sharded_reservations() && current.config.reservation_protocol != quota.reservation_protocol {
+            let _ = fleet::acquire_or_probe_sharded_quota_fleet_proof().await;
+        }
+        Some(fleet::acquire_or_probe_cross_pool_fence_fleet_proof().await.ok_or_else(|| {
+            Error::NamespaceLockQuorumUnavailable {
+                mode: "quota_capability",
+                bucket: bucket.to_string(),
+                object: rustfs_config::QUOTA_CONFIG_FILE.to_string(),
+                required: 1,
+                achieved: 0,
+            }
+        })?)
+    } else {
+        None
+    };
+    // Acquire the bucket lifecycle fence before the metadata transaction lock.
+    let guard = acquire_config_write_guard_with_migration(sys.clone(), bucket, Some(current.bucket_incarnation), false)
+        .boxed()
+        .await?;
+    let (updated, ()) = update_config_with_guard(sys, &guard, rustfs_config::QUOTA_CONFIG_FILE, |metadata| {
+        if metadata.quota_config_updated_at != current.quota_revision
+            || metadata.quota_config.as_ref().unwrap_or(&BucketQuota::default()) != &current.config
+            || (!metadata.quota_config_json.is_empty() && metadata.quota_config.is_none())
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        if let Some(proof) = &proof {
+            validate_quota_fleet_proof(bucket, proof)?;
+        }
+        let bytes = match receipt {
+            Some((marker, attempt)) => {
+                if marker.is_nil() || attempt.is_lock_lost() {
+                    return Err(Error::PreconditionFailed);
+                }
+                serde_json::to_vec(&MarkedQuota {
+                    quota,
+                    rustfs_quota_commit: marker,
+                })
+            }
+            None => serde_json::to_vec(quota),
+        };
+        Ok((bytes.map_err(Error::other)?, ()))
+    })
+    .boxed()
+    .await?;
+    Ok(updated)
+}
+
+// Readers decode the ordinary quota fields. Only a recovering writer needs
+// the random marker, which carries no request, principal or credential data.
+#[derive(serde::Serialize)]
+struct MarkedQuota<'a> {
+    #[serde(flatten)]
+    quota: &'a BucketQuota,
+    rustfs_quota_commit: Uuid,
+}
+
+#[derive(serde::Deserialize)]
+struct QuotaMarker {
+    rustfs_quota_commit: Option<Uuid>,
+}
+
+pub(crate) async fn quota_matches_receipt(
+    store: &Arc<ECStore>,
+    bucket: &str,
+    snapshot: &super::quota::checker::BucketQuotaSnapshot,
+    marker: Uuid,
+) -> Result<bool> {
+    let BucketMetadataAuthority::Authoritative(metadata) = read_scoped_authority(store, bucket, "bucket_quota_read").await?
+    else {
+        return Ok(false);
+    };
+    Ok(!marker.is_nil()
+        && metadata.bucket_incarnation_sidecar
+        && metadata.bucket_incarnation_id == snapshot.bucket_incarnation
+        && metadata.quota_config_updated_at == snapshot.quota_revision
+        && metadata.quota_config.as_ref() == Some(&snapshot.config)
+        && serde_json::from_slice::<QuotaMarker>(&metadata.quota_config_json)
+            .is_ok_and(|record| record.rustfs_quota_commit == Some(marker)))
 }
 
 pub fn update_bucket_targets_under_transaction_lock<'a>(
@@ -1683,6 +1788,34 @@ where
     F: FnOnce(&BucketMetadata) -> Result<Vec<u8>> + Send + 'a,
 {
     Box::pin(async move { update_config_with_expected(bucket, config_file, None, mutate).await })
+}
+
+/// Write a replication configuration while versioning is still enabled.
+///
+/// # Errors
+/// Returns `ConfigNotFound` if versioning is no longer enabled, or the storage
+/// error from reading or writing the bucket generation.
+pub async fn update_versioned_bucket_replication(
+    bucket: &str,
+    data: Vec<u8>,
+    expected_incarnation: Option<Uuid>,
+) -> Result<OffsetDateTime> {
+    use super::metadata::{BUCKET_REPLICATION_CONFIG, BUCKET_VERSIONING_CONFIG};
+
+    update_config_with_expected(bucket, BUCKET_REPLICATION_CONFIG, expected_incarnation, |current| {
+        if let Some(raw_len) = current.xml_config_unreadable_len(BUCKET_VERSIONING_CONFIG) {
+            return Err(unreadable_config_error(bucket, BUCKET_VERSIONING_CONFIG, raw_len));
+        }
+        if !current
+            .versioning_config
+            .as_ref()
+            .is_some_and(|config| config.status.as_deref() == Some("Enabled"))
+        {
+            return Err(Error::ConfigNotFound);
+        }
+        Ok(data)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1907,7 +2040,11 @@ fn swift_manages_bucket_tags(tagging: &Tagging) -> bool {
 
 /// Read the S3 tag set while keeping Swift's internal tags private.
 pub async fn get_s3_tagging_config(bucket: &str) -> Result<(Tagging, OffsetDateTime)> {
-    let (mut tagging, updated) = get_tagging_config(bucket).await?;
+    let (tagging, updated) = get_tagging_config(bucket).await?;
+    Ok((s3_tagging(tagging), updated))
+}
+
+fn s3_tagging(mut tagging: Tagging) -> Tagging {
     if swift_manages_bucket_tags(&tagging) {
         tagging.tag_set.retain(|tag| {
             !tag.key
@@ -1915,7 +2052,7 @@ pub async fn get_s3_tagging_config(bucket: &str) -> Result<(Tagging, OffsetDateT
                 .is_some_and(super::metadata::is_swift_bucket_metadata_tag_key)
         });
     }
-    Ok((tagging, updated))
+    tagging
 }
 
 /// Replace or clear S3 tags atomically while retaining Swift metadata.
@@ -1929,39 +2066,52 @@ pub fn update_s3_tagging_config(
     expected_incarnation_id: Option<Uuid>,
 ) -> BoxFuture<'_, Result<OffsetDateTime>> {
     Box::pin(async move {
-        let tags = tagging.map(|tagging| tagging.tag_set).unwrap_or_default();
-        let invalid = |message: &str| Error::InvalidArgument(bucket.to_owned(), String::new(), message.to_owned());
-        if tags.len() > super::metadata::MAX_BUCKET_TAGS {
-            return Err(invalid("Cannot have more than 50 tags per bucket"));
-        }
-        super::metadata::validate_tag_set_entries(&tags).map_err(invalid)?;
+        let tags = validated_s3_tags(bucket, tagging)?;
         update_config_with_expected(bucket, BUCKET_TAGGING_CONFIG, expected_incarnation_id, |metadata| {
-            let mut merged = metadata.tagging_config.clone().unwrap_or_default();
-            if swift_manages_bucket_tags(&merged) {
-                if tags.iter().any(|tag| {
-                    tag.key
-                        .as_deref()
-                        .is_some_and(super::metadata::is_swift_bucket_metadata_tag_key)
-                }) {
-                    return Err(invalid("Tag key is reserved for Swift metadata on this bucket"));
-                }
-                merged.tag_set.retain(|tag| {
-                    tag.key
-                        .as_deref()
-                        .is_some_and(super::metadata::is_swift_bucket_metadata_tag_key)
-                });
-            } else {
-                merged.tag_set.clear();
-            }
-            merged.tag_set.extend(tags);
-            if merged.tag_set.is_empty() {
-                Ok(Vec::new())
-            } else {
-                super::utils::serialize(&merged).map_err(Error::other)
-            }
+            merge_s3_tags(metadata, tags)
         })
         .await
     })
+}
+
+fn validated_s3_tags(bucket: &str, tagging: Option<Tagging>) -> Result<Vec<Tag>> {
+    let tags = tagging.map(|tagging| tagging.tag_set).unwrap_or_default();
+    let invalid = |message: &str| Error::InvalidArgument(bucket.to_owned(), String::new(), message.to_owned());
+    if tags.len() > super::metadata::MAX_BUCKET_TAGS {
+        return Err(invalid("Cannot have more than 50 tags per bucket"));
+    }
+    super::metadata::validate_tag_set_entries(&tags).map_err(invalid)?;
+    Ok(tags)
+}
+
+fn merge_s3_tags(metadata: &BucketMetadata, tags: Vec<Tag>) -> Result<Vec<u8>> {
+    let mut merged = metadata.tagging_config.clone().unwrap_or_default();
+    if swift_manages_bucket_tags(&merged) {
+        if tags.iter().any(|tag| {
+            tag.key
+                .as_deref()
+                .is_some_and(super::metadata::is_swift_bucket_metadata_tag_key)
+        }) {
+            return Err(Error::InvalidArgument(
+                metadata.name.clone(),
+                String::new(),
+                "Tag key is reserved for Swift metadata on this bucket".to_owned(),
+            ));
+        }
+        merged.tag_set.retain(|tag| {
+            tag.key
+                .as_deref()
+                .is_some_and(super::metadata::is_swift_bucket_metadata_tag_key)
+        });
+    } else {
+        merged.tag_set.clear();
+    }
+    merged.tag_set.extend(tags);
+    if merged.tag_set.is_empty() {
+        Ok(Vec::new())
+    } else {
+        super::utils::serialize(&merged).map_err(Error::other)
+    }
 }
 
 /// Acquire a bucket's metadata transaction lock, held across a whole
@@ -2500,6 +2650,998 @@ pub(crate) fn integrity_migration_metadata_in<'a>(
     })
 }
 
+/// Admin snapshots must never fall back to another instance's process store.
+fn read_scoped_authority<'a>(
+    store: &'a Arc<ECStore>,
+    bucket: &'a str,
+    operation: &'static str,
+) -> BoxFuture<'a, Result<BucketMetadataAuthority>> {
+    Box::pin(async move {
+        // Keep the metadata store binding stable across a live topology cutover.
+        let _topology_guard = store.ctx.bucket_topology_gate().read_owned().await;
+        let sys = require_bucket_metadata_sys_in(&store.ctx)?.read().await.clone();
+        let owner = sys.object_store_if_live().ok_or(Error::PreconditionFailed)?;
+        if !Arc::ptr_eq(store, &owner) {
+            return Err(Error::PreconditionFailed);
+        }
+        let transaction = acquire_metadata_transaction_guard(owner, bucket, operation, rustfs_lock::LockType::Shared).await?;
+        let authority = sys
+            .read_authoritative_metadata_from_disk_under_transaction_lock(bucket)
+            .await?;
+        BucketMetadataSys::ensure_transaction_lock_held(bucket, &transaction)?;
+        Ok(authority)
+    })
+}
+
+pub(crate) fn read_scoped_quota_snapshot<'a>(
+    store: &'a Arc<ECStore>,
+    bucket: &'a str,
+) -> BoxFuture<'a, Result<(Option<BucketQuota>, Uuid, OffsetDateTime)>> {
+    Box::pin(async move {
+        let authority = read_scoped_authority(store, bucket, "bucket_quota_read").await?;
+        quota_config_and_incarnation_from_authority(bucket, authority)
+    })
+}
+
+// The caller has decoded the persisted document. Edit the Status element in
+// place so even fields the persistence decoder skips survive the write.
+fn replace_versioning_xml_status(raw: &[u8], status: &str) -> Option<Vec<u8>> {
+    use quick_xml::events::Event;
+
+    let status_element = |root: &str| {
+        let prefix = root.strip_suffix("VersioningConfiguration")?.as_bytes();
+        Some([b"<", prefix, b"Status>", status.as_bytes(), b"</", prefix, b"Status>"].concat())
+    };
+    let mut reader = quick_xml::Reader::from_reader(raw);
+    let mut depth = 0usize;
+    loop {
+        let offset = usize::try_from(reader.buffer_position()).ok()?;
+        match reader.read_event().ok()? {
+            Event::Empty(element) if depth == 0 => {
+                let end = usize::try_from(reader.buffer_position()).ok()?;
+                let name = element.name();
+                let root = name.as_ref();
+                return Some(
+                    [
+                        raw.get(..end.checked_sub(2)?)?,
+                        b">",
+                        &status_element(root)?,
+                        b"</",
+                        root.as_bytes(),
+                        b">",
+                        raw.get(end..)?,
+                    ]
+                    .concat(),
+                );
+            }
+            Event::Start(element) if depth == 1 && element.local_name().as_ref() == "Status" => {
+                let span = reader.read_to_end(element.name()).ok()?;
+                let start = usize::try_from(span.start).ok()?;
+                let end = usize::try_from(span.end).ok()?;
+                return Some([raw.get(..start)?, status.as_bytes(), raw.get(end..)?].concat());
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(element) if depth == 1 => {
+                return Some(
+                    [
+                        raw.get(..offset)?,
+                        &status_element(element.name().as_ref())?,
+                        raw.get(offset..)?,
+                    ]
+                    .concat(),
+                );
+            }
+            Event::End(_) => depth = depth.checked_sub(1)?,
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
+/// One immutable settings revision. A confirmed missing bucket is retained so
+/// its existence is disclosed only after the same bucket-level IAM decision.
+pub struct BucketSettingsSnapshot {
+    store: Arc<ECStore>,
+    bucket: String,
+    metadata: Option<Arc<BucketMetadata>>,
+    policy: std::sync::OnceLock<std::result::Result<BucketPolicy, ()>>,
+}
+
+/// Durable evidence that a particular Admin v5 request committed its replication change.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicationRuleCommit {
+    pub request: ReplicationRuleRequest,
+    pub rule_id: String,
+    pub target_arn: String,
+    pub revision: OffsetDateTime,
+}
+
+/// Identifies a replication rule change within its authenticated caller's request namespace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicationRuleRequest {
+    pub id: Uuid,
+    pub caller_digest: [u8; 32],
+}
+
+const REPLICATION_RULE_COMMIT_KEY: &str = "x-rustfs-admin-v5-replication-rule-commit";
+
+fn replication_targets_metadata(data: &[u8]) -> Result<serde_json::Map<String, serde_json::Value>> {
+    if data.is_empty() {
+        return Ok(serde_json::Map::new());
+    }
+    serde_json::from_slice(data).map_err(Error::other)
+}
+
+fn set_replication_rule_commit(metadata: &mut BucketMetadata, commit: &ReplicationRuleCommit) -> Result<()> {
+    // Released writers round-trip this legacy JSON field, including when they
+    // rewrite the rules or other bucket settings after a downgrade.
+    let mut target_metadata = replication_targets_metadata(&metadata.bucket_targets_config_meta_json)?;
+    let encoded = serde_json::to_string(commit).map_err(Error::other)?;
+    target_metadata.insert(REPLICATION_RULE_COMMIT_KEY.to_owned(), serde_json::Value::String(encoded));
+    metadata.bucket_targets_config_meta_json = serde_json::to_vec(&target_metadata).map_err(Error::other)?;
+    Ok(())
+}
+
+/// Holds a bucket incarnation and its settings revision through a local commit.
+pub struct BucketSettingsRevisionFence {
+    transaction: rustfs_lock::NamespaceLockGuard,
+    lifecycle: crate::store::BucketIncarnationFenceGuard,
+    _topology: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+/// Compatibility name for the migration checkpoint fence.
+pub type BucketMigrationRevisionFence = BucketSettingsRevisionFence;
+
+impl BucketSettingsRevisionFence {
+    /// Check the held locks again after scheduling a blocking engine write.
+    pub fn is_current(&self, store: &ECStore, bucket: &str) -> bool {
+        !store.is_retired()
+            && store.validate_bucket_incarnation_fence(&self.lifecycle, bucket).is_ok()
+            && BucketMetadataSys::ensure_transaction_lock_held(bucket, &self.transaction).is_ok()
+    }
+
+    /// Propagate loss of either namespace lock into the checkpoint commit checks.
+    pub fn attach_to_object_options(&self, opts: &mut ObjectOptions) {
+        self.lifecycle.attach_to_object_options(opts);
+        opts.add_namespace_lock_guard(&self.transaction);
+    }
+}
+
+impl BucketSettingsSnapshot {
+    /// Read without repairing or creating missing identity records.
+    ///
+    /// # Errors
+    /// Refuses unverifiable identities and stores that no longer own the metadata.
+    pub async fn read(store: Arc<ECStore>, bucket: &str) -> Result<Self> {
+        let metadata = Self::settings_metadata(bucket, read_scoped_authority(&store, bucket, "bucket_settings_read").await?)?;
+        Ok(Self {
+            store,
+            bucket: bucket.to_owned(),
+            metadata,
+            policy: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Pin the current ODM revision until the caller's backfill checkpoint commit drains.
+    ///
+    /// # Errors
+    /// Rejects a changed bucket, store or configuration revision and propagates storage or lock failures.
+    pub async fn fence_migration_revision(
+        store: &Arc<ECStore>,
+        bucket: &str,
+        incarnation: Uuid,
+        revision: OffsetDateTime,
+    ) -> Result<BucketMigrationRevisionFence> {
+        let (fence, metadata) = Self::settings_fence(store, bucket, incarnation, "odm_backfill_cancel").await?;
+        if metadata
+            .on_demand_migration_config()
+            .is_none_or(|(_, updated)| updated != revision)
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        Ok(fence)
+    }
+
+    /// Fence a local engine mutation against rebinding and bucket recreation.
+    ///
+    /// # Errors
+    /// Refuses a stale store, identity or binding, including an identical binding
+    /// republished with a newer revision.
+    pub async fn fence_engine_revision(
+        store: &Arc<ECStore>,
+        bucket: &str,
+        observed: &BucketEngineSnapshot,
+    ) -> Result<BucketSettingsRevisionFence> {
+        let (fence, metadata) = Self::settings_fence(store, bucket, observed.bucket_incarnation, "engine_entry_delete").await?;
+        if metadata
+            .engine_config()
+            .is_none_or(|(binding, updated)| binding != observed.binding.as_slice() || updated != observed.updated_at)
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        Ok(fence)
+    }
+
+    async fn settings_fence(
+        store: &Arc<ECStore>,
+        bucket: &str,
+        incarnation: Uuid,
+        purpose: &'static str,
+    ) -> Result<(BucketSettingsRevisionFence, Arc<BucketMetadata>)> {
+        // Match bucket settings writes: topology, bucket lifecycle, then metadata transaction.
+        let topology = store.ctx.bucket_topology_gate().read_owned().await;
+        let sys = require_bucket_metadata_sys_in(&store.ctx)?.read().await.clone();
+        let owner = sys.object_store_if_live().filter(|owner| Arc::ptr_eq(owner, store));
+        let owner = owner.ok_or(Error::PreconditionFailed)?;
+        let lifecycle = store.acquire_bucket_incarnation_fence(bucket, incarnation).await?;
+        let transaction = acquire_metadata_transaction_guard(owner, bucket, purpose, rustfs_lock::LockType::Shared).await?;
+        let authority = sys
+            .read_authoritative_metadata_from_disk_under_transaction_lock(bucket)
+            .await?;
+        BucketMetadataSys::ensure_transaction_lock_held(bucket, &transaction)?;
+        store.validate_bucket_incarnation_fence(&lifecycle, bucket)?;
+        let metadata = Self::settings_metadata(bucket, authority)?.ok_or(Error::PreconditionFailed)?;
+        if metadata.bucket_incarnation_id != incarnation {
+            return Err(Error::PreconditionFailed);
+        }
+        Ok((
+            BucketSettingsRevisionFence {
+                lifecycle,
+                transaction,
+                _topology: topology,
+            },
+            metadata,
+        ))
+    }
+
+    fn settings_metadata(bucket: &str, authority: BucketMetadataAuthority) -> Result<Option<Arc<BucketMetadata>>> {
+        match authority {
+            BucketMetadataAuthority::Authoritative(row)
+                if row.name == bucket
+                    && row.bucket_incarnation_sidecar
+                    && !row.bucket_incarnation_id.is_nil()
+                    && !row.bucket_retirement_committed
+                    && !row.is_uncommitted_creation_intent()
+                    && !row.needs_bucket_creation_commit() =>
+            {
+                Ok(Some(row))
+            }
+            BucketMetadataAuthority::MissingBucket => Ok(None),
+            _ => Err(Error::PreconditionFailed),
+        }
+    }
+
+    pub fn metadata(&self) -> Option<&BucketMetadata> {
+        self.metadata.as_deref()
+    }
+
+    /// Decode the replication sections from the same authoritative snapshot used for authorization.
+    /// Raw bytes are retained so callers can distinguish unreadable configurations from absent ones.
+    pub fn with_replication_configs(mut self) -> Self {
+        if let Some(metadata) = self.metadata.as_mut()
+            && (!metadata.replication_config_xml.is_empty() || !metadata.bucket_targets_config_json.is_empty())
+        {
+            let row = Arc::make_mut(metadata);
+            row.replication_config = super::utils::deserialize(&row.replication_config_xml).ok();
+            row.bucket_target_config = serde_json::from_slice(&row.bucket_targets_config_json).ok();
+        }
+        self
+    }
+
+    /// Read the replication commit that still needs to be recoverable from this bucket.
+    ///
+    /// # Errors
+    /// Returns an error if the stored commit record is malformed.
+    pub fn replication_rule_commit(&self) -> Result<Option<ReplicationRuleCommit>> {
+        let Some(row) = self.metadata() else {
+            return Ok(None);
+        };
+        let targets_metadata = replication_targets_metadata(&row.bucket_targets_config_meta_json)?;
+        let Some(encoded) = targets_metadata.get(REPLICATION_RULE_COMMIT_KEY) else {
+            return Ok(None);
+        };
+        let encoded = encoded
+            .as_str()
+            .ok_or_else(|| Error::other("invalid replication commit record"))?;
+        let commit: ReplicationRuleCommit = serde_json::from_str(encoded).map_err(Error::other)?;
+        if commit.request.id.is_nil() || commit.rule_id.is_empty() || commit.target_arn.is_empty() {
+            return Err(Error::other("invalid replication commit record"));
+        }
+        Ok(Some(commit))
+    }
+
+    /// Resolve the policy once, only for a request on this exact store and bucket.
+    ///
+    /// # Errors
+    /// An unreadable policy must never grant the permissions of an absent policy.
+    pub fn policy_for_authorization(&self, store: &Arc<ECStore>, bucket: &str) -> Result<Option<&BucketPolicy>> {
+        use rustfs_policy::policy::Validator as _;
+        if !Arc::ptr_eq(store, &self.store) || bucket != self.bucket {
+            return Err(Error::PreconditionFailed);
+        }
+        let Some(row) = self.metadata().filter(|row| !row.policy_config_json.is_empty()) else {
+            return Ok(None);
+        };
+        self.policy
+            .get_or_init(|| {
+                let policy: BucketPolicy = serde_json::from_slice(&row.policy_config_json).map_err(|_| ())?;
+                policy.is_valid().map_err(|_| ())?;
+                Ok(policy)
+            })
+            .as_ref()
+            .map(Some)
+            .map_err(|_| unreadable_config_error(bucket, super::metadata::BUCKET_POLICY_CONFIG, row.policy_config_json.len()))
+    }
+
+    /// Load OPA's bucket tag facts from the same revision as the settings or write precondition.
+    ///
+    /// # Errors
+    /// Rejects malformed persisted tags.
+    pub fn tags_for_authorization(&self) -> Result<HashMap<String, String>> {
+        self.metadata()
+            .map_or_else(|| Ok(HashMap::new()), |row| row.tags_for_policy(&self.bucket))
+    }
+
+    /// Replace or clear the S3 tag set if the authorized snapshot is still current.
+    ///
+    /// Swift metadata is preserved. The returned revision identifies the committed
+    /// tag set for readback and replication.
+    ///
+    /// # Errors
+    /// Returns `PreconditionFailed` when tags, policy, engine binding or bucket
+    /// identity changed. Returns the underlying validation or storage error otherwise.
+    pub async fn replace_s3_tags(&self, tagging: Option<Tagging>) -> Result<OffsetDateTime> {
+        let tags = validated_s3_tags(&self.bucket, tagging)?;
+        self.replace_config(BUCKET_TAGGING_CONFIG, |current, expected| {
+            if current.tagging_config_updated_at != expected.tagging_config_updated_at
+                || current.tagging_config_xml != expected.tagging_config_xml
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            merge_s3_tags(current, tags)
+        })
+        .await
+    }
+
+    /// Commit a locally reserved migration revision. The caller holds the backfill
+    /// lease before taking the bucket lifecycle and metadata transaction locks.
+    ///
+    /// # Errors
+    /// Reject a changed bucket, configuration, source constraints or lost request
+    /// lock. An empty configuration clears the source, preserving its revision.
+    pub async fn replace_migration_config(
+        &self,
+        data: Vec<u8>,
+        revision: OffsetDateTime,
+        attempt: Option<&crate::object_api::WriteCommitGuard>,
+    ) -> Result<()> {
+        let expected = self.metadata().ok_or(Error::PreconditionFailed)?;
+        let (_topology, sys, guard) = self.lock_for_replace(expected).await?;
+        let metadata_sys = sys.read().await.clone();
+        let bucket = &self.bucket;
+        let mut current = BucketMetadataSys::load_bucket_metadata_for_update(metadata_sys.object_store(), bucket, true)
+            .boxed()
+            .await?;
+        guard.ensure_valid(bucket)?;
+        if !current.bucket_incarnation_sidecar
+            || current.bucket_incarnation_id != guard.incarnation_id
+            || revision <= current.on_demand_migration_config_updated_at
+            || current.on_demand_migration_config_updated_at != expected.on_demand_migration_config_updated_at
+            || current.on_demand_migration_config_json != expected.on_demand_migration_config_json
+            || current.bucket_targets_config_json != expected.bucket_targets_config_json
+            || current.bucket_targets_config_updated_at != expected.bucket_targets_config_updated_at
+            || !Self::same_authorization_inputs(&current, expected)
+            || attempt.is_some_and(crate::object_api::WriteCommitGuard::is_lock_lost)
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        // The durable request claim reserves this exact local timestamp so a
+        // lost reply can be reconciled without reapplying the configuration.
+        current.update_config_at(super::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG, data, revision)?;
+        let mut options = ObjectOptions {
+            max_parity: true,
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        options.add_namespace_lock_guard(&guard.lifecycle_guard);
+        options.add_namespace_lock_guard(&guard.transaction_guard);
+        if let Some(signal) = attempt.and_then(crate::object_api::WriteCommitGuard::lock_lost_signal) {
+            options.add_namespace_lock_lost_signal(signal);
+        }
+        metadata_sys.revoke_pending_bucket_creation(bucket).await;
+        current
+            .save_with_store_options(metadata_sys.object_store(), &options)
+            .boxed()
+            .await?;
+        guard.ensure_valid(bucket)?;
+        metadata_sys.set(bucket.to_owned(), Arc::new(current)).await;
+        Ok(())
+    }
+
+    /// Replace or clear CORS only while the authorized settings snapshot is current.
+    ///
+    /// # Errors
+    /// Returns `PreconditionFailed` when CORS, policy, tags, engine binding or
+    /// bucket identity changed. Returns underlying storage or validation errors.
+    pub async fn replace_cors(&self, data: Vec<u8>) -> Result<OffsetDateTime> {
+        self.replace_config(BUCKET_CORS_CONFIG, |current, expected| {
+            if current.cors_config_updated_at != expected.cors_config_updated_at
+                || current.cors_config_xml != expected.cors_config_xml
+                || current.tagging_config_xml != expected.tagging_config_xml
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            Ok(data)
+        })
+        .await
+    }
+
+    /// Replace or clear default encryption only while the authorized snapshot is current.
+    /// # Errors
+    /// Returns `PreconditionFailed` when encryption, policy, tags, engine binding or
+    /// bucket identity changed. Returns underlying storage or validation errors.
+    pub async fn replace_encryption(&self, data: Vec<u8>) -> Result<OffsetDateTime> {
+        self.replace_config(super::metadata::BUCKET_SSECONFIG, |current, expected| {
+            if current.encryption_config_updated_at != expected.encryption_config_updated_at
+                || current.encryption_config_xml != expected.encryption_config_xml
+                || current.tagging_config_xml != expected.tagging_config_xml
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            Ok(data)
+        })
+        .await
+    }
+
+    /// Resolve a durability override against the same process policy used at disk commit.
+    pub fn effective_durability(&self, configured: Option<&str>) -> &'static str {
+        crate::disk::local::resolve_volume_durability(&self.bucket, || {
+            configured.and_then(crate::disk::local::DurabilityMode::parse)
+        })
+        .as_str()
+    }
+
+    /// Conditionally replace a durability or ETag override. The two revisions
+    /// are independent, including when the previous selection was inherited.
+    ///
+    /// # Errors
+    /// Returns `PreconditionFailed` if the bucket, authorization inputs, selected
+    /// revision or request claim changed. Propagates validation and storage errors.
+    pub async fn replace_write_mode(
+        &self,
+        config_file: &str,
+        data: Vec<u8>,
+        attempt: Option<&crate::object_api::WriteCommitGuard>,
+    ) -> Result<OffsetDateTime> {
+        self.replace_config(config_file, |current, expected| {
+            let unchanged = match config_file {
+                super::metadata::BUCKET_DURABILITY_CONFIG => {
+                    current.durability_config_updated_at == expected.durability_config_updated_at
+                        && current.durability_config_json == expected.durability_config_json
+                }
+                super::metadata::BUCKET_ETAG_CONFIG => {
+                    current.etag_config_updated_at == expected.etag_config_updated_at
+                        && current.etag_config_json == expected.etag_config_json
+                }
+                _ => false,
+            };
+            if !unchanged
+                || current.tagging_config_xml != expected.tagging_config_xml
+                || attempt.is_some_and(|guard| guard.is_lock_lost())
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            Ok(data)
+        })
+        .await
+    }
+
+    /// Reports whether the authoritative bucket configuration blocks a public policy.
+    /// # Errors
+    /// Returns an error for missing bucket metadata or an unreadable configuration.
+    pub fn blocks_public_policy(&self) -> Result<bool> {
+        let row = self.metadata().ok_or(Error::PreconditionFailed)?;
+        if row.public_access_block_config_xml.is_empty() {
+            return Ok(false);
+        }
+        let config: PublicAccessBlockConfiguration =
+            super::utils::deserialize(&row.public_access_block_config_xml).map_err(|_| {
+                unreadable_config_error(
+                    &self.bucket,
+                    super::metadata::BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG,
+                    row.public_access_block_config_xml.len(),
+                )
+            })?;
+        Ok(config.block_public_policy.unwrap_or(false))
+    }
+
+    /// Replace or clear the policy while the authorized snapshot is current.
+    /// # Errors
+    /// Returns `PreconditionFailed` if the policy, OPA tags, public access block,
+    /// engine binding or bucket identity changed. Returns storage errors otherwise.
+    pub async fn replace_policy(&self, data: Vec<u8>) -> Result<OffsetDateTime> {
+        self.replace_config(super::metadata::BUCKET_POLICY_CONFIG, |current, expected| {
+            if current.policy_config_updated_at != expected.policy_config_updated_at
+                || current.tagging_config_xml != expected.tagging_config_xml
+                || current.public_access_block_config_xml != expected.public_access_block_config_xml
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            Ok(data)
+        })
+        .await
+    }
+
+    /// Changes only the bucket versioning status from the authorized snapshot.
+    ///
+    /// # Errors
+    /// Returns `ConfigNotFound` for an incompatible bucket, `PreconditionFailed`
+    /// if the revision changed, or a storage error if the setting cannot be read or written.
+    pub async fn replace_versioning_status(&self, status: &str) -> Result<(OffsetDateTime, String)> {
+        use super::metadata::{BUCKET_REPLICATION_CONFIG, BUCKET_VERSIONING_CONFIG};
+
+        let row = self.metadata().ok_or(Error::PreconditionFailed)?;
+        if !matches!(status, "Enabled" | "Suspended") {
+            return Err(Error::other("invalid versioning status"));
+        }
+        let versioning = versioning_from_metadata_xml(row)?;
+        let suspended = status == "Suspended";
+        let has_replication = suspended && !row.replication_config_xml.is_empty();
+        if has_replication {
+            let raw = &row.replication_config_xml;
+            super::utils::deserialize::<PersistedReplicationConfiguration>(raw)
+                .map_err(|_| unreadable_config_error(&self.bucket, BUCKET_REPLICATION_CONFIG, raw.len()))?;
+        }
+        let excludes_keys = versioning.is_some_and(|versioning| {
+            versioning.exclude_folders.unwrap_or(false)
+                || versioning
+                    .excluded_prefixes
+                    .as_ref()
+                    .is_some_and(|prefixes| !prefixes.is_empty())
+        });
+        if row.engine_config().is_some() || has_replication || ((suspended || excludes_keys) && self.object_lock()?.is_some()) {
+            return Err(Error::ConfigNotFound);
+        }
+
+        let data = if row.versioning_config_xml.is_empty() {
+            super::utils::serialize(&VersioningConfiguration {
+                status: Some(status.to_owned()),
+                ..Default::default()
+            })
+            .map_err(Error::other)?
+        } else {
+            replace_versioning_xml_status(&row.versioning_config_xml, status)
+                .ok_or_else(|| unreadable_config_error(&self.bucket, BUCKET_VERSIONING_CONFIG, row.versioning_config_xml.len()))?
+        };
+        let xml = std::str::from_utf8(&data).map_err(Error::other)?.to_owned();
+        let updated = self
+            .replace_config(BUCKET_VERSIONING_CONFIG, |current, expected| {
+                if current.versioning_config_updated_at != expected.versioning_config_updated_at
+                    || current.versioning_config_xml != expected.versioning_config_xml
+                    || current.tagging_config_xml != expected.tagging_config_xml
+                    || current.object_lock_config_xml != expected.object_lock_config_xml
+                    || current.lock_enabled != expected.lock_enabled
+                    || (suspended && current.replication_config_xml != expected.replication_config_xml)
+                {
+                    return Err(Error::PreconditionFailed);
+                }
+                Ok(data)
+            })
+            .await?;
+        Ok((updated, xml))
+    }
+
+    /// Replaces the default retention of a bucket with active Object Lock and versioning.
+    /// # Errors
+    /// Returns `ConfigNotFound` if the bucket does not support this edit, `PreconditionFailed`
+    /// if the authorized snapshot changed, or a storage error if the write cannot be confirmed.
+    pub async fn replace_object_lock_retention(&self, config: &ObjectLockConfiguration) -> Result<(OffsetDateTime, String)> {
+        let row = self.metadata().ok_or(Error::PreconditionFailed)?;
+        let versioning = versioning_from_metadata_xml(row)?;
+        if row.engine_config().is_some()
+            || self.object_lock()?.is_none()
+            || !versioning.is_some_and(|versioning| {
+                versioning.status.as_deref() == Some("Enabled")
+                    && !versioning.exclude_folders.unwrap_or(false)
+                    && versioning.excluded_prefixes.as_ref().is_none_or(Vec::is_empty)
+            })
+        {
+            return Err(Error::ConfigNotFound);
+        }
+        validate_authoritative_object_lock_config(config)?;
+        let data = super::utils::serialize(config).map_err(Error::other)?;
+        let xml = std::str::from_utf8(&data).map_err(Error::other)?.to_owned();
+        let updated = self
+            .replace_config(super::metadata::OBJECT_LOCK_CONFIG, |current, expected| {
+                if current.object_lock_config_updated_at != expected.object_lock_config_updated_at
+                    || current.object_lock_config_xml != expected.object_lock_config_xml
+                    || current.lock_enabled != expected.lock_enabled
+                    || current.versioning_config_xml != expected.versioning_config_xml
+                    || current.tagging_config_xml != expected.tagging_config_xml
+                {
+                    return Err(Error::PreconditionFailed);
+                }
+                Ok(data)
+            })
+            .await?;
+        Ok((updated, xml))
+    }
+
+    /// Replace the standard lifecycle document, or clear it with empty data.
+    /// The hourly sidecar is independent of this metadata field.
+    ///
+    /// # Errors
+    /// Returns `PreconditionFailed` when the bucket, authorization inputs,
+    /// standard lifecycle revision, or Object Lock configuration has changed.
+    /// Returns storage errors when the write cannot be confirmed.
+    pub async fn replace_standard_lifecycle(&self, data: Vec<u8>) -> Result<OffsetDateTime> {
+        self.replace_config(BUCKET_LIFECYCLE_CONFIG, |current, expected| {
+            if current.lifecycle_config_updated_at != expected.lifecycle_config_updated_at
+                || current.lifecycle_config_xml != expected.lifecycle_config_xml
+                || current.object_lock_config_xml != expected.object_lock_config_xml
+                || current.lock_enabled != expected.lock_enabled
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            Ok(data)
+        })
+        .await
+    }
+
+    /// Replace the notification document if the bucket and authorized revision still match.
+    ///
+    /// # Errors
+    /// Returns `PreconditionFailed` if the bucket, authorization inputs or notification
+    /// revision changed. Returns the underlying error if the commit cannot be confirmed.
+    pub async fn replace_notification(&self, data: Vec<u8>) -> Result<OffsetDateTime> {
+        self.replace_config(BUCKET_NOTIFICATION_CONFIG, |current, expected| {
+            if current.notification_config_updated_at != expected.notification_config_updated_at
+                || current.notification_config_xml != expected.notification_config_xml
+                || current.tagging_config_xml != expected.tagging_config_xml
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            Ok(data)
+        })
+        .await
+    }
+
+    /// Replace or clear the replication rules without changing the target configuration.
+    ///
+    /// # Errors
+    /// Returns `PreconditionFailed` if the bucket, authorization inputs, or
+    /// replication revision changes. Returns storage errors when the write cannot be confirmed.
+    pub async fn replace_replication(&self, data: Vec<u8>) -> Result<OffsetDateTime> {
+        self.replace_config(super::metadata::BUCKET_REPLICATION_CONFIG, |current, expected| {
+            if current.replication_config_updated_at != expected.replication_config_updated_at
+                || current.replication_config_xml != expected.replication_config_xml
+                || current.tagging_config_xml != expected.tagging_config_xml
+            {
+                return Err(Error::PreconditionFailed);
+            }
+            Ok(data)
+        })
+        .await
+    }
+
+    /// Commit a replication rule document, optional target update and recovery record together.
+    ///
+    /// The caller validates that the rule destinations refer to the proposed targets.
+    /// Before replacing a previous recovery record, the caller saves its result to the
+    /// durable operation receipt. The snapshot pins that record through this commit.
+    /// A supplied operation lock keeps a retried request fenced through the write.
+    ///
+    /// # Errors
+    /// Returns `PreconditionFailed` if the bucket, authorization inputs, rules, or targets
+    /// changed. Returns `ConfigNotFound` when versioning is disabled, or a storage error
+    /// if the current configuration cannot be read or the commit cannot be confirmed.
+    pub async fn replace_replication_with_targets(
+        &self,
+        rules: Vec<u8>,
+        targets: Option<BucketTargets>,
+        request: ReplicationRuleRequest,
+        rule_id: String,
+        target_arn: String,
+        attempt: Option<&crate::object_api::WriteCommitGuard>,
+    ) -> Result<ReplicationRuleCommit> {
+        use super::metadata::BUCKET_REPLICATION_CONFIG;
+
+        if request.id.is_nil() || rule_id.is_empty() || target_arn.is_empty() {
+            return Err(Error::other("invalid replication commit record"));
+        }
+        if self
+            .replication_rule_commit()?
+            .is_some_and(|previous| previous.request == request)
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        let targets = targets
+            .map(|targets| serde_json::to_vec(&targets))
+            .transpose()
+            .map_err(Error::other)?;
+        self.commit_replication_change(targets.is_some(), attempt, move |current| {
+            if let Some(targets) = targets {
+                current.update_config(BUCKET_TARGETS_FILE, targets)?;
+            }
+            let revision = current.update_config(BUCKET_REPLICATION_CONFIG, rules)?;
+            let commit = ReplicationRuleCommit {
+                request,
+                rule_id,
+                target_arn,
+                revision,
+            };
+            set_replication_rule_commit(current, &commit)?;
+            Ok(commit)
+        })
+        .await
+    }
+
+    /// Change only the targets, preserving the rule document and its pending operation receipt.
+    ///
+    /// # Errors
+    /// Rejects stale admission, unreadable configuration, disabled versioning and failed commits.
+    pub async fn replace_replication_targets(
+        &self,
+        targets: &BucketTargets,
+        attempt: Option<&crate::object_api::WriteCommitGuard>,
+    ) -> Result<OffsetDateTime> {
+        let targets = serde_json::to_vec(targets).map_err(Error::other)?;
+        self.commit_replication_change(true, attempt, move |current| current.update_config(BUCKET_TARGETS_FILE, targets))
+            .await
+    }
+
+    async fn commit_replication_change<T: Send>(
+        &self,
+        changes_targets: bool,
+        attempt: Option<&crate::object_api::WriteCommitGuard>,
+        apply: impl FnOnce(&mut BucketMetadata) -> Result<T> + Send,
+    ) -> Result<T> {
+        use super::metadata::BUCKET_REPLICATION_CONFIG;
+
+        let expected = self.metadata().ok_or(Error::PreconditionFailed)?;
+        let (_topology, sys, guard) = self.lock_for_replace(expected).await?;
+        let metadata_sys = sys.read().await.clone();
+        let bucket = &self.bucket;
+        let commit = await_bucket_namespace_operation(
+            Some(&guard.lifecycle_guard),
+            bucket,
+            "replication configuration mutation",
+            await_bucket_namespace_operation(
+                Some(&guard.transaction_guard),
+                bucket,
+                "replication configuration transaction",
+                async {
+                    let mut current =
+                        BucketMetadataSys::load_bucket_metadata_for_update(metadata_sys.object_store(), bucket, true)
+                            .boxed()
+                            .await?;
+                    if attempt.is_some_and(crate::object_api::WriteCommitGuard::is_lock_lost)
+                        || !current.bucket_incarnation_sidecar
+                        || current.bucket_incarnation_id != guard.incarnation_id
+                        || !Self::same_authorization_inputs(&current, expected)
+                        || current.tagging_config_xml != expected.tagging_config_xml
+                        || current.replication_config_updated_at != expected.replication_config_updated_at
+                        || current.replication_config_xml != expected.replication_config_xml
+                        || current.bucket_targets_config_meta_json != expected.bucket_targets_config_meta_json
+                        || current.bucket_targets_config_updated_at != expected.bucket_targets_config_updated_at
+                        || current.bucket_targets_config_json != expected.bucket_targets_config_json
+                        || (changes_targets
+                            && (current.versioning_config_xml != expected.versioning_config_xml
+                                || current.lock_enabled != expected.lock_enabled
+                                || current.object_lock_config_xml != expected.object_lock_config_xml))
+                    {
+                        return Err(Error::PreconditionFailed);
+                    }
+                    if let Some(raw_len) = current.xml_config_unreadable_len(BUCKET_REPLICATION_CONFIG) {
+                        return Err(unreadable_config_error(bucket, BUCKET_REPLICATION_CONFIG, raw_len));
+                    }
+                    if current.bucket_targets_unreadable() {
+                        return Err(unreadable_config_error(
+                            bucket,
+                            BUCKET_TARGETS_FILE,
+                            current.bucket_targets_config_json.len(),
+                        ));
+                    }
+                    if !versioning_from_metadata_xml(&current)?.is_some_and(|config| config.status.as_deref() == Some("Enabled"))
+                    {
+                        return Err(Error::ConfigNotFound);
+                    }
+                    let commit = apply(&mut current)?;
+                    let mut options = ObjectOptions {
+                        max_parity: true,
+                        write_completion: crate::object_api::WriteCompletion::TailDrained,
+                        ..Default::default()
+                    };
+                    options.add_namespace_lock_guard(&guard.lifecycle_guard);
+                    options.add_namespace_lock_guard(&guard.transaction_guard);
+                    if let Some(signal) = attempt.and_then(crate::object_api::WriteCommitGuard::lock_lost_signal) {
+                        options.add_namespace_lock_lost_signal(signal);
+                    }
+                    metadata_sys.revoke_pending_bucket_creation(bucket).await;
+                    current
+                        .save_with_store_options(metadata_sys.object_store(), &options)
+                        .boxed()
+                        .await?;
+                    guard.ensure_valid(bucket)?;
+                    metadata_sys.set(bucket.to_owned(), Arc::new(current)).await;
+                    Ok(commit)
+                }
+                .boxed(),
+            ),
+        )
+        .await?;
+        guard.ensure_valid(bucket)?;
+        Ok(commit)
+    }
+
+    async fn replace_config<F>(&self, config_file: &str, prepare: F) -> Result<OffsetDateTime>
+    where
+        F: FnOnce(&BucketMetadata, &BucketMetadata) -> Result<Vec<u8>> + Send,
+    {
+        let expected = self.metadata().ok_or(Error::PreconditionFailed)?;
+        let (_topology, sys, guard) = self.lock_for_replace(expected).await?;
+        let (updated, ()) = update_config_with_guard(sys, &guard, config_file, |current| {
+            if !Self::same_authorization_inputs(current, expected) {
+                return Err(Error::PreconditionFailed);
+            }
+            Ok((prepare(current, expected)?, ()))
+        })
+        .boxed()
+        .await?;
+        Ok(updated)
+    }
+
+    async fn lock_for_replace(
+        &self,
+        expected: &BucketMetadata,
+    ) -> Result<(
+        tokio::sync::OwnedRwLockReadGuard<()>,
+        Arc<RwLock<BucketMetadataSys>>,
+        BucketMetadataMutationGuard,
+    )> {
+        // Lock order: topology, bucket lifecycle, then metadata transaction.
+        let topology = self.store.ctx.bucket_topology_gate().read_owned().await;
+        let sys = require_bucket_metadata_sys_in(&self.store.ctx)?;
+        if !sys
+            .read()
+            .await
+            .object_store_if_live()
+            .is_some_and(|owner| Arc::ptr_eq(&self.store, &owner))
+        {
+            return Err(Error::PreconditionFailed);
+        }
+        let guard =
+            acquire_config_write_guard_with_migration(sys.clone(), &self.bucket, Some(expected.bucket_incarnation_id), false)
+                .boxed()
+                .await?;
+        Ok((topology, sys, guard))
+    }
+
+    fn same_authorization_inputs(current: &BucketMetadata, expected: &BucketMetadata) -> bool {
+        current.policy_config_json == expected.policy_config_json
+            && current.engine_config_updated_at == expected.engine_config_updated_at
+            && current.engine_config_json == expected.engine_config_json
+    }
+
+    /// # Errors
+    /// Returns an error if the stored tags cannot be decoded.
+    pub fn s3_tags(&self) -> Result<Tagging> {
+        let row = self.metadata().ok_or(Error::PreconditionFailed)?;
+        let unreadable = || unreadable_config_error(&self.bucket, BUCKET_TAGGING_CONFIG, row.tagging_config_xml.len());
+        let tags = super::utils::deserialize(&row.tagging_config_xml)
+            .map(s3_tagging)
+            .map_err(|_| unreadable())?;
+        super::metadata::validate_tag_set_entries(&tags.tag_set).map_err(|_| unreadable())?;
+        Ok(tags)
+    }
+
+    /// # Errors
+    /// Rejects unreadable retention rules using the storage admission validator.
+    pub fn object_lock(&self) -> Result<Option<ObjectLockConfiguration>> {
+        let row = self.metadata().ok_or(Error::PreconditionFailed)?;
+        match object_lock_config_state_from_authoritative_metadata(row)? {
+            ObjectLockConfigState::Configured { config, .. } => Ok(Some(config)),
+            ObjectLockConfigState::ConfirmedAbsent => Ok(None),
+            ObjectLockConfigState::Fabricated => Err(Error::PreconditionFailed),
+        }
+    }
+
+    /// Sample usage only after authorization and after releasing metadata locks.
+    ///
+    /// # Errors
+    /// Returns an error for a missing bucket or invalid persisted quota.
+    pub async fn quota(&self) -> Result<(super::quota::checker::BucketQuotaSnapshot, Option<std::time::SystemTime>)> {
+        let row = self.metadata.as_ref().ok_or(Error::PreconditionFailed)?;
+        let config =
+            quota_config_and_incarnation_from_authority(&self.bucket, BucketMetadataAuthority::Authoritative(Arc::clone(row)))?;
+        Ok(super::quota::checker::BucketQuotaSnapshot::from_settings(Arc::clone(&self.store), &self.bucket, config).await)
+    }
+}
+
+/// Identity and authorized versioning projection for an ordinary object listing.
+pub struct BucketListingSnapshot {
+    pub bucket_incarnation: Uuid,
+    pub versioning: Result<Option<VersioningConfiguration>>,
+}
+
+fn versioning_from_metadata_xml(metadata: &BucketMetadata) -> Result<Option<VersioningConfiguration>> {
+    // Admission reads retain the raw versioning XML without decoding it.
+    let raw = &metadata.versioning_config_xml;
+    (!raw.is_empty())
+        .then(|| super::utils::deserialize(raw))
+        .transpose()
+        .map_err(|_| unreadable_config_error(&metadata.name, super::metadata::BUCKET_VERSIONING_CONFIG, raw.len()))
+}
+
+fn listing_snapshot(metadata: &BucketMetadata, include_versioning: bool) -> Result<BucketListingSnapshot> {
+    if !metadata.bucket_incarnation_sidecar || metadata.bucket_incarnation_id.is_nil() || metadata.engine_config().is_some() {
+        return Err(Error::PreconditionFailed);
+    }
+    let versioning = if include_versioning {
+        versioning_from_metadata_xml(metadata)
+    } else {
+        Ok(None)
+    };
+    Ok(BucketListingSnapshot {
+        bucket_incarnation: metadata.bucket_incarnation_id,
+        versioning,
+    })
+}
+
+/// Read one metadata revision. An unreadable optional versioning section never becomes an unversioned bucket.
+///
+/// # Errors
+/// Returns an error for a missing, engine-bound or unverified bucket or an unavailable authoritative store.
+pub fn read_scoped_listing_snapshot<'a>(
+    store: &'a Arc<ECStore>,
+    bucket: &'a str,
+    include_versioning: bool,
+) -> BoxFuture<'a, Result<BucketListingSnapshot>> {
+    Box::pin(async move {
+        match read_scoped_authority(store, bucket, "bucket_listing_read").await? {
+            BucketMetadataAuthority::Authoritative(metadata) => listing_snapshot(&metadata, include_versioning),
+            BucketMetadataAuthority::MissingBucket => Err(Error::BucketNotFound(bucket.to_owned())),
+            BucketMetadataAuthority::Fabricated => Err(Error::PreconditionFailed),
+        }
+    })
+}
+
+/// A persisted binding and its identity from a single bucket metadata revision.
+#[derive(PartialEq, Eq)]
+pub struct BucketEngineSnapshot {
+    pub binding: Vec<u8>,
+    pub bucket_incarnation: Uuid,
+    pub updated_at: OffsetDateTime,
+}
+
+/// Read a bucket engine binding without upgrading legacy metadata or attaching an engine.
+///
+/// # Errors
+/// Returns a storage error if the bucket is missing, its identity cannot be verified,
+/// or the request's store no longer owns the authoritative metadata.
+pub fn read_scoped_engine_snapshot<'a>(
+    store: &'a Arc<ECStore>,
+    bucket: &'a str,
+) -> BoxFuture<'a, Result<Option<BucketEngineSnapshot>>> {
+    Box::pin(async move {
+        match read_scoped_authority(store, bucket, "bucket_engine_read").await? {
+            BucketMetadataAuthority::Authoritative(metadata)
+                if metadata.bucket_incarnation_sidecar && !metadata.bucket_incarnation_id.is_nil() =>
+            {
+                Ok(metadata.engine_config().map(|(binding, updated_at)| BucketEngineSnapshot {
+                    binding: binding.to_vec(),
+                    bucket_incarnation: metadata.bucket_incarnation_id,
+                    updated_at,
+                }))
+            }
+            BucketMetadataAuthority::MissingBucket => Err(Error::BucketNotFound(bucket.to_owned())),
+            _ => Err(Error::PreconditionFailed),
+        }
+    })
+}
+
 /// Re-read the quota configuration and bucket incarnation from the same
 /// authoritative metadata blob while the caller holds the bucket metadata
 /// transaction read lock.
@@ -2945,10 +4087,9 @@ pub(crate) fn bump_local_meta_mutation_gen() {
 /// Bumps `LOCAL_META_MUTATION_GEN` for mutations in `RUSTFS_META_BUCKET` except
 /// known non-authority scanner, data-usage, and shutdown-marker paths.
 ///
-/// The classifier is fail-closed: only exact 1-, 2-, or 3-segment paths naming
-/// `unclean-shutdown`, root scanner summary/usage files under `buckets/`, or
-/// per-bucket `.usage-cache.bin[.bkp]` files (with at most one optional trailing
-/// `/<uuid>` data-dir/transaction cleanup segment) skip the generation bump.
+/// Only exact paths for `unclean-shutdown`, scanner summaries, usage caches,
+/// bucket scan progress and scanner replay records skip the generation bump.
+/// Transaction cleanup can target `/<uuid>` or its `xl.meta.bkp` rollback file.
 /// All bucket authority files (`.metadata.bin`, `.bucket-incarnation`), bucket
 /// metadata directories (including names ending in `.usage-cache.bin`), and any
 /// other `.rustfs.sys` paths bump `LOCAL_META_MUTATION_GEN`.
@@ -2966,12 +4107,25 @@ fn is_non_authority_meta_bucket_path(path: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let normalized = match trimmed.rsplit_once('/') {
+    // Only unwrap a rollback file together with its transaction directory.
+    // A bare backup name is not an alias for the object it follows.
+    let transaction = trimmed
+        .strip_suffix(crate::disk::STORAGE_FORMAT_FILE_BACKUP)
+        .and_then(|parent| parent.strip_suffix('/'))
+        .unwrap_or(trimmed);
+    let normalized = match transaction.rsplit_once('/') {
         Some((prefix, tail)) if !prefix.is_empty() && Uuid::parse_str(tail).is_ok() => prefix,
         _ => trimmed,
     };
     if normalized == crate::disk::UNCLEAN_SHUTDOWN_MARKER_PATH {
         return true;
+    }
+    if let Some(owner) = normalized
+        .strip_prefix(rustfs_data_usage::DURABLE_DIRTY_USAGE_REPLAY_PREFIX)
+        .and_then(|path| path.strip_prefix('/'))
+        .and_then(|file| file.strip_suffix(".json"))
+    {
+        return rustfs_utils::crypto::is_sha256_checksum(owner);
     }
     let Some(rest) = normalized
         .strip_prefix(crate::disk::BUCKET_META_PREFIX)
@@ -2998,6 +4152,9 @@ fn is_non_authority_meta_bucket_path(path: &str) -> bool {
                         | ".compression.json"
                         | ".background-heal.json"
                 )
+        }
+        Some((bucket, rustfs_data_usage::BUCKET_SCAN_PROGRESS_OBJECT_NAME)) => {
+            !crate::store::utils::is_reserved_or_invalid_bucket(bucket, false)
         }
         Some((bucket, name)) => {
             !bucket.is_empty()
@@ -3181,6 +4338,40 @@ struct UncachedReloadPause {
     epoch: u64,
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
+}
+
+/// Read-only fields from a published bucket generation. The backing metadata
+/// stays private so a summary cannot accidentally serialize other configuration.
+pub struct CachedBucketSummary(Arc<BucketMetadata>);
+
+impl CachedBucketSummary {
+    fn published(name: &str, row: &BucketMetadata) -> bool {
+        row.name == name
+            && row.bucket_incarnation_sidecar
+            && !row.bucket_incarnation_id.is_nil()
+            && !row.is_uncommitted_creation_intent()
+            && !row.needs_bucket_creation_commit()
+            && !row.bucket_retirement_committed
+    }
+
+    pub fn incarnation(&self) -> Uuid {
+        self.0.bucket_incarnation_id
+    }
+
+    pub fn created(&self) -> Option<OffsetDateTime> {
+        (self.0.created != OffsetDateTime::UNIX_EPOCH).then_some(self.0.created)
+    }
+
+    /// # Errors
+    /// A stored but undecodable policy is not equivalent to an absent one.
+    pub fn policy(&self) -> Result<Option<&BucketPolicy>> {
+        ConfigState::of(&self.0.policy_config_json, &self.0.policy_config)
+            .require(&self.0.name, super::metadata::BUCKET_POLICY_CONFIG)
+    }
+
+    pub fn table_bucket_enabled(&self) -> bool {
+        self.0.table_bucket_enabled()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3789,6 +4980,60 @@ impl BucketMetadataSys {
         self.metadata_map.read().await.values().cloned().collect()
     }
 
+    /// A peer may still have the previous incarnation cached after a remote
+    /// replacement. Only a local, online instance can fence a whole page
+    /// against in-process metadata mutations without per-bucket disk reads.
+    pub fn summary_generation(&self, store: &Arc<ECStore>) -> Option<u64> {
+        (store.all_disks_local_and_online()
+            && self
+                .object_store_if_live()
+                .is_some_and(|current| Arc::ptr_eq(&current, store)))
+        .then(current_local_meta_mutation_gen)
+    }
+
+    /// Resolve only the sort keys for an authorized, filtered namespace.
+    /// If any key is missing there is no reliable creation-time ordering.
+    pub async fn cached_bucket_creation_times(&self, store: &Arc<ECStore>, names: &[&str]) -> Option<Vec<OffsetDateTime>> {
+        self.summary_generation(store)?;
+        let index = self.metadata_map.read().await;
+        names
+            .iter()
+            .map(|&name| {
+                let row = index.get(name)?;
+                (CachedBucketSummary::published(name, row) && row.created != OffsetDateTime::UNIX_EPOCH).then_some(row.created)
+            })
+            .collect()
+    }
+
+    /// Project only this page from the serving instance's published index.
+    /// Missing or uncommitted rows stay unknown. No lazy loads or migrations.
+    ///
+    /// # Errors
+    /// Returns an error if the index no longer belongs to the requested store.
+    pub async fn cached_bucket_summaries(
+        &self,
+        store: &Arc<ECStore>,
+        names: &[String],
+    ) -> Result<HashMap<String, CachedBucketSummary>> {
+        if !self
+            .object_store_if_live()
+            .is_some_and(|current| Arc::ptr_eq(&current, store))
+        {
+            return Err(Error::other("bucket metadata index does not belong to the serving store"));
+        }
+        if !store.all_disks_local_and_online() {
+            return Ok(HashMap::new());
+        }
+        let index = self.metadata_map.read().await;
+        Ok(names
+            .iter()
+            .filter_map(|name| {
+                let row = index.get(name)?;
+                CachedBucketSummary::published(name, row).then(|| (name.clone(), CachedBucketSummary(row.clone())))
+            })
+            .collect())
+    }
+
     pub fn set(&self, bucket: String, bm: Arc<BucketMetadata>) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.revoke_pending_bucket_creation(&bucket).await;
@@ -3969,13 +5214,13 @@ impl BucketMetadataSys {
         let next = BucketQuota::unmarshal(data).map_err(Error::other)?;
         let previous = metadata.quota_config.as_ref();
 
-        if next.quota.is_some()
-            && previous.is_some_and(BucketQuota::uses_sharded_reservations)
-            && !next.uses_sharded_reservations()
-        {
+        let sharded_protocol = super::quota::QUOTA_RESERVATION_PROTOCOL_V2;
+        let was_sharded = previous.and_then(|quota| quota.reservation_protocol) == Some(sharded_protocol);
+        let selects_sharded = next.reservation_protocol == Some(sharded_protocol);
+        if was_sharded && (next.quota.is_some() || next.reservation_protocol.is_some()) && !selects_sharded {
             return Err(Error::PreconditionFailed);
         }
-        if next.uses_sharded_reservations() && !previous.is_some_and(BucketQuota::uses_sharded_reservations) {
+        if selects_sharded && !was_sharded {
             return crate::services::notification_sys::acquire_sharded_quota_activation()
                 .map(Some)
                 .ok_or_else(|| Error::NamespaceLockQuorumUnavailable {
@@ -4511,7 +5756,11 @@ impl BucketMetadataSys {
         self.find_object_lock_config_state(bucket).await?.ok_or(Error::ConfigNotFound)
     }
 
-    async fn find_object_lock_config_state(&self, bucket: &str) -> Result<Option<ObjectLockConfigState>> {
+    /// Read authoritative Object Lock state from this metadata system.
+    /// A confirmed missing bucket returns `None`.
+    /// # Errors
+    /// Returns storage, migration, or validation errors when the state cannot be read.
+    pub async fn find_object_lock_config_state(&self, bucket: &str) -> Result<Option<ObjectLockConfigState>> {
         let authority = match self.get_metadata_authority(bucket).await? {
             BucketMetadataAuthority::Fabricated => self.migrate_legacy_metadata(bucket).await?,
             authority => authority,
@@ -5714,7 +6963,7 @@ pub mod test_support {
 
     pub async fn isolated_store_over_temp_disks_with_count(disk_count: usize) -> (Vec<tempfile::TempDir>, Arc<ECStore>) {
         assert!(
-            matches!(disk_count, 4 | 6 | 16),
+            matches!(disk_count, 4 | 6 | 8 | 16),
             "isolated store fixture requires a registered logical set geometry"
         );
         let dirs: Vec<_> = (0..disk_count)
@@ -5724,7 +6973,8 @@ pub mod test_support {
         (dirs, store)
     }
 
-    pub(crate) async fn open_store_over_temp_disks(dirs: &[tempfile::TempDir]) -> Arc<ECStore> {
+    /// Opens the fixture disks in a new store instance for persistence tests.
+    pub async fn open_store_over_temp_disks(dirs: &[tempfile::TempDir]) -> Arc<ECStore> {
         let disk_count = dirs.len();
         let mut endpoints = Vec::with_capacity(disk_count);
         for (disk_idx, dir) in dirs.iter().enumerate() {
@@ -5760,6 +7010,732 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    #[serial]
+    async fn settings_snapshot_policy_is_pinned_to_the_original_store_bucket_and_revision() {
+        let (_one, store) = isolated_store_over_temp_disks().await;
+        let (_two, other) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "pinned-settings";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let before = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        assert!(before.policy_for_authorization(&store, bucket).unwrap().is_none());
+        assert!(before.policy_for_authorization(&other, bucket).is_err());
+        assert!(before.policy_for_authorization(&store, "other").is_err());
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_POLICY_CONFIG, br#"{"Version":"2012-10-17","Statement":[]}"#.to_vec())
+            .await
+            .unwrap();
+        let valid = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_POLICY_CONFIG, b"bad".to_vec())
+            .await
+            .unwrap();
+        let unreadable = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        assert!(before.policy_for_authorization(&store, bucket).unwrap().is_none());
+        assert!(valid.policy_for_authorization(&store, bucket).unwrap().is_some());
+        assert!(unreadable.policy_for_authorization(&store, bucket).is_err());
+        assert!(unreadable.policy_for_authorization(&store, bucket).is_err());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bucket_policy_snapshot_rejects_changed_public_access_block() {
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "conditional-bucket-policy";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let snapshot = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        assert!(!snapshot.blocks_public_policy().unwrap());
+        store
+            .update_bucket_metadata_config(
+                bucket,
+                crate::bucket::metadata::BUCKET_PUBLIC_ACCESS_BLOCK_CONFIG,
+                b"<PublicAccessBlockConfiguration><BlockPublicPolicy>true</BlockPublicPolicy></PublicAccessBlockConfiguration>"
+                    .to_vec(),
+            )
+            .await
+            .unwrap();
+        let policy = br#"{"Version":"2012-10-17","Statement":[]}"#.to_vec();
+        assert!(matches!(snapshot.replace_policy(policy).await, Err(Error::PreconditionFailed)));
+        let current = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
+        assert!(current.blocks_public_policy().unwrap());
+        assert!(current.metadata().unwrap().policy_config_json.is_empty());
+    }
+
+    #[test]
+    fn quota_receipt_keeps_legacy_quota_and_reservation_wire_values() {
+        for quota in [
+            BucketQuota::new(None),
+            BucketQuota::new(Some(42)),
+            BucketQuota::new_sharded(u64::MAX),
+        ] {
+            let marker = Uuid::new_v4();
+            let bytes = serde_json::to_vec(&MarkedQuota {
+                quota: &quota,
+                rustfs_quota_commit: marker,
+            })
+            .unwrap();
+            assert_eq!(serde_json::from_slice::<BucketQuota>(&bytes).unwrap(), quota);
+            assert_eq!(serde_json::from_slice::<QuotaMarker>(&bytes).unwrap().rustfs_quota_commit, Some(marker));
+            let legacy = serde_json::to_vec(&quota).unwrap();
+            assert_eq!(serde_json::from_slice::<QuotaMarker>(&legacy).unwrap().rustfs_quota_commit, None);
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn arbitrary_quota_marker_cannot_become_another_commit(value in ".{0,96}") {
+            let encoded = serde_json::json!({"rustfs_quota_commit": value});
+            if let Ok(marker) = serde_json::from_value::<QuotaMarker>(encoded) {
+                proptest::prop_assert_eq!(marker.rustfs_quota_commit, Uuid::try_parse(&value).ok());
+            }
+        }
+
+        #[test]
+        fn versioning_status_edit_preserves_non_status_xml(extension in "[A-Za-z0-9]{1,40}") {
+            let xml = format!(
+                r#"<v:VersioningConfiguration xmlns:v="versioning" xmlns:f="future"><f:Options><f:Status>{extension}</f:Status></f:Options><v:MfaDelete>Enabled</v:MfaDelete><v:Status>Enabled</v:Status></v:VersioningConfiguration>"#
+            );
+            let updated = replace_versioning_xml_status(xml.as_bytes(), "Suspended").unwrap();
+            let expected = xml.replace("<v:Status>Enabled", "<v:Status>Suspended");
+            proptest::prop_assert_eq!(updated.as_slice(), expected.as_bytes());
+
+            let nested_only = xml.replace("<v:Status>Enabled</v:Status>", "");
+            let updated = replace_versioning_xml_status(nested_only.as_bytes(), "Suspended").unwrap();
+            proptest::prop_assert_eq!(updated.as_slice(), expected.as_bytes());
+            let malformed = xml.replace("</v:Status>", "");
+            proptest::prop_assert!(replace_versioning_xml_status(malformed.as_bytes(), "Suspended").is_none());
+        }
+    }
+
+    #[test]
+    fn versioning_status_edit_expands_an_empty_document() {
+        let xml = br#"<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>"#;
+        let updated = replace_versioning_xml_status(xml, "Enabled").unwrap();
+        assert_eq!(
+            updated,
+            br#"<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>"#
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bucket_versioning_snapshot_preserves_extensions_and_fences_object_lock() {
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "conditional-versioning";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let original = b"<VersioningConfiguration><ExcludeFolders>true</ExcludeFolders><ExcludedPrefixes><Prefix>tmp/</Prefix></ExcludedPrefixes><MfaDelete>Enabled</MfaDelete><Status>Enabled</Status></VersioningConfiguration>";
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_VERSIONING_CONFIG, original.to_vec())
+            .await
+            .unwrap();
+
+        let previous = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let (_, xml) = previous.replace_versioning_status("Suspended").await.unwrap();
+        assert_eq!(
+            xml,
+            std::str::from_utf8(original)
+                .unwrap()
+                .replace("<Status>Enabled", "<Status>Suspended")
+        );
+        assert!(matches!(
+            previous.replace_versioning_status("Enabled").await,
+            Err(Error::PreconditionFailed)
+        ));
+
+        let current = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        store
+            .update_bucket_metadata_config(
+                bucket,
+                OBJECT_LOCK_CONFIG,
+                b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>".to_vec(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            current.replace_versioning_status("Enabled").await,
+            Err(Error::PreconditionFailed)
+        ));
+        let locked = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
+        assert!(matches!(locked.replace_versioning_status("Enabled").await, Err(Error::ConfigNotFound)));
+        assert!(matches!(locked.replace_versioning_status("Suspended").await, Err(Error::ConfigNotFound)));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bucket_object_lock_retention_snapshot_rejects_changed_versioning() {
+        use crate::bucket::metadata::{BUCKET_VERSIONING_CONFIG, OBJECT_LOCK_CONFIG};
+
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "conditional-object-lock";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let original = b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>";
+        store
+            .update_bucket_metadata_config(bucket, OBJECT_LOCK_CONFIG, original.to_vec())
+            .await
+            .unwrap();
+        let before = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_VERSIONING_CONFIG, before.to_vec())
+            .await
+            .unwrap();
+        let snapshot = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let after = b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>";
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_VERSIONING_CONFIG, after.to_vec())
+            .await
+            .unwrap();
+
+        let config = super::super::utils::deserialize(original).unwrap();
+        let stale_write = snapshot.replace_object_lock_retention(&config).await;
+        assert!(matches!(stale_write, Err(Error::PreconditionFailed)), "{stale_write:?}");
+        let current = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
+        assert_eq!(current.metadata().unwrap().object_lock_config_xml.as_slice(), original.as_slice());
+        assert!(matches!(current.replace_object_lock_retention(&config).await, Err(Error::ConfigNotFound)));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn write_mode_snapshots_fence_one_section_against_legacy_edits_and_concurrent_writers() {
+        use crate::bucket::metadata::{BUCKET_DURABILITY_CONFIG, BUCKET_ETAG_CONFIG};
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "conditional-write-modes";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let initial = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let legacy = br#"{"mode":"strict","file_sync":true}"#;
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_DURABILITY_CONFIG, legacy.to_vec())
+            .await
+            .unwrap();
+        assert!(matches!(
+            initial.replace_write_mode(BUCKET_DURABILITY_CONFIG, Vec::new(), None).await,
+            Err(Error::PreconditionFailed)
+        ));
+        // A durability edit must not invalidate an unrelated ETag revision.
+        let xxh3 = br#"{"algorithm":"xxh3"}"#;
+        initial
+            .replace_write_mode(BUCKET_ETAG_CONFIG, xxh3.to_vec(), None)
+            .await
+            .unwrap();
+        let current = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let metadata = current.metadata().unwrap();
+        assert_eq!(metadata.durability_config_json.as_slice(), legacy);
+        assert_eq!(metadata.etag_config_json.as_slice(), xxh3);
+        let (first, second) = tokio::join!(
+            current.replace_write_mode(BUCKET_ETAG_CONFIG, Vec::new(), None),
+            current.replace_write_mode(BUCKET_ETAG_CONFIG, Vec::new(), None),
+        );
+        assert!(matches!(
+            (first, second),
+            (Ok(_), Err(Error::PreconditionFailed)) | (Err(Error::PreconditionFailed), Ok(_))
+        ));
+        assert!(matches!(
+            current.replace_write_mode(BUCKET_VERSIONING_CONFIG, Vec::new(), None).await,
+            Err(Error::PreconditionFailed)
+        ));
+        let latest = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
+        assert!(latest.metadata().unwrap().etag_config_json.is_empty());
+        assert_eq!(latest.metadata().unwrap().durability_config_json.as_slice(), legacy);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn notification_snapshot_rejects_a_competing_legacy_write() {
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "conditional-notification";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let snapshot = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let legacy = br#"<NotificationConfiguration><QueueConfiguration><Id>legacy</Id><Event>s3:ObjectCreated:Put</Event><Queue>arn:rustfs:sqs::target:webhook</Queue></QueueConfiguration></NotificationConfiguration>"#;
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_NOTIFICATION_CONFIG, legacy.to_vec())
+            .await
+            .unwrap();
+        let empty = b"<NotificationConfiguration/>".to_vec();
+        assert!(matches!(
+            snapshot.replace_notification(empty.clone()).await,
+            Err(Error::PreconditionFailed)
+        ));
+        let current = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        assert_eq!(current.metadata().unwrap().notification_config_xml.as_slice(), legacy);
+        current.replace_notification(empty.clone()).await.unwrap();
+        let updated = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
+        assert_eq!(updated.metadata().unwrap().notification_config_xml, empty);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn replication_target_snapshot_preserves_rules_and_fences_concurrent_writes_and_recreation() {
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "conditional-replication-target";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let versioning = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_VERSIONING_CONFIG, versioning.to_vec())
+            .await
+            .unwrap();
+        let initial = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let mut targets = BucketTargets {
+            targets: vec![BucketTarget {
+                arn: "arn:rustfs:replication::target:replica".to_owned(),
+                endpoint: "https://destination.example".to_owned(),
+                target_bucket: "replica".to_owned(),
+                target_type: BucketTargetType::ReplicationService,
+                ..Default::default()
+            }],
+        };
+        let rules = std::str::from_utf8(NEW_WRITER_REPLICATION_XML)
+            .unwrap()
+            .replace("arn:aws:iam::111122223333:role/replication-role", "")
+            .replace("arn:aws:s3:::replica-bucket", &targets.targets[0].arn)
+            .into_bytes();
+        let commit = initial
+            .replace_replication_with_targets(
+                rules.clone(),
+                Some(targets.clone()),
+                ReplicationRuleRequest {
+                    id: Uuid::new_v4(),
+                    caller_digest: [7; 32],
+                },
+                "example-rule".to_owned(),
+                targets.targets[0].arn.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        let observed = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        targets.targets[0].replication_sync = true;
+        let revision = observed.replace_replication_targets(&targets, None).await.unwrap();
+        assert!(matches!(
+            observed.replace_replication_targets(&targets, None).await,
+            Err(Error::PreconditionFailed)
+        ));
+        let changed = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let row = changed.metadata().unwrap();
+        assert_eq!(row.replication_config_xml, rules);
+        assert_eq!(row.replication_config_updated_at, commit.revision);
+        assert_eq!(changed.replication_rule_commit().unwrap(), Some(commit));
+        assert_eq!(row.bucket_targets_config_json, serde_json::to_vec(&targets).unwrap());
+        assert_eq!(row.bucket_targets_config_updated_at, revision);
+
+        // An external S3 write does not change the target etag, but it does invalidate admission.
+        store
+            .update_bucket_metadata_config(
+                bucket,
+                crate::bucket::metadata::BUCKET_REPLICATION_CONFIG,
+                NEW_WRITER_REPLICATION_XML.to_vec(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            changed.replace_replication_targets(&BucketTargets::default(), None).await,
+            Err(Error::PreconditionFailed)
+        ));
+        let before_delete = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        assert_eq!(before_delete.metadata().unwrap().bucket_targets_config_updated_at, revision);
+        store.delete_bucket(bucket, &DeleteBucketOptions::default()).await.unwrap();
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_VERSIONING_CONFIG, versioning.to_vec())
+            .await
+            .unwrap();
+        assert!(matches!(
+            before_delete.replace_replication_targets(&targets, None).await,
+            Err(Error::PreconditionFailed | Error::BucketNotFound(_))
+        ));
+        let recreated = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
+        assert!(recreated.metadata().unwrap().bucket_targets_config_json.is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn replication_snapshot_commits_rules_and_targets_together() {
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "atomic-replication-config";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        store
+            .update_bucket_metadata_config(
+                bucket,
+                BUCKET_VERSIONING_CONFIG,
+                b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+            )
+            .await
+            .unwrap();
+        let initial = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let old_targets = serde_json::to_vec(&BucketTargets::default()).unwrap();
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_TARGETS_FILE, old_targets.clone())
+            .await
+            .unwrap();
+        let targets = BucketTargets {
+            targets: vec![BucketTarget {
+                arn: "arn:rustfs:replication::site:destination".to_owned(),
+                endpoint: "https://storage.example".to_owned(),
+                target_bucket: "replica-bucket".to_owned(),
+                target_type: BucketTargetType::ReplicationService,
+                ..Default::default()
+            }],
+        };
+        let rules = std::str::from_utf8(NEW_WRITER_REPLICATION_XML)
+            .unwrap()
+            .replace("arn:aws:iam::111122223333:role/replication-role", "")
+            .replace("arn:aws:s3:::replica-bucket", &targets.targets[0].arn)
+            .into_bytes();
+        let request = ReplicationRuleRequest {
+            id: Uuid::new_v4(),
+            caller_digest: [1; 32],
+        };
+        let rule_id = "example-rule".to_owned();
+        let arn = targets.targets[0].arn.clone();
+        assert!(matches!(
+            initial
+                .replace_replication_with_targets(
+                    rules.clone(),
+                    Some(targets.clone()),
+                    request,
+                    rule_id.clone(),
+                    arn.clone(),
+                    None
+                )
+                .await,
+            Err(Error::PreconditionFailed)
+        ));
+
+        let before_lock = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        store
+            .update_bucket_metadata_config(
+                bucket,
+                OBJECT_LOCK_CONFIG,
+                b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>".to_vec(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            before_lock
+                .replace_replication_with_targets(
+                    rules.clone(),
+                    Some(targets.clone()),
+                    request,
+                    rule_id.clone(),
+                    arn.clone(),
+                    None
+                )
+                .await,
+            Err(Error::PreconditionFailed)
+        ));
+        let current = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        assert!(
+            current
+                .replace_replication_with_targets(
+                    b"<invalid".to_vec(),
+                    Some(targets.clone()),
+                    request,
+                    rule_id.clone(),
+                    arn.clone(),
+                    None,
+                )
+                .await
+                .is_err()
+        );
+        let unchanged = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let row = unchanged.metadata().unwrap();
+        assert!(row.replication_config_xml.is_empty());
+        assert_eq!(row.bucket_targets_config_json, old_targets);
+        assert_eq!(unchanged.replication_rule_commit().unwrap(), None);
+        assert_eq!(
+            row.bucket_targets_config_updated_at,
+            current.metadata().unwrap().bucket_targets_config_updated_at
+        );
+
+        let (left, right) = tokio::join!(
+            current.replace_replication_with_targets(
+                rules.clone(),
+                Some(targets.clone()),
+                request,
+                rule_id.clone(),
+                arn.clone(),
+                None
+            ),
+            current.replace_replication_with_targets(
+                rules.clone(),
+                Some(targets.clone()),
+                request,
+                rule_id.clone(),
+                arn.clone(),
+                None
+            ),
+        );
+        let commit = match (left, right) {
+            (Ok(commit), Err(Error::PreconditionFailed)) | (Err(Error::PreconditionFailed), Ok(commit)) => commit,
+            results => panic!("expected exactly one commit, got {results:?}"),
+        };
+        let committed = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let row = committed.metadata().unwrap();
+        assert_eq!(row.replication_config_xml, rules);
+        assert_eq!(row.replication_config_updated_at, commit.revision);
+        assert_eq!(row.bucket_targets_config_json, serde_json::to_vec(&targets).unwrap());
+        let targets_revision = row.bucket_targets_config_updated_at;
+        assert_eq!(committed.replication_rule_commit().unwrap().as_ref(), Some(&commit));
+        assert!(matches!(
+            committed
+                .replace_replication_with_targets(rules.clone(), None, request, rule_id.clone(), arn.clone(), None)
+                .await,
+            Err(Error::PreconditionFailed)
+        ));
+
+        store
+            .update_bucket_metadata_config(bucket, crate::bucket::metadata::BUCKET_REPLICATION_CONFIG, Vec::new())
+            .await
+            .unwrap();
+        let after_s3_write = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        assert!(after_s3_write.metadata().unwrap().replication_config_xml.is_empty());
+        assert_eq!(after_s3_write.replication_rule_commit().unwrap(), Some(commit));
+        let next_request = ReplicationRuleRequest {
+            id: Uuid::new_v4(),
+            ..request
+        };
+        after_s3_write
+            .replace_replication_with_targets(rules, None, next_request, rule_id, arn, None)
+            .await
+            .unwrap();
+        let reused = BucketSettingsSnapshot::read(store, bucket).await.unwrap();
+        assert_eq!(reused.metadata().unwrap().bucket_targets_config_updated_at, targets_revision);
+    }
+
+    #[test]
+    fn replication_snapshot_receipt_preserves_legacy_target_metadata() {
+        let mut metadata = BucketMetadata::new("source");
+        metadata.bucket_targets_config_meta_json = br#"{"replicationId":"legacy","syncMode":"async"}"#.to_vec();
+        let commit = ReplicationRuleCommit {
+            request: ReplicationRuleRequest {
+                id: Uuid::new_v4(),
+                caller_digest: [1; 32],
+            },
+            rule_id: "saved-rule".to_owned(),
+            target_arn: "arn:rustfs:replication::target:destination".to_owned(),
+            revision: OffsetDateTime::UNIX_EPOCH,
+        };
+        set_replication_rule_commit(&mut metadata, &commit).expect("add receipt to legacy target metadata");
+
+        let encoded = metadata.marshal_msg().expect("encode bucket metadata");
+        let mut reopened = BucketMetadata::new("source");
+        reopened.decode_from(&mut encoded.as_slice()).expect("reopen bucket metadata");
+        let target_metadata =
+            replication_targets_metadata(&reopened.bucket_targets_config_meta_json).expect("read legacy metadata and receipt");
+        assert_eq!(target_metadata["replicationId"], "legacy");
+        assert_eq!(target_metadata["syncMode"], "async");
+        assert_eq!(
+            serde_json::from_str::<ReplicationRuleCommit>(target_metadata[REPLICATION_RULE_COMMIT_KEY].as_str().unwrap())
+                .unwrap(),
+            commit
+        );
+
+        let invalid = b"{".to_vec();
+        reopened.bucket_targets_config_meta_json.clone_from(&invalid);
+        assert!(set_replication_rule_commit(&mut reopened, &commit).is_err());
+        assert_eq!(reopened.bucket_targets_config_meta_json, invalid);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn replication_snapshot_rejects_competing_writers_without_changing_targets() {
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "conditional-replication";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create source bucket");
+        let initial = BucketSettingsSnapshot::read(store.clone(), bucket)
+            .await
+            .expect("read empty rules");
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_REPLICATION_CONFIG, NEW_WRITER_REPLICATION_XML.to_vec())
+            .await
+            .expect("set rules using the legacy storage path");
+        let target_data = serde_json::to_vec(&BucketTargets {
+            targets: vec![BucketTarget {
+                arn: "arn:rustfs:replication::site:destination".to_owned(),
+                endpoint: "https://storage.example".to_owned(),
+                target_bucket: "destination".to_owned(),
+                target_type: BucketTargetType::ReplicationService,
+                ..Default::default()
+            }],
+        })
+        .expect("serialize target");
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_TARGETS_FILE, target_data.clone())
+            .await
+            .expect("set independent target");
+        assert!(matches!(initial.replace_replication(Vec::new()).await, Err(Error::PreconditionFailed)));
+        let current = BucketSettingsSnapshot::read(store.clone(), bucket)
+            .await
+            .expect("read saved rules");
+        let (first, second) = tokio::join!(current.replace_replication(Vec::new()), current.replace_replication(Vec::new()));
+        assert!(
+            matches!(
+                (&first, &second),
+                (Ok(_), Err(Error::PreconditionFailed)) | (Err(Error::PreconditionFailed), Ok(_))
+            ),
+            "{first:?}, {second:?}"
+        );
+        let updated = BucketSettingsSnapshot::read(store, bucket)
+            .await
+            .expect("read committed removal");
+        let metadata = updated.metadata().expect("source bucket exists");
+        assert!(metadata.replication_config_xml.is_empty());
+        assert_eq!(metadata.bucket_targets_config_json, target_data);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn engine_revision_fence_rejects_rebinding_and_a_different_bucket() {
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "kv-entry-conditional";
+        let other = "kv-entry-other";
+        let config = crate::bucket::metadata::BUCKET_ENGINE_CONFIG;
+        let raw = br#"{"engine":"kv-cache","config_version":1,"config":{}}"#;
+        for name in [bucket, other] {
+            store.make_bucket(name, &MakeBucketOptions::default()).await.unwrap();
+            store.update_bucket_metadata_config(name, config, raw.to_vec()).await.unwrap();
+        }
+        let observed = read_scoped_engine_snapshot(&store, bucket).await.unwrap().unwrap();
+        assert!(
+            BucketSettingsSnapshot::fence_engine_revision(&store, other, &observed)
+                .await
+                .is_err()
+        );
+        let fence = BucketSettingsSnapshot::fence_engine_revision(&store, bucket, &observed)
+            .await
+            .unwrap();
+        assert!(fence.is_current(&store, bucket));
+        let writer = store.update_bucket_metadata_config(bucket, config, Vec::new());
+        tokio::pin!(writer);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut writer)
+                .await
+                .is_err()
+        );
+        drop(fence);
+        tokio::time::timeout(std::time::Duration::from_secs(10), writer)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .update_bucket_metadata_config(bucket, config, raw.to_vec())
+            .await
+            .unwrap();
+        assert!(matches!(
+            BucketSettingsSnapshot::fence_engine_revision(&store, bucket, &observed).await,
+            Err(Error::PreconditionFailed)
+        ));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bucket_tag_snapshot_rejects_competing_writers_and_changed_identity() {
+        let (_disks, store) = isolated_store_over_temp_disks().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "conditional-bucket-tags";
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        let initial = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        let tagging = |value: &str| Tagging {
+            tag_set: vec![Tag {
+                key: Some("team".into()),
+                value: Some(value.into()),
+            }],
+        };
+        let (first, second) = tokio::join!(
+            initial.replace_s3_tags(Some(tagging("one"))),
+            initial.replace_s3_tags(Some(tagging("two")))
+        );
+        let (revision, winner) = match (first, second) {
+            (Ok(revision), Err(Error::PreconditionFailed)) => (revision, "one"),
+            (Err(Error::PreconditionFailed), Ok(revision)) => (revision, "two"),
+            results => panic!("expected one commit and one conflict, got {results:?}"),
+        };
+        let saved = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        assert_eq!(saved.metadata().unwrap().tagging_config_updated_at, revision);
+        assert_eq!(saved.s3_tags().unwrap().tag_set[0].value.as_deref(), Some(winner));
+
+        // The S3 write path stamps a fresh revision even for an identical set.
+        update_s3_tagging_config(bucket, Some(tagging(winner)), Some(saved.metadata().unwrap().bucket_incarnation_id))
+            .await
+            .unwrap();
+        assert!(matches!(saved.replace_s3_tags(None).await, Err(Error::PreconditionFailed)));
+
+        let before_binding = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        store
+            .update_bucket_metadata_config(
+                bucket,
+                crate::bucket::metadata::BUCKET_ENGINE_CONFIG,
+                br#"{"engine":"kv-cache","config_version":1,"config":{}}"#.to_vec(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(before_binding.replace_s3_tags(None).await, Err(Error::PreconditionFailed)));
+        store
+            .update_bucket_metadata_config(bucket, crate::bucket::metadata::BUCKET_ENGINE_CONFIG, Vec::new())
+            .await
+            .unwrap();
+
+        let before_policy = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        store
+            .update_bucket_metadata_config(bucket, BUCKET_POLICY_CONFIG, br#"{"Version":"2012-10-17","Statement":[]}"#.to_vec())
+            .await
+            .unwrap();
+        assert!(matches!(before_policy.replace_s3_tags(None).await, Err(Error::PreconditionFailed)));
+        let before_delete = BucketSettingsSnapshot::read(store.clone(), bucket).await.unwrap();
+        store.delete_bucket(bucket, &DeleteBucketOptions::default()).await.unwrap();
+        store.make_bucket(bucket, &MakeBucketOptions::default()).await.unwrap();
+        assert!(matches!(
+            before_delete.replace_s3_tags(Some(tagging("stale"))).await,
+            Err(Error::PreconditionFailed | Error::BucketNotFound(_))
+        ));
+        assert!(
+            BucketSettingsSnapshot::read(store, bucket)
+                .await
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .tagging_config_xml
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn summary_index_rejects_another_store_and_uncommitted_generations() {
+        let (_one, store) = isolated_store_over_temp_disks().await;
+        let (_two, other) = isolated_store_over_temp_disks().await;
+        let sys = BucketMetadataSys::new(store.clone());
+        for name in ["visible", "off-page", "no-sidecar", "pending"] {
+            let mut metadata = BucketMetadata::new(name);
+            metadata.bucket_incarnation_sidecar = name != "no-sidecar";
+            metadata.bucket_creation_commit_record_present = true;
+            metadata.bucket_creation_committed = name != "pending";
+            sys.set(name.into(), Arc::new(metadata)).await;
+        }
+        let names = ["visible", "missing", "pending", "no-sidecar"].map(str::to_owned);
+        assert!(sys.cached_bucket_summaries(&other, &names).await.is_err());
+        assert!(sys.summary_generation(&other).is_none());
+        let before = sys.summary_generation(&store).expect("local instance");
+        let page = sys.cached_bucket_summaries(&store, &names).await.unwrap();
+        assert_eq!(page.len(), 1);
+        assert!(page["visible"].policy().unwrap().is_none());
+        assert!(!page["visible"].table_bucket_enabled());
+        sys.remove("visible").await;
+        assert_ne!(sys.summary_generation(&store), Some(before));
+        assert!(sys.cached_bucket_summaries(&store, &names).await.unwrap().is_empty());
+    }
+
     #[test]
     fn legacy_discard_requires_absent_protections_in_admission_snapshots() {
         let mut metadata = BucketMetadata::new("legacy-discard");
@@ -8717,6 +10693,37 @@ mod tests {
             .expect("DeleteBucket should succeed");
     }
 
+    #[test]
+    fn listing_snapshot_requires_an_ordinary_verified_bucket_and_isolates_versioning_failure() {
+        let mut metadata = BucketMetadata::new("listing-bucket");
+        metadata.bucket_incarnation_id = Uuid::new_v4();
+        metadata.bucket_incarnation_sidecar = false;
+        assert!(listing_snapshot(&metadata, false).is_err());
+        metadata.bucket_incarnation_sidecar = true;
+        assert!(listing_snapshot(&metadata, true).unwrap().versioning.unwrap().is_none());
+        for status in ["Enabled", "Suspended"] {
+            metadata.versioning_config_xml =
+                format!("<VersioningConfiguration><Status>{status}</Status></VersioningConfiguration>").into_bytes();
+            metadata.parse_admission_configs();
+            assert!(metadata.versioning_config.is_none());
+            let configured = listing_snapshot(&metadata, true).unwrap().versioning.unwrap().unwrap();
+            assert_eq!(configured.status.as_deref(), Some(status));
+            assert!(listing_snapshot(&metadata, false).unwrap().versioning.unwrap().is_none());
+        }
+        metadata.versioning_config_xml = b"bad".to_vec();
+        assert!(listing_snapshot(&metadata, true).unwrap().versioning.is_err());
+        let unrequested = listing_snapshot(&metadata, false).unwrap();
+        assert!(unrequested.versioning.unwrap().is_none());
+        assert_eq!(unrequested.bucket_incarnation, metadata.bucket_incarnation_id);
+        metadata
+            .update_config(
+                crate::bucket::metadata::BUCKET_ENGINE_CONFIG,
+                br#"{"engine":"kv-cache","config_version":1,"config":{}}"#.to_vec(),
+            )
+            .unwrap();
+        assert!(listing_snapshot(&metadata, false).is_err());
+    }
+
     #[tokio::test]
     #[serial]
     async fn quota_snapshot_reuses_same_name_owner_and_rereads_disk_authority() {
@@ -9060,6 +11067,102 @@ mod tests {
             .expect("the blocked write should proceed once the lock is released")
             .expect("blocked writer should join");
         updated.expect("the write should succeed after acquiring the lock");
+    }
+
+    #[tokio::test]
+    async fn conditional_migration_commit_preserves_legacy_changes_and_rejects_competing_writers() {
+        use crate::bucket::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG;
+        use crate::storage_api_contracts::bucket::BucketOperations as _;
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let bucket = "migration-conditional";
+        init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+        store
+            .make_bucket(bucket, &Default::default())
+            .await
+            .expect("create migration bucket");
+        let snapshot = || BucketSettingsSnapshot::read(store.clone(), bucket);
+        let initial = snapshot().await.expect("absent state");
+        let stamp = OffsetDateTime::now_utc();
+        let (a, b) = tokio::join!(
+            initial.replace_migration_config(ODM_JSON.to_vec(), stamp, None),
+            initial.replace_migration_config(ODM_JSON.to_vec(), stamp, None),
+        );
+        assert!(matches!(
+            (a, b),
+            (Ok(()), Err(Error::PreconditionFailed)) | (Err(Error::PreconditionFailed), Ok(()))
+        ));
+        let configured = snapshot().await.expect("read committed migration");
+        assert_eq!(configured.metadata().expect("row").on_demand_migration_config(), Some((ODM_JSON, stamp)));
+        for data in [ODM_JSON, &[], ODM_JSON] {
+            update_in(&store.ctx, bucket, BUCKET_ON_DEMAND_MIGRATION_CONFIG, data.to_vec())
+                .await
+                .expect("legacy change");
+        }
+        assert!(matches!(
+            configured
+                .replace_migration_config(Vec::new(), OffsetDateTime::now_utc(), None)
+                .await,
+            Err(Error::PreconditionFailed)
+        ));
+        let latest = snapshot().await.expect("read legacy winner");
+        assert_eq!(latest.metadata().expect("row").on_demand_migration_config_json, ODM_JSON);
+        let reset = OffsetDateTime::now_utc() + time::Duration::seconds(1);
+        latest
+            .replace_migration_config(Vec::new(), reset, None)
+            .await
+            .expect("clear current migration");
+        let cleared = snapshot().await.expect("read reset");
+        let row = cleared.metadata().expect("bucket preserved");
+        assert_eq!(row.on_demand_migration_config(), None);
+        assert_eq!(row.on_demand_migration_config_updated_at, reset);
+        assert!(matches!(
+            initial.replace_migration_config(ODM_JSON.to_vec(), reset, None).await,
+            Err(Error::PreconditionFailed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn migration_revision_fence_serializes_config_writes() {
+        use crate::bucket::metadata::BUCKET_ON_DEMAND_MIGRATION_CONFIG;
+        use crate::storage_api_contracts::bucket::BucketOperations as _;
+
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        let bucket = "backfill-config-fence";
+        init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+        store
+            .make_bucket(bucket, &Default::default())
+            .await
+            .expect("create test bucket");
+        let incarnation = store
+            .bucket_incarnation_id_from_disk(bucket)
+            .await
+            .expect("read bucket instance");
+        let first = update_in(&store.ctx, bucket, BUCKET_ON_DEMAND_MIGRATION_CONFIG, ODM_JSON.to_vec())
+            .await
+            .expect("persist source configuration");
+        let fence = BucketSettingsSnapshot::fence_migration_revision(&store, bucket, incarnation, first)
+            .await
+            .expect("pin current configuration");
+
+        let probe = ConfigWriteLockProbe::install(bucket);
+        let writer = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { update_in(&store.ctx, bucket, BUCKET_ON_DEMAND_MIGRATION_CONFIG, Vec::new()).await }
+        });
+        probe.wait_until_attempted().await;
+        assert!(!writer.is_finished(), "configuration deletion must wait for the checkpoint fence");
+        drop(fence);
+        tokio::time::timeout(Duration::from_secs(10), writer)
+            .await
+            .expect("configuration write must unblock after the fence drops")
+            .expect("configuration writer task")
+            .expect("delete source configuration");
+
+        assert!(matches!(
+            BucketSettingsSnapshot::fence_migration_revision(&store, bucket, incarnation, first).await,
+            Err(Error::PreconditionFailed)
+        ));
     }
 
     /// A holder of the transaction lock must not call the locking entry
@@ -9619,8 +11722,27 @@ mod tests {
         );
 
         let tx_uuid = Uuid::new_v4();
+        let progress = rustfs_data_usage::bucket_scan_progress_path(bucket);
+        let replay = format!("{}/{}.json", rustfs_data_usage::DURABLE_DIRTY_USAGE_REPLAY_PREFIX, "a".repeat(64));
+        let rollback = format!("{tx_uuid}/{}", crate::disk::STORAGE_FORMAT_FILE_BACKUP);
+        for path in [&progress, &replay] {
+            for value in ["sample", "updated"] {
+                crate::config::com::save_config(ecstore.clone(), path, value.as_bytes().to_vec())
+                    .await
+                    .expect("write scanner bookkeeping");
+                assert_eq!(sys.summary_generation(&ecstore), Some(gen_before));
+            }
+        }
         for inert_path in [
             "unclean-shutdown".to_string(),
+            progress.clone(),
+            format!("{progress}/{tx_uuid}"),
+            format!("{progress}/{rollback}"),
+            replay.clone(),
+            format!("{replay}/{tx_uuid}"),
+            format!("{replay}/{rollback}"),
+            format!("buckets/.usage.v2.json/{rollback}"),
+            format!("buckets/{bucket}/.usage-cache.bin.bkp/{rollback}"),
             "buckets/.usage-cache.bin".to_string(),
             "buckets/.usage-cache.bin.bkp".to_string(),
             format!("buckets/.usage-cache.bin/{tx_uuid}"),
@@ -9688,6 +11810,22 @@ mod tests {
         // Negative controls: authority paths and suffix-bearing bucket names MUST bump LOCAL_META_MUTATION_GEN.
         for authority_path in [
             format!("buckets/{bucket}/.metadata.bin"),
+            "buckets/.usage-progress.json".to_string(),
+            "buckets/tenant.usage-progress.json".to_string(),
+            "buckets/.rustfs.sys/.usage-progress.json".to_string(),
+            format!("buckets/{bucket}/nested/.usage-progress.json"),
+            format!("{progress}.bkp"),
+            format!("{progress}/.metadata.bin"),
+            format!("{progress}/xl.meta.bkp"),
+            format!("{progress}/not-a-transaction/xl.meta.bkp"),
+            format!("{progress}/{tx_uuid}/xl.meta"),
+            format!("{progress}/{rollback}/extra"),
+            format!("buckets/{bucket}/.metadata.bin/{rollback}"),
+            format!("buckets/{bucket}/.bucket-incarnation/{rollback}"),
+            format!("{replay}/.bucket-incarnation"),
+            format!("{replay}.bkp"),
+            format!("{}/{}.json", rustfs_data_usage::DURABLE_DIRTY_USAGE_REPLAY_PREFIX, "A".repeat(64)),
+            format!("{}/{}.json", rustfs_data_usage::DURABLE_DIRTY_USAGE_REPLAY_PREFIX, "a".repeat(63)),
             format!("buckets/{bucket}/.bucket-incarnation"),
             format!("buckets/{bucket}/.metadata.bin/{tx_uuid}"),
             "buckets/tenant.usage-cache.bin".to_string(),

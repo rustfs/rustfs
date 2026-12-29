@@ -12,32 +12,62 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod access_keys_v5;
 pub mod account;
 pub(crate) mod account_audit;
 pub mod account_info;
 pub mod account_permissions;
+pub(crate) mod account_usage_v5;
+pub(crate) mod admin_v5;
+mod artifact_v5;
+pub(crate) use artifact_v5::diagnostic_report_v5::start_diagnostic_cleanup;
 pub mod audit;
 mod audit_runtime_config;
+mod background_heal_v5;
 pub mod batch_job;
+mod batch_jobs_v5;
+mod bucket_delete_v5;
+mod bucket_lifecycle_v5;
 pub mod bucket_meta;
+mod bucket_meta_v5;
+mod bucket_modes_v5;
+mod bucket_notifications_v5;
+mod bucket_provision_v5;
 pub mod bucket_recovery;
+mod bucket_recovery_v5;
+mod bucket_replication_v5;
+pub(crate) mod bucket_settings_v5;
+pub(crate) mod bucket_summaries_v5;
+mod bucket_usage_v5;
 pub mod cluster_snapshot;
+pub(crate) mod cluster_v5;
 pub mod config_admin;
+mod decommission_v5;
+mod delete_residue_v5;
 pub mod diagnostics;
+mod diagnostics_v5;
 pub mod durability;
 pub mod etag;
 pub mod event;
 pub mod extensions;
 pub mod gateway_key_inventory;
 pub mod group;
+pub(crate) mod groups_v5;
 pub mod heal;
+mod heal_summary_v5;
 pub mod health;
+pub(crate) mod health_report_v5;
 pub(crate) mod hourly_lifecycle;
+mod hourly_v5;
+pub(crate) mod iam_directory_v5;
 pub(crate) mod iam_error;
+pub(crate) mod identity_providers_v5;
 pub mod idp_compat;
 pub mod ilm_transition;
 pub mod inspect_archive;
+pub(crate) mod inspection_v5;
 pub mod integrity;
+mod integrity_v5;
 pub mod is_admin;
 pub mod kms;
 pub mod kms_audit;
@@ -48,44 +78,86 @@ pub mod kms_key_metadata;
 pub mod kms_keys;
 pub mod kms_management;
 pub mod kms_rekey;
+mod kms_v5;
+pub(crate) mod kv_overview;
+mod kv_verify_v5;
 pub mod mfa;
 pub mod module_switch;
+mod mutation_receipt_v5;
+mod node_control_v5;
+mod notification_rules_v5;
 mod notify_runtime_access;
 pub mod object_data_cache;
+mod object_deletion_v5;
+pub(crate) mod object_entries_v5;
+mod object_tags_v5;
+mod object_transfer_v5;
+pub(crate) mod object_versions_v5;
 pub mod object_zip_download;
+mod observation_stream;
+mod observations_v5;
 pub mod oidc;
 pub mod on_demand_migration;
+mod operation_cancel_v5;
+mod operation_claims_v5;
+pub(crate) mod pagination_v5;
 pub mod plugin_attempt;
 pub mod plugin_delegation;
+mod plugin_delegations_v5;
+mod plugin_runs_v5;
 pub mod plugins_catalog;
 pub mod plugins_instances;
 pub mod policies;
+pub(crate) mod policies_v5;
+mod policy_preview_v5;
+mod pool_actions_v5;
+mod pool_inventory_v5;
+mod pool_operations_v5;
 pub mod pools;
+mod pools_v5;
 pub mod profile;
 pub mod profile_admin;
 pub mod quota;
+mod quota_check_v5;
+mod quota_migration_v5;
 pub mod realtime;
 pub mod rebalance;
+mod recovery_identity;
+mod replacement_recovery_v5;
 pub mod replication;
+pub(crate) mod runtime_v5;
 pub(crate) mod s3_extension;
 pub mod scanner;
+mod scanner_v5;
+mod self_service_v5;
 pub mod service_account;
+mod service_accounts_v5;
 pub mod site_replication;
+mod site_resync_v5;
 pub mod storage_units;
 pub mod sts;
 pub mod system;
 pub mod table_catalog;
 mod target_descriptor;
+mod target_directory_v5;
+mod target_lists_v5;
 mod target_read;
+mod temporary_accounts_v5;
 pub mod tier;
+mod tier_lists_v5;
 pub mod tls_certificate;
 pub mod tls_debug;
 pub mod trace;
+mod upload_v5;
 pub mod usage_prefix;
+pub(crate) mod usage_v5;
 pub mod user;
 pub mod user_iam;
 pub mod user_lifecycle;
 pub mod user_policy_binding;
+pub(crate) mod users_v5;
+mod vector_keys_v5;
+mod vector_query_v5;
 pub mod version_check;
 
 /// Serialize `payload` as the body of an admin JSON response.
@@ -148,6 +220,22 @@ where
             .map_err(|_| rustfs_s3_types::s3_error!(InternalError, "{} task type mismatch", operation))
     }
     .boxed()
+}
+
+// Keep v5 examples on the same private projections as the HTTP handlers.
+#[cfg(test)]
+fn assert_v5_golden(file: &str, value: &impl serde::Serialize) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts/golden/v5");
+    let path = dir.join(file);
+    let mut value = serde_json::to_value(value).expect("serialize v5 response");
+    value.sort_all_objects();
+    let wire = serde_json::to_string_pretty(&value).expect("format v5 response") + "\n";
+    if std::env::var("UPDATE_GOLDEN").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+        std::fs::create_dir_all(dir).expect("create v5 fixture directory");
+        std::fs::write(&path, &wire).expect("save v5 fixture");
+    }
+    let expected = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    assert_eq!(wire, expected, "v5 contract drift in {file}");
 }
 
 #[cfg(test)]
@@ -234,6 +322,9 @@ mod tests {
         let _list_remote_target_handler = replication::ListRemoteTargetHandler {};
         let _remove_remote_target_handler = replication::RemoveRemoteTargetHandler {};
         let _scanner_status_handler = scanner::ScannerStatusHandler {};
+        let _scanner_progress_handler = scanner::ScannerProgressHandler {};
+        let _scanner_config_handler = scanner::ScannerConfigHandler {};
+        let _scanner_config_update_handler = scanner::ScannerConfigUpdateHandler {};
         let _scanner_cycle_state_reset_handler = scanner::ScannerCycleStateResetHandler {};
         let _scanner_usage_state_reset_handler = scanner::ScannerUsageStateResetHandler {};
         let _ilm_expiry_status_handler = scanner::IlmExpiryStatusHandler {};

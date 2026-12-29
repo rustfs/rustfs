@@ -13,8 +13,20 @@
 // limitations under the License.
 #![allow(unused_variables, unused_mut, unused_must_use)]
 
+mod changes_v5;
+mod reads_v5;
+pub(super) use changes_v5::{
+    CancelTierMutationV5Handler, ClearTiersV5Handler, CreateTierV5Handler, DeleteTierV5Handler, RetryTierCleanupV5Handler,
+    UpdateTierV5Handler,
+};
+pub(super) use changes_v5::{get as get_change, list_ids as list_change_ids, visible as visible_change};
+pub(super) use reads_v5::{GetLatestTierMutationV5Handler, GetTierMutationV5Handler, GetTierStatsV5Handler, VerifyTierV5Handler};
+
+use super::tier_lists_v5::authorize_list_tiers;
+use crate::admin::auth::authenticate_envelope_credentials_with_context;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::runtime_sources::object_store_from_envelope;
+use crate::admin::runtime_sources::{app_context_from_envelope, object_store_from_envelope};
+use crate::admin::storage_api::NotificationSys;
 use crate::admin::storage_api::runtime_sources::TierConfigMgr;
 use crate::admin::storage_api::s3;
 use crate::admin::storage_api::tier::{
@@ -177,6 +189,7 @@ fn tier_mutation_error(
     failure_code: &'static str,
 ) -> Result<AdminError, S3Error> {
     match update_error {
+        TierConfigUpdateError::StaleRevision => Err(s3_error!(PreconditionFailed)),
         TierConfigUpdateError::Load(err) => {
             warn!(
                 event = EVENT_ADMIN_TIER_STATE,
@@ -821,6 +834,37 @@ impl Operation for CheckTierDeletion {
     }
 }
 
+pub(super) struct GetTierDeletionCheckV5Handler;
+
+#[async_trait::async_trait]
+impl Operation for GetTierDeletionCheckV5Handler {
+    async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let app = app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let input = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
+        let (caller, owner) = authenticate_envelope_credentials_with_context(input, req.envelope()).await?;
+        authorize_list_tiers(&req, &caller, owner).await?;
+        if req.uri().query().is_some_and(|query| !query.is_empty()) {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let tier = resolve_tier_name(req.uri(), &params)?;
+        let store = app.object_store();
+        let report = TierConfigMgr::deletion_check_with_cleanup(&app.tier_config().handle(), store.clone(), &tier).await;
+        if !app_context_from_envelope(req.envelope()).is_some_and(|current| Arc::ptr_eq(&current, &app)) {
+            return Err(s3_error!(ServiceUnavailable));
+        }
+        let (report, proof) = report.map_err(|error| tier_admin_custom_error_response(&error))?;
+        #[derive(serde::Serialize)]
+        struct DeletionCheck<T> {
+            #[serde(flatten)]
+            report: T,
+            #[serde(rename = "cleanupMutation", skip_serializing_if = "Option::is_none")]
+            cleanup: Option<serde_json::Value>,
+        }
+        let cleanup = proof.map(|proof| reads_v5::mutation(store.id, &tier, proof.mutation_id(), proof.phase()));
+        tier_diagnostic_response(StatusCode::OK, &DeletionCheck { report, cleanup })
+    }
+}
+
 pub struct RetryTierCleanup {}
 
 #[async_trait::async_trait]
@@ -931,11 +975,11 @@ impl From<TierStats> for TierStatsBody {
 /// absent per-tier accounting means "not accounted", never "zero").
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct TierInventoryStatusBody {
-    status: &'static str,
+pub(super) struct TierInventoryStatusBody {
+    pub(super) status: &'static str,
     /// Scanner snapshot time the inventory was taken from, RFC 3339.
     #[serde(skip_serializing_if = "Option::is_none")]
-    updated_at: Option<String>,
+    pub(super) updated_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
 }
@@ -1033,7 +1077,7 @@ impl Operation for GetTierInfo {
 fn tier_stats_body<'a>(store: Option<Arc<ECStore>>, tier_name: Option<&'a str>) -> BoxFuture<'a, TierStatsBodyV2> {
     Box::pin(async move {
         let (inventory_status, inventory) = tier_inventory(store).await;
-        let activity = cluster_tier_daily_stats().await;
+        let activity = cluster_tier_daily_stats(current_daily_tier_stats(), current_notification_system()).await;
         let tier_types = {
             let tier_config_mgr_handle = current_tier_config_handle();
             let tier_config_mgr = tier_config_mgr_handle.read().await;
@@ -1111,22 +1155,24 @@ fn tier_stats_wants_legacy_format(query: &TierStatsQuery) -> S3Result<bool> {
 /// Without a notification system this process is the whole cluster it can
 /// speak for, so its own ring is reported as a complete single-member result
 /// rather than as a cluster total it cannot prove.
-fn cluster_tier_daily_stats() -> BoxFuture<'static, ClusterTierDailyStats> {
-    Box::pin(async move {
-        let local = current_daily_tier_stats();
-        match current_notification_system() {
-            Some(notification_sys) => notification_sys.tier_daily_stats(local).await,
-            None => ClusterTierDailyStats {
-                stats: local,
-                nodes_reporting: 1,
-                nodes_expected: 1,
-                unavailable_nodes: Vec::new(),
-            },
-        }
-    })
+pub(super) async fn cluster_tier_daily_stats(
+    local: DailyAllTierStats,
+    notification: Option<Arc<NotificationSys>>,
+) -> ClusterTierDailyStats {
+    match notification {
+        Some(notification) => notification.tier_daily_stats(local).await,
+        None => ClusterTierDailyStats {
+            stats: local,
+            nodes_reporting: 1,
+            nodes_expected: 1,
+            unavailable_nodes: Vec::new(),
+        },
+    }
 }
 
-fn tier_inventory(store: Option<Arc<ECStore>>) -> BoxFuture<'static, (TierInventoryStatusBody, HashMap<String, TierStats>)> {
+pub(super) fn tier_inventory(
+    store: Option<Arc<ECStore>>,
+) -> BoxFuture<'static, (TierInventoryStatusBody, HashMap<String, TierStats>)> {
     Box::pin(async move {
         let Some(store) = store else {
             return (
@@ -1177,7 +1223,7 @@ fn tier_inventory(store: Option<Arc<ECStore>>) -> BoxFuture<'static, (TierInvent
     })
 }
 
-fn format_rfc3339(at: OffsetDateTime) -> Option<String> {
+pub(super) fn format_rfc3339(at: OffsetDateTime) -> Option<String> {
     at.format(&time::format_description::well_known::Rfc3339).ok()
 }
 
@@ -1313,6 +1359,7 @@ impl Operation for ClearTier {
         let tier_config_mgr_handle = current_tier_config_handle();
         if let Err(update_err) = TierConfigMgr::clear_and_save(&tier_config_mgr_handle, store, force).await {
             let err = match update_err {
+                TierConfigUpdateError::StaleRevision => return Err(s3_error!(PreconditionFailed)),
                 TierConfigUpdateError::Load(err) => {
                     warn!(
                         event = EVENT_ADMIN_TIER_STATE,

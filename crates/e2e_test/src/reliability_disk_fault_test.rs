@@ -301,7 +301,7 @@ mod tests {
         harness.restart_server().await?;
 
         let heal_body = r#"{"recursive":true,"dryRun":false,"remove":false,"recreate":true,"scanMode":2,"updateParity":false,"nolock":false}"#;
-        let heal_url = format!("{}/rustfs/admin/v3/heal/{}?forceStart=true", harness.env.url, bucket);
+        let heal_url = format!("{}/rustfs/admin/v3/heal/{}?forceStart=true", harness.env.management_url()?, bucket);
         signed_admin_post(&heal_url, Some(heal_body), &harness.env.access_key, &harness.env.secret_key).await?;
 
         let client = harness.env.create_s3_client();

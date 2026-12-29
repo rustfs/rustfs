@@ -145,6 +145,11 @@ pub(crate) enum MrfOperation {
         cursor: Option<Uuid>,
         limit: usize,
     },
+    ListRevisions {
+        cursor: Option<Uuid>,
+        limit: usize,
+        parked: bool,
+    },
     Diagnostics {
         id: Uuid,
     },
@@ -163,9 +168,11 @@ impl MrfOperation {
     pub(crate) const fn protocol_version(&self) -> u32 {
         match self {
             Self::Summary {} | Self::List { .. } | Self::Get { .. } | Self::Action { .. } => LEGACY_PROTOCOL_VERSION,
-            Self::ListActive { .. } | Self::Diagnostics { .. } | Self::Receipt { .. } | Self::GuardedAction { .. } => {
-                MANAGEMENT_PROTOCOL_VERSION
-            }
+            Self::ListActive { .. }
+            | Self::ListRevisions { .. }
+            | Self::Diagnostics { .. }
+            | Self::Receipt { .. }
+            | Self::GuardedAction { .. } => MANAGEMENT_PROTOCOL_VERSION,
         }
     }
 }
@@ -179,6 +186,9 @@ pub(crate) enum MrfReply {
     List {
         snapshot: MrfLegacyResponsibilitySnapshot,
         observed_at_ms: u64,
+    },
+    Revisions {
+        page: management::MrfRevisionPage,
     },
     Get {
         observation: Box<MrfResponsibilityObservation>,
@@ -243,6 +253,9 @@ pub(crate) fn execute(operation: MrfOperation) -> BoxFuture<'static, MrfReply> {
                         observed_at_ms: now_ms(),
                     })
             }
+            MrfOperation::ListRevisions { cursor, limit, parked } => management::list_revisions(cursor, limit, parked)
+                .await
+                .map(|page| MrfReply::Revisions { page }),
             MrfOperation::Diagnostics { id } => management::diagnostics(id).await.map(|diagnostics| MrfReply::Diagnostics {
                 diagnostics: Box::new(diagnostics),
             }),
@@ -394,8 +407,8 @@ async fn execute_guarded_action(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_ACCEPTED_RISK_ACTOR_BYTES, MrfLegacyResponsibilityAction, MrfLegacyResponsibilityActionRequest, execute_action,
-        validate_guarded_action,
+        LEGACY_PROTOCOL_VERSION, MANAGEMENT_PROTOCOL_VERSION, MAX_ACCEPTED_RISK_ACTOR_BYTES, MrfLegacyResponsibilityAction,
+        MrfLegacyResponsibilityActionRequest, MrfOperation, execute_action, validate_guarded_action,
     };
     use rustfs_heal::heal::mrf_queue::MrfLifecycleControlError;
     use uuid::Uuid;
@@ -426,6 +439,22 @@ mod tests {
             reference: Some("INC-3194".into()),
             request_id: Some(Uuid::from_u128(3)),
         }
+    }
+
+    #[test]
+    fn revision_pages_use_management_protocol_and_strict_commands() {
+        let op = MrfOperation::ListRevisions {
+            cursor: None,
+            limit: 12,
+            parked: true,
+        };
+        assert_eq!(op.protocol_version(), MANAGEMENT_PROTOCOL_VERSION);
+        assert_ne!(op.protocol_version(), LEGACY_PROTOCOL_VERSION);
+        let mut value = serde_json::to_value(&op).expect("signed operation");
+        assert_eq!(value["operation"], "listRevisions");
+        assert!(serde_json::from_value::<MrfOperation>(value.clone()).is_ok());
+        value["unknown"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<MrfOperation>(value).is_err());
     }
 
     #[test]

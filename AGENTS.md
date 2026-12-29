@@ -28,24 +28,19 @@ Nested instructions add to ancestor rules; they do not discard non-conflicting r
 
 ## Delivery Contract
 
-- Establish the requested outcome, affected boundaries, and observable acceptance criteria before editing. For substantial work, keep a short plan with verification points; a small local edit does not need a formal plan or new document.
-- Preserve correctness, security, durability, compatibility, and user-owned work. Within those boundaries, choose the reasoning process, algorithm, and tools; only real dependencies and explicit approval/acceptance gates constrain execution order.
-- Choose the simplest design that satisfies the actual contract. Explore alternatives or restructure in-scope code when evidence justifies it; minimum diff size is not a reason to keep a defective design. Avoid speculative features and unrelated cleanup.
-- Complete the authorized work, verify the final result, and report material limits honestly. Distinguish implemented, locally verified, CI-passed, published, and merged states; never substitute one for another.
+- Identify the affected contracts and observable acceptance criteria before editing. For substantial changes, plan how to verify each affected boundary.
+- Preserve correctness, security, durability, compatibility, and user-owned work. Choose the simplest design that meets those requirements, even when the fix must span multiple modules.
+- Complete the authorized work and report verification gaps. Distinguish implementation, local verification, CI, publication, and merge status.
 
 ## Operating Model
 
 - Inquiry, diagnosis, review, and planning tasks are read-only unless the user explicitly requests changes.
 - Ordinary diff/commit reviews use the finding standard below directly; no generic review skill is required. PR and high-risk reviews retain their workflows.
-- For implementation, read the relevant code, callers, tests, and local guidance. Verify assumptions against the current checkout; comments, prior notes, and external examples can be stale.
-- State assumptions only when they affect behavior or verification. Ask only when a wrong assumption would materially change the result.
-- Do not load every skill or inspect unrelated modules preemptively. Select a skill only when its description directly matches the request or changed surface.
-- Use only repository-maintained skills under `.agents/skills/` in this checkout. Do not load, invoke, install, or fall back to skills from user directories, global installations, plugins, downloads, or other repositories, including through a local skill's references.
+- Check the current implementation, callers, tests, and scoped guidance. State assumptions that affect behavior or verification.
+- Use only directly relevant skills maintained under `.agents/skills/` in this checkout. Do not load, invoke, or install external skills, including through a local skill's references.
 - If no repository skill matches, use the repository instructions and ordinary tools. If an explicitly required repository skill is missing, report the missing file; do not substitute an external skill or silently claim the workflow completed.
-- Avoid repeated reads and equivalent verification commands once enough evidence exists.
-- Search for relevant symbols/headings before reading long files; return only matching ranges. If output is truncated, narrow the query instead of repeating a full read. Keep reusable raw logs in task artifacts and report the evidence.
-- Reuse authorization already given in the conversation. Resolve routine choices within that scope and continue independent work while a material question is pending. Before requesting missing approval, prepare the concrete result that is already authorized; retain explicit merge and release gates.
-- Keep individual tool outputs concise. Save large outputs to task-owned logs and retrieve only the relevant ranges.
+- Read targeted ranges of long files and logs. Keep large outputs in task-owned artifacts and reuse valid evidence.
+- Merges, releases, deleting user data, and external messages require explicit authorization. Reuse existing authorization, preserve acceptance gates, and continue independent work while a decision is pending.
 - Parallelize independent searches and checks when they do not contend for shared state or resources. Delegate bounded independent work when authorized; assign file ownership for edits and integrate the results. Keep dependent mutations sequential.
 - Keep each Markdown prose paragraph and each prose list item on one source line; use editor soft wrapping. Preserve intentional structure, code-block line breaks, indentation, and language tags.
 
@@ -93,17 +88,17 @@ Select checks from the final task-owned diff. Scoped `AGENTS.md` files may add a
 
 ### Issue Fixes and External Regression Coverage
 
-When fixing a bug, check existing coverage in this repository and in the relevant test suites in `rustfs/auto-testing`, `rustfs/dst`, and `rustfs/jepsen`. Reuse existing regression coverage or extend an existing case where practical. Add a case to the appropriate suite only when it fills a distinct coverage gap. Whenever practical, run the applicable tests on your local machine or a test cluster you control before committing the fix or opening its PR.
+Reproduce the failure on the affected version and identify the cause before changing production code. Rerun the same scenario and assertions after the fix. If blocked, identify the missing evidence.
 
-After fixing a bug tracked by an issue and running the applicable local checks, ask the developer once per fixed issue whether to cover it in [rustfs/auto-testing](https://github.com/rustfs/auto-testing). Ask before opening or updating the fix PR, or before reporting completion if there is no PR. Reuse a choice already made for that fix. Investigation alone and documentation-only changes do not trigger this prompt.
+Check this repository and relevant cases in [rustfs/auto-testing](https://github.com/rustfs/auto-testing), `rustfs/dst`, and `rustfs/jepsen`. Reuse existing coverage and add cases only for distinct gaps. When practical, run applicable tests locally or on a controlled cluster before committing or opening a PR.
 
-When presenting the three choices, describe the failing scenario and the assertion that would catch it.
+For each issue-backed bug fix, honor any existing auto-testing decision. Otherwise decide from the evidence without a routine confirmation.
 
-- **Add or extend a case.** Prefer extending an existing scenario when it can exercise the regression. Record the resulting case ID or auto-testing PR link.
-- **Already covered.** Cite the existing auto-testing case ID or path and the assertion that would catch this bug.
-- **Skip.** Record the developer's one-line reason and continue with the fix.
+- **Covered.** Cite the case ID or path and the assertion that catches the regression.
+- **Clear gap.** Extend a suitable case or add one if needed. Record its ID or PR link. Publishing still requires authorization.
+- **Not applicable.** Record `Skipped` and a brief reason when auto-testing adds no distinct coverage.
 
-Record the choice in the PR's Verification section or in the completion report for work without a PR. All three choices retain the applicable RustFS verification requirements below.
+Ask only when the expected behavior or coverage choice is genuinely unclear. Include the failing scenario, proposed assertion, and recommendation. Record the outcome or blocker in the PR's Verification section or completion report. RustFS checks still apply. Investigation and documentation-only work are exempt from this coverage decision.
 
 ### Documentation and Instructions
 
@@ -146,6 +141,8 @@ Never weaken a gate to get green: do not add baselines/allowances, suppress lint
 Adversarial validation applies to final implementation diffs, explicitly requested adversarial/design reviews, and agent-instruction changes that alter execution. Ordinary questions, diagnoses, status reports, non-adversarial code reviews, and low-risk planning do not trigger it.
 
 For applicable work and substantial PR reviews, follow the [risk tiers and review shape](.agents/references/adversarial-validation.md) and check changed trust boundaries and relevant correctness, security, concurrency, durability, compatibility, performance, and negative regression coverage.
+
+For high-risk changes, delegate one read-only review to an independent agent. The risk policy above defines the scope and exceptions for this standing authorization.
 
 A review has no finding quota; `No findings` is a complete outcome. A request to find problems is not evidence that a defect exists. Before reporting a candidate, check callers, invariants, and existing tests for evidence that disproves it. Findings need `file:line` and a concrete failure or violation of an explicit requirement. Missing required tests/checks are verification gaps, not proof of a runtime bug; name the unprotected behavior or unmet gate. Keep optional style or refactoring preferences out of defect findings unless that review was requested.
 
@@ -192,4 +189,4 @@ git ls-files '*AGENTS.md'
 
 The nearest file may refine domain rules within the [Core Storage Constitution](#core-storage-constitution). Keep generic workflow and validation policy in this root file and its task-specific references.
 
-Maintain one authoritative home for each rule. Update stale rules alongside the code/configuration they describe; link to executable sources instead of copying inventories, counts, or command matrices. Add a rule only for a concrete recurring failure or important invariant, and remove it when its rationale no longer applies.
+Keep each rule at the narrowest applicable scope and link to executable sources. Update stale guidance alongside the code it describes. Add rules only for recurring failures or important invariants. Evaluate rule removal only when explicitly asked to maintain instructions. Preserve authorization, safety, and storage guarantees.

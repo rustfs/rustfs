@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::route_table::{RouteTable, canonicalize_admin_path, is_admin_v4_fallback_path, route_key_canonical};
+use super::route_table::{
+    RouteTable, canonicalize_admin_path, is_admin_v4_fallback_path, is_admin_v5_path, route_key, route_key_canonical,
+};
 use super::storage_api::config::read_admin_config_without_migrate;
 use crate::admin::console::is_console_path;
 #[cfg(test)]
 use crate::admin::console::make_console_server;
-use crate::admin::handlers::oidc::is_oidc_path;
+use crate::admin::handlers::oidc::{is_oidc_path, is_v5_oidc_path};
 use crate::admin::handlers::s3_extension;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation as OwnedOperation};
 use crate::admin::runtime_sources::{ServerContextSlot, current_object_store_handle, current_region, current_server_config};
@@ -132,12 +134,15 @@ fn has_lambda_arn_query_key(uri: &Uri) -> bool {
 /// Avoids query parsing and allocation whenever the query string contains neither
 /// a literal `"lambdaArn"` substring nor a `'%'` percent-escape.
 pub(crate) fn is_object_lambda_request(method: &Method, uri: &Uri) -> bool {
-    method == Method::GET && has_lambda_arn_query_key(uri) && has_bucket_and_object_path(uri.path())
+    method == Method::GET
+        && has_lambda_arn_query_key(uri)
+        && !is_admin_v5_path(uri.path())
+        && has_bucket_and_object_path(uri.path())
 }
 
 /// The bucket and key an object lambda request names: `GET /{bucket}/{key}?lambdaArn=…`.
 fn parse_object_lambda_request(method: &Method, uri: &Uri) -> Option<(String, String)> {
-    if method != Method::GET || !has_lambda_arn_query_key(uri) {
+    if method != Method::GET || !has_lambda_arn_query_key(uri) || is_admin_v5_path(uri.path()) {
         return None;
     }
     extract_bucket_object_path(uri.path())
@@ -907,7 +912,9 @@ pub(crate) fn serve_object_lambda<'a>(
 
 pub struct S3Router<T> {
     table: RouteTable<T>,
+    disabled_v5_methods: Option<Arc<[String]>>,
     console_enabled: bool,
+    management_listener: bool,
     #[cfg(test)]
     console_router: Option<axum::routing::RouterIntoService<Body>>,
     /// This server's request-path context slot (backlog#1052 S2). Injected
@@ -992,15 +999,182 @@ fn is_object_zip_download_token_path(method: &Method, uri: &Uri) -> bool {
         return false;
     }
 
+    if let Some(id) = uri
+        .path()
+        .strip_prefix("/rustfs/admin/media/v5/objectZipDownloads/")
+        .and_then(|s| s.strip_suffix(".zip"))
+    {
+        return uuid::Uuid::parse_str(id).is_ok_and(|value| value.to_string() == id)
+            && uri
+                .query()
+                .and_then(|query| query.strip_prefix("token="))
+                .is_some_and(|token| !token.is_empty() && !token.contains('&'));
+    }
     let path = canonicalize_admin_path(uri.path());
     path.starts_with(&format!("{ADMIN_PREFIX}{ADMIN_OBJECT_ZIP_DOWNLOADS_PATH}/"))
         && path.ends_with(".zip")
         && query_value_exact(uri, "token").is_some_and(|token| !token.is_empty())
 }
 
+const ADMIN_V5_METHODS: [(&str, Method); 5] = [
+    ("get", Method::GET),
+    ("patch", Method::PATCH),
+    ("post", Method::POST),
+    ("delete", Method::DELETE),
+    ("put", Method::PUT),
+];
+
+pub(crate) fn v5_operation_base(operation: &serde_json::Value) -> std::io::Result<&'static str> {
+    let Some(servers) = operation.get("servers") else {
+        return Ok("/rustfs/admin/v5");
+    };
+    match servers.as_array().map(Vec::as_slice) {
+        Some([server]) if server["url"] == "/rustfs/admin/media/v5" => Ok("/rustfs/admin/media/v5"),
+        Some([server]) if server["url"] == "/rustfs/admin/media/v5/artifacts" => Ok("/rustfs/admin/media/v5/artifacts"),
+        _ => Err(std::io::Error::other("invalid Admin v5 operation base")),
+    }
+}
+
 impl<T> S3Router<T> {
     pub(crate) fn console_enabled(&self) -> bool {
         self.console_enabled
+    }
+
+    pub(crate) fn set_management_listener(&mut self, management_listener: bool) {
+        self.management_listener = management_listener;
+    }
+
+    pub(crate) fn admin_v5_disabled_methods(&self) -> &[String] {
+        self.disabled_v5_methods.as_deref().unwrap_or_default()
+    }
+
+    /// Disable both negotiation and direct dispatch, including a client that
+    /// cached an older capability response. Only called during stack assembly.
+    pub(crate) fn disable_v5_methods(&mut self, methods: &[String]) -> std::io::Result<()> {
+        let mut disabled = methods.to_vec();
+        if methods.iter().any(|method| method == "ListAuditTargets") {
+            disabled.push("UpdateAuditTarget".into());
+            disabled.push("DeleteAuditTarget".into());
+        }
+        if methods.iter().any(|method| method == "ListNotificationTargets") {
+            disabled.push("UpdateNotificationTarget".into());
+            disabled.push("DeleteNotificationTarget".into());
+        }
+        if methods.iter().any(|method| method == "GetPluginInstance") {
+            disabled.push("UpdatePluginInstance".into());
+            disabled.push("DeletePluginInstance".into());
+        }
+        if methods.iter().any(|method| method == "GetOperation") {
+            disabled.push("SaveBucketReplicationRule".into());
+            disabled.push("ResumeBucketProvisioning".into());
+            disabled.push("CreateIamExport".into());
+            disabled.push("BatchModifyGroupMembers".into());
+            disabled.push("CreateObjectTransfer".into());
+            disabled.push("StartBucketBackfill".into());
+        }
+        if methods
+            .iter()
+            .any(|method| matches!(method.as_str(), "GetOperation" | "CancelOperation" | "ListOperationResults"))
+        {
+            disabled.push("CreateObjectDeletion".into());
+        }
+        for method in super::handlers::config_admin::writes_v5::configuration::WRITES {
+            if super::handlers::config_admin::writes_v5::configuration::dependency_disabled(method, methods) {
+                disabled.push(method.into());
+            }
+        }
+        if super::handlers::inspect_archive::v5::dependency_disabled(methods) {
+            disabled.push("CreateInspectionArchive".into());
+        }
+        if super::handlers::tls_certificate::publish_v5::dependency_disabled(methods) {
+            disabled.push("PublishTlsCertificate".into());
+        }
+        for method in super::handlers::kms_backup::v5::METHODS {
+            if super::handlers::kms_backup::v5::dependency_disabled(method, methods) {
+                disabled.push(method.into());
+            }
+        }
+        // These conditional writes require their corresponding revision read.
+        // Match discovery even for a caller holding a previously read etag.
+        for (read, update) in [
+            ("GetKmsKey", "UpdateKmsKey"),
+            ("GetKmsKey", "AddKmsKeyTags"),
+            ("GetKmsKey", "RemoveKmsKeyTags"),
+            ("GetKmsKey", "EnableKmsKey"),
+            ("GetKmsKey", "DisableKmsKey"),
+            ("GetKmsKey", "ScheduleKmsKeyDeletion"),
+            ("GetKmsKey", "CancelKmsKeyDeletion"),
+            ("GetKmsKey", "RotateKmsKey"),
+            ("GetKmsKey", "DestroyKmsKey"),
+            ("GetOperation", "RotateKmsKey"),
+            ("GetConfigurationDirectives", "UpdateConfigurationDirectives"),
+            ("GetIntegrityJob", "CreateIntegrityJobFromManifest"),
+            ("GetSiteAdminEndpoint", "RegisterSiteAdminEndpoint"),
+            ("GetKmsConfig", "ConfigureKms"),
+            ("GetKmsConfig", "ReconfigureKms"),
+            ("GetKms", "StopKms"),
+            ("GetKms", "ReloadKms"),
+            ("GetOperation", "ReloadKms"),
+            ("GetOperation", "RekeyKms"),
+            ("CancelOperation", "RekeyKms"),
+            ("GetKmsRekeyStatus", "RekeyKms"),
+            ("GetConfigSection", "UpdateConfigSection"),
+            ("GetConfigSection", "ResetConfigSection"),
+            ("GetConfigSchema", "UpdateConfigSection"),
+            ("GetConfigSchema", "ResetConfigSection"),
+            ("GetStorageUnits", "UpdateStorageUnits"),
+            ("GetModuleSwitches", "UpdateModuleSwitches"),
+        ] {
+            if methods.iter().any(|method| method == read) {
+                disabled.push(update.into());
+            }
+        }
+        if disabled.iter().any(|method| method == "ResumeBucketProvisioning") {
+            disabled.push("ProvisionBucket".into());
+        }
+        if !cfg!(feature = "bucket-engines") {
+            disabled.push("GetKvOverview".into());
+            disabled.push("VerifyKvEntryRead".into());
+        }
+        if !crate::app::vector_usecase::s3vectors_enabled_from_env() {
+            disabled.push("CheckVectorKeys".into());
+            disabled.push("QueryVectorsByKey".into());
+        }
+        if disabled.is_empty() {
+            return Ok(());
+        }
+        disabled.sort_unstable();
+        disabled.dedup();
+        let spec: serde_json::Value = serde_json::from_str(include_str!("openapi.v5.json"))?;
+        let paths = spec["paths"]
+            .as_object()
+            .ok_or_else(|| std::io::Error::other("invalid Admin v5 contract"))?;
+        for method in &disabled {
+            // Discovery is the path back to the old protocol for a disabled method.
+            if method == "GetApiCapabilities" {
+                return Err(std::io::Error::other("Admin v5 discovery must remain available"));
+            }
+            let (path, verb, operation) = paths
+                .iter()
+                .find_map(|(path, item)| {
+                    ADMIN_V5_METHODS
+                        .into_iter()
+                        .find(|(key, _)| item[*key]["operationId"] == method.as_str())
+                        .map(|(key, verb)| (path, verb, &item[key]))
+                })
+                .ok_or_else(|| std::io::Error::other(format!("unknown Admin v5 method {method}")))?;
+            // Matchit requires the registered parameter names when removing a route.
+            let path = path
+                .replace("{vectorBucket}", "{vector_bucket}")
+                .replace("{serviceAccount}", "{service_account}")
+                .replace("{temporaryAccount}", "{temporary_account}");
+            let base = v5_operation_base(operation)?;
+            if !self.table.remove(&verb, &format!("{base}{path}")) {
+                return Err(std::io::Error::other(format!("unregistered Admin v5 method {method}")));
+            }
+        }
+        self.disabled_v5_methods = Some(disabled.into());
+        Ok(())
     }
 
     pub fn new(console_enabled: bool) -> Self {
@@ -1013,7 +1187,9 @@ impl<T> S3Router<T> {
 
         Self {
             table: RouteTable::new(),
+            disabled_v5_methods: None,
             console_enabled,
+            management_listener: console_enabled,
             #[cfg(test)]
             console_router,
             server_ctx: None,
@@ -1174,6 +1350,15 @@ impl<T> S3Router<T> {
                 Err(access_denied("Signature is required"))
             }
         };
+        if is_admin_v5_path(path) {
+            if (method == Method::GET && is_v5_oidc_path(path)) || is_object_zip_download_token_path(method, uri) {
+                return Ok(());
+            }
+            if crate::auth::get_request_auth_type_with_query(headers, uri.query()) != crate::auth::AuthType::Signed {
+                return Err(access_denied("A SigV4 header signature is required"));
+            }
+            return signature_required();
+        }
         if s3_extension::route_key(method, uri).is_some() || parse_object_lambda_request(method, uri).is_some() {
             reject_unbound_custom_route_auth(method, uri, headers, signed)?;
             return signature_required();
@@ -1190,7 +1375,7 @@ impl<T> S3Router<T> {
         }
 
         // Allow unauthenticated access to OIDC endpoints (user not yet authenticated)
-        if is_oidc_path(path) {
+        if is_oidc_path(method, path) {
             return Ok(());
         }
 
@@ -1246,11 +1431,62 @@ pub(crate) fn dispatch<T: OwnedOperation>(
     envelope: crate::app::RequestEnvelope,
     body: rustfs_s3_types::Body,
 ) -> BoxFuture<'_, rustfs_s3_types::S3Result<AdminResponse>> {
+    dispatch_with_v5_errors(router, envelope, body, false)
+}
+
+/// A streaming v5 handler must return a typed refusal to the gateway when it can
+/// reject the caller before consuming the request body.
+pub(crate) fn dispatch_streamed_v5<T: OwnedOperation>(
+    router: &S3Router<T>,
+    envelope: crate::app::RequestEnvelope,
+    body: rustfs_s3_types::Body,
+) -> BoxFuture<'_, rustfs_s3_types::S3Result<AdminResponse>> {
+    dispatch_with_v5_errors(router, envelope, body, true)
+}
+
+fn dispatch_with_v5_errors<T: OwnedOperation>(
+    router: &S3Router<T>,
+    envelope: crate::app::RequestEnvelope,
+    body: rustfs_s3_types::Body,
+    preserve_v5_refusal: bool,
+) -> BoxFuture<'_, rustfs_s3_types::S3Result<AdminResponse>> {
     Box::pin(async move {
+        if is_admin_v5_path(envelope.uri().path()) {
+            let path = envelope.uri().path();
+            let key = route_key(envelope.method(), path);
+            let result = if let Ok(mat) = router.table.at(&key) {
+                let mut request = AdminRequest::new(envelope, body).with_management_listener(router.management_listener);
+                request.disabled_v5_methods.clone_from(&router.disabled_v5_methods);
+                // Keep the state cookie on its dedicated response channel and
+                // preserve redirects instead of applying JSON response framing.
+                if is_v5_oidc_path(request.uri().path()) {
+                    return mat.value.call(request, mat.params).await;
+                }
+                let result = mat.value.call(request, mat.params).await;
+                if preserve_v5_refusal {
+                    return result.map(|response| super::handlers::admin_v5::response(Ok(response)));
+                }
+                result.or_else(super::handlers::admin_v5::handler_error)
+            } else {
+                let allowed: Vec<_> = ADMIN_V5_METHODS
+                    .iter()
+                    .filter_map(|(_, method)| router.table.at(&route_key(method, path)).is_ok().then_some(method.as_str()))
+                    .collect();
+                if allowed.is_empty() {
+                    if preserve_v5_refusal {
+                        return Err(s3_error!(NoSuchKey));
+                    }
+                    Err(StatusCode::NOT_FOUND)
+                } else {
+                    super::handlers::admin_v5::method_not_allowed(&allowed.join(", "))
+                }
+            };
+            return Ok(super::handlers::admin_v5::response(result));
+        }
         let key = s3_extension::route_key(envelope.method(), envelope.uri())
             .unwrap_or_else(|| route_key_canonical(envelope.method(), envelope.uri().path()));
         if let Ok(mat) = router.table.at(&key) {
-            let request = AdminRequest::new(envelope, body).with_console_enabled(router.console_enabled());
+            let request = AdminRequest::new(envelope, body).with_management_listener(router.management_listener);
             return mat.value.call(request, mat.params).await;
         }
         if is_admin_v4_fallback_path(envelope.uri().path()) {
@@ -1505,7 +1741,7 @@ mod tests {
     #[async_trait::async_trait]
     impl OwnedOperation for ConsoleFlagOperation {
         async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> rustfs_s3_types::S3Result<AdminResponse> {
-            let body = if req.console_enabled() { "console" } else { "s3" };
+            let body = if req.management_listener() { "management" } else { "s3" };
             Ok(AdminResponse::new(StatusCode::OK, OwnedBody::from(body.to_owned())))
         }
     }
@@ -1596,9 +1832,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_scopes_console_enabled_to_console_listener_router() {
-        for (console_enabled, expected) in [(false, "s3"), (true, "console")] {
+    async fn dispatch_preserves_management_prefix_selection_with_static_assets_disabled() {
+        for (console_enabled, management, expected) in
+            [(false, false, "s3"), (true, true, "management"), (false, true, "management")]
+        {
             let mut router: S3Router<AdminOperation> = S3Router::new(console_enabled);
+            router.set_management_listener(management);
             router
                 .insert(Method::GET, "/__owned_admin/console-flag", AdminOperation(&CONSOLE_FLAG_OPERATION))
                 .expect("console flag test route should register");
@@ -3078,6 +3317,24 @@ mod tests {
             .check_access(&mut req)
             .await
             .expect("token download navigation should reach the handler");
+        let id = uuid::Uuid::new_v4();
+        let base = format!("/rustfs/admin/media/v5/objectZipDownloads/{id}.zip");
+        req.uri = format!("{base}?token=abc").parse().unwrap();
+        router.check_access(&mut req).await.unwrap();
+        for path in [
+            base.clone(),
+            format!("{base}?token="),
+            format!("{base}?token=abc&token=other"),
+            format!("{base}?other=x&token=abc"),
+            format!("{base}/other?token=abc"),
+            "/rustfs/admin/media/v5/objectZipDownloads/invalid.zip?token=abc".to_owned(),
+        ] {
+            req.uri = path.parse().unwrap();
+            assert!(router.check_access(&mut req).await.is_err(), "{path}");
+        }
+        req.uri = format!("{base}?token=abc").parse().unwrap();
+        req.method = Method::POST;
+        assert!(router.check_access(&mut req).await.is_err());
     }
 
     #[tokio::test]

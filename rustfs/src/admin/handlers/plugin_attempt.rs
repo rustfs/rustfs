@@ -1,7 +1,11 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 //! Restricted vending for explicitly configured brokers, never AssumeRole chaining.
-use super::plugin_delegation::{owner, response, storage_error};
+use super::{
+    admin_v5::read_json_body,
+    plugin_delegation::{owner, response, storage_error},
+    plugin_delegations_v5::{VersionedObject, delegation_id, named_fields, timestamp},
+};
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::{
     admin::{
@@ -17,7 +21,7 @@ use http::{Method, StatusCode};
 use matchit::Params;
 use rustfs_iam::{
     delegation::Delegation,
-    sys::{PLUGIN_ATTEMPT_CREDENTIAL_CLAIM, SESSION_POLICY_NAME},
+    sys::{PLUGIN_ATTEMPT_CREDENTIAL_CLAIM, PLUGIN_ATTEMPT_DELEGATION_CLAIM, SESSION_POLICY_NAME},
 };
 use rustfs_policy::{
     auth::get_new_credentials_with_metadata,
@@ -87,7 +91,7 @@ pub fn register_plugin_attempt_route(router: &mut S3Router<AdminOperation>) -> s
     router.insert(
         Method::POST,
         &format!("{ADMIN_PREFIX}/v3/plugin-delegations/{{id}}/issue-attempt"),
-        AdminOperation(&Issue),
+        AdminOperation(&Issue::Compatible),
     )?;
     Ok(())
 }
@@ -181,7 +185,59 @@ fn require_builtin_authorization() -> BoxFuture<'static, S3Result<()>> {
     })
 }
 
-struct Issue;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AttemptV5 {
+    tenant: String,
+    run_id: uuid::Uuid,
+    attempt_id: uuid::Uuid,
+    revision: String,
+    deployment: String,
+    #[serde(deserialize_with = "named_fields")]
+    input: VersionedObject,
+    output_bucket: String,
+    output_prefix: String,
+    ttl: String,
+}
+
+impl AttemptV5 {
+    fn into_attempt(self) -> S3Result<Attempt> {
+        let ttl_seconds = self
+            .ttl
+            .strip_suffix('s')
+            .filter(|seconds| !seconds.starts_with('0') && seconds.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .filter(|seconds| (1..=900).contains(seconds))
+            .ok_or_else(|| s3::error(S3ErrorCode::InvalidArgument, "invalid attempt duration"))?;
+        Ok(Attempt {
+            tenant: self.tenant,
+            run_id: self.run_id,
+            attempt_id: self.attempt_id,
+            revision: self.revision,
+            deployment: self.deployment,
+            input_bucket: self.input.bucket,
+            input_key: self.input.object,
+            input_version: self.input.version_id,
+            output_bucket: self.output_bucket,
+            output_prefix: self.output_prefix,
+            ttl_seconds,
+        })
+    }
+}
+
+pub(super) enum Issue {
+    Compatible,
+    V5,
+}
+
+impl Issue {
+    fn failed(&self, code: &'static str, issued: bool, unknown: bool) -> S3Result<AdminResponse> {
+        match self {
+            Self::Compatible => issuance_error(code, issued, unknown),
+            Self::V5 => Err(s3::error(S3ErrorCode::ServiceUnavailable, code)),
+        }
+    }
+}
 #[async_trait::async_trait]
 impl Operation for Issue {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
@@ -191,18 +247,33 @@ impl Operation for Issue {
             configured_deployment(&broker).ok_or_else(|| s3::error(S3ErrorCode::AccessDenied, "broker deployment rejected"))?;
         let context = runtime_sources::app_context_from_envelope(req.envelope())
             .ok_or_else(|| s3::error(S3ErrorCode::InternalError, "application context unavailable"))?;
-        let bytes = tokio::time::timeout(Duration::from_secs(10), req.take_body().store_all_limited(16384))
-            .await
-            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "attempt body unavailable"))?
-            .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "attempt body unavailable"))?;
-        let attempt: Attempt =
-            serde_json::from_slice(&bytes).map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "invalid attempt request"))?;
+        let unavailable = || s3::error(S3ErrorCode::InvalidRequest, "attempt body unavailable");
+        let (attempt, id) = match self {
+            Self::Compatible => {
+                let bytes = tokio::time::timeout(Duration::from_secs(10), req.take_body().store_all_limited(16384))
+                    .await
+                    .map_err(|_| unavailable())?
+                    .map_err(|_| unavailable())?;
+                let attempt: Attempt = serde_json::from_slice(&bytes)
+                    .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "invalid attempt request"))?;
+                let id = params
+                    .get("id")
+                    .ok_or_else(|| s3::error(S3ErrorCode::InvalidRequest, "delegation id required"))?;
+                (attempt, id)
+            }
+            Self::V5 => {
+                if req.method() != Method::POST {
+                    return Err(s3::error(S3ErrorCode::MethodNotAllowed, "attempt requires POST"));
+                }
+                let input = tokio::time::timeout(Duration::from_secs(10), read_json_body::<AttemptV5>(&mut req))
+                    .await
+                    .map_err(|_| unavailable())??;
+                (input.into_attempt()?, delegation_id(req.uri().path(), ":issueAttempt")?)
+            }
+        };
         if attempt.deployment != deployment {
             return Err(s3::error(S3ErrorCode::AccessDenied, "broker deployment rejected"));
         }
-        let id = params
-            .get("id")
-            .ok_or_else(|| s3::error(S3ErrorCode::InvalidRequest, "delegation id required"))?;
         let record = iam
             .read_active_plugin_delegation_for_broker(id, now()?)
             .await
@@ -250,6 +321,7 @@ impl Operation for Issue {
         .map_err(|_| s3::error(S3ErrorCode::InvalidRequest, "invalid expiration"))?;
         let mut claims = principal.claims.clone().unwrap_or_default();
         claims.insert(PLUGIN_ATTEMPT_CREDENTIAL_CLAIM.into(), serde_json::Value::Bool(true));
+        claims.insert(PLUGIN_ATTEMPT_DELEGATION_CLAIM.into(), serde_json::Value::String(record.id.clone()));
         claims.insert("exp".into(), serde_json::json!(expires_at.unix_timestamp()));
         claims.insert("parent".into(), serde_json::json!(principal.access_key));
         let bytes =
@@ -277,7 +349,7 @@ impl Operation for Issue {
             .map_err(|_| s3::error(S3ErrorCode::InternalError, "attempt credential unavailable"))?;
         credential.parent_user = principal.access_key.clone();
         if iam.set_temp_user(&credential.access_key, &credential, None).await.is_err() {
-            return issuance_error("PLUGIN_ATTEMPT_ISSUANCE_UNKNOWN", false, true);
+            return self.failed("PLUGIN_ATTEMPT_ISSUANCE_UNKNOWN", false, true);
         }
         // No atomic IAM/delegation transaction spans persistence. Recheck and
         // invalidate the generated credential if any authority changed.
@@ -310,9 +382,19 @@ impl Operation for Issue {
         .await;
         if valid.is_err() {
             if iam.delete_temp_account(&credential.access_key, true).await.is_err() {
-                return issuance_error("PLUGIN_ATTEMPT_INVALIDATION_UNKNOWN", true, true);
+                return self.failed("PLUGIN_ATTEMPT_INVALIDATION_UNKNOWN", true, true);
             }
-            return issuance_error("PLUGIN_ATTEMPT_POST_ISSUANCE_REJECTED", true, false);
+            return self.failed("PLUGIN_ATTEMPT_POST_ISSUANCE_REJECTED", true, false);
+        }
+        if matches!(self, Self::V5) {
+            return response(&serde_json::json!({
+                "delegation":format!("pluginDelegations/{}",record.id),
+                "revision":record.revision,
+                "accessKeyId":credential.access_key,
+                "secretAccessKey":credential.secret_key,
+                "sessionToken":credential.session_token,
+                "expireTime":timestamp(expires_at.unix_timestamp())?,
+            }));
         }
         response(&Issued {
             version: 1,
@@ -334,6 +416,47 @@ mod v2_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn attempt_v5(ttl: String) -> serde_json::Value {
+        serde_json::json!({
+            "tenant":"tenant","runId":uuid::Uuid::new_v4(),"attemptId":uuid::Uuid::new_v4(),
+            "revision":"a".repeat(32),"deployment":"runner",
+            "input":{"bucket":"photos","object":"in/photo.png","versionId":"v"},
+            "outputBucket":"artifacts","outputPrefix":"out/","ttl":ttl,
+        })
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn plugin_attempt_v5_accepts_only_whole_seconds_in_range(
+            duration in 0u32..2000, prefix in proptest::sample::select(vec!["", "0", "+", " "]),
+            suffix in proptest::sample::select(vec!["s", "ms", "", ".0s", "s "]),
+        ) {
+            let data = attempt_v5(format!("{prefix}{duration}{suffix}"));
+            let input = serde_json::from_value::<AttemptV5>(data).expect("string duration");
+            let expected = prefix.is_empty() && suffix=="s" && (1..=900).contains(&duration);
+            proptest::prop_assert_eq!(input.into_attempt().ok().map(|attempt|attempt.ttl_seconds),expected.then_some(u64::from(duration)));
+        }
+    }
+
+    #[test]
+    fn plugin_attempt_v5_rejects_ambiguous_inputs() {
+        for (ttl, valid) in [
+            ("0s", false),
+            ("1s", true),
+            ("900s", true),
+            ("901s", false),
+            ("18446744073709551616s", false),
+        ] {
+            let input = serde_json::from_value::<AttemptV5>(attempt_v5(ttl.to_owned())).expect("string duration");
+            assert_eq!(input.into_attempt().is_ok(), valid);
+        }
+        let mut body = attempt_v5("2s".into());
+        let duplicate = body.to_string().replace(r#""photos""#, r#""photos","bucket":"other""#);
+        assert!(serde_json::from_str::<AttemptV5>(&duplicate).is_err());
+        body["input"] = serde_json::json!(["photos", "in/photo.png", "v"]);
+        assert!(serde_json::from_value::<AttemptV5>(body).is_err());
+    }
+
     #[test]
     fn parent_authority_recheck_ignores_policy_order_but_detects_changes() {
         let first: Policy = serde_json::from_value(serde_json::json!({

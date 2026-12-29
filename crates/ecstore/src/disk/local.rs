@@ -1003,36 +1003,165 @@ fn is_missing_listing_metadata(err: &ReadAllError) -> bool {
 }
 
 /// Lists at most `limit` entries of `dir`, encoding subdirectories with a
-/// trailing `/` like `read_dir_entries_with_walk_stall`. `None` when the
-/// directory cannot be listed; the caller then reports the original error.
+/// trailing `/` like `read_dir_entries_with_walk_stall`. `Ok(None)` means the
+/// directory vanished or is no longer a directory; other filesystem errors are
+/// returned so the probe cannot report a transient failure as missing metadata.
 fn read_plain_directory_listing(
     dir: &Path,
     limit: usize,
     cancelled: impl Fn() -> bool,
     progress: impl Fn(),
-) -> Option<(Vec<String>, bool)> {
+) -> std::io::Result<Option<(Vec<String>, bool)>> {
     #[cfg(all(test, not(windows)))]
     os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::ListingReadDir, dir);
-    let mut entries = std::fs::read_dir(dir).ok()?;
+
+    #[cfg(unix)]
+    {
+        read_plain_directory_listing_unix(dir, limit, cancelled, progress)
+    }
+    #[cfg(not(unix))]
+    {
+        read_plain_directory_listing_std(dir, limit, cancelled, progress)
+    }
+}
+
+fn is_ignorable_plain_directory_listing_error(err: &IoError) -> bool {
+    matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+}
+
+/// Opens the directory with `O_NOFOLLOW | O_DIRECTORY` and iterates that
+/// descriptor, so a final component replaced by a symlink after path validation
+/// is never followed.
+#[cfg(unix)]
+fn read_plain_directory_listing_unix(
+    dir: &Path,
+    limit: usize,
+    cancelled: impl Fn() -> bool,
+    progress: impl Fn(),
+) -> std::io::Result<Option<(Vec<String>, bool)>> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, statat};
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = match open(dir, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP) => return Err(DiskError::InvalidPath.into()),
+        Err(err) => {
+            let err = IoError::from(err);
+            // O_DIRECTORY | O_NOFOLLOW reports ENOTDIR when the final component
+            // is a symlink. Inspect only that case so ordinary non-directory
+            // paths stay ignorable while a symlink swap is rejected instead of
+            // falling through to a second path-resolving readdir.
+            if err.kind() == std::io::ErrorKind::NotADirectory {
+                match std::fs::symlink_metadata(dir) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => return Err(DiskError::InvalidPath.into()),
+                    Ok(_) => {}
+                    Err(inspect_err) if !is_ignorable_plain_directory_listing_error(&inspect_err) => return Err(inspect_err),
+                    Err(_) => return Ok(None),
+                }
+            }
+            return if is_ignorable_plain_directory_listing_error(&err) {
+                Ok(None)
+            } else {
+                Err(err)
+            };
+        }
+    };
+    let mut entries = Dir::new(fd)?;
     progress();
     let mut names = Vec::new();
     loop {
         if cancelled() {
-            return None;
+            return Ok(None);
         }
-        // Match the normal walker: a directory step and a file-type lookup
-        // can each block independently. Only completed I/O renews the budget.
+        // Match the normal walker: each directory step and actual type lookup
+        // renews the budget once it completes, never before it completes.
         let Some(entry) = entries.next() else {
             progress();
-            return Some((names, true));
+            return Ok(Some((names, true)));
         };
-        let entry = entry.ok()?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                let err = IoError::from(err);
+                return if is_ignorable_plain_directory_listing_error(&err) {
+                    Ok(None)
+                } else {
+                    Err(err)
+                };
+            }
+        };
+        let name = entry.file_name();
+        // rustix's iterator yields the dot entries that std::fs::ReadDir hides.
+        if name.to_bytes().is_empty() || matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
         progress();
-        let name = entry.file_name().to_string_lossy().to_string();
+        let file_type = match entry.file_type() {
+            FileType::Unknown => match statat(entries.fd().map_err(IoError::from)?, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+                Err(err) => {
+                    let err = IoError::from(err);
+                    return if is_ignorable_plain_directory_listing_error(&err) {
+                        Ok(None)
+                    } else {
+                        Err(err)
+                    };
+                }
+            },
+            file_type => file_type,
+        };
+        progress();
+        let name = name.to_string_lossy().into_owned();
+        if file_type == FileType::RegularFile {
+            names.push(name);
+        } else if file_type == FileType::Directory {
+            names.push(format!("{name}{SLASH_SEPARATOR}"));
+        } else {
+            continue;
+        }
+        if names.len() >= limit {
+            return Ok(Some((names, false)));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn read_plain_directory_listing_std(
+    dir: &Path,
+    limit: usize,
+    cancelled: impl Fn() -> bool,
+    progress: impl Fn(),
+) -> std::io::Result<Option<(Vec<String>, bool)>> {
+    let mut entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if is_ignorable_plain_directory_listing_error(&err) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    progress();
+    let mut names = Vec::new();
+    loop {
+        if cancelled() {
+            return Ok(None);
+        }
+        let Some(entry) = entries.next() else {
+            progress();
+            return Ok(Some((names, true)));
+        };
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if is_ignorable_plain_directory_listing_error(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        progress();
+        let name = entry.file_name().to_string_lossy().into_owned();
         if name.is_empty() || name == "." || name == ".." {
             continue;
         }
-        let file_type = entry.file_type().ok()?;
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(err) if is_ignorable_plain_directory_listing_error(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
         progress();
         if file_type.is_file() {
             names.push(name);
@@ -1042,7 +1171,7 @@ fn read_plain_directory_listing(
             continue;
         }
         if names.len() >= limit {
-            return Some((names, false));
+            return Ok(Some((names, false)));
         }
     }
 }
@@ -1072,8 +1201,9 @@ where
     /// After an object-metadata probe failed on `object_dir` with a missing-metadata
     /// error, lists the plain directory in the probe's own blocking call. When the
     /// listing is complete and at most `prefetch.max_children` entries, the
-    /// metadata of its directory children is read too. `None` when the directory
-    /// cannot be listed; the caller then reports the original probe error.
+    /// metadata of its directory children is read too. `Ok(None)` when the directory
+    /// vanished or is no longer a directory; the caller then reports the original
+    /// probe error. Other filesystem errors are returned to the caller.
     fn list(
         &mut self,
         object_name: &str,
@@ -1081,8 +1211,11 @@ where
         prefetch: PlainDirPrefetch,
         cancelled: impl Fn() -> bool,
         progress: impl Fn(),
-    ) -> Option<PrefetchedPlainDir> {
-        let (entries, complete) = read_plain_directory_listing(object_dir, prefetch.max_entries, &cancelled, &progress)?;
+    ) -> std::io::Result<Option<PrefetchedPlainDir>> {
+        let Some((entries, complete)) = read_plain_directory_listing(object_dir, prefetch.max_entries, &cancelled, &progress)?
+        else {
+            return Ok(None);
+        };
         let mut children = Vec::new();
         if complete && entries.len() <= prefetch.max_children {
             for entry in &entries {
@@ -1093,7 +1226,10 @@ where
                 let Some(child) = entry.strip_suffix(SLASH_SEPARATOR) else {
                     continue;
                 };
-                if child.is_empty() {
+                // Directory markers are object metadata of their own and are
+                // handled by scan_dir's directory-marker branch, not prefetched
+                // as regular child objects.
+                if child.is_empty() || child.ends_with(GLOBAL_DIR_SUFFIX) {
                     continue;
                 }
                 let child_object = path_join_buf(&[object_name, child]);
@@ -1111,11 +1247,11 @@ where
                 }
             }
         }
-        Some(PrefetchedPlainDir {
+        Ok(Some(PrefetchedPlainDir {
             entries,
             complete,
             children,
-        })
+        }))
     }
 }
 
@@ -3895,7 +4031,7 @@ impl DurabilityMode {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Strict => "strict",
             Self::FileSync => "file-sync",
@@ -4187,6 +4323,12 @@ fn is_system_critical_volume(volume: &str) -> bool {
 /// The legacy full-off switch keeps its historical semantics: it is never
 /// pinned and per-bucket overrides do not apply under it.
 pub(crate) fn effective_durability(volume: &str) -> DurabilityMode {
+    resolve_volume_durability(volume, || bucket_durability::lookup(volume))
+}
+
+/// A metadata snapshot supplies its own override without consulting another
+/// bucket incarnation in the process-wide fast path.
+pub(crate) fn resolve_volume_durability(volume: &str, configured: impl FnOnce() -> Option<DurabilityMode>) -> DurabilityMode {
     let global = durability_mode();
     if global == DurabilityMode::LegacyOff {
         return global;
@@ -4194,7 +4336,7 @@ pub(crate) fn effective_durability(volume: &str) -> DurabilityMode {
     if is_system_critical_volume(volume) {
         return DurabilityMode::Strict;
     }
-    bucket_durability::lookup(volume).unwrap_or(global)
+    configured().unwrap_or(global)
 }
 
 /// Read the cached process and effective volume modes without overriding either.
@@ -14460,16 +14602,21 @@ impl LocalDisk {
                 if let Some(check) = &multipart_check_for_old {
                     check.callback()()?;
                 }
-                if let Some((root, data_dir)) = &user_data_dir {
+                // The live metadata may describe a successor. Only a reference to
+                // this retired directory prevents its marker from being released.
+                let retired_root = if let Some((root, data_dir)) = &user_data_dir {
                     check_retired_generation(root, data_path.parent().ok_or(ErrorKind::InvalidInput)?, *data_dir)?;
-                }
+                    Some(root)
+                } else {
+                    None
+                };
                 #[cfg(target_os = "macos")]
                 if data_path.as_os_str().len() + 80 > os::MACOS_PATH_LIMIT {
                     return macos_rollback::remove_old_data_dir_std(
                         &data_path,
                         &publication_root,
                         transaction,
-                        user_data_dir.is_some(),
+                        retired_root.is_some(),
                         keep_rollback_witnesses,
                         sync,
                         recovery_scope.as_ref().map(|scope| scope.budget.as_ref()),
@@ -14480,66 +14627,23 @@ impl LocalDisk {
                     Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
                     Err(err) => return Err(err),
                 };
-                let committed = format!("{DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
-                let recovery_committed = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
-                let reserved = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
-                let corrupt =
-                    || std::io::Error::new(ErrorKind::InvalidData, "delete data directory contains unrecognized entries");
-                let mut parts = Vec::new();
-                let mut markers = Vec::new();
-                let mut has_committed_marker = false;
-                let mut has_legacy_reservation = false;
-                let mut has_user_entries = false;
+                let mut cleanup = delete_recovery::RetiredDataCleanup::new(transaction);
                 for entry in
                     delete_recovery::recovery_entries(entries, recovery_scope.as_ref().map(|scope| scope.budget.as_ref()))
                 {
                     let entry = entry?;
                     let name = entry.file_name();
-                    let name = name.to_str().ok_or_else(corrupt)?;
                     let kind = entry.file_type()?;
-                    let legacy_reservation =
-                        name != reserved && is_delete_transaction_marker(name, RESERVED_DELETE_DATA_DIR_MARKER_PREFIX);
-                    if user_data_dir.is_some()
-                        && !legacy_reservation
-                        && ((kind.is_dir() && name != committed && name != recovery_committed && name != reserved)
-                            || (kind.is_file() && name == STORAGE_FORMAT_FILE))
-                    {
-                        has_user_entries = true;
-                        continue;
-                    }
-                    if !kind.is_file() {
-                        return Err(corrupt());
-                    }
-                    if delete_recovery_part_file(name) || legacy_reservation {
-                        has_legacy_reservation |= legacy_reservation;
-                        // An interrupted legacy delete can reserve a still-live
-                        // data dir. Only this transaction's commit marker below
-                        // authorizes reclaiming it; remove the old reservation
-                        // with the payload before dropping that proof.
-                        parts.push(entry.path());
-                    } else if name == committed || name == recovery_committed || name == reserved {
-                        has_committed_marker |= name == committed || name == recovery_committed;
-                        markers.push(entry.path());
-                    } else if keep_rollback_witnesses
-                        && [
-                            STORAGE_FORMAT_FILE_BACKUP,
-                            DELETE_MARKER_ROLLBACK_FILE,
-                            DELETE_QUORUM_COMMITTED_FILE,
-                        ]
-                        .contains(&name)
-                    {
-                        // Explicit legacy deletion keeps rollback witnesses until
-                        // every snapshot-protected payload has disappeared.
-                    } else {
-                        return Err(corrupt());
-                    }
+                    cleanup.inspect(
+                        name.to_str().ok_or(ErrorKind::InvalidData)?,
+                        kind.is_file(),
+                        kind.is_dir(),
+                        retired_root.is_some(),
+                        keep_rollback_witnesses,
+                        || entry.path(),
+                    )?;
                 }
-                // A current commit can retire its own parts beside child keys.
-                // An older reservation also needs an unshared payload directory.
-                if (has_legacy_reservation && has_user_entries) || (!parts.is_empty() && !has_committed_marker) {
-                    return Err(corrupt());
-                }
-                for files in [parts, markers] {
+                for files in cleanup.finish(&data_path, retired_root)? {
                     for entry in files {
                         #[cfg(any(all(test, not(windows)), feature = "test-util"))]
                         os::prepared_publication_test_hooks::run(os::prepared_publication_test_hooks::Stage::Remove, &entry);
@@ -15331,11 +15435,14 @@ impl LocalDisk {
                         {
                             return ListingMetadataItem::Failed(ReadAllError::Disk(path_err));
                         }
-                        if let Some(prefetch) = prefetch
-                            && let Some(listing) =
-                                probe.list(object_name, &object_dir, prefetch, || tx.is_closed(), report_progress)
-                        {
-                            return ListingMetadataItem::PlainDirectory(listing);
+                        if let Some(prefetch) = prefetch {
+                            match probe.list(object_name, &object_dir, prefetch, || tx.is_closed(), report_progress) {
+                                Ok(Some(listing)) => return ListingMetadataItem::PlainDirectory(listing),
+                                Ok(None) => {}
+                                Err(err) => {
+                                    return ListingMetadataItem::Failed(ReadAllError::Disk(to_file_error(err).into()));
+                                }
+                            }
                         }
                         ListingMetadataItem::Failed(err)
                     }
@@ -16802,6 +16909,11 @@ impl LocalDisk {
             cached_tail: Option<CachedDirTail>,
             /// Child object metadata that came with this frame's prefetched listing.
             prefetched_children: Vec<PrefetchedChild>,
+            /// The last entry in this frame was a plain directory that descends
+            /// immediately. Read-ahead batches started for such entries would be
+            /// dropped by the descent before they are consumed, so later batches
+            /// in this frame read without read-ahead until an object is seen.
+            read_ahead_paused: bool,
         }
 
         // Explicit directory markers and real directories can resolve to the same logical path.
@@ -17141,6 +17253,7 @@ impl LocalDisk {
                     adaptive_batch_cap: WALK_DIR_BATCH_SIZE,
                     cached_tail,
                     prefetched_children,
+                    read_ahead_paused: false,
                 }
             } else if let Some(mut parent) = ancestors.pop() {
                 parent.prefetched_batch = suspended_batch
@@ -17164,6 +17277,7 @@ impl LocalDisk {
                     adaptive_batch_cap,
                     cached_tail,
                     prefetched_children,
+                    read_ahead_paused,
                 } = &mut frame;
 
                 if *entry_idx >= entries.len()
@@ -17402,10 +17516,10 @@ impl LocalDisk {
                                 );
                                 continue;
                             }
-                            if read_ahead_slot.is_none() && may_read_ahead {
+                            if read_ahead_slot.is_none() && may_read_ahead && !*read_ahead_paused {
                                 read_ahead_slot = ListingReadAhead::try_start(&self.listing_read_ahead);
                             }
-                            let batch_size = if read_ahead_slot.is_some() {
+                            let batch_size = if read_ahead_slot.is_some() && !*read_ahead_paused {
                                 batch_limit.min(LISTING_READ_AHEAD_BATCH_SIZE)
                             } else {
                                 batch_limit
@@ -17433,7 +17547,7 @@ impl LocalDisk {
                                     .await?,
                                 );
                             }
-                            if read_ahead_slot.is_some() {
+                            if read_ahead_slot.is_some() && !*read_ahead_paused {
                                 // Read the next entries ahead, never more than this
                                 // page can still count, as the batch itself.
                                 let mut next = read_ahead.back().map_or_else(
@@ -17511,6 +17625,7 @@ impl LocalDisk {
                 match metadata_read {
                     Ok(read) => {
                         *adaptive_batch_cap = WALK_DIR_BATCH_SIZE;
+                        *read_ahead_paused = false;
                         if is_dir_obj {
                             meta.name = meta.name.trim_end_matches(GLOBAL_DIR_SUFFIX_WITH_SLASH).to_owned();
                             meta.name.push_str(SLASH_SEPARATOR);
@@ -17622,6 +17737,7 @@ impl LocalDisk {
                             // emptiness probe followed by a second, complete listing.
                             // Without one (non-recursive walk, or the fused listing
                             // failed) probe as before.
+                            let was_fused_plain_dir = probed_plain_dir.is_some();
                             let probed = match (probed_plain_dir, plain_dir_prefetch) {
                                 (Some(probed), _) => probed,
                                 (None, Some(prefetch)) => {
@@ -17701,6 +17817,17 @@ impl LocalDisk {
                                 );
                                 if let ProbedPlainDir::Complete(listing) = probed {
                                     pending_plain_dirs.push(meta.name, listing);
+                                }
+                                if was_fused_plain_dir && opts.recursive {
+                                    // This plain directory descends on the next step and
+                                    // drops the frame's read-ahead. Release the disk's
+                                    // read-ahead slot and use full-size batches until an
+                                    // object in this frame shows read-ahead can be used.
+                                    // Empty or unlistable plain directories above do not
+                                    // descend, so they keep the frame's read-ahead.
+                                    *read_ahead_paused = true;
+                                    read_ahead.clear();
+                                    read_ahead_slot = None;
                                 }
                             }
 

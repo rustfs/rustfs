@@ -30,7 +30,9 @@ use rustfs_storage_api as storage_contracts;
 
 pub(crate) mod ecstore_integrity {
     pub(crate) use rustfs_ecstore::api::integrity::{
-        IntegrityError, JobRequest, control_job, create_job, get_job, inventory, readiness, resume_job,
+        AuditPlan, IntegrityError, InventoryPage, ItemState, Job, JobControl, JobMode, JobRequest, JobState, MAX_ITEMS,
+        Protection, Readiness, control_if_current, control_job, create_job, get_job, inventory, plan_audit, readiness,
+        resume_job,
     };
 }
 
@@ -314,7 +316,8 @@ pub(crate) mod options_consumer {
         extract_metadata, extract_metadata_from_mime, extract_metadata_from_mime_with_object_name,
         get_complete_multipart_upload_opts_with_replication_authorization, get_content_sha256_with_query, get_opts,
         has_replication_retention_update, namespace_reserved_user_metadata, normalize_content_encoding_for_storage,
-        preserve_unclassified_user_metadata, put_opts_with_replication_authorization, validate_archive_content_encoding,
+        preserve_unclassified_user_metadata, put_opts_with_bucket_metadata, put_opts_with_replication_authorization,
+        validate_archive_content_encoding,
     };
     pub(crate) use rustfs_ecstore::api::rio::validate_compression_scheme;
 
@@ -503,6 +506,7 @@ pub(crate) mod s3_api_consumer {
 }
 
 pub(crate) mod sse_consumer {
+    pub(crate) use super::super::s3_support::resolve_bucket_object_lock_config_state;
     pub(crate) use super::super::sse::{
         EncryptionKeyKind, EncryptionMaterialExt, SseKmsPrincipalExt, bucket_default_write_sse, build_ssec_read_headers,
         encryption_material_to_metadata, extract_ssec_params_from_headers, extract_ssekms_context_from_headers, init_sse_startup,
@@ -621,10 +625,11 @@ pub(crate) mod ecstore_data_usage {
         AdminUsageSnapshot, BucketUsagePendingReason, BucketUsageStatus, ObservedBucketUsage, get_bucket_usage_memory,
         init_compression_total_memory_from_backend, load_admin_data_usage_from_backend_cached,
         load_admin_data_usage_with_memory_overlay, load_admin_usage_snapshot, load_bucket_scan_progress_for_admin,
-        load_bucket_usage_certification_from_backend_cached, load_data_usage_from_backend, lookup_degraded_bucket_usage_baseline,
-        quota_object_size, record_bucket_delete_marker_memory, record_bucket_object_delete_memory,
-        record_bucket_object_version_write_memory, record_bucket_object_write_memory,
-        record_bucket_object_write_unknown_previous_memory, store_compression_total_in_backend, verified_account_bucket_usage,
+        load_bucket_scan_progress_for_admin_checked, load_bucket_usage_certification_from_backend_cached,
+        load_data_usage_from_backend, lookup_degraded_bucket_usage_baseline, quota_object_size,
+        record_bucket_delete_marker_memory, record_bucket_object_delete_memory, record_bucket_object_version_write_memory,
+        record_bucket_object_write_memory, record_bucket_object_write_unknown_previous_memory,
+        store_compression_total_in_backend, verified_account_bucket_usage,
     };
     // Test-only observables for the rustfs/backlog#1306 revert detector.
     #[cfg(test)]
@@ -713,11 +718,12 @@ pub(crate) mod ecstore_metrics {
 pub(crate) mod ecstore_notification {
     pub(crate) use rustfs_ecstore::api::notification::{
         ClusterTierDailyStats, CrossPoolFenceFleetProofToken, NotificationPeerErr, NotificationSys,
-        acquire_cross_pool_fence_fleet_proof, acquire_or_probe_cross_pool_fence_fleet_proof,
-        configured_fleet_topology_fingerprint, cross_pool_fence_fleet_proof_matches, get_global_notification_sys,
-        has_decommission_target_fence_fleet_proof, ilm_recovery_export_local_process_epoch,
-        mrf_lifecycle_reader_local_process_epoch, new_global_notification_sys, replace_remote_version_state_probe_topology,
-        start_remote_version_state_fleet_probe, trigger_fleet_capability_probe_refresh,
+        acquire_cross_pool_fence_fleet_proof, acquire_legacy_transition_state_reconcile_fleet_proof,
+        acquire_or_probe_cross_pool_fence_fleet_proof, configured_fleet_topology_fingerprint,
+        cross_pool_fence_fleet_proof_matches, get_global_notification_sys, has_decommission_target_fence_fleet_proof,
+        ilm_recovery_export_local_process_epoch, mrf_lifecycle_reader_local_process_epoch, new_global_notification_sys,
+        replace_remote_version_state_probe_topology, start_remote_version_state_fleet_probe,
+        trigger_fleet_capability_probe_refresh,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::notification::{
@@ -778,7 +784,6 @@ pub(crate) mod ecstore_rpc {
         tonic_boot_epoch_response_headers, tonic_boot_epoch_response_headers_with_capabilities,
         verify_ns_scanner_capability_with_usage_capabilities, verify_put_file_capability, verify_stream_auth_data_frame,
         verify_stream_auth_eof_frame, verify_tonic_boot_epoch_response, verify_tonic_peer_capability_bitset_response,
-        verify_tonic_rpc_response_proof,
     };
     pub(crate) use rustfs_ecstore::api::rpc::{
         CanonicalSha256Sink, KMS_SIGNAL_SUBSYSTEM, LocalPeerS3Client, MAX_NETWORK_PROBE_BYTES, MAX_NETWORK_PROBE_DURATION,
@@ -795,7 +800,7 @@ pub(crate) mod ecstore_rpc {
         tonic_boot_epoch_response_headers_with_local_fleet_capabilities, tonic_msgpack_manifest_capability_requested,
         tonic_rpc_auth_failure_reason, verify_put_file_auth_trailer, verify_rpc_signature, verify_tonic_canonical_body_digest,
         verify_tonic_canonical_body_sha256, verify_tonic_mutation_body_digest, verify_tonic_mutation_body_digest_reject_unsigned,
-        verify_tonic_mutation_body_sha256, verify_tonic_rpc_signature_with_bootstrap_and_peer,
+        verify_tonic_mutation_body_sha256, verify_tonic_rpc_response_proof, verify_tonic_rpc_signature_with_bootstrap_and_peer,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::rpc::{
@@ -907,7 +912,6 @@ pub(crate) use ecstore_disk::{RemoteBackgroundIo, with_remote_background_io};
 pub(crate) use ecstore_rpc::gen_signature_headers;
 pub(crate) use ecstore_rpc::rpc_background_admission;
 pub(crate) use ecstore_rpc::sign_tonic_rpc_response_proof;
-#[cfg(test)]
 pub(crate) use ecstore_rpc::verify_tonic_rpc_response_proof;
 #[cfg(test)]
 pub(crate) use ecstore_rpc::{gen_tonic_replay_scope_headers, gen_tonic_signature_headers, verify_tonic_boot_epoch_response};
@@ -1042,12 +1046,26 @@ impl StorageReplicationPoolHandle {
         Box::pin(async move { self.inner.get_bucket_resync_status(bucket).await })
     }
 
-    #[cfg(test)]
     pub(crate) fn read_durable_bucket_resync_status<'a>(
         &'a self,
         bucket: &'a str,
     ) -> BoxFuture<'a, Result<ecstore_bucket::replication::BucketReplicationResyncStatus>> {
         Box::pin(async move { self.inner.read_durable_bucket_resync_status(bucket).await })
+    }
+
+    pub(crate) fn read_batch_result<'a>(
+        &'a self,
+        opts: &'a ecstore_bucket::replication::ResyncOpts,
+    ) -> BoxFuture<'a, Result<ecstore_bucket::replication::BucketReplicationResyncStatus>> {
+        Box::pin(async move { self.inner.read_batch_result(opts).await })
+    }
+
+    pub(crate) fn cancel_bucket_resync_run(
+        &self,
+        opts: ecstore_bucket::replication::ResyncOpts,
+        started: time::OffsetDateTime,
+    ) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move { self.inner.clone().cancel_bucket_resync_run(opts, started).await })
     }
 
     pub(crate) fn cancel_bucket_resync<'a>(&'a self, opts: ecstore_bucket::replication::ResyncOpts) -> BoxFuture<'a, Result<()>> {
@@ -2717,6 +2735,16 @@ pub(crate) fn update_bucket_metadata_config_if_incarnation<'a>(
         record_scanner_maintenance_config_change(bucket, config_file);
         Ok(updated_at)
     })
+}
+
+pub(crate) async fn update_versioned_bucket_replication(
+    bucket: &str,
+    data: Vec<u8>,
+    expected_incarnation: Option<uuid::Uuid>,
+) -> Result<time::OffsetDateTime> {
+    let updated = ecstore_bucket::metadata_sys::update_versioned_bucket_replication(bucket, data, expected_incarnation).await?;
+    record_scanner_maintenance_config_change(bucket, ecstore_bucket::metadata::BUCKET_REPLICATION_CONFIG);
+    Ok(updated)
 }
 
 pub(crate) fn acquire_bucket_metadata_transaction_lock<'a>(

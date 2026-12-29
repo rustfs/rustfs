@@ -42,7 +42,7 @@ mod tests {
     type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
     async fn get_data_usage(env: &RustFSTestEnvironment) -> Result<DataUsageInfo, Box<dyn Error + Send + Sync>> {
-        let url = format!("{}/rustfs/admin/v3/datausageinfo", env.url);
+        let url = format!("{}/rustfs/admin/v3/datausageinfo", env.management_url()?);
         let resp = awscurl_get(&url, &env.access_key, &env.secret_key).await?;
         Ok(serde_json::from_str(&resp)?)
     }

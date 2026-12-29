@@ -21,19 +21,14 @@ no-default-features = false
 version = 2
 yanked = "deny"
 ignore = [
-    # `chrono` is retained only at compatibility boundaries while the project
-    # migrates its internal time model to jiff. The advisory reports no safe
-    # upgrade for any chrono release. Tracked in `.config/advisory-exceptions.toml`.
-    # owner: rustfs-maintainers  review: 2026-11
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; the workspace pin must match the exact version approved in .config/advisory-exceptions.toml during the jiff migration" },
-    # `chrono-tz` is retained by a narrow compatibility path during the same
-    # migration and has no safe upstream upgrade. Tracked in `.config/advisory-exceptions.toml`.
-    # owner: rustfs-maintainers  review: 2026-11
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained; temporary exception during jiff migration" },
-    # humantime wraps chrono and is retained transitively while the chrono
-    # graph is being removed. Tracked in `.config/advisory-exceptions.toml`.
-    # owner: rustfs-maintainers  review: 2026-11
-    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained through chrono; temporary exception during jiff migration" },
+    # Review the locked reverse dependencies on 2027-01-15 in rustfs/rustfs#11045.
+    # The chrono decision is independent of the two proposed transitive renewals.
+    # owner: rustfs-maintainers  review: 2027-01
+    { id = "RUSTSEC-2026-0543", reason = "chrono remains in RustFS compatibility APIs and transitive dependencies during the Jiff migration" },
+    # owner: rustfs-maintainers  review: 2027-01
+    { id = "RUSTSEC-2026-0555", reason = "Arrow and DataFusion still use chrono-tz for timezone handling" },
+    # owner: rustfs-maintainers  review: 2027-01
+    { id = "RUSTSEC-2026-0542", reason = "Lance, lance-table-runtime and both object_store versions still require humantime" },
 ]
 
 [sources]

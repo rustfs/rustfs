@@ -28,8 +28,9 @@ use crate::data_usage_define::{
     LEGACY_DATA_USAGE_OBJ_NAME_PATH, read_config_revision, read_config_with_revision,
 };
 use crate::runtime_config::{
-    ScannerRuntimeConfig, ScannerRuntimeConfigSource, refresh_scanner_runtime_config_from_global, scanner_bitrot_cycle,
-    scanner_cycle_interval, scanner_runtime_config_changed, scanner_runtime_config_generation, set_scanner_default_cycle_secs,
+    ScannerRuntimeConfig, ScannerRuntimeConfigSource, refresh_scanner_runtime_config_at_startup,
+    refresh_scanner_runtime_config_from_global, scanner_bitrot_cycle, scanner_cycle_interval, scanner_runtime_config_changed,
+    scanner_runtime_config_generation, set_scanner_default_cycle_secs,
 };
 use crate::scanner_budget::{ScannerCycleBudget, ScannerCycleBudgetConfig, ScannerCycleBudgetReason};
 use crate::scanner_folder::{data_usage_update_dir_cycles, heal_object_select_prob};
@@ -1673,9 +1674,21 @@ pub async fn init_scanner_with_recovery(
     storeapi: Arc<ECStore>,
     enabled: bool,
 ) -> Option<tokio::task::JoinHandle<()>> {
+    global_metrics().record_scanner_enabled(enabled);
     #[cfg(feature = "hotpath-alloc")]
     drop(hotpath::MeasurementGuardSync::new("cache_model.owned_copy", false, false));
 
+    if let Err(err) = refresh_scanner_runtime_config_at_startup() {
+        warn!(
+            target: "rustfs::scanner",
+            event = EVENT_SCANNER_RUNTIME_CONFIG,
+            component = LOG_COMPONENT_SCANNER,
+            subsystem = LOG_SUBSYSTEM_RUNTIME,
+            state = "startup_apply_failed",
+            error = %err,
+            "Scanner runtime config apply failed at startup"
+        );
+    }
     if enabled {
         struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
         impl<T> Drop for AbortOnDrop<T> {
@@ -1808,6 +1821,7 @@ async fn init_data_scanner_with_storage<S>(ctx: CancellationToken, storeapi: Arc
 where
     S: ScannerStorage,
 {
+    global_metrics().record_scanner_enabled(true);
     // Preserve the existing detached-start contract for legacy callers.
     drop(init_data_scanner_task_with_storage(ctx, storeapi, runtime_guard).await);
 }
@@ -1838,7 +1852,7 @@ where
     // Force init global sleeper so config is read once at startup.
     let _ = &*SCANNER_SLEEPER;
     register_scanner_recovery_wake();
-    if let Err(err) = refresh_scanner_runtime_config_from_global() {
+    if let Err(err) = refresh_scanner_runtime_config_at_startup() {
         warn!(
             target: "rustfs::scanner",
             event = EVENT_SCANNER_RUNTIME_CONFIG,
@@ -5936,7 +5950,6 @@ pub async fn read_scanner_observed_data_usage<S: ScannerObjectIO>(store: Arc<S>)
     }
 }
 
-pub use cycle_state::read_scanner_status_fence;
 pub use cycle_state::{
     SCANNER_RECOVERY_INTENT_ACTION_USAGE_FULL_REBUILD, ScannerCycleRecoveryMarker, ScannerCycleRecoveryStatus,
     ScannerRecoveryIntentAcceptResult, ScannerRecoveryIntentConflict, ScannerRecoveryIntentRecord, ScannerRecoveryIntentRequest,
@@ -5944,6 +5957,7 @@ pub use cycle_state::{
     reset_scanner_cycle_recovery, reset_scanner_usage_state_for_full_rebuild, run_scanner_usage_recovery_intent,
     scanner_cycle_recovery_status, scanner_recovery_actor_sha256,
 };
+pub use cycle_state::{ScannerResetGuard, read_scanner_status_fence, scanner_reset_revision, validate_scanner_usage_reset};
 pub(crate) use cycle_state::{
     current_scanner_leader_epoch, decode_persisted_scanner_cycle_fence, load_scanner_cycle_state_for_startup,
 };

@@ -388,7 +388,7 @@ async fn expired_retention_replication_stops_automatic_redrive_after_restart() -
         ("RUSTFS_SCANNER_CYCLE", "1"),
         ("RUSTFS_SCANNER_START_DELAY_SECS", "1"),
     ]);
-    let mut source = RustFSTestEnvironment::new().await?;
+    let mut source = RustFSTestEnvironment::new_with_management().await?;
     source.start_rustfs_server_with_env(vec![], &env).await?;
     let client = source.create_s3_client();
     let bucket = "expired-retention-source";
@@ -476,7 +476,7 @@ async fn expired_retention_replication_stops_automatic_redrive_after_restart() -
     // a completed physical scan covering all three before checking the request counts.
     wait_until("post-restart scan of the replication bucket", || async {
         let (status, body) = admin_request(
-            &source.url,
+            &source.management_url()?,
             http::Method::GET,
             "/rustfs/admin/v3/scanner/status",
             None,

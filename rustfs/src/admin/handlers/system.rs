@@ -83,6 +83,7 @@ const SITE_REPLICATION_REPAIR_ROUTE: &str = "/rustfs/admin/v3/site-replication/r
 const SITE_REPLICATION_REPAIR_STATUS_ROUTE: &str = "/rustfs/admin/v3/site-replication/repair/status";
 const IAM_POLICY_ATTACH_ROUTE: &str = "/rustfs/admin/v3/idp/builtin/policy/attach";
 const DATA_USAGE_INFO_ROUTE: &str = "/rustfs/admin/v3/datausageinfo";
+const HEALTH_INFO_ROUTE: &str = "/rustfs/admin/v3/healthinfo";
 const IAM_POLICY_DETACH_ROUTE: &str = "/rustfs/admin/v3/idp/builtin/policy/detach";
 const IAM_POLICY_ENTITIES_ROUTE: &str = "/rustfs/admin/v3/idp/builtin/policy-entities";
 const IAM_ACCESS_KEYS_BULK_ROUTE: &str = "/rustfs/admin/v3/list-access-keys-bulk";
@@ -150,6 +151,8 @@ pub fn register_system_route(r: &mut S3Router<AdminOperation>) -> std::io::Resul
         AdminOperation(&ServerInfoHandler {}),
     )?;
 
+    r.insert(Method::GET, "/rustfs/admin/media/v5/inspectData", AdminOperation(&InspectDataHandler {}))?;
+    r.insert(Method::POST, "/rustfs/admin/media/v5/inspectData", AdminOperation(&InspectDataHandler {}))?;
     r.insert(
         Method::GET,
         format!("{}{}", ADMIN_PREFIX, "/v3/inspect-data").as_str(),
@@ -174,6 +177,11 @@ pub fn register_system_route(r: &mut S3Router<AdminOperation>) -> std::io::Resul
         AdminOperation(&DataUsageInfoHandler {}),
     )?;
 
+    r.insert(
+        Method::GET,
+        "/rustfs/admin/media/v5/realtime",
+        AdminOperation(&realtime::MetricsHandler {}),
+    )?;
     r.insert(
         Method::GET,
         format!("{}{}", ADMIN_PREFIX, "/v3/realtime").as_str(),
@@ -240,7 +248,7 @@ struct ServiceActionResponse {
 // handler that runs the graceful-shutdown sequence.
 #[cfg(unix)]
 #[allow(unsafe_code)]
-fn request_graceful_shutdown() {
+pub(super) fn request_graceful_shutdown() {
     // Defer slightly so the HTTP response can flush before shutdown begins.
     tokio::spawn(async {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -253,7 +261,7 @@ fn request_graceful_shutdown() {
 }
 
 #[cfg(not(unix))]
-fn request_graceful_shutdown() {}
+pub(super) fn request_graceful_shutdown() {}
 
 #[async_trait::async_trait]
 impl Operation for ServiceHandle {
@@ -501,6 +509,39 @@ fn system_admin_discovery(usecase: &DefaultAdminUsecase) -> SystemAdminDiscovery
         cluster_snapshot: usecase.cluster_snapshot_route().to_string(),
         extensions_catalog: usecase.extensions_catalog_route().to_string(),
     }
+}
+
+pub(super) async fn detail_response(usecase: &DefaultAdminUsecase, storage: bool) -> S3Result<AdminResponse> {
+    use super::cluster_v5::detail::{CAPABILITIES, EXTENSIONS, SNAPSHOT};
+    use crate::admin::utils::owned_json_response;
+    let admin_discovery = SystemAdminDiscovery {
+        runtime_capabilities: CAPABILITIES.into(),
+        cluster_snapshot: SNAPSHOT.into(),
+        extensions_catalog: EXTENSIONS.into(),
+    };
+    if storage {
+        let info = usecase
+            .execute_query_storage_info()
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable))?;
+        return owned_json_response(StatusCode::OK, &StorageInfoResponse::new(info, admin_discovery));
+    }
+    let result = usecase
+        .execute_query_server_info(QueryServerInfoRequest {
+            include_pools: true,
+            include_inventory: false,
+        })
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))?;
+    owned_json_response(
+        StatusCode::OK,
+        &ServerInfoResponse {
+            info: result.info,
+            inventory: result.inventory,
+            admin_discovery,
+            bitrot_selftest: bitrot_selftest_status_str(),
+        },
+    )
 }
 
 fn bitrot_selftest_status_str() -> &'static str {
@@ -789,7 +830,7 @@ pub struct ReplicationCapabilities {
 }
 
 impl ReplicationCapabilities {
-    fn current() -> Self {
+    pub(super) fn current() -> Self {
         let remote_target_routes = [
             admin_route_capability(HttpMethod::Get, "/rustfs/admin/v3/list-remote-targets"),
             admin_route_capability(HttpMethod::Put, "/rustfs/admin/v3/set-remote-target"),
@@ -980,7 +1021,7 @@ impl DiagnosticProbeCapabilities {
             health_info: DiagnosticProbeCapability {
                 status: CapabilityStatus::supported().with_reason("reports local host telemetry and observed storage state"),
                 mode: "system_observation",
-                route: Some("/rustfs/admin/v3/healthinfo"),
+                route: Some(HEALTH_INFO_ROUTE),
                 max_bytes: None,
                 max_duration_secs: None,
                 max_concurrency: None,
@@ -1048,7 +1089,7 @@ pub struct StorageClassCapabilities {
 }
 
 impl StorageClassCapabilities {
-    fn current() -> Self {
+    pub(super) fn current() -> Self {
         Self {
             contract_version: storage_class_contract::CAPABILITY_CONTRACT_VERSION,
             supported_write_classes: storage_class_contract::SUPPORTED_WRITE_CLASSES,
@@ -1188,7 +1229,7 @@ pub(crate) fn build_runtime_capabilities_response()
     })
 }
 
-fn build_runtime_capabilities_summary(
+pub(super) fn build_runtime_capabilities_summary(
     observability: &crate::admin::storage_api::cluster::ObservabilitySnapshot,
     topology: Option<&TopologySnapshot>,
     topology_status: &CapabilityStatus,
@@ -1284,6 +1325,12 @@ fn advertised_admin_capabilities() -> Vec<AdvertisedAdminCapability> {
         // inferred it from a `1.0.0-rc.` version prefix, which no longer
         // matches once the server reports `1.0.0` (backlog#2367 E-2).
         ("admin.data-usage", HttpMethod::Get, DATA_USAGE_INFO_ROUTE),
+        ("admin.diagnostics.health-snapshot", HttpMethod::Get, HEALTH_INFO_ROUTE),
+        (
+            "admin.diagnostics.client-devnull",
+            HttpMethod::Post,
+            "/rustfs/admin/v3/speedtest/client/devnull",
+        ),
     ]
     .into_iter()
     .map(|(name, method, route)| AdvertisedAdminCapability {
@@ -1312,19 +1359,18 @@ fn admin_route_capability_from_inventory(
         return CapabilityStatus::supported().with_reason("public admin route is registered with an implemented handler");
     }
 
-    match deferred
+    if deferred
         .iter()
         .find(|policy| policy.method() == method && policy.path() == path)
-        .map(|policy| policy.reason())
+        .is_some_and(|policy| policy.reason() != DeferredRoutePolicyReason::NotImplemented)
     {
-        Some(DeferredRoutePolicyReason::NotImplemented) | None => {
-            CapabilityStatus::unsupported().with_reason("public admin route is absent or not implemented")
-        }
-        Some(_) => CapabilityStatus::supported().with_reason("public admin route is registered with contextual authorization"),
+        CapabilityStatus::supported().with_reason("public admin route is registered with contextual authorization")
+    } else {
+        CapabilityStatus::unsupported().with_reason("public admin route is absent or not implemented")
     }
 }
 
-fn runtime_capabilities_gate_actions() -> Vec<Action> {
+pub(super) fn runtime_capabilities_gate_actions() -> Vec<Action> {
     vec![Action::AdminAction(AdminAction::ServerInfoAdminAction)]
 }
 
@@ -1494,12 +1540,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn advertised_health_snapshot_keeps_the_health_info_permission() {
+        let route = super::ADMIN_ROUTE_POLICY_SPECS
+            .iter()
+            .find(|spec| spec.method() == HttpMethod::Get && spec.path() == super::HEALTH_INFO_ROUTE)
+            .expect("health snapshot must resolve to an authenticated GET route");
+        let action = route
+            .access()
+            .admin_action()
+            .expect("a public health probe cannot serve host telemetry");
+        assert_eq!(action.as_str(), "HealthInfoAdminAction");
+        let permission: &str = AdminAction::HealthInfoAdminAction.into();
+        assert_eq!(permission, "admin:OBDInfo");
+    }
+
     /// Wire-contract pin (rustfs/backlog#1900): the rc client keys its
     /// command gates on these exact capability names, and parses each
     /// entry as `{name, status: {state, reason?}}`. Renaming or dropping
     /// a name silently disables the corresponding rc command.
     #[tokio::test]
-    async fn runtime_capabilities_response_advertises_iam_capabilities() {
+    async fn runtime_capabilities_response_advertises_named_capabilities() {
         let response = build_runtime_capabilities_response()
             .await
             .expect("runtime capabilities response should build");
@@ -1514,6 +1575,8 @@ mod tests {
             // rc pinned these two by version prefix until 1.0.0 (backlog#2367 E-2).
             "admin.data-usage",
             "listen_notification",
+            "admin.diagnostics.health-snapshot",
+            "admin.diagnostics.client-devnull",
         ];
         for name in expected_supported {
             let entry = response
@@ -1860,6 +1923,17 @@ mod tests {
                 .state,
                 CapabilityState::Supported,
             );
+        }
+    }
+
+    #[test]
+    fn implemented_service_and_inspection_routes_are_supported() {
+        for (method, path) in [
+            (HttpMethod::Post, "/rustfs/admin/v3/service"),
+            (HttpMethod::Get, "/rustfs/admin/v3/inspect-data"),
+            (HttpMethod::Post, "/rustfs/admin/v3/inspect-data"),
+        ] {
+            assert_eq!(super::admin_route_capability(method, path).state, CapabilityState::Supported);
         }
     }
 

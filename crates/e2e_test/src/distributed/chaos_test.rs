@@ -31,7 +31,7 @@ use tokio::time::{Instant, timeout};
 #[tokio::test]
 async fn kill_and_restart_node_preserves_objects() -> TestResult {
     init_logging();
-    let mut dist = DistCluster::start(DistLayout::FourByFour).await?;
+    let mut dist = DistCluster::start_with_management(DistLayout::FourByFour, &[]).await?;
     let bucket = unique_bucket("killnode");
     dist.create_bucket(&bucket).await?;
     let body = vec![0x11u8; 128 * 1024];
@@ -49,7 +49,7 @@ async fn kill_and_restart_node_preserves_objects() -> TestResult {
 #[tokio::test]
 async fn ec4_partial_node_return_restores_read_write_quorum() -> TestResult {
     init_logging();
-    let mut dist = DistCluster::start_with_env(
+    let mut dist = DistCluster::start_with_management(
         DistLayout::FourByFour,
         &[
             ("RUSTFS_ERASURE_SET_DRIVE_COUNT", "16"),
@@ -194,7 +194,7 @@ async fn full_cluster_restart_preserves_objects() -> TestResult {
 #[tokio::test]
 async fn fresh_drive_replacement_is_physically_healed_without_data_change() -> TestResult {
     init_logging();
-    let mut dist = DistCluster::start_with_env(DistLayout::FourByFour, &[("RUSTFS_HEAL_ENABLED", "true")]).await?;
+    let mut dist = DistCluster::start_with_management(DistLayout::FourByFour, &[("RUSTFS_HEAL_ENABLED", "true")]).await?;
     let bucket = unique_bucket("baddrive");
     dist.create_bucket(&bucket).await?;
     let body = payload_for("fresh-drive/durable.bin", 8 * 1024 * 1024);
@@ -225,7 +225,7 @@ async fn fresh_drive_replacement_is_physically_healed_without_data_change() -> T
     wait_for_ready(&dist.cluster).await?;
     let heal_body =
         r#"{"recursive":true,"dryRun":false,"remove":false,"recreate":true,"scanMode":2,"updateParity":false,"nolock":false}"#;
-    let heal_url = format!("{}/rustfs/admin/v3/heal/{bucket}?forceStart=true", dist.cluster.nodes[1].url);
+    let heal_url = format!("{}/rustfs/admin/v3/heal/{bucket}?forceStart=true", dist.cluster.nodes[1].admin_url());
     signed_admin_post(&heal_url, Some(heal_body), &dist.cluster.access_key, &dist.cluster.secret_key).await?;
     wait_until(
         Duration::from_secs(90),

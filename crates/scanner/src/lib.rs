@@ -104,7 +104,10 @@ pub use remote_scanner::{
     remote_scanner_request_matches_envelope, serve_remote_scanner_request, serve_remote_scanner_request_with_memory,
     validate_remote_scanner_request_fence,
 };
-pub use runtime_config::{apply_scanner_runtime_config, scanner_runtime_config_status, validate_scanner_runtime_config};
+pub use runtime_config::{
+    apply_scanner_runtime_config, refresh_scanner_runtime_config_if_unapplied, scanner_runtime_config_status,
+    validate_scanner_runtime_config,
+};
 pub use rustfs_scanner_metrics::last_minute;
 pub use scanner::{
     SCANNER_RECOVERY_INTENT_ACTION_USAGE_FULL_REBUILD, ScannerBitrotStartSource, ScannerBitrotStatus, ScannerCycleRecoveryMarker,

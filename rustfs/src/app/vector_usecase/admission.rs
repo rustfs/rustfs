@@ -11,6 +11,7 @@ use rustfs_gateway::{
     sig::{SigFamily, SigLocation},
 };
 use rustfs_policy::policy::action::Action;
+use rustfs_s3_types::{S3Error, S3Result, s3_error};
 use sha2::{Digest as _, Sha256};
 use std::sync::OnceLock;
 use time::OffsetDateTime;
@@ -21,6 +22,223 @@ pub(super) struct VerifiedVectorRequest {
     request: Request,
     region: String,
     pagination_principal: OnceLock<[u8; 32]>,
+}
+
+struct AdminReadContext {
+    app: Arc<crate::runtime_sources::AppContext>,
+    service: DefaultVectorUsecase,
+}
+
+impl AdminReadContext {
+    fn ready(&self) -> bool {
+        self.app.iam().is_ready()
+            && self
+                .service
+                .server
+                .installed_app_context()
+                .is_some_and(|app| Arc::ptr_eq(&self.app, &app))
+    }
+
+    async fn admit(&self, verified: VerifiedVectorRequest) -> Result<AuthorizedVectorRequest, ProtocolError> {
+        let admission = self.service.admit(verified).await;
+        if self.ready() {
+            return admission;
+        }
+        let error = unavailable();
+        if let Some(audit) = admission.ok().and_then(|mut authorization| authorization.audit.take()) {
+            complete_audit(audit, Some(&error));
+        }
+        Err(error)
+    }
+
+    fn resolve(envelope: &RequestEnvelope, bucket: &str, index: &str, method: &'static str) -> S3Result<Self> {
+        if envelope.verified_sigv4().is_none()
+            || envelope.verified_presigned().is_some()
+            || envelope.credentials().is_none()
+            || envelope.service() != Some("s3")
+            || envelope.method() != http::Method::POST
+            || envelope.uri().query().is_some()
+            || envelope.uri().path() != format!("/rustfs/admin/v5/vectorBuckets/{bucket}/indexes/{index}/vectors:{method}")
+            || rustfs_keystone::KEYSTONE_CREDENTIALS
+                .try_with(Option::is_some)
+                .unwrap_or(false)
+        {
+            return Err(s3_error!(AccessDenied));
+        }
+        let server = envelope.server_context().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let app = server.installed_app_context().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let service =
+            DefaultVectorUsecase::new(server.clone(), VECTOR_MANIFEST_LIMITS, VECTOR_WRITE_ATTEMPTS).map_err(admin_read_error)?;
+        let context = Self { app, service };
+        if !s3vectors_enabled_from_env() || !context.ready() {
+            return Err(s3_error!(ServiceUnavailable));
+        }
+        if envelope.region() != Some(context.service.region.as_str()) {
+            return Err(s3_error!(AccessDenied));
+        }
+        Ok(context)
+    }
+}
+
+/// Run a single key-only lookup in the signing server's IAM and catalog.
+/// The result is a point-in-time preview, not a reservation for PutVectors.
+pub(crate) async fn check_vector_keys(
+    envelope: &RequestEnvelope,
+    bucket: &str,
+    index: &str,
+    keys: Vec<String>,
+) -> S3Result<Vec<bool>> {
+    let context = AdminReadContext::resolve(envelope, bucket, index, "checkKeys")?;
+    let service = &context.service;
+    let input = dto::GetVectorsInput::for_key_check(bucket, index, keys).map_err(admin_read_error)?;
+    let request = Request::GetVectors(input);
+    let verified = VerifiedVectorRequest {
+        server: service.server.clone(),
+        envelope: envelope.fork_for_authorization(),
+        request: request.clone(),
+        region: service.region.clone(),
+        pagination_principal: OnceLock::new(),
+    };
+    // Keep the read inline so every authorization, including Managed access
+    // after guard reacquisition, uses this instance's task-local root.
+    rustfs_iam::sys::with_scoped_root_credentials(context.app.action_credentials().get(), async {
+        let mut authorization = context.admit(verified).await?;
+        let audit = authorization.audit.take().ok_or_else(unavailable)?;
+        let result = async {
+            let execution = service.execute_owned_with_permit(authorization, &request).await;
+            if !context.ready() {
+                return Err(unavailable());
+            }
+            let (response, _) = execution?;
+            let (Request::GetVectors(input), Response::GetVectors(output)) = (request, response) else {
+                return Err(unavailable());
+            };
+            key_presence(input.keys, output)
+        }
+        .await;
+        complete_audit(audit, result.as_ref().err());
+        result
+    })
+    .await
+    .map_err(admin_read_error)
+}
+
+fn key_presence(keys: Vec<String>, output: dto::GetVectorsOutput) -> Result<Vec<bool>, ProtocolError> {
+    let mut present = vec![false; keys.len()];
+    let mut positions: std::collections::HashMap<_, _> = keys.into_iter().enumerate().map(|(i, key)| (key, i)).collect();
+    for row in output.vectors {
+        if row.data.is_some() || row.metadata.is_some() {
+            return Err(unavailable());
+        }
+        // A repeated or unrelated row means this is not a trustworthy preview.
+        let position = positions.remove(&row.key).ok_or_else(unavailable)?;
+        present[position] = true;
+    }
+    Ok(present)
+}
+
+fn admin_read_error(error: ProtocolError) -> S3Error {
+    match error.code() {
+        ErrorCode::Validation => s3_error!(InvalidRequest),
+        ErrorCode::AccessDenied => s3_error!(AccessDenied),
+        ErrorCode::NotFound => s3_error!(NoSuchKey),
+        _ => s3_error!(ServiceUnavailable),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum QueryByKeyError {
+    #[error("invalid query continuation")]
+    InvalidPageToken,
+    #[error(transparent)]
+    Request(#[from] S3Error),
+}
+
+/// Authorize both reads on the current index before the source key can be resolved.
+pub(crate) async fn query_vectors_by_key(
+    envelope: &RequestEnvelope,
+    bucket: &str,
+    index: &str,
+    query: QueryByKey,
+    page_size: usize,
+    cursor: Option<QueryCursor>,
+) -> Result<QueryByKeyPage, QueryByKeyError> {
+    let context = AdminReadContext::resolve(envelope, bucket, index, "queryByKey")?;
+    let service = &context.service;
+    if !(1..=500).contains(&page_size) {
+        return Err(s3_error!(InvalidRequest).into());
+    }
+    let input = dto::QueryVectorsInput {
+        vector_bucket_name: Some(bucket.to_owned()),
+        index_name: Some(index.to_owned()),
+        index_arn: None,
+        top_k: query.top_k,
+        query_vector: None,
+        query_texts: query.text.map(|clause| {
+            vec![dto::QueryText {
+                metadata_key: clause.metadata_key,
+                text: clause.text,
+            }]
+        }),
+        filter: query.filter,
+        query_mode: None,
+        return_metadata: Some(query.return_metadata),
+        return_distance: Some(true),
+        return_scores: Some(true),
+        next_token: None,
+    };
+    input
+        .validate_key_query(&query.key, &service.region)
+        .map_err(admin_read_error)?;
+    let verified = VerifiedVectorRequest {
+        server: service.server.clone(),
+        envelope: envelope.fork_for_authorization(),
+        request: Request::QueryVectors(input),
+        region: service.region.clone(),
+        pagination_principal: OnceLock::new(),
+    };
+    let continuation = cursor.is_some();
+    let map_error = |error: ProtocolError| {
+        if continuation && matches!(error.code(), ErrorCode::NotFound | ErrorCode::Conflict) {
+            QueryByKeyError::InvalidPageToken
+        } else {
+            QueryByKeyError::Request(admin_read_error(error))
+        }
+    };
+    rustfs_iam::sys::with_scoped_root_credentials(context.app.action_credentials().get(), async {
+        let mut authorization = context.admit(verified).await.map_err(map_error)?;
+        let audit = authorization.audit.take().ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        let execution = async {
+            let RequestTarget::Index { index, .. } = &authorization.target else {
+                return Err(VectorServiceError::InvalidContext("query requires an index"));
+            };
+            let access = dataset::IndexRequest {
+                owner: service,
+                authorization: &authorization,
+                index,
+            };
+            let result = service
+                .index_service(&authorization)?
+                .query_by_key(&access, query.key, page_size, cursor)
+                .await;
+            if !context.ready() {
+                return Err(unavailable().into());
+            }
+            result
+        }
+        .await;
+        let invalid = matches!(
+            &execution,
+            Err(VectorServiceError::Pagination(crate::vector::pagination::PaginationError::InvalidToken))
+        );
+        let result = execution.map_err(|error| service_error_for_operation(Operation::QueryVectors, error));
+        complete_audit(audit, result.as_ref().err());
+        if invalid {
+            return Err(QueryByKeyError::InvalidPageToken);
+        }
+        result.map_err(map_error)
+    })
+    .await
 }
 
 fn compute_pagination_principal(
@@ -291,6 +509,21 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::HashMap;
+
+    #[test]
+    fn admin_key_check_refuses_inconsistent_or_overprojected_rows() {
+        for vectors in [
+            json!([{"key":"a"},{"key":"a"}]),
+            json!([{"key":"outside"}]),
+            json!([{"key":"a","metadata":{"private":"hidden"}}]),
+            json!([{"key":"a","data":{"float32":[1.0]}}]),
+        ] {
+            let output = dto::GetVectorsOutput {
+                vectors: serde_json::from_value(vectors).unwrap(),
+            };
+            assert_eq!(key_presence(vec!["a".into()], output).unwrap_err().code(), ErrorCode::ServiceUnavailable);
+        }
+    }
 
     #[test]
     fn pagination_principal_binds_secret_parent_session_generation_and_canonical_claims() {
