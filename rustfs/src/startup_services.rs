@@ -80,6 +80,7 @@ pub(crate) async fn init_embedded_startup_runtime_services(
     async move {
         init_embedded_optional_service_runtime(config, store.clone()).await;
         let buckets = init_embedded_bucket_metadata_runtime(store.clone(), &ctx).await?;
+        crate::admin::handlers::start_diagnostic_cleanup(&store, ctx.clone());
         let iam_bootstrap = init_embedded_iam_runtime(store.clone(), ctx.clone(), readiness, server_ctx.clone())
             .await
             .map_err(|err| std::io::Error::other(format!("IAM bootstrap setup: {err}")))?;
@@ -91,6 +92,7 @@ pub(crate) async fn init_embedded_startup_runtime_services(
         let swift_expiration_worker =
             rustfs_protocols::swift::expiration_worker::start_global_expiration_worker(ctx.clone()).await;
 
+        crate::app::express_usecase::spawn_maintenance(server_ctx.clone(), ctx.clone());
         Ok(EmbeddedStartupServiceRuntime {
             vector_maintenance: crate::app::vector_usecase::maintenance::spawn(
                 server_ctx.clone(),
@@ -137,6 +139,7 @@ pub(crate) async fn init_startup_runtime_services(
         init_deadlock_detector_runtime();
 
         let buckets = init_bucket_metadata_runtime(store.clone(), ctx.clone()).await?;
+        crate::admin::handlers::start_diagnostic_cleanup(&store, ctx.clone());
         let iam_bootstrap = init_iam_runtime(store.clone(), ctx.clone(), readiness, state_manager, server_ctx.clone()).await?;
 
         // Audit initialization requires the AppContext (server config + object store)
@@ -166,6 +169,7 @@ pub(crate) async fn init_startup_runtime_services(
         let swift_expiration_worker =
             rustfs_protocols::swift::expiration_worker::start_global_expiration_worker(ctx.clone()).await;
 
+        crate::app::express_usecase::spawn_maintenance(server_ctx.clone(), ctx.clone());
         Ok(StartupServiceRuntime {
             vector_maintenance: crate::app::vector_usecase::maintenance::spawn(
                 server_ctx.clone(),

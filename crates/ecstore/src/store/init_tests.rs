@@ -5262,6 +5262,8 @@ fn ghsa_3qr4_f4w8_2vvj_preserves_both_legacy_copies_without_picking_a_winner() {
         let opts = ObjectOptions {
             versioned: true,
             version_id: Some(version.to_string()),
+            // The fixture reads the original bytes from every disk immediately after PUT.
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
             ..Default::default()
         };
         let payloads = [b"old left".as_slice(), b"old right".as_slice()];
@@ -31649,6 +31651,22 @@ async fn transition_transaction_recovery_handles_provider_recovered_unknown_uplo
 #[tokio::test]
 #[serial_test::serial(storage_class_env)]
 async fn operator_reconcile_deletes_exact_candidate_before_finalizing_record() {
+    run_operator_reconciliation(false).await;
+}
+
+#[cfg(feature = "test-util")]
+#[tokio::test]
+#[serial_test::serial(storage_class_env)]
+async fn operator_reconcile_rechecks_the_exact_observation_before_each_step() {
+    run_operator_reconciliation(true).await;
+}
+
+#[cfg(feature = "test-util")]
+async fn run_operator_reconciliation(conditional: bool) {
+    use crate::bucket::lifecycle::transition_transaction::{
+        TransitionReconcileStep, reconcile_transition_transaction_if_current,
+    };
+
     let temp_dir = tempfile::tempdir().expect("create temp store dir");
     let (ctx, store, _shutdown) =
         without_storage_class_env(build_isolated_test_store(temp_dir.path(), "transition-operator-reconcile", &[4])).await;
@@ -31721,20 +31739,70 @@ async fn operator_reconcile_deletes_exact_candidate_before_finalizing_record() {
         .await
         .expect("an incorrect exact version must retain the transaction journal");
 
-    let result = delete_transition_candidate_for_operator(store.clone(), transaction.transaction_id, &remote_version)
-        .await
-        .expect("operator-confirmed exact candidate should be deleted");
-    assert_eq!(result.status.probe, TransitionOperatorProbe::Missing);
-    assert!(result.journal_observed_after_delete);
+    if conditional {
+        let mut stale = status.clone();
+        stale.probe = TransitionOperatorProbe::VersionedPresent(wrong_version);
+        assert!(matches!(
+            reconcile_transition_transaction_if_current(store.clone(), &stale, false).await,
+            Err(TransitionOperatorError::CandidateVersionMismatch { .. })
+        ));
+        assert_eq!(
+            reconcile_transition_transaction_if_current(store.clone(), &status, true)
+                .await
+                .expect("preview exact delete"),
+            TransitionReconcileStep::DeleteCandidate
+        );
+        assert!(backend.contains(&transaction.remote_object).await);
+        assert_eq!(backend.exact_remove_count(), 0);
+        assert_eq!(
+            reconcile_transition_transaction_if_current(store.clone(), &status, false)
+                .await
+                .expect("delete exact version"),
+            TransitionReconcileStep::DeleteCandidate
+        );
+        assert!(
+            reconcile_transition_transaction_if_current(store.clone(), &status, false)
+                .await
+                .is_err()
+        );
+    } else {
+        let result = delete_transition_candidate_for_operator(store.clone(), transaction.transaction_id, &remote_version)
+            .await
+            .expect("operator-confirmed exact candidate should be deleted");
+        assert_eq!(result.status.probe, TransitionOperatorProbe::Missing);
+        assert!(result.journal_observed_after_delete);
+    }
     assert_eq!(backend.exact_remove_count(), 1);
     assert_eq!(backend.remove_versions().await, vec![(transaction.remote_object.clone(), remote_version)]);
     load_transition_transaction_record(store.clone(), transaction.transaction_id)
         .await
         .expect("candidate deletion must retain the transaction journal");
 
-    finalize_missing_transition_transaction_for_operator(store.clone(), transaction.transaction_id)
-        .await
-        .expect("a separately confirmed missing candidate should permit finalization");
+    if conditional {
+        let missing = inspect_transition_transaction_for_operator(store.clone(), transaction.transaction_id)
+            .await
+            .expect("fresh observation");
+        assert_eq!(missing.probe, TransitionOperatorProbe::Missing);
+        assert_eq!(
+            reconcile_transition_transaction_if_current(store.clone(), &missing, true)
+                .await
+                .expect("preview finalization"),
+            TransitionReconcileStep::FinalizeMissing
+        );
+        load_transition_transaction_record(store.clone(), transaction.transaction_id)
+            .await
+            .expect("preview retains journal");
+        assert_eq!(
+            reconcile_transition_transaction_if_current(store.clone(), &missing, false)
+                .await
+                .expect("finalize missing"),
+            TransitionReconcileStep::FinalizeMissing
+        );
+    } else {
+        finalize_missing_transition_transaction_for_operator(store.clone(), transaction.transaction_id)
+            .await
+            .expect("a separately confirmed missing candidate should permit finalization");
+    }
     assert!(matches!(
         load_transition_transaction_record(store, transaction.transaction_id).await,
         Err(Error::ConfigNotFound)
@@ -31790,6 +31858,20 @@ async fn operator_finalize_retains_record_without_missing_proof() {
         finalize_missing_transition_transaction_for_operator(store.clone(), transaction.transaction_id).await,
         Err(TransitionOperatorError::CandidateNotMissing(TransitionOperatorProbe::Unsupported))
     ));
+    let observation = inspect_transition_transaction_for_operator(store.clone(), transaction.transaction_id)
+        .await
+        .expect("unsupported probe is observable");
+    for validate_only in [true, false] {
+        assert!(matches!(
+            crate::bucket::lifecycle::transition_transaction::reconcile_transition_transaction_if_current(
+                store.clone(),
+                &observation,
+                validate_only
+            )
+            .await,
+            Err(TransitionOperatorError::RemoteVersionRequired)
+        ));
+    }
     load_transition_transaction_record(store, transaction.transaction_id)
         .await
         .expect("an unsupported probe must retain the transaction journal");

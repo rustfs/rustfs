@@ -17,7 +17,7 @@
 use crate::config::HealthProbeOpts;
 use rustfs_config::{RUSTFS_CLIENT_CERT_FILENAME, RUSTFS_CLIENT_KEY_FILENAME};
 use rustfs_tls_runtime::{TlsMaterialSnapshot, TlsSource, ensure_crypto_provider};
-use rustls::pki_types::{CertificateDer, pem::PemObject};
+use rustls::pki_types::{CertificateDer, DnsName, pem::PemObject};
 use std::io::{Cursor, Error, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -46,7 +46,8 @@ pub async fn execute_health_probe(opts: &HealthProbeOpts) -> Result<()> {
     };
 
     let (host, port) = resolve_local_listen_address(&opts.address)?;
-    let use_tls = snapshot.as_ref().is_some_and(snapshot_has_tls_material)
+    let use_tls = opts.server_name.is_some()
+        || snapshot.as_ref().is_some_and(snapshot_has_tls_material)
         || opts.client_cert.is_some()
         || opts.client_key.is_some()
         || opts.insecure;
@@ -55,6 +56,38 @@ pub async fn execute_health_probe(opts: &HealthProbeOpts) -> Result<()> {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(opts.timeout));
+
+    let scheme = if use_tls { "https" } else { "http" };
+    let path = if opts.ready {
+        HEALTH_READINESS_PATH
+    } else {
+        HEALTH_LIVENESS_PATH
+    };
+    let url = if let Some(server_name) = opts.server_name.as_deref() {
+        if opts.insecure {
+            return Err(Error::other("--server-name conflicts with --insecure"));
+        }
+        let loopback = host
+            .parse::<IpAddr>()
+            .ok()
+            .filter(IpAddr::is_loopback)
+            .ok_or_else(|| Error::other("--server-name requires a loopback probe address"))?;
+        let server_name = DnsName::try_from(server_name).map_err(|_| Error::other("--server-name must be a valid DNS name"))?;
+        let url = reqwest::Url::parse(&format!("{scheme}://{}:{port}{path}", server_name.as_ref()))
+            .map_err(|_| Error::other("--server-name must be a valid DNS name"))?;
+        let domain = url
+            .domain()
+            .ok_or_else(|| Error::other("--server-name must be a valid DNS name"))?;
+        builder = builder.resolve(domain, SocketAddr::new(loopback, port));
+        url.to_string()
+    } else {
+        let url_host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host
+        };
+        format!("{scheme}://{url_host}:{port}{path}")
+    };
 
     if use_tls {
         ensure_crypto_provider().map_err(Error::other)?;
@@ -85,19 +118,6 @@ pub async fn execute_health_probe(opts: &HealthProbeOpts) -> Result<()> {
     let client = builder
         .build()
         .map_err(|err| Error::other(format!("build HTTP probe client: {err}")))?;
-
-    let scheme = if use_tls { "https" } else { "http" };
-    let url_host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host
-    };
-    let path = if opts.ready {
-        HEALTH_READINESS_PATH
-    } else {
-        HEALTH_LIVENESS_PATH
-    };
-    let url = format!("{scheme}://{url_host}:{port}{path}");
 
     let response = client
         .get(&url)
@@ -216,7 +236,7 @@ fn parse_non_zero_port(port_str: &str, raw_address: &str) -> Result<u16> {
 mod tests {
     use super::*;
     use rcgen::{
-        BasicConstraints, CertificateParams, DistinguishedName, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType,
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType,
     };
     use rustfs_config::{RUSTFS_CA_CERT, RUSTFS_CLIENT_CA_CERT_FILENAME, RUSTFS_TLS_CERT, RUSTFS_TLS_KEY};
     use rustfs_tls_runtime::default_crypto_provider;
@@ -232,6 +252,7 @@ mod tests {
         HealthProbeOpts {
             ready: false,
             address: ":9000".to_string(),
+            server_name: None,
             tls_path: None,
             client_cert: None,
             client_key: None,
@@ -255,6 +276,7 @@ mod tests {
         let mut ca_params = CertificateParams::default();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca_params.distinguished_name = DistinguishedName::new();
+        ca_params.distinguished_name.push(DnType::CommonName, "Health probe test CA");
         let ca_key = KeyPair::generate().expect("generate CA key");
         let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign CA");
         let ca_issuer = Issuer::new(ca_params, ca_key);
@@ -388,6 +410,64 @@ mod tests {
         let auth_addr = spawn_strict_mtls_server(&pki, "/health/ready").await;
         opts.address = format!(":{}", auth_addr.port());
         execute_health_probe(&opts).await.expect("verified mTLS probe must succeed");
+    }
+
+    #[tokio::test]
+    async fn named_mtls_probe_checks_dns_san_over_loopback() {
+        let server_name = "tenant-hl.default.svc.invalid";
+        let pki = build_mtls_test_pki(vec![SanType::DnsName(server_name.try_into().unwrap())]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(RUSTFS_CA_CERT), &pki.ca_pem).unwrap();
+
+        let mut opts = default_opts();
+        opts.ready = true;
+        opts.server_name = Some(server_name.to_owned());
+        opts.tls_path = Some(dir.path().display().to_string());
+
+        let unauth_addr = spawn_strict_mtls_server(&pki, "/health/ready").await;
+        opts.address = unauth_addr.to_string();
+        assert!(execute_health_probe(&opts).await.is_err());
+
+        std::fs::write(dir.path().join(RUSTFS_CLIENT_CERT_FILENAME), &pki.client_cert_pem).unwrap();
+        std::fs::write(dir.path().join(RUSTFS_CLIENT_KEY_FILENAME), &pki.client_key_pem).unwrap();
+        let auth_addr = spawn_strict_mtls_server(&pki, "/health/ready").await;
+        opts.address = auth_addr.to_string();
+        opts.server_name = Some(server_name.to_ascii_uppercase());
+        execute_health_probe(&opts)
+            .await
+            .expect("matching DNS SAN must succeed through loopback after URL normalization");
+
+        let wrong_name_addr = spawn_strict_mtls_server(&pki, "/health/ready").await;
+        opts.address = wrong_name_addr.to_string();
+        opts.server_name = Some("other-hl.default.svc.invalid".to_owned());
+        assert!(execute_health_probe(&opts).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn named_probe_rejects_ip_literals_after_url_normalization() {
+        let mut opts = default_opts();
+
+        for name in ["127.0.0.1", "0x7f000001", "127.1", "::1"] {
+            opts.server_name = Some(name.to_owned());
+            let err = execute_health_probe(&opts)
+                .await
+                .expect_err("named probe must use a DNS name");
+            assert_eq!(err.to_string(), "--server-name must be a valid DNS name", "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn named_probe_rejects_non_loopback_addresses() {
+        let mut opts = default_opts();
+        opts.server_name = Some("tenant-hl.default.svc.invalid".to_owned());
+
+        for address in ["192.0.2.1:9000", "tenant-hl.default.svc.invalid:9000"] {
+            opts.address = address.to_owned();
+            let err = execute_health_probe(&opts)
+                .await
+                .expect_err("named probe must stay on loopback");
+            assert!(err.to_string().contains("requires a loopback probe address"));
+        }
     }
 
     #[tokio::test]

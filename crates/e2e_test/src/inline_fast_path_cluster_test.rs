@@ -1314,7 +1314,7 @@ async fn submit_rustfs_tier(
     let mut attempts = Vec::new();
     let final_error = loop {
         let (status, response) = signed_admin_request(
-            &hot.nodes[0].url,
+            &hot.nodes[0].admin_url(),
             Method::PUT,
             "/rustfs/admin/v3/tier",
             Some(&body),
@@ -1387,7 +1387,7 @@ async fn wait_for_tier_converged(hot: &RustFSTestClusterEnvironment, tier_name: 
 
 struct TierNodeReadiness {
     node_index: usize,
-    node_url: String,
+    admin_url: String,
     list_status: StatusCode,
     list_has_tier: bool,
     list_body: String,
@@ -1398,10 +1398,12 @@ struct TierNodeReadiness {
 async fn tier_readiness_snapshot(hot: &RustFSTestClusterEnvironment, tier_name: &str) -> TestResult<Vec<TierNodeReadiness>> {
     let mut snapshot = Vec::with_capacity(hot.nodes.len());
     for (node_index, node) in hot.nodes.iter().enumerate() {
+        let admin_url = node.admin_url();
         let (list_status, list_body) =
-            signed_admin_request(&node.url, Method::GET, "/rustfs/admin/v3/tier", None, &hot.access_key, &hot.secret_key).await?;
+            signed_admin_request(&admin_url, Method::GET, "/rustfs/admin/v3/tier", None, &hot.access_key, &hot.secret_key)
+                .await?;
         let (verify_status, verify_body) = signed_admin_request(
-            &node.url,
+            &admin_url,
             Method::GET,
             &format!("/rustfs/admin/v3/tier/{tier_name}"),
             None,
@@ -1411,7 +1413,7 @@ async fn tier_readiness_snapshot(hot: &RustFSTestClusterEnvironment, tier_name: 
         .await?;
         snapshot.push(TierNodeReadiness {
             node_index,
-            node_url: node.url.clone(),
+            admin_url,
             list_status,
             list_has_tier: tier_list_contains(&list_body, tier_name),
             list_body,
@@ -1445,7 +1447,7 @@ fn format_tier_readiness_snapshot(snapshot: &[TierNodeReadiness]) -> String {
             format!(
                 "node {} {} list_status={} list_has_tier={} list_body={} verify_status={} verify_body={}",
                 node.node_index,
-                node.node_url,
+                node.admin_url,
                 node.list_status,
                 node.list_has_tier,
                 compact_body(&node.list_body),
@@ -1483,7 +1485,7 @@ fn is_retryable_add_tier_error(response: &str) -> bool {
 async fn start_manual_transition_job(hot: &RustFSTestClusterEnvironment, bucket: &str) -> TestResult<String> {
     let path = format!("/rustfs/admin/v3/ilm/transition/run?bucket={bucket}&async=true&dryRun=true&maxObjects=1");
     let (status, response) =
-        signed_admin_request(&hot.nodes[0].url, Method::POST, &path, None, &hot.access_key, &hot.secret_key).await?;
+        signed_admin_request(&hot.nodes[0].admin_url(), Method::POST, &path, None, &hot.access_key, &hot.secret_key).await?;
     assert_eq!(
         status,
         StatusCode::ACCEPTED,
@@ -1522,7 +1524,15 @@ async fn start_manual_transition_job_on_node(
     let path = format!(
         "/rustfs/admin/v3/ilm/transition/run?bucket={bucket}&prefix={prefix}&tier={tier}&dryRun={dry_run}&maxObjects={max_objects}&mode=async"
     );
-    signed_admin_request(&hot.nodes[node_index].url, Method::POST, &path, None, &hot.access_key, &hot.secret_key).await
+    signed_admin_request(
+        &hot.nodes[node_index].admin_url(),
+        Method::POST,
+        &path,
+        None,
+        &hot.access_key,
+        &hot.secret_key,
+    )
+    .await
 }
 
 async fn read_manual_transition_job_status_endpoint(
@@ -1531,7 +1541,7 @@ async fn read_manual_transition_job_status_endpoint(
     status_endpoint: &str,
 ) -> TestResult<serde_json::Value> {
     let (status, response) = signed_admin_request(
-        &hot.nodes[node_index].url,
+        &hot.nodes[node_index].admin_url(),
         Method::GET,
         status_endpoint,
         None,
@@ -1557,8 +1567,15 @@ async fn wait_for_manual_transition_job_terminal(
     let path = format!("/rustfs/admin/v3/ilm/transition/jobs/{job_id}");
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let (status, response) =
-            signed_admin_request(&hot.nodes[node_index].url, Method::GET, &path, None, &hot.access_key, &hot.secret_key).await?;
+        let (status, response) = signed_admin_request(
+            &hot.nodes[node_index].admin_url(),
+            Method::GET,
+            &path,
+            None,
+            &hot.access_key,
+            &hot.secret_key,
+        )
+        .await?;
         if retry_missing && status == StatusCode::NOT_FOUND && Instant::now() < deadline {
             sleep(Duration::from_millis(200)).await;
             continue;
@@ -2148,6 +2165,7 @@ async fn four_node_add_tier_converges() -> TestResult {
 
     let mut hot = RustFSTestClusterEnvironment::new(4).await?;
     hot.set_env(ALLOW_LOOPBACK_TIER_ENDPOINT_ENV, "true");
+    hot.enable_management_listeners().await?;
     hot.start().await?;
 
     let tier_name = unique_tier_name();
@@ -2167,6 +2185,7 @@ async fn four_node_add_tier_converges_after_offline_node_restart_without_second_
 
     let mut hot = RustFSTestClusterEnvironment::new(4).await?;
     hot.set_env(ALLOW_LOOPBACK_TIER_ENDPOINT_ENV, "true");
+    hot.enable_management_listeners().await?;
     hot.start().await?;
 
     let tier_name = unique_tier_name();
@@ -2182,6 +2201,7 @@ async fn four_node_manual_transition_job_status_survives_node_restart() -> TestR
     init_logging();
 
     let mut hot = RustFSTestClusterEnvironment::new(4).await?;
+    hot.enable_management_listeners().await?;
     hot.start().await?;
 
     let hot_client = hot.create_s3_client(0)?;
@@ -2208,8 +2228,15 @@ async fn four_node_manual_transition_job_status_survives_node_restart() -> TestR
     assert_eq!(after_restart["dry_run"].as_bool(), Some(true));
 
     let job_endpoint = format!("/rustfs/admin/v3/ilm/transition/jobs/{job_id}");
-    let (cancel_status, cancel_body) =
-        signed_admin_request(&hot.nodes[3].url, Method::DELETE, &job_endpoint, None, &hot.access_key, &hot.secret_key).await?;
+    let (cancel_status, cancel_body) = signed_admin_request(
+        &hot.nodes[3].admin_url(),
+        Method::DELETE,
+        &job_endpoint,
+        None,
+        &hot.access_key,
+        &hot.secret_key,
+    )
+    .await?;
     assert_eq!(
         cancel_status,
         StatusCode::OK,
@@ -2228,7 +2255,7 @@ async fn four_node_manual_transition_job_status_survives_node_restart() -> TestR
 
     let missing_job_id = Uuid::new_v4();
     let (missing_status, missing_body) = signed_admin_request(
-        &hot.nodes[3].url,
+        &hot.nodes[3].admin_url(),
         Method::GET,
         &format!("/rustfs/admin/v3/ilm/transition/jobs/{missing_job_id}"),
         None,
@@ -2269,6 +2296,7 @@ async fn four_node_manual_transition_distributed_admission_conflict_reports_stat
     hot.set_env("RUSTFS_MAX_TRANSITION_WORKERS", "1");
     hot.set_env("RUSTFS_TRANSITION_QUEUE_CAPACITY", "1");
     hot.set_env("RUSTFS_TRANSITION_QUEUE_SEND_TIMEOUT_MS", "1");
+    hot.enable_management_listeners().await?;
     hot.start().await?;
 
     let hot_client = hot.create_s3_client(0)?;
@@ -2411,6 +2439,7 @@ async fn four_node_manual_transition_rollout_non_empty_restart_readback() -> Tes
     hot.set_env("RUSTFS_SCANNER_CYCLE", "3600");
     hot.set_env("RUSTFS_MAX_TRANSITION_WORKERS", "2");
     hot.set_env("RUSTFS_TRANSITION_QUEUE_CAPACITY", "64");
+    hot.enable_management_listeners().await?;
     hot.start().await?;
     let hot_client = hot.create_s3_client(0)?;
 
@@ -2519,6 +2548,7 @@ async fn four_node_mixed_msgpack_compat_mode_preserves_fallback_controls_during_
     let sse_master_key = base64_simd::STANDARD.encode_to_string([0x42u8; 32]);
     hot.set_env("RUSTFS_SSE_S3_MASTER_KEY", sse_master_key);
     hot.set_env("RUSTFS_COMPRESSION_ENABLED", "true");
+    hot.enable_management_listeners().await?;
     hot.start().await?;
     let hot_client = hot.create_s3_client(0)?;
 
@@ -2628,6 +2658,7 @@ async fn four_node_transitioned_inline_fallback() -> TestResult {
     configure_reader_metric_cluster(&mut hot, &collector);
     hot.set_env("RUSTFS_SCANNER_CYCLE", "1");
     hot.set_env("RUSTFS_ILM_PROCESS_TIME", "1");
+    hot.enable_management_listeners().await?;
     hot.start().await?;
     let hot_client = hot.create_s3_client(0)?;
 

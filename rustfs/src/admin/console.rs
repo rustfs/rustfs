@@ -22,13 +22,12 @@ use crate::server::rate_limit::{
     apply_throttle_headers, client_ip,
 };
 use crate::server::{
-    APPLE_TOUCH_ICON_PATH, APPLE_TOUCH_ICON_PRECOMPOSED_PATH, FAVICON_PATH, HEALTH_PREFIX, HEALTH_READY_PATH, HeaderMapCarrier,
-    HealthProbe, LICENSE, RUSTFS_ADMIN_PREFIX, RequestContextLayer, VERSION, build_health_response_parts,
-    collect_probe_readiness, console_prefix,
+    APPLE_TOUCH_ICON_PATH, APPLE_TOUCH_ICON_PRECOMPOSED_PATH, FAVICON_PATH, HEALTH_COMPAT_LIVE_PATH, HEALTH_PREFIX,
+    HEALTH_READY_PATH, HeaderMapCarrier, LICENSE, RUSTFS_ADMIN_PREFIX, RequestContextLayer, VERSION, console_prefix,
 };
 use crate::version::{self, build};
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     body::Body,
     extract::Request,
     middleware,
@@ -55,11 +54,68 @@ use tower_http::trace::TraceLayer;
 use tracing::{Span, debug, error, info, instrument, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+/// An isolated management listener serves only the exported routes and files.
+#[derive(Clone, Copy)]
+pub(crate) struct ExportedConsoleRoutes;
+
+/// Only explicitly configured browser addresses may appear in the public HTML.
+#[derive(Clone)]
+pub(crate) struct ConsoleEndpoints(Arc<str>);
+
+impl ConsoleEndpoints {
+    pub(crate) fn from_env() -> std::io::Result<Option<Self>> {
+        let mut tags = String::new();
+        for (var, name) in [
+            (rustfs_config::ENV_RUSTFS_CONSOLE_S3_ENDPOINT, "rustfs-s3-endpoint"),
+            (rustfs_config::ENV_RUSTFS_CONSOLE_STS_ENDPOINT, "rustfs-sts-endpoint"),
+        ] {
+            if let Some(value) = std::env::var_os(var).filter(|value| !value.is_empty()) {
+                let url = value.to_str().and_then(public_console_endpoint).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("{var} requires an HTTP(S) URL without credentials, query or fragment"),
+                    )
+                })?;
+                let endpoint = quick_xml::escape::escape(url.as_str());
+                tags.push_str(&format!(r#"<meta name="{name}" content="{endpoint}">"#));
+            }
+        }
+        Ok((!tags.is_empty()).then(|| Self(tags.into())))
+    }
+}
+
+fn public_console_endpoint(value: &str) -> Option<url::Url> {
+    let (scheme, rest) = value.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split('/').next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || value.contains('\\')
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let url = url::Url::parse(value).ok()?;
+    let valid_host = match url.host()? {
+        url::Host::Domain(host) => !host.contains('*'),
+        url::Host::Ipv4(ip) => !ip.is_unspecified(),
+        url::Host::Ipv6(ip) => !ip.is_unspecified(),
+    };
+    (valid_host
+        && url.port() != Some(0)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then_some(url)
+}
+
 /// Static file handler
 ///
 /// Serves static files embedded in the binary via `rustfs-console-assets`.
-/// If the requested file is not found, it serves index.html as a fallback.
-/// If index.html is also not found, it returns a 404 Not Found response.
+/// Only the original Console listener retains the root index fallback.
 ///
 /// # Arguments:
 /// - `uri`: The request URI.
@@ -67,20 +123,41 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 /// # Returns:
 /// - An `impl IntoResponse` containing the static file content or a 404 response.
 ///
-async fn static_handler(uri: Uri) -> impl IntoResponse {
-    let mut path = uri.path().trim_start_matches('/');
+async fn static_handler(
+    uri: Uri,
+    exported: Option<axum::Extension<ExportedConsoleRoutes>>,
+    endpoints: Option<axum::Extension<ConsoleEndpoints>>,
+) -> impl IntoResponse {
+    // Nested fallbacks receive different paths for the mount point and its
+    // trailing-slash form. Resolve both against the same exported directory.
+    let path = uri
+        .path()
+        .strip_prefix(console_prefix())
+        .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+        .unwrap_or(uri.path());
+    // The management listener owns these aliases even when probes or the UI are disabled.
+    if matches!(path, HEALTH_PREFIX | HEALTH_COMPAT_LIVE_PATH | HEALTH_READY_PATH) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut path = path.trim_start_matches('/');
     if path.is_empty() {
         path = "index.html"
     }
 
+    let render = |path: &str, data| {
+        let mime_type = from_path(path).first_or_octet_stream();
+        let mut response = Response::builder().header("Content-Type", mime_type.to_string());
+        if endpoints.is_some() && path.ends_with(".html") {
+            response = response.header(http::header::CACHE_CONTROL, "no-store");
+        }
+        let tags = endpoints.as_deref().map_or("", |endpoints| endpoints.0.as_ref());
+        response
+            .body(Body::from(rewrite_console_asset(path, data, console_prefix(), tags)))
+            .unwrap()
+    };
     // Try the exact path first
     if let Some(data) = rustfs_console_assets::get(path) {
-        let mime_type = from_path(path).first_or_octet_stream();
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header("Content-Type", mime_type.to_string())
-            .body(Body::from(rewrite_console_asset(path, data, crate::server::console_prefix())))
-            .unwrap();
+        return render(path, data);
     }
 
     // For directory paths (with or without a trailing slash), try <path>/index.html
@@ -92,22 +169,16 @@ async fn static_handler(uri: Uri) -> impl IntoResponse {
         format!("{path}/index.html")
     };
     if let Some(data) = rustfs_console_assets::get(&index_path) {
-        let mime_type = from_path(&index_path).first_or_octet_stream();
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header("Content-Type", mime_type.to_string())
-            .body(Body::from(rewrite_console_asset(&index_path, data, crate::server::console_prefix())))
-            .unwrap();
+        return render(&index_path, data);
     }
 
-    // SPA fallback: serve root index.html for client-side routing
+    if exported.is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    // SPA fallback for legacy clients.
     if let Some(data) = rustfs_console_assets::get("index.html") {
-        let mime_type = from_path("index.html").first_or_octet_stream();
-        Response::builder()
-            .status(StatusCode::OK)
-            .header("Content-Type", mime_type.to_string())
-            .body(Body::from(rewrite_console_asset("index.html", data, crate::server::console_prefix())))
-            .unwrap()
+        render("index.html", data)
     } else {
         Response::builder()
             .status(StatusCode::NOT_FOUND)
@@ -116,9 +187,14 @@ async fn static_handler(uri: Uri) -> impl IntoResponse {
     }
 }
 
-fn rewrite_console_asset<'a>(path: &str, data: std::borrow::Cow<'a, [u8]>, prefix: &str) -> std::borrow::Cow<'a, [u8]> {
+fn rewrite_console_asset<'a>(
+    path: &str,
+    data: std::borrow::Cow<'a, [u8]>,
+    prefix: &str,
+    endpoint_tags: &str,
+) -> std::borrow::Cow<'a, [u8]> {
     let data = rewrite_console_base_path(path, data, prefix);
-    inject_runtime_config_into_html(path, data, crate::server::console_api_prefix())
+    inject_runtime_config_into_html(path, data, crate::server::console_api_prefix(), endpoint_tags)
 }
 
 // The console bundle reads NEXT_PUBLIC_API_PREFIX at runtime through its `process.env` polyfill.
@@ -127,19 +203,17 @@ fn inject_runtime_config_into_html<'a>(
     path: &str,
     data: std::borrow::Cow<'a, [u8]>,
     api_prefix: Option<&str>,
+    endpoint_tags: &str,
 ) -> std::borrow::Cow<'a, [u8]> {
     use std::borrow::Cow;
 
-    let Some(api_prefix) = api_prefix else {
-        return data;
-    };
-    if path.rsplit('.').next() != Some("html") {
+    if (api_prefix.is_none() && endpoint_tags.is_empty()) || !path.ends_with(".html") {
         return data;
     }
     let Ok(text) = std::str::from_utf8(&data) else {
         return data;
     };
-    match inject_runtime_config(text, api_prefix) {
+    match inject_runtime_config(text, api_prefix, endpoint_tags) {
         Some(html) => Cow::Owned(html.into_bytes()),
         None => data,
     }
@@ -147,17 +221,17 @@ fn inject_runtime_config_into_html<'a>(
 
 /// Inserts the runtime config as the first child of `<head>`. The prefix is validated URL-safe
 /// at startup, so it needs no JS escaping. Returns `None` when the document has no `<head>` tag.
-fn inject_runtime_config(html: &str, api_prefix: &str) -> Option<String> {
+fn inject_runtime_config(html: &str, api_prefix: Option<&str>, endpoint_tags: &str) -> Option<String> {
     let head = html.match_indices("<head").find_map(|(offset, tag)| {
         let after = offset + tag.len();
         matches!(html.as_bytes().get(after), Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'))
             .then(|| html[after..].find('>').map(|end| after + end + 1))
             .flatten()
     })?;
-    let script = format!(
+    let script = api_prefix.map_or_else(String::new, |api_prefix| format!(
         r#"<script>(function(){{var g=globalThis,p=g.process||{{}},e=p.env||{{}};e.NEXT_PUBLIC_API_PREFIX="{api_prefix}";p.env=e;g.process=p;}})()</script>"#
-    );
-    Some(format!("{}{script}{}", &html[..head], &html[head..]))
+    ));
+    Some(format!("{}{script}{endpoint_tags}{}", &html[..head], &html[head..]))
 }
 
 // Next exports bake the base path into HTML, chunk loaders, and RSC text payloads.
@@ -613,33 +687,7 @@ fn setup_console_middleware_stack(
         .route(FAVICON_PATH, get(static_handler))
         .route(&format!("{console_prefix}{LICENSE}"), get(license_handler))
         .route(&format!("{console_prefix}{VERSION}"), get(version_handler))
-        .nest(console_prefix, Router::new().fallback_service(get(static_handler)))
         .fallback_service(get(static_handler));
-
-    if rustfs_utils::get_env_bool(rustfs_config::ENV_HEALTH_ENDPOINT_ENABLE, rustfs_config::DEFAULT_HEALTH_ENDPOINT_ENABLE) {
-        app = app
-            .route(&format!("{console_prefix}{HEALTH_PREFIX}"), get(health_check).head(health_check))
-            .route(
-                &format!("{console_prefix}{}", crate::server::HEALTH_COMPAT_LIVE_PATH),
-                get(health_check).head(health_check),
-            )
-            .route(&format!("{console_prefix}{HEALTH_READY_PATH}"), get(health_check).head(health_check));
-    } else {
-        // Keep disabled health probes from falling through to the SPA fallback.
-        app = app
-            .route(
-                &format!("{console_prefix}{HEALTH_PREFIX}"),
-                get(health_route_disabled).head(health_route_disabled),
-            )
-            .route(
-                &format!("{console_prefix}{}", crate::server::HEALTH_COMPAT_LIVE_PATH),
-                get(health_route_disabled).head(health_route_disabled),
-            )
-            .route(
-                &format!("{console_prefix}{HEALTH_READY_PATH}"),
-                get(health_route_disabled).head(health_route_disabled),
-            );
-    }
 
     // Add comprehensive middleware layers using tower-http features
     app = app
@@ -735,114 +783,6 @@ fn setup_console_middleware_stack(
     app
 }
 
-/// Console health check handler with comprehensive health information
-///
-/// # Arguments:
-/// - `method`: The HTTP method of the request.
-///
-/// # Returns:
-/// - A `Response` containing the health check result.
-#[instrument]
-async fn health_check(
-    method: Method,
-    uri: Uri,
-    server_ctx: Option<Extension<Arc<crate::runtime_sources::ServerContextSlot>>>,
-) -> Response {
-    let probe = if uri.path().strip_prefix(console_prefix()) == Some(HEALTH_READY_PATH) {
-        HealthProbe::Readiness
-    } else {
-        HealthProbe::Liveness
-    };
-    let app_context = match server_ctx {
-        Some(Extension(server_ctx)) => server_ctx.installed_app_context(),
-        None => crate::runtime_sources::current_app_context(),
-    };
-    let object_traffic_health = app_context.map(|context| context.object_traffic_health());
-    let readiness_report = collect_probe_readiness(probe, object_traffic_health.as_deref()).await;
-    let uptime = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let response_parts =
-        build_health_response_parts(method.clone(), probe, readiness_report.as_ref(), "rustfs-console", Some(uptime), None);
-
-    let builder = Response::builder()
-        .status(response_parts.status_code)
-        .header("content-type", "application/json");
-
-    match method {
-        // GET: Returns complete JSON
-        Method::GET => {
-            let body_json = response_parts.payload.unwrap_or_else(|| {
-                serde_json::json!({
-                    "status": "error",
-                    "service": "rustfs-console",
-                })
-            });
-
-            // Return a minimal JSON when serialization fails to avoid panic
-            let body_str = serde_json::to_string(&body_json).unwrap_or_else(|e| {
-                error!(
-                    target: "rustfs::console::health",
-                    "failed to serialize health check body: {}",
-                    e
-                );
-                // Simplified back-up JSON
-                "{\"status\":\"error\",\"service\":\"rustfs-console\"}".to_string()
-            });
-            builder.body(Body::from(body_str)).unwrap_or_else(|e| {
-                error!(
-                    target: "rustfs::console::health",
-                    "failed to build GET health response: {}",
-                    e
-                );
-                Response::builder()
-                    .status(StatusCode::INTERNAL_SERVER_ERROR)
-                    .body(Body::from("failed to build response"))
-                    .unwrap_or_else(|_| Response::new(Body::from("")))
-            })
-        }
-
-        // HEAD: Only status + headers are returned, body is empty
-        Method::HEAD => builder.body(Body::empty()).unwrap_or_else(|e| {
-            error!(
-                target: "rustfs::console::health",
-                "failed to build HEAD health response: {}",
-                e
-            );
-            Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(Body::from("failed to build response"))
-                .unwrap_or_else(|e| {
-                    error!(
-                        target: "rustfs::console::health",
-                        "failed to build HEAD health empty response, reason: {}",
-                        e
-                    );
-                    Response::new(Body::from(""))
-                })
-        }),
-
-        // Other methods: 405
-        _ => Response::builder()
-            .status(StatusCode::METHOD_NOT_ALLOWED)
-            .header("allow", "GET, HEAD")
-            .body(Body::from("Method Not Allowed"))
-            .unwrap_or_else(|e| {
-                error!(
-                    target: "rustfs::console::health",
-                    "failed to build 405 response: {}",
-                    e
-                );
-                Response::new(Body::from("Method Not Allowed"))
-            }),
-    }
-}
-
-async fn health_route_disabled() -> StatusCode {
-    StatusCode::NOT_FOUND
-}
-
 /// Parse CORS allowed origins from configuration.
 ///
 /// When no origins are configured (None or an empty string), the layer is
@@ -919,9 +859,37 @@ mod tests {
     use std::io;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::{Arc, Mutex};
-    use temp_env::async_with_vars;
     use tower::ServiceExt;
     use tracing_subscriber::{Registry, layer::SubscriberExt};
+
+    #[tokio::test]
+    async fn management_console_serves_exported_files_without_masking_missing_routes() {
+        let legacy = make_console_server();
+        let management = legacy.clone().layer(axum::Extension(ExportedConsoleRoutes));
+        for (path, expected) in [
+            ("", StatusCode::OK),
+            ("/", StatusCode::OK),
+            ("/index.html", StatusCode::OK),
+            ("/route-fixture.txt", StatusCode::OK),
+            ("/_next/static/missing.js", StatusCode::NOT_FOUND),
+            ("/unknown-page/", StatusCode::NOT_FOUND),
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(format!("{}{path}", console_prefix()))
+                    .body(Body::empty())
+                    .unwrap();
+                let response = management.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), expected, "management {path}");
+            }
+        }
+        let request = Request::builder()
+            .uri(format!("{}/unknown-page/", console_prefix()))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(legacy.oneshot(request).await.unwrap().status(), StatusCode::OK);
+    }
 
     #[derive(Clone, Default)]
     struct SharedWriter {
@@ -1027,14 +995,12 @@ mod tests {
         assert!(!is_console_path("/rustfs/admin/v3/info"));
     }
 
-    // setup_console_middleware_stack reads ENV_HEALTH_ENDPOINT_ENABLE; serialise
-    // with other tests that override that env var to avoid cross-task leakage.
     #[tokio::test]
     #[serial]
     async fn console_middleware_stack_propagates_request_id_header() {
         let app = setup_console_middleware_stack(parse_cors_origins(None), false, 0, 30);
         let request = Request::builder()
-            .uri(format!("{CONSOLE_PREFIX}{HEALTH_PREFIX}"))
+            .uri(format!("{CONSOLE_PREFIX}{LICENSE}"))
             .body(Body::empty())
             .expect("failed to build request");
 
@@ -1046,83 +1012,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    #[serial]
-    async fn console_readiness_uses_the_request_server_object_progress() {
-        temp_env::async_with_vars([(rustfs_config::ENV_HEALTH_MINIMAL_RESPONSE_ENABLE, Some("false"))], async {
-            let object_traffic_health =
-                Arc::new(crate::app::object_traffic_health::ObjectTrafficHealth::enabled_for_test(Duration::ZERO));
-            let stalled = object_traffic_health
-                .track_write_storage()
-                .expect("write tracking must be enabled");
-            let app_context =
-                crate::app::gating_test_env::app_context_with_object_traffic_health(Arc::clone(&object_traffic_health)).await;
-            let server_ctx = crate::runtime_sources::ServerContextSlot::new();
-            assert!(server_ctx.install(app_context));
-
-            let response = health_check(
-                Method::GET,
-                format!("{CONSOLE_PREFIX}{HEALTH_READY_PATH}")
-                    .parse()
-                    .expect("console readiness URI"),
-                Some(Extension(server_ctx)),
-            )
-            .await;
-
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            let body = response
-                .into_body()
-                .collect()
-                .await
-                .expect("console readiness body")
-                .to_bytes();
-            let payload: serde_json::Value = serde_json::from_slice(&body).expect("console readiness JSON");
-            assert_eq!(payload["ready"], false);
-            assert_eq!(payload["degradedReasons"], serde_json::json!(["object_write_stalled"]));
-            drop(stalled);
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn console_liveness_omits_readiness_state() {
-        temp_env::async_with_vars([(rustfs_config::ENV_HEALTH_MINIMAL_RESPONSE_ENABLE, Some("false"))], async {
-            let object_traffic_health =
-                Arc::new(crate::app::object_traffic_health::ObjectTrafficHealth::enabled_for_test(Duration::ZERO));
-            let _stalled = object_traffic_health
-                .track_write_storage()
-                .expect("write tracking must be enabled");
-            let app_context =
-                crate::app::gating_test_env::app_context_with_object_traffic_health(Arc::clone(&object_traffic_health)).await;
-            let server_ctx = crate::runtime_sources::ServerContextSlot::new();
-            assert!(server_ctx.install(app_context));
-
-            let response = health_check(
-                Method::GET,
-                format!("{CONSOLE_PREFIX}{HEALTH_PREFIX}")
-                    .parse()
-                    .expect("console liveness URI"),
-                Some(Extension(server_ctx)),
-            )
-            .await;
-
-            assert_eq!(response.status(), StatusCode::OK);
-            let body = response
-                .into_body()
-                .collect()
-                .await
-                .expect("console liveness body")
-                .to_bytes();
-            let payload: serde_json::Value = serde_json::from_slice(&body).expect("console liveness JSON");
-            assert_eq!(payload["status"], "ok");
-            assert!(payload.get("ready").is_none());
-            assert!(payload.get("degradedReasons").is_none());
-        })
-        .await;
-    }
-
-    // setup_console_middleware_stack reads ENV_HEALTH_ENDPOINT_ENABLE (see above).
     #[tokio::test]
     #[serial]
     async fn console_rate_limit_rejects_over_limit_clients_with_429() {
@@ -1348,38 +1237,22 @@ mod tests {
         );
     }
 
-    // Mutates the global ENV_HEALTH_ENDPOINT_ENABLE env var; serialise to
-    // avoid leaking the override into other async tests in the same module.
     #[tokio::test]
-    #[serial]
-    async fn console_middleware_stack_hides_health_routes_when_disabled() {
-        async_with_vars([(rustfs_config::ENV_HEALTH_ENDPOINT_ENABLE, Some("false"))], async {
-            let app = setup_console_middleware_stack(parse_cors_origins(None), false, 0, 30);
-
-            let health_response = app
+    async fn console_middleware_stack_never_serves_html_for_probe_paths() {
+        let app = setup_console_middleware_stack(parse_cors_origins(None), false, 0, 30);
+        for suffix in [HEALTH_PREFIX, HEALTH_COMPAT_LIVE_PATH, HEALTH_READY_PATH] {
+            let response = app
                 .clone()
                 .oneshot(
                     Request::builder()
-                        .uri(format!("{CONSOLE_PREFIX}{HEALTH_PREFIX}"))
+                        .uri(format!("{CONSOLE_PREFIX}{suffix}"))
                         .body(Body::empty())
-                        .expect("failed to build health request"),
+                        .expect("health request"),
                 )
                 .await
-                .expect("health request should complete");
-            assert_eq!(health_response.status(), StatusCode::NOT_FOUND);
-
-            let readiness_response = app
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("{CONSOLE_PREFIX}{HEALTH_READY_PATH}"))
-                        .body(Body::empty())
-                        .expect("failed to build readiness request"),
-                )
-                .await
-                .expect("readiness request should complete");
-            assert_eq!(readiness_response.status(), StatusCode::NOT_FOUND);
-        })
-        .await;
+                .expect("health response");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{suffix}");
+        }
     }
 
     #[tokio::test]
@@ -1409,9 +1282,97 @@ mod tests {
 
 #[cfg(test)]
 mod console_asset_prefix_tests {
-    use super::{inject_runtime_config, inject_runtime_config_into_html, rewrite_console_asset};
+    use super::{
+        ConsoleEndpoints, inject_runtime_config, inject_runtime_config_into_html, public_console_endpoint, rewrite_console_asset,
+    };
     use crate::server::CONSOLE_PREFIX;
     use std::borrow::Cow;
+
+    #[test]
+    fn public_endpoints_are_inserted_into_html_independently_of_the_api_prefix() {
+        use rustfs_config::{ENV_RUSTFS_CONSOLE_S3_ENDPOINT as S3, ENV_RUSTFS_CONSOLE_STS_ENDPOINT as STS};
+
+        let html = b"<html><head><title>Console</title></head></html>";
+        temp_env::with_vars(
+            [
+                (S3, Some("https://objects.example:9443/a&b")),
+                (STS, Some("http://[::1]:9100/session")),
+            ],
+            || {
+                let tags = ConsoleEndpoints::from_env().unwrap().unwrap();
+                for prefix in [None, Some("/admin-proxy")] {
+                    let data = inject_runtime_config_into_html("users/index.html", Cow::Borrowed(html), prefix, &tags.0);
+                    let text = std::str::from_utf8(&data).unwrap();
+                    assert_eq!(text.matches("NEXT_PUBLIC_API_PREFIX").count(), usize::from(prefix.is_some()));
+                    assert_eq!(
+                        text.matches(r#"<meta name="rustfs-s3-endpoint" content="https://objects.example:9443/a&amp;b">"#)
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        text.matches(r#"<meta name="rustfs-sts-endpoint" content="http://[::1]:9100/session">"#)
+                            .count(),
+                        1
+                    );
+                    assert!(text.find("rustfs-sts-endpoint").unwrap() < text.find("<title>").unwrap());
+                }
+                let script = inject_runtime_config_into_html("app.js", Cow::Borrowed(html), None, &tags.0);
+                assert!(matches!(script, Cow::Borrowed(_)));
+            },
+        );
+        temp_env::with_vars([(S3, Some("https://objects.example")), (STS, None)], || {
+            let tags = ConsoleEndpoints::from_env().unwrap().unwrap();
+            assert!(!tags.0.contains("rustfs-sts-endpoint"));
+        });
+        temp_env::with_vars([(S3, Some("")), (STS, None)], || assert!(ConsoleEndpoints::from_env().unwrap().is_none()));
+    }
+
+    #[test]
+    fn invalid_public_endpoints_fail_without_echoing_the_value() {
+        for input in [
+            "relative",
+            "https:example.com",
+            "http:///example.com",
+            "file:///tmp",
+            "https://*",
+            "https://*.example",
+            "http://0.0.0.0:9000",
+            "http://0",
+            "http://[::]:9000",
+            "http://user:secret@host",
+            "https://host/?token",
+            "https://host/#fragment",
+            "https://host:0",
+            "https://host\\other",
+            "https://host\n/",
+        ] {
+            assert!(public_console_endpoint(input).is_none());
+        }
+        let key = rustfs_config::ENV_RUSTFS_CONSOLE_STS_ENDPOINT;
+        temp_env::with_vars(
+            [
+                (rustfs_config::ENV_RUSTFS_CONSOLE_S3_ENDPOINT, None),
+                (key, Some("https://user:sensitive@host")),
+            ],
+            || {
+                let error = ConsoleEndpoints::from_env().err().unwrap();
+                assert!(error.to_string().contains(key));
+                assert!(!error.to_string().contains("sensitive"));
+            },
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn public_endpoint_never_accepts_credentials_or_signed_parameters(raw in ".{0,300}") {
+            if let Some(url) = public_console_endpoint(&raw) {
+                proptest::prop_assert!(matches!(url.scheme(), "http" | "https"));
+                proptest::prop_assert!(url.has_host() && url.username().is_empty() && url.password().is_none());
+                proptest::prop_assert!(url.query().is_none() && url.fragment().is_none());
+                proptest::prop_assert_eq!(public_console_endpoint(url.as_str()), Some(url));
+            }
+        }
+    }
 
     #[test]
     fn rewrites_exported_assets_and_client_routes() {
@@ -1445,7 +1406,7 @@ mod console_asset_prefix_tests {
                 .replace("/rustfs/console", CONSOLE_PREFIX)
                 .replace("\\/rustfs\\/console", &CONSOLE_PREFIX.replace('/', "\\/"));
             assert_eq!(
-                rewrite_console_asset(path, Cow::Borrowed(input.as_bytes()), "/console").as_ref(),
+                rewrite_console_asset(path, Cow::Borrowed(input.as_bytes()), "/console", "").as_ref(),
                 expected.as_bytes(),
                 "{path}"
             );
@@ -1455,7 +1416,8 @@ mod console_asset_prefix_tests {
     #[test]
     fn restores_the_standard_path_from_an_oem_build() {
         let input = format!(r#"<script src="{CONSOLE_PREFIX}/_next/app.js"></script>"#);
-        let output = rewrite_console_asset("index.html", Cow::Borrowed(input.as_bytes()), rustfs_config::DEFAULT_CONSOLE_PREFIX);
+        let output =
+            rewrite_console_asset("index.html", Cow::Borrowed(input.as_bytes()), rustfs_config::DEFAULT_CONSOLE_PREFIX, "");
         assert_eq!(output.as_ref(), br#"<script src="/rustfs/console/_next/app.js"></script>"#);
     }
 
@@ -1468,10 +1430,10 @@ mod console_asset_prefix_tests {
             r#"["https://github.com/rustfs/console","/other{CONSOLE_PREFIX}","{CONSOLE_PREFIX}-extra","/console/index.html"]"#
         );
         assert_eq!(
-            rewrite_console_asset("app.js", Cow::Borrowed(input.as_bytes()), "/console").as_ref(),
+            rewrite_console_asset("app.js", Cow::Borrowed(input.as_bytes()), "/console", "").as_ref(),
             expected.as_bytes()
         );
-        let unchanged = rewrite_console_asset("app.js", Cow::Borrowed(input.as_bytes()), CONSOLE_PREFIX);
+        let unchanged = rewrite_console_asset("app.js", Cow::Borrowed(input.as_bytes()), CONSOLE_PREFIX, "");
         assert!(matches!(unchanged, Cow::Borrowed(_)));
         assert_eq!(unchanged.as_ref(), input.as_bytes());
     }
@@ -1484,7 +1446,7 @@ mod console_asset_prefix_tests {
             ("app.js", invalid_utf8.as_slice()),
             ("app.js", b"https://github.com/rustfs/console".as_slice()),
         ] {
-            let output = rewrite_console_asset(path, Cow::Borrowed(bytes), "/console");
+            let output = rewrite_console_asset(path, Cow::Borrowed(bytes), "/console", "");
             assert!(matches!(output, Cow::Borrowed(_)), "{path}");
             assert_eq!(output.as_ref(), bytes);
         }
@@ -1511,7 +1473,7 @@ mod console_asset_prefix_tests {
             ),
         ] {
             let output =
-                inject_runtime_config_into_html("index.html", Cow::Borrowed(input.as_bytes()), Some("/tools/rustfs/api"));
+                inject_runtime_config_into_html("index.html", Cow::Borrowed(input.as_bytes()), Some("/tools/rustfs/api"), "");
             assert_eq!(output.as_ref(), expected.as_bytes());
             assert_eq!(
                 std::str::from_utf8(&output)
@@ -1525,19 +1487,19 @@ mod console_asset_prefix_tests {
 
     #[test]
     fn runtime_config_requires_a_head_tag() {
-        assert_eq!(inject_runtime_config("<html><header></header></html>", "/p"), None);
+        assert_eq!(inject_runtime_config("<html><header></header></html>", Some("/p"), ""), None);
         let input = "<html><body></body></html>";
-        let output = inject_runtime_config_into_html("index.html", Cow::Borrowed(input.as_bytes()), Some("/p"));
+        let output = inject_runtime_config_into_html("index.html", Cow::Borrowed(input.as_bytes()), Some("/p"), "");
         assert!(matches!(output, Cow::Borrowed(_)));
     }
 
     #[test]
     fn runtime_config_is_absent_without_api_prefix_and_outside_html() {
         let html = "<html><head></head></html>";
-        let output = inject_runtime_config_into_html("index.html", Cow::Borrowed(html.as_bytes()), None);
+        let output = inject_runtime_config_into_html("index.html", Cow::Borrowed(html.as_bytes()), None, "");
         assert!(matches!(output, Cow::Borrowed(_)));
         assert!(matches!(
-            rewrite_console_asset("index.html", Cow::Borrowed(html.as_bytes()), CONSOLE_PREFIX),
+            rewrite_console_asset("index.html", Cow::Borrowed(html.as_bytes()), CONSOLE_PREFIX, ""),
             Cow::Borrowed(_)
         ));
         for (path, input) in [
@@ -1546,11 +1508,11 @@ mod console_asset_prefix_tests {
             ("data.json", "<head>"),
             ("logo.png", "<head>"),
         ] {
-            let output = inject_runtime_config_into_html(path, Cow::Borrowed(input.as_bytes()), Some("/p"));
+            let output = inject_runtime_config_into_html(path, Cow::Borrowed(input.as_bytes()), Some("/p"), "");
             assert!(matches!(output, Cow::Borrowed(_)), "{path}");
         }
         let invalid_utf8 = b"<head>\xff".as_slice();
-        let output = inject_runtime_config_into_html("index.html", Cow::Borrowed(invalid_utf8), Some("/p"));
+        let output = inject_runtime_config_into_html("index.html", Cow::Borrowed(invalid_utf8), Some("/p"), "");
         assert_eq!(output.as_ref(), invalid_utf8);
     }
 }

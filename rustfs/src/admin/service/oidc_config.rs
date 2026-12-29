@@ -73,6 +73,17 @@ fn restart_required_from_active_config(config: &ServerConfig, active_config: Opt
     load_oidc_config_snapshot(Some(config)) != load_oidc_config_snapshot(active_config)
 }
 
+pub(crate) async fn list_config_for_context(app: &crate::admin::runtime_sources::AppContext) -> Result<OidcConfigList> {
+    let config = read_admin_config_without_migrate(app.object_store())
+        .await
+        .map_err(OidcAdminConfigError::Load)?;
+    let active_config = app.server_config().get();
+    Ok(OidcConfigList {
+        snapshot: load_oidc_config_snapshot(Some(&config)),
+        restart_required: restart_required_from_active_config(&config, active_config.as_ref()),
+    })
+}
+
 pub(crate) async fn list_config() -> Result<OidcConfigList> {
     let config = load_server_config_from_store().await?;
     let context = current_app_context();

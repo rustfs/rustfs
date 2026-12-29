@@ -19,7 +19,7 @@ use super::{OpRow, Served, row};
 use crate::app::RequestEnvelope;
 use crate::app::bucket_usecase::{DefaultBucketUsecase, NotificationDestination};
 use crate::runtime_sources::AppContext;
-use crate::storage_api::server::http::access::authorize_bucket_request;
+use crate::storage_api::server::http::access::{REPLICA_REPAIR_DEPLOYMENT_HEADER, authorize_bucket_request};
 use futures::future::BoxFuture;
 use rustfs_gateway::{Req, Resp, dto, validate_versioning};
 use rustfs_gateway_types::persistence::{
@@ -56,14 +56,27 @@ impl Served for dto::GetBucketVersioning {
 
     fn execute(
         context: Option<Arc<AppContext>>,
-        _envelope: RequestEnvelope,
+        envelope: RequestEnvelope,
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
-            DefaultBucketUsecase::with_context(context)
+            let deployment_id = if envelope.credentials().is_some()
+                && envelope
+                    .headers()
+                    .get(REPLICA_REPAIR_DEPLOYMENT_HEADER)
+                    .is_some_and(|value| value == "true")
+            {
+                context.as_ref().and_then(|context| context.deployment_id().get())
+            } else {
+                None
+            };
+            let mut response = DefaultBucketUsecase::with_context(context)
                 .execute_get_bucket_versioning(request.into_input())
-                .await
-                .map(super::resp::<Self>)
+                .await?;
+            if let Some(value) = deployment_id.and_then(|id| http::HeaderValue::from_str(&id).ok()) {
+                response.headers.insert(REPLICA_REPAIR_DEPLOYMENT_HEADER, value);
+            }
+            Ok(super::resp::<Self>(response))
         })
     }
 }
@@ -116,8 +129,12 @@ impl Served for dto::DeleteBucketPolicy {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            let bucket = request.input().bucket.as_str();
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), bucket).await? {
+                return super::s3_express::execute_delete_bucket_policy(context.as_deref(), &target).await;
+            }
             DefaultBucketUsecase::with_context(context)
-                .execute_delete_bucket_policy(envelope, request.input().bucket.as_str())
+                .execute_delete_bucket_policy(envelope, bucket)
                 .await?;
             Ok(Resp::new(dto::DeleteBucketPolicyOutput::default()))
         })
@@ -141,6 +158,9 @@ impl Served for dto::PutBucketPolicy {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             let input = request.into_input();
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+                return super::s3_express::execute_put_bucket_policy(context.as_deref(), &target, &input.policy).await;
+            }
             DefaultBucketUsecase::with_context(context)
                 .execute_put_bucket_policy(envelope, input.bucket.as_str(), &input.policy)
                 .await?;
@@ -165,8 +185,12 @@ impl Served for dto::GetBucketPolicy {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            let input = request.into_input();
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+                return super::s3_express::execute_get_bucket_policy(context.as_deref(), &target).await;
+            }
             let output = DefaultBucketUsecase::with_context(context)
-                .execute_get_bucket_policy(request.into_input())
+                .execute_get_bucket_policy(input)
                 .await?;
             Ok(Resp::new(output))
         })

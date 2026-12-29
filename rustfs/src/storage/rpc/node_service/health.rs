@@ -224,20 +224,37 @@ impl NodeService {
 
     pub(super) fn handle_server_info<'a>(
         &'a self,
-        _request: Request<ServerInfoRequest>,
+        request: Request<ServerInfoRequest>,
     ) -> BoxFuture<'a, Result<Response<ServerInfoResponse>, Status>> {
         Box::pin(async move {
+            if request.into_inner().admin_v5_capabilities_only {
+                let capabilities = self.server_ctx.as_ref().and_then(|slot| {
+                    slot.installed_app_context()?;
+                    let mut capabilities = slot.admin_v5_peer_capabilities.get()?.clone();
+                    if slot.kms_reload_handler().is_none() {
+                        capabilities.methods.retain(|method| method != "ReloadKms");
+                    }
+                    Some(capabilities)
+                });
+                return Ok(Response::new(ServerInfoResponse {
+                    success: capabilities.is_some(),
+                    admin_v5_capabilities: capabilities,
+                    ..Default::default()
+                }));
+            }
             let info = get_local_server_property().await;
             match encode_msgpack_map(&info) {
                 Ok(buf) => Ok(Response::new(ServerInfoResponse {
                     success: true,
                     server_properties: buf.into(),
                     error_info: None,
+                    admin_v5_capabilities: None,
                 })),
                 Err(err) => Ok(Response::new(ServerInfoResponse {
                     success: false,
                     server_properties: Bytes::new(),
                     error_info: Some(err.to_string()),
+                    admin_v5_capabilities: None,
                 })),
             }
         })

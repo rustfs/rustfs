@@ -46,6 +46,7 @@ BUILD_ONLY=${BUILD_ONLY:-0}
 SKIP_BUILD=${SKIP_BUILD:-0}
 USE_PREBUILT_BINARY=${USE_PREBUILT_BINARY:-0}
 PREBUILT_BINARY_DIR=${PREBUILT_BINARY_DIR:-}
+FUZZ_TOOLCHAIN=${FUZZ_TOOLCHAIN:-nightly}
 FUZZ_CODEGEN_UNITS=${FUZZ_CODEGEN_UNITS:-}
 
 case "$MAX_TOTAL_TIME" in
@@ -79,7 +80,7 @@ mkdir -p "$ARTIFACT_ROOT"
 # All buildable fuzz bins registered in fuzz/Cargo.toml. Keep in sync with the
 # smoke/nightly matrices in .github/workflows/fuzz.yml. The *_storage_api.rs
 # files are `mod` submodules of their parent targets, not standalone bins.
-targets="admission_permit archive_extract bucket_resync_status bucket_validation fuzz_admin_inputs fuzz_bitrot_framing fuzz_compression_stream fuzz_delete_legacy_ambiguous fuzz_delete_log_record fuzz_delete_metadata_quorum fuzz_erasure_range_decode fuzz_extract_quota fuzz_filemeta_decode fuzz_filemeta_version_history fuzz_http1_etag fuzz_iam_policy_eval fuzz_kms_envelope fuzz_lifecycle_version_selection fuzz_list_objects_v1_marker fuzz_multipart_checksum fuzz_multipart_list_parts_quorum fuzz_multipart_read_ranges fuzz_multipool_read_quorum fuzz_s3_select_sql fuzz_s3_sigv4_and_xml fuzz_usage_cache_pages fuzz_usage_observation grpc_connection_generation heal_admission local_metadata notify_xml path_containment peer_ip_snapshot policy_ingress replication_expired_retention s3_http_operation_attribution sigv4_request"
+targets="admission_permit archive_extract bucket_resync_status bucket_validation express_append_meta express_binding express_listing express_rename_journal express_session fuzz_admin_inputs fuzz_aws_chunked_and_checksums fuzz_bitrot_framing fuzz_compression_stream fuzz_crypto_jwt_encdec_license fuzz_delete_legacy_ambiguous fuzz_delete_log_record fuzz_delete_metadata_quorum fuzz_diagnostics_cgroup_and_vendored fuzz_distributed_lock_and_config fuzz_erasure_range_decode fuzz_extract_quota fuzz_filemeta_decode fuzz_filemeta_version_history fuzz_http1_etag fuzz_iam_federation_and_keystone fuzz_iam_policy_eval fuzz_internode_protos fuzz_kms_envelope fuzz_kv_and_object_cache fuzz_lifecycle_version_selection fuzz_list_objects_v1_marker fuzz_migration_and_site_replication fuzz_multipart_checksum fuzz_multipart_list_parts_quorum fuzz_multipart_read_ranges fuzz_multipool_read_quorum fuzz_multiprotocol_wire fuzz_rio_v2_compress_and_dare fuzz_s3_headers_tagging_and_governance fuzz_s3_select_sql fuzz_s3_sigv4_and_xml fuzz_s3tables_and_iceberg_rest fuzz_s3vectors_protocol fuzz_sse_and_tls_material fuzz_trusted_proxies_forwarding fuzz_usage_cache_pages fuzz_usage_observation grpc_connection_generation heal_admission local_metadata notify_xml path_containment peer_ip_snapshot policy_ingress replication_expired_retention s3_http_operation_attribution sigv4_request"
 registered_targets="$targets"
 if [ -n "$FUZZ_TARGET" ]; then
     requested=$(printf '%s' "$FUZZ_TARGET" | tr ',' ' ')
@@ -147,7 +148,7 @@ cargo_fuzz_target() {
     if [ -n "$FUZZ_CODEGEN_UNITS" ]; then
         set -- --codegen-units "$FUZZ_CODEGEN_UNITS" "$@"
     fi
-    cargo +nightly fuzz "$fuzz_command" "$@"
+    cargo "+${FUZZ_TOOLCHAIN}" fuzz "$fuzz_command" "$@"
 }
 
 # cargo-fuzz accepts one target or all enabled bins. For two or more core
@@ -167,11 +168,11 @@ if [ "$SKIP_BUILD" != "1" ]; then
         if [ "$core_count" -gt 1 ]; then
             core_target=""
         fi
-        echo "==> cargo +nightly fuzz build ${core_target:-(core targets)}"
+        echo "==> cargo +${FUZZ_TOOLCHAIN} fuzz build ${core_target:-(core targets)}"
         cargo_fuzz_target build "$core_target"
     fi
     if [ "$build_select" = "1" ]; then
-        echo "==> cargo +nightly fuzz build fuzz_s3_select_sql"
+        echo "==> cargo +${FUZZ_TOOLCHAIN} fuzz build fuzz_s3_select_sql"
         cargo_fuzz_target build fuzz_s3_select_sql
     fi
 fi
@@ -182,9 +183,9 @@ if [ "$BUILD_ONLY" = "1" ]; then
 fi
 
 if [ "$USE_PREBUILT_BINARY" = "1" ]; then
-    toolchain=${FUZZ_BUILD_TOOLCHAIN:-$(RUSTUP_AUTO_INSTALL=0 rustc +nightly --version 2>/dev/null || printf 'prebuilt')}
+    toolchain=${FUZZ_BUILD_TOOLCHAIN:-$(RUSTUP_AUTO_INSTALL=0 rustc "+${FUZZ_TOOLCHAIN}" --version 2>/dev/null || printf 'prebuilt')}
 else
-    toolchain=$(RUSTUP_AUTO_INSTALL=0 rustc +nightly --version 2>/dev/null || RUSTUP_AUTO_INSTALL=0 rustc --version 2>/dev/null || printf 'unknown')
+    toolchain=$(RUSTUP_AUTO_INSTALL=0 rustc "+${FUZZ_TOOLCHAIN}" --version 2>/dev/null || RUSTUP_AUTO_INSTALL=0 rustc --version 2>/dev/null || printf 'unknown')
 fi
 
 # Phase 2: run each target (incremental — no recompilation if already built)
@@ -221,6 +222,11 @@ for target in $targets; do
 
     started_epoch=$(date +%s)
     exit_code=0
+    dict_file="$FUZZ_DIR/dictionaries/$target.dict"
+    set --
+    if [ -f "$dict_file" ]; then
+        set -- "-dict=$dict_file"
+    fi
 
     if [ "$USE_PREBUILT_BINARY" = "1" ]; then
         binary_dir="$PREBUILT_BINARY_DIR"
@@ -238,13 +244,13 @@ for target in $targets; do
         fi
         echo "==> $binary_path (-max_total_time=$MAX_TOTAL_TIME, -seed=$seed, -artifact_prefix=$artifact_dir/, corpus=$corpus_dir)"
         set +e
-        "$binary_path" -max_total_time="$MAX_TOTAL_TIME" -seed="$seed" -artifact_prefix="$artifact_dir/" "$corpus_dir"
+        "$binary_path" -max_total_time="$MAX_TOTAL_TIME" -seed="$seed" -artifact_prefix="$artifact_dir/" "$@" "$corpus_dir"
         exit_code=$?
         set -e
     else
-        echo "==> cargo +nightly fuzz run $target (-max_total_time=$MAX_TOTAL_TIME, -seed=$seed, -artifact_prefix=$artifact_dir/)"
+        echo "==> cargo +${FUZZ_TOOLCHAIN} fuzz run $target (-max_total_time=$MAX_TOTAL_TIME, -seed=$seed, -artifact_prefix=$artifact_dir/)"
         set +e
-        cargo_fuzz_target run "$target" -- -max_total_time="$MAX_TOTAL_TIME" -seed="$seed" -artifact_prefix="$artifact_dir/"
+        cargo_fuzz_target run "$target" -- -max_total_time="$MAX_TOTAL_TIME" -seed="$seed" -artifact_prefix="$artifact_dir/" "$@"
         exit_code=$?
         set -e
     fi

@@ -59,6 +59,10 @@ pub const SUFFIX_CRC: &str = "crc";
 /// MinIO encrypts the same on-disk field for SSE objects, so readers must not
 /// decode encrypted-object checksums unless this marker is present.
 pub const SUFFIX_PLAINTEXT_CHECKSUM: &str = "plaintext-checksum";
+/// Marks an SSE-KMS multipart upload whose Bucket Key came from the bucket
+/// encryption default instead of an explicit request header. Later multipart
+/// policy conditions keep the bucket-key condition absent to match initiation.
+pub const SUFFIX_BUCKET_KEY_INHERITED: &str = "bucket-key-inherited";
 /// JSON-encoded per-part S3 checksum maps retained across raw data movement.
 pub const SUFFIX_PART_CHECKSUMS: &str = "part-checksums";
 pub const SUFFIX_TRANSITION_STATUS: &str = "transition-status";

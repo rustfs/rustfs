@@ -434,7 +434,7 @@ async fn enable_notify_module(env: &RustFSTestEnvironment) -> TestResult {
         "notify_enabled": true,
         "audit_enabled": false,
     });
-    let url = format!("{}/rustfs/admin/v3/module-switches", env.url);
+    let url = format!("{}/rustfs/admin/v3/module-switches", env.management_url()?);
     let response = signed_admin_request(env, http::Method::PUT, &url, Some(payload.to_string().into_bytes())).await?;
     if response.status() != StatusCode::OK {
         let status = response.status();
@@ -466,7 +466,7 @@ async fn configure_webhook_target_with_key_values(
             .map(|(key, value)| serde_json::json!({ "key": key, "value": value }))
             .collect::<Vec<_>>(),
     });
-    let url = format!("{}/rustfs/admin/v3/target/notify_webhook/{target_name}", env.url);
+    let url = format!("{}/rustfs/admin/v3/target/notify_webhook/{target_name}", env.management_url()?);
     let response = signed_admin_request(env, http::Method::PUT, &url, Some(payload.to_string().into_bytes())).await?;
     let status = response.status();
     if status != StatusCode::OK {
@@ -481,7 +481,7 @@ async fn configure_webhook_target_with_key_values(
 /// race target activation.
 async fn wait_for_target_registered(env: &RustFSTestEnvironment, target_name: &str) -> TestResult {
     let suffix = format!(":{target_name}:webhook");
-    let url = format!("{}/rustfs/admin/v3/target/arns", env.url);
+    let url = format!("{}/rustfs/admin/v3/target/arns", env.management_url()?);
     for _ in 0..80 {
         let response = signed_admin_request(env, http::Method::GET, &url, None).await?;
         if response.status() == StatusCode::OK {
@@ -496,7 +496,7 @@ async fn wait_for_target_registered(env: &RustFSTestEnvironment, target_name: &s
 }
 
 async fn wait_for_target_online(env: &RustFSTestEnvironment, target_name: &str) -> TestResult {
-    let url = format!("{}/rustfs/admin/v3/target/list", env.url);
+    let url = format!("{}/rustfs/admin/v3/target/list", env.management_url()?);
     for _ in 0..40 {
         let response = signed_admin_request(env, http::Method::GET, &url, None).await?;
         if response.status() == StatusCode::OK {
@@ -603,7 +603,7 @@ fn assert_generated_request_id_correlation(record: &Value, request_id: &str) {
 async fn test_https_webhook_target_delivers_event_with_notify_env_enabled() -> TestResult {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     let ca_path = Path::new(&env.temp_dir).join("https-webhook-ca.pem");
     let mut collector = spawn_https_event_collector(&ca_path)?;
     let allowed_origin = endpoint_origin(collector.endpoint())?;
@@ -660,7 +660,7 @@ async fn test_webhook_event_delivery_and_filtering() -> TestResult {
     let (endpoint, mut rx, handle) = spawn_event_collector().await?;
     let allowed_origin = endpoint_origin(&endpoint)?;
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], &[(ENV_OUTBOUND_ALLOW_ORIGINS, allowed_origin.as_str())])
         .await?;
     enable_notify_module(&env).await?;
@@ -876,7 +876,7 @@ async fn test_webhook_subscriptions_follow_bucket_incarnation() -> TestResult {
 
     let (endpoint, mut rx, collector) = spawn_event_collector().await?;
     let allowed_origin = endpoint_origin(&endpoint)?;
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], &[(ENV_OUTBOUND_ALLOW_ORIGINS, allowed_origin.as_str())])
         .await?;
     enable_notify_module(&env).await?;
@@ -953,7 +953,7 @@ async fn test_webhook_redelivers_event_after_target_recovers() -> TestResult {
     let (setup_tx, _setup_rx) = mpsc::unbounded_channel();
     let setup_handle = serve_event_collector(listener, setup_tx);
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], &[(ENV_OUTBOUND_ALLOW_ORIGINS, allowed_origin.as_str())])
         .await?;
     enable_notify_module(&env).await?;
@@ -1038,7 +1038,7 @@ async fn test_webhook_metadata_mutations_keep_verified_bucket_identity() -> Test
     init_logging();
     let (endpoint, mut rx, collector) = spawn_event_collector().await?;
     let allowed_origin = endpoint_origin(&endpoint)?;
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], &[(ENV_OUTBOUND_ALLOW_ORIGINS, allowed_origin.as_str())])
         .await?;
     enable_notify_module(&env).await?;
@@ -1141,7 +1141,7 @@ async fn test_repeated_hotkey_versionless_bulk_delete_commits_one_marker_and_one
 
     let (endpoint, mut rx, collector) = spawn_event_collector().await?;
     let allowed_origin = endpoint_origin(&endpoint)?;
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_with_env(vec![], &[(ENV_OUTBOUND_ALLOW_ORIGINS, allowed_origin.as_str())])
         .await?;
     enable_notify_module(&env).await?;

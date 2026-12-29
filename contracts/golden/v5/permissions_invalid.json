@@ -1,0 +1,14 @@
+{
+  "error": {
+    "code": 400,
+    "details": [
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        "domain": "admin.rustfs.com",
+        "reason": "INVALID_REQUEST"
+      }
+    ],
+    "message": "The request is invalid.",
+    "status": "INVALID_ARGUMENT"
+  }
+}

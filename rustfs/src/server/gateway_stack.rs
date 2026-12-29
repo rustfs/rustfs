@@ -51,6 +51,7 @@
 mod admin;
 pub(in crate::server) mod compatibility;
 mod control_plane;
+mod express_listing;
 pub(in crate::server) mod indeterminate_audit;
 mod reserved_console;
 
@@ -69,9 +70,9 @@ use http::{Extensions, Request, Response};
 use rustfs_config::{MAX_SINGLE_PUT_OBJECT_SIZE, RUSTFS_REGION};
 use rustfs_gateway::{
     AssemblyError, Authorizer, BoxFuture, BucketName, BucketOwnerError, BucketOwnerSource, ClientAddr, ConnectionIntent,
-    DEFAULT_MAX_BUFFERED_BODY_BYTES, HandlerDeadlineClass, HandlerDeadlineConfig, Limits, MintedTraces, PlaintextCustomerKeyAck,
-    RegionSet, RequestBodyDeadlineConfig, ServiceBuilder, ServiceConfig, SigV4Authenticator, SseConfig, TransportSecurity,
-    connection_intent_of, max_framed_upload_bytes,
+    DEFAULT_MAX_BUFFERED_BODY_BYTES, HandlerDeadlineClass, HandlerDeadlineConfig, Limits, MintedTraces, Observer,
+    PlaintextCustomerKeyAck, RegionSet, RequestBodyDeadlineConfig, RequestEvent, ServiceBuilder, ServiceConfig,
+    SigV4Authenticator, SseConfig, TransportSecurity, connection_intent_of, max_framed_upload_bytes,
 };
 #[cfg(test)]
 use rustfs_gateway::{Decision, decide_with};
@@ -85,6 +86,29 @@ use rustfs_trusted_proxies::ClientInfo;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// The handler already encoded any IAM denial in JSON. At this edge a
+/// rejected signature or expired session still has a gateway S3 error.
+fn v5_gateway_status<B>(response: &Response<B>) -> http::StatusCode {
+    use http::StatusCode;
+    let code = response
+        .extensions()
+        .get::<rustfs_gateway::S3Error>()
+        .and_then(|error| error.code());
+    // The canonicalizer also uses AuthorizationHeaderMalformed for duplicate
+    // query names. Keep its 400 so a bad request cannot expire a valid session.
+    match response.status() {
+        _ if code == Some(&rustfs_gateway::ErrorCode::EXPIRED_TOKEN) => StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN
+            if code.is_some_and(|code| code.as_str() == crate::admin::handlers::admin_v5::UPLOAD_PERMISSION_DENIED) =>
+        {
+            StatusCode::FORBIDDEN
+        }
+        StatusCode::FORBIDDEN => StatusCode::UNAUTHORIZED,
+        StatusCode::NOT_IMPLEMENTED => StatusCode::NOT_FOUND,
+        status => status,
+    }
+}
 
 /// What the assembly takes from the server it is built for.
 #[derive(Clone)]
@@ -179,6 +203,15 @@ pub(crate) struct GatewayStack {
     object_lambda_fallback: Option<rustfs_gateway::S3Service>,
 }
 
+struct GatewayResponseAudit;
+
+impl Observer for GatewayResponseAudit {
+    fn on_response(&self, event: &RequestEvent<'_>) {
+        indeterminate_audit::IndeterminateAudit.on_response(event);
+        control_plane::audit_bucket_mutation(event);
+    }
+}
+
 impl GatewayStack {
     /// Assembles the gateway stack for one server.
     ///
@@ -191,6 +224,7 @@ impl GatewayStack {
         // servers, not only when optional protocol gateways (FTP/FTPS/WebDAV/SFTP) are enabled.
         rustfs_io_metrics::init_s3_metrics();
         rustfs_io_metrics::init_list_objects_metrics();
+        crate::app::express_usecase::install_express_sync_hook(Arc::clone(&assembly.server_ctx));
         compatibility::init_metrics();
         let iam = Arc::new(ServerIam {
             server_ctx: Arc::clone(&assembly.server_ctx),
@@ -315,6 +349,10 @@ impl GatewayStack {
         })?;
         let checks = compatibility::checks()?;
         let hosts = compatibility::hosts(&assembly.server_domains, &checks)?;
+        let strict_paths = checks.contains(&rustfs_gateway::RustfsStrictCheck::Paths);
+        if *assembly.server_ctx.admin_v5_strict_paths.get_or_init(|| strict_paths) != strict_paths {
+            return Err(GatewayAssemblyError::StrictChecks);
+        }
         // Every legacy RustFS reading of a request, a credential scope and an answer, in the
         // gateway's one reviewable preset; its other half is on the authenticator.
         let credentials = Arc::new(IamCredentials::new(iam, root));
@@ -334,7 +372,7 @@ impl GatewayStack {
             ))
             .authorizer(authorizer)
             .authz_audit(indeterminate_audit::IndeterminateAudit)
-            .observer(indeterminate_audit::IndeterminateAudit)
+            .observer(GatewayResponseAudit)
             .bucket_owner_source(ReportedOwner(owner().id.map(Arc::from)))
             // Both gates follow the deployment setting; transport facts remain per request.
             .sse_config(if require_tls() {
@@ -344,7 +382,7 @@ impl GatewayStack {
                     PlaintextCustomerKeyAck::i_understand_customer_keys_will_be_sent_in_the_clear(),
                 )
             })
-            .host_resolver(hosts)
+            .host_resolver(express_listing::ListingHosts(hosts))
             // The fallback only: `attach_host_facts` hands RustFS's own identifier over.
             .trace_source(MintedTraces::with_uuid_request_ids());
         let builder = if assembly.keystone_auth.is_some() {
@@ -357,6 +395,15 @@ impl GatewayStack {
         };
         let (builder, _settings) = builder.config(service_config(assembly.body_read_timeout, DEFAULT_MAX_BUFFERED_BODY_BYTES));
         Ok(builder)
+    }
+
+    /// Select is the one read-only S3 POST. Use the dispatching service's
+    /// exact route selection, including conflicts with write selectors.
+    pub(super) fn is_select(&self, head: &http::request::Parts) -> bool {
+        matches!(
+            self.service.classify(head),
+            rustfs_gateway::Classification::Operation("SelectObjectContent")
+        )
     }
 
     /// Answers one request on the gateway stack, with the host's facts attached.
@@ -414,6 +461,17 @@ impl GatewayStack {
         // `Connection` is an HTTP/1 header; HTTP/2 and HTTP/3 forbid it and end only the stream.
         let http1 = request.version() < http::Version::HTTP_2;
         let is_head = request.method() == http::Method::HEAD;
+        let v5 = self.control_plane && crate::admin::route_table::is_admin_v5_path(request.uri().path());
+        let oidc = v5 && crate::admin::handlers::oidc::is_v5_oidc_path(request.uri().path());
+        // The v5 GET methods have no payload. A body-discarding codec
+        // must never turn a request with data into a successful signed read.
+        let v5_body = v5
+            && request.method() == http::Method::GET
+            && (request.headers().contains_key(http::header::TRANSFER_ENCODING)
+                || request.headers().get(http::header::CONTENT_LENGTH).is_some_and(|v| v != "0")
+                || (!request.body().is_end_stream() && request.body().size_hint().exact() != Some(0)));
+        let list_directory = !self.control_plane && express_listing::is_directory_listing(&request);
+        let read_only = is_head || request.method() == http::Method::GET;
         let service = match self.object_lambda_fallback.as_ref() {
             Some(fallback) if crate::admin::router::object_lambda_target(request.method(), request.uri()).is_some() => {
                 fallback.clone()
@@ -421,6 +479,21 @@ impl GatewayStack {
             _ => self.service.clone(),
         };
         async move {
+            if v5 && (!valid || unsigned_extension_refusal.is_some() || v5_body) {
+                let status = if v5_body {
+                    http::StatusCode::BAD_REQUEST
+                } else {
+                    http::StatusCode::UNAUTHORIZED
+                };
+                let mut response = Response::new(rustfs_gateway::Body::empty());
+                crate::admin::handlers::admin_v5::write_error(&mut response, status, is_head, rustfs_gateway::Body::from_bytes);
+                if http1 {
+                    response
+                        .headers_mut()
+                        .insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+                }
+                return response;
+            }
             if !valid {
                 let mut response = Response::new(rustfs_gateway::Body::empty());
                 *response.status_mut() = http::StatusCode::FORBIDDEN;
@@ -438,11 +511,28 @@ impl GatewayStack {
             // left unread in a detached task of its own, which takes the body away from
             // `EarlyResponseBodyService`, the drain the HTTP/1-2 shutdown accounting owns. The
             // adapter's connection verdict is kept.
-            let mut response = if signed_empty_payload {
-                service.call(request.map(control_plane::SignedEmptyBody::new)).await
-            } else {
-                service.call(request).await
+            // Enter both task-local scopes before constructing the service future.
+            // Synchronous dispatch and subsequent polls must see the same request.
+            let dispatch = async move {
+                if signed_empty_payload {
+                    service.call(request.map(control_plane::SignedEmptyBody::new)).await
+                } else {
+                    service.call(request).await
+                }
             };
+            let call = express_listing::DIRECTORY_LISTING.scope(list_directory, dispatch);
+            let mut response = crate::app::express_usecase::with_request_read_scope(read_only, call).await;
+            if v5
+                && !response.status().is_success()
+                && !(oidc && response.status().is_redirection())
+                && !response
+                    .headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .is_some_and(|v| v == "application/json")
+            {
+                let status = v5_gateway_status(&response);
+                crate::admin::handlers::admin_v5::write_error(&mut response, status, is_head, rustfs_gateway::Body::from_bytes);
+            }
             if track_plaintext_post_ssec && is_plaintext_ssec_refusal_response(&response) {
                 report_plaintext_ssec();
             }
@@ -655,6 +745,7 @@ pub(super) fn service_config(body_read_timeout: Duration, max_buffered_body_byte
         .without_deadline(HandlerDeadlineClass::Extended)
         .without_commit_progress_deadline();
     ServiceConfig::new(max_buffered_body_bytes)
+        .with_signed_admin_json_body_ceiling(8 * 1024 * 1024)
         .with_implicit_sigv4_payload_under(
             rustfs_gateway_dialect_rustfs_admin::TABLE_CATALOG_PREFIXES,
             &[rustfs_gateway::sig::SigService::S3, rustfs_gateway::sig::SigService::S3Tables],

@@ -38,6 +38,9 @@ impl ObservedBucketUsage {
             sources_total: self.sources,
             partial: false,
             converged: true,
+            scanner_epoch: 0,
+            scanner_cycle: 0,
+            active_scanner_cycle_max: None,
             blocker: None,
         })
     }
@@ -53,6 +56,32 @@ pub struct AdminUsageSnapshot {
     pub observed_buckets: HashMap<String, ObservedBucketUsage>,
     pub initial_scan_progress: HashMap<String, BucketScanProgress>,
     pub unmeasured_buckets: Vec<String>,
+}
+
+impl AdminUsageSnapshot {
+    /// Select completed measurements for an authorized page whose live bucket
+    /// identities were obtained in one read of the serving metadata index.
+    /// Unlike a progress view, this does not probe individual buckets or objects.
+    ///
+    /// # Errors
+    /// Fails when the persisted snapshot cannot be read or validated.
+    pub async fn load_for_page(
+        store: Arc<ECStore>,
+        incarnations: &HashMap<String, String>,
+    ) -> Result<HashMap<String, BucketUsageInfo>, Error> {
+        if incarnations.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (raw, source) = load_data_usage_snapshot(store.clone()).await?;
+        let certified =
+            if source.is_authoritative() && (raw.is_completed_usage_baseline() || raw.has_usage_bootstrap_marker_shape()) {
+                load_certified_buckets(store, &raw).await?
+            } else {
+                None
+            };
+        let names = incarnations.keys().cloned().collect::<Vec<_>>();
+        Ok(project_completed_bucket_usage(raw, source, certified, incarnations, &names)?.buckets_usage)
+    }
 }
 
 pub(super) fn initial_progress_allowed(previous: Option<&BucketUsageInfo>, incarnation: uuid::Uuid) -> bool {
@@ -130,6 +159,7 @@ pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) 
     if healthy {
         collect_observed_buckets(&raw, &incarnations, None, &mut observed_buckets);
     }
+    let bootstrap_fence_raw = raw.has_usage_bootstrap_marker_shape().then(|| raw.clone());
     let usage = project_completed_bucket_usage(raw, source, certified, &incarnations, buckets)?;
     initial_scan_progress.retain(|bucket, _| !usage.buckets_usage.contains_key(bucket));
     let mut unmeasured_buckets = buckets
@@ -148,15 +178,28 @@ pub async fn load_admin_usage_snapshot(store: Arc<ECStore>, buckets: &[String]) 
     if healthy
         && !buckets.is_empty()
         && let Ok(Ok(Some(companion))) = tokio::time::timeout_at(deadline, load_observed_data_usage_snapshot(store.clone())).await
-        && companion.usage_snapshot_authoritative_baseline == Some(baseline)
     {
-        let missing = unmeasured_buckets
-            .iter()
-            .filter(|name| !incarnations.contains_key(*name) && companion.usage_snapshot_bucket_observations.contains_key(*name))
-            .cloned()
-            .collect();
-        incarnations.extend(current_admin_bucket_incarnations(store, missing, deadline).await);
-        collect_observed_buckets(&companion, &incarnations, Some(baseline), &mut observed_buckets);
+        let observed_against = if companion.usage_snapshot_authoritative_baseline == Some(baseline) {
+            Some(baseline)
+        } else if bootstrap_fence_raw
+            .as_ref()
+            .is_some_and(|raw| super::has_observations_from_same_bootstrap(&companion, raw))
+        {
+            companion.usage_snapshot_authoritative_baseline
+        } else {
+            None
+        };
+        if let Some(observed_against) = observed_against {
+            let missing = unmeasured_buckets
+                .iter()
+                .filter(|name| {
+                    !incarnations.contains_key(*name) && companion.usage_snapshot_bucket_observations.contains_key(*name)
+                })
+                .cloned()
+                .collect();
+            incarnations.extend(current_admin_bucket_incarnations(store, missing, deadline).await);
+            collect_observed_buckets(&companion, &incarnations, Some(observed_against), &mut observed_buckets);
+        }
     }
     observed_buckets.retain(|bucket, observed| {
         certifications

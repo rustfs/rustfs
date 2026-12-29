@@ -12,7 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{GroupEdit, GroupInfo, MappedPolicy, Store, UserType};
+pub(crate) mod initial_access;
+pub(crate) mod policy_binding;
+pub(crate) mod policy_edit;
+pub(crate) mod references;
+pub(crate) mod service_edit;
+pub(crate) mod user_edit;
+
+use super::{GroupEdit, GroupInfo, GroupRecord, MappedPolicy, Store, UserType};
 use crate::error::{Error, Result, is_err_config_not_found, is_err_no_such_group};
 use crate::storage_api::object_store::WriteCommitGuard;
 use crate::{
@@ -100,7 +107,7 @@ impl DelegationOwnerIdentity {
     }
 }
 
-fn validate_iam_record_name(name: &str) -> Result<()> {
+pub(crate) fn validate_iam_record_name(name: &str) -> Result<()> {
     if matches!(name, "" | "." | "..") || name.contains(['/', '\\', '\0']) {
         return Err(Error::InvalidArgument);
     }
@@ -279,6 +286,12 @@ pub(crate) fn decrypt_iam_blob(data: &[u8]) -> Result<Vec<u8>> {
     ObjectStore::decrypt_data_with_source(data).map(|outcome| outcome.plain)
 }
 
+/// MFA enrollment uses the IAM master key. Never try a different instance's
+/// process-wide root credentials when reading an administrative summary.
+pub(crate) fn decrypt_mfa_summary_blob(data: &[u8]) -> Result<Vec<u8>> {
+    ObjectStore::decrypt_data_with_keys(data, false).map(|outcome| outcome.plain)
+}
+
 #[derive(Clone)]
 pub struct ObjectStore {
     object_api: Arc<ArcSwap<IamStore>>,
@@ -288,10 +301,46 @@ struct ObjectGroupEdit {
     api: Arc<IamStore>,
     path: String,
     policy_path: String,
+    mode: GroupWriteMode,
     guard: WriteCommitGuard,
 }
 
+enum GroupWriteMode {
+    CreateOnly,
+    Legacy,
+    Conditional(WriteCommitGuard),
+}
+
 impl ObjectGroupEdit {
+    async fn acquire(api: Arc<IamStore>, name: &str) -> Result<Self> {
+        // Every group writer takes .txn before the object lock. The target
+        // guard for conditional edits also excludes background IAM rewrites.
+        let path = get_group_info_path(name);
+        let lock = api.new_ns_lock(ObjectStore::BUCKET_NAME, &format!("{path}.txn")).await?;
+        let guard = WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
+            .await
+            .map_err(Error::other)?;
+        Ok(Self {
+            api,
+            path,
+            policy_path: get_mapped_policy_path(name, UserType::Reg, true),
+            mode: GroupWriteMode::Legacy,
+            guard,
+        })
+    }
+
+    async fn lock_record(&mut self, name: &str) -> Result<GroupRecord> {
+        let lock = self.api.new_ns_lock(ObjectStore::BUCKET_NAME, &self.path).await?;
+        let target = WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
+            .await
+            .map_err(Error::other)?;
+        let mut opts = self.fenced(IamObjectOptions::default())?;
+        opts.add_write_commit_guard(&target);
+        let record = ObjectStore::read_group_record(self.api.clone(), name, &opts).await?;
+        self.mode = GroupWriteMode::Conditional(target);
+        Ok(record)
+    }
+
     fn fenced(&self, mut opts: IamObjectOptions) -> Result<IamObjectOptions> {
         if self.guard.is_lock_lost() {
             return Err(Error::other("group transaction lock lost"));
@@ -301,29 +350,78 @@ impl ObjectGroupEdit {
         }
         Ok(opts)
     }
+
+    async fn save_referenced(&self, group: &GroupInfo, cache: Option<&Cache>) -> Result<()> {
+        let parents = if references::distributed(&self.api) {
+            self.lock_changed_members(group, cache).await?
+        } else {
+            Vec::new()
+        };
+        self.save_with_parents(group, &parents).await
+    }
+
+    async fn save_with_parents(&self, group: &GroupInfo, parents: &[WriteCommitGuard]) -> Result<()> {
+        let data = ObjectStore::prepare_data_for_storage(&serde_json::to_vec(group)?)?;
+        let mut opts = self.fenced(IamObjectOptions {
+            max_parity: true,
+            // Also guard against writers that do not participate in the group transaction.
+            http_preconditions: matches!(self.mode, GroupWriteMode::CreateOnly).then(|| HTTPPreconditions {
+                if_none_match: Some("*".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        if let GroupWriteMode::Conditional(target) = &self.mode {
+            opts.add_write_commit_guard(target);
+        }
+        for guard in parents {
+            references::fence(&mut opts, guard)?;
+        }
+        match save_iam_config_with_opts(self.api.clone(), &self.path, data, &opts).await {
+            Err(IamStorageError::PreconditionFailed) if matches!(self.mode, GroupWriteMode::CreateOnly) => {
+                Err(Error::GroupAlreadyExists)
+            }
+            result => result.map_err(Error::from),
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl GroupEdit for ObjectGroupEdit {
     async fn save(&self, group: &GroupInfo) -> Result<()> {
-        let data = ObjectStore::prepare_data_for_storage(&serde_json::to_vec(group)?)?;
-        let opts = self.fenced(IamObjectOptions {
-            max_parity: true,
-            ..Default::default()
-        })?;
-        save_iam_config_with_opts(self.api.clone(), &self.path, data, &opts).await?;
-        Ok(())
+        self.save_referenced(group, None).await
+    }
+
+    async fn save_with_cache(&self, group: &GroupInfo, cache: &Cache) -> Result<()> {
+        self.save_referenced(group, Some(cache)).await
     }
 
     async fn delete_empty(&self) -> Result<()> {
         for path in [&self.policy_path, &self.path] {
-            let opts = self.fenced(IamObjectOptions {
+            let mut opts = self.fenced(IamObjectOptions {
                 delete_prefix: true,
                 delete_prefix_object: true,
                 ..Default::default()
             })?;
+            if let GroupWriteMode::Conditional(target) = &self.mode {
+                if target.is_lock_lost() {
+                    return Err(Error::GroupRevisionUnavailable);
+                }
+                if path == &self.path {
+                    // Reuse the exact object lock acquired before reading the
+                    // generation. Never borrow that key for its policy mapping.
+                    opts.add_write_commit_guard(target);
+                } else if let Some(signal) = target.lock_lost_signal() {
+                    opts.add_namespace_lock_lost_signal(signal);
+                }
+            }
             match self.api.delete_object(ObjectStore::BUCKET_NAME, path, opts).await {
-                Ok(_) | Err(IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _)) => (),
+                Ok(_) => (),
+                Err(IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _)) => {
+                    if path == &self.path && matches!(self.mode, GroupWriteMode::Conditional(_)) {
+                        return Err(Error::GroupRevisionMismatch);
+                    }
+                }
                 Err(err) => return Err(err.into()),
             }
         }
@@ -352,6 +450,10 @@ impl ObjectStore {
     }
 
     fn decrypt_data_with_source(data: &[u8]) -> Result<DecryptOutcome> {
+        Self::decrypt_data_with_keys(data, true)
+    }
+
+    fn decrypt_data_with_keys(data: &[u8], allow_legacy_root: bool) -> Result<DecryptOutcome> {
         if Self::is_plaintext_json(data) {
             return Ok(DecryptOutcome {
                 plain: data.to_vec(),
@@ -360,7 +462,7 @@ impl ObjectStore {
         }
 
         const STREAM_IO_HEADER_LEN: usize = 41;
-        let cred = root_credentials::credentials_or_default();
+        let cred = allow_legacy_root.then(root_credentials::credentials_or_default);
         let mut last_err = None;
 
         let mut try_decrypt_with_key = |key: &[u8], source: DecryptSource| -> Option<DecryptOutcome> {
@@ -392,21 +494,23 @@ impl ObjectStore {
             }
         }
 
-        let secret_key = cred.secret_key;
-        let mut legacy_keys = Vec::new();
-        if !secret_key.is_empty() {
-            legacy_keys.push((secret_key.clone().into_bytes(), DecryptSource::LegacySecretKey));
-        }
-        if !cred.access_key.is_empty() && !secret_key.is_empty() {
-            legacy_keys.push((
-                format!("{}:{secret_key}", cred.access_key).into_bytes(),
-                DecryptSource::LegacyAccessSecretKey,
-            ));
-        }
+        if let Some(cred) = cred {
+            let secret_key = cred.secret_key;
+            let mut legacy_keys = Vec::new();
+            if !secret_key.is_empty() {
+                legacy_keys.push((secret_key.clone().into_bytes(), DecryptSource::LegacySecretKey));
+            }
+            if !cred.access_key.is_empty() && !secret_key.is_empty() {
+                legacy_keys.push((
+                    format!("{}:{secret_key}", cred.access_key).into_bytes(),
+                    DecryptSource::LegacyAccessSecretKey,
+                ));
+            }
 
-        for (key, source) in legacy_keys {
-            if let Some(outcome) = try_decrypt_with_key(&key, source) {
-                return Ok(outcome);
+            for (key, source) in legacy_keys {
+                if let Some(outcome) = try_decrypt_with_key(&key, source) {
+                    return Ok(outcome);
+                }
             }
         }
 
@@ -847,6 +951,21 @@ impl ObjectStore {
         Ok(serde_json::from_slice(&outcome.plain)?)
     }
 
+    async fn read_group_record(api: Arc<IamStore>, name: &str, opts: &IamObjectOptions) -> Result<GroupRecord> {
+        let path = get_group_info_path(name);
+        let (data, metadata) = read_config_preserve_empty_with_metadata_opts(api, &path, opts)
+            .await
+            .map_err(Error::from)
+            .map_err(|err| match err {
+                Error::ConfigNotFound => Error::NoSuchGroup(name.to_owned()),
+                other => other,
+            })?;
+        Ok(GroupRecord {
+            group: Self::decode_iam_config_strict(&data)?,
+            revision: metadata.data_dir.filter(|id| !id.is_nil()).map(|id| id.into_bytes()),
+        })
+    }
+
     async fn read_iam_record_with_revision<Item: DeserializeOwned>(&self, path: &str) -> Result<Option<(Item, String)>> {
         let existing = read_config_preserve_empty_with_metadata_opts(self.api(), path, &LoadMode::Locked.read_opts()).await;
         match existing.map_err(Error::from) {
@@ -891,6 +1010,25 @@ impl ObjectStore {
     async fn save_regular_user_record(&self, name: &str, record: &DelegationOwnerIdentity, revision: Option<&str>) -> Result<()> {
         validate_iam_record_name(name)?;
         let path = get_user_identity_path(name, UserType::Reg);
+        let mut opts = Self::record_write_options(revision)?;
+        if revision.is_none() {
+            // Serialize with removal of the previous owner. A failed cleanup
+            // must never attach its second factor to a replacement account.
+            let edit = self.lock_user(name).await?;
+            if self.distributed() {
+                self.ensure_no_references(name).await?;
+            }
+            self.finish_committed_removal(name, &edit).await?;
+            self.ensure_user_unbound(name).await?;
+            opts.add_write_commit_guard(&edit.guard);
+        }
+        if !self.save_record_if_current(&path, record, &opts).await? {
+            return Err(IamStorageError::PreconditionFailed.into());
+        }
+        Ok(())
+    }
+
+    fn record_write_options(revision: Option<&str>) -> Result<IamObjectOptions> {
         let conditions = match revision {
             Some("" | "*") => return Err(Error::IAMActionNotAllowed),
             Some(tag) => HTTPPreconditions {
@@ -902,14 +1040,53 @@ impl ObjectStore {
                 ..Default::default()
             },
         };
-        let opts = IamObjectOptions {
+        Ok(IamObjectOptions {
             max_parity: true,
             http_preconditions: Some(conditions),
             ..Default::default()
-        };
+        })
+    }
+
+    /// Compare and swap an encrypted IAM record. A lost race is distinct from
+    /// a storage failure so callers can reapply edits to the latest revision.
+    async fn save_record_if_current<Item: Serialize>(&self, path: &str, record: &Item, opts: &IamObjectOptions) -> Result<bool> {
         let data = Self::prepare_data_for_storage(&serde_json::to_vec(record)?)?;
-        save_iam_config_with_opts(self.api(), &path, data, &opts).await?;
-        Ok(())
+        match save_iam_config_with_opts(self.api(), path, data, opts).await {
+            Ok(_) => Ok(true),
+            Err(IamStorageError::PreconditionFailed) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Serialize publication of a credential with the cutoff for its selector,
+    /// including when login and logout are delivered to different nodes.
+    pub(crate) async fn lock_console_selector(&self, selector: &str) -> Result<WriteCommitGuard> {
+        validate_iam_record_name(selector)?;
+        let path = format!("{IAM_CONFIG_ROOT_PREFIX}/iam/oidc-console/{selector}.txn");
+        let lock = self.api().new_ns_lock(Self::BUCKET_NAME, &path).await?;
+        WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
+            .await
+            .map_err(Error::other)
+    }
+
+    pub(crate) async fn edit_console_index<T, R>(&self, shard: &str, edit: impl Fn(&mut T) -> Result<R>) -> Result<R>
+    where
+        T: Serialize + DeserializeOwned + Default,
+    {
+        validate_iam_record_name(shard)?;
+        let path = format!("{IAM_CONFIG_ROOT_PREFIX}/iam/oidc-console/{shard}.json");
+        for _ in 0..8 {
+            let (mut record, revision) = match self.read_iam_record_with_revision::<T>(&path).await? {
+                Some((record, revision)) => (record, Some(revision)),
+                None => (T::default(), None),
+            };
+            let result = edit(&mut record)?;
+            let opts = Self::record_write_options(revision.as_deref())?;
+            if self.save_record_if_current(&path, &record, &opts).await? {
+                return Ok(result);
+            }
+        }
+        Err(Error::other("concurrent Console session updates exceeded retry limit"))
     }
 
     /// Parameterized core of [`Store::load_user_identity`].
@@ -1055,6 +1232,11 @@ impl ObjectStore {
                 }
             })?;
 
+        // An empty regular mapping retains an object generation for conditional
+        // edits. It grants nothing and must remain absent from the legacy cache.
+        if user_type == UserType::Reg && info.policies.is_empty() {
+            return Err(Error::NoSuchPolicy);
+        }
         Ok(info)
     }
 
@@ -1068,7 +1250,7 @@ impl ObjectStore {
         let mut futures = Vec::with_capacity(names.len());
 
         for name in names {
-            let policy_name = name.trim_end_matches(".json");
+            let policy_name = name.strip_suffix(".json").unwrap_or(name);
             futures.push(async move {
                 match self.load_mapped_policy_internal(policy_name, user_type, is_group, mode).await {
                     Ok(p) => Ok(p),
@@ -1118,6 +1300,124 @@ impl ObjectStore {
     }
 }
 
+impl ObjectStore {
+    pub(crate) async fn service_record(
+        &self,
+        name: &str,
+        opts: &IamObjectOptions,
+    ) -> Result<Option<service_edit::ServiceRecord>> {
+        validate_iam_record_name(name)?;
+        let path = get_user_identity_path(name, UserType::Svc);
+        let (data, metadata) = match read_config_preserve_empty_with_metadata_opts(self.api(), &path, opts)
+            .await
+            .map_err(Error::from)
+        {
+            Ok(value) => value,
+            Err(err) if is_err_config_not_found(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let mut identity: UserIdentity = Self::decode_iam_config_strict(&data)?;
+        let revision = metadata
+            .etag
+            .filter(|tag| !tag.is_empty() && tag != "*")
+            .ok_or_else(|| Error::other("missing IAM identity revision"))?;
+        let generation = metadata.data_dir.filter(|id| !id.is_nil()).map(|id| id.into_bytes());
+        if identity.credentials.access_key.is_empty() {
+            identity.credentials.access_key = name.to_owned();
+        }
+        let claims = match identity.credentials.claims.take() {
+            Some(claims) => Some(claims),
+            None if !identity.credentials.session_token.is_empty() => Some(extract_jwt_claims_allow_expired(&identity)?),
+            None => None,
+        };
+        if let Some(claims) = claims {
+            crate::manager::hydrate_expiration_from_claims(&mut identity.credentials, &claims);
+            identity.credentials.claims = Some(claims);
+        }
+        let claim_parent_matches = identity
+            .credentials
+            .claims
+            .as_ref()
+            .and_then(|claims| claims.get("parent"))
+            .is_none_or(|parent| parent.as_str() == Some(identity.credentials.parent_user.as_str()));
+        if identity.credentials.access_key != name
+            || !identity.credentials.is_service_account()
+            || identity.credentials.parent_user.is_empty()
+            || !claim_parent_matches
+        {
+            return Err(Error::IAMActionNotAllowed);
+        }
+        Ok(Some(service_edit::ServiceRecord {
+            identity,
+            revision,
+            generation,
+        }))
+    }
+
+    async fn delete_service_record(&self, name: &str, revision: &str, mut identity_opts: IamObjectOptions) -> Result<()> {
+        validate_iam_record_name(name)?;
+        if revision.is_empty() || revision == "*" {
+            return Err(Error::IAMActionNotAllowed);
+        }
+
+        let policy_path = get_mapped_policy_path(name, UserType::Svc, false);
+        let policy_revision =
+            match read_config_preserve_empty_with_metadata_opts(self.api(), &policy_path, &LoadMode::Locked.read_opts())
+                .await
+                .map_err(Error::from)
+            {
+                Ok((_, metadata)) => metadata.etag.filter(|tag| !tag.is_empty() && tag != "*"),
+                Err(err) if is_err_config_not_found(&err) => None,
+                Err(err) => return Err(err),
+            };
+
+        // Conditionally delete the identity before touching any mapped policy. Keep `delete_prefix`
+        // false so ECStore evaluates `If-Match` against the current identity object revision.
+        let identity_path = get_user_identity_path(name, UserType::Svc);
+        identity_opts.http_preconditions = Some(HTTPPreconditions {
+            if_match: Some(revision.to_owned()),
+            ..Default::default()
+        });
+        match self
+            .api()
+            .delete_object(Self::BUCKET_NAME, &identity_path, identity_opts)
+            .await
+        {
+            Ok(_) => {}
+            Err(IamStorageError::PreconditionFailed) => return Err(Error::IAMActionNotAllowed),
+            Err(IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _)) => {
+                return Err(Error::NoSuchServiceAccount(name.to_owned()));
+            }
+            Err(err) => return Err(err.into()),
+        }
+
+        if let Some(policy_etag) = policy_revision {
+            let policy_opts = IamObjectOptions {
+                http_preconditions: Some(HTTPPreconditions {
+                    if_match: Some(policy_etag),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            match self.api().delete_object(Self::BUCKET_NAME, &policy_path, policy_opts).await {
+                Ok(_)
+                | Err(
+                    IamStorageError::PreconditionFailed | IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _),
+                ) => {}
+                Err(err) => {
+                    debug!(
+                        name = %MaskedAccessKey(name),
+                        error = ?err,
+                        "Failed to clean up service account mapped policy after conditional delete"
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl Store for ObjectStore {
     async fn load_bucket_tags(&self, bucket: &str) -> Result<HashMap<String, String>> {
@@ -1126,6 +1426,10 @@ impl Store for ObjectStore {
 
     fn has_watcher(&self) -> bool {
         false
+    }
+
+    fn distributed(&self) -> bool {
+        references::distributed(&self.api())
     }
     async fn load_iam_config<Item: DeserializeOwned>(&self, path: impl AsRef<str> + Send) -> Result<Item> {
         self.load_iam_config_with(path, LoadMode::Locked).await
@@ -1185,6 +1489,21 @@ impl Store for ObjectStore {
         Ok(())
     }
 
+    async fn save_derived_identity(
+        &self,
+        name: &str,
+        kind: UserType,
+        identity: UserIdentity,
+        cache: &Cache,
+        previous: Option<&UserIdentity>,
+    ) -> Result<()> {
+        if !self.distributed() {
+            return self.save_user_identity(name, kind, identity, None).await;
+        }
+        self.save_derived_reference(name, kind, &identity, Some(cache), previous)
+            .await
+    }
+
     async fn save_user_identity(
         &self,
         name: &str,
@@ -1199,6 +1518,9 @@ impl Store for ObjectStore {
             let mut identity = user_identity;
             self.upsert_regular_user(name, &mut identity, true).await?;
             return Ok(());
+        }
+        if self.distributed() {
+            return self.save_derived_reference(name, user_type, &user_identity, None, None).await;
         }
         // Pre-check storage health
         self.check_storage_readiness().await?;
@@ -1266,6 +1588,18 @@ impl Store for ObjectStore {
         Ok((epoch, revision))
     }
 
+    fn owns_user_cascade(&self) -> bool {
+        true
+    }
+
+    async fn load_cached_owner_references(&self, name: &str, cache: &Cache) -> Result<super::CachedOwnerReferences> {
+        self.cached_owner_references(name, &cache.snapshot()).await
+    }
+
+    async fn delete_shared_user(&self, name: &str, observed: Option<Option<&UserIdentity>>) -> Result<()> {
+        self.delete_referenced_user(name, observed).await
+    }
+
     async fn delete_user_identity(&self, name: &str, user_type: UserType) -> Result<()> {
         self.delete_iam_config(get_user_identity_path(name, user_type))
             .await
@@ -1274,104 +1608,16 @@ impl Store for ObjectStore {
     }
 
     async fn service_account_revision(&self, name: &str) -> Result<Option<(UserIdentity, String)>> {
-        validate_iam_record_name(name)?;
-        let path = get_user_identity_path(name, UserType::Svc);
-        let Some((mut identity, revision)) = self.read_iam_record_with_revision::<UserIdentity>(&path).await? else {
-            return Ok(None);
-        };
-        if identity.credentials.access_key.is_empty() {
-            identity.credentials.access_key = name.to_owned();
-        }
-        let claims = match identity.credentials.claims.take() {
-            Some(claims) => Some(claims),
-            None if !identity.credentials.session_token.is_empty() => Some(extract_jwt_claims_allow_expired(&identity)?),
-            None => None,
-        };
-        if let Some(claims) = claims {
-            crate::manager::hydrate_expiration_from_claims(&mut identity.credentials, &claims);
-            identity.credentials.claims = Some(claims);
-        }
-        let claim_parent_matches = identity
-            .credentials
-            .claims
-            .as_ref()
-            .and_then(|claims| claims.get("parent"))
-            .is_none_or(|parent| parent.as_str() == Some(identity.credentials.parent_user.as_str()));
-        if identity.credentials.access_key != name
-            || !identity.credentials.is_service_account()
-            || identity.credentials.parent_user.is_empty()
-            || !claim_parent_matches
-        {
-            return Err(Error::IAMActionNotAllowed);
-        }
-        Ok(Some((identity, revision)))
+        Ok(self
+            .service_record(name, &LoadMode::Locked.read_opts())
+            .await?
+            .map(|record| (record.identity, record.revision)))
     }
 
     async fn delete_service_account_revision(&self, name: &str, revision: &str) -> Result<()> {
-        validate_iam_record_name(name)?;
-        if revision.is_empty() || revision == "*" {
-            return Err(Error::IAMActionNotAllowed);
-        }
-
-        let policy_path = get_mapped_policy_path(name, UserType::Svc, false);
-        let policy_revision =
-            match read_config_preserve_empty_with_metadata_opts(self.api(), &policy_path, &LoadMode::Locked.read_opts())
-                .await
-                .map_err(Error::from)
-            {
-                Ok((_, metadata)) => metadata.etag.filter(|tag| !tag.is_empty() && tag != "*"),
-                Err(err) if is_err_config_not_found(&err) => None,
-                Err(err) => return Err(err),
-            };
-
-        // Conditionally delete the identity before touching any mapped policy. Keep `delete_prefix`
-        // false so ECStore evaluates `If-Match` against the current identity object revision.
-        let identity_path = get_user_identity_path(name, UserType::Svc);
-        let identity_opts = IamObjectOptions {
-            http_preconditions: Some(HTTPPreconditions {
-                if_match: Some(revision.to_owned()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        match self
-            .api()
-            .delete_object(Self::BUCKET_NAME, &identity_path, identity_opts)
-            .await
-        {
-            Ok(_) => {}
-            Err(IamStorageError::PreconditionFailed) => return Err(Error::IAMActionNotAllowed),
-            Err(IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _)) => {
-                return Err(Error::NoSuchServiceAccount(name.to_owned()));
-            }
-            Err(err) => return Err(err.into()),
-        }
-
-        if let Some(policy_etag) = policy_revision {
-            let policy_opts = IamObjectOptions {
-                http_preconditions: Some(HTTPPreconditions {
-                    if_match: Some(policy_etag),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            match self.api().delete_object(Self::BUCKET_NAME, &policy_path, policy_opts).await {
-                Ok(_)
-                | Err(
-                    IamStorageError::PreconditionFailed | IamStorageError::FileNotFound | IamStorageError::ObjectNotFound(_, _),
-                ) => {}
-                Err(err) => {
-                    debug!(
-                        name = %MaskedAccessKey(name),
-                        error = ?err,
-                        "Failed to clean up service account mapped policy after conditional delete"
-                    );
-                }
-            }
-        }
-
-        Ok(())
+        self.delete_service_record(name, revision, IamObjectOptions::default()).await
     }
+
     async fn load_user_identity(&self, name: &str, user_type: UserType) -> Result<UserIdentity> {
         self.load_user_identity_with(name, user_type, LoadMode::Locked).await
     }
@@ -1424,28 +1670,34 @@ impl Store for ObjectStore {
     }
 
     async fn begin_group_edit(&self, name: &str) -> Result<(Box<dyn GroupEdit>, Option<GroupInfo>)> {
-        let path = get_group_info_path(name);
-        // Take the transaction lock before any object locks. A distinct key lets ordinary
-        // config reads, writes and deletes keep taking their own namespace locks.
-        let lock = self.api().new_ns_lock(Self::BUCKET_NAME, &format!("{path}.txn")).await?;
-        let guard = WriteCommitGuard::acquire(&lock, get_lock_acquire_timeout())
-            .await
-            .map_err(Error::other)?;
-        let group = match self.load_iam_config_strict(&path).await {
-            Ok(gi) => Some(gi),
-            Err(Error::ConfigNotFound) => None,
+        let mut edit = ObjectGroupEdit::acquire(self.api(), name).await?;
+        let group = match Self::read_group_record(edit.api.clone(), name, &LoadMode::Locked.read_opts()).await {
+            Ok(record) => Some(record.group),
+            Err(Error::NoSuchGroup(_)) => {
+                edit.mode = GroupWriteMode::CreateOnly;
+                None
+            }
             Err(err) => return Err(err),
-        };
-        let edit = ObjectGroupEdit {
-            api: self.api(),
-            path,
-            policy_path: get_mapped_policy_path(name, UserType::Reg, true),
-            guard,
         };
         Ok((Box::new(edit), group))
     }
 
+    async fn group_record(&self, name: &str) -> Result<GroupRecord> {
+        validate_iam_record_name(name)?;
+        Self::read_group_record(self.api(), name, &LoadMode::Locked.read_opts()).await
+    }
+
+    async fn begin_group_update(&self, name: &str) -> Result<(Box<dyn GroupEdit>, GroupRecord)> {
+        validate_iam_record_name(name)?;
+        let mut edit = ObjectGroupEdit::acquire(self.api(), name).await?;
+        let record = edit.lock_record(name).await?;
+        Ok((Box::new(edit), record))
+    }
+
     async fn save_group_info(&self, name: &str, item: GroupInfo) -> Result<()> {
+        if self.distributed() {
+            return self.begin_group_edit(name).await?.0.save(&item).await;
+        }
         self.save_iam_config(item, get_group_info_path(name)).await
     }
     async fn delete_group_info(&self, name: &str) -> Result<()> {
@@ -1493,6 +1745,12 @@ impl Store for ObjectStore {
         self.save_iam_config(policy_doc, path).await
     }
     async fn delete_policy_doc(&self, name: &str) -> Result<()> {
+        if self.distributed() {
+            let edit = self.lock_policy(name).await?;
+            edit.current().await?;
+            self.ensure_policy_unbound(name).await?;
+            return edit.delete().await;
+        }
         let path = get_policy_doc_path(name)?;
         self.delete_iam_config(path).await.map_err(|err| {
             if is_err_config_not_found(&err) {
@@ -1536,6 +1794,13 @@ impl Store for ObjectStore {
         Ok(())
     }
 
+    async fn publish_mapping(&self, name: &str, kind: UserType, group: bool, mapping: MappedPolicy, cache: &Cache) -> Result<()> {
+        if self.distributed() {
+            return self.save_mapping_reference(name, kind, group, &mapping, Some(cache)).await;
+        }
+        self.save_mapped_policy(name, kind, group, mapping, None).await
+    }
+
     async fn save_mapped_policy(
         &self,
         name: &str,
@@ -1544,9 +1809,22 @@ impl Store for ObjectStore {
         mapped_policy: MappedPolicy,
         _ttl: Option<usize>,
     ) -> Result<()> {
+        if self.distributed() {
+            return self
+                .save_mapping_reference(name, user_type, is_group, &mapped_policy, None)
+                .await;
+        }
         self.save_iam_config(mapped_policy, get_mapped_policy_path(name, user_type, is_group))
             .await
     }
+    async fn clear_regular_binding(&self, name: &str, is_group: bool, updated_at: time::OffsetDateTime) -> Result<()> {
+        // Replacing, then clearing a direct assignment must not resurrect an
+        // earlier empty etag. Principal deletion still removes the object.
+        let mut empty = MappedPolicy::new("");
+        empty.update_at = updated_at;
+        self.save_mapped_policy(name, UserType::Reg, is_group, empty, None).await
+    }
+
     async fn delete_mapped_policy(&self, name: &str, user_type: UserType, is_group: bool) -> Result<()> {
         self.delete_iam_config(get_mapped_policy_path(name, user_type, is_group))
             .await
@@ -1600,8 +1878,12 @@ impl Store for ObjectStore {
             }
 
             if let Some(item) = v.item {
-                let name = item.trim_end_matches(".json");
-                self.load_mapped_policy(name, user_type, is_group, m).await?;
+                let name = item.strip_suffix(".json").unwrap_or(&item);
+                if let Err(err) = self.load_mapped_policy(name, user_type, is_group, m).await
+                    && !is_err_no_such_policy(&err)
+                {
+                    return Err(err);
+                }
             }
         }
         let _ = ctx.cancel(); // TODO: check if this is needed
@@ -1648,6 +1930,20 @@ impl Store for ObjectStore {
         const LOAD_ALL_MODE: LoadMode = LoadMode::BootstrapNoLock;
 
         let reload = cache.begin_reload().await;
+        // An interrupted activation pins only its own object keys. Resolve it
+        // before the regular, lock-free loader can observe a partial snapshot.
+        let mut activation = cache.initial_access.write().await;
+        if activation.is_none() {
+            *activation = self.interrupted_activation().await?;
+        }
+        let recovering = activation.is_some();
+        let committed = match activation.as_ref() {
+            Some(pending) => pending.resolve().await?.is_some(),
+            None => false,
+        };
+        // Ordinary no-lock notifications can still make progress throughout a
+        // full reload. An active recovery keeps its object owners in the slot.
+        drop(activation);
         let listed_config_items = self.list_all_iamconfig_items().await?;
 
         let mut policy_docs_cache = CacheEntity::new(get_default_policies());
@@ -1720,7 +2016,7 @@ impl Store for ObjectStore {
                         continue;
                     }
 
-                    let name = chunk[idx].trim_end_matches(".json").to_owned();
+                    let name = chunk[idx].strip_suffix(".json").unwrap_or(&chunk[idx]).to_owned();
                     debug!(user = %name, "IAM user policy loaded");
                     user_policies_cache.insert(name, p);
                 }
@@ -1731,7 +2027,7 @@ impl Store for ObjectStore {
         let mut group_policies_cache = CacheEntity::default();
         if let Some(item_name_list) = listed_config_items.get(POLICY_DB_GROUPS_LIST_KEY) {
             for item in item_name_list.iter() {
-                let name = item.trim_end_matches(".json");
+                let name = item.strip_suffix(".json").unwrap_or(item);
 
                 debug!(group = %name, "IAM group policy loaded");
                 if let Err(err) = self
@@ -1853,7 +2149,13 @@ impl Store for ObjectStore {
             cache.replace_sts_accounts(sts_items_cache);
             cache.replace_sts_policies(sts_policies_cache);
             cache.build_user_group_memberships();
+            if committed {
+                cache.record_activation();
+            }
         });
+        if recovering {
+            *cache.initial_access.write().await = None;
+        }
 
         Ok(())
     }
@@ -1876,6 +2178,8 @@ tokio::task_local! {
 
 #[cfg(test)]
 mod tests {
+    mod peer_revision;
+
     use super::{DecryptSource, LoadMode, ObjectStore, map_delete_user_identity_error};
     use crate::error::Error;
     use crate::keyring;
@@ -2168,7 +2472,7 @@ mod tests {
         assert_eq!(persisted.credentials.secret_key, "second-fixture");
     }
 
-    async fn plugin_delegation_store() -> (tempfile::TempDir, ObjectStore) {
+    pub(super) async fn plugin_delegation_store() -> (tempfile::TempDir, ObjectStore) {
         let _credentials = test_cred();
         let temp = tempfile::tempdir().expect("delegation fixture directory");
         let env = Box::pin(
@@ -2179,6 +2483,1132 @@ mod tests {
         )
         .await;
         (temp, ObjectStore::new(env.ecstore))
+    }
+
+    fn policy_fixture() -> rustfs_policy::policy::Policy {
+        rustfs_policy::policy::Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"admin:GetPolicy"}]}"#,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn policy_revision_rejects_v3_rewrites_existing_names_and_aba() {
+        use crate::{
+            manager::IamCache,
+            sys::{IamSys, PolicyChange::*},
+        };
+        let (_temp, store) = plugin_delegation_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let id = "conditional-policy";
+        assert!(matches!(
+            iam.prepare_policy_change("readonly", Create(policy_fixture()), |_| true)
+                .await,
+            Err(Error::InvalidArgument)
+        ));
+        assert!(matches!(
+            iam.prepare_policy_change(id, Update(policy_fixture()), |_| true).await,
+            Err(Error::NoSuchPolicy)
+        ));
+        let create = iam
+            .prepare_policy_change(id, Create(policy_fixture()), |_| panic!("no prior revision"))
+            .await
+            .unwrap();
+        let mut changed = false;
+        let first = create.commit_tracked(&mut changed).await.unwrap().unwrap();
+        assert!(changed);
+        assert_eq!(iam.policy_with_revision(id).await.unwrap().1, Some(first));
+        assert!(iam.info_policy(id).await.is_ok());
+        assert!(matches!(
+            iam.prepare_policy_change(id, Create(policy_fixture()), |_| true).await,
+            Err(Error::PolicyAlreadyExists)
+        ));
+        iam.set_policy(id, policy_fixture()).await.unwrap();
+        let second = iam.policy_with_revision(id).await.unwrap().1.unwrap();
+        assert_ne!(second, first);
+        assert!(matches!(
+            iam.prepare_policy_change(id, Update(policy_fixture()), |r| r == first).await,
+            Err(Error::PolicyRevisionMismatch)
+        ));
+        let update = iam
+            .prepare_policy_change(id, Update(policy_fixture()), |r| r == second)
+            .await
+            .unwrap();
+        let third = update.commit().await.unwrap().unwrap();
+        assert_ne!(third, second);
+        let cold = IamSys::new(IamCache::new(store).await.unwrap());
+        assert_eq!(cold.policy_with_revision(id).await.unwrap().1, Some(third));
+        let delete = cold.prepare_policy_change(id, Delete, |r| r == third).await.unwrap();
+        assert!(delete.commit().await.unwrap().is_none());
+        assert!(matches!(cold.info_policy(id).await, Err(Error::NoSuchPolicy)));
+        cold.set_policy(id, policy_fixture()).await.unwrap();
+        assert!(matches!(
+            cold.prepare_policy_change(id, Delete, |r| r == third).await,
+            Err(Error::PolicyRevisionMismatch)
+        ));
+        assert_ne!(cold.policy_with_revision(id).await.unwrap().1, Some(third));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn policy_revision_rechecks_all_persisted_bindings_and_fences_attachment() {
+        use crate::{
+            manager::IamCache,
+            store::{MappedPolicy, Store, UserType},
+            sys::{IamSys, PolicyChange::*},
+        };
+        use tokio::time::{Duration, timeout};
+        let (_temp, store) = plugin_delegation_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let id = "policy-under-edit";
+        iam.set_policy(id, policy_fixture()).await.unwrap();
+        let revision = iam.policy_with_revision(id).await.unwrap().1.unwrap();
+        for (kind, group) in [
+            (UserType::Reg, false),
+            (UserType::Reg, true),
+            (UserType::Svc, false),
+            (UserType::Sts, false),
+        ] {
+            // Deliberately bypass the cache; a cache-only check would miss these.
+            store
+                .save_mapped_policy("outside.json", kind, group, MappedPolicy::new(&format!("readonly,{id}")), None)
+                .await
+                .unwrap();
+            assert!(matches!(
+                iam.prepare_policy_change(id, Delete, |r| r == revision).await,
+                Err(Error::PolicyInUse)
+            ));
+            assert_eq!(iam.policy_with_revision(id).await.unwrap().1, Some(revision));
+            store.delete_mapped_policy("outside.json", kind, group).await.unwrap();
+        }
+        let edit = iam.prepare_policy_change(id, Delete, |r| r == revision).await.unwrap();
+        let attach = iam.policy_db_set("late", UserType::Reg, false, id);
+        let legacy = iam.set_policy(id, policy_fixture());
+        let direct = store.save_policy_doc(id, rustfs_policy::policy::PolicyDoc::new(policy_fixture()));
+        tokio::pin!(attach, legacy, direct);
+        for pending in [&mut attach, &mut legacy] {
+            assert!(timeout(Duration::from_millis(100), pending).await.is_err());
+        }
+        assert!(timeout(Duration::from_millis(100), &mut direct).await.is_err());
+        timeout(Duration::from_secs(5), edit.commit())
+            .await
+            .expect("same object lock")
+            .unwrap();
+        assert!(matches!(timeout(Duration::from_secs(5), attach).await.unwrap(), Err(Error::NoSuchPolicy)));
+        direct.await.unwrap();
+        legacy.await.unwrap();
+        assert_ne!(iam.policy_with_revision(id).await.unwrap().1, Some(revision));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn policy_revision_rejects_dangling_and_unreadable_mappings_before_creation() {
+        use crate::{
+            manager::IamCache,
+            store::{MappedPolicy, Store, UserType},
+            sys::{IamSys, PolicyChange},
+        };
+        let (_temp, store) = plugin_delegation_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let id = "previously-deleted";
+        store
+            .save_mapped_policy("dangling", UserType::Reg, false, MappedPolicy::new(id), None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            iam.prepare_policy_change(id, PolicyChange::Create(policy_fixture()), |_| false)
+                .await,
+            Err(Error::PolicyInUse)
+        ));
+        store
+            .save_iam_config("not a mapping", super::get_mapped_policy_path("dangling", UserType::Reg, false))
+            .await
+            .unwrap();
+        assert!(
+            iam.prepare_policy_change(id, PolicyChange::Create(policy_fixture()), |_| false)
+                .await
+                .is_err()
+        );
+        assert!(matches!(iam.policy_with_revision(id).await, Err(Error::NoSuchPolicy)));
+    }
+
+    async fn initialized_user_store() -> (tempfile::TempDir, ObjectStore) {
+        use crate::store::Store;
+
+        let (temp, store) = plugin_delegation_store().await;
+        store
+            .save_iam_config(serde_json::json!({"version": 1}), format!("{}/format.json", *super::IAM_CONFIG_PREFIX))
+            .await
+            .expect("seed IAM format config before creating service accounts");
+        (temp, store)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn user_creation_has_one_winner_and_rejects_cold_or_derived_collisions() {
+        use crate::{
+            manager::IamCache,
+            store::Store,
+            sys::{IamSys, NewServiceAccountOpts},
+        };
+        let (_temp, store) = initialized_user_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        // This independent cache predates both durable identities.
+        let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let id = "create-only";
+        let create = |secret: &'static str| {
+            let iam = &iam;
+            async move { iam.prepare_user_creation(id, secret.to_owned()).await?.commit().await }
+        };
+        let (first, second) = tokio::join!(create("first-fixture"), create("second-fixture"));
+        let (revision, winner) = match (first, second) {
+            (Ok(revision), Err(Error::AccessKeyAlreadyExists)) => (revision, "first-fixture"),
+            (Err(Error::AccessKeyAlreadyExists), Ok(revision)) => (revision, "second-fixture"),
+            _ => panic!("expected one exclusive user creation"),
+        };
+        let identity = store.regular_user_revision(id).await.unwrap().unwrap().0;
+        assert!(identity.sts_generation.is_some());
+        assert!(identity.credentials.secret_key == winner);
+        assert_eq!(iam.user_status_with_revision(id).await.unwrap().1, Some(revision));
+        assert!(
+            iam.get_user_info(id)
+                .await
+                .unwrap()
+                .policy_name
+                .is_none_or(|name| name.is_empty())
+        );
+
+        let child = "reserved-child";
+        iam.new_service_account(
+            id,
+            None,
+            NewServiceAccountOpts {
+                access_key: child.into(),
+                secret_key: "child-fixture".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        for name in [id, child, &"A".repeat(43)] {
+            assert!(matches!(
+                cold.prepare_user_creation(name, "never-used".into()).await,
+                Err(Error::AccessKeyAlreadyExists)
+            ));
+        }
+        assert!(store.regular_user_revision(child).await.unwrap().is_none());
+        assert_eq!(cold.user_status_with_revision(id).await.unwrap().1, Some(revision));
+        for invalid in ["", "ab", "has,comma", "has=equals", "path/component"] {
+            assert!(cold.prepare_user_creation(invalid, "never-used".into()).await.is_err());
+        }
+        assert!(cold.prepare_user_creation("short-secret", "short".into()).await.is_err());
+        assert!(matches!(
+            cold.prepare_user_creation(&"x".repeat(251), "never-used".into()).await,
+            Err(Error::InvalidArgument)
+        ));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn user_secret_rotation_fences_legacy_changes_and_preserves_status_assignments_and_children() {
+        use crate::{
+            manager::IamCache,
+            store::{Store, UserType},
+            sys::{IamSys, NewServiceAccountOpts, UserChange},
+        };
+        use rustfs_madmin::AccountStatus::Disabled;
+        let (_temp, store) = initialized_user_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let id = "reset-only";
+        let created = iam
+            .prepare_user_creation(id, "old-fixture".into())
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        iam.add_users_to_group("ops", vec![id.to_owned()]).await.unwrap();
+        iam.policy_db_set(id, UserType::Reg, false, "readonly").await.unwrap();
+        iam.new_service_account(id, None, NewServiceAccountOpts::default())
+            .await
+            .unwrap();
+        iam.set_user_status(id, Disabled).await.unwrap();
+        let (status, revision) = iam.user_status_with_revision(id).await.unwrap();
+        assert_eq!(status, Disabled);
+        let disabled = revision.unwrap();
+        assert_ne!(created, disabled);
+        let old = store.regular_user_revision(id).await.unwrap().unwrap().0;
+        assert!(matches!(
+            iam.reset_user_secret_if_revision(id, "never-used".into(), |r| r == created)
+                .await,
+            Err(Error::UserRevisionMismatch)
+        ));
+        assert_eq!(iam.user_status_with_revision(id).await.unwrap().1, Some(disabled));
+        assert_eq!(
+            iam.reset_user_secret_if_revision(id, "new-fixture".into(), |r| r == disabled)
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        let info = iam.get_user_info(id).await.unwrap();
+        assert_eq!(info.status, Disabled);
+        assert_eq!(info.member_of.unwrap(), ["ops"]);
+        assert_eq!(info.policy_name.as_deref(), Some("readonly"));
+        assert_eq!(iam.count_service_accounts(id).unwrap(), 1);
+        let after = store.regular_user_revision(id).await.unwrap().unwrap().0;
+        assert_ne!(old.sts_generation, after.sts_generation);
+        assert!(after.credentials.secret_key == "new-fixture");
+        let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let (status, revision) = cold.user_status_with_revision(id).await.unwrap();
+        assert_eq!(status, Disabled);
+        assert_ne!(revision, Some(disabled));
+        assert!(matches!(
+            cold.reset_user_secret_if_revision(id, "never-used".into(), |r| r == disabled)
+                .await,
+            Err(Error::UserRevisionMismatch)
+        ));
+        assert!(matches!(
+            cold.prepare_user_change(id, UserChange::Delete, |r| r == disabled).await,
+            Err(Error::UserRevisionMismatch)
+        ));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn reset_user_mfa_binds_both_generations_and_never_erases_a_later_enrollment() {
+        use crate::{
+            manager::IamCache,
+            mfa::{
+                MfaRecord, TotpSecret,
+                store::{EnrollmentRevision, admin_enrollment_with_revision, record_path},
+            },
+            sys::{IamSys, UserChange},
+        };
+        let (_temp, store) = plugin_delegation_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let id = "reset-mfa";
+        let api = store.api();
+        let user = iam
+            .prepare_user_creation(id, "test-fixture".into())
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        let absent = |owner, record| owner == user && record == EnrollmentRevision::Absent;
+        iam.reset_user_mfa_if_revision(id, absent).await.unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        let mut pending = MfaRecord::new(id, now);
+        pending.begin_enrollment(&TotpSecret::generate(), now);
+        let bytes = serde_json::to_vec(&pending).unwrap();
+        let path = record_path(id);
+        crate::save_iam_config(api.clone(), &path, bytes.clone()).await.unwrap();
+        let (summary, first) = admin_enrollment_with_revision(api.clone(), id).await.unwrap();
+        assert!(!summary.enabled);
+        assert!(matches!(first, Some(EnrollmentRevision::Stored(_))));
+        assert!(matches!(
+            iam.reset_user_mfa_if_revision(id, absent).await,
+            Err(Error::UserRevisionMismatch)
+        ));
+        // A legacy writer can replace a pending record without changing the
+        // visible state or a single serialized byte.
+        crate::save_iam_config(api.clone(), &path, bytes).await.unwrap();
+        let (again, second) = admin_enrollment_with_revision(api.clone(), id).await.unwrap();
+        assert_eq!(summary, again);
+        assert_ne!(first, second);
+        let same_record = |owner, record| owner == user && Some(record) == second;
+        assert!(matches!(
+            iam.reset_user_mfa_if_revision(id, |owner, record| owner == user && Some(record) == first)
+                .await,
+            Err(Error::UserRevisionMismatch)
+        ));
+        assert_eq!(admin_enrollment_with_revision(api.clone(), id).await.unwrap().1, second);
+        let (one, two) = tokio::join!(
+            iam.reset_user_mfa_if_revision(id, same_record),
+            iam.reset_user_mfa_if_revision(id, same_record)
+        );
+        assert!(matches!(
+            (one, two),
+            (Ok(()), Err(Error::UserRevisionMismatch)) | (Err(Error::UserRevisionMismatch), Ok(()))
+        ));
+        assert!(matches!(
+            admin_enrollment_with_revision(api.clone(), id).await.unwrap().1,
+            Some(EnrollmentRevision::Absent)
+        ));
+        iam.prepare_user_change(id, UserChange::Delete, |revision| revision == user)
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        let replacement = iam
+            .prepare_user_creation(id, "test-fixture".into())
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        assert_ne!(replacement, user);
+        let cold = IamSys::new(IamCache::new(store).await.unwrap());
+        assert!(matches!(
+            cold.reset_user_mfa_if_revision(id, absent).await,
+            Err(Error::UserRevisionMismatch)
+        ));
+        assert_eq!(cold.user_status_with_revision(id).await.unwrap().1, Some(replacement));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn user_status_revision_preserves_children_assignments_and_sts_generation() {
+        use crate::{
+            manager::IamCache,
+            store::{Store, UserType},
+            sys::{IamSys, NewServiceAccountOpts, UserChange::*},
+        };
+        use rustfs_madmin::AccountStatus::{Disabled, Enabled};
+
+        let (_temp, store) = initialized_user_store().await;
+        let mut identity = plugin_delegation_identity();
+        identity.sts_generation = Some([9; 16]);
+        let id = identity.credentials.access_key.as_str();
+        store.save_regular_user_revision(id, &identity, None).await.unwrap();
+        let before = store.plugin_delegation_owner_revision(id).await.unwrap().0;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let first = iam.user_status_with_revision(id).await.unwrap().1.unwrap();
+        iam.add_users_to_group("ops", vec![id.to_owned()]).await.unwrap();
+        assert!(matches!(iam.prepare_user_change(id, Delete, |_| true).await, Err(Error::UserInUse)));
+        iam.policy_db_set(id, UserType::Reg, false, "readonly").await.unwrap();
+        iam.new_service_account(id, None, NewServiceAccountOpts::default())
+            .await
+            .unwrap();
+        let edit = iam.prepare_user_change(id, Status(Disabled), |v| v == first).await.unwrap();
+        let mut changed = false;
+        let disabled = edit.commit_tracked(&mut changed).await.unwrap().unwrap();
+        assert!(changed);
+        assert_ne!(disabled, first);
+        let info = iam.get_user_info(id).await.unwrap();
+        assert_eq!(info.status, Disabled);
+        assert_eq!(info.member_of.unwrap(), ["ops"]);
+        assert_eq!(info.policy_name.as_deref(), Some("readonly"));
+        assert_eq!(iam.count_service_accounts(id).unwrap(), 1);
+        let persisted = store.regular_user_revision(id).await.unwrap().unwrap().0;
+        assert_eq!(persisted.sts_generation, identity.sts_generation);
+        assert_eq!(persisted.credentials.secret_key, identity.credentials.secret_key);
+        assert!(matches!(
+            iam.prepare_user_change(id, Status(Enabled), |v| v == first).await,
+            Err(Error::UserRevisionMismatch)
+        ));
+        let no_op = iam
+            .prepare_user_change(id, Status(Disabled), |v| v == disabled)
+            .await
+            .unwrap();
+        assert_eq!(no_op.commit_tracked(&mut changed).await.unwrap(), Some(disabled));
+        assert!(!changed);
+        let edit = iam.prepare_user_change(id, Status(Enabled), |v| v == disabled).await.unwrap();
+        let enabled = edit.commit().await.unwrap().unwrap();
+        assert_ne!(enabled, disabled);
+        assert_ne!(enabled, first);
+        assert_ne!(before, store.plugin_delegation_owner_revision(id).await.unwrap().0);
+        iam.remove_users_from_group("ops", vec![id.to_owned()]).await.unwrap();
+        iam.policy_db_set(id, UserType::Reg, false, "").await.unwrap();
+        let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        assert_eq!(cold.user_status_with_revision(id).await.unwrap(), (Enabled, Some(enabled)));
+        assert!(matches!(cold.prepare_user_change(id, Delete, |_| true).await, Err(Error::UserInUse)));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn user_deletion_serializes_legacy_group_add_and_rejects_recreated_identity() {
+        use crate::{
+            manager::IamCache,
+            store::{Store, UserType},
+            sys::{IamSys, UserChange::*},
+        };
+        use rustfs_madmin::AccountStatus::Disabled;
+        use tokio::time::{Duration, timeout};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let identity = plugin_delegation_identity();
+        let id = identity.credentials.access_key.as_str();
+        store.save_regular_user_revision(id, &identity, None).await.unwrap();
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let first = iam.user_status_with_revision(id).await.unwrap().1.unwrap();
+        iam.policy_db_set(id, UserType::Reg, false, "readonly").await.unwrap();
+        assert!(matches!(iam.prepare_user_change(id, Delete, |_| true).await, Err(Error::UserInUse)));
+        iam.policy_db_set(id, UserType::Reg, false, "").await.unwrap();
+        iam.set_user_status(id, Disabled).await.unwrap();
+        assert!(matches!(
+            iam.prepare_user_change(id, Delete, |v| v == first).await,
+            Err(Error::UserRevisionMismatch)
+        ));
+        let second = iam.user_status_with_revision(id).await.unwrap().1.unwrap();
+        let edit = iam.prepare_user_change(id, Delete, |v| v == second).await.unwrap();
+
+        // A legacy addition used to validate only the cache before writing
+        // the group, so it could publish the membership after deletion.
+        let mut add = iam.add_users_to_group("concurrent", vec![id.to_owned(), id.to_owned()]);
+        assert!(futures::poll!(&mut add).is_pending());
+        assert_eq!(edit.commit().await.unwrap(), None);
+        assert!(matches!(timeout(Duration::from_secs(5), add).await.unwrap(), Err(Error::NoSuchUser(_))));
+        assert!(iam.get_user_info(id).await.is_err());
+        assert!(store.regular_user_revision(id).await.unwrap().is_none());
+        assert!(store.group_record("concurrent").await.is_err());
+
+        store.save_regular_user_revision(id, &identity, None).await.unwrap();
+        let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let third = cold.user_status_with_revision(id).await.unwrap().1.unwrap();
+        assert_ne!(third, first);
+        assert_ne!(third, second);
+        for action in [Delete, Status(Disabled)] {
+            assert!(matches!(
+                cold.prepare_user_change(id, action, |v| v == first || v == second).await,
+                Err(Error::UserRevisionMismatch)
+            ));
+        }
+        assert!(cold.get_user_info(id).await.unwrap().policy_name.is_none());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn binding_revision_keeps_empty_assignment_generations_across_legacy_writes_and_reload() {
+        use crate::{
+            manager::IamCache,
+            store::{Store, UserType},
+            sys::{BindingChange::*, IamSys},
+        };
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let mut identity = plugin_delegation_identity();
+        let id = "binding.json";
+        identity.credentials.access_key = id.to_owned();
+        store.save_regular_user_revision(id, &identity, None).await.unwrap();
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        iam.create_group(id, vec![]).await.unwrap();
+        let fixed = time::OffsetDateTime::UNIX_EPOCH;
+        for group in [false, true] {
+            let empty = iam.policy_binding_record(id, group).await.unwrap();
+            assert!(empty.mapping_revision.is_none() && empty.policies.is_empty());
+            let target = iam.lock_binding_target(id, group).await.unwrap();
+            let edit = target
+                .prepare(Attach, &["readonly".into()], |row| {
+                    row.principal_revision == empty.principal_revision && row.mapping_revision.is_none()
+                })
+                .await
+                .unwrap();
+            let mut changed = false;
+            let attached = edit.commit_tracked(&mut changed).await.unwrap();
+            assert!(changed);
+            assert_eq!(attached.policies, ["readonly"]);
+            let replay = iam
+                .lock_binding_target(id, group)
+                .await
+                .unwrap()
+                .prepare(Attach, &["readonly".into()], |_| true)
+                .await
+                .unwrap()
+                .commit_tracked(&mut changed)
+                .await
+                .unwrap();
+            assert!(!changed);
+            assert_eq!(replay.mapping_revision, attached.mapping_revision);
+            iam.policy_db_set_at(id, UserType::Reg, group, "readonly", fixed)
+                .await
+                .unwrap();
+            let first = iam.policy_binding_record(id, group).await.unwrap();
+            iam.policy_db_set_at(id, UserType::Reg, group, "readonly", fixed)
+                .await
+                .unwrap();
+            let second = iam.policy_binding_record(id, group).await.unwrap();
+            assert_ne!(first.mapping_revision, second.mapping_revision);
+            let target = iam.lock_binding_target(id, group).await.unwrap();
+            assert!(matches!(
+                target
+                    .prepare(Detach, &["readonly".into()], |r| r.mapping_revision == first.mapping_revision)
+                    .await,
+                Err(Error::PolicyRevisionMismatch)
+            ));
+            let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+            assert_eq!(
+                cold.get_mapped_policy_record(id, UserType::Reg, group)
+                    .await
+                    .unwrap()
+                    .policies,
+                "readonly"
+            );
+            assert!(cold.get_mapped_policy_record("binding", UserType::Reg, group).await.is_none());
+
+            iam.policy_db_set(id, UserType::Reg, group, "").await.unwrap();
+            let cleared = iam.policy_binding_record(id, group).await.unwrap();
+            assert!(cleared.policies.is_empty() && cleared.mapping_revision.is_some());
+            assert_ne!(cleared.mapping_revision, second.mapping_revision);
+            let target = iam.lock_binding_target(id, group).await.unwrap();
+            assert!(matches!(
+                target
+                    .prepare(Attach, &["readonly".into()], |r| r.mapping_revision == empty.mapping_revision)
+                    .await,
+                Err(Error::PolicyRevisionMismatch)
+            ));
+            let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+            assert!(cold.get_mapped_policy_record(id, UserType::Reg, group).await.is_none());
+            assert_eq!(
+                cold.policy_binding_record(id, group).await.unwrap().mapping_revision,
+                cleared.mapping_revision
+            );
+            let mut all = std::collections::HashMap::new();
+            store.load_mapped_policies(UserType::Reg, group, &mut all).await.unwrap();
+            assert!(!all.contains_key(id));
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn binding_revision_excludes_recreated_identities_and_external_mappings() {
+        rustfs_test_utils::run_cascade_test(check_binding_revisions_after_recreation);
+    }
+
+    async fn check_binding_revisions_after_recreation() {
+        use crate::{
+            manager::IamCache,
+            store::{Store, UserType},
+            sys::{BindingChange::*, IamSys},
+        };
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let identity = plugin_delegation_identity();
+        let id = &identity.credentials.access_key;
+        store.save_regular_user_revision(id, &identity, None).await.unwrap();
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        iam.create_group(id, vec![]).await.unwrap();
+        iam.policy_db_set(id, UserType::Sts, false, "writeonly").await.unwrap();
+        iam.policy_db_set("external", UserType::Sts, false, "readonly").await.unwrap();
+        let external = iam.lock_binding_target("external", false).await.unwrap();
+        assert!(matches!(
+            external.prepare(Attach, &["readwrite".into()], |_| true).await,
+            Err(Error::NoSuchUser(_))
+        ));
+        for group in [false, true] {
+            let old = iam.policy_binding_record(id, group).await.unwrap();
+            assert!(old.policies.is_empty());
+            if group {
+                iam.remove_users_from_group(id, vec![]).await.unwrap();
+                iam.create_group(id, vec![]).await.unwrap();
+            } else {
+                iam.delete_user(id, false).await.unwrap();
+                store.save_regular_user_revision(id, &identity, None).await.unwrap();
+            }
+            let target = iam.lock_binding_target(id, group).await.unwrap();
+            assert!(matches!(
+                target
+                    .prepare(Attach, &["readonly".into()], |r| r.principal_revision == old.principal_revision)
+                    .await,
+                Err(Error::PolicyRevisionMismatch)
+            ));
+            assert!(iam.policy_binding_record(id, group).await.unwrap().policies.is_empty());
+        }
+        assert_eq!(
+            iam.get_mapped_policy_record("external", UserType::Sts, false)
+                .await
+                .unwrap()
+                .policies,
+            "readonly"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn binding_revision_serializes_legacy_changes_and_never_applies_a_partial_set() {
+        use crate::{
+            manager::IamCache,
+            store::{MappedPolicy, Store, UserType},
+            sys::{BindingChange::*, IamSys, PolicyChange},
+        };
+        use tokio::time::{Duration, timeout};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let group = "binding-race";
+        iam.create_group(group, vec![]).await.unwrap();
+        iam.set_group_status(group, false).await.unwrap();
+        iam.set_policy("custom", policy_fixture()).await.unwrap();
+        for invalid in [
+            vec![],
+            vec!["readonly".into(), "missing".into()],
+            vec!["readonly".into(); 2],
+            vec!["bad,name".into()],
+        ] {
+            let target = iam.lock_binding_target(group, true).await.unwrap();
+            assert!(target.prepare(Attach, &invalid, |_| true).await.is_err());
+            assert!(
+                iam.policy_binding_record(group, true)
+                    .await
+                    .unwrap()
+                    .mapping_revision
+                    .is_none()
+            );
+        }
+        let target = iam.lock_binding_target(group, true).await.unwrap();
+        let edit = target
+            .prepare(Attach, &["readonly".into(), "custom".into()], |_| true)
+            .await
+            .unwrap();
+        {
+            let direct = store.save_mapped_policy(group, UserType::Reg, true, MappedPolicy::new("writeonly"), None);
+            let v3 = iam.policy_db_set(group, UserType::Reg, true, "writeonly");
+            let legacy_delta = iam.lock_binding_target(group, true);
+            let remove = iam.remove_users_from_group(group, vec![]);
+            let document = iam.prepare_policy_change("custom", PolicyChange::Delete, |_| true);
+            tokio::pin!(direct, v3, legacy_delta, remove, document);
+            let budget = Duration::from_millis(60);
+            assert!(timeout(budget, &mut legacy_delta).await.is_err());
+            assert!(timeout(budget, &mut direct).await.is_err());
+            assert!(timeout(budget, &mut v3).await.is_err());
+            assert!(timeout(budget, &mut remove).await.is_err());
+            assert!(timeout(budget, &mut document).await.is_err());
+            let committed = timeout(Duration::from_secs(5), edit.commit()).await.unwrap().unwrap();
+            assert_eq!(committed.policies, ["custom", "readonly"]);
+            // Cancel the parked contenders before reading the same objects.
+        }
+        let cached = iam.get_mapped_policy_record(group, UserType::Reg, true).await.unwrap();
+        assert_eq!(cached.policies, "custom,readonly");
+        assert_eq!(iam.get_group_description(group).await.unwrap().status, "disabled");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn create_group_rejects_a_concurrent_direct_object_write() {
+        use crate::store::{GroupInfo, Store};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let group = "direct-write";
+        let (edit, initial) = store.begin_group_edit(group).await.expect("start creation");
+        assert!(initial.is_none());
+        store
+            .save_group_info(group, GroupInfo::new(vec!["winner".into()]))
+            .await
+            .expect("write outside the transaction");
+        assert!(matches!(
+            edit.save(&GroupInfo::new(vec!["loser".into()])).await,
+            Err(Error::GroupAlreadyExists)
+        ));
+        drop(edit);
+        let (_, stored) = store.begin_group_edit(group).await.expect("read winning record");
+        assert_eq!(stored.expect("group still present").members, ["winner"]);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn group_revision_pins_members_and_status_across_legacy_changes_and_recreation() {
+        use crate::store::{GroupChange::*, MappedPolicy, Store, UserType};
+        use crate::{manager::IamCache, sys::IamSys};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let user = plugin_delegation_identity();
+        let member = user.credentials.access_key.clone();
+        store.save_regular_user_revision(&member, &user, None).await.unwrap();
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let group = "revision";
+        assert!(matches!(
+            iam.update_group_if_revision(group, |_| true, SetEnabled(false)).await,
+            Err(Error::NoSuchGroup(_))
+        ));
+        iam.create_group(group, vec![]).await.unwrap();
+        let (_, before) = iam.get_group_description_with_revision(group).await.unwrap();
+        let original = before.unwrap();
+        store
+            .save_mapped_policy(group, UserType::Reg, true, MappedPolicy::new("readonly"), None)
+            .await
+            .unwrap();
+        let (desc, revision) = iam.get_group_description_with_revision(group).await.unwrap();
+        assert_eq!(desc.policy, "readonly");
+        assert_eq!(revision, Some(original));
+
+        let peer = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        peer.set_group_status(group, false).await.unwrap();
+        let (desc, revision) = iam.get_group_description_with_revision(group).await.unwrap();
+        assert_eq!(desc.status, "disabled");
+        assert_ne!(revision, Some(original));
+        assert!(matches!(
+            iam.update_group_if_revision(group, |r| r == original, SetEnabled(true)).await,
+            Err(Error::GroupRevisionMismatch)
+        ));
+        let disabled = revision.unwrap();
+        for invalid in [
+            AddMembers(vec![]),
+            RemoveMembers(vec![]),
+            AddMembers(vec![member.clone(), "../invalid".into()]),
+            AddMembers(vec![member.clone(), "missing".into()]),
+        ] {
+            assert!(iam.update_group_if_revision(group, |r| r == disabled, invalid).await.is_err());
+        }
+        assert_eq!(store.group_record(group).await.unwrap().revision, Some(disabled));
+        assert!(iam.user_group_memberships(&member).is_empty());
+        let added = iam
+            .update_group_if_revision(group, |r| r == disabled, AddMembers(vec![member.clone(); 2]))
+            .await
+            .unwrap();
+        assert_eq!(added.members, std::slice::from_ref(&member));
+        assert_eq!(added.status, "disabled");
+        assert_eq!(iam.user_group_memberships(&member), [group]);
+        let bound = store.group_record(group).await.unwrap().revision.unwrap();
+        for invalid in ["../invalid", "missing"] {
+            let remove = RemoveMembers(vec![member.clone(), invalid.into()]);
+            assert!(iam.update_group_if_revision(group, |r| r == bound, remove).await.is_err());
+        }
+        assert_eq!(iam.user_group_memberships(&member), [group]);
+        assert_eq!(store.group_record(group).await.unwrap().revision, Some(bound));
+        let empty = iam
+            .update_group_if_revision(group, |r| r == bound, RemoveMembers(vec![member.clone(); 2]))
+            .await
+            .unwrap();
+        assert!(empty.members.is_empty());
+        assert_eq!(empty.status, "disabled");
+        assert!(iam.user_group_memberships(&member).is_empty());
+        let revision = store.group_record(group).await.unwrap().revision.unwrap();
+        assert_ne!(revision, disabled);
+        let restored = iam
+            .update_group_if_revision(group, |r| r == revision, SetEnabled(true))
+            .await
+            .unwrap();
+        assert_eq!(restored.status, "enabled");
+
+        let prior = store.group_record(group).await.unwrap().revision.unwrap();
+        peer.remove_users_from_group(group, vec![]).await.unwrap();
+        assert!(matches!(iam.get_group_description_with_revision(group).await, Err(Error::NoSuchGroup(_))));
+        // Recreate with the identical timestamp and contents to expose content-ETag ABA.
+        store.save_group_info(group, restored).await.unwrap();
+        assert!(matches!(
+            iam.update_group_if_revision(group, |r| r == prior, SetEnabled(false)).await,
+            Err(Error::GroupRevisionMismatch)
+        ));
+        assert_eq!(store.group_record(group).await.unwrap().group.status, "enabled");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn modify_group_members_locks_both_directions_and_keeps_an_empty_disabled_group() {
+        use crate::store::{GroupChange::ModifyMembers, Store};
+        use crate::{manager::IamCache, sys::IamSys};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let users: Vec<_> = (0..100).map(|i| format!("delta-{i:02}")).collect();
+        let mut user = plugin_delegation_identity();
+        for name in &users {
+            user.credentials.access_key.clone_from(name);
+            store
+                .save_regular_user_revision(name, &user, None)
+                .await
+                .expect("save regular user");
+        }
+        let cache = IamCache::new(store.clone()).await.expect("create group cache");
+        let removed = cache.cache.parent_mutation_lock(&users[0]);
+        let added = cache.cache.parent_mutation_lock(&users[99]);
+        let iam = IamSys::new(cache);
+        let group = "delta-limit";
+        iam.create_group(group, users[..99].to_vec()).await.expect("seed group");
+        iam.set_group_status(group, false).await.expect("disable group");
+        let before = store.group_record(group).await.expect("read disabled group").revision;
+        let changed = iam
+            .update_group_if_revision(
+                group,
+                |revision| {
+                    assert!(removed.try_lock().is_err());
+                    assert!(added.try_lock().is_err());
+                    Some(revision) == before
+                },
+                ModifyMembers {
+                    add: users[99..].to_vec(),
+                    remove: users[..99].to_vec(),
+                },
+            )
+            .await
+            .expect("100 member changes share one revision");
+        assert_eq!(changed.members, users[99..]);
+        assert_eq!(changed.status, "disabled");
+        let after = store.group_record(group).await.expect("read committed delta");
+        assert_ne!(after.revision, before);
+        assert_eq!(after.group.members, changed.members);
+        assert_eq!(after.group.status, "disabled");
+        assert_eq!(iam.get_group_info(group).await.expect("cached delta").members, changed.members);
+        assert!(users[..99].iter().all(|name| iam.user_group_memberships(name).is_empty()));
+        assert_eq!(iam.user_group_memberships(&users[99]), [group]);
+
+        let remove_last = || ModifyMembers {
+            add: vec![],
+            remove: users[99..].to_vec(),
+        };
+        assert!(matches!(
+            iam.update_group_if_revision(group, |r| Some(r) == before, remove_last())
+                .await,
+            Err(Error::GroupRevisionMismatch)
+        ));
+        assert_eq!(store.group_record(group).await.expect("stale edit rejected").revision, after.revision);
+        assert_eq!(iam.user_group_memberships(&users[99]), [group]);
+        iam.update_group_if_revision(group, |r| Some(r) == after.revision, remove_last())
+            .await
+            .expect("one-member delta");
+        let empty = store.group_record(group).await.expect("group survives last removal");
+        assert!(empty.group.members.is_empty());
+        assert_eq!(empty.group.status, "disabled");
+        assert!(iam.user_group_memberships(&users[99]).is_empty());
+
+        let add_one = |user: &String| ModifyMembers {
+            add: vec![user.clone()],
+            remove: vec![],
+        };
+        let (left, right) = tokio::join!(
+            iam.update_group_if_revision(group, |r| Some(r) == empty.revision, add_one(&users[0])),
+            iam.update_group_if_revision(group, |r| Some(r) == empty.revision, add_one(&users[1])),
+        );
+        let (winner, loser) = match (left, right) {
+            (Ok(_), Err(Error::GroupRevisionMismatch)) => (&users[0], &users[1]),
+            (Err(Error::GroupRevisionMismatch), Ok(_)) => (&users[1], &users[0]),
+            _ => panic!("only one delta may consume the same group revision"),
+        };
+        let stored = store.group_record(group).await.expect("read winning edit");
+        assert_eq!(stored.group.members, std::slice::from_ref(winner));
+        assert_eq!(stored.group.status, "disabled");
+        assert_eq!(iam.user_group_memberships(winner), [group]);
+        assert!(iam.user_group_memberships(loser).is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn modify_group_members_rejects_invalid_deltas_without_publishing_either_half() {
+        use crate::store::{GroupChange::ModifyMembers, Store};
+        use crate::{manager::IamCache, sys::IamSys};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let (old, new) = ("delta-old".to_owned(), "delta-new".to_owned());
+        let mut user = plugin_delegation_identity();
+        for name in [&old, &new] {
+            user.credentials.access_key.clone_from(name);
+            store
+                .save_regular_user_revision(name, &user, None)
+                .await
+                .expect("seed regular user");
+        }
+        user.credentials.access_key = "derived".into();
+        user.credentials.parent_user.clone_from(&old);
+        store
+            .save_regular_user_revision("derived", &user, None)
+            .await
+            .expect("seed derived identity");
+        let iam = IamSys::new(IamCache::new(store.clone()).await.expect("create group cache"));
+        let group = "delta-failures";
+        iam.create_group(group, vec![old.clone()]).await.expect("seed group");
+        let revision = store.group_record(group).await.expect("read group").revision;
+        for (add, remove) in [
+            (vec![], vec![]),
+            (vec![new.clone(); 2], vec![]),
+            (vec![], vec![old.clone(); 2]),
+            (vec![new.clone()], vec![new.clone()]),
+            ((0..100).map(|i| format!("user-{i}")).collect(), vec![old.clone()]),
+        ] {
+            assert!(matches!(
+                iam.update_group_if_revision(
+                    group,
+                    |_| panic!("invalid delta reached revision check"),
+                    ModifyMembers { add, remove }
+                )
+                .await,
+                Err(Error::InvalidArgument)
+            ));
+        }
+        for invalid in ["missing", "../invalid", "derived"] {
+            for (add, remove) in [
+                (vec![new.clone(), invalid.into()], vec![old.clone()]),
+                (vec![new.clone()], vec![old.clone(), invalid.into()]),
+            ] {
+                assert!(matches!(
+                    iam.update_group_if_revision(group, |r| Some(r) == revision, ModifyMembers { add, remove })
+                        .await,
+                    Err(Error::NoSuchUser(_) | Error::InvalidArgument | Error::IAMActionNotAllowed)
+                ));
+            }
+        }
+        let stored = store.group_record(group).await.expect("group still present");
+        assert_eq!(stored.revision, revision);
+        assert_eq!(stored.group.members, std::slice::from_ref(&old));
+        assert_eq!(iam.get_group_info(group).await.expect("unchanged cache").members, stored.group.members);
+        assert_eq!(iam.user_group_memberships(&old), [group]);
+        assert!(iam.user_group_memberships(&new).is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn delete_group_if_revision_checks_disk_members_and_recreation_before_removing_mappings() {
+        use crate::store::{Store, UserType};
+        use crate::{manager::IamCache, sys::IamSys};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let user = plugin_delegation_identity();
+        let member = user.credentials.access_key.clone();
+        store
+            .save_regular_user_revision(&member, &user, None)
+            .await
+            .expect("seed member");
+        let iam = IamSys::new(IamCache::new(store.clone()).await.expect("initial cache"));
+        let group = "delete-revision";
+        assert!(matches!(iam.prepare_group_deletion(group, |_| true).await, Err(Error::NoSuchGroup(_))));
+        iam.create_group(group, vec![]).await.expect("create empty group");
+        iam.policy_db_set(group, UserType::Reg, true, "readonly")
+            .await
+            .expect("attach policy");
+        let initial = store
+            .group_record(group)
+            .await
+            .expect("group record")
+            .revision
+            .expect("group revision");
+
+        // A different cache performs the legacy update. Neither an old empty
+        // cache nor a current token for a nonempty record can delete it.
+        let peer = IamSys::new(IamCache::new(store.clone()).await.expect("peer cache"));
+        peer.add_users_to_group(group, vec![member.clone()])
+            .await
+            .expect("legacy member addition");
+        let updated = store.group_record(group).await.expect("updated group");
+        assert_ne!(updated.revision, Some(initial));
+        assert!(matches!(
+            iam.prepare_group_deletion(group, |r| r == initial).await,
+            Err(Error::GroupRevisionMismatch)
+        ));
+        assert!(matches!(
+            iam.prepare_group_deletion(group, |r| Some(r) == updated.revision).await,
+            Err(Error::GroupNotEmpty)
+        ));
+        let (unchanged, revision) = iam.get_group_description_with_revision(group).await.expect("group unchanged");
+        assert_eq!(unchanged.members, std::slice::from_ref(&member));
+        assert_eq!(unchanged.policy, "readonly");
+        assert_eq!(revision, updated.revision);
+
+        peer.remove_users_from_group(group, vec![member])
+            .await
+            .expect("empty without deleting");
+        let empty = store
+            .group_record(group)
+            .await
+            .expect("empty group")
+            .revision
+            .expect("empty revision");
+        let prepared = iam
+            .prepare_group_deletion(group, |r| r == empty)
+            .await
+            .expect("prepare removal");
+        drop(prepared);
+        assert_eq!(store.group_record(group).await.expect("abandoned preflight").revision, Some(empty));
+        iam.prepare_group_deletion(group, |r| r == empty)
+            .await
+            .expect("match generation")
+            .commit()
+            .await
+            .expect("remove empty group");
+        assert!(matches!(store.group_record(group).await, Err(Error::NoSuchGroup(_))));
+        assert!(iam.get_group_info(group).await.is_none());
+        assert!(iam.get_mapped_policy_record(group, UserType::Reg, true).await.is_none());
+        let cold = IamSys::new(IamCache::new(store.clone()).await.expect("reload group and policy records"));
+        assert!(cold.get_group_info(group).await.is_none());
+        assert!(cold.get_mapped_policy_record(group, UserType::Reg, true).await.is_none());
+        cold.create_group(group, vec![]).await.expect("create successor");
+        assert!(matches!(
+            iam.prepare_group_deletion(group, |r| r == empty).await,
+            Err(Error::GroupRevisionMismatch)
+        ));
+        let (recreated, revision) = cold
+            .get_group_description_with_revision(group)
+            .await
+            .expect("successor exists");
+        assert!(recreated.policy.is_empty() && recreated.members.is_empty());
+        assert_ne!(revision, Some(empty));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn delete_group_if_revision_holds_legacy_and_direct_writers_until_commit() {
+        use crate::store::{GroupInfo, Store};
+        use crate::{manager::IamCache, sys::IamSys};
+        use tokio::time::{Duration, timeout};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.expect("initial cache"));
+        let group = "pinned-delete";
+        iam.create_group(group, vec![]).await.expect("create group");
+        let revision = store.group_record(group).await.expect("group record").revision;
+        let removal = iam
+            .prepare_group_deletion(group, |r| Some(r) == revision)
+            .await
+            .expect("pin group");
+        let legacy = iam.set_group_status(group, false);
+        let rewrite = store.save_group_info(group, GroupInfo::new(vec![]));
+        tokio::pin!(legacy, rewrite);
+        assert!(timeout(Duration::from_millis(100), &mut legacy).await.is_err());
+        assert!(timeout(Duration::from_millis(100), &mut rewrite).await.is_err());
+        // Neither writer is being polled here. The deletion must reuse its
+        // own lock instead of waiting for another writer on the same object.
+        timeout(Duration::from_secs(5), removal.commit())
+            .await
+            .expect("no recursive object locking")
+            .expect("commit deletion");
+        assert!(iam.get_group_info(group).await.is_none());
+        timeout(Duration::from_secs(5), rewrite)
+            .await
+            .expect("release direct writer")
+            .expect("direct replacement");
+        timeout(Duration::from_secs(5), legacy)
+            .await
+            .expect("release legacy writer")
+            .expect("update replacement");
+        let current = store.group_record(group).await.expect("replacement exists");
+        assert_ne!(current.revision, revision);
+        assert_eq!(current.group.status, "disabled");
+        assert!(matches!(
+            iam.prepare_group_deletion(group, |r| Some(r) == revision).await,
+            Err(Error::GroupRevisionMismatch)
+        ));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn group_revision_serializes_with_legacy_writes_and_direct_rewrites() {
+        use crate::store::{GroupChange, GroupInfo, Store};
+        use crate::{manager::IamCache, sys::IamSys};
+        use tokio::time::{Duration, timeout};
+
+        let (_temp, store) = plugin_delegation_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let group = "locked-revision";
+        let created = iam.create_group(group, vec![]).await.unwrap();
+        let (edit, record) = store.begin_group_update(group).await.unwrap();
+        let original = record.revision.unwrap();
+        let legacy = iam.set_group_status(group, false);
+        let rewrite = store.save_group_info(group, created);
+        tokio::pin!(legacy, rewrite);
+        // A direct rewrite bypasses .txn. Both writers must wait for the guarded commit.
+        assert!(timeout(Duration::from_millis(100), &mut legacy).await.is_err());
+        assert!(timeout(Duration::from_millis(100), &mut rewrite).await.is_err());
+        edit.save(&GroupInfo::new(vec![])).await.unwrap();
+        drop(edit);
+        timeout(Duration::from_secs(5), rewrite).await.unwrap().unwrap();
+        timeout(Duration::from_secs(5), legacy).await.unwrap().unwrap();
+        let latest = store.group_record(group).await.unwrap();
+        assert_eq!(latest.group.status, "disabled");
+        assert_ne!(latest.revision, Some(original));
+        assert!(matches!(
+            iam.update_group_if_revision(group, |r| r == original, GroupChange::SetEnabled(true))
+                .await,
+            Err(Error::GroupRevisionMismatch)
+        ));
+        let revision = latest.revision.unwrap();
+        let (first, second) = tokio::join!(
+            iam.update_group_if_revision(group, |r| r == revision, GroupChange::SetEnabled(true)),
+            iam.update_group_if_revision(group, |r| r == revision, GroupChange::SetEnabled(true)),
+        );
+        assert!(matches!(
+            (first, second),
+            (Ok(_), Err(Error::GroupRevisionMismatch)) | (Err(Error::GroupRevisionMismatch), Ok(_))
+        ));
+        assert_eq!(store.group_record(group).await.unwrap().group.status, "enabled");
     }
 
     fn plugin_delegation_identity() -> super::UserIdentity {
@@ -2732,6 +4162,24 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn mfa_summary_does_not_try_the_process_root_credential() {
+        let cred = test_cred();
+        let plain = br#"{"version":1}"#;
+        let encrypted = rustfs_crypto::encrypt_data(cred.secret_key.as_bytes(), plain).expect("legacy fixture");
+        with_vars(
+            [
+                (keyring::ENV_IAM_MASTER_KEY, None::<&str>),
+                (keyring::ENV_IAM_MASTER_KEY_OLD_KEYS, None),
+            ],
+            || {
+                assert!(super::decrypt_iam_blob(&encrypted).is_ok());
+                assert!(super::decrypt_mfa_summary_blob(&encrypted).is_err());
+            },
+        );
+    }
+
+    #[test]
     fn test_decrypt_data_accepts_access_secret_encryption() {
         let cred = test_cred();
         let plain = br#"{"Version":1,"updatedAt":"2025-03-07T12:00:00Z"}"#;
@@ -2865,6 +4313,7 @@ mod tests {
                 let by_object_store = ObjectStore::decrypt_data_with_source(&encrypted).expect("decrypt via object store");
                 assert_eq!(by_object_store.plain, plain);
                 assert_eq!(by_object_store.source, DecryptSource::CurrentMasterKey);
+                assert_eq!(super::decrypt_mfa_summary_blob(&encrypted).unwrap(), plain);
             },
         );
     }
@@ -2895,6 +4344,7 @@ mod tests {
                 let decrypted = ObjectStore::decrypt_data_with_source(&encrypted).expect("decrypt via old-key fallback");
                 assert_eq!(decrypted.plain, plain);
                 assert_eq!(decrypted.source, DecryptSource::OldMasterKey);
+                assert_eq!(super::decrypt_mfa_summary_blob(&encrypted).unwrap(), plain);
             },
         );
     }
@@ -3095,6 +4545,227 @@ mod tests {
             cache.snapshot().users.contains_key(access_key),
             "load_all must retain expired service accounts"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn iam_import_service_account_rejects_reparenting_without_deleting_the_previous_identity() {
+        use crate::{
+            manager::IamCache,
+            sys::{IamSys, ImportedServiceAccount, NewServiceAccountOpts},
+        };
+        let (_temp, store) = initialized_user_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let root = test_cred();
+        let key = "import-service";
+        let parent = "import-parent";
+        iam.prepare_user_creation(parent, "import-user-fixture".into())
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        let options = || NewServiceAccountOpts {
+            access_key: key.into(),
+            secret_key: "import-svc-fixture".into(),
+            status: Some("off".into()),
+            ..Default::default()
+        };
+        let restore = |owner: &str| ImportedServiceAccount::prepare(owner, None, options()).unwrap();
+        restore(parent).commit(&iam, &root).await.unwrap();
+        let original = iam.service_account_version(key, &root).await.unwrap().unwrap();
+        assert_eq!(original.summary.parent_user, parent);
+        assert!(!original.summary.enabled);
+        let mut invalid = options();
+        invalid.secret_key.clear();
+        assert!(ImportedServiceAccount::prepare(parent, None, invalid).is_err());
+        let mut changed = true;
+        assert!(
+            restore(&root.access_key)
+                .commit_tracked(&iam, &root, &mut changed)
+                .await
+                .is_err()
+        );
+        assert!(!changed);
+        let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let preserved = cold.service_account_version(key, &root).await.unwrap().unwrap();
+        assert_eq!(preserved.generation, original.generation);
+        assert_eq!(preserved.summary.parent_user, parent);
+        restore(parent).commit_tracked(&iam, &root, &mut changed).await.unwrap();
+        assert!(changed);
+        let updated = cold.service_account_version(key, &root).await.unwrap().unwrap();
+        assert_ne!(updated.generation, original.generation);
+        assert!(!updated.summary.enabled);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn service_account_edit_preserves_cold_generations_and_rejects_legacy_or_recreated_targets() {
+        use crate::{
+            manager::IamCache,
+            store::{Store, UserType},
+            sys::{IamSys, NewServiceAccountOpts, UpdateServiceAccountOpts},
+        };
+        let (_temp, store) = initialized_user_store().await;
+        let root = test_cred();
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let cold = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let key = "service-generation";
+        let parent = root.access_key.as_str();
+        let create = || NewServiceAccountOpts {
+            access_key: key.into(),
+            secret_key: "service-fixture".into(),
+            ..Default::default()
+        };
+        let change = || UpdateServiceAccountOpts {
+            name: Some("renamed".into()),
+            description: None,
+            expiration: None,
+            status: None,
+            secret_key: None,
+            session_policy: None,
+            parent_user: None,
+            allow_site_replicator_account: false,
+        };
+        let locked = iam.lock_service_account(key, &root, Some(parent)).await.unwrap();
+        assert!(locked.current(&root).unwrap().is_none());
+        let (first, generation) = locked.create(create()).await.unwrap().commit().await.unwrap().unwrap();
+        assert_eq!(first.parent_user, parent);
+        assert!(first.enabled && first.implied_policy);
+        assert_eq!(
+            cold.service_account_version(key, &root).await.unwrap().unwrap().generation,
+            Some(generation)
+        );
+        assert!(matches!(
+            cold.lock_service_account(key, &root, Some(parent))
+                .await
+                .unwrap()
+                .create(create())
+                .await,
+            Err(Error::AccessKeyAlreadyExists)
+        ));
+        let locked = iam.lock_service_account(key, &root, None).await.unwrap();
+        assert_eq!(locked.current(&root).unwrap().unwrap().access_key, key);
+        let edit = locked.change(Some(change()), |seen| seen == generation).unwrap();
+        let mut legacy = iam.update_service_account(key, change());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut legacy)
+                .await
+                .is_err()
+        );
+        let (new, version) = edit.commit().await.unwrap().unwrap();
+        assert_eq!(new.name.as_deref(), Some("renamed"));
+        assert_ne!(generation, version);
+        legacy.await.unwrap();
+        let changed = iam
+            .service_account_version(key, &root)
+            .await
+            .unwrap()
+            .unwrap()
+            .generation
+            .unwrap();
+        assert_ne!(changed, version);
+        for stale in [generation, version] {
+            assert!(matches!(
+                iam.lock_service_account(key, &root, None)
+                    .await
+                    .unwrap()
+                    .change(None, |seen| seen == stale),
+                Err(Error::UserRevisionMismatch)
+            ));
+        }
+        // Persist byte-identical contents through the old writer. A content
+        // hash alone cannot distinguish this replacement from the previous key.
+        let (same, hash) = store.service_account_revision(key).await.unwrap().unwrap();
+        let deletion = iam
+            .lock_service_account(key, &root, None)
+            .await
+            .unwrap()
+            .change(None, |seen| seen == changed)
+            .unwrap();
+        let mut deleted = false;
+        assert!(deletion.commit_tracked(&mut deleted).await.unwrap().is_none());
+        assert!(deleted);
+        assert!(store.service_account_revision(key).await.unwrap().is_none());
+        assert!(iam.get_user(key).await.is_none());
+        store.save_user_identity(key, UserType::Svc, same, None).await.unwrap();
+        let restored = cold.service_account_version(key, &root).await.unwrap().unwrap();
+        assert_eq!(restored.summary.parent_user, parent);
+        assert_ne!(restored.generation, Some(changed));
+        // Storage-level encryption may also randomize the raw content etag.
+        assert!(!hash.is_empty() && !restored.revision.is_empty());
+        assert!(matches!(
+            cold.lock_service_account(key, &root, None)
+                .await
+                .unwrap()
+                .change(Some(change()), |seen| seen == changed),
+            Err(Error::UserRevisionMismatch)
+        ));
+        assert!(store.service_account_revision(key).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn service_account_edit_checks_reserved_names_live_caller_and_delegated_scope() {
+        use crate::{
+            manager::IamCache,
+            store::Store,
+            sys::{IamSys, NewServiceAccountOpts, SITE_REPLICATOR_SERVICE_ACCOUNT},
+        };
+        let (_temp, store) = initialized_user_store().await;
+        let iam = IamSys::new(IamCache::new(store.clone()).await.unwrap());
+        let root = test_cred();
+        let parent = "delegated-parent";
+        let key = "delegated-service";
+        iam.prepare_user_creation(parent, "owned-fixture".into())
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        for reserved in [SITE_REPLICATOR_SERVICE_ACCOUNT, root.access_key.as_str()] {
+            assert!(matches!(
+                iam.lock_service_account(reserved, &root, None).await,
+                Err(Error::IAMActionNotAllowed)
+            ));
+        }
+        let mut caller = iam.get_user(parent).await.unwrap().credentials;
+        caller.secret_key = "different-fixture".into();
+        assert!(matches!(
+            iam.lock_service_account(key, &caller, Some(parent)).await,
+            Err(Error::IAMActionNotAllowed)
+        ));
+        assert!(matches!(
+            iam.lock_service_account(key, &root, Some("missing")).await,
+            Err(Error::IAMActionNotAllowed)
+        ));
+        let mut owner = root.clone();
+        owner.groups = Some(vec!["caller-only".into()]);
+        let change = iam.lock_service_account(key, &owner, Some(parent)).await.unwrap();
+        let edit = change
+            .create(NewServiceAccountOpts {
+                access_key: key.into(),
+                secret_key: "fixture-secret".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        edit.commit().await.unwrap();
+        let (account, _) = store.service_account_revision(key).await.unwrap().unwrap();
+        assert!(account.credentials.groups.is_none());
+        assert_eq!(account.credentials.parent_user, parent);
+        assert!(matches!(
+            iam.lock_service_account(parent, &root, Some(&root.access_key))
+                .await
+                .unwrap()
+                .create(NewServiceAccountOpts {
+                    access_key: parent.into(),
+                    secret_key: "occupied-fixture".into(),
+                    ..Default::default()
+                })
+                .await,
+            Err(Error::AccessKeyAlreadyExists)
+        ));
     }
 
     #[tokio::test]

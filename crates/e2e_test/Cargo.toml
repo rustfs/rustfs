@@ -132,6 +132,7 @@ rustls = { workspace = true, default-features = false, features = ["aws-lc-rs", 
 clap = { workspace = true, features = ["derive", "env"] }
 
 [dev-dependencies]
+quick-xml.workspace = true
 rustfs-gateway.workspace = true
 rustfs-gateway-types.workspace = true
 rustfs-gateway-stream.workspace = true
@@ -154,3 +155,4 @@ aws-smithy-http-client = { workspace = true, default-features = false, features 
 rustfs-heal.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls.workspace = true

@@ -58,7 +58,7 @@ struct Fixture {
 }
 
 async fn install_account(cluster: &CatalogCluster, account: &Account, statements: Value) -> TestResult {
-    let base = &cluster.cluster.nodes[0].url;
+    let base = &cluster.cluster.nodes[0].admin_url();
     let root = &cluster.cluster;
     let policy = format!("m4-{}", Uuid::new_v4().simple());
     admin_create_user_via(

@@ -1,7 +1,7 @@
 // Copyright 2026 RustFS Team
 // SPDX-License-Identifier: Apache-2.0
 
-//! Table permission probes use the real catalog resource and IAM, without publishing objects.
+//! Permission probes use real bucket metadata and IAM, without publishing objects.
 
 use super::{AuthorizationRequest, authorize_request_core};
 use crate::app::{RequestCredentials, RequestEnvelope, RequestHead};
@@ -211,6 +211,34 @@ impl Fixture {
             },
         )
     }
+}
+
+#[test]
+fn bucket_navigation_hints_are_bound_to_the_bucket_and_never_authorize_an_object() {
+    crate::app::gating_test_env::run_large_stack_test("bucket-navigation-hints", || async {
+        use crate::storage::storage_api::ecstore_bucket::metadata_sys::BucketSettingsSnapshot;
+        let fixture = Fixture::new().await;
+        fixture.set_policy(Vec::new()).await;
+        let snapshot = BucketSettingsSnapshot::read(fixture.store.clone(), &fixture.bucket)
+            .await
+            .unwrap();
+        let probe = |name: &str| {
+            fixture.envelope.fork_for_permission_probe(
+                Method::PUT,
+                "/".parse().unwrap(),
+                ReqInfo {
+                    cred: Some(fixture.cred.clone()),
+                    bucket: Some(name.to_owned()),
+                    ..Default::default()
+                },
+            )
+        };
+        let action = S3Action::PutObjectAction;
+        assert!(super::bucket_navigation_hint(&mut probe(&fixture.bucket), action, &snapshot).await);
+        assert!(!super::bucket_navigation_hint(&mut probe("unrelated"), action, &snapshot).await);
+        assert!(!super::bucket_navigation_hint(&mut fixture.probe(action), action, &snapshot).await);
+        assert!(!super::bucket_navigation_hint(&mut probe(&fixture.bucket), S3Action::GetObjectAction, &snapshot).await);
+    });
 }
 
 #[test]

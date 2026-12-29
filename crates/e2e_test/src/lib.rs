@@ -226,6 +226,10 @@ mod table_list_isolation_test;
 #[cfg(test)]
 mod oidc_web_identity_e2e_test;
 
+// OIDC browser login (authorization code flow) through the Console listener.
+#[cfg(test)]
+mod oidc_browser_login_e2e_test;
+
 // Authentication/authorization failure audit delivery E2E suite (rustfs/backlog#1151 sec-15).
 #[cfg(test)]
 mod auth_failure_audit_test;
@@ -472,6 +476,10 @@ mod otel_histogram_buckets_test;
 // Ephyra-methodology seeded stateful S3 reference-model oracle & boundary suite.
 #[cfg(test)]
 mod ephyra_s3_stateful_model_test;
+
+// AWS S3 Express One Zone (Directory Buckets) & S3 Control E2E suite.
+#[cfg(test)]
+mod s3_express_test;
 
 // Ephyra v2 stateful differential, metamorphic (1-pool vs 2-pool, Pool 1 online
 // vs offline anti-resurrection), and deterministic RPC/lock budget suite.

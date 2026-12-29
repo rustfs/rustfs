@@ -43,8 +43,8 @@ pub struct BucketQuota {
     pub quota: Option<u64>,
     /// Defaults to Hard when missing.
     pub quota_type: QuotaType,
-    /// Optional durable reservation protocol. The wire format gives older
-    /// nodes a zero hard quota so a mixed-version fleet fails closed.
+    /// Durable reservation protocol, retained while the bucket is unlimited.
+    /// The active wire format gives older nodes a zero hard quota.
     pub reservation_protocol: Option<u32>,
     /// Timestamp when this quota configuration was set (for audit purposes)
     pub created_at: Option<OffsetDateTime>,
@@ -62,6 +62,8 @@ struct BucketQuotaWire {
     reservation_protocol: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reservation_quota: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained_reservation_protocol: Option<u32>,
     #[serde(default, with = "time::serde::rfc3339::option")]
     created_at: Option<OffsetDateTime>,
     #[serde(default, with = "time::serde::rfc3339::option", skip_serializing_if = "Option::is_none")]
@@ -74,11 +76,16 @@ impl Serialize for BucketQuota {
         S: Serializer,
     {
         let durable = self.uses_durable_reservations();
+        let retained_reservation_protocol = self
+            .reservation_protocol
+            .filter(|_| self.quota.is_none() && !self.has_unsupported_reservation_protocol());
         BucketQuotaWire {
             quota: if durable { Some(0) } else { self.quota },
             quota_type: self.quota_type.clone(),
-            reservation_protocol: self.reservation_protocol,
+            reservation_protocol: self.reservation_protocol.filter(|_| retained_reservation_protocol.is_none()),
             reservation_quota: if durable { self.quota } else { None },
+            // Readers predating retained protocols still see an unlimited quota.
+            retained_reservation_protocol,
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
@@ -92,6 +99,14 @@ impl<'de> Deserialize<'de> for BucketQuota {
         D: Deserializer<'de>,
     {
         let wire = BucketQuotaWire::deserialize(deserializer)?;
+        if let Some(protocol) = wire.retained_reservation_protocol {
+            if !matches!(protocol, QUOTA_RESERVATION_PROTOCOL_V1 | QUOTA_RESERVATION_PROTOCOL_V2) {
+                return Err(D::Error::custom("unsupported retained reservation protocol"));
+            }
+            if wire.quota.is_some() || wire.reservation_protocol.is_some() || wire.reservation_quota.is_some() {
+                return Err(D::Error::custom("retained reservation protocol requires an unlimited quota"));
+            }
+        }
         let quota = if matches!(
             wire.reservation_protocol,
             Some(QUOTA_RESERVATION_PROTOCOL_V1) | Some(QUOTA_RESERVATION_PROTOCOL_V2)
@@ -106,7 +121,7 @@ impl<'de> Deserialize<'de> for BucketQuota {
         Ok(Self {
             quota,
             quota_type: wire.quota_type,
-            reservation_protocol: wire.reservation_protocol,
+            reservation_protocol: wire.reservation_protocol.or(wire.retained_reservation_protocol),
             created_at: wire.created_at,
             updated_at: wire.updated_at,
         })
@@ -156,14 +171,15 @@ impl BucketQuota {
     }
 
     pub fn uses_durable_reservations(&self) -> bool {
-        matches!(
-            self.reservation_protocol,
-            Some(QUOTA_RESERVATION_PROTOCOL_V1) | Some(QUOTA_RESERVATION_PROTOCOL_V2)
-        )
+        self.quota.is_some()
+            && matches!(
+                self.reservation_protocol,
+                Some(QUOTA_RESERVATION_PROTOCOL_V1) | Some(QUOTA_RESERVATION_PROTOCOL_V2)
+            )
     }
 
     pub fn uses_sharded_reservations(&self) -> bool {
-        self.reservation_protocol == Some(QUOTA_RESERVATION_PROTOCOL_V2)
+        self.quota.is_some() && self.reservation_protocol == Some(QUOTA_RESERVATION_PROTOCOL_V2)
     }
 
     pub fn has_unsupported_reservation_protocol(&self) -> bool {
@@ -388,6 +404,37 @@ mod tests {
     }
 
     #[test]
+    fn unlimited_quota_retains_its_protocol_without_activating_the_ledger() {
+        for protocol in [QUOTA_RESERVATION_PROTOCOL_V1, QUOTA_RESERVATION_PROTOCOL_V2] {
+            let mut quota = BucketQuota::new(None);
+            quota.reservation_protocol = Some(protocol);
+            let json = serde_json::to_value(&quota).expect("encode unlimited quota");
+            assert!(json["quota"].is_null());
+            assert!(json.get("reservation_protocol").is_none());
+            assert!(json.get("reservation_quota").is_none());
+            assert_eq!(json["retained_reservation_protocol"], protocol);
+
+            let restored: BucketQuota = serde_json::from_value(json).expect("decode unlimited quota");
+            assert_eq!(restored, quota);
+            assert!(!restored.uses_durable_reservations());
+            assert!(!restored.uses_sharded_reservations());
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn retained_protocol_rejects_fields_for_active_quota(
+            protocol in proptest::sample::select(vec![QUOTA_RESERVATION_PROTOCOL_V1, QUOTA_RESERVATION_PROTOCOL_V2]),
+            value in proptest::num::u64::ANY,
+            field in proptest::sample::select(vec!["quota", "reservation_quota", "reservation_protocol"]),
+        ) {
+            let mut quota = serde_json::json!({"retained_reservation_protocol": protocol});
+            quota[field] = if field == "reservation_protocol" { protocol.into() } else { value.into() };
+            proptest::prop_assert!(serde_json::from_value::<BucketQuota>(quota).is_err());
+        }
+    }
+
+    #[test]
     fn durable_quota_makes_legacy_nodes_fail_closed() {
         let json = serde_json::to_vec(&BucketQuota::new(Some(2048))).expect("durable quota should serialize");
         let quota: BucketQuota = serde_json::from_slice(&json).expect("current quota version should parse");
@@ -429,6 +476,16 @@ mod tests {
 
         assert!(!quota.uses_durable_reservations());
         assert!(quota.has_unsupported_reservation_protocol());
+    }
+
+    #[test]
+    fn unsupported_protocol_is_not_serialized_as_a_retained_protocol() {
+        let quota: BucketQuota = serde_json::from_str(r#"{"quota":null,"reservation_protocol":3}"#)
+            .expect("legacy unknown protocol should remain parseable");
+        let encoded = serde_json::to_value(&quota).expect("encode unknown protocol");
+        assert_eq!(encoded["reservation_protocol"], 3);
+        assert!(encoded.get("retained_reservation_protocol").is_none());
+        assert!(serde_json::from_str::<BucketQuota>(r#"{"retained_reservation_protocol":3}"#).is_err());
     }
 
     #[test]

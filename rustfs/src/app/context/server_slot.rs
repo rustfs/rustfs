@@ -29,8 +29,9 @@ use super::global::{AppContext, get_global_app_context};
 use crate::app::storage_api::context::{BootstrapLocalTarget, ECStore, InstanceContext};
 use crate::storage_api::cluster::EndpointServerPools;
 use arc_swap::ArcSwapOption;
+use rustfs_protos::proto_gen::node_service::AdminV5PeerCapabilities;
 use std::borrow::Borrow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::watch;
 
 /// Lock-free, hot-reloadable cache for a server's heal-control topology fingerprint.
@@ -76,6 +77,13 @@ impl HealTopologyFingerprintCache {
     }
 }
 
+type KmsReloadHandler = for<'a> fn(&'a ServerContextSlot, &'a str, &'a str) -> futures::future::BoxFuture<'a, Option<String>>;
+
+struct KmsReloadPeer {
+    available: fn(&ECStore) -> bool,
+    apply: KmsReloadHandler,
+}
+
 /// Late-bound, per-server handle to the application context.
 pub struct ServerContextSlot {
     pub(crate) text_build_requests: Arc<rustfs_table_catalog::VectorTextBuildRequests>,
@@ -83,6 +91,10 @@ pub struct ServerContextSlot {
     // rustc repeats that work for each handler future carrying a request.
     bindings: Box<dyn Borrow<ServerBindings> + Send + Sync>,
     heal_topology_fingerprint: Arc<HealTopologyFingerprintCache>,
+    pub(crate) admin_v5_peer_capabilities: OnceLock<AdminV5PeerCapabilities>,
+    /// The path mode installed in this server's gateway, shared by its listeners.
+    pub(crate) admin_v5_strict_paths: OnceLock<bool>,
+    kms_reload_peer: OnceLock<KmsReloadPeer>,
 }
 
 #[derive(Default)]
@@ -129,6 +141,9 @@ impl ServerContextSlot {
             text_build_requests: Arc::default(),
             bindings: Box::new(bindings),
             heal_topology_fingerprint: Arc::new(HealTopologyFingerprintCache::new()),
+            admin_v5_peer_capabilities: OnceLock::new(),
+            admin_v5_strict_paths: OnceLock::new(),
+            kms_reload_peer: OnceLock::new(),
         }
     }
 
@@ -240,6 +255,17 @@ impl ServerContextSlot {
                     .as_ref()
                     .map(|instance| instance.subscribe_topology_generation())
             })
+    }
+
+    /// Only a management listener advertising ReloadKms installs this callback.
+    pub(crate) fn install_kms_reload(&self, available: fn(&ECStore) -> bool, apply: KmsReloadHandler) {
+        self.kms_reload_peer.get_or_init(|| KmsReloadPeer { available, apply });
+    }
+
+    pub(crate) fn kms_reload_handler(&self) -> Option<KmsReloadHandler> {
+        let peer = self.kms_reload_peer.get()?;
+        let store = self.installed_object_store()?;
+        (peer.available)(&store).then_some(peer.apply)
     }
 
     /// This server's installed application context, if startup has completed.

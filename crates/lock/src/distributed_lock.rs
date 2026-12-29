@@ -79,6 +79,7 @@ const CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(80);
 // that bypass the canonical coordinator (`start_offset = coord_idx + 1`).
 const CANONICAL_FOLLOWER_ACQUIRE_TIMEOUT_MAX: Duration = LOCK_PEER_WRITER_RETRY_TIMEOUT;
 const CANONICAL_FOLLOWER_DELIVERY_SLACK: Duration = Duration::from_millis(40);
+const CANONICAL_SPARE_DELAY: Duration = Duration::from_millis(4);
 const CANONICAL_BATCH_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(250);
 const CANONICAL_BATCH_LARGE_KEY_THRESHOLD: usize = 128;
 const CANONICAL_BATCH_LARGE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -3689,20 +3690,69 @@ impl DistributedLock {
                 .checked_add(follower_wait.saturating_add(delivery_slack))
                 .unwrap_or(deadline)
                 .min(deadline);
+            // A busy peer can sit out one redundant vote. Keep full fanout for
+            // retries, known contention and short acquisition or lease budgets.
+            let may_defer = attempts == 1
+                && !had_contention
+                && peer_count > required_quorum
+                && follower_wait == base_follower_timeout
+                && phase2_deadline <= coord_valid_until.min(follower_valid_until);
+            let mut deferred = if may_defer
+                && let Some(until) = follower_started.checked_add(CANONICAL_SPARE_DELAY)
+                && until < phase2_deadline
+            {
+                // Relieve the busiest eligible follower even if it appears last.
+                self.clients
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| *idx != coord_idx && !failed_peers[*idx])
+                    .filter_map(|(idx, client)| client.busy_release_count().map(|count| (idx, count)))
+                    .max_by_key(|&(idx, count)| (count, std::cmp::Reverse(idx)))
+                    .map(|(idx, _)| (idx, until))
+            } else {
+                None
+            };
             for (idx, &failed) in failed_peers.iter().enumerate() {
-                if idx != coord_idx && !failed {
+                if idx != coord_idx && !failed && deferred.is_none_or(|(peer, _)| peer != idx) {
                     self.spawn_lock_request(&mut round.pending, &follower_req, idx, phase2_deadline, &mut dispatched_vote_rpcs);
                 }
             }
 
             let mut follower_round_expired = false;
-            while !round.pending.is_empty() && round.grants.len() < required_quorum {
+            while round.grants.len() < required_quorum {
+                let mut wake_at = phase2_deadline;
+                if let Some((idx, until)) = deferred {
+                    let now = self.runtime.now_instant();
+                    if now >= phase2_deadline {
+                        follower_round_expired = true;
+                        break;
+                    }
+                    // Never put a needed vote behind the timer. The original
+                    // round deadline still bounds the fallback request.
+                    if round.grants.len() + round.pending.len() < required_quorum || now >= until {
+                        deferred = None;
+                        self.spawn_lock_request(
+                            &mut round.pending,
+                            &follower_req,
+                            idx,
+                            phase2_deadline,
+                            &mut dispatched_vote_rpcs,
+                        );
+                    } else {
+                        wake_at = until;
+                    }
+                }
                 if round.grants.len() + round.pending.len() < required_quorum {
                     break;
                 }
                 let joined = tokio::select! {
                     biased;
-                    _ = self.runtime.sleep_until(phase2_deadline) => Ok(None),
+                    _ = self.runtime.sleep_until(wake_at) => {
+                        if deferred.is_some() {
+                            continue;
+                        }
+                        Ok(None)
+                    },
                     Some(res) = round.pending.join_next() => res,
                 };
                 match joined {
@@ -5713,6 +5763,7 @@ mod tests {
 
     #[derive(Debug)]
     struct SequencedClient {
+        busy_releases: Option<usize>,
         plans: Mutex<VecDeque<AcquirePlan>>,
         active: tokio::sync::Mutex<HashMap<LockId, LockInfo>>,
         seen_ids: Arc<Mutex<Vec<LockId>>>,
@@ -5724,6 +5775,7 @@ mod tests {
     impl SequencedClient {
         fn new(plans: Vec<AcquirePlan>, seen_ids: Arc<Mutex<Vec<LockId>>>) -> Self {
             Self {
+                busy_releases: None,
                 plans: Mutex::new(plans.into()),
                 active: tokio::sync::Mutex::new(HashMap::new()),
                 seen_ids,
@@ -5736,6 +5788,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl LockClient for SequencedClient {
+        fn busy_release_count(&self) -> Option<usize> {
+            self.busy_releases
+        }
+
         async fn acquire_lock(&self, request: &LockRequest) -> crate::Result<LockResponse> {
             self.requested_acquires.fetch_add(1, Ordering::SeqCst);
             self.seen_ids.lock().unwrap().push(request.lock_id.clone());
@@ -6235,6 +6291,131 @@ mod tests {
                 Arc::new(SequencedClient::new(plans, Arc::new(Mutex::new(Vec::new())))) as Arc<dyn LockClient>
             })
             .collect()
+    }
+
+    fn canonical_voters(
+        request: &LockRequest,
+        plans: [AcquirePlan; 4],
+        busy: [usize; 4],
+    ) -> (DistributedLock, Vec<Arc<SequencedClient>>) {
+        let voters = plans
+            .into_iter()
+            .zip(busy)
+            .map(|(plan, backlog)| {
+                let mut voter = SequencedClient::new(vec![plan], Arc::default());
+                voter.busy_releases = (backlog > 0).then_some(backlog);
+                Arc::new(voter)
+            })
+            .collect::<Vec<_>>();
+        let mut clients: Vec<Arc<dyn LockClient>> = voters.iter().map(|peer| peer.clone() as Arc<dyn LockClient>).collect();
+        let coordinator = super::fnv1a_64_coordinator_index("test", &request.resource, clients.len());
+        clients.swap(0, coordinator);
+        let lock = DistributedLock::new("test".to_owned(), clients, 3).with_canonical_coordinator(true);
+        (lock, voters)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canonical_writer_defers_only_a_spare_busy_follower_with_time_to_recover() {
+        let normal = LockRequest::new(ObjectKey::new("bucket", "exclusive"), LockType::Exclusive, "owner")
+            .with_acquire_timeout(Duration::from_secs(1))
+            .with_refresh_interval(Duration::ZERO);
+        let ready = AcquirePlan::Success { delay: Duration::ZERO };
+        let one_busy = [0, 0, 0, 16];
+        for (request, contended, busy, defer) in [
+            (&normal, false, [32, 0, 0, 16], true),
+            (&normal, false, [32, 16, 17, 18], true),
+            (&normal, false, [32, 0, 0, 0], false),
+            (&normal, true, one_busy, false),
+            (&normal.clone().with_acquire_timeout(Duration::from_millis(40)), false, one_busy, false),
+            (&normal.clone().with_ttl(Duration::from_millis(40)), false, one_busy, false),
+        ] {
+            let (lock, voters) = canonical_voters(request, [ready; 4], busy);
+            let guard = lock
+                .acquire_guard_with_contended_hint(request, contended)
+                .await
+                .expect("healthy voters")
+                .expect("write quorum");
+            let dispatched = if defer { 3 } else { 4 };
+            assert_eq!(guard.acquire_stats().vote_rpcs_dispatched, dispatched);
+            assert_eq!(guard.entries.len(), 3);
+            assert_eq!(voters[0].requested_acquires.load(Ordering::SeqCst), 1);
+            drop(guard);
+            wait_for_acquisition_cleanup(&voters[..usize::try_from(dispatched).expect("voter count")]).await;
+            assert_eq!(voters[3].requested_acquires.load(Ordering::SeqCst), usize::from(!defer));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canonical_writer_sends_a_needed_vote_immediately_and_hedges_a_late_vote() {
+        let request = LockRequest::new(ObjectKey::new("bucket", "spare"), LockType::Exclusive, "owner")
+            .with_acquire_timeout(Duration::from_secs(1))
+            .with_refresh_interval(Duration::ZERO);
+        let ready = AcquirePlan::Success { delay: Duration::ZERO };
+        let failed = AcquirePlan::ClientError {
+            message: "offline",
+            delay: Duration::ZERO,
+        };
+        let stalled = AcquirePlan::Success {
+            delay: Duration::from_millis(60),
+        };
+        for (peer, timed) in [(failed, false), (stalled, true)] {
+            let (lock, voters) = canonical_voters(&request, [ready, ready, peer, ready], [0, 0, 0, 16]);
+            let start = Instant::now();
+            let guard = lock
+                .acquire_guard(&request)
+                .await
+                .expect("one spare remains")
+                .expect("write quorum");
+            assert_eq!(start.elapsed() >= super::CANONICAL_SPARE_DELAY, timed);
+            assert!(start.elapsed() < Duration::from_millis(60));
+            assert_eq!(guard.acquire_stats().vote_rpcs_dispatched, 4);
+            assert_eq!(guard.entries.len(), 3);
+            assert_eq!(voters[3].active.lock().await.len(), 1);
+            drop(guard);
+            wait_for_acquisition_cleanup(&voters).await;
+        }
+        let (lock, voters) = canonical_voters(&request, [ready, ready, failed, failed], [0, 0, 0, 16]);
+        let guard = lock
+            .acquire_guard(&request)
+            .await
+            .expect("transient failures")
+            .expect("healthy retry");
+        assert_eq!(guard.acquire_stats().attempts, 2);
+        assert_eq!(guard.acquire_stats().vote_rpcs_dispatched, 8, "retry must fan out to every voter");
+        drop(guard);
+        wait_for_acquisition_cleanup(&voters).await;
+
+        let (lock, voters) = canonical_voters(&request, [ready, ready, failed, failed], [0, 0, 0, 16]);
+        let request = request.with_acquire_timeout(Duration::from_millis(150));
+        for voter in &voters[2..] {
+            voter.plans.lock().expect("keep both peers down").extend([failed; 32]);
+        }
+        let result = lock.acquire_guard(&request).await;
+        assert!(
+            matches!(result, Err(LockError::QuorumNotReached { required: 3, .. })),
+            "unexpected result: {result:?}"
+        );
+        wait_for_acquisition_cleanup(&voters).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canonical_writer_cancellation_cleans_only_dispatched_votes_on_both_sides_of_the_timer() {
+        let request = LockRequest::new(ObjectKey::new("bucket", "cancel-spare"), LockType::Exclusive, "owner")
+            .with_acquire_timeout(Duration::from_secs(1))
+            .with_refresh_interval(Duration::ZERO);
+        let ready = AcquirePlan::Success { delay: Duration::ZERO };
+        let stalled = AcquirePlan::Success {
+            delay: Duration::from_millis(60),
+        };
+        let delay = super::CANONICAL_SPARE_DELAY;
+        for (cancel_at, dispatched) in [(delay / 2, 3), (delay * 2, 4)] {
+            let (lock, voters) = canonical_voters(&request, [ready, stalled, stalled, stalled], [0, 0, 0, 16]);
+            tokio::time::timeout(cancel_at, lock.acquire_guard(&request))
+                .await
+                .expect_err("the caller cancels while waiting for followers");
+            wait_for_acquisition_cleanup(&voters[..dispatched]).await;
+            assert_eq!(voters[3].requested_acquires.load(Ordering::SeqCst), dispatched - 3);
+        }
     }
 
     #[tokio::test(start_paused = true)]

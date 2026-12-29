@@ -42,6 +42,11 @@ pub const ENV_S3VECTORS_ENABLE: &str = "RUSTFS_S3VECTORS_ENABLE";
 /// Default enablement for the external S3 Vectors HTTP service.
 pub const DEFAULT_S3VECTORS_ENABLE: bool = true;
 
+/// Request persisted full-text indexes on the next eligible manifest publication.
+pub const ENV_S3VECTORS_INVERTED_INDEX_WRITE: &str = "RUSTFS_S3VECTORS_INVERTED_INDEX_WRITE";
+/// Operator confirmation that all serving, maintenance and rollback binaries understand inverted manifests.
+pub const ENV_S3VECTORS_INVERTED_INDEX_FLEET_CONFIRMED: &str = "RUSTFS_S3VECTORS_INVERTED_INDEX_FLEET_CONFIRMED";
+
 /// Opt in to scanner checkpoint continuity across verified read-only restarts.
 /// Defaults to false. Enable only after all possible writers support receipt
 /// consumption; disable and restart before rolling back to an older writer.
@@ -231,10 +236,20 @@ pub const ENV_RUSTFS_CONSOLE_ENABLE: &str = "RUSTFS_CONSOLE_ENABLE";
 /// Environment variable for console server address.
 pub const ENV_RUSTFS_CONSOLE_ADDRESS: &str = "RUSTFS_CONSOLE_ADDRESS";
 
+/// Explicitly select isolated listeners and, if true, retain legacy admin on S3 during migration.
+pub const ENV_RUSTFS_ADMIN_LEGACY_ON_S3: &str = "RUSTFS_ADMIN_LEGACY_ON_S3";
+
+/// Comma-separated Admin v5 operation IDs to withhold from this deployment.
+pub const ENV_RUSTFS_ADMIN_V5_DISABLED_METHODS: &str = "RUSTFS_ADMIN_V5_DISABLED_METHODS";
+
 /// URL path prefix for the embedded console, read once at server startup.
 pub const ENV_RUSTFS_CONSOLE_PREFIX: &str = "RUSTFS_CONSOLE_PREFIX";
 /// Optional URL path prefix for the embedded console's admin, STS and S3 requests.
 pub const ENV_RUSTFS_CONSOLE_API_PREFIX: &str = "RUSTFS_CONSOLE_API_PREFIX";
+/// Public S3 endpoint for browsers loading the embedded console.
+pub const ENV_RUSTFS_CONSOLE_S3_ENDPOINT: &str = "RUSTFS_CONSOLE_S3_ENDPOINT";
+/// Public STS endpoint for browsers loading the embedded console.
+pub const ENV_RUSTFS_CONSOLE_STS_ENDPOINT: &str = "RUSTFS_CONSOLE_STS_ENDPOINT";
 /// Default embedded console URL path prefix.
 pub const DEFAULT_CONSOLE_PREFIX: &str = "/rustfs/console";
 

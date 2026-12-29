@@ -30,6 +30,7 @@
 
 mod listen;
 mod replication;
+pub(super) use replication::batch_resync;
 
 use crate::admin::auth::authenticate_envelope_credentials_with_context;
 use crate::admin::operation::AdminRequest;
@@ -101,7 +102,7 @@ pub(crate) fn register_s3_extension_routes(r: &mut S3Router<AdminOperation>) -> 
 /// Admits a caller whose signature the edge already verified: resolves its
 /// identity, records the request info the policy decision reads, checks the
 /// license, then authorizes `action` on `bucket`.
-fn authorize<'a>(req: &'a mut AdminRequest, bucket: Option<&'a str>, action: Action) -> BoxFuture<'a, S3Result<()>> {
+pub(super) fn authorize<'a>(req: &'a mut AdminRequest, bucket: Option<&'a str>, action: Action) -> BoxFuture<'a, S3Result<()>> {
     Box::pin(async move {
         let Some(credentials) = req.credentials() else {
             return Err(S3Error::with_message(S3ErrorCode::AccessDenied, "Signature is required"));

@@ -900,7 +900,7 @@ impl BucketMetadata {
                 )
                 .map_err(Error::other)?;
             }
-            BucketKind::General | BucketKind::Table => {
+            BucketKind::General | BucketKind::Table | BucketKind::Directory => {
                 if canonical_vector_id
                     || record.binding.is_some()
                     || (record.kind == BucketKind::Table) != self.table_bucket_enabled()
@@ -1246,6 +1246,25 @@ impl BucketMetadata {
     /// registry.
     pub fn engine_config(&self) -> Option<(&[u8], OffsetDateTime)> {
         (!self.engine_config_json.is_empty()).then_some((self.engine_config_json.as_slice(), self.engine_config_updated_at))
+    }
+
+    pub(crate) fn tags_for_policy(&self, bucket: &str) -> Result<HashMap<String, String>> {
+        let Some(tagging) =
+            ConfigState::of(&self.tagging_config_xml, &self.tagging_config).require(bucket, BUCKET_TAGGING_CONFIG)?
+        else {
+            return Ok(HashMap::new());
+        };
+        let unreadable = || unreadable_config_error(bucket, BUCKET_TAGGING_CONFIG, self.tagging_config_xml.len());
+        let mut tags = HashMap::with_capacity(tagging.tag_set.len());
+        for tag in &tagging.tag_set {
+            let (Some(key), Some(value)) = (&tag.key, &tag.value) else {
+                return Err(unreadable());
+            };
+            if key.is_empty() || tags.insert(key.clone(), value.clone()).is_some() {
+                return Err(unreadable());
+            }
+        }
+        Ok(tags)
     }
 
     /// Parsed per-bucket durability override, if a valid one is stored.
@@ -1620,7 +1639,23 @@ impl BucketMetadata {
     /// local clock. This is the entry for edits that originate here: the
     /// local write time is the edit's source time.
     pub fn update_config(&mut self, config_file: &str, data: Vec<u8>) -> Result<OffsetDateTime> {
-        self.update_config_at(config_file, data, OffsetDateTime::now_utc())
+        let mut updated = OffsetDateTime::now_utc();
+        let previous_revision = match config_file {
+            BUCKET_DURABILITY_CONFIG => self.durability_config_updated_at,
+            BUCKET_ETAG_CONFIG => self.etag_config_updated_at,
+            BUCKET_CORS_CONFIG => self.cors_config_updated_at,
+            BUCKET_QUOTA_CONFIG_FILE => self.quota_config_updated_at,
+            BUCKET_TAGGING_CONFIG => self.tagging_config_updated_at,
+            BUCKET_ENGINE_CONFIG => self.engine_config_updated_at,
+            BUCKET_ON_DEMAND_MIGRATION_CONFIG => self.on_demand_migration_config_updated_at,
+            _ => return self.update_config_at(config_file, data, updated),
+        };
+        if updated <= previous_revision {
+            updated = previous_revision
+                .checked_add(time::Duration::nanoseconds(1))
+                .ok_or(Error::PreconditionFailed)?;
+        }
+        self.update_config_at(config_file, data, updated)
     }
 
     /// [`Self::update_config`] with an explicit `updated_at` stamp.
@@ -1849,6 +1884,22 @@ impl BucketMetadata {
         store: std::sync::Arc<crate::store::ECStore>,
         write_completion: WriteCompletion,
     ) -> Result<()> {
+        self.save_with_store_options(
+            store,
+            &crate::object_api::ObjectOptions {
+                max_parity: true,
+                write_completion,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn save_with_store_options(
+        &mut self,
+        store: std::sync::Arc<crate::store::ECStore>,
+        options: &crate::object_api::ObjectOptions,
+    ) -> Result<()> {
         self.parse_all_configs()?;
         let mut buf: Vec<u8> = vec![0; 4];
 
@@ -1862,19 +1913,7 @@ impl BucketMetadata {
 
         buf.extend_from_slice(&data);
 
-        save_config_with_opts(
-            store,
-            self.save_file_path().as_str(),
-            buf,
-            &crate::object_api::ObjectOptions {
-                max_parity: true,
-                write_completion,
-                ..Default::default()
-            },
-        )
-        .await?;
-
-        Ok(())
+        save_config_with_opts(store, self.save_file_path().as_str(), buf, options).await
     }
 
     fn parse_policy_config(&mut self) -> Result<()> {
@@ -3288,6 +3327,22 @@ mod test {
 
     const ODM_JSON: &[u8] = br#"{"version":1,"enabled":true,"source":{"provider":"minio","endpoint":"https://legacy.example.com:9000","region":"auto","bucket":"legacy-bucket","credentials":{"access_key":"AK","secret_key":"SK"}}}"#;
 
+    #[test]
+    fn migration_revision_advances_on_same_value_clear_and_local_clock_rollback() {
+        let mut metadata = BucketMetadata::new("migration-clock");
+        let mut previous = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        metadata.on_demand_migration_config_updated_at = previous;
+        for data in [ODM_JSON, ODM_JSON, &[], &[], ODM_JSON] {
+            let revision = metadata
+                .update_config(BUCKET_ON_DEMAND_MIGRATION_CONFIG, data.to_vec())
+                .expect("write next migration revision");
+            assert!(revision > previous);
+            let decoded = BucketMetadata::unmarshal(&metadata.marshal_msg().expect("encode")).expect("reopen");
+            assert_eq!(decoded.on_demand_migration_config_updated_at, revision);
+            previous = revision;
+        }
+    }
+
     /// The metadata codec preserves application-owned bytes and timestamps.
     #[test]
     fn on_demand_migration_config_round_trips_and_tracks_updates() {
@@ -3407,6 +3462,19 @@ mod test {
         assert_eq!(skipped, ["OnDemandMigrationConfigJSON", "OnDemandMigrationConfigUpdatedAt"]);
         assert_eq!(durability_json, br#"{"mode":"relaxed"}"#);
         assert_eq!(rd.position() as usize, buf.len(), "old-style walk must consume the blob exactly");
+    }
+
+    #[test]
+    fn bucket_write_mode_resets_advance_even_when_the_clock_moves_backwards() {
+        let mut bm = BucketMetadata::new("write-mode-clock");
+        let future = OffsetDateTime::now_utc() + time::Duration::days(1);
+        bm.durability_config_updated_at = future;
+        bm.etag_config_updated_at = future;
+        for key in [BUCKET_DURABILITY_CONFIG, BUCKET_ETAG_CONFIG] {
+            let reset = bm.update_config(key, Vec::new()).unwrap();
+            assert!(reset > future);
+            assert!(bm.update_config(key, Vec::new()).unwrap() > reset);
+        }
     }
 
     /// HP-5b (rustfs/backlog#938): the durability override is a RustFS

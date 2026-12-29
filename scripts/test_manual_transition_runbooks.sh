@@ -235,6 +235,66 @@ rg -q "blocked_cluster_readiness_failed" /tmp/manual_transition_mixed_version_do
 rg -q "blocked_manual_job_preempted_by_lifecycle_queue" /tmp/manual_transition_mixed_version_docker_harness.help
 rg -q "OLD_NODE_PHASE" /tmp/manual_transition_mixed_version_docker_harness.help
 rg -q "FORCE_IMMEDIATE_TRANSITION_ENQUEUE_TIMEOUT" /tmp/manual_transition_mixed_version_docker_harness.help
+
+# Check the actual HTTP clients against loopback listeners without Docker or a real mc profile.
+"${RUSTFS_PYTHON_BIN:-python3}" - "$MIXED_DOCKER_HARNESS" "$PROJECT_ROOT/scripts/test/decommission_validation.sh" "$TMP_DIR" <<'PY'
+import json
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import subprocess
+import sys
+import threading
+from urllib.parse import quote
+
+harness, validation, tmp = sys.argv[1:]
+work = Path(tmp)
+calls = []
+
+
+class Endpoint(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        signed = "/us-east-1/s3/aws4_request" in self.headers.get("Authorization", "")
+        calls.append((self.server.server_port, self.command, self.path, signed))
+        self.send_response(self.server.responses.pop(0))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_POST = do_GET
+
+
+with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as data, ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as admin:
+    for server in (data, admin):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    data.responses, admin.responses = [200], [503, 200]
+    env = dict(os.environ, OUT_DIR=tmp, OLD_ADMIN_MODE="dedicated", WAIT_TIMEOUT_SECS="8", NO_PROXY="*", no_proxy="*",
+               BASE_PORT=str(data.server_port - 2), ADMIN_BASE_PORT=str(admin.server_port - 2))
+    subprocess.run(["bash", "-ec", 'source "$1"; wait_old_node_ready 2 rollback', "_", harness],
+                   env=env, check=True, timeout=12)
+    assert calls == [(port, "GET", "/health/ready", False) for port in (data.server_port, admin.server_port, admin.server_port)]
+
+    alias = work / "mc"
+    alias.write_text('#!/bin/sh\nprintf "%s\\n" "$FIXTURE_ALIAS"\n')
+    alias.chmod(0o700)
+    env.update(PATH=tmp + os.pathsep + env["PATH"], DECOM_ADMIN_API="rustfs",
+               DECOM_ADMIN_ENDPOINT=f"http://127.0.0.1:{admin.server_port}",
+               FIXTURE_ALIAS=json.dumps(dict(alias="test", accessKey="fixture", secretKey=tmp), separators=(",", ":")))
+    pool = "http://node{1...4}:9000/data/pool+name %20/雪"
+    for action, verb, route, status in [("status", "GET", "status", 200), ("start", "POST", "decommission", 403),
+                                        ("wait", "GET", "status", 503)]:
+        calls.clear()
+        admin.responses = [status, 200]
+        result = subprocess.run(["bash", validation, action, "test", pool], env=env, capture_output=True, timeout=8)
+        assert result.returncode == (0 if status == 200 else 22), result.stderr
+        url = "/rustfs/admin/v3/pools/" + route + "?pool=" + quote(pool, safe="")
+        assert calls == [(admin.server_port, verb, url, True)], calls
+    data.shutdown()
+    admin.shutdown()
+PY
+
 if bash "$FAILURE_SAMPLES" --endpoint http://127.0.0.1:9000 --sample >/tmp/manual_transition_failure_samples.err 2>&1; then
   echo "failure samples script should fail when --sample has no value" >&2
   exit 1

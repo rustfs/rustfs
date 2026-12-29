@@ -45,12 +45,12 @@ use rustfs_madmin::{
     net::NetInfo,
 };
 use rustfs_protos::proto_gen::node_service::{
-    BackgroundHealStatusRequest, CancelDecommissionRequest, ClearDecommissionRequest, DeleteBucketMetadataRequest,
-    DeletePolicyRequest, DeleteServiceAccountRequest, DeleteUserRequest, EngineCallRequest, EngineCallResponse,
-    GetBucketStatsDataRequest, GetBucketStatsDataResponse, GetCpusRequest, GetLiveEventsRequest, GetMemInfoRequest,
-    GetMetricsRequest, GetNetInfoRequest, GetOsInfoRequest, GetPartitionsRequest, GetProcInfoRequest, GetSeLinuxInfoRequest,
-    GetSysConfigRequest, GetSysErrorsRequest, HealControlRequest, LoadBucketMetadataRequest, LoadGroupRequest,
-    LoadPolicyMappingRequest, LoadPolicyRequest, LoadRebalanceMetaRequest, LoadServiceAccountRequest,
+    AdminV5PeerCapabilities, BackgroundHealStatusRequest, CancelDecommissionRequest, ClearDecommissionRequest,
+    DeleteBucketMetadataRequest, DeletePolicyRequest, DeleteServiceAccountRequest, DeleteUserRequest, EngineCallRequest,
+    EngineCallResponse, GetBucketStatsDataRequest, GetBucketStatsDataResponse, GetCpusRequest, GetLiveEventsRequest,
+    GetMemInfoRequest, GetMetricsRequest, GetNetInfoRequest, GetOsInfoRequest, GetPartitionsRequest, GetProcInfoRequest,
+    GetSeLinuxInfoRequest, GetSysConfigRequest, GetSysErrorsRequest, HealControlRequest, LoadBucketMetadataRequest,
+    LoadGroupRequest, LoadPolicyMappingRequest, LoadPolicyRequest, LoadRebalanceMetaRequest, LoadServiceAccountRequest,
     LoadTransitionTierConfigRequest, LoadUserRequest, LocalStorageInfoRequest, Mss, PeerDriveAdmissionRequest, PingRequest,
     ReloadPoolMetaRequest, ReloadSiteReplicationConfigRequest, ReplacementRecoveryStatusRequest, ScannerActivityRequest,
     ScannerActivityResponse, ScannerDirtyUsageSnapshotRequest, ScannerDirtyUsageSnapshotResponse,
@@ -240,6 +240,7 @@ fn validate_signal_service_protocol(sig: u64, sub_sys: &str, protocol_version: u
             SCANNER_SUB_SYS
                 | HEAL_SUB_SYS
                 | KMS_SIGNAL_SUBSYSTEM
+                | rustfs_protos::KMS_RELOAD_V5
                 | POOL_RELOAD_SIGNAL_SUBSYSTEM
                 | SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM
         )
@@ -1465,7 +1466,10 @@ impl PeerRestClient {
     fn server_info_inner(&self) -> BoxFuture<'_, Result<ServerProperties>> {
         Box::pin(async move {
             let mut client = self.get_client().await?;
-            let request = Request::new(ServerInfoRequest { metrics: true });
+            let request = Request::new(ServerInfoRequest {
+                metrics: true,
+                ..Default::default()
+            });
 
             let response = client.server_info(request).await?.into_inner();
             if !response.success {
@@ -1481,6 +1485,16 @@ impl PeerRestClient {
 
             Ok(storage_properties)
         })
+    }
+
+    pub(crate) async fn admin_v5_capabilities(&self) -> Result<Option<AdminV5PeerCapabilities>> {
+        let mut client = self.get_client().await?;
+        let request = Request::new(ServerInfoRequest {
+            admin_v5_capabilities_only: true,
+            ..Default::default()
+        });
+        let response = client.server_info(request).await?.into_inner();
+        Ok(response.admin_v5_capabilities.filter(|_| response.success))
     }
 
     pub fn get_cpus(&self) -> BoxFuture<'_, Result<Cpus>> {
@@ -1904,6 +1918,41 @@ impl PeerRestClient {
             warn!("get_all_bucket_stats is not implemented in PeerRestClient");
             Err(Error::NotImplemented)
         })
+    }
+
+    /// A transport success is insufficient. Require a fresh acknowledgement for this exact projection.
+    pub(crate) async fn refresh_iam_cache(
+        &self,
+        deployment: Uuid,
+        topology: &str,
+        name: &str,
+        revision: rustfs_protos::IamCacheRevision,
+        budget: std::time::Duration,
+    ) -> Result<()> {
+        use rustfs_protos::proto_gen::node_service::RefreshIamCacheRequest;
+        let payload =
+            RefreshIamCacheRequest::for_member(deployment, topology, self.topology_member(), &self.grid_host, name, revision);
+        if payload.revision() != Some(revision) {
+            return Err(Error::other("invalid IAM cache projection"));
+        }
+        let mut request = Request::new(payload.clone());
+        request.set_timeout(budget);
+        set_tonic_mutation_body_digest(&mut request)?;
+        let response = self
+            .get_client()
+            .await?
+            .max_decoding_message_size(1024)
+            .refresh_iam_cache(request)
+            .await?
+            .into_inner();
+        let canonical = rustfs_protos::canonical_iam_cache_response_body(&payload, &response)
+            .map_err(|_| Error::other("invalid IAM cache acknowledgement"))?;
+        verify_tonic_rpc_response_proof(&canonical, &response.response_proof)
+            .map_err(|_| Error::other("IAM cache acknowledgement authentication failed"))?;
+        if response.protocol_version != payload.protocol_version || !response.applied {
+            return Err(Error::other("IAM cache projection not acknowledged"));
+        }
+        Ok(())
     }
 
     /// Routes one authorized MRF operation without retrying ambiguous mutations.
@@ -2335,8 +2384,33 @@ impl PeerRestClient {
     }
 
     pub fn probe_cross_pool_fence(&self, topology_fingerprint: String) -> BoxFuture<'_, Result<(String, u32, Uuid)>> {
+        self.probe_storage_policy(topology_fingerprint, rustfs_protos::CROSS_POOL_FENCE_CAPABILITY_PROBE_PREFIX)
+    }
+
+    pub(crate) fn probe_directory_writer(
+        &self,
+        topology_fingerprint: String,
+        zones: [u8; 32],
+    ) -> BoxFuture<'_, Result<(String, u32, Uuid)>> {
         Box::pin(async move {
-            let mut probe = rustfs_protos::CROSS_POOL_FENCE_CAPABILITY_PROBE_PREFIX.to_vec();
+            let mut probe = rustfs_protos::DIRECTORY_WRITER_CAPABILITY_PROBE_PREFIX.to_vec();
+            probe.extend_from_slice(&zones);
+            probe.extend_from_slice(Uuid::new_v4().as_bytes());
+            let result = self
+                .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
+                .await?;
+            let (supported_version, epoch) = decode_cross_pool_fence_capability(&self.topology_member, &result)?;
+            Ok((self.topology_member.clone(), supported_version, epoch))
+        })
+    }
+
+    fn probe_storage_policy(
+        &self,
+        topology_fingerprint: String,
+        prefix: &'static [u8],
+    ) -> BoxFuture<'_, Result<(String, u32, Uuid)>> {
+        Box::pin(async move {
+            let mut probe = prefix.to_vec();
             probe.extend_from_slice(Uuid::new_v4().as_bytes());
             let result = self
                 .heal_control(rustfs_protos::HEAL_CONTROL_PROTOCOL_VERSION, topology_fingerprint, probe)
@@ -2775,6 +2849,25 @@ impl PeerRestClient {
             self.signal_service_checked(SERVICE_SIGNAL_RELOAD_DYNAMIC, KMS_SIGNAL_SUBSYSTEM, true)
                 .await
                 .map(|response| response.config_fingerprint)
+        })
+    }
+
+    /// The caller verifies the returned acknowledgement against the original
+    /// member, topology, persisted revision and one-time challenge.
+    pub fn reload_kms_v5(&self, challenge: Uuid, proof: String) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async move {
+            let vars = HashMap::from([
+                (rustfs_protos::KMS_RELOAD_CHALLENGE.to_owned(), challenge.to_string()),
+                (rustfs_protos::KMS_RELOAD_PROOF.to_owned(), proof),
+            ]);
+            super::http_auth::with_v2_only_rpc_signing(self.signal_service_checked_with_vars(
+                SERVICE_SIGNAL_RELOAD_DYNAMIC,
+                rustfs_protos::KMS_RELOAD_V5,
+                false,
+                vars,
+            ))
+            .await
+            .map(|response| response.config_fingerprint)
         })
     }
 
@@ -4889,7 +4982,11 @@ mod tests {
 
     #[test]
     fn dynamic_kms_config_requires_versioned_peer_acknowledgement() {
-        for sub_system in [KMS_SIGNAL_SUBSYSTEM, SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM] {
+        for sub_system in [
+            KMS_SIGNAL_SUBSYSTEM,
+            rustfs_protos::KMS_RELOAD_V5,
+            SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM,
+        ] {
             let err = validate_signal_service_protocol(SERVICE_SIGNAL_RELOAD_DYNAMIC, sub_system, 0)
                 .expect_err("an unversioned peer must not claim convergence");
             assert!(err.to_string().contains("does not support dynamic"));

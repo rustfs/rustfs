@@ -886,8 +886,9 @@ pub(crate) mod bucket {
 
     pub(crate) mod metadata_sys {
         pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
-            get_accelerate_config, get_logging_config, get_request_payment_config, get_website_config,
+            BucketSettingsSnapshot, get_accelerate_config, get_logging_config, get_request_payment_config, get_website_config,
         };
+        pub(crate) use crate::storage::storage_api::update_versioned_bucket_replication;
         use std::sync::Arc;
 
         use rustfs_gateway_types::cors_tagging::{PersistedCorsConfiguration, PersistedTagging};
@@ -1684,7 +1685,8 @@ pub(crate) mod options {
         extract_metadata, extract_metadata_from_mime, extract_metadata_from_mime_with_object_name,
         get_complete_multipart_upload_opts_with_replication_authorization, get_content_sha256_with_query, get_opts,
         has_replication_retention_update, namespace_reserved_user_metadata, normalize_content_encoding_for_storage,
-        preserve_unclassified_user_metadata, put_opts_with_replication_authorization, validate_archive_content_encoding,
+        preserve_unclassified_user_metadata, put_opts_with_bucket_metadata, put_opts_with_replication_authorization,
+        validate_archive_content_encoding,
     };
 }
 
@@ -1697,8 +1699,8 @@ pub(crate) mod sse {
         DecryptionRequest, EncryptionRequest, PrepareEncryptionRequest, SseKmsPrincipal, apply_bucket_default_lock_retention,
         authorize_sse_kms_multipart_write, authorize_sse_kms_object_read, classify_sse_read_response,
         extract_server_side_encryption_from_headers, get_buffer_size_opt_in, load_bucket_object_lock_config_state,
-        project_sse_read_response_headers, sse_decryption, sse_encryption, sse_prepare_encryption,
-        validate_bucket_object_lock_enabled_state,
+        project_sse_read_response_headers, resolve_bucket_object_lock_config_state, sse_decryption, sse_encryption,
+        sse_prepare_encryption, validate_bucket_object_lock_enabled_state,
     };
     pub(crate) use crate::storage::storage_api::sse_consumer::{
         EncryptionKeyKind, EncryptionMaterialExt, SseKmsPrincipalExt, bucket_default_write_sse, build_ssec_read_headers,
@@ -1795,7 +1797,9 @@ pub(crate) mod bucket_usecase {
         pub(crate) mod bucket {
             #[cfg(test)]
             pub(crate) use super::super::super::storage_contracts::DeleteBucketOptions;
-            pub(crate) use super::super::super::storage_contracts::{BucketOperations, BucketOptions, MakeBucketOptions};
+            pub(crate) use super::super::super::storage_contracts::{
+                BucketOperations, BucketOptions, MakeBucketOptions, NamespaceLocking,
+            };
         }
 
         pub(crate) mod list {
@@ -1809,8 +1813,47 @@ pub(crate) mod bucket_usecase {
 
     pub(crate) use super::{access, bucket, error, helper, request_context, s3_api, sse};
     pub(crate) use crate::storage::storage_api::{
-        ECStore, StorageObjectInfo, StorageObjectOptions, get_validated_store, validate_list_object_unordered_with_delimiter,
-        validate_website_configuration,
+        ECStore, StorageObjectInfo, StorageObjectOptions, get_lock_acquire_timeout, get_validated_store,
+        validate_list_object_unordered_with_delimiter, validate_website_configuration,
+    };
+}
+
+pub(crate) mod express_usecase {
+    pub(crate) mod contract {
+        pub(crate) mod bucket {
+            pub(crate) use super::super::super::storage_contracts::{BucketOperations, BucketOptions};
+        }
+
+        pub(crate) mod http {
+            pub(crate) use super::super::super::storage_contracts::HTTPPreconditions;
+        }
+
+        pub(crate) mod namespace {
+            pub(crate) use super::super::super::storage_contracts::NamespaceLocking;
+        }
+
+        pub(crate) mod object {
+            pub(crate) use super::super::super::storage_contracts::{ObjectIO, ObjectOperations};
+        }
+
+        pub(crate) mod range {
+            pub(crate) use super::super::super::storage_contracts::HTTPRangeSpec;
+        }
+    }
+
+    pub(crate) use super::bucket::metadata_sys;
+    pub(crate) use super::bucket::versioning_sys::BucketVersioningSys;
+    pub(crate) use super::capacity::PoolMeta;
+    #[cfg(test)]
+    pub(crate) use super::capacity::{PoolDecommissionInfo, PoolStatus};
+    pub(crate) use super::error::{StorageError, is_err_bucket_not_found, is_err_object_not_found, is_err_version_not_found};
+    pub(crate) use super::options::get_opts;
+    pub(crate) use super::runtime::NotificationSys;
+    pub(crate) use crate::storage::storage_api::ecstore_bucket::utils::check_valid_bucket_name_strict;
+    pub(crate) use crate::storage::storage_api::ecstore_object::WriteCompletion;
+    pub(crate) use crate::storage::storage_api::ecstore_storage::DirectoryPublication;
+    pub(crate) use crate::storage::storage_api::{
+        ECStore, GetObjectReader, RUSTFS_META_BUCKET, StorageObjectOptions, StoragePutObjReader,
     };
 }
 

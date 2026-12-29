@@ -113,6 +113,7 @@ env:
   S3_REGION: us-east-1
   S3_HOST: 127.0.0.1
   S3_PORT: "9000"
+  RUSTFS_ADMIN_ENDPOINT: http://127.0.0.1:9001
 
   RUST_LOG: info
   PLATFORM: linux/amd64
@@ -218,10 +219,12 @@ jobs:
           docker run -d --name rustfs-single \
             --network rustfs-net \
             -p "${S3_PORT}:9000" \
+            -p "127.0.0.1:9001:9001" \
             -e RUSTFS_ADDRESS=0.0.0.0:9000 \
             -e RUSTFS_ACCESS_KEY="${S3_ACCESS_KEY}" \
             -e RUSTFS_SECRET_KEY="${S3_SECRET_KEY}" \
             -e RUSTFS_SSE_S3_MASTER_KEY="${SSE_KEY}" \
+            -e RUSTFS_SSE_C_REQUIRE_TLS=false \
             -e RUSTFS_VOLUMES="/data/rustfs{0...3}" \
             -e RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true \
             -v /tmp/rustfs-single:/data \
@@ -244,6 +247,7 @@ jobs:
               RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY}
               RUSTFS_SECRET_KEY: ${S3_SECRET_KEY}
               RUSTFS_SSE_S3_MASTER_KEY: "${SSE_KEY}"
+              RUSTFS_SSE_C_REQUIRE_TLS: "false"
               RUSTFS_VOLUMES: "http://rustfs{1...4}:9000/data/rustfs{0...3}"
               # Each node's four disks share one physical device inside its
               # container, so bypass the local physical-disk-independence guard
@@ -254,6 +258,7 @@ jobs:
             rustfs1:
               <<: *rustfs-node
               hostname: rustfs1
+              ports: ["127.0.0.1:9001:9001"]
               volumes: [rustfs1-data:/data]
             rustfs2:
               <<: *rustfs-node

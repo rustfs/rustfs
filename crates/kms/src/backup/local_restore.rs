@@ -79,6 +79,8 @@ use tokio::fs;
 use tracing::warn;
 use zeroize::Zeroizing;
 
+pub mod attempt;
+
 /// Name of the staging subdirectory inside the restore target.
 const RESTORE_STAGING_DIR: &str = ".restore-staging";
 /// Format version of the cutover commit marker.
@@ -370,6 +372,16 @@ pub async fn dry_run_local_restore(kek: &BackupKek, request: &LocalRestoreReques
 /// aborts with its typed error before the target top level is touched. Only
 /// [`RestoreConflictPolicy::RestoreIntoEmptyTarget`] ever writes.
 pub async fn restore_local_backup(kek: &BackupKek, request: &LocalRestoreRequest) -> Result<LocalRestoreReport> {
+    restore(kek, request, RestoreSource::Legacy).await
+}
+
+enum RestoreSource<'a> {
+    Legacy,
+    Named(uuid::Uuid),
+    Confirmed(&'a str),
+}
+
+async fn restore(kek: &BackupKek, request: &LocalRestoreRequest, source: RestoreSource<'_>) -> Result<LocalRestoreReport> {
     request.validate()?;
     if request.conflict_policy == RestoreConflictPolicy::Fail {
         return Err(KmsError::invalid_operation(
@@ -379,6 +391,11 @@ pub async fn restore_local_backup(kek: &BackupKek, request: &LocalRestoreRequest
     }
 
     let decoded = decode_bundle(&request.bundle_dir, kek).await?;
+    if let RestoreSource::Confirmed(expected) = source
+        && decoded.manifest.manifest_digest.hex != expected
+    {
+        return Err(KmsError::invalid_operation("the local bundle changed after validation"));
+    }
     if let Some(detail) = kdf_drift_detail(&decoded.manifest) {
         return Err(KmsError::unsupported_capability("local-restore", detail));
     }
@@ -433,7 +450,16 @@ pub async fn restore_local_backup(kek: &BackupKek, request: &LocalRestoreRequest
 
     // Phase B: staging.
     let staging = request.target_key_dir.join(RESTORE_STAGING_DIR);
-    if let TargetMode::Fresh { stale_entries } = &mode {
+    if let RestoreSource::Named(id) = source {
+        // A separately admitted operation must never roll forward or clean up
+        // an older attempt, even when both refer to the same manifest.
+        if resumed || !attempt::empty_target(&request.target_key_dir).await? {
+            return Err(KmsError::invalid_operation("restore requires an empty target"));
+        }
+        fs::create_dir_all(&request.target_key_dir).await?;
+        fs::create_dir(&staging).await?;
+        attempt::claim(&staging, id, &decoded).await?;
+    } else if let TargetMode::Fresh { stale_entries } = &mode {
         // A fresh run owns no prior state: drop staging leftovers of an
         // earlier interrupted attempt and any orphan commit temps, then start
         // over from the bundle.
@@ -1342,6 +1368,96 @@ mod tests {
         assert!(conflicting_ids.contains(&LOCAL_KMS_MASTER_KEY_SALT_FILE), "{report:?}");
         assert!(conflicting_ids.contains(&"operator-notes.txt"), "{report:?}");
         assert!(!report.restore_permitted());
+    }
+
+    #[tokio::test]
+    async fn named_restore_reopens_its_staging_but_cannot_abort_a_replaced_link_or_foreign_file() {
+        let (client, _source) = source_with_keys(Some(TEST_MASTER_KEY), &["alpha"]).await;
+        let work = TempDir::new().expect("work");
+        let (bundle, manifest) = export_bundle(&client, work.path()).await;
+        let id = uuid::Uuid::new_v4();
+        let digest = &manifest.manifest_digest.hex;
+        let target = work.path().join("interrupted");
+        let staging = target.join(RESTORE_STAGING_DIR);
+        let request = restore_request(&bundle, &target);
+        fs::create_dir_all(&staging).await.expect("start staging");
+        assert!(attempt::start(&test_kek(), &request, id).await.is_err());
+        assert!(staging.is_dir(), "never clear an earlier attempt");
+        {
+            let decoded = decode_bundle(&bundle, &test_kek()).await.expect("open");
+            attempt::claim(&staging, id, &decoded).await.expect("record identity");
+            let owned = snapshot_tree(&target);
+            assert!(attempt::abort_local(&target).await.is_err());
+            assert!(attempt::restore_local(&test_kek(), &request, digest).await.is_err());
+            assert_eq!(snapshot_tree(&target), owned);
+            assert!(attempt::pending(&target, id, digest).await.expect("pending before cutover"));
+            assert!(attempt::abort(&target, uuid::Uuid::new_v4(), digest).await.is_err());
+            assert!(attempt::abort(&target, id, "another digest").await.is_err());
+            stage_file(
+                &staging,
+                LOCAL_KMS_MASTER_KEY_SALT_FILE,
+                decoded.salt.as_ref().expect("salt"),
+                Some(0o600),
+            )
+            .await
+            .expect("stage salt");
+            let record = &decoded.records[0];
+            stage_file(&staging, &record.file_name, &record.plaintext, Some(0o600))
+                .await
+                .expect("stage key");
+            publish_marker(&target, &RestoreCommitMarker::for_bundle(&decoded), Some(0o600))
+                .await
+                .expect("publish");
+        }
+        let key = target.join("alpha.key");
+        let original = staging.join("alpha.key");
+        fs::hard_link(&original, &key).await.expect("partial link");
+        // Reopen with only the persisted operation id and manifest digest.
+        assert!(attempt::pending(&target, id, digest).await.expect("inspect"));
+        fs::remove_file(&key).await.expect("remove link");
+        fs::copy(&original, &key).await.expect("same bytes, foreign file");
+        let before = snapshot_tree(&target);
+        assert!(attempt::abort(&target, id, digest).await.is_err());
+        assert_eq!(snapshot_tree(&target), before);
+        fs::remove_file(&key).await.expect("remove foreign file");
+        fs::hard_link(&original, &key).await.expect("restore link");
+        let foreign = staging.join("operator-notes");
+        fs::write(&foreign, b"outside the restore").await.expect("foreign");
+        let before = snapshot_tree(&target);
+        assert!(attempt::abort(&target, id, digest).await.is_err());
+        assert_eq!(snapshot_tree(&target), before);
+        fs::remove_file(&foreign).await.expect("remove notes");
+        attempt::abort(&target, id, digest).await.expect("abort own attempt");
+        assert!(attempt::empty_target(&target).await.expect("empty"));
+        assert!(attempt::abort(&target, id, digest).await.is_err());
+        attempt::start(&test_kek(), &request, uuid::Uuid::new_v4())
+            .await
+            .expect("new restore");
+        let before = snapshot_tree(&target);
+        assert!(attempt::abort(&target, id, digest).await.is_err());
+        assert_eq!(snapshot_tree(&target), before, "an old operation cannot revert a completed restore");
+    }
+
+    #[tokio::test]
+    async fn confirmed_local_bundle_checks_the_decoded_manifest_before_staging() {
+        let (client, _source) = source_with_keys(Some(TEST_MASTER_KEY), &["alpha"]).await;
+        let work = TempDir::new().expect("work");
+        let (bundle, manifest) = export_bundle(&client, work.path()).await;
+        let target = work.path().join("target");
+        let request = restore_request(&bundle, &target);
+        assert!(attempt::restore_local(&test_kek(), &request, &"0".repeat(64)).await.is_err());
+        assert!(!target.exists());
+        fs::create_dir_all(target.join(RESTORE_STAGING_DIR))
+            .await
+            .expect("unclaimed staging");
+        attempt::abort_local(&target).await.expect("aborted");
+        let restored = attempt::restore_local(&test_kek(), &request, &manifest.manifest_digest.hex)
+            .await
+            .expect("confirmed manifest");
+        assert_eq!(restored.restored_key_ids, ["alpha"]);
+        let published = snapshot_tree(&target);
+        assert!(attempt::abort_local(&target).await.is_err());
+        assert_eq!(snapshot_tree(&target), published);
     }
 
     #[tokio::test]

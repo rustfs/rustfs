@@ -63,28 +63,74 @@ impl ScannerIODisk for Disk {
 
         ensure_scanner_node_operation_active(cancellation.as_ref())?;
         let metadata_object_path = item.object_path();
-        let metadata_result = crate::workload_admission::with_scanner_metadata_io(async {
-            let read = global_metrics().start_scanner_metadata_read();
-            let result = self.read_metadata(&item.bucket, &metadata_object_path).await;
-            let (outcome, bytes) = match &result {
-                Ok(data) => (ScannerMetadataReadOutcome::Success, u64::try_from(data.len()).unwrap_or(u64::MAX)),
-                Err(e) if DiskError::is_err_object_not_found(e) || DiskError::is_err_version_not_found(e) => {
-                    (ScannerMetadataReadOutcome::NotFound, 0)
+        // Background metadata reads share per-drive admission behind foreground S3
+        // bursts and scheduled capacity sampling; on 1,000,000+ object sweeps a
+        // healthy drive can occasionally return a single 5s `DiskError::Timeout`.
+        // Retry `Timeout` cooperatively a bounded number of times while the drive
+        // remains healthy and uncancelled so one transient stall does not poison
+        // `failed_objects` and prevent full-source bucket observation convergence.
+        const MAX_TRANSIENT_METADATA_TIMEOUT_ATTEMPTS: usize = 4;
+        let mut metadata_attempt = 0usize;
+        let metadata_result = loop {
+            metadata_attempt += 1;
+            let attempt_result = crate::workload_admission::with_scanner_metadata_io(async {
+                #[cfg(test)]
+                super::tests::record_test_metadata_read_attempt(&item.bucket);
+                #[cfg(test)]
+                if super::tests::take_test_metadata_timeout_fault(&item.bucket) {
+                    let read = global_metrics().start_scanner_metadata_read();
+                    read.finish(ScannerMetadataReadOutcome::Error, 0);
+                    return Err(DiskError::Timeout);
                 }
-                Err(DiskError::Io(err)) if err.kind() == std::io::ErrorKind::Interrupted => {
-                    (ScannerMetadataReadOutcome::Cancelled, 0)
-                }
-                Err(_) => (ScannerMetadataReadOutcome::Error, 0),
+                let read = global_metrics().start_scanner_metadata_read();
+                let result = self.read_metadata(&item.bucket, &metadata_object_path).await;
+                let (outcome, bytes) = match &result {
+                    Ok(data) => (ScannerMetadataReadOutcome::Success, u64::try_from(data.len()).unwrap_or(u64::MAX)),
+                    Err(e) if DiskError::is_err_object_not_found(e) || DiskError::is_err_version_not_found(e) => {
+                        (ScannerMetadataReadOutcome::NotFound, 0)
+                    }
+                    Err(DiskError::Io(err)) if err.kind() == std::io::ErrorKind::Interrupted => {
+                        (ScannerMetadataReadOutcome::Cancelled, 0)
+                    }
+                    Err(_) => (ScannerMetadataReadOutcome::Error, 0),
+                };
+                read.finish(outcome, bytes);
+                result
+            })
+            .await;
+            #[cfg(test)]
+            let attempt_result = if super::tests::local_drive_recovery::after_metadata_read(&item.bucket).await {
+                Err(DiskError::FaultyDisk)
+            } else {
+                attempt_result
             };
-            read.finish(outcome, bytes);
-            result
-        })
-        .await;
-        #[cfg(test)]
-        let metadata_result = if super::tests::local_drive_recovery::after_metadata_read(&item.bucket).await {
-            Err(DiskError::FaultyDisk)
-        } else {
-            metadata_result
+            if matches!(attempt_result, Err(DiskError::Timeout))
+                && metadata_attempt < MAX_TRANSIENT_METADATA_TIMEOUT_ATTEMPTS
+                && cancellation.as_ref().is_none_or(|token| !token.is_cancelled())
+                && check_local_scanner_handle(self).is_ok()
+                && !self.is_faulty()
+            {
+                let backoff = std::time::Duration::from_millis(25 * metadata_attempt as u64);
+                #[cfg(test)]
+                super::tests::on_test_metadata_timeout_backoff(&item.bucket).await;
+                match cancellation.as_ref() {
+                    Some(token) => {
+                        tokio::select! {
+                            biased;
+                            _ = token.cancelled() => break attempt_result,
+                            () = tokio::time::sleep(backoff) => {}
+                        }
+                    }
+                    None => tokio::time::sleep(backoff).await,
+                }
+                if cancellation.as_ref().is_none_or(|token| !token.is_cancelled())
+                    && check_local_scanner_handle(self).is_ok()
+                    && !self.is_faulty()
+                {
+                    continue;
+                }
+            }
+            break attempt_result;
         };
         ensure_scanner_node_operation_active(cancellation.as_ref())?;
         check_local_scanner_handle(self)?;

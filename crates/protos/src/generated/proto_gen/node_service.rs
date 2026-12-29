@@ -1133,6 +1133,8 @@ pub struct LocalStorageInfoResponse {
 pub struct ServerInfoRequest {
     #[prost(bool, tag = "1")]
     pub metrics: bool,
+    #[prost(bool, tag = "2")]
+    pub admin_v5_capabilities_only: bool,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1143,6 +1145,16 @@ pub struct ServerInfoResponse {
     pub server_properties: ::prost::bytes::Bytes,
     #[prost(string, optional, tag = "3")]
     pub error_info: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "4")]
+    pub admin_v5_capabilities: ::core::option::Option<AdminV5PeerCapabilities>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AdminV5PeerCapabilities {
+    #[prost(string, tag = "1")]
+    pub contract_revision: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "2")]
+    pub methods: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1410,6 +1422,84 @@ pub struct DeleteBucketMetadataResponse {
     pub success: bool,
     #[prost(string, optional, tag = "2")]
     pub error_info: ::core::option::Option<::prost::alloc::string::String>,
+}
+/// A single cache projection. Generations come from the committed object,
+/// never the caller's precondition. Absence is explicit, not a missing field.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RefreshIamCacheRequest {
+    #[prost(uint32, tag = "1")]
+    pub protocol_version: u32,
+    #[prost(bytes = "bytes", tag = "2")]
+    pub deployment_id: ::prost::bytes::Bytes,
+    #[prost(string, tag = "3")]
+    pub topology_fingerprint: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub member: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub grid_host: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(enumeration = "refresh_iam_cache_request::Target", tag = "7")]
+    pub target: i32,
+    #[prost(bytes = "bytes", tag = "8")]
+    pub generation: ::prost::bytes::Bytes,
+    #[prost(bytes = "bytes", tag = "9")]
+    pub mapping_generation: ::prost::bytes::Bytes,
+    #[prost(bytes = "bytes", tag = "10")]
+    pub challenge: ::prost::bytes::Bytes,
+}
+/// Nested message and enum types in `RefreshIamCacheRequest`.
+pub mod refresh_iam_cache_request {
+    #[allow(clippy::all)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum Target {
+        Unspecified = 0,
+        Policy = 1,
+        User = 2,
+        UserAbsent = 3,
+        UserAccess = 4,
+        UserAccessAbsent = 5,
+    }
+    impl Target {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "UNSPECIFIED",
+                Self::Policy => "POLICY",
+                Self::User => "USER",
+                Self::UserAbsent => "USER_ABSENT",
+                Self::UserAccess => "USER_ACCESS",
+                Self::UserAccessAbsent => "USER_ACCESS_ABSENT",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "UNSPECIFIED" => Some(Self::Unspecified),
+                "POLICY" => Some(Self::Policy),
+                "USER" => Some(Self::User),
+                "USER_ABSENT" => Some(Self::UserAbsent),
+                "USER_ACCESS" => Some(Self::UserAccess),
+                "USER_ACCESS_ABSENT" => Some(Self::UserAccessAbsent),
+                _ => None,
+            }
+        }
+    }
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RefreshIamCacheResponse {
+    #[prost(uint32, tag = "1")]
+    pub protocol_version: u32,
+    #[prost(bool, tag = "2")]
+    pub applied: bool,
+    #[prost(bytes = "bytes", tag = "3")]
+    pub response_proof: ::prost::bytes::Bytes,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -3871,6 +3961,21 @@ pub mod node_service_client {
                 .insert(GrpcMethod::new("node_service.NodeService", "EngineCall"));
             self.inner.unary(req, path, codec).await
         }
+        pub async fn refresh_iam_cache(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RefreshIamCacheRequest>,
+        ) -> std::result::Result<tonic::Response<super::RefreshIamCacheResponse>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| tonic::Status::unknown(format!("Service was not ready: {}", e.into())))?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/node_service.NodeService/RefreshIamCache");
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("node_service.NodeService", "RefreshIamCache"));
+            self.inner.unary(req, path, codec).await
+        }
         pub async fn delete_policy(
             &mut self,
             request: impl tonic::IntoRequest<super::DeletePolicyRequest>,
@@ -4684,6 +4789,10 @@ pub mod node_service_server {
             &self,
             request: tonic::Request<super::EngineCallRequest>,
         ) -> std::result::Result<tonic::Response<super::EngineCallResponse>, tonic::Status>;
+        async fn refresh_iam_cache(
+            &self,
+            request: tonic::Request<super::RefreshIamCacheRequest>,
+        ) -> std::result::Result<tonic::Response<super::RefreshIamCacheResponse>, tonic::Status>;
         async fn delete_policy(
             &self,
             request: tonic::Request<super::DeletePolicyRequest>,
@@ -7304,6 +7413,34 @@ pub mod node_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = EngineCallSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(accept_compression_encodings, send_compression_encodings)
+                            .apply_max_message_size_config(max_decoding_message_size, max_encoding_message_size);
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/node_service.NodeService/RefreshIamCache" => {
+                    #[allow(non_camel_case_types)]
+                    struct RefreshIamCacheSvc<T: NodeService>(pub Arc<T>);
+                    impl<T: NodeService> tonic::server::UnaryService<super::RefreshIamCacheRequest> for RefreshIamCacheSvc<T> {
+                        type Response = super::RefreshIamCacheResponse;
+                        type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+                        fn call(&mut self, request: tonic::Request<super::RefreshIamCacheRequest>) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move { <T as NodeService>::refresh_iam_cache(&inner, request).await };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = RefreshIamCacheSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(accept_compression_encodings, send_compression_encodings)

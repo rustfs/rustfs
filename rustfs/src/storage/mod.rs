@@ -18,6 +18,7 @@ pub(crate) mod authorization_actions;
 pub mod concurrency;
 pub mod deadlock_detector;
 pub(crate) mod denial_audit;
+pub(crate) mod directory_publication;
 pub(crate) mod helper;
 pub mod options;
 #[cfg(test)]

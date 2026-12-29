@@ -152,6 +152,9 @@ fn apply_hoisted_copy_headers(input: &mut CopyObjectWriteInput, headers: &Header
     if input.ssekms_key_id.is_none() {
         input.ssekms_key_id = super::shared::optional_header_string(headers, "x-amz-server-side-encryption-aws-kms-key-id")?;
     }
+    if input.bucket_key_enabled.is_none() {
+        input.bucket_key_enabled = super::shared::optional_header_bool(headers, rustfs_sse::BUCKET_KEY_HEADER)?;
+    }
     if input.metadata_directive.is_none() {
         input.metadata_directive = super::shared::optional_header_string(headers, "x-amz-metadata-directive")?;
     }
@@ -348,6 +351,17 @@ impl DefaultObjectUsecase {
         input: CopyObjectWriteInput,
     ) -> futures::future::BoxFuture<'_, S3Result<CopyObjectWriteOutput>> {
         self.execute_copy_object_body(envelope, input, None)
+            .map(|result| result.map(|(output, _)| output))
+            .boxed()
+    }
+
+    /// The transfer receipt needs the generation actually published by the copy.
+    pub(crate) fn execute_transfer_copy(
+        &self,
+        envelope: RequestEnvelope,
+        input: CopyObjectWriteInput,
+    ) -> futures::future::BoxFuture<'_, S3Result<(CopyObjectWriteOutput, Option<Uuid>)>> {
+        self.execute_copy_object_body(envelope, input, None)
     }
 
     #[cfg(feature = "ftps")]
@@ -388,7 +402,7 @@ impl DefaultObjectUsecase {
         mut envelope: RequestEnvelope,
         mut input: CopyObjectWriteInput,
         rename_source: Option<&'a mut Option<RenameSource>>,
-    ) -> futures::future::BoxFuture<'a, S3Result<CopyObjectWriteOutput>> {
+    ) -> futures::future::BoxFuture<'a, S3Result<(CopyObjectWriteOutput, Option<Uuid>)>> {
         async move {
         reject_presigned_put_max_content_length_for_other_operation(
             envelope.headers(),
@@ -480,6 +494,7 @@ impl DefaultObjectUsecase {
             sse_customer_key.as_ref(),
             sse_customer_key_md5.as_ref(),
             true,
+            bucket_key_enabled,
         )?;
         let has_explicit_ssec = sse_customer_algorithm.is_some() || sse_customer_key.is_some() || sse_customer_key_md5.is_some();
 
@@ -783,6 +798,12 @@ impl DefaultObjectUsecase {
         .await?;
 
         let mut src_info = gr.object_info;
+        // Check the exact opened generation, even for a same-content rewrite.
+        if envelope.transfer_source_revision.is_some_and(|expected| {
+            src_info.deletion_revision(current_source_incarnation_id) != Some(expected)
+        }) {
+            return Err(s3_error!(PreconditionFailed));
+        }
         if let Some(receipt) = rename_source {
             *receipt = Some(RenameSource {
                 bucket_incarnation: current_source_incarnation_id,
@@ -918,11 +939,16 @@ impl DefaultObjectUsecase {
             user_defined.insert(AMZ_STORAGE_CLASS.to_string(), destination_storage_class.to_string());
         }
 
+        let replaces_tags = tagging_directive.as_deref() == Some("REPLACE");
         user_defined.retain(|key, _| !key.eq_ignore_ascii_case(AMZ_OBJECT_TAGGING));
         if !effective_tags.is_empty() {
             user_defined.insert(AMZ_OBJECT_TAGGING.to_string(), effective_tags.clone());
         }
         src_info.user_tags = Arc::new(effective_tags);
+        if replaces_tags {
+            src_info.explicit_tag_clear = false;
+            dst_opts.replace_object_tags = true;
+        }
 
         // As on the replication PUT, a source retention timestamp is the
         // source's retention decision even when it carries no retention (a
@@ -1195,6 +1221,7 @@ impl DefaultObjectUsecase {
                 _ => {}
             }
         }
+        let committed_body = oi.logical_body_revision();
         let output = CopyObjectWriteOutput {
             bucket_key_enabled: rustfs_sse::stored_bucket_key_enabled(&oi.user_defined),
             e_tag: oi.etag,
@@ -1225,7 +1252,7 @@ impl DefaultObjectUsecase {
         }
         let result = Ok(output);
         let _ = helper.complete_owned(&result, StatusCode::OK, &HeaderMap::new());
-        result
+        result.map(|output| (output, committed_body))
         }
         .boxed()
     }
@@ -3762,5 +3789,140 @@ mod tests {
         let info = locked_replica_info(&store, &bucket, held_key, &held_vid).await;
         assert_eq!(lock_value(&info, AMZ_OBJECT_LOCK_LEGAL_HOLD_LOWER), Some("OFF"));
         assert_eq!(info.mod_time, seeded_held.mod_time);
+    }
+
+    #[test]
+    fn hoisted_bucket_key_enabled_header_reaches_copy_input() {
+        let mut headers = HeaderMap::new();
+        headers.insert(rustfs_sse::BUCKET_KEY_HEADER, HeaderValue::from_static("true"));
+        let mut input = CopyObjectWriteInput::default();
+        apply_hoisted_copy_headers(&mut input, &headers).expect("hoisted bucket-key-enabled header must apply");
+        assert_eq!(input.bucket_key_enabled, Some(true));
+
+        let mut decoded = CopyObjectWriteInput {
+            bucket_key_enabled: Some(false),
+            ..Default::default()
+        };
+        apply_hoisted_copy_headers(&mut decoded, &headers).expect("decoded DTO values take precedence");
+        assert_eq!(decoded.bucket_key_enabled, Some(false));
+
+        let mut invalid = HeaderMap::new();
+        invalid.insert(rustfs_sse::BUCKET_KEY_HEADER, HeaderValue::from_static("on"));
+        let err = apply_hoisted_copy_headers(&mut CopyObjectWriteInput::default(), &invalid)
+            .expect_err("an invalid boolean header must be rejected");
+        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn copy_object_tagging_directives_preserve_or_rotate_tag_revision_and_clear_explicit_tag_clear() {
+        crate::app::gating_test_env::run_large_stack_test("copy-object-tag-revision-directives", || async {
+            use crate::app::storage_api::test::contract::bucket::{
+                BucketOperations as _, DeleteBucketOptions, MakeBucketOptions,
+            };
+
+            let (store, context) = real_store_test_context().await;
+            let bucket = format!("copy-tag-rev-{}", Uuid::new_v4().simple());
+            store
+                .make_bucket(&bucket, &MakeBucketOptions::default())
+                .await
+                .expect("create bucket");
+            set_policy(&bucket, ALLOW_ALL).await;
+            let usecase = DefaultObjectUsecase::with_context(Some(Arc::clone(&context)));
+            let incarnation = Uuid::new_v4();
+            let plain = ObjectOptions::default();
+
+            let mut reader = PutObjReader::from_vec(b"hello-tags".to_vec());
+            store.put_object(&bucket, "src", &mut reader, &plain).await.expect("put src");
+            // Two tag writes ensure TAG_REVISION_SUFFIX is present on disk.
+            store.put_object_tags(&bucket, "src", "a=1", &plain).await.unwrap();
+            let tagged = store.put_object_tags(&bucket, "src", "a=1", &plain).await.unwrap();
+            let rev_before = tagged.tag_revision(incarnation).unwrap();
+
+            let env_for = |dst_key: &str| {
+                let mut env = copy_envelope(HeaderMap::new());
+                env.install_req_info(crate::storage::req_info::ReqInfo {
+                    bucket: Some(bucket.clone()),
+                    object: Some(dst_key.to_owned()),
+                    ..Default::default()
+                });
+                env
+            };
+
+            // 1. MetadataDirective=REPLACE + TaggingDirective=COPY preserves tag_revision.
+            let meta_replace_input = CopyObjectWriteInput {
+                metadata_directive: Some("REPLACE".to_owned()),
+                metadata: Some(HashMap::from([("note".to_owned(), "updated".to_owned())])),
+                tagging_directive: Some("COPY".to_owned()),
+                ..copy_input(&bucket, "src", "src", None)
+            };
+            usecase
+                .execute_copy_object_owned(env_for("src"), meta_replace_input)
+                .await
+                .expect("metadata replace with tag copy");
+            let after_meta_replace = store.get_object_info(&bucket, "src", &plain).await.unwrap();
+            assert_eq!(after_meta_replace.user_tags.as_str(), "a=1");
+            assert_eq!(after_meta_replace.tag_revision(incarnation), Some(rev_before));
+
+            // 2. TaggingDirective=REPLACE with identical tags rotates tag_revision.
+            let replace_same_input = CopyObjectWriteInput {
+                tagging_directive: Some("REPLACE".to_owned()),
+                tagging: Some("a=1".to_owned()),
+                ..copy_input(&bucket, "src", "src", None)
+            };
+            usecase
+                .execute_copy_object_owned(env_for("src"), replace_same_input)
+                .await
+                .expect("tagging replace with identical tags");
+            let after_replace_same = store.get_object_info(&bucket, "src", &plain).await.unwrap();
+            let rev_after_same = after_replace_same.tag_revision(incarnation).unwrap();
+            assert_eq!(after_replace_same.user_tags.as_str(), "a=1");
+            assert_ne!(rev_after_same, rev_before);
+
+            // 3. DeleteObjectTagging sets explicit_tag_clear=true; copying to a new key with
+            //    TaggingDirective=REPLACE and empty tagging clears explicit_tag_clear so
+            //    AMZ_OBJECT_TAGGING="" is not leaked onto the destination.
+            let cleared = store.delete_object_tags(&bucket, "src", &plain).await.unwrap();
+            assert!(cleared.explicit_tag_clear);
+            let cleared_rev = cleared.tag_revision(incarnation).unwrap();
+
+            let copy_to_new = CopyObjectWriteInput {
+                tagging_directive: Some("REPLACE".to_owned()),
+                tagging: Some(String::new()),
+                ..copy_input(&bucket, "src", "dst", None)
+            };
+            usecase
+                .execute_copy_object_owned(env_for("dst"), copy_to_new)
+                .await
+                .expect("copy cleared object to new key with REPLACE empty tags");
+            let dst_info = store.get_object_info(&bucket, "dst", &plain).await.unwrap();
+            assert!(!dst_info.explicit_tag_clear, "new key must not inherit explicit_tag_clear");
+            assert!(!dst_info.user_defined.contains_key(AMZ_OBJECT_TAGGING));
+
+            // 4. In-place TaggingDirective=REPLACE with empty tags on a cleared object rotates tag_revision.
+            let clear_inplace = CopyObjectWriteInput {
+                tagging_directive: Some("REPLACE".to_owned()),
+                tagging: Some(String::new()),
+                ..copy_input(&bucket, "src", "src", None)
+            };
+            usecase
+                .execute_copy_object_owned(env_for("src"), clear_inplace)
+                .await
+                .expect("in-place clear with REPLACE empty tags");
+            let src_after_clear = store.get_object_info(&bucket, "src", &plain).await.unwrap();
+            assert!(!src_after_clear.explicit_tag_clear);
+            assert_ne!(src_after_clear.tag_revision(incarnation).unwrap(), cleared_rev);
+
+            store
+                .delete_bucket(
+                    &bucket,
+                    &DeleteBucketOptions {
+                        force: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("clean up bucket");
+        });
     }
 }

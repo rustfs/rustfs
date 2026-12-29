@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(super) mod bindings_v5;
+pub(super) mod mutations_v5;
+
 use super::iam_error::iam_error_to_s3_error;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::{
@@ -265,6 +268,8 @@ impl Operation for AddCannedPolicy {
             );
             S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
         })?;
+        let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+        let revocation = crate::app::express_usecase::revoke_express_iam_policy_cluster_wide(revocation_context.as_deref()).await;
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "policy".to_string(),
@@ -289,6 +294,7 @@ impl Operation for AddCannedPolicy {
                 "admin policy state"
             );
         }
+        revocation?;
 
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
@@ -388,6 +394,8 @@ impl Operation for RemoveCannedPolicy {
             );
             S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
         })?;
+        let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+        let revocation = crate::app::express_usecase::revoke_express_iam_policy_cluster_wide(revocation_context.as_deref()).await;
 
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "policy".to_string(),
@@ -409,6 +417,7 @@ impl Operation for RemoveCannedPolicy {
                 "admin policy state"
             );
         }
+        revocation?;
 
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
@@ -455,6 +464,11 @@ impl Operation for SetPolicyForUserOrGroup {
         let Ok(iam_store) = crate::admin::runtime_sources::current_ready_iam_handle() else {
             return Err(s3_error!(InternalError, "iam is not initialized"));
         };
+
+        let binding_target = iam_store
+            .lock_binding_target(&query.user_or_group, query.is_group)
+            .await
+            .map_err(iam_error_to_s3_error)?;
 
         if !query.is_group {
             match iam_store.is_temp_user(&query.user_or_group).await {
@@ -549,7 +563,24 @@ impl Operation for SetPolicyForUserOrGroup {
                 );
                 S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
             })?;
+        let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+        let revocation = if !query.is_group {
+            crate::app::express_usecase::revoke_express_principal_cluster_wide(
+                revocation_context.as_deref(),
+                [query.user_or_group.as_str()],
+            )
+            .await
+        } else if let Ok(desc) = iam_store.get_group_description(&query.user_or_group).await {
+            crate::app::express_usecase::revoke_express_principal_cluster_wide(
+                revocation_context.as_deref(),
+                desc.members.iter().map(String::as_str),
+            )
+            .await
+        } else {
+            crate::app::express_usecase::revoke_express_iam_policy_cluster_wide(revocation_context.as_deref()).await
+        };
 
+        drop(binding_target);
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "policy-mapping".to_string(),
             policy_mapping: Some(SRPolicyMapping {
@@ -578,6 +609,7 @@ impl Operation for SetPolicyForUserOrGroup {
                 "admin policy state"
             );
         }
+        revocation?;
 
         let mut header = HeaderMap::new();
         header.insert(CONTENT_TYPE, "application/json".parse().expect("valid header value"));
@@ -938,6 +970,15 @@ pub(crate) fn handle_builtin_policy_association(
             return Err(s3_error!(InternalError, "iam not init"));
         };
 
+        let target = if assoc_req.user.is_empty() {
+            &assoc_req.group
+        } else {
+            &assoc_req.user
+        };
+        let binding_target = iam_store
+            .lock_binding_target(target, assoc_req.user.is_empty())
+            .await
+            .map_err(iam_error_to_s3_error)?;
         let (target_name, is_group, existing_policies) = if !assoc_req.user.is_empty() {
             match iam_store.is_temp_user(&assoc_req.user).await {
                 Ok((true, _)) => return Err(s3_error!(InvalidArgument, "temp user can't set policy")),
@@ -1045,7 +1086,24 @@ pub(crate) fn handle_builtin_policy_association(
                 );
                 S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
             })?;
+        let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
+        let revocation = if !is_group {
+            crate::app::express_usecase::revoke_express_principal_cluster_wide(
+                revocation_context.as_deref(),
+                [target_name.as_str()],
+            )
+            .await
+        } else if let Ok(desc) = iam_store.get_group_description(&target_name).await {
+            crate::app::express_usecase::revoke_express_principal_cluster_wide(
+                revocation_context.as_deref(),
+                desc.members.iter().map(String::as_str),
+            )
+            .await
+        } else {
+            crate::app::express_usecase::revoke_express_iam_policy_cluster_wide(revocation_context.as_deref()).await
+        };
 
+        drop(binding_target);
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "policy-mapping".to_string(),
             policy_mapping: Some(SRPolicyMapping {
@@ -1074,6 +1132,7 @@ pub(crate) fn handle_builtin_policy_association(
                 "admin policy state"
             );
         }
+        revocation?;
 
         let policies_attached = if is_attach { changed_policies.clone() } else { Vec::new() };
         let policies_detached = if is_attach { Vec::new() } else { changed_policies };
@@ -1613,6 +1672,242 @@ mod tests {
             context,
             iam,
         }
+    }
+
+    async fn search_policy_bindings(request: AdminRequest) -> S3Result<serde_json::Value> {
+        let response = bindings_v5::SearchPolicyBindingsV5Handler
+            .call(request, Params::new())
+            .await?;
+        let (status, _, mut body) = response.into_parts();
+        assert_eq!(status, StatusCode::OK);
+        Ok(serde_json::from_slice(&body.store_all_limited(8192).await.unwrap()).unwrap())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn policy_binding_changes_are_scoped_versioned_and_replay_only_with_current_grants() {
+        use crate::admin::runtime_sources::ServerContextSlot;
+        use bindings_v5::edit::{AttachPoliciesV5Handler, DetachPoliciesV5Handler, ReplacePolicyBindingsV5Handler};
+        use serde_json::{Value, json};
+
+        async fn body(response: S3Result<AdminResponse>) -> Value {
+            let (status, _, mut payload) = response.unwrap().into_parts();
+            assert_eq!(status, StatusCode::OK);
+            serde_json::from_slice(&payload.store_all_limited(8192).await.unwrap()).unwrap()
+        }
+
+        crate::app::gating_test_env::run_large_stack_test("policy-assignment", || async {
+            let caller = "binding-editor";
+            let fixture =
+                service_account_admin_fixture("binding-owner", "owner-fixture", caller, "binding-child", "child-fixture-secret")
+                    .await;
+            let iam = &fixture.iam;
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(Arc::clone(&fixture.context)));
+            let local = "binding-target";
+            iam.create_user(
+                local,
+                &AddOrUpdateUserReq {
+                    secret_key: "target-fixture-secret".into(),
+                    status: AccountStatus::Enabled,
+                    policy: None,
+                },
+            )
+            .await
+            .unwrap();
+            iam.create_group("team", vec![local.into()]).await.unwrap();
+            iam.create_group("empty", vec![]).await.unwrap();
+            iam.policy_db_set("team", UserType::Reg, true, "readwrite").await.unwrap();
+            for (id, action) in [
+                ("list-users", "admin:ListUsers"),
+                ("list-groups", "admin:ListGroups"),
+                ("list-mappings", "admin:ListUserPolicies"),
+                ("attach", "admin:AttachUserOrGroupPolicy"),
+            ] {
+                let doc = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":action,"Resource":"*"}]});
+                iam.set_policy(id, Policy::parse_config(doc.to_string().as_bytes()).unwrap())
+                    .await
+                    .unwrap();
+            }
+            let request = |verb: &str, value: &Value| {
+                TestRequest::new(Method::POST, format!("/rustfs/admin/v5/policyBindings:{verb}"))
+                    .header("host", "admin.test")
+                    .header("content-type", "application/json")
+                    .credentials(caller, "parent-user-secret", None)
+                    .extension(slot.clone())
+                    .body(serde_json::to_vec(value).unwrap())
+                    .build()
+            };
+            let selection =
+                json!({"principals":["users/binding-target", "groups/empty", "users/binding-child", "users/missing"]});
+            let search = || search_policy_bindings(request("search", &selection));
+            iam.policy_db_set(caller, UserType::Reg, false, "list-mappings")
+                .await
+                .unwrap();
+            assert_eq!(search().await.unwrap(), json!({"policyBindings":[]}));
+            iam.policy_db_set(caller, UserType::Reg, false, "list-groups").await.unwrap();
+            let groups = search().await.unwrap();
+            assert_eq!(groups["policyBindings"].as_array().unwrap().len(), 1);
+            assert_eq!(groups["policyBindings"][0]["principal"], "groups/empty");
+            iam.policy_db_set(caller, UserType::Reg, false, "list-users").await.unwrap();
+            let users = search().await.unwrap();
+            assert_eq!(users["policyBindings"].as_array().unwrap().len(), 1);
+            let first = &users["policyBindings"][0];
+            assert_eq!(first["principal"], "users/binding-target");
+            assert_eq!(first["policies"], json!([]));
+            let input = json!({"principal":first["principal"],"policies":["policies/readonly"],"etag":first["etag"],"requestId":uuid::Uuid::new_v4()});
+            let attach = || AttachPoliciesV5Handler.call(request("attach", &input), Params::new());
+            assert_eq!(attach().await.unwrap_err().status_code(), Some(StatusCode::FORBIDDEN));
+            iam.policy_db_set(caller, UserType::Reg, false, "attach").await.unwrap();
+            let (left, right) = tokio::join!(attach(), attach());
+            let result = body(left).await;
+            assert_eq!(result, body(right).await);
+            assert_eq!(result["policies"], json!(["policies/readonly"]));
+            assert_ne!(first["etag"], result["etag"]);
+            let mut conflicting = input.clone();
+            conflicting["policies"] = json!(["policies/writeonly"]);
+            assert_eq!(
+                AttachPoliciesV5Handler
+                    .call(request("attach", &conflicting), Params::new())
+                    .await
+                    .unwrap_err()
+                    .code()
+                    .as_str(),
+                "RequestIdReused"
+            );
+            let change = |policy: &str, row: &Value| json!({"principal":row["principal"],"policies":[policy],"etag":row["etag"]});
+            let detach = |policy, row| DetachPoliciesV5Handler.call(request("detach", &change(policy, row)), Params::new());
+            assert_eq!(body(detach("policies/readwrite", &result).await).await, result);
+            assert_eq!(iam.get_group_description("team").await.unwrap().policy, "readwrite");
+            let detached = body(detach("policies/readonly", &result).await).await;
+            assert_eq!(detached["policies"], json!([]));
+            assert_ne!(detached["etag"], first["etag"]);
+            assert_eq!(detach("policies/readonly", &result).await.unwrap_err().code().as_str(), "EtagMismatch");
+            let replace = |value: &Value| ReplacePolicyBindingsV5Handler.call(request("replace", value), Params::new());
+            let mut next = change("policies/writeonly", &detached);
+            let updated = body(replace(&next).await).await;
+            assert_eq!(updated["policies"], json!(["policies/writeonly"]));
+            next["policies"] = json!([]);
+            next["etag"] = updated["etag"].clone();
+            iam.policy_db_set(local, UserType::Reg, false, "writeonly").await.unwrap();
+            assert_eq!(replace(&next).await.unwrap_err().code().as_str(), "EtagMismatch");
+            iam.policy_db_set(caller, UserType::Reg, false, "list-users").await.unwrap();
+            assert_eq!(attach().await.unwrap_err().status_code(), Some(StatusCode::FORBIDDEN));
+            let fresh = search().await.unwrap();
+            next["etag"] = fresh["policyBindings"][0]["etag"].clone();
+            iam.policy_db_set(caller, UserType::Reg, false, "attach").await.unwrap();
+            assert_eq!(body(replace(&next).await).await["policies"], json!([]));
+            assert_eq!(body(attach().await).await, result);
+            assert!(iam.get_mapped_policy_record(local, UserType::Reg, false).await.is_none());
+        });
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn search_policy_bindings_only_lists_direct_local_rows_and_rechecks_each_page() {
+        use crate::admin::runtime_sources::ServerContextSlot;
+        use serde_json::{Value, json};
+
+        let fixture = service_account_admin_fixture(
+            "binding-root",
+            "binding-root-secret",
+            "binding-user",
+            "binding-service",
+            "binding-service-secret",
+        )
+        .await;
+        let iam = &fixture.iam;
+        iam.create_group("team", vec!["binding-user".into()]).await.unwrap();
+        for (name, kind, group, policy) in [
+            ("binding-user", UserType::Reg, false, "writeonly,readonly"),
+            ("binding-user", UserType::Sts, false, "readwrite"),
+            ("binding-federated", UserType::Sts, false, "readwrite"),
+            ("binding-service", UserType::Reg, false, "readwrite"),
+            ("missing-user", UserType::Reg, false, "readwrite"),
+            ("missing-group", UserType::Reg, true, "readwrite"),
+            ("team", UserType::Reg, true, "readwrite"),
+        ] {
+            iam.policy_db_set(name, kind, group, policy).await.unwrap();
+        }
+        let slot = ServerContextSlot::new();
+        assert!(slot.install(Arc::clone(&fixture.context)));
+        let request = |root, body: Value| {
+            let (key, secret) = if root {
+                ("binding-root", "binding-root-secret")
+            } else {
+                ("binding-user", "parent-user-secret")
+            };
+            TestRequest::new(Method::POST, "/rustfs/admin/v5/policyBindings:search")
+                .header("host", "admin.test")
+                .header("content-type", "application/json")
+                .credentials(key, secret, None)
+                .extension(slot.clone())
+                .body(serde_json::to_vec(&body).unwrap())
+                .build()
+        };
+        let all = search_policy_bindings(request(true, json!({}))).await.unwrap();
+        let rows = all["policyBindings"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["principal"], "groups/team");
+        assert_eq!(rows[0]["policies"], json!(["policies/readwrite"]));
+        assert_eq!(rows[1]["principal"], "users/binding-user");
+        assert_eq!(rows[1]["policies"], json!(["policies/readonly", "policies/writeonly"]));
+        assert!(
+            rows.iter()
+                .all(|row| row.as_object().unwrap().len() == 3 && row["etag"].as_str().unwrap().len() == 66)
+        );
+        assert!(all.get("nextPageToken").is_none());
+        let filtered = search_policy_bindings(request(true, json!({"policies":["policies/readonly"]})))
+            .await
+            .unwrap();
+        assert_eq!(filtered, json!({"policyBindings":[rows[1]]}));
+        let inherited = search_policy_bindings(request(
+            true,
+            json!({"principals":["users/binding-user"],"policies":["policies/readwrite"]}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(inherited, json!({"policyBindings":[]}));
+        for (owner, expected) in [(false, StatusCode::FORBIDDEN), (true, StatusCode::PRECONDITION_FAILED)] {
+            let error = search_policy_bindings(request(owner, json!({"provider":"ldap"})))
+                .await
+                .unwrap_err();
+            assert_eq!(error.status_code(), Some(expected));
+        }
+        let page = search_policy_bindings(request(true, json!({"pageSize":1}))).await.unwrap();
+        let token = page["nextPageToken"].as_str().unwrap();
+        assert_eq!(page["policyBindings"], json!([rows[0]]));
+        let next = search_policy_bindings(request(true, json!({"provider":"builtin","pageToken":token})))
+            .await
+            .unwrap();
+        assert_eq!(next, json!({"policyBindings":[rows[1]]}));
+        let changed = json!({"principals":["groups/team","users/binding-user"],"pageToken":token});
+        assert!(search_policy_bindings(request(true, changed)).await.is_err());
+
+        for action in ["admin:ListGroups", "admin:ListUsers", "admin:ListUserPolicies"] {
+            let document = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":[action],"Resource":["*"]}]});
+            iam.set_policy("binding-reader", Policy::parse_config(&serde_json::to_vec(&document).unwrap()).unwrap())
+                .await
+                .unwrap();
+            iam.policy_db_set("binding-user", UserType::Reg, false, "binding-reader")
+                .await
+                .unwrap();
+            let permitted = search_policy_bindings(request(false, json!({"pageSize":1}))).await.unwrap();
+            assert_eq!(permitted["policyBindings"], json!([rows[0]]));
+            let next = json!({"pageToken":permitted["nextPageToken"]});
+            assert!(search_policy_bindings(request(true, next.clone())).await.is_err());
+            assert!(search_policy_bindings(request(false, next.clone())).await.is_ok());
+            iam.policy_db_set("binding-user", UserType::Reg, false, "readonly")
+                .await
+                .unwrap();
+            let revoked = search_policy_bindings(request(false, next)).await.unwrap_err();
+            assert_eq!(revoked.code(), &S3ErrorCode::AccessDenied);
+        }
+        assert!(
+            search_policy_bindings(request(true, json!({"pageToken":token})))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

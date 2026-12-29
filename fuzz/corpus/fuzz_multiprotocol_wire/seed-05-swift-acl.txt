@@ -1,0 +1,1 @@
+.r:*,.rlistings,AUTH_alice:bob,.r:-.evil.example.com

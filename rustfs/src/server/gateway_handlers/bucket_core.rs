@@ -15,13 +15,19 @@
 //! The gateway operations of migration batch A4 (rustfs/backlog#2765): bucket create, delete,
 //! head and location, website, accelerate, logging and request payment; and ListBuckets.
 
-use super::{OpRow, Served, access::authorize_bucket_config_mutation, row};
+use super::{
+    OpRow, Served,
+    access::authorize_bucket_config_mutation,
+    listing_multipart::{EXPECTED_DEPLOYMENT_ID, listing_deployment_headers},
+    row,
+};
 use crate::app::bucket_usecase::{DefaultBucketUsecase, requested_location_constraint};
 use crate::app::{RequestEnvelope, dto_values};
 use crate::runtime_sources::AppContext;
 use crate::storage_api::server::http::access::access_owned::bucket_core::{authorize_create_bucket, authorize_delete_bucket};
 use crate::storage_api::server::http::access::authorize_bucket_request;
 use futures::future::BoxFuture;
+use rustfs_gateway::sig::SigV4Authorization;
 use rustfs_gateway::{Req, Resp, dto, validate_accelerate, validate_request_payment};
 use rustfs_gateway_types::persistence::{
     parse_accelerate, parse_bucket_logging_dto, parse_request_payment, parse_website, parse_website_dto,
@@ -52,9 +58,17 @@ pub(super) const ROWS: &[OpRow] = &[
 impl Served for dto::ListBuckets {
     const METRIC: S3Operation = S3Operation::ListBuckets;
 
-    /// The legacy hook checks nothing: the use case decides per caller which buckets it sees.
-    fn authorize<'a>(_envelope: &'a mut RequestEnvelope, _request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async { Ok(()) })
+    /// The use case still decides per caller which buckets it sees.
+    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+        Box::pin(async move {
+            if request.context().express_endpoint().is_some() {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "ListBuckets is not supported on S3 Express One Zone endpoints; use ListDirectoryBuckets"
+                ));
+            }
+            require_signed_list_buckets_deployment(envelope)
+        })
     }
 
     fn execute(
@@ -71,12 +85,34 @@ impl Served for dto::ListBuckets {
             if !max_buckets_requested {
                 input.max_buckets = None;
             }
+            // Keep the identity verdict behind the existing ListBuckets IAM decision.
+            let deployment_headers = listing_deployment_headers(envelope.headers(), || {
+                context.as_ref().and_then(|context| context.deployment_id().get())
+            });
             let output = DefaultBucketUsecase::with_context(context)
                 .execute_list_buckets(envelope, input)
                 .await?;
-            Ok(Resp::new(output))
+            Ok(Resp::new(output).with_extra_headers(deployment_headers?))
         })
     }
+}
+
+fn require_signed_list_buckets_deployment(envelope: &RequestEnvelope) -> S3Result<()> {
+    let headers = envelope.headers();
+    if !headers.contains_key(EXPECTED_DEPLOYMENT_ID) {
+        return Ok(());
+    }
+    let covered = envelope.verified_sigv4().is_some()
+        && envelope.verified_presigned().is_none()
+        && headers
+            .get(http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| SigV4Authorization::parse(value).ok())
+            .is_some_and(|auth| auth.signed_headers().split(';').any(|name| name == EXPECTED_DEPLOYMENT_ID));
+    if !covered {
+        return Err(s3_error!(AccessDenied, "expected deployment ID requires a signed SigV4 header"));
+    }
+    Ok(())
 }
 
 /// Whether the request carried `max-buckets` on the wire.
@@ -104,9 +140,11 @@ impl Served for dto::HeadBucket {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
-            let output = DefaultBucketUsecase::with_context(context)
-                .execute_head_bucket(request.into_input())
-                .await?;
+            let input = request.into_input();
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+                return super::s3_express::execute_head_bucket(context.as_deref(), &target).await;
+            }
+            let output = DefaultBucketUsecase::with_context(context).execute_head_bucket(input).await?;
             Ok(Resp::new(output))
         })
     }
@@ -118,6 +156,9 @@ impl Served for dto::CreateBucket {
     fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
         Box::pin(async move {
             let input = request.input();
+            if super::s3_express::is_directory_create_request(input) {
+                return super::s3_express::authorize_create_directory_bucket(envelope, input).await;
+            }
             let location_constraint = requested_location_constraint(input).map(str::to_owned);
             let object_lock_enabled = input.object_lock_enabled_for_bucket.is_some_and(|enabled| enabled);
             authorize_create_bucket(envelope, input.bucket.as_str(), location_constraint, object_lock_enabled).await
@@ -130,7 +171,32 @@ impl Served for dto::CreateBucket {
         request: Req<Self>,
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
+            let express_ep = request.context().express_endpoint().cloned();
             let input = request.into_input();
+            if super::s3_express::is_directory_create_request(&input) {
+                return super::s3_express::execute_create_directory_bucket(context.as_deref(), express_ep.as_ref(), input).await;
+            }
+            if express_ep.is_some() {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "CreateBucket on an S3 Express endpoint requires a Directory BucketConfiguration"
+                ));
+            }
+            if super::ExpressUsecase::is_directory_bucket(context.as_deref(), input.bucket.as_str())
+                .await
+                .map_err(super::express_err_to_s3_error)?
+            {
+                return Err(s3_error!(
+                    BucketAlreadyExists,
+                    "Bucket name is already owned by an active S3 Express directory bucket"
+                ));
+            }
+            if rustfs_s3express::naming::has_reserved_directory_suffix(input.bucket.as_str()) {
+                return Err(s3_error!(
+                    InvalidBucketName,
+                    "General-purpose bucket names cannot end with reserved S3 Express suffixes '--x-s3' or '--xa-s3'"
+                ));
+            }
             let served_in_default_region = context.as_ref().is_some_and(|context| {
                 context
                     .region()
@@ -212,8 +278,12 @@ impl Served for dto::DeleteBucket {
     ) -> BoxFuture<'static, S3Result<Resp<Self>>> {
         Box::pin(async move {
             reject_unsupported_delete_bucket_query(request.context().raw_query())?;
+            let input = request.into_input();
+            if let Some(target) = super::resolve_directory_target(context.as_deref(), input.bucket.as_str()).await? {
+                return super::s3_express::execute_delete_bucket(context.as_deref(), &target).await;
+            }
             let output = DefaultBucketUsecase::with_context(context)
-                .execute_delete_bucket(envelope, request.into_input())
+                .execute_delete_bucket(envelope, input)
                 .await?;
             Ok(Resp::new(output))
         })
@@ -499,8 +569,92 @@ impl Served for dto::DeleteBucketWebsite {
 
 #[cfg(test)]
 mod tests {
-    use super::{max_buckets_was_requested, reject_unsupported_delete_bucket_query};
+    use super::*;
+    use crate::runtime_sources::ServerContextSlot;
+    use crate::server::gateway_handlers::test_support::{Signed, signed_request, signed_request_with_headers};
+    use crate::server::gateway_handlers::{handler_error, verified_signature};
+    use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
+    use http_body_util::Empty;
+    use rustfs_gateway::{
+        Credentials, Handler, HandlerResult, RegionSet, ServiceBuilder, SigV4Authenticator, StaticCredentials, allow_when,
+    };
     use rustfs_s3_types::S3ErrorCode;
+
+    const DEPLOYMENT_ID: &str = "00000000-0000-0000-0000-000000000011";
+
+    struct ListBucketsDeploymentProbe(Arc<ServerContextSlot>);
+
+    impl Handler<dto::ListBuckets> for ListBucketsDeploymentProbe {
+        async fn call(&self, request: Req<dto::ListBuckets>) -> HandlerResult<dto::ListBuckets> {
+            let context = request.context();
+            let mut envelope =
+                RequestEnvelope::from_gateway(context, &self.0, verified_signature(context)).map_err(handler_error)?;
+            <dto::ListBuckets as Served>::authorize(&mut envelope, &request)
+                .await
+                .map_err(handler_error)?;
+            let headers =
+                listing_deployment_headers(envelope.headers(), || Some(DEPLOYMENT_ID.to_owned())).map_err(handler_error)?;
+            Ok(Resp::new(dto::ListBucketsOutput::default()).with_extra_headers(headers))
+        }
+    }
+
+    #[tokio::test]
+    async fn list_buckets_deployment_probe_requires_signed_header_and_confirms_empty_site() {
+        const ACCESS_KEY: &str = "site-deployment-probe";
+        const SECRET_KEY: &str = "site-deployment-probe-secret";
+        const QUERY: &str = "max-buckets=1";
+        const RESPONSE_HEADER: &str = "x-rustfs-source-deployment-id";
+
+        let credentials =
+            StaticCredentials::new().with(Credentials::new(ACCESS_KEY, SECRET_KEY.as_bytes()).expect("credentials"));
+        let regions = RegionSet::new(["us-east-1"]).expect("region");
+        let service = ServiceBuilder::new()
+            .rustfs_profile()
+            .authenticator(SigV4Authenticator::new(Arc::new(credentials), regions).rustfs_profile())
+            .authorizer(allow_when(|request| request.operation == "ListBuckets"))
+            .register::<dto::ListBuckets, _>(Arc::new(ListBucketsDeploymentProbe(ServerContextSlot::new())))
+            .build()
+            .expect("probe gateway");
+
+        let signed_probe = |id: &'static str| {
+            let headers =
+                HeaderMap::from_iter([(http::HeaderName::from_static(EXPECTED_DEPLOYMENT_ID), HeaderValue::from_static(id))]);
+            signed_request_with_headers(Signed::Header, Method::GET, "/", QUERY, ACCESS_KEY, SECRET_KEY, headers)
+        };
+        let explicit_anonymous = Request::builder()
+            .uri("/?max-buckets=1")
+            .header("host", "localhost")
+            .header(EXPECTED_DEPLOYMENT_ID, DEPLOYMENT_ID)
+            .body(Empty::new())
+            .expect("anonymous probe");
+        let plain = || signed_request(Signed::Header, Method::GET, "/", QUERY, ACCESS_KEY, SECRET_KEY);
+        let mut unsigned_header = plain();
+        unsigned_header
+            .headers_mut()
+            .insert(EXPECTED_DEPLOYMENT_ID, HeaderValue::from_static(DEPLOYMENT_ID));
+
+        for (request, status, confirmation) in [
+            (signed_probe(DEPLOYMENT_ID), StatusCode::OK, Some(DEPLOYMENT_ID)),
+            (
+                signed_probe("00000000-0000-0000-0000-000000000022"),
+                StatusCode::PRECONDITION_FAILED,
+                None,
+            ),
+            (explicit_anonymous, StatusCode::FORBIDDEN, None),
+            (unsigned_header, StatusCode::FORBIDDEN, None),
+            (plain(), StatusCode::OK, None),
+        ] {
+            let response = service.call(request).await;
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(RESPONSE_HEADER)
+                    .and_then(|header| header.to_str().ok()),
+                confirmation
+            );
+        }
+    }
 
     #[test]
     fn list_buckets_is_parameterized_only_when_max_buckets_is_on_the_wire() {

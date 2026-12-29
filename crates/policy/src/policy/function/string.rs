@@ -24,7 +24,7 @@ use crate::policy::utils::wildcard;
 use futures::future;
 use serde::{Deserialize, Deserializer, Serialize, de, ser::SerializeSeq};
 
-use super::{func::InnerFunc, key_name::KeyName};
+use super::{bool_null::key_is_present, func::InnerFunc, key_name::KeyName};
 use crate::policy::function::Quantifier;
 use crate::policy::variables::PolicyVariableResolver;
 
@@ -36,18 +36,16 @@ impl StringFunc {
         &self,
         quantifier: Quantifier,
         ignore_case: bool,
-        like: bool,
+        if_exists: bool,
         negate: bool,
         values: &HashMap<String, Vec<String>>,
         resolver: Option<&dyn PolicyVariableResolver>,
     ) -> bool {
-        if like {
-            return self
-                .evaluate_like_for_effect(quantifier, negate, false, values, resolver)
-                .await;
-        }
-
         for inner in self.0.iter() {
+            if if_exists && !key_is_present(&inner.key, values) {
+                continue;
+            }
+
             // For `ForAllValues:`/`ForAnyValue:` the negation belongs to the per-value
             // predicate, so it is pushed down into eval/eval_like. Without a qualifier
             // the operator applies to the value set as a whole and the aggregate is
@@ -73,6 +71,7 @@ impl StringFunc {
     pub(crate) async fn evaluate_like_for_effect(
         &self,
         quantifier: Quantifier,
+        if_exists: bool,
         negate: bool,
         deny: bool,
         values: &HashMap<String, Vec<String>>,
@@ -80,6 +79,10 @@ impl StringFunc {
     ) -> bool {
         let unresolved_matches = deny ^ negate;
         for inner in self.0.iter() {
+            if if_exists && !key_is_present(&inner.key, values) {
+                continue;
+            }
+
             let result = match quantifier {
                 Quantifier::None => {
                     let matched = inner.eval_like(quantifier, false, unresolved_matches, values, resolver).await;

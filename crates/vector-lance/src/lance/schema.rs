@@ -31,6 +31,7 @@ pub(super) const FILTER_METADATA_COLUMN: &str = "filter_metadata";
 pub(super) const PAYLOAD_METADATA_COLUMN: &str = "payload_metadata";
 
 pub(super) const TEXT_TERMS_COLUMN: &str = "text_terms";
+pub(super) const MAX_SEARCH_FIELDS: usize = 10;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -66,7 +67,7 @@ impl SearchConfiguration {
     }
 
     pub(super) fn validate(&self) -> Result<(), LanceManifestError> {
-        if self.fields.len() > 10
+        if self.fields.len() > MAX_SEARCH_FIELDS
             || self.fields.iter().any(|(key, lang)| {
                 !(1..=63).contains(&key.chars().count())
                     || lang

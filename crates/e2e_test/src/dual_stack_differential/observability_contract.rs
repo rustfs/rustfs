@@ -256,7 +256,7 @@ async fn listen(listener: TcpListener, state: Arc<Mutex<Observations>>, bucket: 
 
 async fn admin_http_counts(env: &RustFSTestEnvironment) -> Result<HttpCounts, BoxError> {
     let (code, text) = admin_request(
-        &env.url,
+        &env.admin_url(),
         Method::GET,
         "/rustfs/admin/v3/realtime?types=512&by-host=true&n=1",
         None,

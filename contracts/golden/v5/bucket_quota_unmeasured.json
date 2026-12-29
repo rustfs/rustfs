@@ -1,0 +1,8 @@
+{
+  "etag": "\"5920cb838330d1b3bf14be83e0d7dcda9a1f488ae5f2ea03af13c9e779020c8f\"",
+  "limitBytes": "1610612736",
+  "mode": "HARD",
+  "name": "buckets/analytics-lake/quota",
+  "reservationProtocol": 2,
+  "usageState": "UNKNOWN"
+}

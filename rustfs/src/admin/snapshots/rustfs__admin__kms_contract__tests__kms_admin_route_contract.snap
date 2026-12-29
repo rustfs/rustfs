@@ -70,6 +70,66 @@ expression: kms_route_contract()
     "risk": "Sensitive"
   },
   {
+    "method": "GET",
+    "path": "/rustfs/admin/v5/kms",
+    "action": "kms:ServiceControl",
+    "risk": "Sensitive"
+  },
+  {
+    "method": "GET",
+    "path": "/rustfs/admin/v5/kms/backupStatus",
+    "action": "kms:Backup",
+    "risk": "Sensitive"
+  },
+  {
+    "method": "GET",
+    "path": "/rustfs/admin/v5/kms/config",
+    "action": "kms:Configure",
+    "risk": "Sensitive"
+  },
+  {
+    "method": "GET",
+    "path": "/rustfs/admin/v5/kms/localBackupStatus",
+    "action": "kms:Backup",
+    "risk": "Sensitive"
+  },
+  {
+    "method": "GET",
+    "path": "/rustfs/admin/v5/kms/rekeyStatus",
+    "action": "kms:Rekey",
+    "risk": "Sensitive"
+  },
+  {
+    "method": "GET",
+    "path": "/rustfs/admin/v5/kms/status",
+    "action": "kms:ServiceControl",
+    "risk": "Sensitive"
+  },
+  {
+    "method": "GET",
+    "path": "/rustfs/admin/v5/kmsKeys",
+    "action": "kms:ListKeys",
+    "risk": "Sensitive"
+  },
+  {
+    "method": "GET",
+    "path": "/rustfs/admin/v5/kmsKeys/{key}",
+    "action": "kms:DescribeKey",
+    "risk": "Sensitive"
+  },
+  {
+    "method": "PATCH",
+    "path": "/rustfs/admin/v5/kms/config",
+    "action": "kms:Configure",
+    "risk": "High"
+  },
+  {
+    "method": "PATCH",
+    "path": "/rustfs/admin/v5/kmsKeys/{key}",
+    "action": "kms:UpdateKeyDescription",
+    "risk": "High"
+  },
+  {
     "method": "POST",
     "path": "/rustfs/admin/v3/kms/backup",
     "action": "kms:Backup",
@@ -212,5 +272,155 @@ expression: kms_route_contract()
     "path": "/rustfs/admin/v3/kms/stop",
     "action": "kms:ServiceControl",
     "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kms:clearCache",
+    "action": "kms:ClearCache",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kms:configure",
+    "action": "kms:Configure",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kms:reconfigure",
+    "action": "kms:Configure",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kms:rekey",
+    "action": "kms:Rekey",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kms:reload",
+    "action": "kms:ServiceControl",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kms:start",
+    "action": "kms:ServiceControl",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kms:stop",
+    "action": "kms:ServiceControl",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsBackups",
+    "action": "kms:Backup",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsKeys",
+    "action": "kms:Configure",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsKeys/{key}:addTags",
+    "action": "kms:TagResource",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsKeys/{key}:cancelDeletion",
+    "action": "kms:DeleteKey",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsKeys/{key}:destroy",
+    "action": "kms:DeleteKey",
+    "risk": "Critical"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsKeys/{key}:disable",
+    "action": "kms:DisableKey",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsKeys/{key}:enable",
+    "action": "kms:EnableKey",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsKeys/{key}:generateDataKey",
+    "action": "kms:GenerateDataKey",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsKeys/{key}:removeTags",
+    "action": "kms:UntagResource",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsKeys/{key}:rotate",
+    "action": "kms:RotateKey",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsKeys/{key}:scheduleDeletion",
+    "action": "kms:DeleteKey",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsLocalBackups",
+    "action": "kms:Backup",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsLocalRestores",
+    "action": "kms:Restore",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsLocalRestores:abort",
+    "action": "kms:Restore",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsLocalRestores:validate",
+    "action": "kms:Restore",
+    "risk": "Sensitive"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsRestores",
+    "action": "kms:Restore",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsRestores/{restore}:abort",
+    "action": "kms:Restore",
+    "risk": "High"
+  },
+  {
+    "method": "POST",
+    "path": "/rustfs/admin/v5/kmsRestores:validate",
+    "action": "kms:Restore",
+    "risk": "Sensitive"
   }
 ]

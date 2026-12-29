@@ -56,14 +56,14 @@ const OPAQUE_CURSOR_PREFIX: &str = "rustfs-table-list:v1:";
 async fn set_user_policy(env: &RustFSTestEnvironment, user: &str, policy: Value) -> TestResult {
     admin_add_canned_policy_via(
         AdminTransport::Signed,
-        &env.url,
+        &env.admin_url(),
         &env.access_key,
         &env.secret_key,
         user,
         &policy.to_string(),
     )
     .await?;
-    admin_attach_user_policy_via(AdminTransport::Signed, &env.url, &env.access_key, &env.secret_key, user, user).await
+    admin_attach_user_policy_via(AdminTransport::Signed, &env.admin_url(), &env.access_key, &env.secret_key, user, user).await
 }
 
 async fn catalog_request(

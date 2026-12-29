@@ -7,7 +7,8 @@
 
 | Surface | Path examples | Before `FullReady` | After `FullReady` | Dependency notes |
 |---|---|---|---|---|
-| Health probe | `/health`, `/health/live`, `/health/ready`, `/minio/health/*` | Bypasses the HTTP readiness gate and returns probe-specific liveness or readiness state. | Same path-specific probe behavior. | Probe handlers compute health independently of the outer request gate. |
+| Data listener probe | `/health`, `/health/live`, `/health/ready`, `/minio/health/*` | Bypasses the HTTP readiness gate and returns probe-specific liveness or readiness state. | Same path-specific probe behavior. | Probe handlers compute health independently of the outer request gate. |
+| Management listener probe | `/health`, `/health/ready` | Liveness checks the listener. Readiness checks its installed application context, IAM and signing credentials. | Both return 503 during listener drain. | Independent of storage quorum and static assets. |
 | Admin and console | `/admin/*`, `/console/*`, `/rustfs/admin/*`, `/minio/admin/*` | Bypasses the outer readiness gate; route auth, handler setup, and handler-specific dependencies still apply. | Same handler behavior without outer gate rejection. | Do not use admin bypasses as proof that storage, IAM, or lock quorum is ready. |
 | Internode RPC and gRPC | `/rustfs/rpc/*`, `/minio/rpc/*`, tonic routes | Bypasses the HTTP readiness gate so control-plane peers can communicate during startup. | Same RPC routing behavior. | RPC signature, auth, transport, and handler failures remain authoritative. |
 | Table catalog | `/iceberg/*`, `/v1/*`, table-catalog routes | Bypasses the outer readiness gate when the route is registered. | Same registered route behavior. | Catalog handlers keep their own dependency checks. |
@@ -42,7 +43,34 @@ an unknown or unsupported peer-health snapshot degrades readiness with
 
 In a distributed deployment, startup publishes `FullReady` only after that local condition holds and the peer re-admission gate has finished. The gate answers how the peers see this node, so a rolling update does not stop the next node while survivors still count this one as unavailable (rustfs/rustfs#8669). It asks over the authenticated internode channel rather than scraping peers' `/health/ready`, so it works before the peers' own HTTP admission opens. The peer answers from the same cached inputs as its `/health/ready` (lock-client reachability and the in-memory drive state), without disk I/O. While the gate waits, `/health/ready` returns 503 with `startup_finalization_pending` and the gated S3 surfaces report `startup_finalization`.
 
+## Management listener migration
+
+Enabling Admin v5 requires an explicit `RUSTFS_ADMIN_LEGACY_ON_S3` setting and a restart. With the setting absent, existing listener selection stays in effect and v5 is disabled. Embedded S3 startup continues to bind only its requested socket.
+
+| Setting | Data listener (`RUSTFS_ADDRESS`) | Management listener (`RUSTFS_CONSOLE_ADDRESS`) |
+|---|---|---|
+| `false` | Data protocols and their existing probes | Admin, management probes and the optional Console |
+| `true` | Also accepts legacy Admin clients during migration | Same as `false` |
+
+Both modes reserve the two addresses before serving. An unspecified management address defaults to `127.0.0.1:9001` in these modes. An explicit address is preserved. Check firewall rules, published container ports and proxy routes before enabling the listener. Use a restricted management network and TLS. `RUSTFS_CONSOLE_ENABLE=false` disables the static site while keeping the management API and its probes available.
+
+Use fixed, nonzero ports on both listeners. Configure `RUSTFS_CONSOLE_API_PREFIX` on the management side only. A proxy that forwards this prefix must preserve the signed host and port. Sign the path after removing the prefix once. The embedded Console uses the management origin for Admin V5. Point its [browser S3 and STS endpoints](../../crates/config/README.md#browser-endpoints-for-the-embedded-console) at the data service and allow the Console origin there, unless a proxy already routes those requests on the same origin. For an external Console, list its exact origins in `RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS`, for example `https://console.example.org,https://ops.example.org:9443`. The management API ignores wildcards and S3 CORS settings.
+
+Configure each client with the actual management origin. Sign each request for that origin using SigV4 headers, the deployment region and service `s3`. Negotiate each read and write separately using the operation IDs in the [Admin v5 contract](../../rustfs/src/admin/openapi.v5.json). Discovery advertises no methods when the server cannot verify support across the deployment. The server authorizes each request independently, including writes to resources that the caller can read.
+
+Upgrade the server and its management clients during one outage. Stop workers that issue writes, record pending request and job IDs, and check that every node and site advertises the methods the workers need before resuming them. Use the management endpoint for commands and the S3 endpoint for objects. A matching Console build must read the browser endpoint settings. Restore the matching clients and server together if the upgrade needs to be rolled back.
+
+A management readiness probe cannot confirm an IAM write. If a conditional edit loses its response, retry with the original request ID, caller, payload and precondition. Once RustFS has recorded the new revision, that retry can finish publishing it to the other nodes without repeating the edit. A failure before the revision was confirmed can leave the outcome unknown, even after a password changed on disk. In that case a retry can keep returning 503. Check the identity and reconcile its state before issuing a new change. Do not resubmit the write through an older route.
+
+To roll back individual operations, set `RUSTFS_ADMIN_V5_DISABLED_METHODS=GetBucketQuota,GetBucketQuotaStats` or use `--admin-v5-disabled-methods=GetBucketQuota,GetBucketQuotaStats` and restart the management listener. Discovery omits those operations and their views. Clients using stale discovery results receive HTTP 405 with an Allow header if another method remains on the same path, or HTTP 404 if the path has no remaining method. Unknown names and disabling `GetApiCapabilities` cause startup to fail. Keep legacy clients on the management origin during rollback. Switching protocols does not require reopening the data listener to Admin.
+
 ## Probe Semantics
+
+On the management listener, `GET /health` reports only listener status and `GET /health/ready` reports only the readiness boolean. A missing application context or unavailable authentication returns 503 on the readiness path. Both probes support bodyless `HEAD` and use `Cache-Control: no-store`. The existing `/health`, `/health/live` and `/health/ready` aliases under the configured Console prefix keep their original data health responses.
+
+When `RUSTFS_HEALTH_ENDPOINT_ENABLE=false`, replace anonymous probes on both listeners, including the Console and `/minio/health/` aliases. Keep the setting disabled and let the process supervisor check liveness. Monitor each listener separately with a dedicated, least-privileged identity. On the data listener, sign a `GET` for a known private object and compare its contents. On the management listener, sign `GET /rustfs/admin/v5/apiCapabilities` and verify the JSON resource name `apiCapabilities`. Require HTTP 200, verify TLS when configured, bypass caches, and reject redirects and HTML. A successful read establishes neither write quorum nor the availability of the other listener.
+
+The data listener retains the following probe semantics.
 
 - Liveness reports process availability and must not depend on storage, IAM,
   lock quorum, or peer health.
