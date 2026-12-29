@@ -727,3 +727,276 @@ fn integrity_v5_object_prefix_deny_blocks_manifest_prefix_resume_and_detail() {
         assert_eq!(page["bucket_incarnation"], expected_incarnation.to_string());
     });
 }
+
+#[test]
+fn integrity_v5_bounded_session_inventory_requires_per_object_allow() {
+    use crate::admin::operation::test_support::TestRequest;
+    use crate::admin::runtime_sources::{ServerContextSlot, publish_test_app_context};
+    use crate::app::gating_test_env::run_isolated_root_test;
+    use rustfs_iam::store::{
+        Store as _, UserType,
+        object::{IAM_CONFIG_PREFIX, ObjectStore},
+    };
+    use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+    use rustfs_policy::policy::Policy;
+    use rustfs_s3_types::S3ErrorCode;
+
+    run_isolated_root_test("integrity-v5-bounded-inventory", || async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env = rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(dir.path())
+            .init_bucket_metadata(true)
+            .build()
+            .await;
+        env.make_bucket("photos", false).await;
+        env.put_object_bytes("photos", "public/ok.bin", b"public-ok".to_vec()).await;
+        env.put_object_bytes("photos", "public/other.bin", b"public-other".to_vec())
+            .await;
+        env.put_object_bytes("photos", "private/secret.bin", b"secret".to_vec()).await;
+
+        ObjectStore::new(Arc::clone(&env.ecstore))
+            .save_iam_config(json!({"version": 1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+            .await
+            .expect("seed IAM format");
+        let iam = rustfs_iam::build_iam_sys(Arc::clone(&env.ecstore)).await.expect("build IAM");
+        let root = rustfs_credentials::Credentials {
+            access_key: "integrity-inv-root".to_owned(),
+            secret_key: "integrityInvRootSecret123".to_owned(),
+            ..Default::default()
+        };
+
+        let parent = "integrity-inspector";
+        let parent_secret = "integrityInspectorSecret123";
+        let parent_policy = Policy::parse_config(
+            br#"{
+                "Version":"2012-10-17",
+                "Statement":[
+                    {"Effect":"Allow","Action":["admin:InspectData"],"Resource":["*"]}
+                ]
+            }"#,
+        )
+        .expect("parent policy parses");
+        iam.set_policy(parent, parent_policy).await.expect("store parent policy");
+        iam.create_user(
+            parent,
+            &AddOrUpdateUserReq {
+                secret_key: parent_secret.to_owned(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create parent user");
+        iam.policy_db_set(parent, UserType::Reg, false, parent)
+            .await
+            .expect("attach parent policy");
+
+        let bucket_only_user = "integrity-bucket-only";
+        let bucket_only_secret = "integrityBucketOnlySecret123";
+        let bucket_only_policy = Policy::parse_config(
+            br#"{
+                "Version":"2012-10-17",
+                "Statement":[
+                    {"Effect":"Allow","Action":["admin:InspectData"],"Resource":["arn:aws:s3:::photos"]}
+                ]
+            }"#,
+        )
+        .expect("bucket-only policy parses");
+        iam.set_policy(bucket_only_user, bucket_only_policy)
+            .await
+            .expect("store bucket-only policy");
+        iam.create_user(
+            bucket_only_user,
+            &AddOrUpdateUserReq {
+                secret_key: bucket_only_secret.to_owned(),
+                policy: None,
+                status: AccountStatus::Enabled,
+            },
+        )
+        .await
+        .expect("create bucket-only user");
+        iam.policy_db_set(bucket_only_user, UserType::Reg, false, bucket_only_user)
+            .await
+            .expect("attach bucket-only policy");
+
+        let app = Arc::new(AppContext::with_default_interfaces(
+            Arc::clone(&env.ecstore),
+            Arc::clone(&iam),
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
+        ));
+        assert!(app.publish_action_credentials(root));
+        publish_test_app_context(Arc::clone(&app));
+        let slot = ServerContextSlot::new();
+        assert!(slot.install(app));
+
+        // Bounded service account 1: bucket root + single named object.
+        let single_object_session = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"admin:InspectData",
+                 "Resource":["arn:aws:s3:::photos","arn:aws:s3:::photos/public/ok.bin"]}
+            ]}"#,
+        )
+        .expect("single-object session policy parses");
+        let (bounded_single, _) = iam
+            .new_service_account(
+                parent,
+                None,
+                rustfs_iam::sys::NewServiceAccountOpts {
+                    session_policy: Some(single_object_session),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create single-object bounded service account");
+
+        // Bounded service account 2: literal prefix + single named object (prefix passes initial gate,
+        // so only per-object authorization blocks sibling keys like public/other.bin).
+        let prefix_and_one_session = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"admin:InspectData",
+                 "Resource":["arn:aws:s3:::photos/public/","arn:aws:s3:::photos/public/ok.bin"]}
+            ]}"#,
+        )
+        .expect("prefix+object session policy parses");
+        let (bounded_prefix_literal, _) = iam
+            .new_service_account(
+                parent,
+                None,
+                rustfs_iam::sys::NewServiceAccountOpts {
+                    session_policy: Some(prefix_and_one_session),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create literal-prefix bounded service account");
+
+        // Bounded service account 3: wildcard prefix allow.
+        let prefix_wildcard_session = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"admin:InspectData",
+                 "Resource":["arn:aws:s3:::photos/public/*"]}
+            ]}"#,
+        )
+        .expect("wildcard-prefix session policy parses");
+        let (bounded_public_wildcard, _) = iam
+            .new_service_account(
+                parent,
+                None,
+                rustfs_iam::sys::NewServiceAccountOpts {
+                    session_policy: Some(prefix_wildcard_session),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create wildcard-prefix bounded service account");
+
+        let mut bucket_router = matchit::Router::new();
+        bucket_router.insert("/{bucket}", ()).unwrap();
+
+        let call_inventory = |uri: &str, ak: &str, sk: &str| {
+            let req = TestRequest::new(Method::GET, uri)
+                .credentials(ak, sk, None)
+                .extension(slot.clone())
+                .build();
+            GetBucketIntegrityInventoryV5Handler.call(req, bucket_router.at("/photos").unwrap().params)
+        };
+
+        // 1. Bounded SA with ["photos", "photos/public/ok.bin"] is denied on empty prefix (detail & summary)
+        // and on broader prefix=public/, but allowed when scoped strictly to prefix=public/ok.bin.
+        for denied_uri in [
+            "/rustfs/admin/v5/buckets/photos/integrityInventory?view=DETAIL",
+            "/rustfs/admin/v5/buckets/photos/integrityInventory",
+            "/rustfs/admin/v5/buckets/photos/integrityInventory?view=DETAIL&prefix=public%2F",
+        ] {
+            let err = call_inventory(denied_uri, &bounded_single.access_key, &bounded_single.secret_key)
+                .await
+                .expect_err("bounded session must not enumerate objects outside session policy");
+            assert_eq!(err.code(), &S3ErrorCode::AccessDenied, "uri={denied_uri}");
+        }
+
+        let ok_resp = call_inventory(
+            "/rustfs/admin/v5/buckets/photos/integrityInventory?view=DETAIL&prefix=public%2Fok.bin",
+            &bounded_single.access_key,
+            &bounded_single.secret_key,
+        )
+        .await
+        .expect("bounded session must succeed when scoped strictly to permitted key");
+        let (status, _, mut body) = ok_resp.into_parts();
+        assert_eq!(status, StatusCode::OK);
+        let detail: Value = serde_json::from_slice(&body.store_all_limited(16 * 1024).await.unwrap()).expect("detail JSON");
+        let keys: Vec<&str> = detail["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .map(|item| item["key"].as_str().expect("item key"))
+            .collect();
+        assert_eq!(keys, vec!["public/ok.bin"]);
+
+        let summary_resp = call_inventory(
+            "/rustfs/admin/v5/buckets/photos/integrityInventory?prefix=public%2Fok.bin",
+            &bounded_single.access_key,
+            &bounded_single.secret_key,
+        )
+        .await
+        .expect("bounded session summary must succeed for permitted key");
+        assert_eq!(summary_resp.into_parts().0, StatusCode::OK);
+
+        // 2. Bounded SA with ["photos/public/", "photos/public/ok.bin"] passes initial prefix admission
+        // for prefix=public/, so per-object authorization must fail closed on public/other.bin.
+        let err = call_inventory(
+            "/rustfs/admin/v5/buckets/photos/integrityInventory?view=DETAIL&prefix=public%2F",
+            &bounded_prefix_literal.access_key,
+            &bounded_prefix_literal.secret_key,
+        )
+        .await
+        .expect_err("bounded session with literal prefix must not read sibling public/other.bin");
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+        let ok_resp = call_inventory(
+            "/rustfs/admin/v5/buckets/photos/integrityInventory?view=DETAIL&prefix=public%2Fok.bin",
+            &bounded_prefix_literal.access_key,
+            &bounded_prefix_literal.secret_key,
+        )
+        .await
+        .expect("bounded literal-prefix session must succeed on permitted key");
+        assert_eq!(ok_resp.into_parts().0, StatusCode::OK);
+
+        // 3. Bounded SA with wildcard prefix ["photos/public/*"] succeeds for prefix=public/ and fails on empty prefix.
+        let err = call_inventory(
+            "/rustfs/admin/v5/buckets/photos/integrityInventory?view=DETAIL",
+            &bounded_public_wildcard.access_key,
+            &bounded_public_wildcard.secret_key,
+        )
+        .await
+        .expect_err("wildcard prefix session must not enumerate whole bucket");
+        assert_eq!(err.code(), &S3ErrorCode::AccessDenied);
+
+        let ok_resp = call_inventory(
+            "/rustfs/admin/v5/buckets/photos/integrityInventory?view=DETAIL&prefix=public%2F",
+            &bounded_public_wildcard.access_key,
+            &bounded_public_wildcard.secret_key,
+        )
+        .await
+        .expect("wildcard prefix session must succeed on matching prefix");
+        let (status, _, mut body) = ok_resp.into_parts();
+        assert_eq!(status, StatusCode::OK);
+        let detail: Value = serde_json::from_slice(&body.store_all_limited(16 * 1024).await.unwrap()).expect("detail JSON");
+        let keys: Vec<&str> = detail["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .map(|item| item["key"].as_str().expect("item key"))
+            .collect();
+        assert_eq!(keys, vec!["public/ok.bin", "public/other.bin"]);
+
+        // 4. Non-bounded regular user with bucket-only IAM policy still works as before.
+        let legacy_resp = call_inventory(
+            "/rustfs/admin/v5/buckets/photos/integrityInventory?view=DETAIL",
+            bucket_only_user,
+            bucket_only_secret,
+        )
+        .await
+        .expect("non-bounded bucket-only IAM policy must remain allowed");
+        assert_eq!(legacy_resp.into_parts().0, StatusCode::OK);
+    });
+}
