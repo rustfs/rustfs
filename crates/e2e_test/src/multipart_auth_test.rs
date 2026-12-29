@@ -830,9 +830,9 @@ async fn test_anonymous_post_object_rejects_partial_sigv4_before_policy_checks()
                 ],
                 &[(field, submitted)],
                 body,
-                reqwest::StatusCode::FORBIDDEN,
-                "<Code>AccessDenied</Code>",
-                "missing post signature",
+                reqwest::StatusCode::BAD_REQUEST,
+                "<Code>InvalidArgument</Code>",
+                "x-amz-signature",
                 case,
             )
             .await?;

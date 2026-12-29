@@ -54,7 +54,7 @@ pub(crate) const VECTOR_MANIFEST_LIMITS: ManifestIoLimits = ManifestIoLimits {
     max_manifest_bytes: std::num::NonZeroU64::new(64 * 1024 * 1024).expect("positive manifest read limit"),
     max_concurrent_reads: NonZeroUsize::new(4).expect("positive manifest concurrency"),
 };
-pub(crate) const VECTOR_WRITE_ATTEMPTS: NonZeroUsize = NonZeroUsize::new(3).expect("positive Vector write attempt limit");
+pub(crate) const VECTOR_WRITE_ATTEMPTS: NonZeroUsize = NonZeroUsize::new(10).expect("positive Vector write attempt limit");
 
 type Backend = EcStoreTableCatalogObjectBackend<crate::app::storage_api::bucket_usecase::ECStore>;
 type Catalog = ObjectTableCatalogStore<Backend>;
@@ -67,6 +67,7 @@ pub(crate) struct DefaultVectorUsecase {
     max_write_attempts: NonZeroUsize,
     numeric_proof_cache: Arc<crate::vector::lance::LanceNumericProofCache>,
     diagnostics: Arc<crate::table_catalog::VectorDiagnostics>,
+    local_mutation_locks: Arc<crate::vector::service::LocalIndexMutationLocks>,
 }
 
 pub(crate) struct AuthorizedVectorRequest {
@@ -100,7 +101,13 @@ impl DefaultVectorUsecase {
             max_write_attempts,
             numeric_proof_cache: app.vector_numeric_proof_cache(),
             diagnostics: app.vector_diagnostics(),
+            local_mutation_locks: Arc::new(crate::vector::service::LocalIndexMutationLocks::default()),
         })
+    }
+
+    pub(crate) fn with_local_mutation_locks(mut self, locks: Arc<crate::vector::service::LocalIndexMutationLocks>) -> Self {
+        self.local_mutation_locks = locks;
+        self
     }
 
     #[cfg(test)]
@@ -548,7 +555,8 @@ impl DefaultVectorUsecase {
         let catalog = authorization.catalog.as_ref().ok_or_else(unavailable)?.clone();
         Ok(VectorService::new(catalog, self.limits, self.max_write_attempts)
             .with_numeric_proof_cache(self.numeric_proof_cache.clone())
-            .with_diagnostics(self.diagnostics.clone()))
+            .with_diagnostics(self.diagnostics.clone())
+            .with_local_mutation_locks(self.local_mutation_locks.clone()))
     }
 
     fn execute_owned_with_permit<'a>(
@@ -852,7 +860,31 @@ fn operation_declares_kms_exceptions(operation: Operation) -> bool {
         Operation::PutVectors | Operation::GetVectors | Operation::DeleteVectors | Operation::QueryVectors
     )
 }
+fn operation_declares_conflict_exception(operation: Operation) -> bool {
+    matches!(
+        operation,
+        Operation::CreateIndex
+            | Operation::CreateVectorBucket
+            | Operation::DeleteVectorBucket
+            | Operation::TagResource
+            | Operation::UntagResource
+            | Operation::UpdateMetadataConfiguration
+    )
+}
+fn conflict_error(operation: Operation) -> ProtocolError {
+    let code = if operation_declares_conflict_exception(operation) {
+        ErrorCode::Conflict
+    } else {
+        ErrorCode::TooManyRequests
+    };
+    ProtocolError::new(code, "Vector Index changed")
+}
 fn protocol_error_for_operation(operation: Operation, error: ProtocolError) -> ProtocolError {
+    let error = if error.code() == ErrorCode::Conflict && !operation_declares_conflict_exception(operation) {
+        ProtocolError::new(ErrorCode::TooManyRequests, error.message())
+    } else {
+        error
+    };
     if operation_declares_kms_exceptions(operation) {
         return error;
     }
@@ -943,9 +975,11 @@ fn service_error(operation: Operation, error: VectorServiceError) -> ProtocolErr
             ProtocolError::validation(path, error.to_string())
         }
         VectorServiceError::OperationUnavailable(_) => unavailable(),
-        VectorServiceError::Manifest(crate::vector::lance::LanceManifestError::ExpectedHeadConflict) => {
-            ProtocolError::new(ErrorCode::Conflict, "Vector Index changed")
-        }
+        VectorServiceError::Manifest(
+            crate::vector::lance::LanceManifestError::ExpectedHeadConflict
+            | crate::vector::lance::LanceManifestError::Catalog(crate::table_catalog::TableCatalogStoreError::Conflict(_)),
+        ) => conflict_error(operation),
+        VectorServiceError::Dataset(error) if error.is_definite_conflict() => conflict_error(operation),
         _ => ProtocolError::new(ErrorCode::InternalServer, "Vector operation failed"),
     }
 }

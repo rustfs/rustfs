@@ -54,15 +54,14 @@ fi
   exit 1
 }
 
-# Hold all six sockets until the ports are selected so two listeners cannot get the same port.
-read -r KEYCLOAK_PORT KEYCLOAK_MGMT_PORT RUSTFS_PORT RUSTFS_ADMIN_PORT RUSTFS_PEER_PORT RUSTFS_PEER_ADMIN_PORT < <(
-  python3 - <<'PY'
+# Keep all six sockets bound until their ports have been selected.
+read -r KEYCLOAK_PORT KEYCLOAK_MGMT_PORT RUSTFS_PORT RUSTFS_PEER_PORT ADMIN_PORT PEER_ADMIN_PORT < <(python3 - <<'PY'
 import socket
 
-sockets = [socket.socket() for _ in range(6)]
-for sock in sockets:
-    sock.bind(("127.0.0.1", 0))
-print(*(sock.getsockname()[1] for sock in sockets))
+listeners = [socket.socket() for _ in range(6)]
+for listener in listeners:
+    listener.bind(("127.0.0.1", 0))
+print(*(listener.getsockname()[1] for listener in listeners))
 PY
 )
 KEYCLOAK_ORIGIN="http://127.0.0.1:${KEYCLOAK_PORT}"
@@ -70,12 +69,12 @@ ISSUER="${KEYCLOAK_ORIGIN}/realms/rustfs-ci"
 DISCOVERY_URL="${ISSUER}/.well-known/openid-configuration"
 RUSTFS_ORIGIN="http://127.0.0.1:${RUSTFS_PORT}"
 RUSTFS_PEER_ORIGIN="http://127.0.0.1:${RUSTFS_PEER_PORT}"
-RUSTFS_ADMIN_ORIGIN="http://127.0.0.1:${RUSTFS_ADMIN_PORT}"
-RUSTFS_PEER_ADMIN_ORIGIN="http://127.0.0.1:${RUSTFS_PEER_ADMIN_PORT}"
-OUTBOUND_ALLOW_ORIGINS="${KEYCLOAK_ORIGIN},${RUSTFS_ORIGIN},${RUSTFS_PEER_ORIGIN},${RUSTFS_ADMIN_ORIGIN},${RUSTFS_PEER_ADMIN_ORIGIN}"
+ADMIN_ORIGIN="http://127.0.0.1:${ADMIN_PORT}"
+PEER_ADMIN_ORIGIN="http://127.0.0.1:${PEER_ADMIN_PORT}"
+OUTBOUND_ALLOW_ORIGINS="${KEYCLOAK_ORIGIN},${RUSTFS_ORIGIN},${RUSTFS_PEER_ORIGIN},${ADMIN_ORIGIN},${PEER_ADMIN_ORIGIN}"
 
 if [[ "$(uname -s)" == "Linux" ]]; then
-  RUSTFS_BACKCHANNEL_ORIGIN="${RUSTFS_ADMIN_ORIGIN}"
+  RUSTFS_BACKCHANNEL_ORIGIN="${ADMIN_ORIGIN}"
   "${DOCKER[@]}" run --detach --rm \
     --name "${KEYCLOAK_CONTAINER}" \
     --memory 1g \
@@ -91,7 +90,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     --volume "${REALM_FIXTURE}:/opt/keycloak/data/import/rustfs-ci-realm.json:ro" \
     "${KEYCLOAK_IMAGE}" start-dev --import-realm >/dev/null
 else
-  RUSTFS_BACKCHANNEL_ORIGIN="http://host.docker.internal:${RUSTFS_ADMIN_PORT}"
+  RUSTFS_BACKCHANNEL_ORIGIN="http://host.docker.internal:${ADMIN_PORT}"
   "${DOCKER[@]}" run --detach --rm \
     --name "${KEYCLOAK_CONTAINER}" \
     --memory 1g \
@@ -138,8 +137,8 @@ start_rustfs_site() {
     NO_PROXY=127.0.0.1,localhost \
     RUSTFS_ACCESS_KEY=rustfsadmin \
     RUSTFS_SECRET_KEY=rustfsadmin \
-    RUSTFS_ADMIN_LEGACY_ON_S3=false \
     RUSTFS_CONSOLE_ADDRESS="127.0.0.1:${admin_port}" \
+    RUSTFS_ADMIN_LEGACY_ON_S3=false \
     RUSTFS_REPLICATION_ALLOW_LOOPBACK_TARGET=true \
     RUSTFS_OUTBOUND_ALLOW_ORIGINS="${OUTBOUND_ALLOW_ORIGINS}" \
     RUSTFS_IDENTITY_OPENID_ENABLE=on \
@@ -173,25 +172,25 @@ wait_rustfs_ready() {
 
 # Start both processes as children of this shell so stop_pid can wait for shutdown.
 start_origin() {
-  start_rustfs_site "${RUSTFS_PORT}" "${RUSTFS_ADMIN_PORT}" "${WORK_DIR}/rustfs-data" "${WORK_DIR}/rustfs.log"
+  start_rustfs_site "${RUSTFS_PORT}" "${ADMIN_PORT}" "${WORK_DIR}/rustfs-data" "${WORK_DIR}/rustfs.log"
   RUSTFS_PID=$!
   wait_rustfs_ready "${RUSTFS_ORIGIN}" "${RUSTFS_PID}" "${WORK_DIR}/rustfs.log"
-  wait_rustfs_ready "${RUSTFS_ADMIN_ORIGIN}" "${RUSTFS_PID}" "${WORK_DIR}/rustfs.log"
+  wait_rustfs_ready "${ADMIN_ORIGIN}" "${RUSTFS_PID}" "${WORK_DIR}/rustfs.log"
 }
 
 start_peer() {
-  start_rustfs_site "${RUSTFS_PEER_PORT}" "${RUSTFS_PEER_ADMIN_PORT}" "${WORK_DIR}/rustfs-peer-data" "${WORK_DIR}/rustfs-peer.log"
+  start_rustfs_site "${RUSTFS_PEER_PORT}" "${PEER_ADMIN_PORT}" "${WORK_DIR}/rustfs-peer-data" "${WORK_DIR}/rustfs-peer.log"
   RUSTFS_PEER_PID=$!
   wait_rustfs_ready "${RUSTFS_PEER_ORIGIN}" "${RUSTFS_PEER_PID}" "${WORK_DIR}/rustfs-peer.log"
-  wait_rustfs_ready "${RUSTFS_PEER_ADMIN_ORIGIN}" "${RUSTFS_PEER_PID}" "${WORK_DIR}/rustfs-peer.log"
+  wait_rustfs_ready "${PEER_ADMIN_ORIGIN}" "${RUSTFS_PEER_PID}" "${WORK_DIR}/rustfs-peer.log"
 }
 
 start_origin
 start_peer
 
-# Configure callbacks on the management listener and register both data/admin pairs.
-python3 -B - "${ROOT_DIR}/scripts/test" "${KEYCLOAK_ORIGIN}" "${RUSTFS_BACKCHANNEL_ORIGIN}" \
-  "${RUSTFS_PORT}" "${RUSTFS_ADMIN_PORT}" "${RUSTFS_PEER_PORT}" "${RUSTFS_PEER_ADMIN_PORT}" <<'PY'
+# Configure Console callbacks on the management listener and register both sites before pairing.
+PYTHONPATH="${ROOT_DIR}/scripts/test" python3 - "${KEYCLOAK_ORIGIN}" "${RUSTFS_BACKCHANNEL_ORIGIN}" \
+  "${RUSTFS_PORT}" "${ADMIN_PORT}" "${RUSTFS_PEER_PORT}" "${PEER_ADMIN_PORT}" <<'PY'
 import json
 import sys
 import time
@@ -199,13 +198,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-sys.path.insert(0, sys.argv[1])
 from site_replication_smoke import Site, add_pair, pair_state
 
-keycloak_origin, backchannel_origin = sys.argv[2:4]
-port1, admin1, port2, admin2 = map(int, sys.argv[4:])
-site1 = Site("site1", port1, admin1, "rustfsadmin", "rustfsadmin")
-site2 = Site("site2", port2, admin2, "rustfsadmin", "rustfsadmin")
+keycloak_origin, backchannel_origin = sys.argv[1:3]
+site1 = Site("site1", int(sys.argv[3]), int(sys.argv[4]), "rustfsadmin", "rustfsadmin")
+site2 = Site("site2", int(sys.argv[5]), int(sys.argv[6]), "rustfsadmin", "rustfsadmin")
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -419,7 +416,7 @@ grep -q '"Buckets"' "${WORK_DIR}/list-buckets.json"
 assert_session_active "${RUSTFS_PEER_ORIGIN}" "${STS_ACCESS_KEY}" "${STS_SECRET_KEY}" "${STS_SESSION_TOKEN}" "web-identity-peer-initial"
 
 console_auth_code_login() {
-  python3 - "${RUSTFS_ADMIN_ORIGIN}" "${KEYCLOAK_ORIGIN}" <<'PY'
+  python3 - "${ADMIN_ORIGIN}" "${KEYCLOAK_ORIGIN}" <<'PY'
 import datetime
 import html
 import html.parser
