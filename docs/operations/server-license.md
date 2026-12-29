@@ -4,9 +4,13 @@ A paid subscription covers one RustFS deployment, including every node and pool 
 
 ## Before checkout
 
-Use a version of RustFS and the RustFS CLI (`rc`) that supports server licenses. Use an authenticated HTTPS alias for one node or the cluster endpoint. Configure its Admin API v5 address with `rc alias migrate prod --admin-endpoint https://admin.example.com`. For an environment alias set `RC_ADMIN_ENDPOINT_prod` alongside `RC_HOST_prod`. Use the S3 address for management only if it also serves v5. Replace `prod` in the examples with that alias. The account needs `admin:ServerInfo` to inspect the deployment and `admin:ConfigUpdate` to install a license.
+Use a version of RustFS and the RustFS CLI (`rc`) that supports server licenses. On standalone and distributed servers, Admin API v5 needs an explicit [management listener setting](../architecture/readiness-matrix.md#management-listener-migration). If `RUSTFS_ADMIN_LEGACY_ON_S3` is unset, v5 is disabled. Set it to `true` to keep legacy admin clients working on S3 during migration or `false` for separate management only. Check the management address, TLS and firewall rules before restarting the nodes. The license import itself does not require a restart.
+
+Use an authenticated alias and the HTTPS **management** address of any node or the cluster proxy. For an existing alias, replace `prod` and the example URL below. For an environment alias set `RC_ADMIN_ENDPOINT_prod` alongside `RC_HOST_prod`. Confirm that `GetServerLicense` and `ImportServerLicense` are both advertised before buying. The account needs `admin:ServerInfo` to inspect the deployment and `admin:ConfigUpdate` to install a license.
 
 ```bash
+rc alias migrate prod --admin-endpoint https://admin.example.com
+rc admin capabilities prod
 rc admin license show prod
 ```
 
