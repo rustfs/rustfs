@@ -107,6 +107,7 @@ jobs:
       has_targets: ${{ steps.select.outputs.has_targets }}
       run_mutants: ${{ steps.select.outputs.run_mutants }}
       build_matrix: ${{ steps.group-builds.outputs.matrix }}
+      artifact_map: ${{ steps.group-builds.outputs.artifacts }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -194,13 +195,7 @@ jobs:
         env:
           SELECTED_TARGETS: ${{ steps.select.outputs.targets_json }}
         run: |
-          matrix=$(jq -cn --argjson selected "$SELECTED_TARGETS" '
-            {include: [
-              {profile: "core", targets_csv: ($selected | map(select(. != "fuzz_s3_select_sql")) | join(","))},
-              {profile: "s3-select", targets_csv: ($selected | map(select(. == "fuzz_s3_select_sql")) | join(","))}
-            ] | map(select(.targets_csv != ""))}
-          ')
-          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+          jq -r -f scripts/fuzz/group_builds.jq <<< "$SELECTED_TARGETS" >> "$GITHUB_OUTPUT"
 
       - name: Upload selection manifest
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -254,8 +249,8 @@ jobs:
         with:
           tool: cargo-fuzz
 
-      - name: Install lld
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
+      - name: Install lld and jq
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld jq
 
       - name: Build selected fuzz targets
         env:
@@ -269,29 +264,53 @@ jobs:
       - name: Stage prebuilt fuzz binaries
         env:
           SELECTED_TARGETS_CSV: ${{ matrix.targets_csv }}
+          ARTIFACT_MAP: ${{ needs.select-targets.outputs.artifact_map }}
         run: |
-          binary_root="fuzz/prebuilt/${CARGO_BUILD_TARGET}/release"
-          mkdir -p "${binary_root}"
           if ! [[ "$SELECTED_TARGETS_CSV" =~ ^[a-z0-9_]+(,[a-z0-9_]+)*$ ]]; then
             echo 'Invalid fuzz target selection' >&2
             exit 1
           fi
           IFS=, read -r -a targets <<< "$SELECTED_TARGETS_CSV"
           for target in "${targets[@]}"; do
+            group=$(jq -er --arg target "$target" '.[$target]' <<< "$ARTIFACT_MAP")
+            [[ "$group" =~ ^(core|s3-select)-[0-7]$ ]] || exit 1
+            binary_root="fuzz/prebuilt/$group"
+            mkdir -p "$binary_root"
             install -Dm755 "fuzz/target/${CARGO_BUILD_TARGET}/release/${target}" "${binary_root}/${target}"
           done
 
-      - name: Upload prebuilt fuzz binaries
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: ./.github/actions/upload-fuzz-part
+        if: matrix.parts > 0
         with:
-          name: fuzz-prebuilt-binaries-${{ github.run_id }}-${{ matrix.profile }}
-          path: fuzz/prebuilt/${{ env.CARGO_BUILD_TARGET }}/release/
-          # Reuse successful group artifacts when another group is rerun.
-          overwrite: true
-          if-no-files-found: error
-          retention-days: 1
-          # Every smoke runner downloads this group of symbolized binaries.
-          compression-level: 1
+          group: ${{ matrix.profile }}-0
+      - uses: ./.github/actions/upload-fuzz-part
+        if: matrix.parts > 1
+        with:
+          group: ${{ matrix.profile }}-1
+      - uses: ./.github/actions/upload-fuzz-part
+        if: matrix.parts > 2
+        with:
+          group: ${{ matrix.profile }}-2
+      - uses: ./.github/actions/upload-fuzz-part
+        if: matrix.parts > 3
+        with:
+          group: ${{ matrix.profile }}-3
+      - uses: ./.github/actions/upload-fuzz-part
+        if: matrix.parts > 4
+        with:
+          group: ${{ matrix.profile }}-4
+      - uses: ./.github/actions/upload-fuzz-part
+        if: matrix.parts > 5
+        with:
+          group: ${{ matrix.profile }}-5
+      - uses: ./.github/actions/upload-fuzz-part
+        if: matrix.parts > 6
+        with:
+          group: ${{ matrix.profile }}-6
+      - uses: ./.github/actions/upload-fuzz-part
+        if: matrix.parts > 7
+        with:
+          group: ${{ matrix.profile }}-7
 
   # ──────────────────────────────────────────────────────────────
   # Phase 2 (Smoke / PR / Merge Queue): Run selected targets in parallel.
@@ -332,11 +351,11 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: &fuzz-artifact fuzz-prebuilt-binaries-${{ github.run_id }}-${{ matrix.target == 'fuzz_s3_select_sql' && 's3-select' || 'core' }}
+          name: &fuzz-artifact fuzz-prebuilt-binaries-${{ github.run_id }}-${{ fromJSON(needs.select-targets.outputs.artifact_map)[matrix.target] }}
           path: ${{ runner.temp }}/fuzz-first
           digest-mismatch: error
 
-      # The core archive can exceed 4 GiB compressed. Release partial output before retrying.
+      # Release partial output before retrying.
       - &clean-fuzz
         name: Discard incomplete fuzz download
         if: steps.download.outcome == 'failure'
