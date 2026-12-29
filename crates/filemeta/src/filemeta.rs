@@ -434,18 +434,18 @@ impl FileMeta {
         )
     }
 
-    /// Whether at least one version has decodable metadata and, for an inline version,
-    /// an intact payload entry in the trailing [`InlineData`] section.
-    ///
-    /// External versions, delete markers, and free versions have no trailing payload to
-    /// verify; an inline version is recoverable only when [`Self::find_inline_data_slice`]
-    /// returns its payload entry.
+    /// Whether any version still has readable metadata and required inline data.
+    /// Empty objects need no payload entry, but a malformed inline map may
+    /// still prevent an ordinary read from decoding the version.
     pub fn has_recoverable_version(&self, bucket: &str, object: &str) -> bool {
         self.versions.iter().any(|version| {
-            let Ok(file_info) = version.into_fileinfo(bucket, object, true) else {
+            let Ok(file_info) = version.file_info_for_read(bucket, object) else {
                 return false;
             };
             if !file_info.inline_data() {
+                return true;
+            }
+            if file_info.size == 0 && Self::find_inline_data_slice(self.data.as_slice(), file_info.version_id).is_ok() {
                 return true;
             }
             let mut key_buffer = [0; uuid::fmt::Hyphenated::LENGTH];
@@ -4534,6 +4534,20 @@ mod test {
             FileMeta::load_without_inline_validation(&bad_crc).is_err(),
             "a CRC mismatch must still fail the meta block check"
         );
+    }
+
+    #[test]
+    fn missing_inline_entry_is_readable_only_for_an_empty_object() {
+        for size in [0, 64] {
+            let mut fm = FileMeta::new();
+            let mut fi = FileInfo::new("bucket/small", 1, 0);
+            fi.version_id = Some(Uuid::from_u128(2));
+            fi.mod_time = Some(OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap());
+            fi.set_inline_data();
+            fi.size = size;
+            fm.add_version(fi).unwrap();
+            assert_eq!(fm.has_recoverable_version("bucket", "small"), size == 0);
+        }
     }
 
     #[test]

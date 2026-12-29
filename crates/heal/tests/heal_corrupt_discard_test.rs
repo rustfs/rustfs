@@ -133,9 +133,17 @@ async fn corrupt_object_index(env: &rustfs_test_utils::TestECStoreEnv, bucket: &
 }
 
 async fn read_object(env: &rustfs_test_utils::TestECStoreEnv, bucket: &str, key: &str) -> Vec<u8> {
+    read_version(env, bucket, key, None).await
+}
+
+async fn read_version(env: &rustfs_test_utils::TestECStoreEnv, bucket: &str, key: &str, version_id: Option<String>) -> Vec<u8> {
+    let opts = ObjectOptions {
+        version_id,
+        ..Default::default()
+    };
     let mut reader = env
         .ecstore
-        .get_object_reader(bucket, key, None, HeaderMap::new(), &ObjectOptions::default())
+        .get_object_reader(bucket, key, None, HeaderMap::new(), &opts)
         .await
         .expect("read recovered versioned object");
     let mut body = Vec::new();
@@ -325,6 +333,70 @@ async fn assert_admin_remove_discards_corrupt_inline_index(prefix: bool) {
     );
     assert!(!meta_path.exists(), "corrupt inline xl.meta must be removed");
     assert!(!object_dir.exists(), "empty object directory should be pruned");
+}
+
+async fn assert_readable_version_survives_partial_damage(body: &[u8]) {
+    let bucket = "admin-discard-readable-version";
+    let key = "target/object.bin";
+    let fixture = single_disk_fixture(bucket).await;
+    put_versioned(&fixture.env, bucket, key, body).await;
+    put_versioned(&fixture.env, bucket, key, &vec![b'b'; 200 * 1024]).await;
+
+    let path = fixture.env.disk_paths[0].join(bucket).join(key).join("xl.meta");
+    let raw = tokio::fs::read(&path).await.expect("read two-version index");
+    let mut meta = rustfs_filemeta::FileMeta::load(&raw).expect("decode two-version index");
+    assert_eq!(meta.versions.len(), 2);
+    let older = meta.versions[1].header.version_id.expect("older version ID").to_string();
+    for (index, entry) in meta.versions.iter_mut().enumerate() {
+        let mut version = entry.parse_version_meta().expect("object version");
+        let object = version.object.as_mut().expect("object payload");
+        if index == 0 {
+            object.part_actual_sizes.push(1);
+        } else if body.is_empty() {
+            assert!(entry.file_info_for_read(bucket, key).unwrap().inline_data());
+            meta.data.remove_key(&older).unwrap();
+            assert!(meta.data.find(&older).unwrap().is_none());
+        } else {
+            rustfs_utils::http::insert_bytes(
+                &mut object.meta_sys,
+                rustfs_utils::http::SUFFIX_PART_CHECKSUMS,
+                b"not-json".to_vec(),
+            );
+        }
+        *entry = version.try_into().expect("encode damaged version");
+    }
+    let damaged = meta.marshal_msg().expect("encode index with valid CRC");
+    tokio::fs::write(&path, &damaged).await.expect("inject metadata faults");
+    assert_eq!(read_version(&fixture.env, bucket, key, Some(older.clone())).await, body);
+
+    let task = admin_task(
+        &fixture.storage,
+        HealType::Object {
+            bucket: bucket.to_string(),
+            object: key.to_string(),
+            version_id: None,
+        },
+        true,
+        false,
+    );
+    let result = task.execute().await;
+    assert_eq!(tokio::fs::read(&path).await.expect("index must survive"), damaged);
+    assert_eq!(read_version(&fixture.env, bucket, key, Some(older)).await, body);
+    assert!(result.is_err(), "partial damage must not be reported as repaired");
+}
+
+#[test]
+#[serial]
+fn admin_remove_preserves_readable_version_with_bad_part_checksums() {
+    run_with_large_stack("admin-preserve-readable-version", || async {
+        assert_readable_version_survives_partial_damage(&vec![b'a'; 200 * 1024]).await;
+    });
+}
+
+#[test]
+#[serial]
+fn admin_remove_preserves_empty_version_without_inline_entry() {
+    run_with_large_stack("admin-preserve-empty-version", || assert_readable_version_survives_partial_damage(&[]));
 }
 
 async fn assert_older_version_bitrot_is_not_swallowed() {

@@ -156,7 +156,7 @@ impl HealWalkCollector {
         !meta
             .versions
             .iter()
-            .any(|version| version.into_fileinfo(bucket, &entry.name, true).is_ok())
+            .any(|version| version.file_info_for_read(bucket, &entry.name).is_ok())
     }
 
     /// An unreadable whole-index entry has no exact version selector; keep it
@@ -846,6 +846,27 @@ mod tests {
                 "merged={merged}: a latest-only read would hide the corrupt older version"
             );
         }
+    }
+
+    #[test]
+    fn optional_part_checksums_do_not_turn_partial_damage_into_whole_index_corruption() {
+        let mut entry = crc_valid_partially_corrupt_entry("bad-checksums");
+        let mut metadata = FileMeta::load(&entry.metadata).unwrap();
+        let readable = metadata
+            .versions
+            .iter_mut()
+            .find(|v| v.header.version_id == Some(Uuid::from_u128(1)))
+            .unwrap();
+        let mut version = readable.parse_version_meta().unwrap();
+        rustfs_utils::http::insert_bytes(
+            &mut version.object.as_mut().unwrap().meta_sys,
+            rustfs_utils::http::SUFFIX_PART_CHECKSUMS,
+            b"not-json".to_vec(),
+        );
+        *readable = version.try_into().unwrap();
+        assert!(readable.into_fileinfo("bucket", &entry.name, true).is_err());
+        entry.metadata = metadata.marshal_msg().unwrap();
+        assert!(!HealWalkCollector::whole_index_unreadable(&entry, "bucket"));
     }
 
     #[test]

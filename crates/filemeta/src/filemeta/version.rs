@@ -634,6 +634,15 @@ impl FileMetaShallowVersion {
     pub fn into_fileinfo(&self, volume: &str, path: &str, all_parts: bool) -> Result<FileInfo> {
         FileMetaVersion::decode_fileinfo_from_slice(self.meta.as_slice(), volume, path, all_parts, true)
     }
+
+    /// Decode all parts as for an ordinary GET. A malformed optional checksum
+    /// sidecar does not make the underlying object unreadable.
+    ///
+    /// # Errors
+    /// Returns a decoding error if the required version metadata is corrupt.
+    pub fn file_info_for_read(&self, volume: &str, path: &str) -> Result<FileInfo> {
+        FileMetaVersion::decode_fileinfo_from_slice(&self.meta, volume, path, true, false)
+    }
 }
 
 impl TryFrom<FileMetaVersion> for FileMetaShallowVersion {
