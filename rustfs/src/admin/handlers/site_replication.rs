@@ -6269,7 +6269,10 @@ fn start_site_bucket_resync<'a>(bucket: &'a str, target_arn: &'a str, resync_id:
                 .await
                 .ok()
                 .and_then(|status| status.targets_map.get(target_arn).cloned())
-                .is_none_or(|target| target.resync_id != existing_reset_id || site_bucket_resync_is_active(target.resync_status));
+                .is_none_or(|target| {
+                    // Its own run, admitted by a node that stopped before it wrote the target, is no conflict.
+                    target.resync_id != resync_id && site_bucket_resync_is_active(target.resync_status)
+                });
             if existing_is_active {
                 bucket_status.status = "conflict".to_string();
                 bucket_status.err_detail = "target belongs to a different active resync operation".to_string();
@@ -6353,7 +6356,8 @@ fn cancel_site_bucket_resync<'a>(bucket: &'a str, target_arn: &'a str, resync_id
         };
         let targets_guard = lock_bucket_targets_metadata(bucket).await;
 
-        let mut targets = match metadata_sys::list_bucket_targets(bucket).await {
+        // Not from this node's cache: another node may have started the run.
+        let mut targets = match metadata_sys::list_bucket_targets_from_disk(bucket).await {
             Ok(targets) => targets,
             Err(err) => {
                 bucket_status.status = "failed".to_string();
@@ -6362,24 +6366,35 @@ fn cancel_site_bucket_resync<'a>(bucket: &'a str, target_arn: &'a str, resync_id
             }
         };
 
-        let Some(target) = targets.targets.iter_mut().find(|target| {
-            target.target_type == BucketTargetType::ReplicationService && target.arn == target_arn && target.reset_id == resync_id
-        }) else {
-            bucket_status.status = "failed".to_string();
-            bucket_status.err_detail = "recorded resync target is not in progress".to_string();
-            return bucket_status;
-        };
-
-        let target_arn = target.arn.clone();
-
         let Some(pool) = current_replication_pool_handle() else {
             bucket_status.status = "failed".to_string();
             bucket_status.err_detail = "replication pool is not initialized".to_string();
             return bucket_status;
         };
 
+        let target = targets.targets.iter_mut().find(|target| {
+            target.target_type == BucketTargetType::ReplicationService && target.arn == target_arn && target.reset_id == resync_id
+        });
+        let in_progress = match &target {
+            Some(_) => Ok(true),
+            // A node that stopped before it wrote the run into the target left only the saved run.
+            None => pool.read_durable_bucket_resync_status(bucket).await.map(|status| {
+                status
+                    .targets_map
+                    .get(target_arn)
+                    .is_some_and(|run| run.resync_id == resync_id && site_bucket_resync_is_active(run.resync_status))
+            }),
+        };
+        if !matches!(in_progress, Ok(true)) {
+            bucket_status.status = "failed".to_string();
+            bucket_status.err_detail = in_progress
+                .err()
+                .map_or_else(|| "recorded resync target is not in progress".to_string(), |err| err.to_string());
+            return bucket_status;
+        }
+
         if let Err(err) = pool
-            .cancel_bucket_resync(replication::resync_opts(bucket, target_arn, resync_id, None))
+            .cancel_bucket_resync(replication::resync_opts(bucket, target_arn.to_string(), resync_id, None))
             .await
         {
             bucket_status.status = "failed".to_string();
@@ -6387,6 +6402,9 @@ fn cancel_site_bucket_resync<'a>(bucket: &'a str, target_arn: &'a str, resync_id
             return bucket_status;
         }
 
+        let Some(target) = target else {
+            return bucket_status;
+        };
         target.reset_id.clear();
         target.reset_before_date = None;
 
@@ -6407,6 +6425,7 @@ fn cancel_site_bucket_resync<'a>(bucket: &'a str, target_arn: &'a str, resync_id
             return bucket_status;
         }
         drop(targets_guard);
+        announce_site_bucket_resync(bucket, "site_replication_resync_cancel");
 
         bucket_status
     })
@@ -6505,6 +6524,41 @@ pub(super) async fn read_site_resync_status(resync_id: &str) -> S3Result<(String
     Ok((peer_id, status))
 }
 
+fn restart_site_bucket_resync<'a>(
+    previous: &'a ResyncBucketStatus,
+    resync_id: &'a str,
+    generation: u64,
+) -> BoxFuture<'a, ResyncBucketStatus> {
+    Box::pin(async move {
+        let mut recovered = start_site_bucket_resync(&previous.bucket, &previous.target_arn, resync_id).await;
+        recovered.created_at = previous.created_at;
+        recovered.started_at = previous.started_at.or(Some(OffsetDateTime::now_utc()));
+        recovered.updated_at = Some(OffsetDateTime::now_utc());
+        recovered.generation = generation;
+        recovered.err_detail = summarize_peer_error_detail(&recovered.err_detail);
+        recovered
+    })
+}
+
+/// Whether the node that admitted `run` stopped before it wrote the run into the bucket target. No node looks for such a run.
+fn site_bucket_resync_never_started<'a>(
+    bucket: &'a str,
+    target_arn: &'a str,
+    run: &'a replication::TargetReplicationResyncStatus,
+) -> BoxFuture<'a, bool> {
+    const SILENT_FOR: time::Duration = time::Duration::minutes(2);
+    Box::pin(async move {
+        site_bucket_resync_is_active(run.resync_status)
+            && run.last_update.is_none_or(|at| at + SILENT_FOR < OffsetDateTime::now_utc())
+            && site_bucket_resync_persisted_wiring(bucket).await.is_ok_and(|(_, targets)| {
+                targets
+                    .targets
+                    .iter()
+                    .any(|target| target.arn == target_arn && target.reset_id != run.resync_id)
+            })
+    })
+}
+
 fn refresh_site_resync_status<'a>(mut status: SRResyncOpStatus, peer: &'a PeerInfo) -> BoxFuture<'a, SRResyncOpStatus> {
     Box::pin(async move {
         for bucket in &mut status.buckets {
@@ -6528,6 +6582,9 @@ fn refresh_site_resync_status<'a>(mut status: SRResyncOpStatus, peer: &'a PeerIn
                     Ok(live) => match live.targets_map.get(&bucket.target_arn) {
                         Some(target) if target.resync_id == status.resync_id => {
                             apply_site_resync_target_status(bucket, target);
+                            if site_bucket_resync_never_started(&bucket.bucket, &bucket.target_arn, target).await {
+                                *bucket = restart_site_bucket_resync(bucket, &status.resync_id, status.generation).await;
+                            }
                         }
                         Some(target) if !target.resync_id.is_empty() && site_bucket_resync_is_active(target.resync_status) => {
                             bucket.status = "conflict".to_string();
@@ -6542,15 +6599,7 @@ fn refresh_site_resync_status<'a>(mut status: SRResyncOpStatus, peer: &'a PeerIn
                             bucket.completed_at = bucket.updated_at;
                         }
                         _ if matches!(bucket.status.as_str(), "pending" | "running" | "started") => {
-                            let previous = bucket.clone();
-                            let mut recovered =
-                                start_site_bucket_resync(&previous.bucket, &previous.target_arn, &status.resync_id).await;
-                            recovered.created_at = previous.created_at;
-                            recovered.started_at = previous.started_at.or(Some(OffsetDateTime::now_utc()));
-                            recovered.updated_at = Some(OffsetDateTime::now_utc());
-                            recovered.generation = status.generation;
-                            recovered.err_detail = summarize_peer_error_detail(&recovered.err_detail);
-                            *bucket = recovered;
+                            *bucket = restart_site_bucket_resync(bucket, &status.resync_id, status.generation).await;
                         }
                         _ => {}
                     },
