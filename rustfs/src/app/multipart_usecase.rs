@@ -17,7 +17,7 @@
 use super::storage_api::multipart_usecase::ECStore;
 use super::storage_api::multipart_usecase::access::{
     apply_bucket_generation_guard, apply_copy_source_bucket_generation_guard, has_bypass_governance_header,
-    replication_request_authorized, retained_table_data_plane_publication_guards,
+    replication_request_authorized, retained_table_data_plane_publication_guards, site_peer_replication_request,
 };
 use super::storage_api::multipart_usecase::bucket::quota::checker::QuotaChecker;
 use super::storage_api::multipart_usecase::bucket::{
