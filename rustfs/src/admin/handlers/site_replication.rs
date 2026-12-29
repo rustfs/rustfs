@@ -7628,6 +7628,7 @@ fn adopt_add_commit_state(state: &mut SiteReplicationState, next_state: SiteRepl
         removal_v2_fence: _,
         pending_endpoint_refresh: _,
         retry_queue: _,
+        retry_queue_normalized: _,
         iam_deletion_replays: _,
         sync_state_initialized,
         edit_generation: _,

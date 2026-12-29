@@ -1538,7 +1538,7 @@ impl Store for ObjectStore {
         Ok((epoch, revision))
     }
 
-    async fn delete_shared_user(&self, name: &str, observed: Option<&UserIdentity>) -> Result<()> {
+    async fn delete_shared_user(&self, name: &str, observed: Option<Option<&UserIdentity>>) -> Result<()> {
         self.delete_referenced_user(name, observed).await
     }
 

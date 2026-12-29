@@ -149,12 +149,16 @@ pub fn migrate_collapsed_retry_queue_paths(host: &'static dyn SiteReplicationHos
     Box::pin(async move {
         // Avoid acquiring an exclusive distributed lock on every reconcile tick
         // when there are no legacy collapsed retry-queue paths to normalize.
-        let mut preview_queue = load_site_replication_state(host).await?.retry_queue;
-        if preview_queue.is_empty() || !normalize_collapsed_retry_queue_paths(&mut preview_queue) {
+        let mut preview = load_site_replication_state(host).await?;
+        if preview.retry_queue.is_empty()
+            || (!preview.retry_queue_normalized && !normalize_collapsed_retry_queue_paths(&mut preview.retry_queue))
+        {
             return Ok(());
         }
         update_site_replication_state_when_changed(host, |state| {
-            Ok(if normalize_collapsed_retry_queue_paths(&mut state.retry_queue) {
+            let changed = state.retry_queue_normalized || normalize_collapsed_retry_queue_paths(&mut state.retry_queue);
+            state.retry_queue_normalized = false;
+            Ok(if changed {
                 StateCommit::Changed(())
             } else {
                 StateCommit::Unchanged(())

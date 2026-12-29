@@ -212,6 +212,63 @@ fn decommission_accepts_only_the_documented_request_id_location() {
     assert!(serde_json::from_value::<Control>(json!({"etag":etag(),"force":true})).is_err());
 }
 
+#[test]
+#[serial_test::serial]
+fn maintenance_window_conflict_maps_to_operation_aborted_without_masking_etag_mismatch() {
+    use crate::app::gating_test_env::{isolated_multi_pool_ecstore_with_context, run_large_stack_test};
+    use crate::pool_reload::POOL_MAINTENANCE_CONFIG_FILE;
+    use crate::storage::storage_api::ecstore_config::com;
+
+    assert_eq!(
+        map_decommission_error(StorageError::PreconditionFailed, true).code(),
+        &S3ErrorCode::OperationAborted
+    );
+    assert_eq!(
+        map_decommission_error(StorageError::PreconditionFailed, false)
+            .code()
+            .as_str(),
+        "EtagMismatch"
+    );
+
+    run_large_stack_test("decommission-window-conflict-mapping", || async {
+        let (_dir, _paths, store, _ctx) = isolated_multi_pool_ecstore_with_context().await;
+        store
+            .prepare_scanner_pause_backlog_retirement_for_test(1, 1024)
+            .await
+            .expect("seed a run");
+
+        // 1. Without a blocking maintenance window, a predicate/ETag mismatch keeps EtagMismatch.
+        let (window_conflict, window) = decommission_window(store.clone(), false);
+        let mismatch = store
+            .decommission_cancel_if_in_window(1, |_| false, Some(window))
+            .await
+            .expect_err("mismatched predicate must fail");
+        assert!(!window_conflict.load(Ordering::SeqCst));
+        assert_eq!(
+            map_decommission_error(mismatch, window_conflict.load(Ordering::SeqCst))
+                .code()
+                .as_str(),
+            "EtagMismatch"
+        );
+
+        // 2. With an active non-decommission maintenance window, PreconditionFailed maps to OperationAborted.
+        com::save_config(
+            store.clone(),
+            POOL_MAINTENANCE_CONFIG_FILE,
+            br#"{"epoch":1,"active":true,"mode":"expand"}"#.to_vec(),
+        )
+        .await
+        .expect("seed active expand maintenance window");
+        let (window_conflict, window) = decommission_window(store.clone(), true);
+        let blocked = window.await.expect_err("active expand window must block decommission start");
+        assert!(window_conflict.load(Ordering::SeqCst));
+        assert_eq!(
+            map_decommission_error(blocked, window_conflict.load(Ordering::SeqCst)).code(),
+            &S3ErrorCode::OperationAborted
+        );
+    });
+}
+
 proptest! {
     #[test]
     fn decommission_rejects_noncanonical_pool_selectors(suffix in ".{1,32}") {

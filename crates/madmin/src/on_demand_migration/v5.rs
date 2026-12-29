@@ -3,7 +3,7 @@
 
 use super::{
     ON_DEMAND_MIGRATION_CONFIG_VERSION, OnDemandMigrationBackfillRequest, OnDemandMigrationBackfillState,
-    OnDemandMigrationConfig, OnDemandMigrationSkipExisting, OnDemandMigrationSourceError,
+    OnDemandMigrationConfig, OnDemandMigrationSkipExisting, OnDemandMigrationSource, OnDemandMigrationSourceError,
 };
 use crate::client::{
     AdminClient, AdminClientError, percent_encode_path_segment,
@@ -160,8 +160,13 @@ fn update(config: &OnDemandMigrationConfig) -> Result<Value, AdminClientError> {
     }
     let provider = json!(src.provider).as_str().ok_or_else(invalid)?.to_ascii_uppercase();
     let style = json!(src.path_style).as_str().ok_or_else(invalid)?.to_ascii_uppercase();
+    let region = if src.region.trim().is_empty() {
+        "us-east-1"
+    } else {
+        src.region.as_str()
+    };
     let mut body = json!({"enabled":config.enabled,"filter":config.filter,"policy":config.policy,
-        "source":{"provider":provider,"bucket":src.bucket,"endpoint":src.endpoint,"region":src.region,"pathStyle":style,"options":options}});
+        "source":{"provider":provider,"bucket":src.bucket,"endpoint":src.endpoint,"region":region,"pathStyle":style,"options":options}});
     // A redacted read must not clear a configured credential on write-back.
     if let Some(secret) = secrets.pop() {
         body["credentials"] = secret;
@@ -188,9 +193,24 @@ impl BackfillOperation {
     }
 }
 
+fn normalized_non_secret_source(source: &OnDemandMigrationSource) -> OnDemandMigrationSource {
+    let mut normalized = source.clone();
+    if normalized.region.trim().is_empty() {
+        normalized.region = "us-east-1".to_owned();
+    }
+    normalized.credentials = None;
+    normalized.gcs = None;
+    if let Some(azure) = &mut normalized.azure {
+        azure.account_key = None;
+        azure.sas_token = None;
+    }
+    normalized
+}
+
 impl AdminClient {
     /// Replace source settings against the observed revision. A dry run has no receipt.
-    /// Missing credentials preserve existing secrets for an unchanged source.
+    /// Missing credentials preserve existing secrets for an unchanged source, and explicitly
+    /// clear them when replacing a credentialed source with an anonymous one.
     pub async fn set_on_demand_migration(
         &self,
         bucket: &str,
@@ -202,6 +222,14 @@ impl AdminClient {
         body["name"] = json!(prior.name);
         body["etag"] = json!(prior.etag);
         let mut mask = "enabled,source,filter,policy".to_owned();
+        if body.get("credentials").is_none()
+            && prior.credentials_configured
+            && prior.config.as_ref().is_none_or(|existing| {
+                normalized_non_secret_source(&existing.source) != normalized_non_secret_source(&config.source)
+            })
+        {
+            body["credentials"] = Value::Null;
+        }
         if body.get("credentials").is_some() {
             mask.push_str(",credentials");
         }

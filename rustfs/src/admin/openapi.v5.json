@@ -14005,19 +14005,16 @@
           "format_version",
           "id",
           "bucket",
-          "bucket_incarnation",
           "request",
           "state",
           "revision",
           "results",
-          "last_error",
           "etag"
         ],
         "properties": {
           "format_version": {"type": "integer", "minimum": 0},
           "id": {"type": "string", "format": "uuid"},
           "bucket": {"type": "string"},
-          "bucket_incarnation": {"type": "string", "format": "uuid"},
           "request": {"$ref": "#/components/schemas/IntegrityManifest"},
           "state": {
             "type": "string",
@@ -14031,25 +14028,20 @@
               "additionalProperties": false,
               "required": [
                 "state",
-                "source_fingerprint",
                 "expected_sha256",
                 "evidence_source",
                 "source_size",
-                "target_version_id",
-                "detail"
+                "target_version_id"
               ],
               "properties": {
                 "state": {"type": "string"},
-                "source_fingerprint": {"type": ["string", "null"]},
                 "expected_sha256": {"type": ["string", "null"]},
                 "evidence_source": {"type": ["string", "null"]},
                 "source_size": {"type": ["integer", "null"]},
-                "target_version_id": {"type": ["string", "null"]},
-                "detail": {"type": ["string", "null"]}
+                "target_version_id": {"type": ["string", "null"]}
               }
             }
           },
-          "last_error": {"type": ["string", "null"]},
           "etag": {"type": "string"}
         }
       },

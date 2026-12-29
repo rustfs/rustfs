@@ -318,7 +318,7 @@ async fn peer_revision_rejects_stale_legacy_membership_mapping_and_derived_ident
         Err(Error::AccessKeyAlreadyExists)
     ));
     assert!(matches!(
-        store.delete_shared_user(name, Some(&observed)).await,
+        store.delete_shared_user(name, Some(Some(&observed))).await,
         Err(Error::UserRevisionMismatch)
     ));
 
@@ -558,4 +558,234 @@ async fn peer_revision_recreated_owner_does_not_inherit_missed_legacy_removals()
         (reader.user_group_memberships(id), effective, reader.check_key(child).await.unwrap().1),
         (Vec::<String>::new(), Vec::<String>::new(), false)
     );
+}
+
+#[tokio::test]
+#[serial]
+async fn peer_revision_rejects_checked_cache_miss_after_aba_replacement() {
+    use super::super::ObjectGroupEdit;
+    use crate::store::{GroupInfo, MappedPolicy, UserType};
+    use rustfs_credentials::Credentials;
+    use rustfs_policy::auth::UserIdentity;
+
+    let (_temp, store) = initialized_user_store().await;
+    let writer = IamSys::new(IamCache::new(store.clone()).await.expect("create writer cache"));
+    let name = "aba-cache-miss-owner";
+    let first = writer
+        .prepare_user_creation(name, "first-secret".into())
+        .await
+        .expect("prepare first user")
+        .commit()
+        .await
+        .expect("create first user");
+
+    let peer_cache = IamCache::new(store.clone()).await.expect("create peer cache");
+    let peer = IamSys::new(peer_cache.clone());
+    assert!(peer_cache.cache.snapshot().users.contains_key(name));
+
+    writer
+        .prepare_user_change(name, UserChange::Delete, |r| r == first)
+        .await
+        .expect("prepare delete")
+        .commit()
+        .await
+        .expect("delete first user");
+    // Peer processes the deletion notification, so its cache observes `name` as absent.
+    peer.refresh_user_revision(name, None)
+        .await
+        .expect("peer observes user deletion");
+    assert!(!peer_cache.cache.snapshot().users.contains_key(name));
+
+    // Removing a truly absent member from an existing group still succeeds when !required and cache observed None.
+    store
+        .save_group_info("cleanup-group", GroupInfo::new(vec![name.to_owned()]))
+        .await
+        .expect("seed stale group");
+    let cleanup_group = ObjectGroupEdit::acquire(store.api(), "cleanup-group")
+        .await
+        .expect("lock cleanup group");
+    let cleanup_guards = cleanup_group
+        .lock_changed_members(&GroupInfo::new(vec![]), Some(&peer_cache.cache))
+        .await
+        .expect("removing truly absent member with checked cache miss must succeed");
+    drop(cleanup_guards);
+    drop(cleanup_group);
+
+    // Another node creates a replacement user under the same name.
+    let second = writer
+        .prepare_user_creation(name, "second-secret".into())
+        .await
+        .expect("prepare replacement")
+        .commit()
+        .await
+        .expect("create replacement");
+    assert_ne!(first, second);
+
+    // Every reference mutation and shared delete from the stale peer (whose cache holds None) must fail closed.
+    let group = ObjectGroupEdit::acquire(store.api(), "aba-group").await.expect("lock group");
+    assert!(matches!(
+        group
+            .lock_changed_members(&GroupInfo::new(vec![name.to_owned()]), Some(&peer_cache.cache))
+            .await,
+        Err(Error::UserRevisionMismatch)
+    ));
+    drop(group);
+    assert!(matches!(
+        store
+            .save_mapping_reference(name, UserType::Reg, false, &MappedPolicy::new("readonly"), Some(&peer_cache.cache))
+            .await,
+        Err(Error::UserRevisionMismatch)
+    ));
+    for kind in [UserType::Svc, UserType::Sts] {
+        let child = UserIdentity::new(Credentials {
+            access_key: "aba-stale-child".into(),
+            parent_user: name.to_owned(),
+            ..Default::default()
+        });
+        assert!(matches!(
+            store
+                .save_derived_reference("aba-stale-child", kind, &child, Some(&peer_cache.cache), None)
+                .await,
+            Err(Error::UserRevisionMismatch)
+        ));
+    }
+    assert!(matches!(
+        store.delete_shared_user(name, Some(None)).await,
+        Err(Error::UserRevisionMismatch)
+    ));
+}
+
+async fn initialized_dist_lock_user_store() -> (tempfile::TempDir, super::ObjectStore) {
+    let temp = tempfile::tempdir().expect("distributed delete fixture directory");
+    let env = Box::pin(
+        rustfs_test_utils::TestECStoreEnv::builder()
+            .base_dir(temp.path())
+            .init_bucket_metadata(false)
+            .distributed_locks()
+            .build(),
+    )
+    .await;
+    let store = super::ObjectStore::new(env.ecstore);
+    store
+        .save_iam_config(
+            serde_json::json!({"version": 1}),
+            format!("{}/format.json", *super::super::IAM_CONFIG_PREFIX),
+        )
+        .await
+        .expect("seed IAM format config");
+    (temp, store)
+}
+
+#[test]
+#[serial]
+fn distributed_delete_shared_user_cleans_sts_service_account_mappings_and_mfa() {
+    use super::{test_cred, test_service_account_identity};
+    use crate::store::{MappedPolicy, UserType};
+
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(8 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .expect("build distributed delete IAM test runtime");
+            runtime.block_on(async {
+                let _credentials = test_cred();
+                let (_temp, store) = Box::pin(initialized_dist_lock_user_store()).await;
+
+                let iam = IamSys::new(Box::pin(IamCache::new(store.clone())).await.expect("create IAM cache"));
+                let policy = "cleanup-shared-policy";
+                let policy_rev = Box::pin(iam.prepare_policy_change(policy, PolicyChange::Create(policy_fixture()), |_| false))
+                    .await
+                    .expect("prepare policy")
+                    .commit()
+                    .await
+                    .expect("create policy")
+                    .expect("policy revision");
+
+                let user = "cleanup-shared-owner";
+                Box::pin(iam.prepare_user_creation(user, "cleanup-secret".into()))
+                    .await
+                    .expect("prepare user")
+                    .commit()
+                    .await
+                    .expect("create user");
+                let observed = store
+                    .regular_user_revision(user)
+                    .await
+                    .expect("read user")
+                    .expect("user exists")
+                    .0;
+
+                // Seed STS mapping, service account + mapped policy, and MFA record for the user.
+                store
+                    .save_mapped_policy(user, UserType::Sts, false, MappedPolicy::new(policy), None)
+                    .await
+                    .expect("seed sts mapping");
+                let svc_key = "cleanup-shared-svc";
+                store
+                    .save_user_identity(svc_key, UserType::Svc, test_service_account_identity(svc_key, user, "svc-secret"), None)
+                    .await
+                    .expect("seed service account");
+                store
+                    .save_mapped_policy(svc_key, UserType::Svc, false, MappedPolicy::new(policy), None)
+                    .await
+                    .expect("seed service account mapping");
+                crate::save_iam_config(
+                    store.api(),
+                    &crate::mfa::store::record_path(user),
+                    br#"{"version":1,"status":"enabled"}"#.to_vec(),
+                )
+                .await
+                .expect("seed mfa record");
+
+                Box::pin(store.delete_shared_user(user, Some(Some(&observed))))
+                    .await
+                    .expect("delete shared user with orphans");
+
+                assert!(matches!(
+                    store.load_user_identity(svc_key, UserType::Svc).await,
+                    Err(Error::NoSuchUser(_))
+                ));
+                assert!(
+                    store
+                        .load_mapped_policy(svc_key, UserType::Svc, false, &mut std::collections::HashMap::new())
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    store
+                        .load_mapped_policy(user, UserType::Sts, false, &mut std::collections::HashMap::new())
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    !crate::mfa::store::blocks_user_deletion(store.api(), user)
+                        .await
+                        .expect("check mfa residue")
+                );
+
+                // Subsequent V5 CreateUser for the same username must succeed (no STS mapping or MFA residue).
+                let fresh = IamSys::new(Box::pin(IamCache::new(store.clone())).await.expect("reload IAM cache"));
+                Box::pin(fresh.prepare_user_creation(user, "recreated-secret".into()))
+                    .await
+                    .expect("prepare recreated user after shared delete")
+                    .commit()
+                    .await
+                    .expect("commit recreated user");
+
+                // Subsequent V5 DeletePolicy must succeed (no orphaned STS or service-account policy mapping).
+                Box::pin(fresh.prepare_policy_change(policy, PolicyChange::Delete, |rev| rev == policy_rev))
+                    .await
+                    .expect("prepare policy delete after shared delete")
+                    .commit()
+                    .await
+                    .expect("delete policy");
+            });
+        })
+        .expect("spawn distributed delete IAM test thread")
+        .join()
+        .expect("distributed delete IAM test thread panicked");
 }

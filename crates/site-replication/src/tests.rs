@@ -75,7 +75,8 @@ tokio::task_local! {
 
 struct StubStateLockProbe {
     lock: tokio::sync::RwLock<()>,
-    state_json: Vec<u8>,
+    state_json: std::sync::Mutex<Vec<u8>>,
+    writes: AtomicU64,
 }
 
 static STUB_STATE_LOCK_PROBE: std::sync::Mutex<Option<Arc<StubStateLockProbe>>> = std::sync::Mutex::new(None);
@@ -117,16 +118,20 @@ impl ConfigObjectReadTx for StubConfigReadTx {
 }
 
 struct StubConfigWriteTx {
-    state_json: Vec<u8>,
+    probe: Arc<StubStateLockProbe>,
 }
 
 #[async_trait]
 impl ConfigObjectWriteTx for StubConfigWriteTx {
     async fn read_no_lock(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
-        Ok((path == SITE_REPLICATION_STATE_PATH).then(|| self.state_json.clone()))
+        Ok((path == SITE_REPLICATION_STATE_PATH).then(|| self.probe.state_json.lock().expect("state lock").clone()))
     }
 
-    async fn save_no_lock(&self, _path: &str, _data: Vec<u8>) -> Result<(), String> {
+    async fn save_no_lock(&self, path: &str, data: Vec<u8>) -> Result<(), String> {
+        if path == SITE_REPLICATION_STATE_PATH {
+            *self.probe.state_json.lock().expect("state lock") = data;
+            self.probe.writes.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -186,7 +191,9 @@ impl SiteReplicationHost for StubSiteReplicationHost {
             return Ok(data);
         }
         match STUB_STATE_LOCK_PROBE.lock().expect("state lock probe").clone() {
-            Some(probe) => Ok((path == SITE_REPLICATION_STATE_PATH).then(|| probe.state_json.clone())),
+            Some(probe) => {
+                Ok((path == SITE_REPLICATION_STATE_PATH).then(|| probe.state_json.lock().expect("state lock").clone()))
+            }
             None => Err(ConfigLockError::NotInit),
         }
     }
@@ -201,7 +208,7 @@ impl SiteReplicationHost for StubSiteReplicationHost {
         };
         let _guard = probe.lock.write().await;
         let tx: Box<dyn ConfigObjectWriteTx> = Box::new(StubConfigWriteTx {
-            state_json: probe.state_json.clone(),
+            probe: Arc::clone(&probe),
         });
         Ok(operation(tx).await)
     }
@@ -227,7 +234,7 @@ impl SiteReplicationHost for StubSiteReplicationHost {
         };
         let _guard = probe.lock.read().await;
         let tx: Box<dyn ConfigObjectReadTx> = Box::new(StubConfigReadTx {
-            state_json: probe.state_json.clone(),
+            state_json: probe.state_json.lock().expect("state lock").clone(),
         });
         Ok(operation(tx).await)
     }
@@ -4593,7 +4600,8 @@ async fn test_retry_delivery_releases_state_read_lock_before_sending() {
     state.peers.insert(peer_info.deployment_id.clone(), peer_info.clone());
     let probe = Arc::new(StubStateLockProbe {
         lock: tokio::sync::RwLock::new(()),
-        state_json: serde_json::to_vec(&state).expect("serialize test state"),
+        state_json: std::sync::Mutex::new(serde_json::to_vec(&state).expect("serialize test state")),
+        writes: AtomicU64::new(0),
     });
     let receiver_write_acquired = Arc::new(AtomicBool::new(false));
     let acquired_by_server = receiver_write_acquired.clone();
@@ -4672,7 +4680,8 @@ async fn test_retry_delivery_releases_state_read_lock_before_sending() {
 fn stub_state_lock_probe_guard_clears_probe_on_unwind() {
     let probe = Arc::new(StubStateLockProbe {
         lock: tokio::sync::RwLock::new(()),
-        state_json: Vec::new(),
+        state_json: std::sync::Mutex::new(Vec::new()),
+        writes: AtomicU64::new(0),
     });
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _guard = StubStateLockProbeGuard::install(probe, None);
@@ -5141,4 +5150,71 @@ fn test_repair_task_id_and_retry_fingerprint_ignore_claim_map_order() {
         RetrySnapshot::Iam(vec![backward]).fingerprint().expect("fingerprint"),
         "identical snapshots must fingerprint equal regardless of claim map order"
     );
+}
+
+#[tokio::test]
+#[serial]
+async fn parse_site_replication_state_normalizes_legacy_v3_retry_paths_and_preserves_disk_migration() {
+    let mut legacy = SiteReplicationState {
+        removal_v2_fence: Some(OffsetDateTime::now_utc()),
+        ..Default::default()
+    };
+    legacy.retry_queue.push(SiteReplicationRetryEvent {
+        id: "legacy-edit".to_owned(),
+        peer_deployment_id: "remote-1".to_owned(),
+        peer_endpoint: "https://remote.example.com".to_owned(),
+        path: "/rustfs/admin/v3/site-replication/peer/edit?editOrigin=local&editGeneration=7".to_owned(),
+        retry_count: 1,
+        ..Default::default()
+    });
+    legacy.retry_queue.push(SiteReplicationRetryEvent {
+        id: "legacy-bucket-op".to_owned(),
+        peer_deployment_id: "remote-1".to_owned(),
+        peer_endpoint: "https://remote.example.com".to_owned(),
+        path: "/rustfs/admin/v3/site-replication/peer/bucket-ops?bucket=photos&operation=make-with-versioning".to_owned(),
+        retry_count: 1,
+        ..Default::default()
+    });
+    let raw = serde_json::to_vec(&legacy).expect("serialize legacy state");
+
+    // 1. parse_site_replication_state immediately normalizes V3 paths for in-memory fencing and classification.
+    let parsed = parse_site_replication_state(&raw).expect("parse legacy state");
+    assert!(parsed.retry_queue_normalized);
+    assert_eq!(
+        parsed.retry_queue[0].path,
+        format!("{SITE_REPLICATION_PEER_EDIT_PATH}?editOrigin=local&editGeneration=7")
+    );
+    assert_eq!(
+        parsed.retry_queue[1].path,
+        format!("{SITE_REPLICATION_PEER_BUCKET_OPS_PATH}?bucket=photos&operation=make-with-versioning")
+    );
+    assert!(matches!(
+        classify_site_replication_retry_event(&parsed.retry_queue[0]),
+        Some(RetryDrainAction::PeerEdit)
+    ));
+    assert!(matches!(
+        classify_site_replication_retry_event(&parsed.retry_queue[1]),
+        Some(RetryDrainAction::BucketOpReplay { .. })
+    ));
+
+    // 2. migrate_collapsed_retry_queue_paths still persists the normalized queue to storage, then becomes a no-op.
+    let probe = Arc::new(StubStateLockProbe {
+        lock: tokio::sync::RwLock::new(()),
+        state_json: std::sync::Mutex::new(raw),
+        writes: AtomicU64::new(0),
+    });
+    let _guard = StubStateLockProbeGuard::install(Arc::clone(&probe), None);
+    migrate_collapsed_retry_queue_paths(&TEST_HOST)
+        .await
+        .expect("migrate legacy retry paths to disk");
+    assert_eq!(probe.writes.load(Ordering::SeqCst), 1);
+    let persisted_text = String::from_utf8(probe.state_json.lock().expect("state lock").clone()).expect("utf8");
+    assert!(!persisted_text.contains("/rustfs/admin/v3/"), "{persisted_text}");
+    assert!(persisted_text.contains(SITE_REPLICATION_PEER_EDIT_PATH), "{persisted_text}");
+    assert!(persisted_text.contains(SITE_REPLICATION_PEER_BUCKET_OPS_PATH), "{persisted_text}");
+
+    migrate_collapsed_retry_queue_paths(&TEST_HOST)
+        .await
+        .expect("second migration call should be a no-op");
+    assert_eq!(probe.writes.load(Ordering::SeqCst), 1);
 }

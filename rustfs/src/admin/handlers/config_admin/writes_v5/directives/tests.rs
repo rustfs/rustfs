@@ -114,6 +114,78 @@ fn delete_and_replace_preserve_their_scope_and_reject_ambiguous_inputs() {
         body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         assert!(serde_json::from_value::<Update>(body).is_err());
     }
+    let delete_url = edit(Mode::Delete, "identity_openid:work config_url");
+    assert!(matches!(
+        delete_url.candidate(&before, &delete_url.etag, &delete_url.parse().unwrap()),
+        Err(err) if err.code() == &S3ErrorCode::InvalidArgument
+    ));
+}
+
+#[test]
+fn non_editable_target_and_ldap_subsystems_are_rejected_omitted_and_preserved_on_replace() {
+    let mut before = provider();
+    let mut audit = defaults().unwrap()["audit_webhook"].clone();
+    set_kvs_value(&mut audit, "endpoint", "https://audit.invalid/hook".into());
+    set_kvs_value(&mut audit, "auth_token", "audit-secret".into());
+    before
+        .0
+        .entry("audit_webhook".into())
+        .or_default()
+        .insert("ops".into(), audit.clone());
+    let mut notify = defaults().unwrap()["notify_webhook"].clone();
+    set_kvs_value(&mut notify, "endpoint", "https://notify.invalid/hook".into());
+    before
+        .0
+        .entry("notify_webhook".into())
+        .or_default()
+        .insert("events".into(), notify.clone());
+    let mut ldap = KVS::new();
+    set_kvs_value(&mut ldap, "server_addr", "ldaps://ldap.invalid:636".into());
+    before
+        .0
+        .entry("identity_ldap".into())
+        .or_default()
+        .insert(DEFAULT_DELIMITER.into(), ldap.clone());
+
+    for (mode, directive) in [
+        (Mode::Set, "audit_webhook:ops endpoint=https://evil.invalid"),
+        (Mode::Delete, "audit_webhook:ops"),
+        (Mode::Replace, "audit_webhook:ops endpoint=https://evil.invalid"),
+        (Mode::Set, "notify_webhook:events endpoint=https://evil.invalid"),
+        (Mode::Delete, "notify_webhook:events"),
+        (Mode::Replace, "notify_webhook:events endpoint=https://evil.invalid"),
+        (Mode::Set, "identity_ldap server_addr=ldaps://evil.invalid:636"),
+        (Mode::Delete, "identity_ldap"),
+        (Mode::Replace, "identity_ldap server_addr=ldaps://evil.invalid:636"),
+    ] {
+        let err = edit(mode, directive).parse().expect_err(directive);
+        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument, "{directive}");
+    }
+
+    for selector in ["audit_webhook", "audit_webhook:ops", "notify_webhook:events", "identity_ldap"] {
+        let err = render(before.clone(), Some(parse_config_selector(selector).unwrap())).expect_err(selector);
+        assert_eq!(err.code(), &S3ErrorCode::InvalidArgument, "{selector}");
+    }
+
+    let exported = render(before.clone(), None).unwrap();
+    assert!(exported.contains("identity_openid:work"));
+    for forbidden in [
+        "audit_webhook",
+        "notify_webhook",
+        "identity_ldap",
+        "audit.invalid",
+        "notify.invalid",
+        "ldap.invalid",
+    ] {
+        assert!(!exported.contains(forbidden), "GET directives must omit {forbidden}: {exported}");
+    }
+
+    let replace = edit(Mode::Replace, "scanner cycle=61");
+    let next = replace.candidate(&before, &replace.etag, &replace.parse().unwrap()).unwrap();
+    assert_eq!(next.0.get("audit_webhook").and_then(|m| m.get("ops")), Some(&audit));
+    assert_eq!(next.0.get("notify_webhook").and_then(|m| m.get("events")), Some(&notify));
+    assert_eq!(next.0.get("identity_ldap").and_then(|m| m.get(DEFAULT_DELIMITER)), Some(&ldap));
+    assert!(next.0.get(IDENTITY_OPENID_SUB_SYS).is_none_or(|s| !s.contains_key("work")));
 }
 
 #[tokio::test]

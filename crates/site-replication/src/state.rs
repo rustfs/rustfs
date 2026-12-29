@@ -97,6 +97,11 @@ pub struct SiteReplicationState {
     /// exactly the window the marks exist to close.
     #[serde(default, with = "rfc3339_map", skip_serializing_if = "BTreeMap::is_empty")]
     pub iam_deletion_marks: BTreeMap<String, OffsetDateTime>,
+    /// Tracks whether `parse_site_replication_state` normalized legacy V3
+    /// retry-queue paths in memory so `migrate_collapsed_retry_queue_paths`
+    /// still persists the upgraded queue to storage.
+    #[serde(skip)]
+    pub retry_queue_normalized: bool,
 }
 
 /// How long an IAM deletion mark outlives the deletion it records.
@@ -337,6 +342,7 @@ pub fn parse_site_replication_state(data: &[u8]) -> S3Result<SiteReplicationStat
     state
         .applied_edit_generations
         .retain(|origin, _| state.peers.contains_key(origin));
+    state.retry_queue_normalized = crate::retry::normalize_collapsed_retry_queue_paths(&mut state.retry_queue);
     // Keep deletion bodies with their pending IAM entries across identity
     // changes. Only an explicit removal or settlement clears a queued body.
     let queued: HashSet<_> = state

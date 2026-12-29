@@ -1953,7 +1953,7 @@ where
 
         if utype == UserType::Reg && self.api.distributed() {
             let observed = self.cache.snapshot().users.get(access_key).cloned();
-            self.api.delete_shared_user(access_key, observed.as_ref()).await?;
+            self.api.delete_shared_user(access_key, Some(observed.as_ref())).await?;
             let now = OffsetDateTime::now_utc();
             self.cache
                 .with_write_lock(|cache| self.forget_regular_user(cache, access_key, now));
