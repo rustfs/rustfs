@@ -382,7 +382,7 @@ impl Operation for RemoveCannedPolicy {
             return Err(s3_error!(InternalError, "iam is not initialized"));
         };
 
-        iam_store.delete_policy(&query.name, true).await.map_err(|e| {
+        let deleted_at = iam_store.delete_policy(&query.name, true).await.map_err(|e| {
             warn!(
                 component = LOG_COMPONENT_ADMIN,
                 subsystem = LOG_SUBSYSTEM_POLICY,
@@ -400,7 +400,7 @@ impl Operation for RemoveCannedPolicy {
         if let Err(err) = site_replication_iam_change_hook(SRIAMItem {
             r#type: "policy".to_string(),
             name: query.name.clone(),
-            updated_at: Some(OffsetDateTime::now_utc()),
+            updated_at: Some(deleted_at),
             api_version: Some(SITE_REPL_API_VERSION.to_string()),
             ..Default::default()
         })

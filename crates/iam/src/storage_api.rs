@@ -28,6 +28,7 @@ pub(crate) fn is_unreadable_bucket_tags(error: &crate::error::Error) -> bool {
 #[cfg(test)]
 pub(crate) use rustfs_ecstore::api::bucket::metadata::UnreadableBucketConfig;
 
+pub(crate) use rustfs_ecstore::api::bucket::metadata::local_edit_stamp;
 pub(crate) use rustfs_ecstore::api::config::RUSTFS_CONFIG_PREFIX as IAM_CONFIG_ROOT_PREFIX;
 use rustfs_ecstore::api::config::com::{
     delete_config as ecstore_delete_config, read_config_no_lock as ecstore_read_config_no_lock,

@@ -885,7 +885,26 @@ where
         Box::pin(async move { self.store.user_notification_handler(name, UserType::Svc).await })
     }
 
-    pub fn delete_policy<'a>(&'a self, name: &'a str, notify: bool) -> BoxFuture<'a, Result<()>> {
+    /// Returns when the policy was deleted. The other nodes of the site hear of it after that.
+    pub fn delete_policy<'a>(&'a self, name: &'a str, notify: bool) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        Box::pin(async move {
+            let deleted_at = self.remove_policy(name, notify, None).await?;
+            Ok(deleted_at.unwrap_or_else(OffsetDateTime::now_utc))
+        })
+    }
+
+    /// [`Self::delete_policy`] for a replicated deletion made at `deleted_at`. Returns whether the policy was deleted: it
+    /// stays if it was edited after that.
+    pub fn delete_policy_at<'a>(&'a self, name: &'a str, deleted_at: OffsetDateTime) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move { Ok(self.remove_policy(name, true, Some(deleted_at)).await?.is_some()) })
+    }
+
+    fn remove_policy<'a>(
+        &'a self,
+        name: &'a str,
+        notify: bool,
+        source: Option<OffsetDateTime>,
+    ) -> BoxFuture<'a, Result<Option<OffsetDateTime>>> {
         Box::pin(async move {
             for k in get_default_policies().keys() {
                 if k == name {
@@ -893,10 +912,10 @@ where
                 }
             }
 
-            self.store.delete_policy(name, notify).await?;
+            let deleted = self.store.delete_policy_unless_newer(name, notify, source).await?;
 
-            if !notify || self.has_watcher() {
-                return Ok(());
+            if deleted.is_none() || !notify || self.has_watcher() {
+                return Ok(deleted);
             }
 
             for r in notify_iam_delete_policy(name).await {
@@ -905,7 +924,7 @@ where
                 }
             }
 
-            Ok(())
+            Ok(deleted)
         })
     }
 
@@ -959,7 +978,7 @@ where
     }
 
     pub fn set_policy<'a>(&'a self, name: &'a str, policy: Policy) -> BoxFuture<'a, Result<OffsetDateTime>> {
-        Box::pin(async move { self.set_policy_at(name, policy, OffsetDateTime::now_utc()).await })
+        Box::pin(async move { self.write_policy(name, policy, None).await })
     }
 
     /// [`Self::set_policy`] stamping the document with `updated_at` (a
@@ -971,11 +990,23 @@ where
         policy: Policy,
         updated_at: OffsetDateTime,
     ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        self.write_policy(name, policy, Some(updated_at))
+    }
+
+    fn write_policy<'a>(
+        &'a self,
+        name: &'a str,
+        policy: Policy,
+        source: Option<OffsetDateTime>,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
         Box::pin(async move {
             if name.ends_with(rustfs_utils::path::GLOBAL_DIR_SUFFIX) {
                 return Err(IamError::InvalidArgument);
             }
-            let updated_at = self.store.set_policy_at(name, policy, updated_at).await?;
+            let updated_at = match source {
+                Some(updated_at) => self.store.set_policy_at(name, policy, updated_at).await?,
+                None => self.store.set_policy(name, policy).await?,
+            };
 
             if !self.has_watcher() {
                 for r in notify_iam_load_policy(name).await {
@@ -1003,10 +1034,28 @@ where
         })
     }
 
-    pub fn delete_user<'a>(&'a self, name: &'a str, notify: bool) -> BoxFuture<'a, Result<()>> {
+    /// Returns when the user was deleted. The other nodes of the site hear of it after that.
+    pub fn delete_user<'a>(&'a self, name: &'a str, notify: bool) -> BoxFuture<'a, Result<OffsetDateTime>> {
         Box::pin(async move {
-            self.store.delete_user(name, UserType::Reg).await?;
+            let deleted_at = self.store.delete_user(name, UserType::Reg).await?;
+            self.notify_for_deleted_user(name, notify).await;
+            Ok(deleted_at)
+        })
+    }
 
+    /// [`Self::delete_user`] for a replicated deletion made at `updated_at`; see `IamCache::delete_user_at`.
+    pub fn delete_user_at<'a>(&'a self, name: &'a str, notify: bool, updated_at: OffsetDateTime) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let deleted = self.store.delete_user_at(name, UserType::Reg, updated_at).await?;
+            if deleted {
+                self.notify_for_deleted_user(name, notify).await;
+            }
+            Ok(deleted)
+        })
+    }
+
+    fn notify_for_deleted_user<'a>(&'a self, name: &'a str, notify: bool) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
             if notify && !self.has_watcher() {
                 for r in notify_iam_delete_user(name).await {
                     if let Some(err) = r.err {
@@ -1014,8 +1063,6 @@ where
                     }
                 }
             }
-
-            Ok::<_, Error>(())
         })
     }
 
@@ -1029,7 +1076,7 @@ where
     pub fn delete_temp_account<'a>(&'a self, access_key: &'a str, notify: bool) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             if !notify || self.has_watcher() {
-                return self.store.delete_user(access_key, UserType::Sts).await;
+                return self.store.delete_user(access_key, UserType::Sts).await.map(|_| ());
             }
 
             let runtime = tokio::runtime::Handle::try_current().map_err(Error::other)?;
@@ -1371,7 +1418,11 @@ where
         name: &'a str,
         status: rustfs_madmin::AccountStatus,
     ) -> BoxFuture<'a, Result<OffsetDateTime>> {
-        Box::pin(async move { self.set_user_status_at(name, status, OffsetDateTime::now_utc()).await })
+        Box::pin(async move {
+            let updated_at = self.store.set_user_status(name, status).await?;
+            self.notify_for_user(name, false).await;
+            Ok::<_, Error>(updated_at)
+        })
     }
 
     /// [`Self::set_user_status`] stamping the identity with `updated_at` (a
@@ -1538,7 +1589,7 @@ where
         name: &'a str,
         opts: UpdateServiceAccountOpts,
     ) -> BoxFuture<'a, Result<OffsetDateTime>> {
-        Box::pin(async move { self.update_service_account_at(name, opts, OffsetDateTime::now_utc()).await })
+        self.write_service_account(name, opts, None)
     }
 
     /// [`Self::update_service_account`] stamping the identity with
@@ -1550,12 +1601,24 @@ where
         opts: UpdateServiceAccountOpts,
         updated_at: OffsetDateTime,
     ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        self.write_service_account(name, opts, Some(updated_at))
+    }
+
+    fn write_service_account<'a>(
+        &'a self,
+        name: &'a str,
+        opts: UpdateServiceAccountOpts,
+        source: Option<OffsetDateTime>,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
         Box::pin(async move {
             if name == SITE_REPLICATOR_SERVICE_ACCOUNT && !opts.allow_site_replicator_account {
                 return Err(IamError::IAMActionNotAllowed);
             }
 
-            let updated_at = self.store.update_service_account_at(name, opts, updated_at).await?;
+            let updated_at = match source {
+                Some(updated_at) => self.store.update_service_account_at(name, opts, updated_at).await?,
+                None => self.store.update_service_account(name, opts).await?,
+            };
 
             self.notify_for_service_account(name).await;
 
@@ -1931,6 +1994,33 @@ where
         access_key: &'a str,
         notify: bool,
     ) -> BoxFuture<'a, Result<Option<OffsetDateTime>>> {
+        self.remove_service_account(access_key, notify, None)
+    }
+
+    /// [`Self::delete_service_account`] for a replicated deletion made at `deleted_at`. Returns whether the account is gone:
+    /// it stays if it was edited after that.
+    pub fn delete_service_account_at<'a>(
+        &'a self,
+        access_key: &'a str,
+        deleted_at: OffsetDateTime,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let deleted = self.remove_service_account(access_key, true, Some(deleted_at)).await?;
+            Ok(deleted.is_some()
+                || self
+                    .store
+                    .get_user(access_key)
+                    .await
+                    .is_none_or(|user| !user.credentials.is_service_account()))
+        })
+    }
+
+    fn remove_service_account<'a>(
+        &'a self,
+        access_key: &'a str,
+        notify: bool,
+        source: Option<OffsetDateTime>,
+    ) -> BoxFuture<'a, Result<Option<OffsetDateTime>>> {
         Box::pin(async move {
             if let Some(u) = self.store.get_user(access_key).await {
                 if !u.credentials.is_service_account() {
@@ -1947,7 +2037,15 @@ where
                 }
             }
 
-            let deleted_at = self.store.delete_service_account_with_revision(access_key).await?;
+            let deleted_at = match source {
+                Some(deleted_at) => {
+                    if !self.store.delete_user_at(access_key, UserType::Svc, deleted_at).await? {
+                        return Ok(None);
+                    }
+                    deleted_at
+                }
+                None => self.store.delete_service_account_with_revision(access_key).await?,
+            };
 
             if notify && !self.has_watcher() {
                 for result in notify_iam_load_service_account(access_key).await {
@@ -1978,7 +2076,7 @@ where
     }
 
     pub fn create_user<'a>(&'a self, access_key: &'a str, args: &'a AddOrUpdateUserReq) -> BoxFuture<'a, Result<OffsetDateTime>> {
-        Box::pin(async move { self.create_user_at(access_key, args, OffsetDateTime::now_utc()).await })
+        Box::pin(async move { self.upsert_regular_user(access_key, args, None, true).await })
     }
 
     /// [`Self::create_user`] stamping the identity with `updated_at` (a
@@ -1991,7 +2089,7 @@ where
         args: &'a AddOrUpdateUserReq,
         updated_at: OffsetDateTime,
     ) -> BoxFuture<'a, Result<OffsetDateTime>> {
-        Box::pin(async move { self.upsert_regular_user(access_key, args, updated_at, true).await })
+        Box::pin(async move { self.upsert_regular_user(access_key, args, Some(updated_at), true).await })
     }
 
     /// Create a regular user, or update its credentials without changing the stored account status.
@@ -2000,17 +2098,14 @@ where
         access_key: &'a str,
         args: &'a AddOrUpdateUserReq,
     ) -> BoxFuture<'a, Result<OffsetDateTime>> {
-        Box::pin(async move {
-            self.upsert_regular_user(access_key, args, OffsetDateTime::now_utc(), false)
-                .await
-        })
+        Box::pin(async move { self.upsert_regular_user(access_key, args, None, false).await })
     }
 
     async fn upsert_regular_user(
         &self,
         access_key: &str,
         args: &AddOrUpdateUserReq,
-        updated_at: OffsetDateTime,
+        source: Option<OffsetDateTime>,
         allow_status_change: bool,
     ) -> Result<OffsetDateTime> {
         let runtime = tokio::runtime::Handle::try_current().map_err(Error::other)?;
@@ -2020,7 +2115,7 @@ where
         #[cfg(test)]
         let notification_probe = crate::LOAD_USER_NOTIFICATION_PROBE.try_with(Arc::clone).ok();
         let operation = async move {
-            iam.create_user_at_inner(&access_key, &args, updated_at, allow_status_change)
+            iam.create_user_at_inner(&access_key, &args, source, allow_status_change)
                 .await
         };
         #[cfg(test)]
@@ -2039,7 +2134,7 @@ where
         &self,
         access_key: &str,
         args: &AddOrUpdateUserReq,
-        updated_at: OffsetDateTime,
+        source: Option<OffsetDateTime>,
         allow_status_change: bool,
     ) -> Result<OffsetDateTime> {
         if !is_access_key_valid(access_key) {
@@ -2060,7 +2155,7 @@ where
 
         let (updated_at, secret_changed, parent_guard) = self
             .store
-            .add_user_at_with_secret_change(access_key, args, updated_at, allow_status_change)
+            .add_user_at_with_secret_change(access_key, args, source, allow_status_change)
             .await?;
         if secret_changed {
             self.revoke_sts_sessions_for_parent(access_key).await?;
@@ -2297,7 +2392,10 @@ where
     }
 
     pub fn add_users_to_group<'a>(&'a self, group: &'a str, users: Vec<String>) -> BoxFuture<'a, Result<OffsetDateTime>> {
-        Box::pin(async move { self.add_users_to_group_at(group, users, OffsetDateTime::now_utc()).await })
+        Box::pin(async move {
+            self.add_users_to_group_at(group, users, crate::storage_api::local_edit_stamp(None))
+                .await
+        })
     }
 
     /// [`Self::add_users_to_group`] stamping the group with `updated_at` (a
@@ -2321,7 +2419,10 @@ where
     }
 
     pub fn remove_users_from_group<'a>(&'a self, group: &'a str, users: Vec<String>) -> BoxFuture<'a, Result<OffsetDateTime>> {
-        Box::pin(async move { self.remove_users_from_group_at(group, users, OffsetDateTime::now_utc()).await })
+        Box::pin(async move {
+            self.remove_users_from_group_at(group, users, crate::storage_api::local_edit_stamp(None))
+                .await
+        })
     }
 
     /// [`Self::remove_users_from_group`] stamping the group with `updated_at`
@@ -2359,7 +2460,10 @@ where
     }
 
     pub fn set_group_status<'a>(&'a self, group: &'a str, enable: bool) -> BoxFuture<'a, Result<OffsetDateTime>> {
-        Box::pin(async move { self.set_group_status_at(group, enable, OffsetDateTime::now_utc()).await })
+        Box::pin(async move {
+            self.set_group_status_at(group, enable, crate::storage_api::local_edit_stamp(None))
+                .await
+        })
     }
 
     /// [`Self::set_group_status`] stamping the group with `updated_at` (a
@@ -2471,10 +2575,7 @@ where
         is_group: bool,
         policy: &'a str,
     ) -> BoxFuture<'a, Result<OffsetDateTime>> {
-        Box::pin(async move {
-            self.policy_db_set_at(name, user_type, is_group, policy, OffsetDateTime::now_utc())
-                .await
-        })
+        Box::pin(async move { self.write_policy_mapping(name, user_type, is_group, policy, None).await })
     }
 
     /// [`Self::policy_db_set`] stamping the mapping with `updated_at` (a
@@ -2487,11 +2588,26 @@ where
         policy: &'a str,
         updated_at: OffsetDateTime,
     ) -> BoxFuture<'a, Result<OffsetDateTime>> {
+        self.write_policy_mapping(name, user_type, is_group, policy, Some(updated_at))
+    }
+
+    fn write_policy_mapping<'a>(
+        &'a self,
+        name: &'a str,
+        user_type: UserType,
+        is_group: bool,
+        policy: &'a str,
+        source: Option<OffsetDateTime>,
+    ) -> BoxFuture<'a, Result<OffsetDateTime>> {
         Box::pin(async move {
-            let updated_at = self
-                .store
-                .policy_db_set_at(name, user_type, is_group, policy, updated_at)
-                .await?;
+            let updated_at = match source {
+                Some(updated_at) => {
+                    self.store
+                        .policy_db_set_at(name, user_type, is_group, policy, updated_at)
+                        .await?
+                }
+                None => self.store.policy_db_set(name, user_type, is_group, policy).await?,
+            };
 
             if !self.has_watcher() {
                 for r in notify_iam_load_policy_mapping(name, user_type.to_u64(), is_group).await {
@@ -9738,7 +9854,7 @@ mod tests {
                 let iam = Arc::clone(&iam);
                 tokio::spawn(async move {
                     match mutation {
-                        "delete" => iam.delete_user(parent, false).await,
+                        "delete" => iam.delete_user(parent, false).await.map(|_| ()),
                         "disable" => iam
                             .set_user_status(parent, rustfs_madmin::AccountStatus::Disabled)
                             .await
@@ -10079,7 +10195,7 @@ mod tests {
                     let iam = Arc::clone(&iam);
                     tokio::spawn(async move {
                         if deleting {
-                            iam.delete_user(parent, false).await
+                            iam.delete_user(parent, false).await.map(|_| ())
                         } else {
                             let probe = IamSys::<StsTestMockStore>::load_user_notification_probe(0, false, false);
                             crate::LOAD_USER_NOTIFICATION_PROBE

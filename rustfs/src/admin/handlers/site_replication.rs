@@ -64,8 +64,7 @@ use rustfs_gateway_types::persistence::{
 use rustfs_gateway_types::persistence::{PersistedReplicationConfiguration, PersistedReplicationRule};
 use rustfs_iam::error::is_err_no_such_service_account;
 use rustfs_iam::federation::OIDC_VIRTUAL_PARENT_CLAIM;
-use rustfs_iam::store::object::ObjectStore;
-use rustfs_iam::store::user_type_from_sr_wire;
+use rustfs_iam::store::{UserType, object::ObjectStore, user_type_from_sr_wire};
 use rustfs_iam::sys::{
     IamSys, NewServiceAccountOpts, SITE_REPLICATOR_SERVICE_ACCOUNT, UpdateServiceAccountOpts, get_claims_from_token_with_secret,
 };
@@ -7171,7 +7170,8 @@ fn apply_iam_item(item: SRIAMItem) -> BoxFuture<'static, S3Result<()>> {
 
 /// The stamp a replicated write persists on the record: the item's source
 /// `updated_at`, or the local clock for an item from a peer that predates
-/// timestamps (those keep last-writer-wins, see [`judge_iam_item_staleness`]).
+/// timestamps (those keep last-writer-wins, see [`judge_iam_item_staleness`],
+/// except against a record from a site whose clock is ahead of this one).
 fn replicated_write_stamp(incoming_updated_at: Option<OffsetDateTime>) -> OffsetDateTime {
     incoming_updated_at.unwrap_or_else(OffsetDateTime::now_utc)
 }
@@ -7199,28 +7199,30 @@ fn apply_iam_policy_item<'a>(
         if judge_iam_item_staleness(local_updated_at, incoming_updated_at) == IamItemVerdict::SkipStale {
             return Ok(IamItemVerdict::SkipStale);
         }
-        if let Some(policy) = policy {
-            let policy_bytes =
-                serde_json::to_vec(&policy).map_err(|e| s3_error!(InvalidRequest, "invalid policy body: {}", e))?;
-            let policy =
-                Policy::from_stored_json(&policy_bytes).map_err(|e| s3_error!(InvalidRequest, "invalid policy body: {}", e))?;
-            policy
-                .validate()
-                .map_err(|e| s3_error!(InvalidRequest, "invalid policy body: {}", e))?;
-            iam_sys
-                .set_policy_at(name, policy, replicated_write_stamp(incoming_updated_at))
-                .await
-                .map_err(ApiError::from)?;
-        } else {
+        let Some(policy) = policy else {
             // Idempotent delete: the retry drain replays recorded deletions, and
             // an entity already absent here IS the converged outcome — erroring
             // would wedge the replay forever (backlog#2071).
-            match iam_sys.delete_policy(name, true).await {
-                Ok(()) => {}
-                Err(err) if rustfs_iam::error::is_err_no_such_policy(&err) => {}
-                Err(err) => return Err(ApiError::from(err).into()),
-            }
-        }
+            return match iam_sys
+                .delete_policy_at(name, replicated_write_stamp(incoming_updated_at))
+                .await
+            {
+                Ok(true) => Ok(IamItemVerdict::Apply),
+                Ok(false) => Ok(IamItemVerdict::SkipStale),
+                Err(err) if rustfs_iam::error::is_err_no_such_policy(&err) => Ok(IamItemVerdict::Apply),
+                Err(err) => Err(ApiError::from(err).into()),
+            };
+        };
+        let policy_bytes = serde_json::to_vec(&policy).map_err(|e| s3_error!(InvalidRequest, "invalid policy body: {}", e))?;
+        let policy =
+            Policy::from_stored_json(&policy_bytes).map_err(|e| s3_error!(InvalidRequest, "invalid policy body: {}", e))?;
+        policy
+            .validate()
+            .map_err(|e| s3_error!(InvalidRequest, "invalid policy body: {}", e))?;
+        iam_sys
+            .set_policy_at(name, policy, replicated_write_stamp(incoming_updated_at))
+            .await
+            .map_err(ApiError::from)?;
         Ok(IamItemVerdict::Apply)
     })
 }
@@ -7236,6 +7238,13 @@ fn apply_iam_policy_mapping_item<'a>(
             return Err(s3_error!(InvalidRequest, "policyMapping is required"));
         };
         let user_type = user_type_from_sr_wire(mapping.user_type).ok_or_else(|| s3_error!(InvalidRequest, "invalid userType"))?;
+        // Other products leave the type of a group mapping open. It is the record of a regular mapping, which keeps the time
+        // of a detachment.
+        let user_type = if user_type == UserType::None {
+            UserType::Reg
+        } else {
+            user_type
+        };
         // Judge the item against the stored mapping's timestamp so a delayed older
         // attach (or an older detach, `policy == ""`) cannot overwrite a newer one
         // (backlog#2291). A detach removes the mapping outright, so once it is
@@ -7427,7 +7436,10 @@ fn apply_iam_user_item<'a>(
         }
         let stamp = replicated_write_stamp(incoming_updated_at);
         if user.is_delete_req {
-            iam_sys.delete_user(&user.access_key, true).await.map_err(ApiError::from)?;
+            let deleted = iam_sys.delete_user_at(&user.access_key, true, stamp).await;
+            if !deleted.map_err(ApiError::from)? {
+                return Ok(IamItemVerdict::SkipStale);
+            }
         } else {
             let Some(mut user_req) = user.user_req else {
                 return Err(s3_error!(InvalidRequest, "userReq is required"));
@@ -7594,11 +7606,12 @@ fn apply_iam_service_account_item<'a>(
             {
                 return Ok(IamItemVerdict::SkipStale);
             }
-            iam_sys
-                .delete_service_account(&delete.access_key, true)
-                .await
-                .map_err(ApiError::from)?;
-            return Ok(IamItemVerdict::Apply);
+            let gone = iam_sys.delete_service_account_at(&delete.access_key, stamp).await;
+            return Ok(if gone.map_err(ApiError::from)? {
+                IamItemVerdict::Apply
+            } else {
+                IamItemVerdict::SkipStale
+            });
         }
 
         Err(s3_error!(InvalidRequest, "serviceAccountChange is empty"))

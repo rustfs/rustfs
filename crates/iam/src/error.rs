@@ -279,6 +279,21 @@ impl From<base64_simd::Error> for Error {
     }
 }
 
+/// The error of a record that was read but cannot be decoded.
+pub(crate) fn undecodable(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
+    Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
+/// Whether a record was read but cannot be decrypted or parsed. Never true for a read that failed, which says nothing
+/// about the record: those errors come from [`IamStorageError`] and are of the kind `Other`.
+pub(crate) fn is_err_undecodable(err: &Error) -> bool {
+    match err {
+        Error::CryptoError(_) => true,
+        Error::Io(err) => err.kind() == std::io::ErrorKind::InvalidData,
+        _ => false,
+    }
+}
+
 pub fn is_err_config_not_found(err: &Error) -> bool {
     matches!(err, Error::ConfigNotFound)
 }
@@ -315,6 +330,19 @@ pub fn is_err_no_such_service_account(err: &Error) -> bool {
 mod tests {
     use super::*;
     use std::io::{Error as IoError, ErrorKind};
+
+    #[test]
+    fn a_failed_read_is_no_undecodable_record() {
+        assert!(is_err_undecodable(&undecodable("damaged")));
+        for failed in [
+            IamStorageError::ErasureReadQuorum,
+            IamStorageError::FileCorrupt,
+            IamStorageError::other(IoError::new(ErrorKind::InvalidData, "read failed")),
+            IamStorageError::Io(IoError::new(ErrorKind::InvalidData, "read failed")),
+        ] {
+            assert!(!is_err_undecodable(&Error::from(failed)));
+        }
+    }
 
     #[test]
     fn test_iam_error_to_io_error_conversion() {

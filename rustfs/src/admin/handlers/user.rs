@@ -630,7 +630,7 @@ impl Operation for RemoveUser {
             return Err(s3_error!(InvalidArgument, "cannot remove a service account"));
         }
 
-        iam_store.delete_user(ak, true).await.map_err(iam_error_to_s3_error)?;
+        let deleted_at = iam_store.delete_user(ak, true).await.map_err(iam_error_to_s3_error)?;
         let revocation_context = crate::admin::runtime_sources::app_context_from_envelope(req.envelope());
         let revocation =
             crate::app::express_usecase::revoke_express_principal_cluster_wide(revocation_context.as_deref(), [ak]).await;
@@ -643,7 +643,7 @@ impl Operation for RemoveUser {
                 user_req: None,
                 api_version: Some(SITE_REPL_API_VERSION.to_string()),
             }),
-            updated_at: Some(time::OffsetDateTime::now_utc()),
+            updated_at: Some(deleted_at),
             api_version: Some(SITE_REPL_API_VERSION.to_string()),
             ..Default::default()
         })

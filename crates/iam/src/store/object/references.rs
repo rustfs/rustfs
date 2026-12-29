@@ -359,6 +359,7 @@ impl ObjectStore {
         name: &str,
         owner: &UserEdit,
         transactions: super::initial_access::GroupTransactions,
+        deleted_at: time::OffsetDateTime,
     ) -> Result<()> {
         let parents = if distributed(&self.api()) {
             std::slice::from_ref(&owner.guard)
@@ -368,7 +369,8 @@ impl ObjectStore {
         for (group, mut edit) in transactions.0 {
             let mut current = edit.lock_record(&group).await?.group;
             current.members.retain(|member| member != name);
-            current.update_at = Some(time::OffsetDateTime::now_utc());
+            // Never backwards: a change older than the last one of the group must stay stale.
+            current.update_at = current.update_at.max(Some(deleted_at));
             owner.ensure_live()?;
             edit.save_with_parents(&current, parents).await?;
         }
@@ -430,7 +432,12 @@ impl ObjectStore {
         self.finish_mfa_removal(name, owner, &target, opts, enrollment, tag).await
     }
 
-    pub(super) async fn delete_referenced_user(&self, name: &str, observed: Option<Option<&UserIdentity>>) -> Result<()> {
+    pub(super) async fn delete_referenced_user(
+        &self,
+        name: &str,
+        observed: Option<Option<&UserIdentity>>,
+        deleted_at: time::OffsetDateTime,
+    ) -> Result<()> {
         validate_iam_record_name(name)?;
         if crate::is_root_access_key(name) || crate::manager::is_virtual_parent_id(name) {
             return Err(Error::IAMActionNotAllowed);
@@ -498,7 +505,7 @@ impl ObjectStore {
             return Err(Error::UserRevisionMismatch);
         }
         if let Some(identity) = revision {
-            Box::pin(self.retire_user_grants(name, &owner, transactions)).await?;
+            Box::pin(self.retire_user_grants(name, &owner, transactions, deleted_at)).await?;
             if let EnrollmentRevision::Stored(enrollment) = enrollment {
                 if intent_tag.is_none() {
                     let intent = MfaRemoval {

@@ -581,6 +581,135 @@ async fn durable_iam_state_apply_iam_item_applies_delayed_in_order_updates_throu
     clear_seeded_state().await;
 }
 
+/// Site replication judges an item before the record is locked. The write itself must not undo a newer edit, and an
+/// edit made here has to be later than a record from a site whose clock is ahead.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_records_keep_the_newest_edit_in_any_order_of_writes() {
+    publish_ready_iam_context().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let now = OffsetDateTime::now_utc();
+    let (older, ahead) = (now - time::Duration::minutes(5), now + time::Duration::minutes(5));
+    let policy = |action: &str| {
+        let document = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["{action}"],"Resource":["arn:aws:s3:::*"]}}]}}"#
+        );
+        Policy::parse_config(document.as_bytes()).expect("policy")
+    };
+    let user = |secret: &str| user_req(secret, rustfs_madmin::AccountStatus::Enabled);
+
+    for name in ["order-a", "order-b"] {
+        iam.set_policy_at(name, policy("s3:GetObject"), ahead)
+            .await
+            .expect("newer policy");
+        assert_eq!(
+            iam.set_policy_at(name, policy("s3:PutObject"), older)
+                .await
+                .expect("late policy"),
+            ahead
+        );
+    }
+    let document = iam.get_policy_doc("order-a").await.expect("policy document");
+    assert_eq!(document.update_date, Some(ahead));
+    assert!(iam.set_policy("order-a", policy("s3:PutObject")).await.expect("local policy") > ahead);
+
+    iam.create_user_at("order-user", &user("newerSecret123"), ahead)
+        .await
+        .expect("newer user");
+    iam.create_user_at("order-user", &user("olderSecret123"), older)
+        .await
+        .expect("late user");
+    let status = rustfs_madmin::AccountStatus::Disabled;
+    iam.set_user_status_at("order-user", status, older)
+        .await
+        .expect("late status");
+    let stored = iam.get_user("order-user").await.expect("user");
+    assert_eq!(stored.credentials.secret_key, "newerSecret123");
+    assert_eq!((stored.credentials.status.as_str(), stored.update_at), ("on", Some(ahead)));
+
+    let map = |policy, at| iam.policy_db_set_at("order-user", rustfs_iam::store::UserType::Reg, false, policy, at);
+    map("order-a", ahead).await.expect("newer mapping");
+    map("order-b", older).await.expect("late mapping");
+    map("", older).await.expect("late detach");
+    let mapping = iam
+        .get_mapped_policy_record("order-user", rustfs_iam::store::UserType::Reg, false)
+        .await
+        .expect("mapping");
+    assert_eq!((mapping.policies.as_str(), mapping.update_at), ("order-a", ahead));
+
+    assert!(
+        iam.create_user("order-user", &user("localSecret1234"))
+            .await
+            .expect("local user")
+            > ahead
+    );
+    let detached = iam
+        .policy_db_set("order-user", rustfs_iam::store::UserType::Reg, false, "order-b")
+        .await
+        .expect("local mapping");
+    assert!(detached > ahead);
+}
+
+/// Deleting a user changes its groups. They take the time that the deletion has at its source, so that a change made there
+/// since still counts here. A group with a later time keeps that.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_a_replicated_user_deletion_dates_the_groups_of_the_user() {
+    publish_ready_iam_context().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let start = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let at = |minutes| start + time::Duration::minutes(minutes);
+    let user = "sr-dated-user";
+    let request = user_req("dated-secret-key-123", rustfs_madmin::AccountStatus::Enabled);
+    iam.create_user_at(user, &request, at(1)).await.expect("user");
+    let groups = [("sr-dated-older", at(2), at(5)), ("sr-dated-newer", at(7), at(7))];
+    for (group, changed_at, _) in groups {
+        iam.add_users_to_group_at(group, vec![user.to_string()], changed_at)
+            .await
+            .expect("group");
+    }
+
+    assert!(iam.delete_user_at(user, true, at(5)).await.expect("replicated deletion"));
+    for (name, _, expected) in groups {
+        for source in ["cache", "storage"] {
+            let group = iam.get_group_info(name).await.expect("group");
+            assert_eq!((group.members.len(), group.update_at), (0, Some(expected)), "{name} in the {source}");
+            iam.load_group(name).await.expect("read the group from storage");
+        }
+    }
+}
+
+/// An attachment is judged before a detachment that arrives at the same moment, and written after it. Other products leave the
+/// type of a group mapping open.
+#[tokio::test]
+#[serial]
+async fn durable_iam_state_an_older_attachment_does_not_follow_a_replicated_detachment() {
+    use rustfs_iam::store::UserType;
+    publish_ready_iam_context().await;
+    seed_two_peer_state_for_iam_apply().await;
+    let iam = current_iam_handle().expect("test IAM");
+    let start = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let at = |minutes| start + time::Duration::minutes(minutes);
+    let group = "sr-detached-group";
+    iam.add_users_to_group_at(group, Vec::new(), at(0)).await.expect("group");
+    let mapping = |policy: &str, minutes| SRIAMItem {
+        policy_mapping: Some(SRPolicyMapping {
+            user_or_group: group.to_string(),
+            user_type: -1,
+            is_group: true,
+            policy: policy.to_string(),
+            ..Default::default()
+        }),
+        ..sr_item("policy-mapping", at(minutes))
+    };
+    apply_iam_item(mapping("readonly", 1)).await.expect("attach");
+    apply_iam_item(mapping("", 3)).await.expect("detach");
+    let late = iam.policy_db_set_at(group, UserType::Reg, true, "readonly", at(2)).await;
+    assert_eq!(late.expect("late attachment"), at(3));
+    assert!(iam.get_mapped_policy_record(group, UserType::Reg, true).await.is_none());
+    clear_seeded_state().await;
+}
+
 #[tokio::test]
 #[serial]
 async fn durable_iam_state_apply_group_member_add_preserves_a_disabled_group_status() {

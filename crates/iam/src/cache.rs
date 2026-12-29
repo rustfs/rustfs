@@ -76,6 +76,7 @@ pub struct Cache {
     pub(crate) initial_access: tokio::sync::RwLock<Option<crate::store::object::initial_access::Activation>>,
     reload_changes: Mutex<Weak<Mutex<ReloadChanges>>>,
     service_account_mutation_lock: AsyncMutex<()>,
+    policy_mutation_lock: AsyncMutex<()>,
     sts_account_mutation_locks: Arc<MutationLockRegistry>,
     parent_mutation_locks: Arc<MutationLockRegistry>,
 }
@@ -134,6 +135,7 @@ impl Default for Cache {
             initial_access: tokio::sync::RwLock::new(None),
             reload_changes: Mutex::new(Weak::new()),
             service_account_mutation_lock: AsyncMutex::new(()),
+            policy_mutation_lock: AsyncMutex::new(()),
             sts_account_mutation_locks: Arc::new(MutationLockRegistry::default()),
             parent_mutation_locks: Arc::new(MutationLockRegistry::default()),
         }
@@ -208,6 +210,13 @@ impl Cache {
 
     pub(crate) fn service_account_mutation_lock(&self) -> &AsyncMutex<()> {
         &self.service_account_mutation_lock
+    }
+
+    /// Orders writes of policy documents and of policy mappings within this process. No other lock of this process is taken
+    /// under it, only those of the stored records. Between the nodes of a site a policy document is ordered by the lock of
+    /// its record. A mapping is not: two nodes can judge an edit by the same stored time, and the one that writes last wins.
+    pub(crate) fn policy_mutation_lock(&self) -> &AsyncMutex<()> {
+        &self.policy_mutation_lock
     }
 
     pub(crate) fn sts_account_mutation_lock(&self, access_key: &str) -> Arc<AsyncMutex<MutationLockState>> {
