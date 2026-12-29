@@ -73,7 +73,7 @@ pub(in crate::set_disk) use super::metadata_read::{
 };
 #[cfg(test)]
 use crate::bucket::lifecycle::lifecycle::TRANSITION_COMPLETE;
-use crate::cluster::rpc::remote_disk::{RenameBatchClientItem, RenameBatchStartError};
+use crate::cluster::rpc::remote_disk::{RenameBatchClientItem, RenameBatchFailure, RenameBatchStartError};
 #[cfg(test)]
 use crate::diagnostics::get::GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_MISSING_PAYLOAD;
 #[cfg(test)]
@@ -5726,7 +5726,7 @@ impl SetDisks {
                         let first = stream.first_reply();
                         let consume = async move {
                             let mut remaining = entries.into_iter().map(Some).collect::<Vec<_>>();
-                            loop {
+                            let (dispatch_state, error) = loop {
                                 match stream.next_outcome().await {
                                     Ok(Some(batch_outcome)) => {
                                         if let Some(entry) = remaining.iter_mut().find(|entry| {
@@ -5739,19 +5739,27 @@ impl SetDisks {
                                             let _ = outcome_tx.send(outcome).await;
                                         }
                                     }
-                                    Ok(None) => break,
-                                    Err(_) => break,
+                                    Ok(None) => break (RenameDispatchState::MayHavePublished, DiskError::Unexpected),
+                                    Err(RenameBatchFailure::Ambiguous(error)) => {
+                                        break (RenameDispatchState::MayHavePublished, error);
+                                    }
+                                    Err(RenameBatchFailure::Rejected(error)) => {
+                                        break (RenameDispatchState::RejectedBeforePublication, error);
+                                    }
                                 }
+                            };
+                            if matches!(dispatch_state, RenameDispatchState::MayHavePublished) {
+                                rustfs_io_metrics::record_ecstore_rename_batch_may_have_published(
+                                    remaining.iter().flatten().count(),
+                                );
                             }
-                            let remaining_items = remaining.iter().flatten().count();
-                            rustfs_io_metrics::record_ecstore_rename_batch_may_have_published(remaining_items);
                             for (slot, observation) in remaining.into_iter().flatten() {
-                                let result = Err(DiskError::Unexpected);
+                                let result = Err(error.clone());
                                 observation.finish(&result);
                                 let _ = outcome_tx
                                     .send(SlotRenameOutcome {
                                         slot: slot.prepared.context.slot,
-                                        dispatch_state: RenameDispatchState::MayHavePublished,
+                                        dispatch_state,
                                         completion: Ok(result),
                                     })
                                     .await;

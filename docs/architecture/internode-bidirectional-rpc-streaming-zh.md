@@ -85,7 +85,11 @@ Ready 后优先处理入站回复。若发送端先关闭，停止准入，尚�
 
 现有[重命名计划和结果汇总](../../crates/ecstore/src/set_disk/core/io_primitives.rs)按对端聚合一次操作中同源、同目标的合格槽位。[远程客户端](../../crates/ecstore/src/cluster/rpc/remote_disk.rs)每组发起一次调用，可提前收到逐盘结果。实验性的 [RenameDataStream](../../crates/ecstore/src/cluster/rpc/rename_stream.rs) 可在同一条流中交错处理不同 PUT。保留批量开关并在参与节点上设置 `RUSTFS_EXPERIMENTAL_RENAME_DATA_STREAM=true` 后重启，仅对具备资格的前台 TLS 批次生效。超出帧预算的批次沿用原路径。
 
-[接收端](../../rustfs/src/storage/rpc/node_service/rename_stream.rs) 在 ID 0 的就绪帧中返回本次会话的 UUID。每次提交有递增的批次 ID，每个结果携带对应批次及原盘位索引。等待窗口受原派发期限约束。已发送后取消等待者仍保留配额，直到所有结果返回或会话终止。缺失结果按原协调器的不确定提交规则处理。
+[接收端](../../rustfs/src/storage/rpc/node_service/rename_stream.rs) 要求客户端声明 `x-rustfs-rename-stream-version: 2`，在 ID 0 的 `ready_session_v2` 帧中返回本次会话的 UUID。旧客户端会收到 `UNIMPLEMENTED`，新客户端收到 v1 就绪帧时也会在写入交接前回退到已认证的批量 RPC。对端缺少启动代际、会话已满或交接前连接退役时，同样可在剩余预算内回退。鉴权或校验失败不能作为回退依据。
+
+每次提交使用递增的批次 ID。接收端用本机单调时钟计算签名字段 `timeout_ms` 指定的准入时限，计入等待磁盘组许可的时间。发送端保留原磁盘和达到仲裁后的派发期限，等到窗口、进程许可及发送顺序后再次检查会话。已验证批次在磁盘派发前被拒绝时，只向对应批次返回 gRPC 错误码。收到任何盘位结果后，整批拒绝即无效。没有批次 ID 的终止状态仍按缺失盘位提交结果不确定处理。
+
+会话到期、TLS 轮换或优雅关停时，接收端停止接收新批次，继续送回已接收任务的回执。发送端在会话到期前停止新交接，并在会话寿命后再保留一个磁盘超时周期接收回执。已发送后取消等待者仍保留配额，直到所有结果返回或会话终止。
 
 RenameDataStream 请求上限取 128 KiB 和 `RUSTFS_INTERNODE_RPC_MAX_MESSAGE_SIZE` 中的较小值。小对象覆盖写也可能返回已迁移旧对象的完整元数据，因此响应使用节点间消息上限，默认 100 MiB。就绪握手不协商限制。所有节点支持独立响应上限且配置一致后才可启用，并为并发大回执预留内存。超过任一端限制的回执仍可能在发布后导致会话终止，提交结果不确定时不得重放写入。
 

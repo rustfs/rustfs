@@ -21,6 +21,7 @@ use super::client::{
     rpc_audience_for_addr_shared,
 };
 use super::http_auth::sign_rename_stream_frame;
+use super::remote_disk::RenameBatchFailure;
 use crate::disk::error::{DiskError, Result};
 use futures::{
     FutureExt,
@@ -39,14 +40,14 @@ use rustfs_tls_runtime::{TlsGeneration, load_global_outbound_tls_generation};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, OnceLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{
     sync::{Semaphore, SemaphorePermit, mpsc, oneshot},
     time::Instant,
 };
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
-use tonic::{Code, Streaming};
+use tonic::Code;
 use uuid::Uuid;
 
 static GROUPS: Semaphore = Semaphore::const_new(256);
@@ -57,14 +58,35 @@ pub(super) struct PeerWrites {
 }
 
 #[derive(Debug)]
-struct Session {
+enum Session {
+    Open(Arc<Channel>),
+    Unsupported(Lease),
+}
+
+#[derive(Debug)]
+struct Lease {
+    addr: Arc<str>,
     connection: GrpcConnectionState,
     snapshot: GrpcConnectionSnapshot,
     tls: TlsGeneration,
     epoch: Uuid,
     expires: Instant,
-    // None caches a pre-dispatch UNIMPLEMENTED from an older peer.
-    channel: Option<Arc<Channel>>,
+}
+
+impl Lease {
+    fn current(&self) -> bool {
+        Instant::now() < self.expires
+            && !self.connection.transport_closed()
+            && self.connection.snapshot() == Some(self.snapshot)
+            && self.tls == load_global_outbound_tls_generation()
+            && Some(self.epoch) == peer_authenticated_boot_epoch_for_addr(&self.addr)
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum Submission {
+    Sent(Replies),
+    Unsent(RenameDataBatchRequest),
 }
 
 #[derive(Debug)]
@@ -74,7 +96,7 @@ pub(super) struct Channel {
     window: Arc<Semaphore>,
     audience: Arc<str>,
     session: Uuid,
-    epoch: Uuid,
+    lease: Lease,
     state: Arc<Mutex<State>>,
 }
 
@@ -104,7 +126,7 @@ impl FirstReply {
 #[derive(Debug)]
 pub(super) struct Replies {
     pub(super) first: FirstReply,
-    pub(super) rx: mpsc::Receiver<RenameDataBatchResult>,
+    pub(super) rx: mpsc::Receiver<std::result::Result<RenameDataBatchResult, RenameBatchFailure>>,
 }
 
 // Peer and process permits bound the number of tickets. A ticket holds
@@ -183,7 +205,7 @@ struct State {
 #[derive(Debug)]
 struct Pending {
     remaining: u16,
-    reply: mpsc::Sender<RenameDataBatchResult>,
+    reply: mpsc::Sender<std::result::Result<RenameDataBatchResult, RenameBatchFailure>>,
     first: Option<FirstReply>,
     _group: SemaphorePermit<'static>,
     _window: tokio::sync::OwnedSemaphorePermit,
@@ -203,23 +225,38 @@ impl Drop for Reader {
 
 impl Reader {
     fn deliver(&self, frame: RenameStreamResponse) -> Result<()> {
-        let Some(Outcome::Item(item)) = frame.result else {
-            return Err(DiskError::Unexpected);
-        };
         let mut state = self.0.lock();
         let group = state.pending.get_mut(&frame.request_id).ok_or(DiskError::Unexpected)?;
-        let bit = 1u16.checked_shl(item.item_index).ok_or(DiskError::Unexpected)?;
-        if group.remaining & bit == 0 {
-            return Err(DiskError::Unexpected);
-        }
+        let (reply, remaining) = match frame.result {
+            Some(Outcome::Item(item)) => {
+                let bit = 1u16.checked_shl(item.item_index).ok_or(DiskError::Unexpected)?;
+                if group.remaining & bit == 0 {
+                    return Err(DiskError::Unexpected);
+                }
+                (Ok(item), group.remaining & !bit)
+            }
+            // Once a slot has replied the batch cannot have been rejected as a whole.
+            Some(Outcome::RejectedCode(code)) if group.first.is_some() => {
+                let code = Code::from_i32(code);
+                if !matches!(
+                    code,
+                    Code::InvalidArgument | Code::FailedPrecondition | Code::DeadlineExceeded | Code::Unavailable
+                ) {
+                    return Err(DiskError::Unexpected);
+                }
+                let status = tonic::Status::new(code, "rename batch rejected before publication");
+                (Err(RenameBatchFailure::Rejected(status.into())), 0)
+            }
+            _ => return Err(DiskError::Unexpected),
+        };
         // Each receiver has one place per requested slot. Cancellation of
         // one waiter must not discard work or stop replies to sibling groups.
-        if matches!(group.reply.try_send(item), Err(mpsc::error::TrySendError::Full(_))) {
+        if matches!(group.reply.try_send(reply), Err(mpsc::error::TrySendError::Full(_))) {
             return Err(DiskError::Unexpected);
         }
         let first = group.first.take();
-        group.remaining &= !bit;
-        let completed = if group.remaining == 0 {
+        group.remaining = remaining;
+        let completed = if remaining == 0 {
             state.pending.remove(&frame.request_id)
         } else {
             None
@@ -234,11 +271,32 @@ impl Reader {
         Ok(())
     }
 
-    async fn drain(self, mut input: Streaming<RenameStreamResponse>) {
-        while let Ok(Some(frame)) = input.message().await {
-            if self.deliver(frame).is_err() {
-                break;
+    async fn drain(
+        self,
+        mut input: impl tokio_stream::Stream<Item = std::result::Result<RenameStreamResponse, tonic::Status>> + Unpin,
+        end: Instant,
+    ) {
+        loop {
+            let error = match tokio::time::timeout_at(end, input.next()).await {
+                Ok(Some(Ok(frame))) => match self.deliver(frame) {
+                    Ok(()) => continue,
+                    Err(error) => error,
+                },
+                Ok(Some(Err(status))) => status.into(),
+                Ok(None) => return,
+                Err(_) => DiskError::Timeout,
+            };
+            // A terminal status has no request ID. Preserve the cause without
+            // claiming that any of the missing slots did not publish.
+            let pending = {
+                let mut state = self.0.lock();
+                state.closed = true;
+                std::mem::take(&mut state.pending)
+            };
+            for group in pending.into_values() {
+                let _ = group.reply.try_send(Err(RenameBatchFailure::Ambiguous(error.clone())));
             }
+            return;
         }
     }
 }
@@ -269,7 +327,7 @@ impl Channel {
         slots: u16,
         deadline: Instant,
         dispatch: impl FnOnce() -> Result<()>,
-    ) -> Result<Replies> {
+    ) -> Result<Submission> {
         // Wait inside the caller's original dispatch budget. Reserve the peer
         // window first so a slow node cannot monopolize the process budget.
         if Instant::now() >= deadline {
@@ -295,28 +353,34 @@ impl Channel {
         let mut turn = self.reserve_turn()?;
         let id = turn.id;
         let remaining = deadline.saturating_duration_since(Instant::now()).min(RENAME_STREAM_LIFETIME);
-        let expires = SystemTime::now().duration_since(UNIX_EPOCH).map_err(DiskError::other)? + remaining;
+        let timeout_ms = u32::try_from(remaining.as_millis()).map_err(DiskError::other)?;
+        if timeout_ms == 0 {
+            return Err(DiskError::Timeout);
+        }
         let mut frame = RenameStreamRequest {
             request_id: id,
             batch: Some(batch),
-            expires_at_ms: u64::try_from(expires.as_millis()).map_err(DiskError::other)?,
+            timeout_ms,
             ..Default::default()
         };
         let signing_started = rustfs_io_metrics::put_stage_timer();
-        sign_rename_stream_frame(&mut frame, self.session, &self.audience, self.epoch).map_err(DiskError::other)?;
+        sign_rename_stream_frame(&mut frame, self.session, &self.audience, self.lease.epoch).map_err(DiskError::other)?;
         let signed = rustfs_io_metrics::put_stage_timer();
         if !frame.fits_stream_limit() || slots == 0 {
             return Err(DiskError::Unexpected);
         }
         turn.wait(deadline).await?;
         let order_acquired = rustfs_io_metrics::put_stage_timer();
-        let wire = self.wire.try_reserve().map_err(|_| DiskError::DiskOngoingReq)?;
+        let wire = self.wire.try_reserve();
         let (reply, rx) = mpsc::channel(usize::try_from(slots.count_ones()).map_err(DiskError::other)?);
         let first = FirstReply::default();
         let mut state = self.state.lock();
-        if state.closed || self.wire.is_closed() {
-            return Err(DiskError::DiskOngoingReq);
-        }
+        let Some(wire) = wire
+            .ok()
+            .filter(|_| !state.closed && !self.wire.is_closed() && self.lease.current())
+        else {
+            return Ok(Submission::Unsent(frame.batch.ok_or(DiskError::Unexpected)?));
+        };
         // No yield or fallible operation between marking uncertainty and handoff.
         dispatch()?;
         turn.sent = true;
@@ -353,110 +417,159 @@ impl Channel {
                 metrics::record_put_object_stage_duration(stage, to.duration_since(from).as_secs_f64() * 1000.0);
             }
         }
-        Ok(Replies { first, rx })
+        Ok(Submission::Sent(Replies { first, rx }))
     }
 }
 
 impl PeerWrites {
     pub(super) async fn channel(&self, addr: &str, deadline: Instant) -> Result<Option<Arc<Channel>>> {
         if let Ok(active) = self.active.try_lock()
-            && let Some(session) = active.as_ref().filter(|s| s.current(addr))
+            && let Some(session) = active.as_ref().filter(|s| s.current())
         {
-            return Ok(session.channel.clone());
+            return Ok(session.channel());
         }
         let end = deadline.min(Instant::now() + Duration::from_secs(3));
         tokio::time::timeout_at(end, async {
             let mut active = self.active.lock().await;
             // The previous opener may have populated the cache while we waited.
-            if let Some(session) = active.as_ref().filter(|s| s.current(addr)) {
-                return Ok(session.channel.clone());
+            if let Some(session) = active.as_ref().filter(|s| s.current()) {
+                return Ok(session.channel());
             }
-            let session = Session::open(addr, end).await?;
-            let channel = session.channel.clone();
-            *active = Some(session);
-            Ok(channel)
+            *active = Session::open(addr, end).await?;
+            Ok(active.as_ref().and_then(Session::channel))
         })
         .await
-        .map_err(|_| DiskError::Timeout)?
+        .unwrap_or(Ok(None))
+    }
+}
+
+fn open_fallback(status: &tonic::Status) -> bool {
+    match status.code() {
+        Code::ResourceExhausted => status.message() == rustfs_protos::RENAME_STREAM_SESSION_LIMIT,
+        Code::Unavailable => !super::remote_disk::is_boot_epoch_changed_status(status),
+        Code::Internal | Code::Cancelled | Code::Unknown => {
+            let mut source = std::error::Error::source(status);
+            while let Some(err) = source {
+                if let Some(h2) = err.downcast_ref::<h2::Error>() {
+                    return h2.is_go_away() || matches!(h2.reason(), Some(h2::Reason::NO_ERROR | h2::Reason::CANCEL));
+                }
+                source = match err.downcast_ref::<std::io::Error>() {
+                    Some(io) => io.get_ref().map(|inner| inner as &(dyn std::error::Error + 'static)),
+                    None => err.source(),
+                };
+            }
+            false
+        }
+        _ => false,
     }
 }
 
 impl Session {
-    fn current(&self, addr: &str) -> bool {
-        Instant::now() < self.expires
-            && !self.connection.transport_closed()
-            && self.connection.snapshot() == Some(self.snapshot)
-            && self.tls == load_global_outbound_tls_generation()
-            && Some(self.epoch) == peer_authenticated_boot_epoch_for_addr(addr)
-            && self
-                .channel
-                .as_ref()
-                .is_none_or(|c| !c.wire.is_closed() && !c.state.lock().closed)
+    fn current(&self) -> bool {
+        match self {
+            Self::Open(c) => c.lease.current() && !c.wire.is_closed() && !c.state.lock().closed,
+            Self::Unsupported(lease) => lease.current(),
+        }
     }
 
-    async fn open(addr: &str, end: Instant) -> Result<Self> {
+    fn channel(&self) -> Option<Arc<Channel>> {
+        match self {
+            Self::Open(c) => Some(Arc::clone(c)),
+            Self::Unsupported(_) => None,
+        }
+    }
+
+    async fn open(addr: &str, end: Instant) -> Result<Option<Self>> {
         let tls = load_global_outbound_tls_generation();
         if peer_authenticated_boot_epoch_for_addr(addr).is_none() {
             probe_authenticated_peer_boot_epoch_for_addr(addr, end.saturating_duration_since(Instant::now())).await;
         }
-        let (mut client, connection) = rename_stream_client(addr).await?;
-        let epoch = peer_authenticated_boot_epoch_for_addr(addr).ok_or(DiskError::DiskOngoingReq)?;
+        let Some(epoch) = peer_authenticated_boot_epoch_for_addr(addr) else {
+            // Older peers can still serve the ordinary authenticated batch RPC.
+            return Ok(None);
+        };
+        let (mut client, connection) = match rename_stream_client(addr).await {
+            Ok(client) => client,
+            Err(DiskError::UnsupportedDisk | DiskError::RemoteClientUnavailable(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         let (wire, outbound) = mpsc::channel(RENAME_STREAM_WINDOW);
         let started = Instant::now();
-        let response = client
-            .rename_data_stream(ReceiverStream::new(outbound).map(QueuedFrame::into_request))
-            .await;
-        let snapshot = connection.snapshot().ok_or(DiskError::DiskOngoingReq)?;
-        let channel = match response {
-            Err(status) if status.code() == Code::Unimplemented => None,
-            Err(status) => return Err(status.into()),
-            Ok(response) => {
-                let mut input = response.into_inner();
-                let Some(RenameStreamResponse {
+        let mut request = tonic::Request::new(ReceiverStream::new(outbound).map(QueuedFrame::into_request));
+        request.metadata_mut().insert(
+            rustfs_protos::RENAME_STREAM_VERSION_HEADER,
+            tonic::metadata::MetadataValue::from_static("2"),
+        );
+        let response = client.rename_data_stream(request).await;
+        let snapshot = connection.snapshot();
+        let ready = async {
+            let mut input = response?.into_inner();
+            let first = input.message().await?;
+            Ok::<_, tonic::Status>((first, input))
+        }
+        .await;
+        let ready = match ready {
+            Ok((
+                Some(RenameStreamResponse {
                     request_id: 0,
-                    result: Some(Outcome::ReadySessionV1(bytes)),
-                }) = input.message().await?
-                else {
-                    return Err(DiskError::Unexpected);
-                };
-                let session = Uuid::from_slice(&bytes)
-                    .ok()
-                    .filter(|v| !v.is_nil())
-                    .ok_or(DiskError::Unexpected)?;
-                let state = Arc::new(Mutex::new(State::default()));
-                let reader = Reader(Arc::clone(&state));
-                let audience = rpc_audience_for_addr_shared(addr).map_err(DiskError::other)?;
-                super::spawn_background_monitor(tracing::Span::none(), async move {
-                    let _ = tokio::time::timeout(RENAME_STREAM_LIFETIME, reader.drain(input)).await;
-                });
-                Some(Arc::new(Channel {
-                    wire,
-                    order: Mutex::default(),
-                    window: Arc::new(Semaphore::new(RENAME_STREAM_WINDOW)),
-                    session,
-                    epoch,
-                    audience,
-                    state,
-                }))
-            }
+                    result: Some(Outcome::ReadySessionV2(bytes)),
+                }),
+                input,
+            )) => Some((bytes, input)),
+            Ok((
+                Some(RenameStreamResponse {
+                    request_id: 0,
+                    result: Some(Outcome::ReadySessionV1(_)),
+                }),
+                _,
+            )) => None,
+            Err(status) if status.code() == Code::Unimplemented => None,
+            Err(status) if open_fallback(&status) => return Ok(None),
+            Err(status) => return Err(status.into()),
+            Ok((None, _)) => return Ok(None),
+            _ => return Err(DiskError::Unexpected),
         };
-        let lifetime = if channel.is_some() {
-            RENAME_STREAM_LIFETIME - Duration::from_secs(5)
-        } else {
-            Duration::from_secs(30)
+        let Some(snapshot) = snapshot else {
+            return Ok(None);
         };
-        let session = Self {
+        let lease = Lease {
+            addr: Arc::from(addr),
             connection,
             snapshot,
             tls,
             epoch,
-            expires: started + lifetime,
-            channel,
+            expires: if ready.is_some() {
+                started + RENAME_STREAM_LIFETIME - Duration::from_secs(5)
+            } else {
+                started + Duration::from_secs(30)
+            },
         };
-        if !session.current(addr) {
-            return Err(DiskError::DiskOngoingReq);
+        let Some((bytes, input)) = ready else {
+            return Ok(Some(Self::Unsupported(lease)));
+        };
+        let session = Uuid::from_slice(&bytes)
+            .ok()
+            .filter(|v| !v.is_nil())
+            .ok_or(DiskError::Unexpected)?;
+        if !lease.current() {
+            return Ok(None);
         }
-        Ok(session)
+        let state = Arc::new(Mutex::new(State::default()));
+        let reader = Reader(Arc::clone(&state));
+        let audience = rpc_audience_for_addr_shared(addr).map_err(DiskError::other)?;
+        // The last handoff retains its entire drive budget after admission closes.
+        let drain_end = started + RENAME_STREAM_LIFETIME + crate::disk::disk_store::get_max_timeout_duration();
+        // Background monitors are stopped before HTTP drains foreground writes.
+        tokio::spawn(reader.drain(input, drain_end));
+        Ok(Some(Self::Open(Arc::new(Channel {
+            wire,
+            order: Mutex::default(),
+            window: Arc::new(Semaphore::new(RENAME_STREAM_WINDOW)),
+            session,
+            lease,
+            audience,
+            state,
+        }))))
     }
 }
 
@@ -466,18 +579,36 @@ mod tests {
     use crate::cluster::rpc::http_auth::{tonic_rpc_boot_epoch, verify_rename_stream_frame};
     use rustfs_protos::proto_gen::node_service::RenameDataBatchItem;
 
+    impl Submission {
+        fn sent(self) -> Replies {
+            let Submission::Sent(replies) = self else { panic!("expected a stream handoff") };
+            replies
+        }
+    }
+
     fn channel() -> (Channel, Reader, mpsc::Receiver<QueuedFrame>) {
         crate::runtime::sources::ensure_test_rpc_secret();
         let (wire, rx) = mpsc::channel(RENAME_STREAM_WINDOW);
         let state = Arc::new(Mutex::new(State::default()));
         let reader = Reader(Arc::clone(&state));
+        let connection = GrpcConnectionState::new();
+        let epoch = tonic_rpc_boot_epoch();
+        let addr = format!("https://{}.test:9000", Uuid::new_v4());
+        super::super::client::set_peer_authenticated_boot_epoch_for_addr_for_test(&addr, Some(epoch));
         (
             Channel {
                 wire,
                 order: Mutex::default(),
                 window: Arc::new(Semaphore::new(RENAME_STREAM_WINDOW)),
                 session: Uuid::new_v4(),
-                epoch: tonic_rpc_boot_epoch(),
+                lease: Lease {
+                    addr: Arc::from(addr),
+                    snapshot: connection.record_connected(),
+                    connection,
+                    epoch,
+                    tls: load_global_outbound_tls_generation(),
+                    expires: Instant::now() + RENAME_STREAM_LIFETIME - Duration::from_secs(5),
+                },
                 state,
                 audience: Arc::from("node-b:9000"),
             },
@@ -570,14 +701,14 @@ mod tests {
     async fn rename_stream_reply_drains_while_senders_wait_for_wire_order() {
         let (c, reader, mut wire) = channel();
         let deadline = Instant::now() + Duration::from_secs(3);
-        let mut first = c.submit(batch(), 9, deadline, || Ok(())).await.expect("first");
+        let mut first = c.submit(batch(), 9, deadline, || Ok(())).await.expect("first").sent();
         let order = c.reserve_turn().expect("hold publication order");
         let next = c.submit(batch(), 9, deadline, || panic!("expired submission"));
         tokio::pin!(next);
         assert!(futures::poll!(&mut next).is_pending());
         reader.deliver(item(1, 0)).expect("no write-side interference");
         reader.deliver(item(1, 3)).expect("last reply");
-        assert_eq!(first.rx.try_recv().expect("reply").item_index, 0);
+        assert_eq!(first.rx.try_recv().expect("reply").expect("item").item_index, 0);
         assert!(matches!(next.await, Err(DiskError::Timeout)));
         assert_eq!(c.order.lock().published, 1);
         drop(order);
@@ -612,9 +743,9 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let result = with_rpc_background_request(true, c.submit(batch(), 9, deadline, || panic!("background dispatch"))).await;
         assert!(result.is_err());
-        c.epoch = Uuid::nil();
+        c.lease.epoch = Uuid::nil();
         assert!(c.submit(batch(), 9, deadline, || panic!("nil epoch dispatch")).await.is_err());
-        c.epoch = tonic_rpc_boot_epoch();
+        c.lease.epoch = tonic_rpc_boot_epoch();
         c.audience = Arc::from("");
         assert!(
             c.submit(batch(), 9, deadline, || panic!("empty audience dispatch"))
@@ -637,9 +768,9 @@ mod tests {
         for _ in 0..RENAME_STREAM_WINDOW * 2 {
             let c = Arc::clone(&c);
             tasks.spawn(async move {
-                let mut replies = c.submit(batch(), 9, deadline, || Ok(())).await.expect("submission");
+                let mut replies = c.submit(batch(), 9, deadline, || Ok(())).await.expect("submission").sent();
                 for slot in [3, 0] {
-                    assert_eq!(replies.rx.recv().await.expect("result").item_index, slot);
+                    assert_eq!(replies.rx.recv().await.expect("result").expect("item").item_index, slot);
                 }
             });
         }
@@ -674,7 +805,7 @@ mod tests {
             let mut edited = frame.clone();
             match change {
                 0 => edited.request_id += 1,
-                1 => edited.expires_at_ms += 1,
+                1 => edited.timeout_ms += 1,
                 2 => edited.batch.as_mut().expect("batch").dst_path.push('x'),
                 3 => edited.batch.as_mut().expect("batch").items.swap(0, 1),
                 4 => edited.signature.clear(),
@@ -692,17 +823,17 @@ mod tests {
     async fn rename_stream_interleaves_batches_and_drains_cancelled_slots() {
         let (c, reader, mut wire) = channel();
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut first = c.submit(batch(), 9, deadline, || Ok(())).await.expect("first");
-        let mut second = c.submit(batch(), 9, deadline, || Ok(())).await.expect("second");
+        let mut first = c.submit(batch(), 9, deadline, || Ok(())).await.expect("first").sent();
+        let mut second = c.submit(batch(), 9, deadline, || Ok(())).await.expect("second").sent();
         assert_eq!(wire.try_recv().expect("first frame").into_request().request_id, 1);
         assert_eq!(wire.try_recv().expect("second frame").into_request().request_id, 2);
         reader.deliver(item(2, 3)).expect("reverse order");
-        assert_eq!(second.rx.try_recv().expect("second reply").item_index, 3);
+        assert_eq!(second.rx.try_recv().expect("second reply").expect("item").item_index, 3);
         assert!(first.rx.try_recv().is_err());
         drop(first);
         reader.deliver(item(1, 0)).expect("late");
         reader.deliver(item(2, 0)).expect("second complete");
-        assert_eq!(second.rx.try_recv().expect("second reply").item_index, 0);
+        assert_eq!(second.rx.try_recv().expect("second reply").expect("item").item_index, 0);
         assert!(second.rx.is_closed());
         assert_eq!(c.state.lock().pending.len(), 1);
         reader.deliver(item(1, 3)).expect("drained");
@@ -715,16 +846,26 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         assert!(c.submit(batch(), 9, deadline, || Err(DiskError::Timeout)).await.is_err());
         assert!(wire.try_recv().is_err());
-        let mut replies = c.submit(batch(), 9, deadline, || Ok(())).await.expect("sent");
+        let mut replies = c.submit(batch(), 9, deadline, || Ok(())).await.expect("sent").sent();
         assert_eq!(wire.try_recv().expect("one frame").into_request().request_id, 1);
         reader.deliver(item(1, 0)).expect("complete one");
         assert!(reader.deliver(item(1, 0)).is_err());
         assert!(reader.deliver(item(1, 16)).is_err());
         assert!(reader.deliver(item(2, 3)).is_err());
         drop(reader);
-        assert_eq!(replies.rx.try_recv().expect("keep confirmed result").item_index, 0);
+        assert_eq!(
+            replies
+                .rx
+                .try_recv()
+                .expect("keep confirmed result")
+                .expect("item")
+                .item_index,
+            0
+        );
         assert!(replies.rx.is_closed());
-        assert!(c.submit(batch(), 9, deadline, || panic!("no dispatch")).await.is_err());
+        assert!(
+            matches!(c.submit(batch(), 9, deadline, || panic!("no dispatch")).await, Ok(Submission::Unsent(original)) if original == batch())
+        );
         assert!(wire.try_recv().is_err());
     }
     #[tokio::test]
@@ -733,14 +874,16 @@ mod tests {
         let mut replies = c
             .submit(batch(), 9, Instant::now() + Duration::from_secs(3), || Ok(()))
             .await
-            .expect("dispatch");
+            .expect("dispatch")
+            .sent();
         let _frame = wire.try_recv().expect("published");
         let (tx, mut rx) = mpsc::channel(2);
         let state = Arc::clone(&c.state);
         let drive = replies.first.clone().drive(async move {
             while let Some(item) = replies.rx.recv().await {
                 assert!(state.try_lock().is_some(), "consumer ran under the pending map lock");
-                tx.try_send(item.item_index).expect("exactly one outcome per slot");
+                tx.try_send(item.expect("item").item_index)
+                    .expect("exactly one outcome per slot");
             }
         });
         tokio::pin!(drive);
@@ -764,7 +907,8 @@ mod tests {
         let mut replies = c
             .submit(batch(), 9, Instant::now() + Duration::from_secs(3), || Ok(()))
             .await
-            .expect("dispatch");
+            .expect("dispatch")
+            .sent();
         wire.try_recv().expect("sent");
         let (tx, mut done) = oneshot::channel();
         {
@@ -785,13 +929,13 @@ mod tests {
     async fn rename_stream_consumer_panic_cannot_stop_sibling_batches() {
         let (c, reader, mut wire) = channel();
         let deadline = Instant::now() + Duration::from_secs(3);
-        let mut first = c.submit(batch(), 9, deadline, || Ok(())).await.expect("first");
-        let mut sibling = c.submit(batch(), 9, deadline, || Ok(())).await.expect("sibling");
+        let mut first = c.submit(batch(), 9, deadline, || Ok(())).await.expect("first").sent();
+        let mut sibling = c.submit(batch(), 9, deadline, || Ok(())).await.expect("sibling").sent();
         for _ in 0..2 {
             wire.try_recv().expect("sent");
         }
         let owner = first.first.clone().drive(async move {
-            first.rx.recv().await.expect("first item");
+            first.rx.recv().await.expect("first item").expect("item");
             panic!("poison consumer");
         });
         tokio::pin!(owner);
@@ -799,7 +943,7 @@ mod tests {
         reader.deliver(item(1, 0)).expect("reader survives panic");
         assert!(std::panic::AssertUnwindSafe(owner).catch_unwind().await.is_err());
         reader.deliver(item(2, 3)).expect("sibling still delivered");
-        assert_eq!(sibling.rx.try_recv().expect("sibling slot").item_index, 3);
+        assert_eq!(sibling.rx.try_recv().expect("sibling slot").expect("item").item_index, 3);
         reader.deliver(item(1, 3)).expect("drain poisoned group");
         reader.deliver(item(2, 0)).expect("sibling tail");
         assert!(c.state.lock().pending.is_empty());
@@ -831,6 +975,117 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn rename_stream_rechecks_session_after_wait_before_handoff() {
+        for cause in ["rollover", "closed", "redial", "epoch", "tls"] {
+            let (mut c, _reader, mut wire) = channel();
+            if cause == "tls" {
+                c.lease.tls = TlsGeneration(c.lease.tls.0.wrapping_add(1));
+            }
+            let turn = c.reserve_turn().expect("hold order");
+            let deadline = Instant::now() + RENAME_STREAM_LIFETIME;
+            let next = c.submit(batch(), 9, deadline, || panic!("stale {cause} dispatch"));
+            tokio::pin!(next);
+            assert!(futures::poll!(&mut next).is_pending());
+            match cause {
+                "rollover" => tokio::time::advance(c.lease.expires - Instant::now()).await,
+                "closed" => c.lease.connection.record_closed(c.lease.snapshot.generation),
+                "redial" => {
+                    c.lease.connection.record_connected();
+                }
+                "epoch" => {
+                    super::super::client::set_peer_authenticated_boot_epoch_for_addr_for_test(&c.lease.addr, Some(Uuid::new_v4()))
+                }
+                _ => {}
+            }
+            drop(turn);
+            assert!(matches!(next.await, Ok(Submission::Unsent(original)) if original == batch()), "{cause}");
+            assert!(wire.try_recv().is_err());
+            assert_eq!(c.order.lock().published, 0);
+            assert_eq!(c.window.available_permits(), RENAME_STREAM_WINDOW);
+            assert!(c.state.lock().pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn rename_stream_open_fallback_distinguishes_transport_and_admission_from_auth() {
+        use tonic::Status;
+        assert!(open_fallback(&Status::resource_exhausted(rustfs_protos::RENAME_STREAM_SESSION_LIMIT)));
+        assert!(open_fallback(&Status::unavailable("connection closed")));
+        assert!(open_fallback(&Status::from_error(Box::new(h2::Error::from(h2::Reason::NO_ERROR)))));
+        for status in [
+            Status::resource_exhausted("replay admission"),
+            Status::unavailable("RPC boot epoch changed"),
+            Status::unauthenticated("auth"),
+            Status::permission_denied("proof"),
+            Status::invalid_argument("frame"),
+            Status::from_error(Box::new(h2::Error::from(h2::Reason::PROTOCOL_ERROR))),
+        ] {
+            assert!(!open_fallback(&status), "fail closed on {status:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rename_stream_rollover_drains_receipts_until_drive_deadline() {
+        let (c, reader, mut wire) = channel();
+        let (tx, input) = mpsc::channel(2);
+        let start = Instant::now();
+        let drive = Duration::from_secs(30);
+        let task = tokio::spawn(reader.drain(ReceiverStream::new(input), start + RENAME_STREAM_LIFETIME + drive));
+        tokio::time::advance(Duration::from_secs(294)).await;
+        let mut sent = c
+            .submit(batch(), 9, Instant::now() + drive, || Ok(()))
+            .await
+            .expect("last handoff")
+            .sent();
+        let frame = wire.try_recv().expect("sent").into_request();
+        assert_eq!(frame.timeout_ms, 30_000);
+        tokio::time::advance(Duration::from_secs(8)).await;
+        assert!(!c.lease.current());
+        tx.try_send(Ok(item(frame.request_id, 3))).expect("reader retained");
+        tx.try_send(Ok(item(frame.request_id, 0))).expect("reader retained");
+        for slot in [3, 0] {
+            assert_eq!(sent.rx.recv().await.expect("receipt").expect("item").item_index, slot);
+        }
+        assert_eq!(c.window.available_permits(), RENAME_STREAM_WINDOW);
+        drop(tx);
+        task.await.expect("reader");
+    }
+
+    #[tokio::test]
+    async fn rename_stream_correlated_rejection_preserves_sibling_and_terminal_status() {
+        let (c, reader, _wire) = channel();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut first = c.submit(batch(), 9, deadline, || Ok(())).await.expect("first").sent();
+        let mut second = c.submit(batch(), 9, deadline, || Ok(())).await.expect("second").sent();
+        let rejection = |request_id, code: Code| RenameStreamResponse {
+            request_id,
+            result: Some(Outcome::RejectedCode(code.into())),
+        };
+        assert!(reader.deliver(rejection(2, Code::Ok)).is_err());
+        reader.deliver(item(1, 3)).expect("sibling slot");
+        assert!(reader.deliver(rejection(1, Code::FailedPrecondition)).is_err());
+        reader
+            .deliver(rejection(2, Code::FailedPrecondition))
+            .expect("batch rejection");
+        assert_eq!(c.window.available_permits(), RENAME_STREAM_WINDOW - 1);
+        let Err(RenameBatchFailure::Rejected(DiskError::Io(error))) = second.rx.recv().await.expect("rejection") else {
+            panic!("expected a typed rejection")
+        };
+        let status = super::super::client::embedded_tonic_status(&error).expect("RPC status");
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert!(second.rx.recv().await.is_none());
+        reader
+            .drain(tokio_stream::iter([Err(tonic::Status::cancelled("connection lost"))]), deadline)
+            .await;
+        assert_eq!(first.rx.recv().await.expect("sibling").expect("item").item_index, 3);
+        assert!(
+            matches!(first.rx.recv().await, Some(Err(RenameBatchFailure::Ambiguous(DiskError::Io(err)))) if DiskError::io_error_is_rpc_cancelled(&err))
+        );
+        assert!(first.rx.recv().await.is_none());
+        assert_eq!(c.window.available_permits(), RENAME_STREAM_WINDOW);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn rename_stream_reader_loss_during_signing_rejects_queued_handoff() {
         let (c, reader, mut wire) = channel();
         let front = c.reserve_turn().expect("other signing request");
@@ -839,7 +1094,7 @@ mod tests {
         assert!(futures::poll!(&mut next).is_pending());
         drop(reader);
         drop(front);
-        assert!(matches!(next.await, Err(DiskError::DiskOngoingReq)));
+        assert!(matches!(next.await, Ok(Submission::Unsent(original)) if original == batch()));
         assert!(wire.try_recv().is_err());
         assert!(c.order.lock().queue.is_empty());
         assert_eq!(c.window.available_permits(), RENAME_STREAM_WINDOW);

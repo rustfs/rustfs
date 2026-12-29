@@ -10775,15 +10775,23 @@ mod tests {
             let unsigned = client.rename_data_stream(tokio_stream::empty()).await.expect_err("unsigned");
             assert_eq!(unsigned.code(), tonic::Code::Unauthenticated);
             let (tx, rx) = tokio::sync::mpsc::channel::<RenameStreamRequest>(1);
-            let request = signed_stream(
+            let legacy = signed_stream(audience, tokio_stream::empty(), rustfs_protos::RENAME_STREAM_PATH);
+            assert_eq!(
+                client.rename_data_stream(legacy).await.expect_err("v1 must fall back").code(),
+                tonic::Code::Unimplemented
+            );
+            let mut request = signed_stream(
                 audience,
                 tokio_stream::wrappers::ReceiverStream::new(rx),
                 rustfs_protos::RENAME_STREAM_PATH,
             );
+            request
+                .metadata_mut()
+                .insert(rustfs_protos::RENAME_STREAM_VERSION_HEADER, "2".parse().expect("version"));
             let mut stream = client.rename_data_stream(request).await.expect("authenticated").into_inner();
             let ready = stream.message().await.expect("ready").expect("first frame");
             assert_eq!(ready.request_id, 0);
-            assert!(matches!(ready.result,Some(Outcome::ReadySessionV1(ref bytes)) if bytes.len()==16));
+            assert!(matches!(ready.result,Some(Outcome::ReadySessionV2(ref bytes)) if bytes.len()==16));
             rotation.cancel();
             assert!(stream.message().await.expect("retired").is_none());
             drop(tx);

@@ -2341,8 +2341,6 @@ pub struct GetLiveEventsResponse {
 pub struct RenameStreamRequest {
     #[prost(uint64, tag = "1")]
     pub request_id: u64,
-    #[prost(uint64, tag = "2")]
-    pub expires_at_ms: u64,
     #[prost(message, optional, tag = "3")]
     pub batch: ::core::option::Option<RenameDataBatchRequest>,
     #[prost(string, tag = "4")]
@@ -2355,13 +2353,16 @@ pub struct RenameStreamRequest {
     pub replay_nonce: ::prost::alloc::string::String,
     #[prost(string, tag = "8")]
     pub replay_signature: ::prost::alloc::string::String,
+    /// Signed admission budget from receipt, including queue time.
+    #[prost(uint32, tag = "9")]
+    pub timeout_ms: u32,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RenameStreamResponse {
     #[prost(uint64, tag = "1")]
     pub request_id: u64,
-    #[prost(oneof = "rename_stream_response::Result", tags = "2, 3")]
+    #[prost(oneof = "rename_stream_response::Result", tags = "2, 3, 4, 5")]
     pub result: ::core::option::Option<rename_stream_response::Result>,
 }
 /// Nested message and enum types in `RenameStreamResponse`.
@@ -2374,6 +2375,12 @@ pub mod rename_stream_response {
         ReadySessionV1(::prost::bytes::Bytes),
         #[prost(message, tag = "3")]
         Item(super::RenameDataBatchResult),
+        /// Relative admission budget and correlated rejection.
+        #[prost(bytes, tag = "4")]
+        ReadySessionV2(::prost::bytes::Bytes),
+        /// gRPC code before any disk dispatch for this ID.
+        #[prost(int32, tag = "5")]
+        RejectedCode(i32),
     }
 }
 #[allow(clippy::all)]

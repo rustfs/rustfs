@@ -16,11 +16,11 @@
 //! through publication even if the peer disconnects midway through its replies.
 
 use super::{NodeService, ResponseStream};
-use futures::{Stream, StreamExt, TryStreamExt, stream};
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt, stream};
 use rustfs_protos::{
     RENAME_STREAM_LIFETIME, RENAME_STREAM_WINDOW,
     proto_gen::node_service::{
-        RenameStreamRequest, RenameStreamResponse,
+        RenameDataBatchRequest, RenameDataBatchResult, RenameStreamRequest, RenameStreamResponse,
         rename_stream_response::Result as Outcome,
         rename_stream_service_server::{RenameStreamService, RenameStreamServiceServer},
     },
@@ -29,7 +29,7 @@ use std::{
     net::IpAddr,
     sync::Arc,
     task::{Poll, ready},
-    time::{SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -51,30 +51,27 @@ where
     let mut input = Box::pin(batches);
     let mut replies = stream::SelectAll::new();
     let mut eof = false;
+    let mut terminal = None;
     let mut flush = false;
     stream::poll_fn(move |cx| {
         if let Poll::Ready(Some(item)) = replies.poll_next_unpin(cx) {
             flush = true;
             return Poll::Ready(Some(item));
         }
-        if eof {
-            return if replies.is_empty() {
-                Poll::Ready(None)
-            } else {
-                Poll::Pending
-            };
-        }
-        if replies.len() == RENAME_STREAM_WINDOW {
+        if eof && !replies.is_empty() || replies.len() == RENAME_STREAM_WINDOW {
             return Poll::Pending;
         }
         if !std::mem::take(&mut flush) {
+            if eof {
+                return Poll::Ready(terminal.take().map(Err));
+            }
             match ready!(input.as_mut().poll_next(cx)) {
                 Some(Ok(batch)) => replies.push(batch),
-                Some(Err(status)) => return Poll::Ready(Some(Err(status))),
-                None => {
+                end => {
+                    terminal = end.and_then(Result::err);
                     eof = true;
                     return if replies.is_empty() {
-                        Poll::Ready(None)
+                        Poll::Ready(terminal.take().map(Err))
                     } else {
                         Poll::Pending
                     };
@@ -115,17 +112,82 @@ impl NodeService {
     }
 }
 
-fn validate(frame: &RenameStreamRequest, previous: u64, now_ms: u128) -> Result<(), Status> {
+fn validate(frame: &RenameStreamRequest, previous: u64) -> Result<(), Status> {
     if frame.request_id <= previous
+        || frame.timeout_ms == 0
         || !frame.fits_stream_limit()
         || !frame.batch.as_ref().is_some_and(|b| (1..=16).contains(&b.items.len()))
     {
         return Err(Status::invalid_argument("invalid rename stream frame"));
     }
-    if u128::from(frame.expires_at_ms) <= now_ms {
+    Ok(())
+}
+
+// Only a verified batch that has not started disk work can return a rejection.
+// Never turn a terminal transport error into evidence about an individual write.
+fn batch_replies(
+    id: u64,
+    result: Result<Response<ResponseStream<RenameDataBatchResult>>, Status>,
+) -> ResponseStream<RenameStreamResponse> {
+    match result {
+        Ok(response) => Box::pin(response.into_inner().map_ok(move |item| RenameStreamResponse {
+            request_id: id,
+            result: Some(Outcome::Item(item)),
+        })),
+        Err(status) => Box::pin(stream::iter([Ok(RenameStreamResponse {
+            request_id: id,
+            result: Some(Outcome::RejectedCode(i32::from(status.code()))),
+        })])),
+    }
+}
+
+async fn dispatch(
+    node: Arc<NodeService>,
+    batch: RenameDataBatchRequest,
+    deadline: tokio::time::Instant,
+    groups: &'static Semaphore,
+) -> Result<Response<ResponseStream<RenameDataBatchResult>>, Status> {
+    let permit = tokio::time::timeout_at(deadline, groups.acquire())
+        .await
+        .map_err(|_| Status::deadline_exceeded("expired rename batch"))?
+        .map_err(|_| Status::unavailable("rename admission closed"))?;
+    if tokio::time::Instant::now() >= deadline {
         return Err(Status::deadline_exceeded("expired rename batch"));
     }
-    Ok(())
+    node.dispatch_verified_rename_batch(batch, Some(permit))
+}
+
+fn session_replies<F>(
+    input: impl Stream<Item = Result<(u64, F), Status>>,
+    shutdown: CancellationToken,
+    rotation: CancellationToken,
+    expires: tokio::time::Instant,
+) -> impl Stream<Item = Result<RenameStreamResponse, Status>>
+where
+    F: Future<Output = Result<Response<ResponseStream<RenameDataBatchResult>>, Status>>,
+{
+    let retire = async move {
+        tokio::select! {
+            () = shutdown.cancelled() => {},
+            () = rotation.cancelled() => {},
+            () = tokio::time::sleep_until(expires) => {},
+        }
+    }
+    .shared();
+    let batches = input.take_until(retire.clone()).and_then(move |(id, dispatch)| {
+        let retire = retire.clone();
+        async move {
+            // A verified frame waiting for a group still deserves a correlated
+            // rejection. Once dispatch returns, only the disk task owns the permit.
+            let result = tokio::select! {
+                biased;
+                () = retire => Err(Status::unavailable("rename stream retiring")),
+                result = dispatch => result,
+            };
+            Ok(batch_replies(id, result))
+        }
+    });
+    scheduled_replies(batches)
 }
 
 #[tonic::async_trait]
@@ -139,62 +201,54 @@ impl RenameStreamService for Service {
             .extensions_mut()
             .remove::<RenameStreamPeer>()
             .ok_or_else(|| Status::unauthenticated("missing verified rename stream peer"))?;
+        if request
+            .metadata()
+            .get(rustfs_protos::RENAME_STREAM_VERSION_HEADER)
+            .is_none_or(|v| v != "2")
+        {
+            return Err(Status::unimplemented("rename stream requires v2"));
+        }
+        if self.rotation.is_cancelled() || self.shutdown.is_cancelled() {
+            return Err(Status::unavailable("rename stream retiring"));
+        }
         let session = SESSIONS
             .try_acquire()
-            .map_err(|_| Status::resource_exhausted("rename session limit"))?;
+            .map_err(|_| Status::resource_exhausted(rustfs_protos::RENAME_STREAM_SESSION_LIMIT))?;
         let session_id = Uuid::new_v4();
         let node = self.node.clone();
         let rotation = self.rotation.clone();
         let shutdown = self.shutdown.clone();
         let started = tokio::time::Instant::now();
         let mut previous = 0;
-        let batches = request
-            .into_inner()
-            .and_then(|frame| async move {
-                let permit = GROUPS
-                    .acquire()
-                    .await
-                    .map_err(|_| Status::unavailable("rename admission closed"))?;
-                Ok((frame, permit))
-            })
-            .map(move |item| {
-                let (frame, permit) = item?;
-                let now_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| Status::unavailable("server clock unavailable"))?
-                    .as_millis();
-                validate(&frame, previous, now_ms)?;
-                let id = frame.request_id;
-                crate::storage::storage_api::ecstore_rpc::verify_rename_stream_frame(
-                    &frame,
-                    session_id,
-                    &peer.audience,
-                    peer.peer_ip,
-                )
-                .map_err(|_| Status::permission_denied("invalid rename frame proof"))?;
-                previous = id;
-                let batch = frame.batch.ok_or_else(|| Status::invalid_argument("missing rename batch"))?;
-                let replies = node.dispatch_verified_rename_batch(batch, Some(permit))?.into_inner();
-                Ok::<_, Status>(replies.map_ok(move |result| RenameStreamResponse {
-                    request_id: id,
-                    result: Some(Outcome::Item(result)),
-                }))
-            });
+        let batches = request.into_inner().map(move |item| {
+            let frame = item?;
+            validate(&frame, previous)?;
+            let id = frame.request_id;
+            let budget = Duration::from_millis(u64::from(frame.timeout_ms)).min(RENAME_STREAM_LIFETIME);
+            let deadline = tokio::time::Instant::now() + budget;
+            crate::storage::storage_api::ecstore_rpc::verify_rename_stream_frame(
+                &frame,
+                session_id,
+                &peer.audience,
+                peer.peer_ip,
+            )
+            .map_err(|_| Status::permission_denied("invalid rename frame proof"))?;
+            previous = id;
+            let batch = frame.batch.ok_or_else(|| Status::invalid_argument("missing rename batch"))?;
+            Ok((id, dispatch(Arc::clone(&node), batch, deadline, &GROUPS)))
+        });
         let ready = stream::once(async move {
             Ok(RenameStreamResponse {
                 request_id: 0,
-                result: Some(Outcome::ReadySessionV1(session_id.as_bytes().to_vec().into())),
+                result: Some(Outcome::ReadySessionV2(session_id.as_bytes().to_vec().into())),
             })
         });
-        let replies = ready.chain(scheduled_replies(batches)).take_until(async move {
-            let _session = session;
-            tokio::select! {
-                ()=shutdown.cancelled()=>{},
-                ()=rotation.cancelled()=>{},
-                ()=tokio::time::sleep_until(started+RENAME_STREAM_LIFETIME)=>{},
-            }
+        let replies = session_replies(batches, shutdown, rotation, started + RENAME_STREAM_LIFETIME);
+        // Keep the session charged through the last accepted receipt.
+        let output = ready.chain(replies).inspect(move |_| {
+            let _ = &session;
         });
-        Ok(Response::new(Box::pin(replies)))
+        Ok(Response::new(Box::pin(output)))
     }
 }
 
@@ -236,6 +290,24 @@ mod tests {
             assert!(futures::poll!(replies.next()).is_pending());
             assert_eq!(dispatched.load(Ordering::Relaxed), usize::try_from(id).expect("small ID"));
         }
+        assert!(replies.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn rename_stream_fatal_input_drains_accepted_replies_before_status() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let batches = stream::iter([Ok(ReceiverStream::new(rx)), Err(tonic::Status::permission_denied("proof"))]);
+        let mut replies = scheduled_replies(batches);
+        assert!(futures::poll!(replies.next()).is_pending());
+        assert!(futures::poll!(replies.next()).is_pending(), "must retain the first batch");
+        tx.try_send(Ok(reply(1))).expect("accepted work still has a receiver");
+        drop(tx);
+        assert_eq!(replies.next().await.expect("receipt").expect("success").request_id, 1);
+        assert!(futures::poll!(replies.next()).is_pending(), "flush before terminal status");
+        assert_eq!(
+            replies.next().await.expect("status").expect_err("invalid proof").code(),
+            tonic::Code::PermissionDenied
+        );
         assert!(replies.next().await.is_none());
     }
 
@@ -284,14 +356,78 @@ mod tests {
         assert_eq!(admitted.load(Ordering::Relaxed), RENAME_STREAM_WINDOW + 1);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn rename_stream_retirement_stops_admission_and_drains_accepted_work() {
+        for cause in ["lifetime", "rotation", "shutdown"] {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let rotation = tokio_util::sync::CancellationToken::new();
+            let end = tokio::time::Instant::now() + rustfs_protos::RENAME_STREAM_LIFETIME;
+            let mut accepted = Some(rx);
+            let input = stream::iter(1..=3).map(move |id| {
+                assert!(id < 3, "no admission after retirement");
+                let rx = accepted.take();
+                Ok((id, async move {
+                    let Some(rx) = rx else { return std::future::pending().await };
+                    let replies: super::ResponseStream<_> = Box::pin(ReceiverStream::new(rx));
+                    Ok(tonic::Response::new(replies))
+                }))
+            });
+            let mut output = std::pin::pin!(super::session_replies(input, shutdown.clone(), rotation.clone(), end));
+            assert!(futures::poll!(output.next()).is_pending(), "first batch dispatched");
+            assert!(futures::poll!(output.next()).is_pending(), "second batch queued");
+            match cause {
+                "rotation" => rotation.cancel(),
+                "shutdown" => shutdown.cancel(),
+                _ => tokio::time::advance(rustfs_protos::RENAME_STREAM_LIFETIME).await,
+            }
+            let rejected = output.next().await.expect("rejection").expect("response");
+            assert_eq!(rejected.request_id, 2);
+            assert_eq!(rejected.result, Some(Outcome::RejectedCode(tonic::Code::Unavailable.into())));
+            assert!(futures::poll!(output.next()).is_pending(), "{cause} must drain");
+            tx.try_send(Ok(Default::default())).expect("late receipt");
+            drop(tx);
+            assert_eq!(output.next().await.expect("receipt").expect("success").request_id, 1);
+            assert!(output.next().await.is_none(), "no admission after {cause}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rename_stream_queued_expiry_and_precondition_do_not_close_sibling() {
+        use super::{batch_replies, dispatch};
+        use tonic::{Code, Status};
+        static BUSY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+        let end = tokio::time::Instant::now() + std::time::Duration::from_millis(75);
+        let node = std::sync::Arc::new(super::super::make_server());
+        let expired = dispatch(node, RenameDataBatchRequest::default(), end, &BUSY).await;
+        assert_eq!(tokio::time::Instant::now(), end);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let sibling = batch_replies(1, Ok(tonic::Response::new(Box::pin(ReceiverStream::new(rx)))));
+        let batches = stream::iter([
+            Ok(sibling),
+            Ok(batch_replies(2, expired)),
+            Ok(batch_replies(3, Err(Status::failed_precondition("incarnation required")))),
+        ]);
+        let mut replies = scheduled_replies(batches);
+        for (id, code) in [(2, Code::DeadlineExceeded), (3, Code::FailedPrecondition)] {
+            let rejection = replies.next().await.expect("response").expect("per-batch result");
+            assert_eq!(rejection.request_id, id);
+            assert_eq!(rejection.result, Some(Outcome::RejectedCode(i32::from(code))));
+        }
+        tx.try_send(Ok(Default::default())).expect("first batch still draining");
+        drop(tx);
+        assert_eq!(replies.next().await.expect("receipt").expect("success").request_id, 1);
+        assert!(replies.next().await.is_none());
+    }
+
     proptest::proptest! {
         #[test]
-        fn rename_stream_frame_limits(id:u64,previous:u64,count in 0usize..20, expires in 0u64..200){
-            let frame=RenameStreamRequest{request_id:id,expires_at_ms:expires,
+        fn rename_stream_frame_limits(id:u64,previous:u64,count in 0usize..20, timeout_ms in 0u32..200){
+            let frame=RenameStreamRequest{request_id:id,timeout_ms,
                 batch:Some(RenameDataBatchRequest{items:vec![RenameDataBatchItem::default();count],..Default::default()}),
                 ..Default::default()};
-            let valid=id>previous && expires>100 && (1..=16).contains(&count);
-            proptest::prop_assert_eq!(validate(&frame,previous,100).is_ok(),valid);
+            let valid=id>previous && timeout_ms>0 && (1..=16).contains(&count);
+            proptest::prop_assert_eq!(validate(&frame,previous).is_ok(),valid);
         }
     }
 
@@ -299,16 +435,16 @@ mod tests {
     fn rename_stream_rejects_missing_and_oversized_batches() {
         let mut frame = RenameStreamRequest {
             request_id: 1,
-            expires_at_ms: 100,
+            timeout_ms: 100,
             ..Default::default()
         };
-        assert!(validate(&frame, 0, 99).is_err());
+        assert!(validate(&frame, 0).is_err());
         frame.batch = Some(RenameDataBatchRequest {
             items: vec![RenameDataBatchItem::default()],
             ..Default::default()
         });
-        assert!(validate(&frame, 0, 99).is_ok());
+        assert!(validate(&frame, 0).is_ok());
         frame.nonce = "a".repeat(RENAME_STREAM_LIMIT);
-        assert!(validate(&frame, 0, 99).is_err());
+        assert!(validate(&frame, 0).is_err());
     }
 }

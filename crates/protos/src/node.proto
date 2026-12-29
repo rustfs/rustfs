@@ -1633,13 +1633,14 @@ service RenameStreamService {
 
 message RenameStreamRequest {
   uint64 request_id = 1;
-  uint64 expires_at_ms = 2;
+  reserved 2; // v1 used the sender's absolute wall clock.
   RenameDataBatchRequest batch = 3;
   string timestamp = 4;
   string nonce = 5;
   string signature = 6;
   string replay_nonce = 7;
   string replay_signature = 8;
+  uint32 timeout_ms = 9; // Signed admission budget from receipt, including queue time.
 }
 
 message RenameStreamResponse {
@@ -1647,6 +1648,8 @@ message RenameStreamResponse {
   oneof result {
     bytes ready_session_v1 = 2; // Fresh server-issued session UUID on ID zero.
     RenameDataBatchResult item = 3;
+    bytes ready_session_v2 = 4; // Relative admission budget and correlated rejection.
+    int32 rejected_code = 5; // gRPC code before any disk dispatch for this ID.
   }
 }
 

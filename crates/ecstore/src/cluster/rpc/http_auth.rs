@@ -3801,10 +3801,10 @@ fn rename_stream_digest(
         return Err(std::io::Error::other("invalid rename frame"));
     }
     let digest = hash_canonical_body(|sink| {
-        sink.update(b"rustfs-rename-stream-frame-v1\0");
+        sink.update(b"rustfs-rename-stream-frame-v2\0");
         sink.update(session.as_bytes());
         sink.update(&frame.request_id.to_be_bytes());
-        sink.update(&frame.expires_at_ms.to_be_bytes());
+        sink.update(&frame.timeout_ms.to_be_bytes());
         rustfs_protos::write_canonical_rename_data_batch_request_body(batch, sink)
     })
     .map_err(std::io::Error::other)?;
