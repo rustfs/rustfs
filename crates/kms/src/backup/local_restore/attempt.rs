@@ -58,7 +58,37 @@ pub async fn start(kek: &BackupKek, request: &LocalRestoreRequest, id: Uuid) -> 
     if id.is_nil() {
         return Err(KmsError::invalid_operation("missing restore identity"));
     }
-    restore(kek, request, Some(id)).await
+    restore(kek, request, RestoreSource::Named(id)).await
+}
+
+// A server-side bundle may resume an interrupted local restore. An upload
+// with a named owner must instead use its operation-specific recovery path.
+async fn require_unclaimed(target: &Path) -> Result<()> {
+    let staging = target.join(RESTORE_STAGING_DIR);
+    match fs::symlink_metadata(&staging).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+        Ok(meta) if !meta.is_dir() => return Err(KmsError::invalid_operation("invalid restore staging directory")),
+        Ok(_) => {}
+    }
+    match fs::symlink_metadata(staging.join(OWNER)).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => Err(KmsError::invalid_operation("a named restore owns this target")),
+    }
+}
+
+/// Restore only the bundle confirmed by the operator. Hold the lifecycle
+/// guard for the stopped service until this call completes.
+pub async fn restore_local(kek: &BackupKek, request: &LocalRestoreRequest, manifest_digest: &str) -> Result<LocalRestoreReport> {
+    require_unclaimed(&request.target_key_dir).await?;
+    restore(kek, request, RestoreSource::Confirmed(manifest_digest)).await
+}
+
+/// Abort an unclaimed local cutover under the stopped service's lifecycle guard.
+pub async fn abort_local(target: &Path) -> Result<()> {
+    require_unclaimed(target).await?;
+    abort_local_restore(target).await
 }
 
 /// A published file must still be the hard link we created. Never remove a

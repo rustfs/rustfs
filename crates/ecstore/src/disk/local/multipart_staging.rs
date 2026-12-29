@@ -657,7 +657,9 @@ impl LocalDisk {
             }
             if incoming.data.is_none() && !incoming.is_remote() {
                 let source_data_dir = source_object.join(source_dir.to_string());
+                use crate::disk::multipart_source::{MovementPartEtagsDigest, require_source_condition};
                 let mut pinned_source_data = None;
+                let mut movement_etags = None;
                 let mut names = Vec::with_capacity(incoming.parts.len().saturating_mul(3));
                 for part in &incoming.parts {
                     if cancelled() {
@@ -688,9 +690,15 @@ impl LocalDisk {
                     let normalized = i64::try_from(actual.size)
                         .map_err(std::io::Error::other)?
                         .max(actual.actual_size);
+                    // A missing final ETag still requires the exact staged
+                    // generation approved by the coordinator. Verify the whole
+                    // sequence before making even the first hard link.
+                    if part.etag.is_empty() {
+                        movement_etags.get_or_insert_with(MovementPartEtagsDigest::new).add(&actual)?;
+                    }
                     if actual.number != part.number
                         || actual.size != part.size
-                        || actual.etag != part.etag
+                        || (!part.etag.is_empty() && actual.etag != part.etag)
                         || actual.mod_time != part.mod_time
                         || actual.index != part.index
                         || actual.checksums != part.checksums
@@ -708,6 +716,20 @@ impl LocalDisk {
                     names.push(meta_name);
                     if let Some(integrity) = &part.integrity {
                         names.push(integrity.file_name());
+                    }
+                }
+                if let Some(digest) = movement_etags {
+                    let condition = require_source_condition(&incoming)?;
+                    if source_path.split('/').next() != Some(crate::set_disk::DATA_MOVEMENT_MULTIPART_PREFIX)
+                        || condition.lineage.path != source_path
+                        || rustfs_utils::http::get_consistent_str(
+                            &source.metadata,
+                            rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD,
+                        )
+                        .is_none_or(str::is_empty)
+                        || condition.movement_part_etags_sha256 != Some(digest.finish())
+                    {
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "multipart part generation changed"));
                     }
                 }
                 os::hardlink_multipart_source_files(
@@ -1105,6 +1127,81 @@ mod tests {
             std::fs::read(root.path().join(RUSTFS_META_MULTIPART_BUCKET).join("upload/xl.meta")).expect("source upload head"),
             original
         );
+    }
+
+    #[tokio::test]
+    async fn minio_multipart_move_checks_the_staged_etag_before_linking_a_part_without_a_final_etag() {
+        use crate::disk::multipart_source::{MovementPartEtagsDigest, capture_source_condition, require_source_condition};
+
+        let (root, disk, mut completed, original) = fixture().await;
+        let path = format!("data-movement/{}/{}", "a".repeat(64), Uuid::new_v4());
+        let dir = root.path().join(RUSTFS_META_MULTIPART_BUCKET);
+        let moved = dir.join(&path);
+        std::fs::create_dir_all(moved.parent().expect("parent hash")).expect("movement upload parent");
+        std::fs::rename(dir.join("upload"), &moved).expect("put upload in the movement namespace");
+        let mut upload = get_file_info(
+            &original,
+            RUSTFS_META_MULTIPART_BUCKET,
+            &path,
+            "",
+            FileInfoOpts {
+                data: false,
+                include_free_versions: false,
+                include_part_checksums: true,
+            },
+        )
+        .expect("load original upload");
+        rustfs_utils::http::insert_str(
+            &mut upload.metadata,
+            rustfs_utils::http::SUFFIX_DATA_MOVEMENT_UPLOAD,
+            "v1:none:1".to_owned(),
+        );
+        let mut condition =
+            capture_source_condition("bucket", "key", &path, &upload, Uuid::new_v4()).expect("transfer condition");
+        let part_path = moved
+            .join(upload.data_dir.expect("upload directory").to_string())
+            .join("part.1.meta");
+        let mut metadata = FileMeta::new();
+        metadata.add_version(upload).expect("movement upload metadata");
+        std::fs::write(moved.join("xl.meta"), metadata.marshal_msg().expect("encode upload")).expect("publish upload head");
+
+        let mut actual = completed.parts[0].clone();
+        let mut digest = MovementPartEtagsDigest::new();
+        digest.add(&actual).expect("verified transfer ETag");
+        completed.parts[0].etag.clear();
+        let original_publication = condition.attach(&mut completed).expect("ordinary transport");
+        assert!(
+            require_source_condition(&completed)
+                .expect("decode old condition")
+                .movement_part_etags_sha256
+                .is_none()
+        );
+        assert!(
+            disk.prepare_multipart_commit_staging(&path, &completed, "bucket", None)
+                .await
+                .is_err()
+        );
+
+        condition.movement_part_etags_sha256 = Some(digest.finish());
+        let publication = condition.attach(&mut completed).expect("attach transfer receipt");
+        assert_eq!(
+            publication, original_publication,
+            "transfer proof must not change the final publication identity"
+        );
+        drop(
+            disk.prepare_multipart_commit_staging(&path, &completed, "bucket", None)
+                .await
+                .expect("matching staged generation"),
+        );
+
+        actual.etag.push('!');
+        std::fs::write(&part_path, actual.marshal_msg().expect("encode changed generation")).expect("replace staged ETag");
+        assert!(
+            disk.prepare_multipart_commit_staging(&path, &completed, "bucket", None)
+                .await
+                .is_err()
+        );
+        assert!(part_path.exists(), "a failed commit keeps the upload retryable");
     }
 
     #[tokio::test]

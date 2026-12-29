@@ -14,6 +14,7 @@
 
 pub(super) mod reads_v5;
 pub(in crate::admin) mod writes_v5;
+pub(in crate::admin) use writes_v5::directives as directives_v5;
 
 use crate::admin::auth::authorize_admin_envelope;
 use crate::admin::handlers::supervise_admin_mutation;

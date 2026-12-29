@@ -5445,6 +5445,9 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             if let Some(ref tag) = opts.preserve_etag {
                 etag = tag.clone();
             }
+            if opts.data_movement && etag.is_empty() {
+                return Err(Error::PartMissingOrCorrupt);
+            }
 
             let mut actual_size = data.actual_size();
             if actual_size < 0 {
@@ -6543,7 +6546,7 @@ impl SetDisks {
                 .await?;
             ensure_multipart_bucket_lifecycle_lock_held(bucket, object, opts)?;
         }
-        let source_condition = capture_source_condition(bucket, object, &upload_id_path, &fi, Uuid::new_v4())?;
+        let mut source_condition = capture_source_condition(bucket, object, &upload_id_path, &fi, Uuid::new_v4())?;
         // A marker copied from a prior object cannot establish how this upload's version was assigned.
         let generated_version = get_consistent_str(&fi.metadata, MULTIPART_GENERATED_VERSION_SUFFIX).and_then(|marker| {
             source_condition
@@ -7178,7 +7181,15 @@ impl SetDisks {
         }
 
         // etag
-        let (etag, encrypted_etag) = resolve_complete_etag(opts, &uploaded_parts, &fi.parts);
+        // A foreign multipart manifest can also omit its object ETag. In that
+        // case deriving one from the transfer would change the version identity.
+        let (etag, encrypted_etag) =
+            if opts.data_movement_part_etags.is_some() && opts.preserve_etag.as_ref().is_none_or(String::is_empty) {
+                (opts.preserve_etag.clone(), false)
+            } else {
+                let (etag, encrypted_etag) = resolve_complete_etag(opts, &uploaded_parts, &fi.parts);
+                (Some(etag), encrypted_etag)
+            };
         let encrypted_etag = encrypted_etag
             || preserved_encrypted_etag
                 && fi.version_id.filter(|version| !version.is_nil()) == source_condition.lineage.original_version_id;
@@ -7190,7 +7201,20 @@ impl SetDisks {
             insert_str(&mut fi.metadata, rustfs_utils::http::SUFFIX_OPAQUE_ENCRYPTED_ETAG, "v1".to_owned());
         }
 
-        fi.metadata.insert("etag".to_owned(), etag);
+        if let Some(etag) = etag {
+            fi.metadata.insert("etag".to_owned(), etag);
+        } else {
+            fi.metadata.remove("etag");
+        }
+
+        // Only the final manifest inherits missing ETags. Quorum, part checks
+        // and object ETag resolution above all use the verified transfer parts.
+        if let Some(source) = &opts.data_movement_part_etags {
+            if !opts.data_movement {
+                return Err(Error::PartMissingOrCorrupt);
+            }
+            source_condition.movement_part_etags_sha256 = source.restore_missing(&mut fi.parts)?;
+        }
 
         let persist_encryption_original_size = should_persist_encryption_original_size(&fi.metadata);
         if persist_encryption_original_size && quorum_validated_layout_token.is_some() {

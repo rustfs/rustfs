@@ -494,7 +494,7 @@ impl Operation for CreateObjectZipDownloadV5Handler {
         };
         let key = action_credentials_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let ticket = create_download_token(record, issued, &key)?;
-        let artifact = build_download_url_under("", &ticket.id, &ticket.token);
+        let artifact = format!("/rustfs/admin/media/v5/objectZipDownloads/{}.zip?token={}", ticket.id, ticket.token);
         if artifact.len() > u16::MAX as usize {
             return Err(s3_error!(EntityTooLarge));
         }
@@ -615,6 +615,12 @@ mod tests {
         let ticket = create_download_token(record, now, &credentials).unwrap();
         let saved = validate_download_token(&ticket.id, &ticket.token, now, &credentials).unwrap();
         assert_eq!(saved.identity_generation, Some([7; 16]));
+        let authorization = super::zip_download_authorization_request(&saved, None).unwrap();
+        assert_eq!(
+            authorization.uri().path(),
+            format!("/rustfs/admin/media/v5/objectZipDownloads/{}.zip", ticket.id)
+        );
+        assert!(authorization.uri().query().is_none());
         let selection = saved.selection.unwrap();
         assert_eq!(selection.versions["raw + %"], VERSION);
         assert_eq!(selection.digest, [5; 32]);

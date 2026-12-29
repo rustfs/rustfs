@@ -30,7 +30,7 @@ use rustfs::connect::{
     DeviceIdentity, HttpClientProbe, LocalClientConsent, measure_client, save_signed_client_export, sign_client_export,
     validate_client_limits,
 };
-use rustfs::embedded::{RustFSServerBuilder, find_available_port};
+use rustfs::embedded::{RustFSServer, RustFSServerBuilder, find_available_port};
 use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -414,6 +414,23 @@ async fn signed_result_is_saved_without_overwrite() {
     ));
 }
 
+async fn start_client_server(port: u16) -> RustFSServer {
+    let management_port = loop {
+        let candidate = find_available_port().expect("find free management port");
+        if candidate != port {
+            break candidate;
+        }
+    };
+    RustFSServerBuilder::new()
+        .address(format!("127.0.0.1:{port}"))
+        .management_address(format!("127.0.0.1:{management_port}"))
+        .access_key("client-perf-access")
+        .secret_key("client-perf-secret")
+        .build()
+        .await
+        .expect("start embedded server")
+}
+
 #[tokio::test]
 async fn real_rustfs_endpoint_supports_bounded_get_and_put() {
     let _guard = TEST_LOCK.lock().await;
@@ -422,15 +439,9 @@ async fn real_rustfs_endpoint_supports_bounded_get_and_put() {
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
         Err(err) => panic!("find free port: {err}"),
     };
-    let server = RustFSServerBuilder::new()
-        .address(format!("127.0.0.1:{port}"))
-        .access_key("client-perf-access")
-        .secret_key("client-perf-secret")
-        .build()
-        .await
-        .expect("start embedded server");
+    let server = start_client_server(port).await;
     let probe = HttpClientProbe::new(
-        &server.endpoint(),
+        &server.management_endpoint().expect("management listener"),
         None,
         None,
         Zeroizing::new(server.access_key().to_owned()),
@@ -460,20 +471,7 @@ async fn production_cli_writes_a_verifiable_export_with_exact_binary_provenance(
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
         Err(err) => panic!("find free port: {err}"),
     };
-    let management_port = loop {
-        let candidate = find_available_port().expect("find free management port");
-        if candidate != port {
-            break candidate;
-        }
-    };
-    let server = RustFSServerBuilder::new()
-        .address(format!("127.0.0.1:{port}"))
-        .management_address(format!("127.0.0.1:{management_port}"))
-        .access_key("client-perf-access")
-        .secret_key("client-perf-secret")
-        .build()
-        .await
-        .expect("start embedded server");
+    let server = start_client_server(port).await;
     let temp = tempfile::tempdir().expect("CLI tempdir");
     let state = temp.path().join("state");
     let output = temp.path().join("client.zip");
@@ -493,13 +491,7 @@ async fn production_cli_writes_a_verifiable_export_with_exact_binary_provenance(
     command
         .args(["connect", "performance", "client", "--state-dir"])
         .arg(&state)
-        .args([
-            "--endpoint",
-            &server.endpoint(),
-            "--admin-endpoint",
-            &management_endpoint,
-            "--access-key-file",
-        ])
+        .args(["--admin-endpoint", &management_endpoint, "--access-key-file"])
         .arg(&access_key_file)
         .arg("--secret-key-file")
         .arg(&secret_key_file)
@@ -586,7 +578,7 @@ async fn production_cli_writes_a_verifiable_export_with_exact_binary_provenance(
             .args([
                 "--offline-key-id",
                 &offline_key_id,
-                "--endpoint",
+                "--admin-endpoint",
                 &management_endpoint,
                 "--access-key-file",
             ])

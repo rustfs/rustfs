@@ -30,8 +30,9 @@ use rustfs_storage_api as storage_contracts;
 
 pub(crate) mod ecstore_integrity {
     pub(crate) use rustfs_ecstore::api::integrity::{
-        AuditPlan, IntegrityError, ItemState, Job, JobControl, JobMode, JobRequest, JobState, Protection, Readiness,
-        control_if_current, control_job, create_job, get_job, inventory, plan_audit, readiness, resume_job,
+        AuditPlan, IntegrityError, InventoryPage, ItemState, Job, JobControl, JobMode, JobRequest, JobState, MAX_ITEMS,
+        Protection, Readiness, control_if_current, control_job, create_job, get_job, inventory, plan_audit, readiness,
+        resume_job,
     };
 }
 
@@ -624,10 +625,11 @@ pub(crate) mod ecstore_data_usage {
         AdminUsageSnapshot, BucketUsagePendingReason, BucketUsageStatus, ObservedBucketUsage, get_bucket_usage_memory,
         init_compression_total_memory_from_backend, load_admin_data_usage_from_backend_cached,
         load_admin_data_usage_with_memory_overlay, load_admin_usage_snapshot, load_bucket_scan_progress_for_admin,
-        load_bucket_usage_certification_from_backend_cached, load_data_usage_from_backend, lookup_degraded_bucket_usage_baseline,
-        quota_object_size, record_bucket_delete_marker_memory, record_bucket_object_delete_memory,
-        record_bucket_object_version_write_memory, record_bucket_object_write_memory,
-        record_bucket_object_write_unknown_previous_memory, store_compression_total_in_backend, verified_account_bucket_usage,
+        load_bucket_scan_progress_for_admin_checked, load_bucket_usage_certification_from_backend_cached,
+        load_data_usage_from_backend, lookup_degraded_bucket_usage_baseline, quota_object_size,
+        record_bucket_delete_marker_memory, record_bucket_object_delete_memory, record_bucket_object_version_write_memory,
+        record_bucket_object_write_memory, record_bucket_object_write_unknown_previous_memory,
+        store_compression_total_in_backend, verified_account_bucket_usage,
     };
     // Test-only observables for the rustfs/backlog#1306 revert detector.
     #[cfg(test)]
@@ -782,7 +784,6 @@ pub(crate) mod ecstore_rpc {
         tonic_boot_epoch_response_headers, tonic_boot_epoch_response_headers_with_capabilities,
         verify_ns_scanner_capability_with_usage_capabilities, verify_put_file_capability, verify_stream_auth_data_frame,
         verify_stream_auth_eof_frame, verify_tonic_boot_epoch_response, verify_tonic_peer_capability_bitset_response,
-        verify_tonic_rpc_response_proof,
     };
     pub(crate) use rustfs_ecstore::api::rpc::{
         CanonicalSha256Sink, KMS_SIGNAL_SUBSYSTEM, LocalPeerS3Client, MAX_NETWORK_PROBE_BYTES, MAX_NETWORK_PROBE_DURATION,
@@ -799,7 +800,7 @@ pub(crate) mod ecstore_rpc {
         tonic_boot_epoch_response_headers_with_local_fleet_capabilities, tonic_msgpack_manifest_capability_requested,
         tonic_rpc_auth_failure_reason, verify_put_file_auth_trailer, verify_rpc_signature, verify_tonic_canonical_body_digest,
         verify_tonic_canonical_body_sha256, verify_tonic_mutation_body_digest, verify_tonic_mutation_body_digest_reject_unsigned,
-        verify_tonic_mutation_body_sha256, verify_tonic_rpc_signature_with_bootstrap_and_peer,
+        verify_tonic_mutation_body_sha256, verify_tonic_rpc_response_proof, verify_tonic_rpc_signature_with_bootstrap_and_peer,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::rpc::{
@@ -911,7 +912,6 @@ pub(crate) use ecstore_disk::{RemoteBackgroundIo, with_remote_background_io};
 pub(crate) use ecstore_rpc::gen_signature_headers;
 pub(crate) use ecstore_rpc::rpc_background_admission;
 pub(crate) use ecstore_rpc::sign_tonic_rpc_response_proof;
-#[cfg(test)]
 pub(crate) use ecstore_rpc::verify_tonic_rpc_response_proof;
 #[cfg(test)]
 pub(crate) use ecstore_rpc::{gen_tonic_replay_scope_headers, gen_tonic_signature_headers, verify_tonic_boot_epoch_response};

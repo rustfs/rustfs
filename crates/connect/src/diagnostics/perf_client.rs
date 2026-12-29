@@ -62,7 +62,7 @@ const SIGNATURE_DOMAIN: &[u8] = b"rustfs-diagnostic-envelope-v1\0";
 const ENVELOPE_PATH: &str = "envelope.json";
 const SIGNATURE_PATH: &str = "envelope.sig";
 const RESULT_PATH: &str = "result.json";
-const CLIENT_SPEEDTEST_PATH: &str = "/rustfs/admin/v3/speedtest/client/devnull";
+const CLIENT_SPEEDTEST_PATH: &str = "/rustfs/admin/media/v5/speedTest";
 const MAX_CLIENT_RESPONSE_BYTES: usize = 16_384;
 const OUTPUT_MODE: u32 = 0o600;
 

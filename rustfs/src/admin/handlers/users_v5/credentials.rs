@@ -8,11 +8,10 @@ use super::{DirectoryRequest, User, mutations::write_error, user_etag};
 use crate::admin::handlers::account_audit::{
     AccountAuditContext, AccountAuditFailure, AccountAuditOperation, AccountAuditRecord, emit as emit_audit,
 };
-use crate::admin::handlers::admin_v5::{
-    can_write_local_settings, read_json_body_with_validated_query, read_limited_json_body, valid_etag,
-};
-use crate::admin::handlers::bucket_settings_v5::authenticate_settings_request;
-use crate::admin::handlers::groups_v5::{batch, standalone_write};
+use crate::admin::handlers::admin_v5::{etag_mismatch, read_json_body_with_validated_query, read_limited_json_body, valid_etag};
+use crate::admin::handlers::bucket_settings_v5::{authenticate_settings_request, present_request_id};
+use crate::admin::handlers::groups_v5::batch;
+use crate::admin::handlers::iam_directory_v5::IamWrite;
 use crate::admin::handlers::iam_directory_v5::{MAX_IAM_PATH_SEGMENT_BYTES, user_action_id};
 use crate::admin::handlers::mutation_receipt_v5::{Admission, Request};
 use crate::admin::handlers::pagination_v5::{parse_query, valid_id};
@@ -26,11 +25,11 @@ use rustfs_iam::sys::SITE_REPLICATOR_SERVICE_ACCOUNT;
 use rustfs_madmin::AccountStatus;
 use rustfs_policy::auth::{contains_reserved_chars, is_access_key_valid, is_secret_key_valid};
 use rustfs_policy::policy::action::AdminAction;
+use rustfs_protos::IamCacheRevision;
 use rustfs_s3_types::{S3Result, s3_error};
 use rustfs_utils::crypto::{HmacSha256, Mac};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
 use zeroize::Zeroizing;
 
 const MAX_BYTES: usize = 16 * 1024;
@@ -132,6 +131,8 @@ impl InitialAccess {
 struct ResetBody {
     new_secret_key: String,
     etag: String,
+    #[serde(default, deserialize_with = "present_request_id")]
+    request_id: Option<String>,
 }
 
 fn create_query(raw: Option<&str>) -> S3Result<CreateQuery> {
@@ -185,7 +186,7 @@ impl Operation for UserCredentialV5Handler {
         }
         let store = authenticate_settings_request(&mut req).await?;
         let action = AdminAction::CreateUserAdminAction;
-        let (id, request_id) = match self {
+        let (id, mut request_id) = match self {
             Self::Create => {
                 let query = create_query(req.uri().query())?;
                 (query.user_id, query.request_id)
@@ -221,6 +222,7 @@ impl Operation for UserCredentialV5Handler {
                 if !valid_etag(&body.etag) {
                     return Err(s3_error!(InvalidArgument));
                 }
+                request_id = body.request_id;
                 (body.new_secret_key, Some(body.etag), None)
             }
         };
@@ -230,14 +232,19 @@ impl Operation for UserCredentialV5Handler {
         if !is_secret_key_valid(&secret) {
             return Err(s3_error!(InvalidArgument));
         }
-        if !can_write_local_settings(&store) {
-            return Err(s3_error!(ServiceUnavailable));
-        }
-        let guards = standalone_write(store.clone()).await?;
+        let guards = IamWrite::acquire(
+            &req,
+            &store,
+            if condition.is_some() {
+                "ResetUserSecret"
+            } else {
+                "CreateUser"
+            },
+            access.is_none(),
+        )
+        .await?;
         let current = authenticate_settings_request(&mut req).await?;
-        if !Arc::ptr_eq(&store, &current) || !can_write_local_settings(&store) {
-            return Err(s3_error!(ServiceUnavailable));
-        }
+        guards.check(&current)?;
         let directory = DirectoryRequest::resolve(&req).await?;
         directory.require(action, None).await.inspect_err(denied)?;
         let context = directory.shared_context()?;
@@ -249,21 +256,60 @@ impl Operation for UserCredentialV5Handler {
             return Err(s3_error!(InvalidArgument));
         }
         let iam = context.iam().handle();
+        let (owner, binding) = if request_id.is_some() {
+            let key = Zeroizing::new(root.secret_key.into_bytes());
+            (Some(batch::owner(&req).await?), Some(secret_binding(&key, &secret)?))
+        } else {
+            (None, None)
+        };
+        let caller = || owner.ok_or_else(|| s3_error!(AccessDenied));
         if let Some(etag) = condition {
+            let replay = Request::for_owner(&req, "ResetUserSecret", request_id.as_deref(), &(&id, &etag, binding), caller)?;
+            if let Some(receipt) = guards.lookup(&replay, &context, &id).await? {
+                return owned_json_response(StatusCode::OK, &receipt);
+            }
             return tokio::spawn(async move {
-                let _guards = guards;
+                let matches = |revision| user_etag(store.id, &id, revision) == etag;
+                // Reject a known stale observation before claiming the ID.
+                // The actual mutation repeats the check under the user lock.
+                if request_id.is_some()
+                    && !iam
+                        .user_status_with_revision(&id)
+                        .await
+                        .map_err(write_error)?
+                        .1
+                        .is_some_and(matches)
+                {
+                    return Err(etag_mismatch());
+                }
+                let permit = match replay.begin(&store).await? {
+                    Admission::Replay(receipt) => return owned_json_response(StatusCode::OK, &receipt),
+                    Admission::Fresh(permit) => permit,
+                };
+                let mut changed = false;
                 let result = iam
-                    .reset_user_secret_if_revision(&id, secret, |revision| user_etag(store.id, &id, revision) == etag)
+                    .reset_user_secret_with_revision(&id, secret, matches, guards.site(), &mut changed)
                     .await;
                 let record = match &result {
-                    Ok(Some(count)) => AccountAuditRecord::success(operation, &id, kind).with_sessions_revoked(*count),
+                    Ok((Some(count), _)) => AccountAuditRecord::success(operation, &id, kind).with_sessions_revoked(*count),
                     _ => AccountAuditRecord::failure(operation, &id, kind, AccountAuditFailure::Internal),
                 };
                 emit_audit(&audit, record.with_session_access_key(Some(&actor)));
-                let revoked = result.map_err(write_error)?;
-                // A missing STS count still means the password was changed.
-                revoke_express_principal_cluster_wide(Some(&context), [id.as_str()]).await?;
-                owned_json_response(StatusCode::OK, &password_change(revoked))
+                let (revoked, revision) = guards
+                    .confirm(
+                        result.map_err(write_error),
+                        changed,
+                        revoke_express_principal_cluster_wide(Some(&context), [id.as_str()]),
+                    )
+                    .await?;
+                let mut receipt = password_change(revoked);
+                if request_id.is_some() {
+                    receipt["etag"] = json!(user_etag(store.id, &id, revision));
+                }
+                guards
+                    .finish(permit, &context, &id, IamCacheRevision::User(Some(revision)), &receipt)
+                    .await?;
+                owned_json_response(StatusCode::OK, &receipt)
             })
             .await
             .map_err(|_| s3_error!(ServiceUnavailable))?;
@@ -272,13 +318,6 @@ impl Operation for UserCredentialV5Handler {
         if let Some(selected) = &access {
             selected.authorize(&directory).await?;
         }
-        let (owner, binding) = if request_id.is_some() {
-            let key = Zeroizing::new(root.secret_key.into_bytes());
-            (Some(batch::owner(&req).await?), Some(secret_binding(&key, &secret)?))
-        } else {
-            (None, None)
-        };
-        let caller = || owner.ok_or_else(|| s3_error!(AccessDenied));
         let replay = if let Some(selected) = &access {
             Request::for_owner(
                 &req,
@@ -291,23 +330,31 @@ impl Operation for UserCredentialV5Handler {
             // Keep existing empty-account receipts replayable after upgrade.
             Request::for_owner(&req, "CreateUser", request_id.as_deref(), &(&id, binding), caller)?
         };
-        if let Some(value) = replay.lookup(&store).await? {
+        if let Some(value) = guards.lookup(&replay, &context, &id).await? {
             return created(&id, &value);
         }
         tokio::spawn(async move {
-            let _guards = guards;
             let selected = access.unwrap_or_default();
-            let edit = iam
-                .prepare_user_with_access(&id, secret, &selected.groups, &selected.policies)
-                .await
-                .map_err(write_error)?;
+            let edit = if guards.site().is_some() {
+                iam.prepare_user_creation(&id, secret).await
+            } else {
+                iam.prepare_user_with_access(&id, secret, &selected.groups, &selected.policies)
+                    .await
+            }
+            .map_err(write_error)?;
             let permit = match replay.begin(&store).await? {
                 Admission::Replay(value) => return created(&id, &value),
                 Admission::Fresh(permit) => permit,
             };
-            let revision = edit.commit().await.map_err(write_error)?;
+            let revision = match guards.site() {
+                Some(site) => edit.commit_fenced(site).await,
+                None => edit.commit().await,
+            }
+            .map_err(write_error)?;
             let receipt = json!({"etag":user_etag(store.id, &id, revision)});
-            permit.finish(&receipt).await?;
+            guards
+                .finish(permit, &context, &id, IamCacheRevision::User(Some(revision)), &receipt)
+                .await?;
             created(&id, &receipt)
         })
         .await

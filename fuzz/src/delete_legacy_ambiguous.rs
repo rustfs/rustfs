@@ -77,6 +77,10 @@ fn classify_set(
 }
 
 pub fn fuzz_delete_legacy_ambiguous(data: &[u8]) {
+    if let [b'T', flags, payload @ ..] = data {
+        crate::shared_runtime().block_on(replay_committed_backup(*flags, &payload[..payload.len().min(8192)]));
+        return;
+    }
     // 1. Raw bytes decoded as DeleteRecoveryInspection or xl.meta.bkp must never panic.
     let _ = serde_json::from_slice::<ecstore_disk::DeleteRecoveryInspection>(data);
     let _ = FileMeta::load(data);
@@ -237,5 +241,80 @@ pub fn fuzz_delete_legacy_ambiguous(data: &[u8]) {
         assert_eq!(mrf_state, MrfState::Retired);
         assert_eq!(failed_tasks, 0);
         assert_eq!(runtime_requeued, 0);
+    }
+}
+// A committed T beside an unrelated write backup in A must never erase that
+// evidence on disk. Only set-wide reconciliation can decide its disposition.
+async fn replay_committed_backup(flags: u8, payload: &[u8]) {
+    use ecstore_disk::{DeleteOptions, DeleteRecoveryAction, DeleteRecoveryState, DiskAPI, DiskOption, Endpoint, new_disk};
+    use rustfs_filemeta::FileInfo;
+    use std::fs;
+
+    let root = tempfile::tempdir().expect("temporary disk");
+    let endpoint = Endpoint::try_from(root.path().to_str().expect("disk path")).expect("local endpoint");
+    let disk = new_disk(&endpoint, &DiskOption::default()).await.expect("open disk");
+    let transaction = Uuid::from_u128(1);
+    let dir = Uuid::from_u128(2);
+    let object = root.path().join("bucket/object");
+    let shard = object.join(dir.to_string());
+    fs::create_dir_all(&shard).expect("create shard");
+    fs::write(shard.join("part.1"), b"x").expect("write shard");
+    let mut info = FileInfo::new("object", 4, 4);
+    info.name = "object".into();
+    info.data_dir = Some(dir);
+    info.erasure.index = 1;
+    info.mod_time = Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1));
+    info.size = 1;
+    info.add_object_part(1, String::new(), 1, info.mod_time, 1, None, None);
+    let mut meta = FileMeta::new();
+    meta.add_version(info).expect("metadata");
+    fs::write(object.join("xl.meta"), meta.marshal_msg().expect("encode metadata")).expect("write metadata");
+
+    let request = FileInfo {
+        name: "object".into(),
+        version_id: Some(Uuid::nil()),
+        ..Default::default()
+    };
+    let opts = DeleteOptions {
+        old_data_dir: Some(transaction),
+        ..Default::default()
+    };
+    disk.delete_version_recoverable("bucket", "object", request, false, opts)
+        .await
+        .expect("prepare");
+    let applied = disk
+        .inspect_delete_transaction("bucket", "object", transaction)
+        .await
+        .expect("inspect");
+    disk.settle_delete_transaction("bucket", "object", transaction, applied.fingerprint, DeleteRecoveryAction::PublishCommit)
+        .await
+        .expect("publish");
+
+    let backup = shard.join("xl.meta.bkp");
+    fs::write(&backup, payload).expect("seed backup");
+    let conflict = match flags & 3 {
+        0 => None,
+        1 => Some(shard.join(format!("recovery-delete-data.{}", Uuid::from_u128(3)))),
+        2 => Some(shard.join("unknown")),
+        _ => Some(shard.join("delete-prepared")),
+    };
+    if let Some(path) = &conflict {
+        fs::write(path, b"other").expect("seed conflict");
+    }
+    let committed = disk
+        .inspect_delete_transaction("bucket", "object", transaction)
+        .await
+        .expect("refresh inventory");
+    let result = disk
+        .settle_delete_transaction("bucket", "object", transaction, committed.fingerprint, DeleteRecoveryAction::FinishCommit)
+        .await;
+    assert_eq!(fs::read(backup).expect("preserve backup"), payload);
+    assert_eq!(fs::read(shard.join("part.1")).expect("preserve shard"), b"x");
+    if let Some(path) = conflict {
+        assert_eq!(fs::read(path).expect("preserve conflict"), b"other");
+        assert!(result.is_err());
+    } else {
+        assert_eq!(result.expect("finish committed transaction").state, DeleteRecoveryState::CommitFinished);
+        assert!(!shard.join(format!("recovery-delete-data.{transaction}")).exists());
     }
 }

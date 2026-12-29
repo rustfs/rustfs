@@ -40,7 +40,10 @@ fn is_kms_path(path: &str) -> bool {
     let Some(relative) = path.strip_prefix("/rustfs/admin/v5/") else {
         return path.starts_with("/rustfs/admin/v3/kms/");
     };
-    matches!(relative.split(['/', ':']).next(), Some("kms" | "kmsKeys" | "kmsBackups" | "kmsRestores"))
+    matches!(
+        relative.split(['/', ':']).next(),
+        Some("kms" | "kmsKeys" | "kmsBackups" | "kmsRestores" | "kmsLocalBackups" | "kmsLocalRestores")
+    )
 }
 
 /// One KMS admin route as the authorization layer sees it.
@@ -120,6 +123,9 @@ mod tests {
         assert!(is_kms_path("/rustfs/admin/v3/kms/status"));
         assert!(is_kms_path("/rustfs/admin/v5/kms:rekey"));
         assert!(is_kms_path("/rustfs/admin/v5/kmsRestores/{restore}:abort"));
+        assert!(is_kms_path("/rustfs/admin/v5/kmsLocalBackups"));
+        assert!(is_kms_path("/rustfs/admin/v5/kmsLocalRestores:validate"));
+        assert!(!is_kms_path("/rustfs/admin/v5/kmsLocalRestoresExtra"));
         assert!(!is_kms_path("/rustfs/admin/v5/gatewayKeyInventory"));
         assert!(!is_kms_path("/rustfs/admin/v5/kmsKeysExtra"));
         assert!(!is_kms_path("/rustfs/admin/v5/other/kms/status"));

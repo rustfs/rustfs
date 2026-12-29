@@ -3,7 +3,7 @@
 
 //! Bounded physical discovery with an exact-key inspection before any discard.
 
-use super::admin_v5::read_json_body;
+use super::admin_v5::read_json_body_with_validated_query;
 use super::bucket_settings_v5::present_request_id;
 use super::mutation_receipt_v5::{Admission, Request};
 use super::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
@@ -13,7 +13,9 @@ use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_conte
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::{app_context_from_envelope, object_store_from_envelope};
 use crate::admin::storage_api::bucket::{
-    is_reserved_or_invalid_bucket, metadata::BucketMetadata, utils::check_valid_bucket_name_strict,
+    is_reserved_or_invalid_bucket,
+    metadata::BucketMetadata,
+    utils::{check_valid_bucket_name_strict, is_valid_object_prefix},
 };
 use crate::admin::storage_api::contract::bucket::BucketOptions;
 use crate::admin::storage_api::error::StorageError;
@@ -33,6 +35,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 pub(super) struct ListDeleteResiduesV5Handler;
+pub(super) struct InspectDeleteResidueV5Handler;
 pub(super) struct GetDeleteResidueV5Handler;
 pub(super) struct DiscardDeleteResidueV5Handler;
 
@@ -42,6 +45,24 @@ struct ListQuery {
     filter: Option<String>,
     page_size: Option<String>,
     page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PhysicalPage {
+    view: String,
+    bucket: String,
+    cursor: Option<Uuid>,
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExactObject {
+    bucket: String,
+    object: String,
+    pool: usize,
+    set: usize,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -104,14 +125,16 @@ fn valid_fingerprint(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn valid_bucket(bucket: &str) -> bool {
+    check_valid_bucket_name_strict(bucket).is_ok()
+        && !is_reserved_or_invalid_bucket(bucket, false)
+        && !BucketMetadata::is_canonical_vector_storage_bucket_id(bucket)
+}
+
 fn bucket_filter(filter: &str) -> S3Result<String> {
     let (field, value) = filter.split_once('=').ok_or_else(|| s3_error!(InvalidArgument))?;
     let bucket: String = serde_json::from_str(value.trim()).map_err(|_| s3_error!(InvalidArgument))?;
-    if field.trim() != "bucket"
-        || check_valid_bucket_name_strict(&bucket).is_err()
-        || is_reserved_or_invalid_bucket(&bucket, false)
-        || BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket)
-    {
+    if field.trim() != "bucket" || !valid_bucket(&bucket) {
         return Err(s3_error!(InvalidArgument));
     }
     Ok(bucket)
@@ -325,9 +348,96 @@ fn next_page(scope: &PageScope, position: Position, count: usize, values: Vec<Va
     Ok(result)
 }
 
+async fn physical_page(req: &AdminRequest) -> S3Result<AdminResponse> {
+    let parsed = parse_query::<PhysicalPage>(req.uri().query());
+    let bucket = parsed.as_ref().map_or("", |q| q.bucket.as_str());
+    let context = authorize(req, AdminResourceScope::bucket(bucket)).await?;
+    let page = parsed?;
+    if req.method() != Method::GET || !req.body_is_known_empty() || page.view != "DETAIL" || !valid_bucket(&page.bucket) {
+        return Err(s3_error!(InvalidArgument));
+    }
+    let mut result = context
+        .store
+        .list_delete_residue_candidates(&page.bucket, page.cursor, page.limit.unwrap_or(32))
+        .await
+        .map_err(storage_error)?;
+    let mut visible = Vec::with_capacity(result.candidates.len());
+    for item in result.candidates {
+        if context
+            .visible(req, AdminResourceScope::bucket_object(&page.bucket, &item.object))
+            .await?
+        {
+            visible.push(item);
+        }
+    }
+    result.candidates = visible;
+    context.response(req, &serde_json::to_value(result).map_err(|_| unavailable())?)
+}
+
+fn exact_object(query: Option<&str>) -> S3Result<ExactObject> {
+    let key: ExactObject = parse_query(query)?;
+    if !valid_bucket(&key.bucket)
+        || key.object.is_empty()
+        || key.object.len() > 1024
+        || key.object.starts_with('/')
+        || !is_valid_object_prefix(&key.object)
+    {
+        return Err(s3_error!(InvalidArgument));
+    }
+    Ok(key)
+}
+
+#[async_trait::async_trait]
+impl Operation for InspectDeleteResidueV5Handler {
+    async fn call(&self, req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let parsed = exact_object(req.uri().query());
+        let scope = match &parsed {
+            Ok(key) => AdminResourceScope::bucket_object(&key.bucket, &key.object),
+            Err(_) => AdminResourceScope::bucket_object("", ""),
+        };
+        let context = authorize(&req, scope).await?;
+        if req.method() != Method::GET || !req.body_is_known_empty() {
+            return Err(s3_error!(InvalidRequest));
+        }
+        let key = parsed?;
+        let pool = context.pools.names.get(key.pool).ok_or_else(|| s3_error!(InvalidArgument))?;
+        let report = context
+            .store
+            .inspect_delete_residue(&key.bucket, &key.object, key.pool, key.set)
+            .await
+            .map_err(storage_error)?;
+        let mut result = serde_json::to_value(&report).map_err(|_| unavailable())?;
+        if let Some((_, transaction)) = representative(&report) {
+            let target = Target {
+                bucket: key.bucket,
+                object: key.object,
+                pool: pool.clone(),
+                set: key.set,
+                transaction,
+                incarnation: Uuid::parse_str(&report.incarnation).map_err(|_| unavailable())?,
+            };
+            if !target.matches(&report, key.pool) {
+                return Err(s3_error!(PreconditionFailed));
+            }
+            result["name"] = json!(format!("deleteResidues/{}", names(&req)?.encode(&target)?));
+            if let Some(proof) = fingerprint(&report) {
+                result["etag"] = json!(format!("\"{proof}\""));
+            }
+        }
+        context.response(&req, &result)
+    }
+}
+
 #[async_trait::async_trait]
 impl Operation for ListDeleteResiduesV5Handler {
     async fn call(&self, req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req
+            .uri()
+            .query()
+            .is_some_and(|query| url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "view"))
+        {
+            return physical_page(&req).await;
+        }
         let parsed = parse_query::<ListQuery>(req.uri().query()).and_then(|query| {
             let filter = query.filter.as_deref().map(bucket_filter).transpose()?;
             Ok((query, filter))
@@ -430,21 +540,23 @@ impl Operation for GetDeleteResidueV5Handler {
 impl Operation for DiscardDeleteResidueV5Handler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let (context, target) = authorize_target(&req, params.get("residue")).await?;
-        if req.method() != Method::POST || req.uri().query().is_some() {
+        if req.method() != Method::POST || !matches!(req.uri().query(), None | Some("view=DETAIL")) {
             return Err(s3_error!(InvalidRequest));
         }
-        let body: Discard = read_json_body(&mut req).await?;
+        let detail = req.uri().query().is_some();
+        let body: Discard = read_json_body_with_validated_query(&mut req, 16 * 1024).await?;
         if !valid_fingerprint(&body.expected_fingerprint) {
             return Err(s3_error!(InvalidArgument));
         }
         let pool = context.resolve(&target).await?;
-        let request = Request::for_owner(
-            &req,
-            "DiscardDeleteResidue",
-            body.request_id.as_deref(),
-            &(&target, &body.expected_fingerprint),
-            || Ok(context.owner),
-        )?;
+        let method = "DiscardDeleteResidue";
+        let id = body.request_id.as_deref();
+        let owner = || Ok(context.owner);
+        let request = if detail {
+            Request::for_owner(&req, method, id, &(&target, &body.expected_fingerprint, "DETAIL"), owner)?
+        } else {
+            Request::for_owner(&req, method, id, &(&target, &body.expected_fingerprint), owner)?
+        };
         if let Some(value) = request.lookup(&context.store).await? {
             return context.response(&req, &value);
         }
@@ -464,12 +576,16 @@ impl Operation for DiscardDeleteResidueV5Handler {
         };
         // The operator takes the lifecycle, configuration and exact-key locks
         // and recomputes all sibling and drive evidence before the first write.
-        context
+        let report = context
             .store
             .discard_delete_residue(&target.bucket, &target.object, pool, target.set, &body.expected_fingerprint)
             .await
             .map_err(storage_error)?;
-        let result = json!({});
+        let result = if detail {
+            serde_json::to_value(report).map_err(|_| unavailable())?
+        } else {
+            json!({})
+        };
         permit.finish(&result).await?;
         context.response(&req, &result)
     }

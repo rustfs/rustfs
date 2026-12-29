@@ -775,6 +775,7 @@ where
                     Error::new(ErrorKind::PermanentFileNotAvailable, format!("Failed to build PutObjectInput: {e}"))
                 })?)
                 .content_length(0)
+                .if_none_match("*".to_owned())
                 .content_type("application/x-directory".to_string())
                 .body(ByteStream::from_bytes(Bytes::new()))
                 .build();
@@ -793,6 +794,13 @@ where
                         "FTPS directory marker created"
                     );
                     Ok(())
+                }
+                Err(e)
+                    if (&e as &dyn std::error::Error)
+                        .downcast_ref::<rustfs_s3_types::S3Error>()
+                        .is_some_and(|error| error.code() == &rustfs_s3_types::S3ErrorCode::PreconditionFailed) =>
+                {
+                    Err(Error::new(ErrorKind::PermanentFileNotAvailable, "Directory already exists"))
                 }
                 Err(e) => {
                     error!(
@@ -1830,6 +1838,7 @@ mod tests {
         let puts = backend.put_object_calls();
         assert_eq!(puts.len(), 1);
         assert_eq!((puts[0].bucket.as_str(), puts[0].key.as_str()), ("team-bucket", "newdir/"));
+        assert_eq!(puts[0].if_none_match.as_deref(), Some("*"));
         assert_eq!(backend.upload_bodies(), vec![Vec::<u8>::new()]);
         assert!(
             backend.create_bucket_calls().is_empty(),
@@ -1841,6 +1850,9 @@ mod tests {
                 .is_err(),
             "MKD must fail closed when s3:PutObject is denied"
         );
+
+        assert_eq!(backend.put_object_calls().len(), 1);
+        assert!(backend.head_object_calls().is_empty());
 
         // Listing the directory must not present its own marker as a file.
         backend.queue_list_objects_v2_ok_with_keys(&["newdir/", "newdir/a.txt"]);

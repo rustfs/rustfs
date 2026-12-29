@@ -46,6 +46,7 @@ BUILD_ONLY=${BUILD_ONLY:-0}
 SKIP_BUILD=${SKIP_BUILD:-0}
 USE_PREBUILT_BINARY=${USE_PREBUILT_BINARY:-0}
 PREBUILT_BINARY_DIR=${PREBUILT_BINARY_DIR:-}
+FUZZ_TOOLCHAIN=${FUZZ_TOOLCHAIN:-nightly}
 FUZZ_CODEGEN_UNITS=${FUZZ_CODEGEN_UNITS:-}
 
 case "$MAX_TOTAL_TIME" in
@@ -147,7 +148,7 @@ cargo_fuzz_target() {
     if [ -n "$FUZZ_CODEGEN_UNITS" ]; then
         set -- --codegen-units "$FUZZ_CODEGEN_UNITS" "$@"
     fi
-    cargo +nightly fuzz "$fuzz_command" "$@"
+    cargo "+${FUZZ_TOOLCHAIN}" fuzz "$fuzz_command" "$@"
 }
 
 # cargo-fuzz accepts one target or all enabled bins. For two or more core
@@ -167,11 +168,11 @@ if [ "$SKIP_BUILD" != "1" ]; then
         if [ "$core_count" -gt 1 ]; then
             core_target=""
         fi
-        echo "==> cargo +nightly fuzz build ${core_target:-(core targets)}"
+        echo "==> cargo +${FUZZ_TOOLCHAIN} fuzz build ${core_target:-(core targets)}"
         cargo_fuzz_target build "$core_target"
     fi
     if [ "$build_select" = "1" ]; then
-        echo "==> cargo +nightly fuzz build fuzz_s3_select_sql"
+        echo "==> cargo +${FUZZ_TOOLCHAIN} fuzz build fuzz_s3_select_sql"
         cargo_fuzz_target build fuzz_s3_select_sql
     fi
 fi
@@ -182,9 +183,9 @@ if [ "$BUILD_ONLY" = "1" ]; then
 fi
 
 if [ "$USE_PREBUILT_BINARY" = "1" ]; then
-    toolchain=${FUZZ_BUILD_TOOLCHAIN:-$(RUSTUP_AUTO_INSTALL=0 rustc +nightly --version 2>/dev/null || printf 'prebuilt')}
+    toolchain=${FUZZ_BUILD_TOOLCHAIN:-$(RUSTUP_AUTO_INSTALL=0 rustc "+${FUZZ_TOOLCHAIN}" --version 2>/dev/null || printf 'prebuilt')}
 else
-    toolchain=$(RUSTUP_AUTO_INSTALL=0 rustc +nightly --version 2>/dev/null || RUSTUP_AUTO_INSTALL=0 rustc --version 2>/dev/null || printf 'unknown')
+    toolchain=$(RUSTUP_AUTO_INSTALL=0 rustc "+${FUZZ_TOOLCHAIN}" --version 2>/dev/null || RUSTUP_AUTO_INSTALL=0 rustc --version 2>/dev/null || printf 'unknown')
 fi
 
 # Phase 2: run each target (incremental — no recompilation if already built)
@@ -247,7 +248,7 @@ for target in $targets; do
         exit_code=$?
         set -e
     else
-        echo "==> cargo +nightly fuzz run $target (-max_total_time=$MAX_TOTAL_TIME, -seed=$seed, -artifact_prefix=$artifact_dir/)"
+        echo "==> cargo +${FUZZ_TOOLCHAIN} fuzz run $target (-max_total_time=$MAX_TOTAL_TIME, -seed=$seed, -artifact_prefix=$artifact_dir/)"
         set +e
         cargo_fuzz_target run "$target" -- -max_total_time="$MAX_TOTAL_TIME" -seed="$seed" -artifact_prefix="$artifact_dir/" "$@"
         exit_code=$?

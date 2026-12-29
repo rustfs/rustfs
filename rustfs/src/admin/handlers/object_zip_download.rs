@@ -89,6 +89,11 @@ const ZIP_LIST_MAX_KEYS: i32 = 1000;
 
 pub fn register_object_zip_download_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
     r.insert(
+        Method::GET,
+        "/rustfs/admin/media/v5/objectZipDownloads/{id}.zip",
+        AdminOperation(&DownloadObjectZipHandler {}),
+    )?;
+    r.insert(
         Method::POST,
         format!("{ADMIN_PREFIX}{ADMIN_OBJECT_ZIP_DOWNLOADS_PATH}").as_str(),
         AdminOperation(&CreateObjectZipDownloadHandler {}),
@@ -1194,7 +1199,12 @@ fn listing_prefixes(request: &CreateObjectZipDownloadRequest) -> Vec<&str> {
 /// Rebuild the owned request envelope a download token stands for so every
 /// download-time authorization check evaluates the same caller and context.
 fn zip_download_authorization_request(record: &ObjectZipDownloadToken, object: Option<&str>) -> S3Result<RequestEnvelope> {
-    let uri = format!("{ADMIN_PREFIX}{ADMIN_OBJECT_ZIP_DOWNLOADS_PATH}/{}.zip", record.id)
+    let path = if record.selection.is_some() {
+        "/media/v5/objectZipDownloads"
+    } else {
+        ADMIN_OBJECT_ZIP_DOWNLOADS_PATH
+    };
+    let uri = format!("{ADMIN_PREFIX}{path}/{}.zip", record.id)
         .parse()
         .map_err(|e| s3_error!(InternalError, "failed to build download authorization URI: {}", e))?;
     let mut req_info = record.req_info.clone();

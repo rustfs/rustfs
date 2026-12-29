@@ -151,6 +151,8 @@ pub fn register_system_route(r: &mut S3Router<AdminOperation>) -> std::io::Resul
         AdminOperation(&ServerInfoHandler {}),
     )?;
 
+    r.insert(Method::GET, "/rustfs/admin/media/v5/inspectData", AdminOperation(&InspectDataHandler {}))?;
+    r.insert(Method::POST, "/rustfs/admin/media/v5/inspectData", AdminOperation(&InspectDataHandler {}))?;
     r.insert(
         Method::GET,
         format!("{}{}", ADMIN_PREFIX, "/v3/inspect-data").as_str(),
@@ -175,6 +177,11 @@ pub fn register_system_route(r: &mut S3Router<AdminOperation>) -> std::io::Resul
         AdminOperation(&DataUsageInfoHandler {}),
     )?;
 
+    r.insert(
+        Method::GET,
+        "/rustfs/admin/media/v5/realtime",
+        AdminOperation(&realtime::MetricsHandler {}),
+    )?;
     r.insert(
         Method::GET,
         format!("{}{}", ADMIN_PREFIX, "/v3/realtime").as_str(),
@@ -502,6 +509,39 @@ fn system_admin_discovery(usecase: &DefaultAdminUsecase) -> SystemAdminDiscovery
         cluster_snapshot: usecase.cluster_snapshot_route().to_string(),
         extensions_catalog: usecase.extensions_catalog_route().to_string(),
     }
+}
+
+pub(super) async fn detail_response(usecase: &DefaultAdminUsecase, storage: bool) -> S3Result<AdminResponse> {
+    use super::cluster_v5::detail::{CAPABILITIES, EXTENSIONS, SNAPSHOT};
+    use crate::admin::utils::owned_json_response;
+    let admin_discovery = SystemAdminDiscovery {
+        runtime_capabilities: CAPABILITIES.into(),
+        cluster_snapshot: SNAPSHOT.into(),
+        extensions_catalog: EXTENSIONS.into(),
+    };
+    if storage {
+        let info = usecase
+            .execute_query_storage_info()
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable))?;
+        return owned_json_response(StatusCode::OK, &StorageInfoResponse::new(info, admin_discovery));
+    }
+    let result = usecase
+        .execute_query_server_info(QueryServerInfoRequest {
+            include_pools: true,
+            include_inventory: false,
+        })
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))?;
+    owned_json_response(
+        StatusCode::OK,
+        &ServerInfoResponse {
+            info: result.info,
+            inventory: result.inventory,
+            admin_discovery,
+            bitrot_selftest: bitrot_selftest_status_str(),
+        },
+    )
 }
 
 fn bitrot_selftest_status_str() -> &'static str {

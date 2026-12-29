@@ -239,6 +239,51 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route_sample(Method::GET, "/v5/accessKeys/{key}", "/v5/accessKeys/example"),
         admin_route(Method::POST, "/v5/accessKeys:search"),
         admin_route_sample(Method::GET, "/v5/temporaryAccounts/{temporary_account}", "/v5/temporaryAccounts/example"),
+        admin_route(Method::GET, "/peer/v5/siteReplication/removalCapabilities"),
+        admin_route(Method::PUT, "/peer/v5/siteReplication/removeMember"),
+        admin_route(Method::GET, "/peer/v5/siteReplication/metadata"),
+        admin_route(Method::POST, "/peer/v5/siteReplication/speedTest"),
+        admin_route(Method::PUT, "/peer/v5/siteReplication/join"),
+        admin_route(Method::PUT, "/peer/v5/siteReplication/bucketOperations"),
+        admin_route(Method::PUT, "/peer/v5/siteReplication/iamItem"),
+        admin_route(Method::PUT, "/peer/v5/siteReplication/bucketMetadata"),
+        admin_route(Method::GET, "/peer/v5/siteReplication/identityProviderSettings"),
+        admin_route(Method::PUT, "/peer/v5/siteReplication/editCapabilities"),
+        admin_route(Method::PUT, "/peer/v5/siteReplication/edit"),
+        admin_route(Method::PUT, "/peer/v5/siteReplication/remove"),
+        admin_route(Method::GET, "/auth/v5/oidc/providers"),
+        admin_route_sample(Method::GET, "/auth/v5/oidc/authorize/{provider_id}", "/auth/v5/oidc/authorize/default"),
+        admin_route_sample(Method::GET, "/auth/v5/oidc/callback/{provider_id}", "/auth/v5/oidc/callback/default"),
+        admin_route(Method::GET, "/auth/v5/oidc/logout"),
+        admin_route_sample(
+            Method::GET,
+            "/media/v5/objectZipDownloads/{id}.zip",
+            "/media/v5/objectZipDownloads/eacb62ab-a6bd-4365-baaa-eebf7566432c.zip",
+        ),
+        admin_route(Method::POST, "/media/v5/speedTest"),
+        admin_route(Method::GET, "/media/v5/speedTest"),
+        admin_route(Method::GET, "/media/v5/inspectData"),
+        admin_route(Method::POST, "/media/v5/inspectData"),
+        admin_route_sample(
+            Method::POST,
+            "/peer/v5/replicaRepair/tags/{bucket}",
+            "/peer/v5/replicaRepair/tags/demo-bucket",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/peer/v5/replicaRepair/metadata/{bucket}",
+            "/peer/v5/replicaRepair/metadata/demo-bucket",
+        ),
+        admin_route_sample(
+            Method::POST,
+            "/v5/buckets/{bucket}/integrityJobs:createFromManifest",
+            "/v5/buckets/example-bucket/integrityJobs:createFromManifest",
+        ),
+        admin_route(Method::GET, "/v5/configuration/directives"),
+        admin_route(Method::PUT, "/v5/configuration/directives"),
+        admin_route(Method::GET, "/v5/deleteResidueInspection"),
+        admin_route(Method::GET, "/media/v5/realtime"),
+        admin_route(Method::GET, "/v5/oidcRuntime"),
         admin_route(Method::GET, "/v5/identityProviders"),
         admin_route_sample(Method::GET, "/v5/identityProviders/{provider}", "/v5/identityProviders/oidc:default"),
         admin_route(Method::POST, "/v5/identityProviders"),
@@ -277,6 +322,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/integrityReadiness"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/integrityInventory"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/integrityJobs/{job}"),
+        admin_route(Method::GET, "/v5/siteReplication/adminEndpoint"),
+        admin_route(Method::PUT, "/v5/siteReplication/adminEndpoint"),
         admin_route(Method::GET, "/v5/siteReplication/metadata"),
         admin_route(Method::GET, "/v5/siteReplication/repairStatus"),
         admin_route(Method::GET, "/v5/siteReplication/removalCapabilities"),
@@ -465,6 +512,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/metricSamples"),
         admin_route(Method::GET, "/v5/rebalance"),
         admin_route(Method::GET, "/v5/kms"),
+        admin_route(Method::POST, "/v5/kms:configure"),
+        admin_route(Method::POST, "/v5/kms:reconfigure"),
         admin_route(Method::POST, "/v5/kms:start"),
         admin_route(Method::POST, "/v5/kms:stop"),
         admin_route(Method::POST, "/v5/kms:reload"),
@@ -485,6 +534,11 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::POST, "/v5/kmsKeys/{key}:rotate"),
         admin_route(Method::POST, "/v5/kmsKeys/{key}:destroy"),
         admin_route(Method::POST, "/v5/kmsKeys/{key}:generateDataKey"),
+        admin_route(Method::GET, "/v5/kms/localBackupStatus"),
+        admin_route(Method::POST, "/v5/kmsLocalBackups"),
+        admin_route(Method::POST, "/v5/kmsLocalRestores:validate"),
+        admin_route(Method::POST, "/v5/kmsLocalRestores"),
+        admin_route(Method::POST, "/v5/kmsLocalRestores:abort"),
         admin_route(Method::POST, "/v5/kmsBackups"),
         admin_route(Method::POST, "/v5/kmsRestores:validate"),
         admin_route(Method::POST, "/v5/kmsRestores"),
@@ -559,6 +613,9 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         ),
         admin_route(Method::GET, "/v5/tlsDiagnostics"),
         admin_route(Method::GET, "/v5/scanner"),
+        admin_route(Method::GET, "/v5/scanner/progress"),
+        admin_route(Method::GET, "/v5/scanner/config"),
+        admin_route(Method::PUT, "/v5/scanner/config"),
         admin_route(Method::GET, "/v5/expiryStatus"),
         admin_route_sample(
             Method::GET,
@@ -883,6 +940,9 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v3/tls/certificate-state"),
         admin_route(Method::POST, "/v3/tls/certificate"),
         admin_route(Method::GET, "/v3/scanner/status"),
+        admin_route(Method::GET, "/v3/scanner/progress"),
+        admin_route(Method::GET, "/v3/scanner/config"),
+        admin_route(Method::PUT, "/v3/scanner/config"),
         admin_route(Method::POST, "/v3/scanner/cycle-state/reset"),
         admin_route(Method::POST, "/v3/scanner/usage-state/reset"),
         admin_route_sample(
@@ -1050,6 +1110,11 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route_sample(Method::GET, "/v3/oidc/authorize/{provider_id}", "/v3/oidc/authorize/default"),
         admin_route_sample(Method::GET, "/v3/oidc/callback/{provider_id}", "/v3/oidc/callback/default"),
         admin_route(Method::GET, "/v3/oidc/logout"),
+        admin_route_sample(
+            Method::POST,
+            "/v3/oidc/backchannel-logout/{provider_id}",
+            "/v3/oidc/backchannel-logout/default",
+        ),
         admin_route(Method::GET, "/v3/oidc/config"),
         admin_route_sample(Method::PUT, "/v3/oidc/config/{provider_id}", "/v3/oidc/config/default"),
         admin_route_sample(Method::DELETE, "/v3/oidc/config/{provider_id}", "/v3/oidc/config/default"),
@@ -1547,6 +1612,7 @@ fn v5_openapi_preserves_header_signing_and_wire_media() {
             }
             let responses = operation["responses"].as_object().unwrap();
             let status = match name {
+                "CreateIntegrityJobFromManifest" => "201",
                 "SaveBucketReplicationRule" | "StartBucketBackfill" => "202",
                 _ => "200",
             };
@@ -1609,7 +1675,7 @@ fn disabling_plugin_detail_keeps_create_but_removes_conditional_writes() {
 
 #[test]
 #[serial]
-fn v5_openapi_matches_registered_methods_and_paths() {
+fn v5_openapi_and_transport_contracts_match_registered_methods_and_paths() {
     let spec: serde_json::Value = serde_json::from_str(include_str!("openapi.v5.json")).unwrap();
     let base = spec["servers"][0]["url"].as_str().unwrap();
     assert_eq!(base, "/rustfs/admin/v5");
@@ -1623,6 +1689,36 @@ fn v5_openapi_matches_registered_methods_and_paths() {
             let operation_base = super::router::v5_operation_base(operation).unwrap();
             declared.insert(format!("{}|{operation_base}{path}", verb.to_ascii_uppercase()));
         }
+    }
+    // Browser navigation, byte streams and the peer protocol are not
+    // management JSON methods. Keep the independent transport set exact.
+    for transport in [
+        "GET|/rustfs/admin/media/v5/realtime",
+        "POST|/rustfs/admin/peer/v5/replicaRepair/metadata/{bucket}",
+        "POST|/rustfs/admin/peer/v5/replicaRepair/tags/{bucket}",
+        "GET|/rustfs/admin/peer/v5/siteReplication/removalCapabilities",
+        "PUT|/rustfs/admin/peer/v5/siteReplication/removeMember",
+        "GET|/rustfs/admin/peer/v5/siteReplication/metadata",
+        "POST|/rustfs/admin/peer/v5/siteReplication/speedTest",
+        "PUT|/rustfs/admin/peer/v5/siteReplication/join",
+        "PUT|/rustfs/admin/peer/v5/siteReplication/bucketOperations",
+        "PUT|/rustfs/admin/peer/v5/siteReplication/iamItem",
+        "PUT|/rustfs/admin/peer/v5/siteReplication/bucketMetadata",
+        "GET|/rustfs/admin/peer/v5/siteReplication/identityProviderSettings",
+        "PUT|/rustfs/admin/peer/v5/siteReplication/editCapabilities",
+        "PUT|/rustfs/admin/peer/v5/siteReplication/edit",
+        "PUT|/rustfs/admin/peer/v5/siteReplication/remove",
+        "GET|/rustfs/admin/auth/v5/oidc/providers",
+        "GET|/rustfs/admin/auth/v5/oidc/authorize/{provider_id}",
+        "GET|/rustfs/admin/auth/v5/oidc/callback/{provider_id}",
+        "GET|/rustfs/admin/auth/v5/oidc/logout",
+        "GET|/rustfs/admin/media/v5/objectZipDownloads/{id}.zip",
+        "POST|/rustfs/admin/media/v5/speedTest",
+        "GET|/rustfs/admin/media/v5/speedTest",
+        "GET|/rustfs/admin/media/v5/inspectData",
+        "POST|/rustfs/admin/media/v5/inspectData",
+    ] {
+        assert!(declared.insert(transport.to_owned()));
     }
     let mut router = registered_admin_router();
     let registered = router
@@ -1737,6 +1833,18 @@ fn kms_service_control_stops_do_not_affect_independent_or_legacy_routes() {
             );
             assert!(router.contains_compatible_route(Method::POST, &format!("/rustfs/admin/v3/kms/{legacy}")));
         }
+    }
+}
+
+#[test]
+#[serial]
+fn disabling_local_kms_restore_prerequisites_keeps_archive_recovery() {
+    for disabled in ["ValidateKmsLocalRestore", "AbortKmsLocalRestore"] {
+        let mut router = registered_admin_router();
+        router.disable_v5_methods(&[disabled.into()]).expect("disable one method");
+        assert!(!router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/kmsLocalRestores"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/kmsRestores"));
+        assert!(router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/kmsLocalBackups"));
     }
 }
 
@@ -2150,6 +2258,9 @@ fn test_register_routes_cover_representative_admin_paths() {
     assert_route(&router, Method::GET, &admin_path("/v3/config"));
     assert_route(&router, Method::PUT, &admin_path("/v3/config"));
     assert_route(&router, Method::GET, &admin_path("/v3/scanner/status"));
+    assert_route(&router, Method::GET, &admin_path("/v3/scanner/progress"));
+    assert_route(&router, Method::GET, &admin_path("/v3/scanner/config"));
+    assert_route(&router, Method::PUT, &admin_path("/v3/scanner/config"));
     assert_route(&router, Method::POST, &admin_path("/v3/scanner/cycle-state/reset"));
     assert_route(&router, Method::POST, &admin_path("/v3/scanner/usage-state/reset"));
     assert_route(
@@ -2618,6 +2729,7 @@ fn test_register_routes_cover_representative_admin_paths() {
     assert_route(&router, Method::GET, &admin_path("/v3/oidc/authorize/default"));
     assert_route(&router, Method::GET, &admin_path("/v3/oidc/callback/default"));
     assert_route(&router, Method::GET, &admin_path("/v3/oidc/logout"));
+    assert_route(&router, Method::POST, &admin_path("/v3/oidc/backchannel-logout/default"));
 
     assert!(
         !router.contains_route(Method::GET, "/rustfs/rpc/read_file_stream"),
@@ -2667,6 +2779,7 @@ fn test_admin_alias_paths_match_existing_admin_routes() {
         (Method::GET, compat_admin_alias_path("/v3/oidc/authorize/default")),
         (Method::GET, compat_admin_alias_path("/v3/oidc/callback/default")),
         (Method::GET, compat_admin_alias_path("/v3/oidc/logout")),
+        (Method::POST, compat_admin_alias_path("/v3/oidc/backchannel-logout/default")),
         (Method::GET, compat_admin_alias_path("/v3/oidc/config")),
         (Method::PUT, compat_admin_alias_path("/v3/oidc/config/default")),
         (Method::PUT, compat_admin_alias_path("/v3/site-replication/add")),
@@ -2692,6 +2805,9 @@ fn test_admin_alias_paths_match_existing_admin_routes() {
         (Method::GET, compat_admin_alias_path("/v3/config")),
         (Method::PUT, compat_admin_alias_path("/v3/config")),
         (Method::GET, compat_admin_alias_path("/v3/scanner/status")),
+        (Method::GET, compat_admin_alias_path("/v3/scanner/progress")),
+        (Method::GET, compat_admin_alias_path("/v3/scanner/config")),
+        (Method::PUT, compat_admin_alias_path("/v3/scanner/config")),
         (Method::POST, compat_admin_alias_path("/v3/scanner/cycle-state/reset")),
         (Method::POST, compat_admin_alias_path("/v3/scanner/usage-state/reset")),
         (

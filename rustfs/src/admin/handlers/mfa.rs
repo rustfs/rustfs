@@ -270,10 +270,14 @@ struct EnrollmentOwner {
 
 impl EnrollmentOwner {
     async fn observe(req: &AdminRequest, store: &ECStore, caller: &CallerIdentity) -> S3Result<Option<Self>> {
-        if caller.credentials_source != rustfs_madmin::account::CredentialsSource::Iam
-            || !super::admin_v5::can_write_local_settings(store)
-        {
+        if caller.credentials_source != rustfs_madmin::account::CredentialsSource::Iam {
             return Ok(None);
+        }
+        if !super::admin_v5::supports_revisioned_writes(store) {
+            if super::admin_v5::single_node_deployment(store) {
+                return Ok(None);
+            }
+            return Err(S3Error::new(S3ErrorCode::ServiceUnavailable));
         }
         let iam = crate::admin::runtime_sources::app_context_from_envelope(req.envelope())
             .filter(|app| app.iam().is_ready())
@@ -286,6 +290,9 @@ impl EnrollmentOwner {
             .map_err(|_| S3Error::new(S3ErrorCode::AccessDenied))?;
         if status != rustfs_madmin::AccountStatus::Enabled {
             return Err(S3Error::new(S3ErrorCode::AccessDenied));
+        }
+        if revision.is_none() && !super::admin_v5::single_node_deployment(store) {
+            return Err(S3Error::new(S3ErrorCode::ServiceUnavailable));
         }
         Ok(Some(Self { iam, revision }))
     }
@@ -377,7 +384,15 @@ impl Operation for AccountMfaEnrollHandler {
         };
 
         let _parent = EnrollmentOwner::pin(owner.as_ref(), &caller.access_key).await?;
-        let response = match mfa_service::enroll(store, &caller.access_key, current_code.as_deref(), now).await {
+        let response = match mfa_service::enroll_for_owner(
+            store,
+            &caller.access_key,
+            current_code.as_deref(),
+            now,
+            owner.as_ref().and_then(|o| o.revision),
+        )
+        .await
+        {
             Ok(response) => response,
             Err(err) => {
                 emit_audit(
@@ -449,7 +464,15 @@ impl Operation for AccountMfaActivateHandler {
         };
 
         let _parent = EnrollmentOwner::pin(owner.as_ref(), &caller.access_key).await?;
-        let response = match mfa_service::activate(store, &caller.access_key, &request.code, OffsetDateTime::now_utc()).await {
+        let response = match mfa_service::activate_for_owner(
+            store,
+            &caller.access_key,
+            &request.code,
+            OffsetDateTime::now_utc(),
+            owner.as_ref().and_then(|o| o.revision),
+        )
+        .await
+        {
             Ok(response) => response,
             Err(err) => {
                 warn!(

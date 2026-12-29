@@ -20,8 +20,9 @@ use rustfs_storage_api as storage_contracts;
 
 pub(crate) mod integrity {
     pub(crate) use crate::storage::storage_api::ecstore_integrity::{
-        AuditPlan, IntegrityError, ItemState, Job, JobControl, JobMode, JobRequest, JobState, Protection, Readiness,
-        control_if_current, control_job, create_job, get_job, inventory, plan_audit, readiness, resume_job,
+        AuditPlan, IntegrityError, InventoryPage, ItemState, Job, JobControl, JobMode, JobRequest, JobState, MAX_ITEMS,
+        Protection, Readiness, control_if_current, control_job, create_job, get_job, inventory, plan_audit, readiness,
+        resume_job,
     };
 }
 use time::OffsetDateTime;
@@ -1046,6 +1047,20 @@ pub(crate) mod data_usage {
     ) -> super::BoxFuture<'a, std::collections::HashMap<String, rustfs_data_usage::BucketScanProgress>> {
         Box::pin(async move {
             crate::storage::storage_api::ecstore_data_usage::load_bucket_scan_progress_for_admin(store, buckets, baseline).await
+        })
+    }
+
+    pub(crate) fn load_bucket_scan_progress_for_admin_checked<'a>(
+        store: Arc<crate::storage::storage_api::ECStore>,
+        buckets: &'a [String],
+        baseline: &'a rustfs_data_usage::DataUsageInfo,
+        window: Option<rustfs_data_usage::BucketScanWindow>,
+    ) -> super::BoxFuture<'a, Option<std::collections::HashMap<String, rustfs_data_usage::BucketScanProgress>>> {
+        Box::pin(async move {
+            crate::storage::storage_api::ecstore_data_usage::load_bucket_scan_progress_for_admin_checked(
+                store, buckets, baseline, window,
+            )
+            .await
         })
     }
 
