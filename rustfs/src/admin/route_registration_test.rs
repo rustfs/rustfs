@@ -258,6 +258,13 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route_sample(Method::GET, "/auth/v5/oidc/callback/{provider_id}", "/auth/v5/oidc/callback/default"),
         admin_route(Method::GET, "/auth/v5/oidc/logout"),
         admin_route_sample(
+            Method::POST,
+            "/auth/v5/oidc/backchannel-logout/{provider_id}",
+            "/auth/v5/oidc/backchannel-logout/default",
+        ),
+        admin_route(Method::GET, "/media/v5/replicaRepair"),
+        admin_route(Method::POST, "/media/v5/replicaRepair"),
+        admin_route_sample(
             Method::GET,
             "/media/v5/objectZipDownloads/{id}.zip",
             "/media/v5/objectZipDownloads/eacb62ab-a6bd-4365-baaa-eebf7566432c.zip",
@@ -1714,6 +1721,9 @@ fn v5_openapi_and_transport_contracts_match_registered_methods_and_paths() {
         "GET|/rustfs/admin/auth/v5/oidc/authorize/{provider_id}",
         "GET|/rustfs/admin/auth/v5/oidc/callback/{provider_id}",
         "GET|/rustfs/admin/auth/v5/oidc/logout",
+        "POST|/rustfs/admin/auth/v5/oidc/backchannel-logout/{provider_id}",
+        "GET|/rustfs/admin/media/v5/replicaRepair",
+        "POST|/rustfs/admin/media/v5/replicaRepair",
         "GET|/rustfs/admin/media/v5/objectZipDownloads/{id}.zip",
         "POST|/rustfs/admin/media/v5/speedTest",
         "GET|/rustfs/admin/media/v5/speedTest",

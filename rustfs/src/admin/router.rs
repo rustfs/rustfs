@@ -19,7 +19,7 @@ use super::storage_api::config::read_admin_config_without_migrate;
 use crate::admin::console::is_console_path;
 #[cfg(test)]
 use crate::admin::console::make_console_server;
-use crate::admin::handlers::oidc::{is_oidc_path, is_v5_oidc_path};
+use crate::admin::handlers::oidc::{is_oidc_path, is_v5_oidc_request};
 use crate::admin::handlers::s3_extension;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation as OwnedOperation};
 use crate::admin::runtime_sources::{ServerContextSlot, current_object_store_handle, current_region, current_server_config};
@@ -1351,7 +1351,7 @@ impl<T> S3Router<T> {
             }
         };
         if is_admin_v5_path(path) {
-            if (method == Method::GET && is_v5_oidc_path(path)) || is_object_zip_download_token_path(method, uri) {
+            if is_v5_oidc_request(method, path) || is_object_zip_download_token_path(method, uri) {
                 return Ok(());
             }
             if crate::auth::get_request_auth_type_with_query(headers, uri.query()) != crate::auth::AuthType::Signed {
@@ -1459,7 +1459,7 @@ fn dispatch_with_v5_errors<T: OwnedOperation>(
                 request.disabled_v5_methods.clone_from(&router.disabled_v5_methods);
                 // Keep the state cookie on its dedicated response channel and
                 // preserve redirects instead of applying JSON response framing.
-                if is_v5_oidc_path(request.uri().path()) {
+                if is_v5_oidc_request(request.method(), request.uri().path()) {
                     return mat.value.call(request, mat.params).await;
                 }
                 let result = mat.value.call(request, mat.params).await;
