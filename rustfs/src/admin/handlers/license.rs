@@ -30,9 +30,8 @@ enum License {
 }
 
 pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    let path = format!("{ADMIN_PREFIX}/v3/license");
-    router.insert(Method::GET, &path, AdminOperation(&License::Show))?;
-    router.insert(Method::PUT, &path, AdminOperation(&License::Import))?;
+    router.insert(Method::GET, &format!("{ADMIN_PREFIX}/v3/license"), AdminOperation(&License::Show))?;
+    router.insert(Method::PUT, &format!("{ADMIN_PREFIX}/v3/license"), AdminOperation(&License::Import))?;
     Ok(())
 }
 
