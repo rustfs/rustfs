@@ -78,7 +78,7 @@ flatbuffers = { version = "26.12.11", optional = true }
 http = "1.6.0"
 http-body-util = "0.1"
 hyper = { version = "=1.13.1" }
-hyper-util = { version = "0.1.21", features = ["server-auto", "tokio"] }
+hyper-util = { version = "0.1.23", features = ["server-auto", "tokio"] }
 ipnetwork = { version = "0.22.0", optional = true }
 jiff = { version = "1.0.2", features = ["serde"] }
 libfuzzer-sys = "0.4"

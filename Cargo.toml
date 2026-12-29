@@ -222,7 +222,7 @@ lapin = { default-features = false, version = "4.13.1" }
 hyper = { version = "=1.13.1" } # Keep the HTTP/2 Expect backport below active.
 h2 = { version = "0.4.21" }
 hyper-rustls = { default-features = false, version = "0.27.11" }
-hyper-util = { version = "0.1.22" }
+hyper-util = { version = "0.1.23" }
 http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"

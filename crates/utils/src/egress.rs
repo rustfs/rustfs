@@ -496,7 +496,7 @@ struct ValidatedProxy {
 impl OutboundProxyMatcher {
     /// Returns a matcher that never routes requests through a proxy.
     pub fn none() -> Self {
-        Self(Arc::new(hyper_util::client::proxy::matcher::Matcher::builder().build()))
+        Self(Arc::new(hyper_util::client::proxy::matcher::Matcher::builder().build_lossy()))
     }
 
     /// Builds a matcher from process environment variables (`HTTP_PROXY`, `HTTPS_PROXY`,
@@ -524,7 +524,7 @@ impl OutboundProxyMatcher {
                 .https(https_proxy.map(str::trim).unwrap_or_default())
                 .all(all_proxy.map(str::trim).unwrap_or_default())
                 .no(no_proxy.map(str::trim).unwrap_or_default())
-                .build(),
+                .build_lossy(),
         ))
     }
 
