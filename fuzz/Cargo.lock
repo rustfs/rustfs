@@ -9,6 +9,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "adler32furious"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a7de6b57eacbfc41e2b56113b8ddc1e884ec7f65c10f8613d90923444f195bc"
+
+[[package]]
 name = "aead"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -462,7 +468,7 @@ dependencies = [
  "nom 7.1.3",
  "num-traits",
  "rusticata-macros",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
 ]
 
@@ -516,9 +522,9 @@ dependencies = [
 
 [[package]]
 name = "async-compression"
-version = "0.4.55"
+version = "0.4.56"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f5ec8acf5788853e6c93500e39eb1e2b92d86ea059aa070827f37eca6878f84"
+checksum = "022ce9f20484ed9d4edb3cbaaac943594d0f7b655399bd3c263e2ee19f8012cf"
 dependencies = [
  "compression-codecs",
  "compression-core",
@@ -588,7 +594,7 @@ dependencies = [
  "serde_json",
  "serde_nanos",
  "serde_repr",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
  "tokio",
  "tokio-rustls",
@@ -624,9 +630,9 @@ checksum = "ba73fde82d895a41b0f864a3657264424d9804474e343edc5ca2a4a804218736"
 
 [[package]]
 name = "async-trait"
-version = "0.1.92"
+version = "0.1.95"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
+checksum = "1e479a42d1e9018dfd6bc42c7c719078ec5a9f697a53520cbdf076569af6fcf9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1637,9 +1643,9 @@ dependencies = [
 
 [[package]]
 name = "compression-codecs"
-version = "0.4.50"
+version = "0.4.51"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea223e3b7f359ac9545b6735b8440b0e870a1ce7ea92febf1a3f488c133d0f39"
+checksum = "f8dde1fa129667fe35041b341a520283f2315fb3022d11fd5b36a38344f0e38d"
 dependencies = [
  "bzip2",
  "compression-core",
@@ -2131,9 +2137,9 @@ dependencies = [
 
 [[package]]
 name = "data-encoding"
-version = "2.11.1"
+version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
+checksum = "759826d540d3707afbe81a6bf65c19d99a57c83859d0b79679db04f0513c2a92"
 
 [[package]]
 name = "datafusion"
@@ -2862,7 +2868,7 @@ version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "71958f69fb2de856c5dd51ac9377e986ca1aa5919f931bf5395a807277f889a0"
 dependencies = [
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -3035,7 +3041,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer 0.10.4",
- "const-oid 0.9.6",
  "crypto-common 0.1.7",
  "subtle",
 ]
@@ -3310,12 +3315,13 @@ dependencies = [
 
 [[package]]
 name = "flate2"
-version = "1.1.11"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+checksum = "975a0ab832310b6b56696e262b2e54af2f39ef6bdf51a5b82a2f559d5e3986c7"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
+ "sirocco",
  "zlib-rs",
 ]
 
@@ -3725,7 +3731,7 @@ dependencies = [
  "ipnet",
  "jni",
  "rand 0.10.5",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tinyvec",
  "tokio",
  "tracing",
@@ -3746,7 +3752,7 @@ dependencies = [
  "prefix-trie",
  "rand 0.10.5",
  "ring",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tinyvec",
  "tracing",
  "url",
@@ -3773,7 +3779,7 @@ dependencies = [
  "resolv-conf",
  "smallvec 1.16.7",
  "system-configuration",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
 ]
@@ -3958,9 +3964,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-util"
-version = "0.1.22"
+version = "0.1.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
+checksum = "3ed6bc133d1596e01ed1c7cffec4c4e3cf6de9ff0e22bd3e805c89977614a2a7"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4195,9 +4201,9 @@ dependencies = [
 
 [[package]]
 name = "ipnetwork"
-version = "0.21.1"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf370abdafd54d13e54a620e8c3e1145f28e46cc9d704bc6d94414559df41763"
+checksum = "fcbf83ca16eff3ac4efe92119e4ed96bea05dd8e2961f2edd578836a96d82eb5"
 dependencies = [
  "serde",
 ]
@@ -4344,7 +4350,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "walkdir 2.5.1",
  "windows-link 0.2.1",
 ]
@@ -4624,7 +4630,7 @@ dependencies = [
  "rustls-webpki",
  "slog",
  "slog-stdlog",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
  "tokio",
  "tokio-rustls",
@@ -4906,7 +4912,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce8c5522d88f3aa40fd5639754944b44932aa5a49a980f2e7e8a32bad844ad7b"
 dependencies = [
  "bytes",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -4949,7 +4955,7 @@ dependencies = [
  "rustls",
  "serde",
  "socket2",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -4981,7 +4987,7 @@ dependencies = [
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "uuid",
 ]
 
@@ -5236,7 +5242,7 @@ dependencies = [
  "itertools 0.14.0",
  "parking_lot 0.12.5",
  "percent-encoding",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
  "url",
@@ -5272,21 +5278,23 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "openidconnect"
-version = "4.1.0"
+version = "4.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0d5d0d1dcb0b07959991891afa299963e1642cd35dba72a4721da5a2401b8d7"
 dependencies = [
  "base64 0.22.1",
  "chrono",
  "dyn-clone",
  "ed25519-dalek",
  "getrandom 0.4.4",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "http",
  "itertools 0.14.0",
  "log",
  "oauth2",
  "p256",
  "p384",
- "rand 0.8.8",
+ "rand 0.10.5",
  "rsa",
  "serde",
  "serde-value",
@@ -5294,7 +5302,7 @@ dependencies = [
  "serde_path_to_error",
  "serde_plain",
  "serde_with",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "subtle",
  "thiserror 1.0.69",
  "url",
@@ -5316,7 +5324,7 @@ dependencies = [
  "futures-sink",
  "js-sys",
  "pin-project-lite",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tracing",
 ]
 
@@ -5354,7 +5362,7 @@ dependencies = [
  "rc2",
  "sha1 0.10.7",
  "sha2 0.10.9",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "x509-parser",
 ]
 
@@ -5413,7 +5421,7 @@ dependencies = [
  "log",
  "rand 0.10.5",
  "sha2 0.11.3",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "windows 0.62.2",
  "windows-strings 0.5.1",
@@ -6045,24 +6053,24 @@ dependencies = [
 
 [[package]]
 name = "qrcode-core"
-version = "2.3.1"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c3f5bcbc5040febe95b8775826c10a8c658a39a43c9dc0b2447f578714ee222"
+checksum = "e36ee88fdc6f8380c80aa358658b206584b70d06b24f8bc005f473d7ea5644dd"
 
 [[package]]
 name = "qrcode-decode"
-version = "2.3.1"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "881dbf99552814b3f7c1fcf394c6dd1ceaf0a9272bb48cd32411f6096ce70fea"
+checksum = "96d9c50fd53082e4ae151d5ca8dcd3316d68c2f09bb887bfee91efb35a44ae4e"
 dependencies = [
  "qrcode-core",
 ]
 
 [[package]]
 name = "qrcode-eps"
-version = "2.3.1"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e8c7a93f0c21f4d50694fa6cb7fc6eae073e5f93b2c7d7f5039bee562437d13"
+checksum = "41e9217c2ee3826be8930a52fd98b3e42f17e460038c9de7e88e73750ee7abbc"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -6070,9 +6078,9 @@ dependencies = [
 
 [[package]]
 name = "qrcode-html"
-version = "2.3.1"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53441540b3b6d4ed6acf3915e5f0455e96737b981652c83ea41ebe7e466a2e69"
+checksum = "e53591141c9de6e547537f8bd0c9e5b5ec3048b5ec69173b1665f417479d8c2e"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -6080,9 +6088,9 @@ dependencies = [
 
 [[package]]
 name = "qrcode-image"
-version = "2.3.1"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "333eb559f38410c3670c89cf50851b20ac51a9c27c5b3087e874eac7648859c3"
+checksum = "3f1f32e0bd1332af1b51c74fe3da5019f2629df3c539cb9a980cbc145f95bb6b"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -6090,15 +6098,15 @@ dependencies = [
 
 [[package]]
 name = "qrcode-parse"
-version = "2.3.1"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4467ef80daaab5ca4abe9e334d455639f6adc763081fc99187f7b9456ce05ac"
+checksum = "c3a4632cc291411ab48d2d9be6a6caf7f3f2adc6d722a3e382b50a9162af3b6b"
 
 [[package]]
 name = "qrcode-pdf"
-version = "2.3.1"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e905cdf093daf0788120794270ae33024f638992a3c02568bff37ee66f82f3b2"
+checksum = "501f7ed5d252f2e5c1ee839ba38752cc1c004c4f689ef8164393b18947bd5289"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -6106,9 +6114,9 @@ dependencies = [
 
 [[package]]
 name = "qrcode-pic"
-version = "2.3.1"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56a6711d67a0ad9ac8ec69c53e76ed3f9ba71bae8bcf2d4a70bdf45b0fbdaa80"
+checksum = "8e953c8edca15103988d9f1a807f763ef8d4f12f829cf587d60a76df2e28d4c2"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -6116,18 +6124,18 @@ dependencies = [
 
 [[package]]
 name = "qrcode-render"
-version = "2.3.1"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7245a91458e02563b51e3deebe6213647652990056f4ba3ccb5c448803026d7a"
+checksum = "0c411a37d54eaad48e65746a7575db5eec111f25b5c1752bfb8ae2ec3bfe19c6"
 dependencies = [
  "qrcode-core",
 ]
 
 [[package]]
 name = "qrcode-rs"
-version = "2.3.1"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dbe43b9f4074be7f157c1915342a9f5db55db65d052d21ec288e49edc5b332f"
+checksum = "bd1cb1442087a8971454c52185142a939dcbc78dcb372a12992852509fce4322"
 dependencies = [
  "qrcode-core",
  "qrcode-decode",
@@ -6143,9 +6151,9 @@ dependencies = [
 
 [[package]]
 name = "qrcode-svg"
-version = "2.3.1"
+version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b3a19415c8a2b13a0aa63f15d0d76cba3d8e17deddb5b630537f555cf733b7a"
+checksum = "0baf7c218bffe9084cc10aed8861ccaf9a2eb16605ef268318f7406a4dd2ac51"
 dependencies = [
  "qrcode-core",
  "qrcode-render",
@@ -6176,7 +6184,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
  "web-time",
@@ -6199,7 +6207,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tinyvec",
  "tracing",
  "web-time",
@@ -6341,7 +6349,7 @@ version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e78b08065c51c82ff8c4a0d88e3dce3edfce39c375e946c3464210fff3433fb8"
 dependencies = [
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -6401,9 +6409,9 @@ dependencies = [
 
 [[package]]
 name = "redis"
-version = "1.8.5"
+version = "1.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83cab959dede97fd49a1b0bdceb5cecede918c8ae4d64f1002a85d9d7e37555d"
+checksum = "6643a5433313aed133ba2ef16d3511b4c28b6f2ba10441cd3099d3ff014d29d1"
 dependencies = [
  "arc-swap",
  "arcstr",
@@ -6639,7 +6647,7 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pki-types",
  "rustls-webpki",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -6673,7 +6681,7 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pki-types",
  "rustls-webpki",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -6743,7 +6751,7 @@ dependencies = [
  "ssh-encoding",
  "ssh-key",
  "subtle",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "typenum",
  "universal-hash 0.6.1",
@@ -6776,7 +6784,7 @@ dependencies = [
  "log",
  "serde",
  "serde_bytes",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-util",
  "wasm-bindgen-futures",
@@ -6839,7 +6847,7 @@ dependencies = [
  "arc-swap",
  "metrics",
  "smallvec 2.0.0",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tonic",
  "tracing",
@@ -6894,7 +6902,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -6995,7 +7003,7 @@ dependencies = [
  "slab",
  "smallvec 2.0.0",
  "tempfile",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
  "tokio",
  "tokio-stream",
@@ -7014,16 +7022,16 @@ dependencies = [
 
 [[package]]
 name = "rustfs-erasure-codec"
-version = "9.2.1"
+version = "9.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0677c8d131c43dd62a00cdc2a06b5fdd482b047d46e63d669cd13573a4c37339"
+checksum = "9c0833df68f1e743720b9ddd0361d9f0e452a1a3ccc05c7dba1689cb0ba14778"
 dependencies = [
  "cfg_aliases",
  "hashlink",
  "libm",
  "parking_lot 0.13.0",
  "rayon",
- "smallvec 1.16.7",
+ "smallvec 2.0.0",
  "spin 0.12.3",
 ]
 
@@ -7032,7 +7040,7 @@ name = "rustfs-extension-schema"
 version = "1.1.0"
 dependencies = [
  "serde",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -7054,7 +7062,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "smallvec 2.0.0",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
  "tokio",
  "tracing",
@@ -7303,7 +7311,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-util",
  "tonic",
@@ -7354,7 +7362,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.3",
  "subtle",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
  "tokio",
  "tokio-util",
@@ -7368,7 +7376,7 @@ version = "1.1.0"
 dependencies = [
  "bytes",
  "rustfs-io-metrics",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
 ]
@@ -7382,7 +7390,7 @@ dependencies = [
  "pin-project-lite",
  "rustfs-s3-ops",
  "sysinfo",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
 ]
@@ -7405,7 +7413,7 @@ dependencies = [
  "rustls",
  "sha2 0.11.3",
  "socket2",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tracing",
  "twox-hash",
  "uuid",
@@ -7453,7 +7461,7 @@ dependencies = [
  "rustfs-utils",
  "serde",
  "serde_json",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
  "tokio",
  "tower",
@@ -7493,7 +7501,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "subtle",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-util",
  "tracing",
@@ -7512,7 +7520,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "rustfs-utils",
  "rustix",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -7549,7 +7557,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec 2.0.0",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tonic",
  "tracing",
@@ -7567,7 +7575,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tar",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "walkdir 3.1.1",
  "zip",
  "zstd 0.14.6",
@@ -7611,7 +7619,7 @@ dependencies = [
  "rustfs-utils",
  "serde",
  "starshard",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-util",
  "tracing",
@@ -7644,7 +7652,7 @@ dependencies = [
  "moka",
  "starshard",
  "sysinfo",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
 ]
@@ -7682,7 +7690,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
  "tokio",
  "tokio-util",
@@ -7712,7 +7720,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strum",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
  "tokio",
  "tracing",
@@ -7768,7 +7776,7 @@ dependencies = [
  "socket2",
  "subtle",
  "sync_wrapper",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
  "tokio",
  "tokio-rustls",
@@ -7848,7 +7856,7 @@ dependencies = [
  "serde_json",
  "sha1 0.11.0",
  "sha2 0.11.3",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-util",
  "tracing",
@@ -7908,7 +7916,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
  "tokio",
  "tokio-util",
@@ -7959,7 +7967,7 @@ dependencies = [
  "serde_json",
  "sha1 0.11.0",
  "sha2 0.11.3",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tracing",
  "uuid",
  "zeroize",
@@ -7995,7 +8003,7 @@ dependencies = [
  "rustfs-s3-types",
  "rustfs-storage-api",
  "serde_json",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -8037,7 +8045,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
  "tracing",
  "url",
@@ -8060,7 +8068,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "zeroize",
 ]
 
@@ -8100,7 +8108,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
  "tokio",
  "tokio-util",
@@ -8125,7 +8133,7 @@ dependencies = [
 name = "rustfs-security-governance"
 version = "1.1.0"
 dependencies = [
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -8138,7 +8146,7 @@ dependencies = [
  "hyper",
  "rustfs-utils",
  "serde_urlencoded",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
  "tracing",
  "url",
@@ -8254,7 +8262,7 @@ dependencies = [
  "sha2 0.11.3",
  "snap",
  "sysinfo",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
@@ -8277,7 +8285,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "sha2 0.11.3",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
  "x509-parser",
@@ -8317,7 +8325,7 @@ dependencies = [
  "rustfs-utils",
  "serde",
  "serde_json",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tower",
  "tracing",
@@ -8380,7 +8388,7 @@ dependencies = [
  "async-compression",
  "liblzma",
  "rustfs-rio",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
 ]
 
@@ -9004,7 +9012,7 @@ checksum = "0d585997b0ac10be3c5ee635f1bab02d512760d14b7c468801ac8a01d9ae5f1d"
 dependencies = [
  "num-bigint 0.4.8",
  "num-traits",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
 ]
 
@@ -9013,6 +9021,16 @@ name = "siphasher"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cec46f711611ccc34f2e73b2c8a1ae785dc993c84467a374c7f9f70cc30acfb5"
+
+[[package]]
+name = "sirocco"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe0bb60b4d32f2b470fe03345e9595395ea33f6ae1e41d2b2d83a8d7efe03fab"
+dependencies = [
+ "adler32furious",
+ "crc32fast",
+]
 
 [[package]]
 name = "slab"
@@ -9252,12 +9270,12 @@ dependencies = [
 
 [[package]]
 name = "starshard"
-version = "2.5.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9045d620e75a7bed25a059f41592974e8d8bf6c632da7aec2ed952cbde9ea9af"
+checksum = "23bbf6616dde47baea1e8130382067b67bca91ca17e00f6f2b11ea2559b9b54d"
 dependencies = [
- "async-trait",
  "hashbrown 0.17.2",
+ "parking_lot 0.12.5",
  "rayon",
  "rustc-hash",
  "serde",
@@ -9483,11 +9501,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.24"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
- "thiserror-impl 2.0.24",
+ "thiserror-impl 2.0.27",
 ]
 
 [[package]]
@@ -9503,13 +9521,14 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.24"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -9600,9 +9619,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.55.0"
+version = "1.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
+checksum = "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec"
 dependencies = [
  "bytes",
  "libc",
@@ -9924,7 +9943,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "sha1 0.11.0",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -9955,7 +9974,7 @@ dependencies = [
  "derive_more",
  "libc",
  "md-5",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
  "tokio",
  "x509-parser",
@@ -10123,7 +10142,7 @@ dependencies = [
  "rustify_derive",
  "serde",
  "serde_json",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tracing",
  "url",
 ]
@@ -10751,7 +10770,7 @@ dependencies = [
  "nom 7.1.3",
  "oid-registry",
  "rusticata-macros",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
 ]
 
