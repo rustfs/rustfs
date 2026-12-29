@@ -618,6 +618,32 @@ async fn cache_config_reads_suppress_read_repair() {
     );
 }
 
+#[tokio::test]
+async fn dual_recovery_evidence_reads_keep_read_repair() {
+    let store = Arc::new(CacheReadStore::new(CacheReadBody::Bytes(b"cache payload".to_vec()), None));
+    let prefix = format!("{}.dual-recovery/{}", DATA_USAGE_BLOOM_NAME_PATH.as_str(), "a".repeat(64));
+    for path in [
+        format!("{prefix}/cycle.bin"),
+        format!("{prefix}/{}/expected-cycle.bin", "b".repeat(64)),
+    ] {
+        let _ = read_config_with_revision(store.clone(), &path)
+            .await
+            .expect("missing recovery evidence is reported as absent");
+        let _ = read_config_revision(store.clone(), &path)
+            .await
+            .expect("missing recovery evidence revision is reported as absent");
+    }
+    let cache_path = path_join_buf(&[BUCKET_META_PREFIX, DATA_USAGE_CACHE_NAME]);
+    let _ = read_config_with_revision(store.clone(), &cache_path)
+        .await
+        .expect("cache read");
+    assert_eq!(
+        *store.read_options.lock().await,
+        vec![(true, false), (true, false), (true, false), (true, false), (true, true)],
+        "immutable dual-recovery evidence keeps read repair while cache pages suppress it"
+    );
+}
+
 #[cfg(feature = "diagnostic-read-version-caller")]
 #[tokio::test]
 async fn diagnostic_revision_readers_keep_scanner_or_earlier_entry() {

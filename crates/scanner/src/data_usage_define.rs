@@ -104,11 +104,19 @@ impl DataUsageCacheRevision {
     }
 }
 
+fn scanner_revision_read_options(path: &str) -> ObjectOptions {
+    if path.contains(".dual-recovery/") {
+        crate::scanner_internal_control_read_options()
+    } else {
+        crate::scanner_internal_read_options()
+    }
+}
+
 pub(crate) async fn read_config_with_revision<S: ScannerObjectIO>(
     store: Arc<S>,
     path: &str,
 ) -> StorageResult<(Option<Vec<u8>>, DataUsageCacheRevision)> {
-    let opts = crate::scanner_internal_read_options();
+    let opts = scanner_revision_read_options(path);
     let read = store.get_object_reader(RUSTFS_META_BUCKET, path, None, HeaderMap::new(), &opts);
     #[cfg(feature = "diagnostic-read-version-caller")]
     let read = crate::storage_api::ecstore_diagnostic::with_read_version_entry(
@@ -173,7 +181,7 @@ fn error_chain_has_usage_floor_corruption_signature(error: &(dyn std::error::Err
 
 /// Read only the object revision without materializing its body.
 pub(crate) async fn read_config_revision<S: ScannerObjectIO>(store: Arc<S>, path: &str) -> StorageResult<DataUsageCacheRevision> {
-    let opts = crate::scanner_internal_read_options();
+    let opts = scanner_revision_read_options(path);
     let read = store.get_object_reader(RUSTFS_META_BUCKET, path, None, HeaderMap::new(), &opts);
     #[cfg(feature = "diagnostic-read-version-caller")]
     let read = crate::storage_api::ecstore_diagnostic::with_read_version_entry(
