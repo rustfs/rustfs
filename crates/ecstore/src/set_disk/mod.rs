@@ -2151,6 +2151,128 @@ mod prepared_get_object_metadata_tests {
 
     #[tokio::test]
     #[serial_test::serial(body_cache_hook)]
+    async fn codec_streaming_auto_preserves_quorum_plan_for_excluded_requests() {
+        let (_dirs, set) = make_local_set_disks(4, 2).await;
+        let bucket = "codec-quorum-plan";
+        let object = object_with_initial_data_shards(bucket, "large");
+        let opts = ObjectOptions {
+            no_lock: true,
+            ..Default::default()
+        };
+        set.make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let mut upload = PutObjReader::from_vec(vec![0x5a; 64 * 1024 * 1024]);
+        set.put_object(bucket, &object, &mut upload, &opts)
+            .await
+            .expect("write large object");
+
+        for (pct, min_size, expected_reads) in [("0", "1", 3), ("100", "134217728", 3), ("100", "1", 4)] {
+            temp_env::async_with_vars(
+                [
+                    (ENV_RUSTFS_GET_METADATA_TWO_PHASE_READ_PLAN_ENABLE, Some("true")),
+                    (ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, None),
+                    (ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT_PCT, Some(pct)),
+                    (ENV_RUSTFS_GET_CODEC_STREAMING_MIN_SIZE, Some(min_size)),
+                ],
+                async {
+                    let _hedge = rename_fanout_barrier::arm(&object, 0, rename_fanout_barrier::PHASE_NON_INLINE_HEDGE_TIMER);
+                    let calls = disk_call_counters::observe(&object);
+                    let _reader = set
+                        .get_object_reader(bucket, &object, None, HeaderMap::new(), &opts)
+                        .await
+                        .expect("open GET reader");
+                    assert_eq!(
+                        calls.total(disk_call_counters::KIND_READ_VERSION),
+                        expected_reads,
+                        "pct={pct}, min={min_size}"
+                    );
+                },
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
+    async fn codec_streaming_auto_rejects_stale_frames_at_late_exact_quorum() {
+        let (dirs, set) = make_local_set_disks(4, 2).await;
+        let bucket = "codec-late-quorum";
+        let object = "two-halves";
+        let mut payload = vec![0x5a; 64 * 1024 * 1024];
+        payload[32 * 1024 * 1024..].fill(0x6b);
+        let opts = ObjectOptions {
+            no_lock: true,
+            suppress_read_repair: true,
+            shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        set.make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        set.put_object(bucket, object, &mut PutObjReader::from_vec(payload.clone()), &opts)
+            .await
+            .expect("write large object");
+        let disks = set.get_disks_internal().await;
+        let metadata = SetDisks::read_metadata_observed(&disks, "", bucket, object, "", true, false, false, false, 2)
+            .await
+            .expect("read committed metadata");
+        let (files, errors, _) = metadata.into_legacy();
+        assert!(errors.iter().all(Option::is_none));
+        assert!(files[0].parts[0].integrity.is_none());
+        assert_eq!(
+            parse_plain_part_md5_hex(&files[0].parts[0].etag),
+            Some(rustfs_utils::hash::FastMd5::digest(&payload))
+        );
+        let read = async || {
+            let mut reader = set
+                .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                .await
+                .expect("open reader");
+            assert_eq!(test_get_object_reader_path_id(), 5, "GET should use codec streaming");
+            let mut body = Vec::new();
+            reader.stream.read_to_end(&mut body).await.map(|_| body)
+        };
+        temp_env::async_with_vars(
+            [
+                (ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, None::<&str>),
+                ("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", None),
+            ],
+            async {
+                assert!(read().await.expect("healthy GET") == payload);
+                for (dir, fi) in dirs.iter().zip(&files) {
+                    if fi.erasure.index == 2 {
+                        continue;
+                    }
+                    let path = dir
+                        .path()
+                        .join(bucket)
+                        .join(object)
+                        .join(fi.data_dir.expect("non-inline data directory").to_string())
+                        .join("part.1");
+                    let mut shard = std::fs::read(&path).expect("read shard");
+                    let half = shard.len() / 2;
+                    if fi.erasure.index == 1 {
+                        // Keep the stale data frames internally consistent, including their bitrot checksums.
+                        shard.copy_within(..half, half);
+                    } else {
+                        // Both parity readers open successfully and fail only halfway through the part.
+                        shard[half] ^= 1;
+                    }
+                    std::fs::write(path, shard).expect("install degraded shard");
+                }
+                let Err(error) = read().await else {
+                    panic!("a mismatched full part must not reach successful EOF");
+                };
+                assert!(error.to_string().contains("inconsistent read source shards"), "{error}");
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
     async fn non_inline_two_phase_read_fetches_late_parity_after_two_selected_shards_fail() {
         let (dirs, set_disks) = make_local_set_disks(4, 2).await;
         let bucket = "non-inline-read-late-parity";
@@ -3975,13 +4097,22 @@ fn codec_streaming_auto_preferred(fi: &FileInfo, object_size: i64) -> bool {
 /// Data-read metadata early-stop must not short-circuit a GET that will be
 /// served by the codec streaming reader, so metadata read callers treat a true
 /// result like an explicit rollout opt-in.
-pub(in crate::set_disk) fn codec_streaming_auto_candidate(candidate: &FileInfo) -> bool {
+pub(in crate::set_disk) fn codec_streaming_auto_candidate(bucket: &str, object: &str, candidate: &FileInfo) -> bool {
     let config = get_codec_streaming_config();
-    config.enabled
+    matches!(config.rollout, GetCodecStreamingRollout::Auto)
         && config.body_compat_confirmed
         && config.header_compat_confirmed
-        && matches!(config.rollout, GetCodecStreamingRollout::Auto)
         && codec_streaming_auto_preferred(candidate, candidate.size)
+        && should_use_codec_streaming(config, bucket, object)
+        && codec_streaming_size_fallback(config, candidate.size).is_none()
+}
+
+fn codec_streaming_size_fallback(config: GetCodecStreamingConfig, size: i64) -> Option<GetCodecStreamingFallbackReason> {
+    match i64::try_from(config.min_size) {
+        Err(_) => Some(GetCodecStreamingFallbackReason::InvalidMinSize),
+        Ok(min_size) if size < min_size => Some(GetCodecStreamingFallbackReason::BelowMinSize),
+        Ok(_) => None,
+    }
 }
 
 /// Should this specific request use metadata early-stop?
@@ -4814,17 +4945,10 @@ fn get_codec_streaming_reader_gate_with_plan(
             };
         }
     }
-    let Ok(min_size) = i64::try_from(config.min_size) else {
+    if let Some(reason) = codec_streaming_size_fallback(config, object_info.size) {
         return GetCodecStreamingGate {
             object_class,
-            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::InvalidMinSize),
-            prefer_data_blocks_first_reader_setup: false,
-        };
-    };
-    if object_info.size < min_size {
-        return GetCodecStreamingGate {
-            object_class,
-            decision: GetCodecStreamingDecision::Fallback(GetCodecStreamingFallbackReason::BelowMinSize),
+            decision: GetCodecStreamingDecision::Fallback(reason),
             prefer_data_blocks_first_reader_setup: false,
         };
     }

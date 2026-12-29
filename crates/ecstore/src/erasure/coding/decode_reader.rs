@@ -70,6 +70,12 @@ struct FillResult {
     deferred_error: Option<io::Error>,
 }
 
+struct PartMd5 {
+    expected: [u8; 16],
+    hasher: rustfs_utils::hash::FastMd5,
+    exact_quorum: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FillPolicy {
     SingleInFlight,
@@ -132,6 +138,7 @@ where
     source: Option<S>,
     engine: Option<E>,
     workspace: Option<E::Workspace>,
+    expected_part_md5: Option<[u8; 16]>,
     worker: Option<FillWorker>,
     output_buf: Vec<u8>,
     output_pos: usize,
@@ -208,6 +215,7 @@ where
             source: Some(source),
             engine: Some(engine),
             workspace: Some(workspace),
+            expected_part_md5: None,
             worker: None,
             output_buf: Vec::new(),
             output_pos: 0,
@@ -253,6 +261,11 @@ where
         }
     }
 
+    pub(crate) fn with_part_md5(mut self, expected: Option<[u8; 16]>) -> Self {
+        self.expected_part_md5 = expected;
+        self
+    }
+
     fn fill_worker_tx(&mut self) -> io::Result<mpsc::Sender<FillRequest>> {
         if self.worker.is_none() {
             let Some(source) = self.source.take() else {
@@ -275,8 +288,8 @@ where
                 engine,
                 workspace,
                 self.fill_policy,
-                self.metrics_path,
-                self.stage_metrics_enabled,
+                (self.metrics_path, self.stage_metrics_enabled),
+                self.expected_part_md5,
                 rx,
             ));
             self.worker = Some(FillWorker { tx, task });
@@ -473,19 +486,25 @@ async fn run_fill_worker<S, E>(
     engine: E,
     mut workspace: E::Workspace,
     fill_policy: FillPolicy,
-    metrics_path: &'static str,
-    stage_metrics_enabled: bool,
+    (metrics_path, stage_metrics_enabled): (&'static str, bool),
+    expected_part_md5: Option<[u8; 16]>,
     mut rx: mpsc::Receiver<FillRequest>,
 ) where
     S: ShardStripeSource + Send + 'static,
     E: ErasureDecodeEngine + Send + Sync + 'static,
 {
+    let mut part_md5 = expected_part_md5.map(|expected| PartMd5 {
+        expected,
+        hasher: rustfs_utils::hash::FastMd5::new(),
+        exact_quorum: false,
+    });
     while let Some(request) = rx.recv().await {
         let response = request.response;
         let result = run_fill_request(FillRequestWork {
             source: &mut source,
             engine: &engine,
             workspace: &mut workspace,
+            part_md5: part_md5.as_mut(),
             fill_policy,
             metrics_path,
             stage_metrics_enabled,
@@ -514,6 +533,7 @@ where
     source: &'a mut S,
     engine: &'a E,
     workspace: &'a mut E::Workspace,
+    part_md5: Option<&'a mut PartMd5>,
     fill_policy: FillPolicy,
     metrics_path: &'static str,
     stage_metrics_enabled: bool,
@@ -530,6 +550,7 @@ where
         source,
         engine,
         workspace,
+        mut part_md5,
         fill_policy,
         metrics_path,
         stage_metrics_enabled,
@@ -538,6 +559,24 @@ where
     } = work;
     let mut queued_buffers = VecDeque::new();
     let mut deferred_error = None;
+    // Count sources before reconstruction fills missing slots. A later stripe
+    // can lose parity, so the digest must include all preceding logical bytes.
+    let mut decode = |state: &mut StripeReadState, remaining, output: &mut Vec<u8>| {
+        if let Some(md5) = &mut part_md5 {
+            md5.exact_quorum |= state.available_shards() == engine.data_shards();
+        }
+        let decoded = decode_stripe_into(metrics_path, stage_metrics_enabled, engine, workspace, state, remaining, output)?;
+        if decoded && let Some(md5) = &mut part_md5 {
+            let last = output.len() == remaining;
+            if md5.exact_quorum || !last {
+                md5.hasher.update(output);
+            }
+            if last && md5.exact_quorum && md5.hasher.finalize_bytes() != md5.expected {
+                return Err(io::Error::new(ErrorKind::InvalidData, "inconsistent read source shards"));
+            }
+        }
+        Ok(decoded)
+    };
     let fill_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
     let stripe_read_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
     let mut state = source.read_next_stripe().await;
@@ -546,15 +585,7 @@ where
     let mut output_buf = reusable_buffers
         .pop()
         .unwrap_or_else(|| checkout_ec_vec(engine.block_size().min(remaining)));
-    let result = match decode_stripe_into(
-        metrics_path,
-        stage_metrics_enabled,
-        engine,
-        workspace,
-        &mut state,
-        remaining,
-        &mut output_buf,
-    ) {
+    let result = match decode(&mut state, remaining, &mut output_buf) {
         Ok(true) => Ok(Some(output_buf)),
         Ok(false) => {
             reusable_buffers.push(output_buf);
@@ -580,15 +611,7 @@ where
             let mut queued_buf = reusable_buffers
                 .pop()
                 .unwrap_or_else(|| checkout_ec_vec(engine.block_size().min(remaining_after_first)));
-            let queued_result = decode_stripe_into(
-                metrics_path,
-                stage_metrics_enabled,
-                engine,
-                workspace,
-                &mut state,
-                remaining_after_first,
-                &mut queued_buf,
-            );
+            let queued_result = decode(&mut state, remaining_after_first, &mut queued_buf);
             source.recycle_stripe(state);
             record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_DECODE, decode_stage_start);
             match queued_result {
@@ -711,6 +734,10 @@ where
                 self.output_wait_started_at = get_stage_timer_if_enabled(self.stage_metrics_enabled);
             }
             let prefetch = match self.poll_prefetch(cx) {
+                Poll::Ready(Err(err)) if buf.filled().len() > filled_before_poll => {
+                    self.prefetch_error = Some(err);
+                    return Poll::Ready(Ok(()));
+                }
                 Poll::Ready(result) => result,
                 Poll::Pending if buf.filled().len() > filled_before_poll => return Poll::Ready(Ok(())),
                 Poll::Pending => return Poll::Pending,
@@ -2241,6 +2268,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn erasure_decode_reader_reports_ready_fill_error_after_returning_copied_bytes() {
+        let erasure = Erasure::new(2, 1, 16);
+        let mut reader = ErasureDecodeReader::new_single_inflight_with_metrics_path(
+            source_from_data(&erasure, b"last", &[]),
+            LegacyEcDecodeEngine::new(erasure),
+            4,
+            GET_OBJECT_PATH_CODEC_STREAMING,
+        )
+        .expect("build streaming reader");
+        let (tx, rx) = oneshot::channel();
+        assert!(
+            tx.send(FillResult {
+                result: Err(io::Error::new(ErrorKind::InvalidData, "inconsistent read source shards")),
+                queued_buffers: VecDeque::new(),
+                reusable_buffers: Vec::new(),
+                deferred_error: None,
+            })
+            .is_ok()
+        );
+        reader.fill = Some(rx);
+        reader.output_buf = vec![1, 2];
+        let mut buf = [0; 8];
+        assert_eq!(reader.read(&mut buf).await.expect("return buffered prefix"), 2);
+        assert_eq!(buf[..2], [1, 2]);
+        assert_eq!(
+            reader.read(&mut buf).await.expect_err("report the fill error").kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[tokio::test]
+    async fn codec_streaming_checks_full_part_md5_only_at_exact_quorum() {
+        let erasure = Erasure::new(2, 1, 16);
+        let data = (0..55u8).collect::<Vec<_>>();
+        let digest = rustfs_utils::hash::FastMd5::digest(&data);
+        for policy in [FillPolicy::SingleInFlight, FillPolicy::DualInFlight] {
+            for (lost, expected, reject) in [
+                (None, [0; 16], false),
+                (Some((0usize, 0usize)), [0; 16], true),
+                (Some((1, 0)), digest, false),
+                (Some((1, 0)), [0; 16], true),
+                (Some((3, 0)), digest, false),
+                (Some((3, 2)), [0; 16], true),
+            ] {
+                let mut source = source_from_data(&erasure, &data, &[]);
+                if let Some((stripe, shard)) = lost {
+                    source.stripes[stripe].shards_mut()[shard] = None;
+                }
+                let mut reader = ErasureDecodeReader::new_with_fill_policy(
+                    source,
+                    LegacyEcDecodeEngine::new(erasure.clone()),
+                    data.len(),
+                    GET_OBJECT_PATH_CODEC_STREAMING,
+                    policy,
+                )
+                .expect("build streaming reader")
+                .with_part_md5(Some(expected));
+                let mut output = Vec::with_capacity(128);
+                let result = reader.read_to_end(&mut output).await;
+                if reject {
+                    assert_eq!(result.expect_err("mismatched exact-quorum part").kind(), ErrorKind::InvalidData);
+                    assert!(output.len() < data.len(), "withhold the final stripe on mismatch");
+                } else {
+                    assert_eq!(result.expect("verified or surplus read"), data.len());
+                    assert_eq!(output, data);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn run_fill_request_dual_inflight_returns_deferred_eof_and_decode_errors() {
         let erasure = Erasure::new(4, 2, 16);
         let first = (0..16u8).collect::<Vec<_>>();
@@ -2265,6 +2363,7 @@ mod tests {
             source: &mut source,
             engine: &engine,
             workspace: &mut workspace,
+            part_md5: None,
             fill_policy: FillPolicy::DualInFlight,
             metrics_path: GET_OBJECT_PATH_CODEC_STREAMING,
             stage_metrics_enabled: false,
@@ -2303,6 +2402,7 @@ mod tests {
             source: &mut source,
             engine: &engine,
             workspace: &mut workspace,
+            part_md5: None,
             fill_policy: FillPolicy::DualInFlight,
             metrics_path: GET_OBJECT_PATH_CODEC_STREAMING,
             stage_metrics_enabled: false,

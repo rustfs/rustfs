@@ -63,13 +63,20 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub(super) const GET_OBJECT_PATH_MID_SIZE_STREAMING: &str = "mid_size_streaming";
 
-fn parse_plain_md5_hex(etag: &str) -> Option<[u8; 16]> {
-    let trimmed = etag.trim().trim_matches('"');
-    if trimmed.len() != 32 || trimmed.contains('-') {
+fn full_part_md5(fi: &FileInfo, part: &ObjectPartInfo, offset: usize, length: usize) -> Option<[u8; 16]> {
+    if fi.erasure.parity_blocks == 0
+        || part.integrity.is_some()
+        || offset != 0
+        || length != part.size
+        || fi.is_compressed()
+        || fi
+            .metadata
+            .keys()
+            .any(|key| rustfs_utils::http::is_object_encryption_marker(key))
+    {
         return None;
     }
-    let decoded = hex_simd::decode_to_vec(trimmed.as_bytes()).ok()?;
-    decoded.try_into().ok()
+    super::parse_plain_part_md5_hex(&part.etag)
 }
 
 // Keep the same per-part ceiling as the exact-quorum staging path.
@@ -1500,7 +1507,7 @@ impl SetDisks {
                     );
                     let snapshot = if cached.capability == GetObjectMetadataCacheCapability::QuorumSelected
                         && non_inline_data_read_early_stop_allowed(read_data, bucket, object)
-                        && late_materialization_candidate_is_safe(&cached.fi)
+                        && late_materialization_candidate_is_safe(bucket, object, &cached.fi)
                     {
                         GetObjectFileInfo::shared_with_late_metadata_refresh(cached)
                     } else {
@@ -1892,7 +1899,7 @@ impl SetDisks {
         let needs_late_metadata_fanout = !metadata_fanout_complete
             && allow_early_stop
             && non_inline_data_read_early_stop_allowed(read_data, bucket, object)
-            && late_materialization_candidate_is_safe(&fi);
+            && late_materialization_candidate_is_safe(bucket, object, &fi);
         // A returning drive can answer successfully with an older version.
         // Unlike a busy or cancelled slot, its exclusion by quorum selection
         // is positive repair evidence even if no shard reader was opened.
@@ -3229,18 +3236,11 @@ impl SetDisks {
             let deferred_reopeners = reader_setup.deferred_reopeners;
             #[cfg(test)]
             crate::set_disk::disk_call_counters::record(object, crate::set_disk::disk_call_counters::KIND_BODY_DECODE, 0);
-            let expected_part_md5 = (erasure.parity_shards > 0
-                && fi.parts[current_part].integrity.is_none()
-                && part_offset == 0
-                && part_length == part_size
-                && !fi.is_compressed()
-                && !fi
-                    .metadata
-                    .keys()
-                    .any(|key| rustfs_utils::http::is_object_encryption_marker(key))
-                && !crate::erasure::codec::shard_emit::shard_emitter_offered())
-            .then(|| parse_plain_md5_hex(&fi.parts[current_part].etag))
-            .flatten();
+            let expected_part_md5 = if crate::erasure::codec::shard_emit::shard_emitter_offered() {
+                None
+            } else {
+                full_part_md5(fi, &fi.parts[current_part], part_offset, part_length)
+            };
 
             let coding::decode::DecodeOutcome {
                 written,
@@ -4330,7 +4330,8 @@ impl SetDisks {
             )?
         } else {
             coding::decode_reader::ErasureDecodeReader::new_with_metrics_path(source, engine, part_length, metrics_path)?
-        };
+        }
+        .with_part_md5(full_part_md5(fi, part, part_offset, part_length));
         let inner: Box<dyn AsyncRead + Unpin + Send + Sync> = if single_inflight {
             Box::new(reader)
         } else {
@@ -12826,11 +12827,11 @@ mod tests {
                 // Metadata early stop must treat the same candidates as opted in so
                 // their fanout completes before the codec streaming reader runs.
                 let selected = codec_streaming_test_fileinfo_with_layout(large, 1, 2, 2);
-                assert!(super::super::codec_streaming_auto_candidate(&selected));
+                assert!(super::super::codec_streaming_auto_candidate("bucket", "object", &selected));
                 let small = codec_streaming_test_fileinfo_with_layout(16 * 1024 * 1024, 1, 2, 2);
-                assert!(!super::super::codec_streaming_auto_candidate(&small));
+                assert!(!super::super::codec_streaming_auto_candidate("bucket", "object", &small));
                 let other_layout = codec_streaming_test_fileinfo_with_layout(large, 1, 4, 4);
-                assert!(!super::super::codec_streaming_auto_candidate(&other_layout));
+                assert!(!super::super::codec_streaming_auto_candidate("bucket", "object", &other_layout));
             },
         );
 

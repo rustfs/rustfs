@@ -1044,11 +1044,11 @@ pub(in crate::set_disk) fn non_inline_data_read_candidate_is_safe(candidate: &Fi
     candidate.has_valid_erasure_geometry()
 }
 
-pub(in crate::set_disk) fn late_materialization_candidate_is_safe(candidate: &FileInfo) -> bool {
+pub(in crate::set_disk) fn late_materialization_candidate_is_safe(bucket: &str, object: &str, candidate: &FileInfo) -> bool {
     non_inline_data_read_candidate_is_safe(candidate)
-        && !codec_streaming_auto_candidate(candidate)
         && candidate.size > 512 * 1024
         && object_fits_single_block(candidate.size, candidate.erasure.block_size)
+        && !codec_streaming_auto_candidate(bucket, object, candidate)
 }
 
 pub(in crate::set_disk) fn non_inline_data_read_early_stop_allowed(read_data: bool, bucket: &str, object: &str) -> bool {
@@ -1965,7 +1965,8 @@ impl SetDisks {
                         slots[index].result = Some(Ok(file_info));
                         if allow_non_inline_data_read_early_stop && non_inline_candidate_eligible.is_none() {
                             non_inline_candidate_eligible = accumulator.candidate.as_ref().map(|candidate| {
-                                non_inline_data_read_candidate_is_safe(candidate) && !codec_streaming_auto_candidate(candidate)
+                                non_inline_data_read_candidate_is_safe(candidate)
+                                    && !codec_streaming_auto_candidate(bucket, object, candidate)
                             });
                         }
                         if bounded_fanout
