@@ -336,7 +336,7 @@ fn checked_resource_session_policy(claims: &HashMap<String, Value>) -> Result<Op
             if text.len() > MAX_SVCSESSION_POLICY_SIZE {
                 return Err(IamError::PolicyTooLarge);
             }
-            let policy = Policy::parse_config(text.as_bytes())?;
+            let policy = Policy::from_stored_json(text.as_bytes())?;
             policy.validate()?;
             if policy.version.is_empty() {
                 return Err(IamError::InvalidArgument);
@@ -1792,8 +1792,9 @@ where
         if let (Some(pt), Some(sp)) = (op_pt, op_sp)
             && pt == EMBEDDED_POLICY_TYPE
         {
-            let policy =
-                serde_json::from_slice(&base64_simd::URL_SAFE_NO_PAD.decode_to_vec(sp.as_str().unwrap_or_default().as_bytes())?)?;
+            let policy = Policy::from_stored_json(
+                &base64_simd::URL_SAFE_NO_PAD.decode_to_vec(sp.as_str().unwrap_or_default().as_bytes())?,
+            )?;
             return Ok((sa, Some(policy)));
         }
 
@@ -1856,8 +1857,9 @@ where
         if let (Some(pt), Some(sp)) = (op_pt, op_sp)
             && pt == EMBEDDED_POLICY_TYPE
         {
-            let policy =
-                serde_json::from_slice(&base64_simd::URL_SAFE_NO_PAD.decode_to_vec(sp.as_str().unwrap_or_default().as_bytes())?)?;
+            let policy = Policy::from_stored_json(
+                &base64_simd::URL_SAFE_NO_PAD.decode_to_vec(sp.as_str().unwrap_or_default().as_bytes())?,
+            )?;
             return Ok((sa, Some(policy)));
         }
 
@@ -4324,10 +4326,13 @@ fn prepare_session_policy(args: &Args<'_>, empty_is_none: bool) -> PreparedSessi
         return PreparedSessionPolicy::None;
     };
 
-    let Ok(sub_policy) = Policy::parse_config(policy_str.as_bytes()) else {
+    let Ok(sub_policy) = Policy::from_stored_json(policy_str.as_bytes()) else {
         return PreparedSessionPolicy::DenyAll;
     };
 
+    if sub_policy.validate().is_err() {
+        return PreparedSessionPolicy::DenyAll;
+    }
     if empty_is_none {
         if sub_policy.version.is_empty() && sub_policy.statements.is_empty() && sub_policy.id.is_empty() {
             return PreparedSessionPolicy::None;
@@ -4355,11 +4360,13 @@ pub fn claims_have_policy_boundary(claims: &HashMap<String, Value>) -> bool {
     claims_have_session_policy(claims) || claims.contains_key(FEDERATED_POLICY_BOUNDARY_CLAIM)
 }
 
+// These bytes come from an existing credential. New session policies are
+// checked by the request parser before issuance.
 fn validate_session_policy_bytes(bytes: &[u8]) -> Result<Policy> {
     if bytes.len() > MAX_SVCSESSION_POLICY_SIZE {
         return Err(IamError::PolicyTooLarge);
     }
-    let policy = Policy::parse_config(bytes)?;
+    let policy = Policy::from_stored_json(bytes)?;
     policy.validate()?;
     if policy.version.is_empty() {
         return Err(IamError::InvalidArgument);
@@ -13175,6 +13182,31 @@ mod tests {
             prepared.needs_existing_object_tag,
             "base64 sessionPolicy with ExistingObjectTag must request object tag loading"
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_null_if_exists_in_stored_session_claims() {
+        let raw = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*","Condition":{"NullIfExists":{"s3:if-none-match":"false"}}}]}"#;
+        let encoded = base64_simd::URL_SAFE_NO_PAD.encode_to_string(raw.as_bytes());
+        for (key, value) in [(SESSION_POLICY_NAME, encoded.as_str()), (SESSION_POLICY_NAME_EXTRACTED, raw)] {
+            let claims = HashMap::from([(key.to_owned(), Value::String(value.to_owned()))]);
+            let args = Args {
+                account: "service-account",
+                groups: &None,
+                action: Action::S3Action(S3Action::PutObjectAction),
+                bucket: "bucket",
+                conditions: &HashMap::new(),
+                is_owner: false,
+                object: "obj",
+                claims: &claims,
+                deny_only: false,
+            };
+            let policy = checked_resource_session_policy(&claims).unwrap().unwrap();
+            assert!(policy.is_allowed(&args).await);
+            let prepared = prepare_session_policy(&args, true);
+            assert_eq!(evaluate_prepared_session_policy(&prepared, &args).await, Some(true));
+        }
+        assert!(Policy::parse_config(raw.as_bytes()).is_err());
     }
 
     /// A session policy that requires conditional writes must decode and gate

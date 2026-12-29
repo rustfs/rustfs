@@ -2966,7 +2966,7 @@ impl BucketSettingsSnapshot {
         };
         self.policy
             .get_or_init(|| {
-                let policy: BucketPolicy = serde_json::from_slice(&row.policy_config_json).map_err(|_| ())?;
+                let policy = BucketPolicy::from_stored_json(&row.policy_config_json).map_err(|_| ())?;
                 policy.is_valid().map_err(|_| ())?;
                 Ok(policy)
             })
@@ -5650,7 +5650,7 @@ impl BucketMetadataSys {
         if let Some(config) = &bm.policy_config {
             Ok((config.clone(), bm.policy_config_updated_at))
         } else if !bm.policy_config_json.is_empty() {
-            Ok((serde_json::from_slice(&bm.policy_config_json)?, bm.policy_config_updated_at))
+            Ok((BucketPolicy::from_stored_json(&bm.policy_config_json)?, bm.policy_config_updated_at))
         } else {
             Err(Error::ConfigNotFound)
         }

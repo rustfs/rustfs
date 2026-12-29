@@ -11,6 +11,8 @@
 
 ## Open Items
 
+- `rustfs-11032` IAM and bucket policy readers retain the historical whole-condition semantics of stored NullIfExists operators. New policy submissions reject them. Remove this read path once all retained policies using these operators have been migrated.
+
 - `http-opaque-response-headers` HTTP response encoding. Preserve UTF-8 lifecycle rule IDs in x-amz-expiration and UTF-8 Content-Type parameters while the gateway string encoder accepts only ASCII. Remove the RustFS projection after the gateway emits the original opaque bytes in these response headers.
 
 - `metrics-024-recorder` dependency constraint bridge. The workspace still resolves metrics 0.24 for Metrique and its metrics utility. The local crate re-exports metrics 0.25 so all producers share the same recorder. Remove the crate and workspace Cargo patch after every resolved consumer accepts metrics 0.25 directly.
