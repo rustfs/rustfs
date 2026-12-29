@@ -714,7 +714,11 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                         tokio::time::sleep(write_retry_backoff(attempt + 1)).await;
                     }
                     Err(error) if error.is_definite_conflict() => {
-                        return Err(ProtocolError::new(ErrorCode::Conflict, "Vector Index changed").into());
+                        let code = match &mutation {
+                            IndexMutation::UpdateMetadata(_) => ErrorCode::Conflict,
+                            IndexMutation::Put(_) | IndexMutation::Delete(_) => ErrorCode::TooManyRequests,
+                        };
+                        return Err(ProtocolError::new(code, "Vector Index changed").into());
                     }
                     Err(error) => return Err(error.into()),
                 }

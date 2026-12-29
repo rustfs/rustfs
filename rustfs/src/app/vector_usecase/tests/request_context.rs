@@ -95,7 +95,7 @@ fn vector_write_conflicts_map_to_retryable_conflict() {
     for operation in [Operation::PutVectors, Operation::DeleteVectors] {
         let error =
             VectorServiceError::Dataset(crate::vector::lance::DatasetError::Manifest(LanceManifestError::ExpectedHeadConflict));
-        assert_eq!(service_error(operation, error).code(), ErrorCode::Conflict);
+        assert_eq!(service_error(operation, error).code(), ErrorCode::TooManyRequests);
     }
     for error in [
         VectorServiceError::Manifest(LanceManifestError::ExpectedHeadConflict),
@@ -103,6 +103,27 @@ fn vector_write_conflicts_map_to_retryable_conflict() {
             "catalog head changed".into(),
         ))),
     ] {
-        assert_eq!(service_error(Operation::PutVectors, error).code(), ErrorCode::Conflict);
+        assert_eq!(service_error(Operation::PutVectors, error).code(), ErrorCode::TooManyRequests);
     }
+    assert_eq!(
+        service_error(
+            Operation::UpdateMetadataConfiguration,
+            VectorServiceError::Manifest(LanceManifestError::ExpectedHeadConflict)
+        )
+        .code(),
+        ErrorCode::Conflict
+    );
+    assert_eq!(
+        protocol_error_for_operation(Operation::PutVectors, ProtocolError::new(ErrorCode::Conflict, "Vector Index changed"))
+            .code(),
+        ErrorCode::TooManyRequests
+    );
+    assert_eq!(
+        protocol_error_for_operation(
+            Operation::UpdateMetadataConfiguration,
+            ProtocolError::new(ErrorCode::Conflict, "Vector Index changed")
+        )
+        .code(),
+        ErrorCode::Conflict
+    );
 }

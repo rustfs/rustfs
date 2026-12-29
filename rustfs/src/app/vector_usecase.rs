@@ -852,7 +852,31 @@ fn operation_declares_kms_exceptions(operation: Operation) -> bool {
         Operation::PutVectors | Operation::GetVectors | Operation::DeleteVectors | Operation::QueryVectors
     )
 }
+fn operation_declares_conflict_exception(operation: Operation) -> bool {
+    matches!(
+        operation,
+        Operation::CreateIndex
+            | Operation::CreateVectorBucket
+            | Operation::DeleteVectorBucket
+            | Operation::TagResource
+            | Operation::UntagResource
+            | Operation::UpdateMetadataConfiguration
+    )
+}
+fn conflict_error(operation: Operation) -> ProtocolError {
+    let code = if operation_declares_conflict_exception(operation) {
+        ErrorCode::Conflict
+    } else {
+        ErrorCode::TooManyRequests
+    };
+    ProtocolError::new(code, "Vector Index changed")
+}
 fn protocol_error_for_operation(operation: Operation, error: ProtocolError) -> ProtocolError {
+    let error = if error.code() == ErrorCode::Conflict && !operation_declares_conflict_exception(operation) {
+        ProtocolError::new(ErrorCode::TooManyRequests, error.message())
+    } else {
+        error
+    };
     if operation_declares_kms_exceptions(operation) {
         return error;
     }
@@ -946,10 +970,8 @@ fn service_error(operation: Operation, error: VectorServiceError) -> ProtocolErr
         VectorServiceError::Manifest(
             crate::vector::lance::LanceManifestError::ExpectedHeadConflict
             | crate::vector::lance::LanceManifestError::Catalog(crate::table_catalog::TableCatalogStoreError::Conflict(_)),
-        ) => ProtocolError::new(ErrorCode::Conflict, "Vector Index changed"),
-        VectorServiceError::Dataset(error) if error.is_definite_conflict() => {
-            ProtocolError::new(ErrorCode::Conflict, "Vector Index changed")
-        }
+        ) => conflict_error(operation),
+        VectorServiceError::Dataset(error) if error.is_definite_conflict() => conflict_error(operation),
         _ => ProtocolError::new(ErrorCode::InternalServer, "Vector operation failed"),
     }
 }
