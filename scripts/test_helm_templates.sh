@@ -73,6 +73,34 @@ render_server_cert() {
     '
 }
 
+# Browser URLs can differ from both Service addresses and public Ingress hostnames.
+check_console_endpoints() {
+  local renderer config field
+  for renderer in render_chart render_distributed_configmap; do
+    config=$("$renderer" --set service.console.publishViaProxy=true)
+    if grep -Eq '^  RUSTFS_(CONSOLE_(S3|STS)_ENDPOINT|(CONSOLE_)?CORS_ALLOWED_ORIGINS):' <<<"$config"; then
+      echo "Browser endpoints and CORS origins must be explicit" >&2
+      return 1
+    fi
+    config=$("$renderer" \
+      --set-string config.rustfs.console_s3_endpoint=https://objects.example:9443/data \
+      --set-string config.rustfs.console_sts_endpoint=https://session.example/sts \
+      --set-string config.rustfs.cors_allowed_origins=https://console.example \
+      --set-string config.rustfs.console_cors_allowed_origins=https://other-console.example)
+    for field in \
+      'RUSTFS_CONSOLE_S3_ENDPOINT: "https://objects.example:9443/data"' \
+      'RUSTFS_CONSOLE_STS_ENDPOINT: "https://session.example/sts"' \
+      'RUSTFS_CORS_ALLOWED_ORIGINS: "https://console.example"' \
+      'RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS: "https://other-console.example"'; do
+      if ! grep -Fxq "  $field" <<<"$config"; then
+        echo "Missing Console configuration in $renderer: $field" >&2
+        return 1
+      fi
+    done
+  done
+}
+check_console_endpoints
+
 # Ingress hostnames are public identities. Each mTLS origin must use its own signed Service DNS name.
 for distributed in false true; do
   standalone=true

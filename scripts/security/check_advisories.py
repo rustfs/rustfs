@@ -40,6 +40,12 @@ DEFAULT_ADVISORY_DB_URL = "https://github.com/RustSec/advisory-db"
 EXPECTED_CARGO_DENY_VERSION = "0.20.2"
 SCHEMA_VERSION = 1
 MAX_VALIDITY_DAYS = 90
+# Only these exact dependencies can use the one-time extension from February 1.
+# The base-diff approval and runtime expiry checks still apply.
+TRANSITIVE_RENEWALS = (
+    ("RUSTSEC-2026-0542", "humantime", "=2.4.0"),
+    ("RUSTSEC-2026-0555", "chrono-tz", "=0.10.4"),
+)
 MAX_CACHE_AGE_SECONDS = 24 * 60 * 60
 MAX_FUTURE_CLOCK_SKEW_SECONDS = 60
 MAX_CHAINS_PER_ADVISORY = 32
@@ -483,7 +489,11 @@ def parse_exceptions_registry(text: str) -> tuple[dict[str, dict[str, Any]], lis
                     "advisory_id": adv_id,
                     "message": f"expires_at ({raw['expires_at']}) must be after approved_at ({raw['approved_at']})",
                 })
-            elif expires_dt - approved_dt > timedelta(days=MAX_VALIDITY_DAYS):
+            elif expires_dt - approved_dt > timedelta(days=MAX_VALIDITY_DAYS) and not (
+                (adv_id, crate, raw.get("affected_versions")) in TRANSITIVE_RENEWALS
+                and raw["expires_at"] == "2027-08-01T23:59:59Z"
+                and approved_dt >= datetime(2026, 11, 18, 12, 17, 44, tzinfo=timezone.utc)
+            ):
                 entry_errors.append({
                     "code": "validity_window_exceeded",
                     "advisory_id": adv_id,

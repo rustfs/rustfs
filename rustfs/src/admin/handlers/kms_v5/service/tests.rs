@@ -60,17 +60,39 @@ fn service_control_inputs_are_disjoint_and_never_treat_a_null_key_as_a_full_clea
 }
 
 #[test]
+fn forced_start_requires_a_revision_request_id_and_a_running_service() {
+    let snapshot = publication_fixture();
+    let revision = etag(snapshot.revision);
+    let id = Uuid::new_v4();
+    let start = parse(Start, json!({"force":true,"etag":revision,"requestId":id})).expect("guarded restart");
+    assert!(Start.preflight(&start, &snapshot).is_err());
+    assert!(parse(Start, json!({"force":true,"requestId":id})).is_err());
+    assert!(parse(Start, json!({"force":true,"etag":revision})).is_err());
+    assert!(parse(Start, json!({"force":null})).is_err());
+    assert!(parse(Start, json!({"force":false})).is_ok());
+    for method in [Stop, Reload, ClearCache] {
+        assert!(parse(method, json!({"force":true,"etag":revision,"requestId":id})).is_err());
+    }
+    let old = parse(Start, json!({"requestId":id})).expect("original start");
+    assert!(serde_json::to_value(old).unwrap().get("force").is_none());
+}
+
+#[test]
 fn reload_operation_reconstructs_exact_request_and_never_returns_config_or_provider_errors() {
     let snapshot = publication_fixture();
     let input = parse(Reload, json!({"etag":etag(snapshot.revision)})).expect("reload");
     assert!(input.request_id.is_some());
-    let done = reload_operation(&input, &snapshot, Ok(())).expect("operation");
+    let done = reload_operation(&input, &snapshot, Ok(()), true).expect("operation");
     assert_eq!(done["done"], true);
     assert_eq!(done["metadata"]["state"], "SUCCEEDED");
     assert_eq!(
         done["response"],
         json!({"name":"kms","state":"RUNNING","provider":"local","etag":etag(snapshot.revision)})
     );
+    let partial = reload_operation(&input, &snapshot, Ok(()), false).expect("partial operation");
+    let mut expected = done.clone();
+    expected["metadata"]["state"] = json!("PARTIAL");
+    assert_eq!(partial, expected);
     let resource = done["name"].as_str().expect("resource");
     let raw = resource.strip_prefix("operations/reload-kms-").expect("reload name");
     let reconstructed = Input::from_reload_name(raw).expect("input");
@@ -80,7 +102,8 @@ fn reload_operation_reconstructs_exact_request_and_never_returns_config_or_provi
     );
     let other = parse(Reload, json!({"etag":etag(Uuid::new_v4()),"requestId":input.request_id})).expect("other");
     assert_ne!(other.reload_name().expect("name"), resource);
-    let failed = reload_operation(&input, &snapshot, Err(KmsError::backend_error("sensitive failure"))).expect("operation");
+    let failed =
+        reload_operation(&input, &snapshot, Err(KmsError::backend_error("sensitive failure")), false).expect("operation");
     assert_eq!(failed["name"], done["name"]);
     assert_eq!(failed["metadata"]["state"], "FAILED");
     assert_eq!(failed["error"]["code"], 14);

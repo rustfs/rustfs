@@ -468,6 +468,61 @@ fn should_use_multipart_data_movement(object_info: &ObjectInfo, has_part_checksu
         || object_info.parts.first().is_some_and(|part| part.number != 1)
 }
 
+/// An adopted object can omit its object ETag or individual part ETags.
+/// Keep the source manifest so a retry can identify the final copy exactly.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct DataMovementPartEtags(Arc<Vec<ObjectPartInfo>>);
+
+impl DataMovementPartEtags {
+    fn from_source(source: &ObjectInfo) -> Option<Self> {
+        (source.etag.as_ref().is_none_or(String::is_empty) || source.parts.iter().any(|part| part.etag.is_empty()))
+            .then(|| Self(Arc::clone(&source.parts)))
+    }
+
+    // A normal PUT uses the same ETag for the object and part 1. A move
+    // needs the original part only when that assumption would change it.
+    fn for_single_put(source: &ObjectInfo) -> Option<Self> {
+        let [part] = source.parts.as_slice() else {
+            return None;
+        };
+        (source.etag.as_deref() != Some(part.etag.as_str())).then(|| Self(Arc::clone(&source.parts)))
+    }
+
+    pub(crate) fn restore_single_put(&self, part: &mut ObjectPartInfo) -> Result<()> {
+        let [source] = self.0.as_slice() else {
+            return Err(Error::PartMissingOrCorrupt);
+        };
+        if source.number != part.number || source.size != part.size {
+            return Err(Error::PartMissingOrCorrupt);
+        }
+        part.etag.clone_from(&source.etag);
+        Ok(())
+    }
+
+    pub(crate) fn restore_missing(&self, parts: &mut [ObjectPartInfo]) -> Result<Option<[u8; 32]>> {
+        use crate::disk::multipart_source::MovementPartEtagsDigest;
+        if self.0.len() != parts.len()
+            || self.0.iter().zip(parts.iter()).any(|(source, staged)| {
+                source.number != staged.number
+                    || source.size != staged.size
+                    || staged.etag.is_empty()
+                    || (!source.etag.is_empty() && source.etag != staged.etag)
+            })
+        {
+            return Err(Error::PartMissingOrCorrupt);
+        }
+        let mut digest = None;
+        for (source, staged) in self.0.iter().zip(parts) {
+            if source.etag.is_empty() {
+                digest.get_or_insert_with(MovementPartEtagsDigest::new).add(staged)?;
+                staged.etag.clear();
+            }
+        }
+        Ok(digest.map(MovementPartEtagsDigest::finish))
+    }
+}
+
 fn data_movement_complete_multipart_opts(
     object_info: &ObjectInfo,
     src_pool_idx: usize,
@@ -492,6 +547,7 @@ fn data_movement_complete_multipart_opts(
         data_movement: true,
         mod_time: object_info.mod_time,
         preserve_etag: object_info.etag.clone(),
+        data_movement_part_etags: DataMovementPartEtags::from_source(object_info),
         user_defined,
         src_pool_idx,
         ..ObjectOptions::with_capacity_expected_data_bytes(usize::try_from(object_info.size).ok())
@@ -509,6 +565,7 @@ fn data_movement_put_object_opts(object_info: &ObjectInfo, src_pool_idx: usize) 
         mod_time: object_info.mod_time,
         user_defined: data_movement_user_defined(object_info),
         preserve_etag: object_info.etag.clone(),
+        data_movement_part_etags: DataMovementPartEtags::for_single_put(object_info),
         ..Default::default()
     }
 }
@@ -1245,6 +1302,7 @@ fn data_movement_publication_marker_valid(object_info: &ObjectInfo) -> bool {
         lineage: publication.lineage,
         generation: publication.source_generation,
         attempt: publication.attempt,
+        movement_part_etags_sha256: None,
     }
     .validate()
     .is_ok()
@@ -2820,7 +2878,7 @@ async fn migrate_object_inner(
                         })?;
                     let mut part_opts = ObjectOptions {
                         part_number: Some(part.number),
-                        preserve_etag: Some(part.etag.clone()),
+                        preserve_etag: (!part.etag.is_empty()).then(|| part.etag.clone()),
                         data_movement: true,
                         src_pool_idx: pool_idx,
                         expected_bucket_incarnation_id,
@@ -4412,6 +4470,92 @@ mod tests {
         assert_eq!(opts.user_defined.get("x-amz-meta-key").map(String::as_str), Some("value"));
         assert_eq!(opts.src_pool_idx, 7);
         assert!(opts.data_movement);
+    }
+
+    #[test]
+    fn minio_single_put_move_requires_a_matching_stored_part() {
+        let mut source = ObjectInfo::default();
+        assert!(data_movement_put_object_opts(&source, 0).data_movement_part_etags.is_none());
+        source.etag = Some("original".to_owned());
+        let mut part = ObjectPartInfo {
+            number: 1,
+            size: 2048,
+            etag: "original".to_owned(),
+            ..Default::default()
+        };
+        source.parts = Arc::new(vec![part.clone()]);
+        assert!(data_movement_put_object_opts(&source, 0).data_movement_part_etags.is_none());
+        Arc::make_mut(&mut source.parts)[0].etag.clear();
+        let context = data_movement_put_object_opts(&source, 0)
+            .data_movement_part_etags
+            .expect("separate source part ETag");
+        part.size += 1;
+        assert_eq!(context.restore_single_put(&mut part), Err(Error::PartMissingOrCorrupt));
+        part.size -= 1;
+        part.number = 2;
+        assert_eq!(context.restore_single_put(&mut part), Err(Error::PartMissingOrCorrupt));
+        assert_eq!(part.etag, "original");
+        part.number = 1;
+        context.restore_single_put(&mut part).expect("matching part");
+        assert_eq!(part, source.parts[0]);
+    }
+
+    #[test]
+    fn minio_multipart_move_restores_only_missing_part_etags_after_verification() {
+        let mut source = ObjectInfo {
+            etag: Some("opaque-object-etag".to_owned()),
+            parts: Arc::new(vec![
+                ObjectPartInfo {
+                    number: 2,
+                    size: 12,
+                    actual_size: 30,
+                    index: Some(Bytes::from_static(b"index")),
+                    checksums: Some(HashMap::from([("CRC32".to_owned(), "checksum".to_owned())])),
+                    ..Default::default()
+                },
+                ObjectPartInfo {
+                    number: 7,
+                    size: 4,
+                    etag: "opaque-part-etag".to_owned(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let opts = data_movement_complete_multipart_opts(&source, 0, true).expect("prepare internal completion");
+        assert_eq!(opts.preserve_etag, source.etag);
+        let context = opts
+            .data_movement_part_etags
+            .expect("missing source ETag needs a publication context");
+        let mut staged = source.parts.as_ref().clone();
+        staged[0].etag = "computed-transfer-etag".to_owned();
+        assert!(!are_equivalent_data_movement_parts(&source.parts, &staged));
+
+        for failure in ["count", "number", "size", "empty", "mismatch"] {
+            let mut invalid = staged.clone();
+            match failure {
+                "count" => invalid.truncate(1),
+                "number" => invalid[1].number = 3,
+                "size" => invalid[1].size += 1,
+                "empty" => invalid[0].etag.clear(),
+                "mismatch" => invalid[1].etag.push('!'),
+                _ => unreachable!(),
+            }
+            let before = invalid.clone();
+            assert_eq!(context.restore_missing(&mut invalid), Err(Error::PartMissingOrCorrupt), "{failure}");
+            assert_eq!(invalid, before, "the entire manifest must be checked before restoration");
+        }
+
+        assert!(
+            context
+                .restore_missing(&mut staged)
+                .expect("verified transfer manifest")
+                .is_some()
+        );
+        assert_eq!(staged, *source.parts);
+        Arc::make_mut(&mut source.parts)[0].etag = "native-etag".to_owned();
+        let native = data_movement_complete_multipart_opts(&source, 0, true).expect("prepare native completion");
+        assert!(native.data_movement_part_etags.is_none());
     }
 
     #[test]

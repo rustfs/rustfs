@@ -23,6 +23,7 @@ import publish
 import release_gate
 import verify
 from test_candidate import archive, inputs
+from test_verify import _fixture_server
 
 ROOT = c.ROOT
 
@@ -294,62 +295,7 @@ class NativeEntryTests(unittest.TestCase):
         # it deliberately does not pretend to be a RustFS product test.
         target = "macos-aarch64"
         value = inputs()
-        version = f"rustfs {value['version']}\nbuild target : {verify.TRIPLES[target]}\ngit commit   : {value['source_sha']}\nrust version : {value['toolchain']}\n"
-        source = f'''#!/usr/bin/env python3
-import json, sys, threading
-import os
-from http.server import BaseHTTPRequestHandler, HTTPServer
-store = {{}}
-if '--version' in sys.argv:
-    print({version!r}, end='')
-else:
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path.startswith('/rustfs/console/') and os.environ.get('RUSTFS_CONSOLE_ENABLE') != 'true':
-                self.send_response(404); self.end_headers(); return
-            if self.path == '/rustfs/console/version':
-                payload = json.dumps({{'version': {value['version']!r}, 'version_info': 'RELEASE.fixture', 'date': '2026-01-01T00:00:00Z'}}).encode()
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(payload)
-                return
-            if self.path == '/rustfs/admin/v3/info':
-                if not self.headers.get('Authorization', '').startswith('AWS4-HMAC-SHA256 '):
-                    self.send_response(403); self.end_headers(); return
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(b'{{"mode":"local"}}')
-                return
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/html')
-            self.end_headers()
-            self.wfile.write(store.get(self.path, b'<html>fixture</html>'))
-        def do_POST(self):
-            length = int(self.headers.get('Content-Length', '0'))
-            body = json.loads(self.rfile.read(length).decode())
-            if self.path == '/rustfs/admin/v4/account/permissions' and self.headers.get('Authorization', '').startswith('AWS4-HMAC-SHA256 '):
-                results = [{{'id': item['id'], 'decision': 'allowed'}} for item in body.get('checks', [])]
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({{'results': results}}).encode())
-                return
-            self.send_response(426); self.end_headers()
-        def do_PUT(self):
-            store[self.path] = self.rfile.read(int(self.headers.get('Content-Length', '0')))
-            self.send_response(200); self.end_headers()
-        def do_DELETE(self):
-            store.pop(self.path, None)
-            self.send_response(204); self.end_headers()
-    api = sys.argv[sys.argv.index('--address')+1].split(':')
-    server = HTTPServer((api[0], int(api[1])), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    address=sys.argv[sys.argv.index('--console-address')+1]
-    host, port=address.split(':')
-    HTTPServer((host,int(port)),Handler).serve_forever()
-'''
+        source = _fixture_server(target, value)
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)
             tools = path / "tools"
@@ -374,7 +320,7 @@ else:
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(len(list((path / "receipts").glob("*.json"))), 2)
             self.assertIn("/usr/lib/libSystem.B.dylib", (path / "receipts" / f"identity-{target}.log").read_text())
-            self.assertIn("POST /rustfs/admin/v4/account/permissions HTTP 200", (path / "receipts" / f"startup-{target}.log").read_text())
+            self.assertIn("POST /rustfs/admin/v5/account:checkPermissions HTTP 200", (path / "receipts" / f"startup-{target}.log").read_text())
             archive(path, target, value, binary=source.replace("rustfs 1.2.3", "rustfs 1.2.4").encode())
             args[-1] = str(path / "rejected")
             result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=30)

@@ -1989,16 +1989,13 @@ fn replica_metadata_repair_request(
     mut req: HttpRequest,
     route: &str,
     bucket: &str,
-    expected: Option<Uuid>,
+    expected: Uuid,
     verify_only: bool,
 ) -> Result<HttpRequest, std::io::Error> {
     let mut uri = req.uri().parse::<http::Uri>().map_err(std::io::Error::other)?.into_parts();
-    let mut path = format!("{route}/{}", urlencoding::encode(bucket));
-    if let Some(deployment) = expected {
-        path.push_str(&format!("?destinationDeploymentId={deployment}"));
-        if verify_only {
-            path.push_str("&verifyDestination=true");
-        }
+    let mut path = format!("{route}/{}?destinationDeploymentId={expected}", urlencoding::encode(bucket));
+    if verify_only {
+        path.push_str("&verifyDestination=true");
     }
     uri.path_and_query = Some(path.parse().map_err(std::io::Error::other)?);
     let uri = http::Uri::from_parts(uri).map_err(std::io::Error::other)?;
@@ -2657,14 +2654,11 @@ impl TargetClient {
         payload: Vec<u8>,
         site_admin: Option<SiteReplicaRepairTransport<'_>>,
     ) -> Result<Option<String>, ReplicaTagRepairError> {
-        use crate::bucket::replication::REPLICA_REPAIR_EVIDENCE_SHA256;
-
-        let site_client = match site_admin {
-            Some((configured_target, resolve)) => self.site_replica_repair_client(configured_target, resolve).await?,
-            None => None,
-        };
-        let (client, deployment) = if let Some((client, deployment)) = site_client {
-            (client, Some(deployment))
+        let (client, deployment) = if self.is_site_replication_peer() {
+            let (target, resolve) = site_admin.ok_or(ReplicaTagRepairError::Unsupported)?;
+            self.site_replica_repair_client(target, resolve)
+                .await?
+                .ok_or(ReplicaTagRepairError::Unsupported)?
         } else if let Some((binding, spec)) = &self.replica_repair_endpoint {
             let deployment = binding
                 .deployment_id
@@ -2673,19 +2667,11 @@ impl TargetClient {
             let client = new_replica_repair_client(spec, &binding.origin, None)
                 .await
                 .ok_or(ReplicaTagRepairError::Refused)?;
-            (client, Some(deployment))
-        } else if self.is_site_replication_peer() {
-            (self.client.as_ref().clone(), None)
+            (client, deployment)
         } else {
             return Err(ReplicaTagRepairError::Unsupported);
         };
         let digest = rustfs_utils::crypto::hex_sha256(&payload, str::to_owned);
-        // Old receivers require the legacy digest header and refuse guarded writes.
-        let digest_header = if deployment.is_some() {
-            REPLICA_REPAIR_GUARDED_DIGEST_HEADER
-        } else {
-            REPLICA_REPAIR_EVIDENCE_SHA256
-        };
         let bucket = self.bucket.clone();
         // The SDK provides signing and the configured transport. The wire request
         // is always the dedicated POST; a rewrite failure sends no request.
@@ -2698,7 +2684,7 @@ impl TargetClient {
             .customize()
             .map_request(move |req| {
                 let mut req = replica_metadata_repair_request(req, route, &bucket, deployment, false)?;
-                req.headers_mut().insert(digest_header, digest.clone());
+                req.headers_mut().insert(REPLICA_REPAIR_GUARDED_DIGEST_HEADER, digest.clone());
                 Ok::<_, std::io::Error>(req)
             })
             .send()
@@ -2745,7 +2731,7 @@ impl TargetClient {
                     request,
                     crate::bucket::replication::REPLICA_TAG_REPAIR_PATH,
                     &bucket,
-                    Some(deployment),
+                    deployment,
                     true,
                 )
             })
@@ -8042,18 +8028,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn site_replica_repair_without_registration_preserves_the_legacy_route() {
-        use crate::bucket::replication::{REPLICA_REPAIR_EVIDENCE_SHA256, REPLICA_TAG_REPAIR_PATH, SiteReplicaRepairEndpoint};
+    async fn site_replica_repair_without_registration_never_contacts_the_data_origin() {
+        use crate::bucket::replication::{REPLICA_TAG_REPAIR_PATH, SiteReplicaRepairEndpoint};
         use rustfs_madmin::PeerInfo;
         use rustfs_s3_types::S3Result;
 
-        let mut target = scripted_target_client(|request| {
-            assert_eq!(request.method(), "POST");
-            assert!(request.uri().ends_with(&format!("{REPLICA_TAG_REPAIR_PATH}/target-bucket")));
-            assert!(request.headers().get(REPLICA_REPAIR_EVIDENCE_SHA256).is_some());
-            assert!(request.headers().get(REPLICA_REPAIR_GUARDED_DIGEST_HEADER).is_none());
-            s3_http_response(200, &[("x-amz-version-id", "repaired")], "")
-        });
+        let mut target = scripted_target_client(|_| panic!("unregistered repair reached the data listener"));
         let deployment = Uuid::new_v4();
         let resolve = move |peer: PeerInfo| -> BoxFuture<'static, S3Result<Option<SiteReplicaRepairEndpoint>>> {
             assert_eq!(peer.deployment_id, deployment.to_string());
@@ -8064,9 +8044,8 @@ mod tests {
             target.site_peer_deployment_id = deployment_id;
             let response = target
                 .send_replica_metadata_repair(REPLICA_TAG_REPAIR_PATH, "key", vec![], Some((&configured_target, &resolve)))
-                .await
-                .expect("legacy site repair response");
-            assert_eq!(response.as_deref(), Some("repaired"));
+                .await;
+            assert!(matches!(response, Err(ReplicaTagRepairError::Unsupported)));
         }
     }
 
@@ -8081,14 +8060,14 @@ mod tests {
             original,
             crate::bucket::replication::REPLICA_TAG_REPAIR_PATH,
             "destination",
-            None,
+            Uuid::from_u128(17),
             false,
         )
         .expect("rewrite before signing");
         assert_eq!(request.method(), "POST");
         assert_eq!(
             request.uri(),
-            "https://replication.example/rustfs/admin/v3/replication/replica-tags/destination"
+            "https://replication.example/rustfs/admin/peer/v5/replicaRepair/tags/destination?destinationDeploymentId=00000000-0000-0000-0000-000000000011"
         );
         assert_eq!(request.body().bytes(), Some(br#"{"key":"candidate"}"#.as_slice()));
     }
@@ -8104,7 +8083,7 @@ mod tests {
             original
                 .set_uri("https://admin.example/destination/candidate")
                 .expect("initial SDK URI");
-            let request = replica_metadata_repair_request(original, route, "destination", Some(deployment), false)
+            let request = replica_metadata_repair_request(original, route, "destination", deployment, false)
                 .expect("rewrite before signing");
             assert_eq!(request.method(), "POST");
             assert_eq!(

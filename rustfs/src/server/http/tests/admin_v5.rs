@@ -184,6 +184,9 @@ fn admin_v5_kms_reads_evaluate_service_and_configuration_permissions_independent
         assert!(!page.to_string().contains(&material));
         let key = v5_json(get("info-denied", detail, "").await, StatusCode::OK);
         assert_eq!(key["name"], page["kmsKeys"][0]["name"]);
+        for field in ["createTime", "origin", "keyManager"] {
+            assert!(key[field].as_str().is_some_and(|s| !s.is_empty()), "{field}");
+        }
         assert!(key.get("impact").is_none());
         let with_impact = v5_json(get("info-denied", detail, "includeImpact=true").await, StatusCode::OK);
         assert!(with_impact["impact"]["completeness"].is_string());
@@ -254,6 +257,81 @@ fn admin_v5_kms_reads_evaluate_service_and_configuration_permissions_independent
 
 #[test]
 #[serial_test::serial]
+fn kms_reload_v5_gates_peer_dispatch_and_replays_only_the_original_signed_request() {
+    use super::admin_v5_users::{policy, request};
+
+    crate::app::gating_test_env::run_large_stack_test("kms-reload-receipt", || async {
+        let (_directory, _store, slot) = isolated_admin_peer().await;
+        let app = slot.installed_app_context().unwrap();
+        let iam = app.iam().handle();
+        for user in [READER, "info-allowed"] {
+            iam.set_policy(user, policy(json!([{"Effect":"Allow","Action":"kms:ServiceControl"}])))
+                .await
+                .unwrap();
+        }
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        config.admin_legacy_on_s3 = Some(false);
+        let edge = assemble_s3_stack(&config, None, assembly(slot.clone())).unwrap();
+        assert!(slot.kms_reload_handler().is_some());
+        for disabled in ["GetOperation", "GetKms", "ReloadKms"] {
+            let restricted = ServerContextSlot::new();
+            assert!(restricted.install(app.clone()));
+            config.admin_v5_disabled_methods = vec![disabled.to_owned()];
+            assemble_s3_stack(&config, None, assembly(restricted.clone())).unwrap();
+            assert!(restricted.kms_reload_handler().is_none());
+        }
+        let read = |key: &str, path: &str| answer(edge.clone(), request(key, path, ""));
+        let reload = |key: &str, body: &Value| {
+            answer(
+                edge.clone(),
+                signed_json("/rustfs/admin/v5/kms:reload", key, &serde_json::to_vec(body).unwrap()),
+            )
+        };
+        let observed = v5_json(read(READER, "/rustfs/admin/v5/kms").await, StatusCode::OK);
+        let id = uuid::Uuid::new_v4();
+        let body = json!({"requestId":id,"etag":observed["etag"]});
+        v5_json(reload("info-unrelated", &body).await, StatusCode::FORBIDDEN);
+        let saved = v5_json(reload(READER, &body).await, StatusCode::OK);
+        assert_eq!(saved["metadata"]["state"], "FAILED");
+        assert_eq!(saved["error"]["code"], 9);
+        assert!(saved.get("response").is_none());
+        let path = format!("/rustfs/admin/v5/{}", saved["name"].as_str().unwrap());
+        assert_eq!(v5_json(read(READER, &path).await, StatusCode::OK), saved);
+        v5_json(read("info-allowed", &path).await, StatusCode::NOT_FOUND);
+        v5_json(read("info-unrelated", &path).await, StatusCode::FORBIDDEN);
+
+        // A publication on another member has a different service revision.
+        let other = ServerContextSlot::new();
+        let peer = Arc::new(AppContext::with_default_interfaces(
+            app.object_store(),
+            iam,
+            Arc::new(rustfs_kms::KmsServiceManager::new()),
+        ));
+        assert!(peer.publish_action_credentials(app.action_credentials_ref().get_shared().unwrap().as_ref().clone()));
+        assert!(other.install(peer));
+        config.admin_v5_disabled_methods.clear();
+        let other = assemble_s3_stack(&config, None, assembly(other)).unwrap();
+        let retry = |body: &Value| {
+            answer(
+                other.clone(),
+                signed_json("/rustfs/admin/v5/kms:reload", READER, &serde_json::to_vec(body).unwrap()),
+            )
+        };
+        assert_eq!(v5_json(retry(&body).await, StatusCode::OK), saved);
+        let changed = v5_json(answer(other.clone(), request(READER, "/rustfs/admin/v5/kms", "")).await, StatusCode::OK);
+        assert_ne!(observed["etag"], changed["etag"]);
+        let conflict = v5_json(retry(&json!({"requestId":id,"etag":changed["etag"]})).await, StatusCode::CONFLICT);
+        assert_eq!(conflict["error"]["details"][0]["reason"], "REQUEST_ID_REUSED");
+        v5_json(
+            retry(&json!({"requestId":uuid::Uuid::new_v4(),"etag":observed["etag"]})).await,
+            StatusCode::CONFLICT,
+        );
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn kms_signed_list_endpoints_filter_each_key_after_the_action_check() {
     use super::admin_v5_users::{policy, request};
 
@@ -311,6 +389,54 @@ fn kms_signed_list_endpoints_filter_each_key_after_the_action_check() {
                 assert!(page["next_marker"].is_null());
             }
         }
+        let create_path = "/rustfs/admin/v5/kmsKeys";
+        let detail = "/rustfs/admin/v5/kmsKeys/scope-b";
+        let get = |who: &str, path: &str, query: &str| answer(edge.clone(), request(who, path, query));
+        iam.set_policy(
+            "info-allowed",
+            policy(json!([{"Effect":"Allow","Action":"kms:DescribeKey","Resource":key_arn}])),
+        )
+        .await
+        .unwrap();
+        let key = v5_json(get("info-allowed", detail, "").await, StatusCode::OK);
+        const DELETE_REVISION: &str = "deleteRevisionFor=scope-b";
+        v5_json(get(READER, create_path, DELETE_REVISION).await, StatusCode::FORBIDDEN);
+        for (actor, statements) in [
+            (
+                "storage-allowed",
+                json!([
+                    {"Effect":"Allow","Action":"kms:ListKeys","Resource":"*"},
+                    {"Effect":"Allow","Action":"kms:DeleteKey","Resource":"arn:aws:kms:::key/scope-b"},
+                    {"Effect":"Deny","Action":"kms:DescribeKey","Resource":"*"}
+                ]),
+            ),
+            ("quota-writer", json!([{"Effect":"Allow","Action":"kms:ListKeys","Resource":"*"}])),
+            (
+                "usage-allowed",
+                json!([
+                    {"Effect":"Allow","Action":["kms:ListKeys","kms:DeleteKey"],"Resource":"*"},
+                    {"Effect":"Deny","Action":"kms:ListKeys","Resource":"arn:aws:kms:::key/scope-b"}
+                ]),
+            ),
+        ] {
+            iam.set_policy(actor, policy(statements)).await.unwrap();
+            v5_json(get(actor, detail, "").await, StatusCode::FORBIDDEN);
+        }
+        for actor in ["quota-writer", "usage-allowed"] {
+            v5_json(get(actor, create_path, DELETE_REVISION).await, StatusCode::FORBIDDEN);
+        }
+        let revision = v5_json(get("storage-allowed", create_path, DELETE_REVISION).await, StatusCode::OK);
+        assert_eq!(
+            revision,
+            json!({"kmsKeys":[{
+                "name":key["name"], "state":key["state"], "keyUsage":key["keyUsage"], "etag":key["etag"]
+            }]})
+        );
+        v5_json(
+            get("storage-allowed", create_path, "deleteRevisionFor=other").await,
+            StatusCode::FORBIDDEN,
+        );
+
         kms.stop().await.unwrap();
     });
 }
@@ -636,6 +762,43 @@ fn admin_v5_federated_service_account_uses_its_virtual_parent() {
             serde_json::json!({"enabled": false, "remainingCodes": 0, "enrollmentAvailable": false})
         );
         assert!(!account.to_string().contains(USER_SECRET));
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_streams_client_and_peer_speed_tests_above_the_control_plane_limit() {
+    use crate::server::gateway_handlers::test_support::{CountedBody, signed_body_request};
+    use std::sync::atomic::Ordering;
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-speed-tests", || async {
+        let (_env, slot, _legacy) = admin_fixture().await;
+        let config = config::Config::new("127.0.0.1:9001", Vec::new());
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).expect("build the admin listener");
+        let payload = Bytes::from(vec![b'a'; 1024 * 1024 + 1]);
+        for (path, expected) in [
+            ("/rustfs/admin/media/v5/speedTest", StatusCode::OK),
+            ("/rustfs/admin/peer/v5/siteReplication/speedTest", StatusCode::NO_CONTENT),
+        ] {
+            let post = |user, secret| signed_body_request(Method::POST, path, "", user, secret, payload.clone());
+            // The streaming window bounds each frame, not the total request length.
+            let (oversized, _, _) = answer(edge.clone(), post(ROOT, ROOT_SECRET)).await;
+            assert_eq!(oversized, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+            let (frames, read) = CountedBody::new(payload.len());
+            let (status, _, body) = answer(edge.clone(), post(ROOT, ROOT_SECRET).map(|_| frames)).await;
+            assert_eq!(status, expected, "{path}");
+            assert_eq!(read.load(Ordering::SeqCst), payload.len(), "{path}");
+            if expected == StatusCode::OK {
+                let measured: Value = serde_json::from_slice(&body).expect("speed test result");
+                assert_eq!(measured["rx_bytes"], payload.len());
+            } else {
+                assert!(body.is_empty());
+            }
+            let (frames, read) = CountedBody::new(payload.len());
+            let (refused, _, _) = answer(edge.clone(), post("info-no-policy", USER_SECRET).map(|_| frames)).await;
+            assert_eq!(refused, StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(read.load(Ordering::SeqCst), 0, "{path}");
+        }
     });
 }
 
@@ -1111,6 +1274,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetTemporaryAccount",
             "ListIdentityProviders",
             "GetIdentityProvider",
+            "GetOidcRuntime",
             "ValidateIdentityProvider",
             "ListGroups",
             "CreateGroup",
@@ -1127,6 +1291,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetModuleSwitches",
             "GetConfigSection",
             "GetConfigSchema",
+            "GetConfigurationDirectives",
             "ListConfigRevisions",
             "ListExtensions",
             "ListExtensionInstances",
@@ -1170,6 +1335,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "RecheckNodeHealResponsibility",
             "AcceptNodeHealUnverifiedRisk",
             "ListDeleteResidues",
+            "InspectDeleteResidue",
             "GetDeleteResidue",
             "DiscardDeleteResidue",
             "ListLogEntries",
@@ -1184,6 +1350,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetKmsKey",
             "CreateKmsKey",
             "GetKmsBackupStatus",
+            "GetKmsLocalBackupStatus",
             "CreatePluginDelegation",
             "GetPluginDelegation",
             "RevokePluginDelegation",
@@ -1208,10 +1375,15 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetProfilingStatus",
             "GetTlsDiagnostics",
             "GetScanner",
+            "GetScannerProgress",
+            "GetScannerConfig",
+            "UpdateScannerConfig",
             "GetExpiryStatus",
             "GetUsageRecoveryIntent",
             "GetSiteReplication",
             "GetSiteReplicationStatus",
+            "GetSiteAdminEndpoint",
+            "RegisterSiteAdminEndpoint",
             "GetSiteResync",
             "ListBucketSummaries",
             "ProvisionBucket",
@@ -1265,6 +1437,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "CheckBucketQuota",
             "MigrateQuotaProtocol",
             "CreateIntegrityJob",
+            "CreateIntegrityJobFromManifest",
             "PauseIntegrityJob",
             "ResumeIntegrityJob",
             "CancelIntegrityJob",
@@ -1339,12 +1512,15 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         }
         let settings_methods = [
             "StartKms",
+            "ConfigureKms",
+            "ReconfigureKms",
             "StopKms",
             "ReloadKms",
             "ClearKmsCache",
             "UpdateStorageUnits",
             "GetConfiguration",
             "UpdateConfiguration",
+            "UpdateConfigurationDirectives",
             "RestoreConfigRevision",
             "PurgeConfigRevisions",
             "CreateInspectionArchive",

@@ -108,7 +108,7 @@ fn check_receipt(receipt: &SiteAdditionReceipt, digest: &[u8; 32]) -> S3Result<(
 }
 
 impl Admission {
-    pub(super) async fn connection(&self, site: &PeerSite, probe_data: bool) -> S3Result<(PeerConnection, Option<Uuid>)> {
+    pub(super) async fn connection(&self, site: &PeerSite, probe_data: bool) -> S3Result<(PeerConnection, Uuid)> {
         let origin = canonical_endpoint(&site.endpoint);
         let (&id, pin) = self
             .pins
@@ -124,7 +124,7 @@ impl Admission {
         if probe_data {
             admin_endpoint::confirm_data_origin(&PeerConnection::try_from(site)?, id, &site.access_key, &site.secret_key).await?;
         }
-        Ok((binding.management_connection()?, Some(id)))
+        Ok((binding.management_connection()?, id))
     }
 
     async fn revalidate(&self, state: &SiteReplicationState) -> S3Result<(RegistrationTable, Value)> {

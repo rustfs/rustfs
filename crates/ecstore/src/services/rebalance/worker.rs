@@ -204,7 +204,7 @@ pub(super) fn resolve_rebalance_entry_cleanup_delete_result(
     }
 }
 
-fn is_source_cleanup_not_found(err: &Error) -> bool {
+pub(super) fn is_source_cleanup_not_found(err: &Error) -> bool {
     let err = rebalance_error_source(err);
     is_err_object_not_found(err) || is_err_version_not_found(err)
 }

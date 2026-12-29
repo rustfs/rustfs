@@ -36,6 +36,22 @@ impl From<(u64, Vec<String>)> for HealSummary {
 #[async_trait::async_trait]
 impl Operation for GetHealSummaryV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if super::cluster_v5::detail::requested(&req)? {
+            let app = super::cluster_v5::authorize(&req, AdminAction::HealAdminAction).await?;
+            super::cluster_v5::detail::require_enabled(&req, &["GetBackgroundHeal"])?;
+            let status =
+                super::cluster_v5::detail::running(&req, &app, super::heal::collect_background_heal_status(&app)).await?;
+            let body = super::heal::encode_background_heal_status(
+                &status.info,
+                status.state,
+                status.operations,
+                status.progress,
+                status.completed_healed_objects,
+                status.complete,
+                &status.coverage,
+            )?;
+            return Ok(super::heal::json_response(StatusCode::OK, body));
+        }
         if req.method() != Method::GET {
             return Err(s3_error!(MethodNotAllowed));
         }
