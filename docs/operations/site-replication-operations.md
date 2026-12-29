@@ -21,6 +21,20 @@ Before upgrading a replication destination, check the effective IAM policy of th
 
 A marker hides the current object while preserving earlier versions. Denying `s3:DeleteObjectVersion` still prevents permanent deletion of a specified version. To block replicated deletes altogether, deny `s3:ReplicateDelete` for that principal. During a rolling upgrade, older destinations can still require `s3:DeleteObjectVersion` for marker delivery. Check failed replication after the upgrade and resync affected versions. Downgrading restores the older permission check and keeps markers already written.
 
+## Register separate management listeners
+
+Keep a separate S3 origin and management origin for every site. In the V5 CLI, set the management origin with `rc alias migrate site-a --admin-endpoint https://admin-a.example.com` for each stored alias. With separate origins, `rc admin replicate add` registers the sites before joining them. For an existing topology, keep aliases for all participating sites and run `rc admin replicate edit site-a --site <deployment-id> --peer-alias site-b --yes` for each selected site, including the local one. The peer alias must match the selected site's S3 origin. Without a topology change this updates only the management registration.
+
+For direct API access, send a SigV4-signed `PUT /rustfs/admin/v5/siteReplication/adminEndpoint` to each site's management listener with `admin:SiteReplicationAdd`. Register every participant on every site, including each receiving site itself.
+
+The JSON request takes `dataEndpoint`, `adminEndpoint`, `accessKey`, `secretKey`, `expectedDeploymentId`, and `expectedRevision`. Both endpoints are HTTP(S) origins. Optional `dataCaCertPem` and `adminCaCertPem` supply independent trust bundles for the two probes. The peer credentials must be able to read site metainfo and list buckets. Use a trusted management connection to transmit the request. RustFS uses the peer credentials for verification and does not persist them in the registry.
+
+Registration succeeds when signed requests to both origins confirm the same deployment UUID. Use revision `0` for the first registration and the last returned revision for replacement. The response returns `deploymentId` and `revision`. Confirm the ID against your deployment inventory before moving on to the next site.
+
+To read the current revision, send a signed `GET /rustfs/admin/v5/siteReplication/adminEndpoint?deploymentId=<uuid>` with the same permission. The response includes `deploymentId`, `dataEndpoint`, `adminEndpoint`, and `revision`. A missing registration returns HTTP 404. If a write loses its response, read back the deployment, both origins and revision before deciding whether to send another request.
+
+For a management address change, register the replacement on each participating site with the same data origin and current revision. Verify both directions and confirm the original S3 origins in the topology. Only administration and guarded replica repair use the registered management transport.
+
 ## Routine checks
 
 Initial site-replication peer joins require the owner/root identity on each target site. After a site is joined, steady-state peer joins (such as service-account rotation) accept only the configured `site-replicator-0` service account; delegated accounts holding only `admin:SiteReplicationAdd` cannot provision or reset site-replicator credentials.
@@ -204,12 +218,7 @@ state unchanged.
 
 ### Planned change: one site at a time
 
-The commands below use the RustFS CLI `rc` (`admin replicate edit` and
-`admin replicate resync` exist since rc 0.1.30). `site-a` is the moved site and
-`site-b` stands for each other site. An alias for the moved site must use its
-new address: `rc alias set` connects to the server before saving the alias.
-`--site` takes the exact deployment ID or a site name that is unique in
-`rc admin replicate info`, and every change runs only with `--yes`.
+Use the V5 RustFS CLI with an alias per site. Here `site-a` is the moved site and `site-b` stands for each other site. An alias for the moved site must use its new address. The `rc alias set` command connects to the server before saving the alias. Use the exact deployment ID or a unique site name from `rc admin replicate info` for `--site` and confirm changes with `--yes`.
 
 Repeat for each site:
 
@@ -217,9 +226,9 @@ Repeat for each site:
 2. Update its endpoint from any site, including the moved site itself:
 
    ```console
-   rc alias set site-a https://<new-address>:9000 <ACCESS_KEY> <SECRET_KEY>
+   rc alias set site-a https://<new-address>:9000 <ACCESS_KEY> <SECRET_KEY> --admin-endpoint https://<new-management-address>:9001
    rc admin replicate info site-a
-   rc admin replicate edit site-a --site <ID-or-name> --endpoint https://<new-address>:9000 --yes
+   rc admin replicate edit site-a --site <ID-or-name> --endpoint https://<new-address>:9000 --peer-alias site-a --yes
    ```
 
    In the Console, use **Edit Site** on that site's row in **Site Replication**.
@@ -368,13 +377,13 @@ The object-level failure is silent to the writer, so verify key names before ena
 
 Replicas written before a site sent key names stay sealed under the key the peer selected at the time. They remain readable and are not rewritten.
 
-## Rolling upgrades and rollback
+## Coordinated V5 upgrade and rollback
 
-Keep every node in one site on the same version whenever possible. Upgrade all
-nodes of one site consecutively, verify its startup reconciliation and status,
-then move to the next site. Do not intentionally leave a site mixed-version:
-admin requests can land on different nodes, and an older node may not resume a
-new pending-operation shape or expose its health fields.
+For the switch to Admin V5, schedule one outage across all participating sites. Pause reconcilers and scheduled jobs, drain or record pending operations and replication retries, and save the current configuration, aliases, certificates and deployment IDs. Resolve unfinished work that cannot resume on the new version before stopping the old processes.
+
+Start every site with the matching server and Console builds. Use the V5 CLI, Operator and MCP server together with those builds. Verify the [management registrations](#register-separate-management-listeners) before resuming writes. Check a newly replicated object in each direction on the destination itself, including its metadata, and confirm that queued retries converge. An unavailable management endpoint must be repaired before retrying a write. Do not redirect it to the S3 listener.
+
+If rollback is necessary, stop the new services together and restore the matching application versions, endpoint configuration and client aliases. Reconcile the status of submitted operations before resuming automation. Restoring binaries does not undo committed mutations.
 
 Current state additions are optional and defaulted, so older readers ignore
 them. The target-version ledger is stored as dual-prefixed internal object

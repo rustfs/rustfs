@@ -33,6 +33,7 @@ pub(crate) struct VerifiedFederatedCodeExchange {
     identity: VerifiedFederatedIdentity,
     redirect_after: Option<String>,
     logout_continuation: OpaqueLogoutContinuation,
+    console: super::ConsoleSession,
 }
 
 impl VerifiedFederatedCodeExchange {
@@ -40,16 +41,20 @@ impl VerifiedFederatedCodeExchange {
         identity: VerifiedFederatedIdentity,
         redirect_after: Option<String>,
         logout_continuation: OpaqueLogoutContinuation,
+        console: super::ConsoleSession,
     ) -> Self {
         Self {
             identity,
             redirect_after,
             logout_continuation,
+            console,
         }
     }
 
-    pub(crate) fn into_parts(self) -> (VerifiedFederatedIdentity, Option<String>, OpaqueLogoutContinuation) {
-        (self.identity, self.redirect_after, self.logout_continuation)
+    pub(crate) fn into_parts(
+        self,
+    ) -> (VerifiedFederatedIdentity, Option<String>, OpaqueLogoutContinuation, super::ConsoleSession) {
+        (self.identity, self.redirect_after, self.logout_continuation, self.console)
     }
 }
 
@@ -63,6 +68,7 @@ pub(crate) trait StandardOidcAuthentication: Send + Sync {
         code: &str,
         redirect_uri: &str,
     ) -> Result<VerifiedFederatedCodeExchange>;
+    async fn verify_logout_token(&self, provider_id: &str, token: &str) -> Result<super::VerifiedLogout>;
     async fn verify_identity(&self, jwt: &str) -> Result<VerifiedFederatedIdentity>;
     async fn create_logout_token(&self, continuation: OpaqueLogoutContinuation) -> Result<String>;
     async fn build_logout_url(&self, logout_token: &str, post_logout_redirect_uri: &str) -> Result<Option<String>>;

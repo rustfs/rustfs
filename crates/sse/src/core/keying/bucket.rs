@@ -274,25 +274,31 @@ mod tests {
         let mut transit = fixture_host(KmsBackend::VaultTransit, false).await;
         let static_host = fixture_host(KmsBackend::Static, true).await;
         for host in [&transit, &static_host] {
-            for requested in [None, Some(true)] {
-                let mut request = write("legacy-format", &alice);
-                if requested.is_some() {
-                    request.server_side_encryption = Some("aws:kms".into());
-                    request.ssekms_key_id = Some("fixture-key".into());
-                }
-                let material = crate::sse_encryption_with_bucket_key(host, request, requested)
-                    .await
-                    .expect("bucket setting or override cannot force new-format writes")
-                    .expect("ordinary SSE-KMS");
-                assert_eq!(material.kms_key_id.as_deref(), Some("fixture-key"));
-                let metadata = crate::encryption_material_to_metadata(&material).expect("ordinary metadata");
-                assert_eq!(crate::stored_bucket_key_enabled(&metadata), None);
-                let opened = crate::sse_decryption(host, read("fixture-bucket", "legacy-format", &metadata, &alice))
-                    .await
-                    .expect("ordinary SSE-KMS stays readable")
-                    .expect("encrypted object");
-                assert_eq!(opened.key_bytes, material.key_bytes);
-            }
+            let material = crate::sse_encryption_with_bucket_key(host, write("legacy-format", &alice), None)
+                .await
+                .expect("bucket setting cannot force new-format writes")
+                .expect("ordinary SSE-KMS");
+            assert_eq!(material.kms_key_id.as_deref(), Some("fixture-key"));
+            let metadata = crate::encryption_material_to_metadata(&material).expect("ordinary metadata");
+            assert_eq!(crate::stored_bucket_key_enabled(&metadata), None);
+            let opened = crate::sse_decryption(host, read("fixture-bucket", "legacy-format", &metadata, &alice))
+                .await
+                .expect("ordinary SSE-KMS stays readable")
+                .expect("encrypted object");
+            assert_eq!(opened.key_bytes, material.key_bytes);
+
+            let mut explicit = write("explicit-bucket-key", &alice);
+            explicit.server_side_encryption = Some("aws:kms".into());
+            explicit.ssekms_key_id = Some("fixture-key".into());
+            let error = crate::sse_encryption_with_bucket_key(host, explicit, Some(true))
+                .await
+                .expect_err("an explicit Bucket Key request must fail closed when writes are unavailable");
+            assert_eq!(error.code, S3ErrorCode::InvalidRequest);
+
+            let error = crate::sse_encryption_with_bucket_key(host, write("missing-algorithm", &alice), Some(true))
+                .await
+                .expect_err("bucket-key override requires an explicit aws:kms request");
+            assert_eq!(error.code, S3ErrorCode::InvalidArgument);
         }
 
         transit.writes_enabled = true;
@@ -302,6 +308,16 @@ mod tests {
             .expect("encrypted object");
         let metadata = crate::encryption_material_to_metadata(&written).expect("Bucket Key metadata");
         assert_eq!(crate::stored_bucket_key_enabled(&metadata), Some(true));
+
+        let mut explicit = write("explicit-supported-bucket-key", &alice);
+        explicit.server_side_encryption = Some("aws:kms".into());
+        explicit.ssekms_key_id = Some("fixture-key".into());
+        let explicit_material = crate::sse_encryption_with_bucket_key(&transit, explicit, Some(true))
+            .await
+            .expect("opt-in and supported backend honor an explicit Bucket Key request")
+            .expect("encrypted object");
+        let explicit_metadata = crate::encryption_material_to_metadata(&explicit_material).expect("Bucket Key metadata");
+        assert_eq!(crate::stored_bucket_key_enabled(&explicit_metadata), Some(true));
         transit.writes_enabled = false;
         let opened = crate::sse_decryption(&transit, read("fixture-bucket", "new-format", &metadata, &alice))
             .await
@@ -370,7 +386,9 @@ mod tests {
         assert_ne!(first.key_bytes, second.key_bytes);
         assert_ne!(wrapped_root(&first), wrapped_root(&third));
 
-        let ordinary = crate::sse_encryption_with_bucket_key(&host, write("old", &alice), Some(false))
+        let mut opt_out_request = write("old", &alice);
+        opt_out_request.server_side_encryption = Some("aws:kms".to_owned());
+        let ordinary = crate::sse_encryption_with_bucket_key(&host, opt_out_request, Some(false))
             .await
             .expect("per-object opt out")
             .expect("ordinary SSE-KMS");
@@ -380,17 +398,14 @@ mod tests {
                 .is_none()
         );
 
-        let mut sse_s3_request = write("aes", &alice);
-        sse_s3_request.server_side_encryption = Some("AES256".to_owned());
-        let aes = crate::sse_encryption_with_bucket_key(&host, sse_s3_request, Some(true))
-            .await
-            .expect("SSE-S3 is unchanged")
-            .expect("SSE-S3");
-        assert!(
-            BucketEnvelope::parse(aes.encrypted_data_key.as_deref().expect("SSE-S3 envelope"))
-                .expect("valid envelope")
-                .is_none()
-        );
+        for bucket_key in [true, false] {
+            let mut sse_s3_request = write("aes", &alice);
+            sse_s3_request.server_side_encryption = Some("AES256".to_owned());
+            let error = crate::sse_encryption_with_bucket_key(&host, sse_s3_request, Some(bucket_key))
+                .await
+                .expect_err("bucket-key header requires aws:kms");
+            assert_eq!(error.code, S3ErrorCode::InvalidArgument, "bucket_key={bucket_key}");
+        }
 
         for (object, material) in [("first", &first), ("second", &second), ("old", &ordinary)] {
             let metadata = crate::encryption_material_to_metadata(material).expect("write metadata");

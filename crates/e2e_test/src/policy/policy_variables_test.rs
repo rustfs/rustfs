@@ -32,7 +32,8 @@ async fn create_user(
     username: &str,
     password: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    admin_create_user_via(AdminTransport::Awscurl, &env.url, &env.access_key, &env.secret_key, username, password).await
+    let admin = env.management_url()?;
+    admin_create_user_via(AdminTransport::Awscurl, &admin, &env.access_key, &env.secret_key, username, password).await
 }
 
 /// Helper function to create and attach a policy
@@ -42,16 +43,17 @@ async fn create_and_attach_policy(
     username: &str,
     policy_document: serde_json::Value,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let admin = env.management_url()?;
     admin_add_canned_policy_via(
         AdminTransport::Awscurl,
-        &env.url,
+        &admin,
         &env.access_key,
         &env.secret_key,
         policy_name,
         &policy_document.to_string(),
     )
     .await?;
-    admin_attach_user_policy_via(AdminTransport::Awscurl, &env.url, &env.access_key, &env.secret_key, policy_name, username)
+    admin_attach_user_policy_via(AdminTransport::Awscurl, &admin, &env.access_key, &env.secret_key, policy_name, username)
         .await?;
     Ok(())
 }
@@ -98,11 +100,12 @@ async fn cleanup_user_and_policy(env: &RustFSTestEnvironment, username: &str, po
     }
 
     // Remove user
-    let remove_user_url = format!("{}/rustfs/admin/v3/remove-user?accessKey={}", env.url, username);
+    let admin_url = env.management_url().expect("missing management listener");
+    let remove_user_url = format!("{admin_url}/rustfs/admin/v3/remove-user?accessKey={username}");
     let _ = awscurl_delete(&remove_user_url, &env.access_key, &env.secret_key).await;
 
     // Remove policy
-    let remove_policy_url = format!("{}/rustfs/admin/v3/remove-canned-policy?name={}", env.url, policy_name);
+    let remove_policy_url = format!("{admin_url}/rustfs/admin/v3/remove-canned-policy?name={policy_name}");
     let _ = awscurl_delete(&remove_policy_url, &env.access_key, &env.secret_key).await;
 }
 
@@ -112,7 +115,7 @@ pub async fn test_aws_policy_variables_single_value() -> Result<(), Box<dyn std:
     init_logging();
     info!("Starting AWS policy variables single-value test");
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     test_aws_policy_variables_single_value_impl_with_env(&env).await
@@ -137,7 +140,8 @@ async fn test_aws_policy_variables_single_value_impl_with_env(
     })
     .to_string();
 
-    let create_user_url = format!("{}/rustfs/admin/v3/add-user?accessKey={}", env.url, test_user);
+    let admin_url = env.management_url()?;
+    let create_user_url = format!("{admin_url}/rustfs/admin/v3/add-user?accessKey={test_user}");
     awscurl_put(&create_user_url, &create_user_body, &env.access_key, &env.secret_key).await?;
 
     // Create policy with single-value AWS variables
@@ -168,13 +172,13 @@ async fn test_aws_policy_variables_single_value_impl_with_env(
     })
     .to_string();
 
-    let add_policy_url = format!("{}/rustfs/admin/v3/add-canned-policy?name={}", env.url, policy_name);
+    let add_policy_url = format!("{admin_url}/rustfs/admin/v3/add-canned-policy?name={policy_name}");
     awscurl_put(&add_policy_url, &policy_document, &env.access_key, &env.secret_key).await?;
 
     // Attach policy to user
     let attach_policy_url = format!(
         "{}/rustfs/admin/v3/set-user-or-group-policy?policyName={}&userOrGroup={}&isGroup=false",
-        env.url, policy_name, test_user
+        admin_url, policy_name, test_user
     );
     awscurl_put(&attach_policy_url, "", &env.access_key, &env.secret_key).await?;
 
@@ -258,7 +262,7 @@ pub async fn test_aws_policy_variables_multi_value() -> Result<(), Box<dyn std::
     init_logging();
     info!("Starting AWS policy variables multi-value test");
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     test_aws_policy_variables_multi_value_impl_with_env(&env).await
@@ -379,7 +383,7 @@ pub async fn test_aws_policy_variables_concatenation() -> Result<(), Box<dyn std
     init_logging();
     info!("Starting AWS policy variables concatenation test");
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     test_aws_policy_variables_concatenation_impl_with_env(&env).await
@@ -459,7 +463,7 @@ pub async fn test_aws_policy_variables_nested() -> Result<(), Box<dyn std::error
     init_logging();
     info!("Starting AWS policy variables nested test");
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     test_aws_policy_variables_nested_impl_with_env(&env).await
@@ -471,7 +475,7 @@ pub async fn test_aws_policy_variables_sts() -> Result<(), Box<dyn std::error::E
     init_logging();
     info!("Starting AWS policy variables STS test");
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     test_aws_policy_variables_sts_impl_with_env(&env).await
@@ -676,7 +680,7 @@ pub async fn test_aws_policy_variables_deny() -> Result<(), Box<dyn std::error::
     init_logging();
     info!("Starting AWS policy variables deny test");
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     test_aws_policy_variables_deny_impl_with_env(&env).await

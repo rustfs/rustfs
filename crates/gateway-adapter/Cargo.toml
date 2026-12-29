@@ -43,6 +43,7 @@ rustfs-gateway = { workspace = true }
 rustfs-credentials = { workspace = true }
 rustfs-iam = { workspace = true }
 rustfs-keystone = { workspace = true }
+rustfs-s3express = { workspace = true }
 rustfs-policy = { workspace = true }
 serde_json = { workspace = true }
 

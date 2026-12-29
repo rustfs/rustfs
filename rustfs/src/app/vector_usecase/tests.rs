@@ -8,6 +8,7 @@ mod delete_bucket;
 mod http_socket;
 mod index_metadata;
 mod inverted_index_acceptance;
+mod key_check;
 mod list_indexes_prefix;
 mod observability_acceptance;
 mod request_context;

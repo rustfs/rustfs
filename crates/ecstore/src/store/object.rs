@@ -1048,6 +1048,16 @@ pub struct PreparedGetObjectReader {
 }
 
 impl PreparedGetObjectReader {
+    /// True only while this prepared snapshot still holds a live namespace
+    /// read lock. A caller coordinating two objects must check at the join
+    /// point, before relying on a lookup that completed earlier.
+    #[must_use]
+    pub fn has_live_read_lock(&self) -> bool {
+        self.read_lock_guard
+            .as_ref()
+            .is_some_and(|guard| !guard.is_lock_lost() && !guard.guard.as_ref().is_released())
+    }
+
     /// Returns the fresh metadata snapshot protected by this prepared read.
     pub fn object_info(&self) -> &ObjectInfo {
         self.metadata.object_info()
@@ -1459,6 +1469,21 @@ impl SourceCleanupMutationFence {
 
     pub(crate) fn add_namespace_lock_fence(&self, opts: &mut ObjectOptions) {
         self.guard.add_namespace_lock_fence(opts);
+    }
+}
+
+/// A fresh directory revocation lookup. Even a missing watermark keeps
+/// the same namespace read lock that excludes its first publication.
+pub struct ExpressRevocationRead {
+    lock: ObjectLockDiagGuard,
+    pub reader: Option<GetObjectReader>,
+}
+
+impl ExpressRevocationRead {
+    /// Check after joining with the checkpoint read, before confirming a lease.
+    #[must_use]
+    pub fn has_live_read_lock(&self) -> bool {
+        !self.lock.is_lock_lost() && !self.lock.guard.as_ref().is_released()
     }
 }
 
@@ -3765,6 +3790,33 @@ impl ECStore {
         })
     }
 
+    pub const EXPRESS_REVOCATION_META_KEY: &str = "s3express/revocation.json";
+
+    /// Keep the fixed-domain GET lock even on NotFound. The first conditional
+    /// PUT must acquire the corresponding write lock before publication.
+    /// A disabled lock manager requires the caller's serial lookup instead.
+    pub async fn read_express_revocation_locked(&self) -> Result<Option<ExpressRevocationRead>> {
+        if self.ctx.lock_manager().is_disabled() {
+            return Ok(None);
+        }
+        let mut opts = ObjectOptions::default();
+        let key = Self::EXPRESS_REVOCATION_META_KEY;
+        let guard = self
+            .acquire_object_read_lock_if_needed("get_object", RUSTFS_META_BUCKET, key, &mut opts)
+            .await?
+            .ok_or(StorageError::SlowDown)?;
+        // The lock helper sets no_lock for this same key. Use the regular
+        // quorum GET without attempting a recursive read behind a queued PUT.
+        // An authoritative watermark must never use a caller's body cache.
+        let lookup = self.get_object_reader(RUSTFS_META_BUCKET, key, None, HeaderMap::new(), &opts);
+        let reader = match crate::object_api::without_get_object_body_cache_hook(lookup).await {
+            Ok(reader) => Some(reader),
+            Err(err) if is_err_object_not_found(&err) => None,
+            Err(err) => return Err(err),
+        };
+        Ok(Some(ExpressRevocationRead { lock: guard, reader }))
+    }
+
     pub async fn prepare_get_object_reader(
         &self,
         bucket: &str,
@@ -5628,8 +5680,13 @@ impl ECStore {
         opts: &ObjectOptions,
     ) -> Result<(ObjectInfo, Option<OldCurrentSize>)> {
         let multipool_commit = self.uses_multipool_put_commit(bucket, object, opts).await?;
-        if multipool_commit && opts.http_preconditions.is_some() {
-            self.read_current_for_put(bucket, object, opts).boxed().await?;
+        let mut selected_pool = selected_pool;
+        if multipool_commit && opts.should_preflight_put() {
+            if selected_pool.is_none() && SetDisks::is_directory_checkpoint_match(bucket, object, opts) {
+                selected_pool = self.directory_checkpoint_preflight(bucket, object, opts).await?;
+            } else {
+                self.read_current_for_put(bucket, object, opts).boxed().await?;
+            }
         }
         let idx = match selected_pool {
             Some(idx) => idx,
@@ -5683,6 +5740,15 @@ impl ECStore {
     /// Lock enforcement still belong to the caller and locked delete.
     #[instrument(level = "trace", skip_all)]
     pub async fn get_object_info_for_delete(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
+        crate::set_disk::DELETE_INFO_LOOKUP
+            .scope((), self.get_object_info_snapshot(bucket, object, opts, true))
+            .await
+    }
+
+    /// Preserve marker visibility for HTTP HEAD while retaining the foreground
+    /// read contract for ambiguous unversioned deletes.
+    #[instrument(level = "trace", skip_all)]
+    pub async fn get_object_info_for_head(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
         self.get_object_info_snapshot(bucket, object, opts, true).await
     }
 
@@ -6439,6 +6505,17 @@ impl ECStore {
     ) -> Result<ObjectInfo> {
         check_del_obj_args(bucket, object)?;
 
+        if opts.expected_delete_revision.is_some()
+            && (opts.delete_prefix
+                || opts.no_lock
+                || opts.expected_current_version_id.is_some()
+                || opts.expected_bucket_incarnation_id.is_none()
+                || is_meta_bucketname(bucket)
+                || self.ctx.lock_manager().is_disabled())
+        {
+            return Err(StorageError::PreconditionFailed);
+        }
+
         if opts.rename_source.is_some()
             && (self.ctx.lock_manager().is_disabled()
                 || opts.no_lock
@@ -6553,6 +6630,32 @@ impl ECStore {
         #[cfg(any(test, feature = "test-util"))]
         if _object_lock_guard.is_some() {
             notify_delete_namespace_acquired(bucket);
+        }
+        if let Some(expected) = opts.expected_delete_revision {
+            // The bucket and object locks cover both this observation across all
+            // pools and the original S3 delete, including creation of a marker.
+            let incarnation = current_bucket_incarnation_id.ok_or(StorageError::PreconditionFailed)?;
+            let selected = ObjectOptions {
+                version_id: opts.version_id.clone(),
+                versioned: opts.versioned,
+                version_suspended: opts.version_suspended,
+                no_lock: true,
+                metadata_cache_safe: false,
+                ..Default::default()
+            };
+            let (current, _) = self
+                .get_latest_object_info_for_conditional_write(bucket, object, &selected)
+                .await
+                .map_err(|err| {
+                    if is_err_object_not_found(&err) || is_err_version_not_found(&err) {
+                        StorageError::PreconditionFailed
+                    } else {
+                        err
+                    }
+                })?;
+            if current.deletion_revision(incarnation) != Some(expected) {
+                return Err(StorageError::PreconditionFailed);
+            }
         }
         if let Some(expected) = opts.hourly_expiry_target.as_ref().or(opts.rename_source.as_ref()) {
             // Recheck under the object write lock. An overwrite, a same-key
@@ -8259,7 +8362,9 @@ impl ECStore {
         tags: &str,
         opts: &ObjectOptions,
     ) -> Result<ObjectInfo> {
-        if opts.replica_tag_repair.is_some() && (opts.no_lock || self.ctx.lock_manager().is_disabled()) {
+        if (opts.replica_tag_repair.is_some() || opts.expected_tag_revision.is_some())
+            && (opts.no_lock || self.ctx.lock_manager().is_disabled())
+        {
             return Err(Error::PreconditionFailed);
         }
         let object = encode_dir_object(object);
@@ -8315,6 +8420,9 @@ impl ECStore {
 
     #[instrument(level = "trace", skip(self))]
     pub(super) async fn handle_delete_object_tags(&self, bucket: &str, object: &str, opts: &ObjectOptions) -> Result<ObjectInfo> {
+        if opts.expected_tag_revision.is_some() && (opts.no_lock || self.ctx.lock_manager().is_disabled()) {
+            return Err(Error::PreconditionFailed);
+        }
         let object = encode_dir_object(object);
         let object_name = object.as_str();
 
@@ -12392,6 +12500,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guarded_single_delete_rechecks_the_selected_generation_and_preserves_marker_semantics() {
+        let bucket = "guarded-single-delete";
+        let key = "stable";
+        let (_dirs, store, versioned) = single_pool_version_test_store(bucket).await;
+        let incarnation = get_cached_bucket_incarnation_id_in(&store.ctx, bucket).await.unwrap();
+        let put = || PutObjReader::from_vec(b"identical".to_vec());
+        store.put_object(bucket, key, &mut put(), &versioned).await.unwrap();
+        let first = store.get_object_info_for_delete(bucket, key, &versioned).await.unwrap();
+        let first_id = first.version_id.unwrap();
+        let mut guarded = ObjectOptions {
+            expected_bucket_incarnation_id: Some(incarnation),
+            expected_delete_revision: Some(first.deletion_revision(incarnation).unwrap()),
+            ..versioned.clone()
+        };
+        store.put_object(bucket, key, &mut put(), &versioned).await.unwrap();
+        let second = store.get_object_info_for_delete(bucket, key, &versioned).await.unwrap();
+        assert_eq!(first.etag, second.etag);
+        assert_ne!(first.version_id, second.version_id);
+        assert!(matches!(
+            store.delete_object(bucket, key, guarded.clone()).await,
+            Err(StorageError::PreconditionFailed)
+        ));
+        assert_eq!(
+            store.get_object_info(bucket, key, &versioned).await.unwrap().version_id,
+            second.version_id
+        );
+        // A caller selecting the old version explicitly may still remove it.
+        guarded.version_id = Some(first_id.to_string());
+        store.delete_object(bucket, key, guarded.clone()).await.unwrap();
+        let historical = ObjectOptions {
+            version_id: guarded.version_id.clone(),
+            ..versioned.clone()
+        };
+        assert!(store.get_object_info(bucket, key, &historical).await.is_err());
+        guarded.expected_delete_revision = Some(second.deletion_revision(incarnation).unwrap());
+        guarded.version_id = None;
+        let marker = store.delete_object(bucket, key, guarded.clone()).await.unwrap();
+        assert!(marker.delete_marker);
+        let observed = store.get_object_info_for_delete(bucket, key, &versioned).await.unwrap();
+        assert!(observed.delete_marker);
+        guarded.version_id = Some(observed.version_id.unwrap().to_string());
+        guarded.expected_delete_revision = Some(observed.deletion_revision(incarnation).unwrap());
+        store.delete_object(bucket, key, guarded).await.unwrap();
+        assert_eq!(
+            store.get_object_info(bucket, key, &versioned).await.unwrap().version_id,
+            second.version_id
+        );
+    }
+
+    #[tokio::test]
     async fn single_pool_put_after_a_future_delete_marker_is_the_current_version() {
         use crate::storage_api_contracts::object::HTTPPreconditions;
 
@@ -16100,7 +16258,14 @@ mod tests {
             .await
             .expect("prepared reader metadata should resolve");
         assert_prepared_reader_blocks_writer(&store, bucket, object).await;
+        assert!(prepared.has_live_read_lock());
         assert_eq!(prepared.into_object_info().size, payload.len() as i64);
+
+        let unlocked = store
+            .prepare_get_object_reader(bucket, object, None, HeaderMap::new(), &put_opts)
+            .await
+            .expect("a caller-managed snapshot has no read guard");
+        assert!(!unlocked.has_live_read_lock());
 
         drop(acquire_prepared_reader_writer(&store, bucket, object).await);
     }

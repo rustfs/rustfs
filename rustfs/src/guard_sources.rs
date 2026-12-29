@@ -172,29 +172,53 @@ impl SourceSet {
     /// Panics unless exactly one such definition exists across the set and it has that closing
     /// line.
     pub(crate) fn method_body(&self, name: &str) -> &str {
+        self.function_at(name, "    ")
+    }
+
+    /// The one module-level function of this name, including its own closing line.
+    /// Both synchronous and asynchronous helpers can publish a mutation.
+    ///
+    /// # Panics
+    ///
+    /// Panics on missing, duplicate or unterminated definitions.
+    pub(crate) fn function_body(&self, name: &str) -> &str {
+        self.function_at(name, "")
+    }
+
+    fn function_at(&self, name: &str, indent: &str) -> &str {
         let definitions: Vec<(&SourceFile, usize)> = self
             .files
             .iter()
             .flat_map(|file| {
                 line_starts(&file.text)
                     .into_iter()
-                    .filter(move |&start| is_method_definition(line_at(&file.text, start), name))
+                    .filter(move |&start| is_function_definition(line_at(&file.text, start), name, indent))
                     .map(move |start| (file, start))
             })
             .collect();
+        let kind = if indent.is_empty() {
+            "module-level function"
+        } else {
+            "four-space-indented async method"
+        };
         assert_eq!(
             definitions.len(),
             1,
-            "method {name} must be defined exactly once, as a four-space-indented `async fn`, across {}",
+            "{kind} {name} must be defined exactly once across {}",
             self.describe()
         );
         let (file, start) = definitions[0];
+        let first = line_at(&file.text, start);
+        if indent.is_empty() && first.ends_with('}') {
+            return first;
+        }
+        let closing = format!("{indent}}}");
         let end = line_starts(&file.text)
             .into_iter()
             .filter(|&line| line > start)
-            .find(|&line| line_at(&file.text, line) == "    }")
-            .unwrap_or_else(|| panic!("method {name} in {} has no closing `    }}` line", file.path));
-        let close = end + "    }".len();
+            .find(|&line| line_at(&file.text, line) == closing)
+            .unwrap_or_else(|| panic!("{kind} {name} in {} has no closing `{closing}` line", file.path));
+        let close = end + closing.len();
         &file.text[start..close]
     }
 
@@ -223,8 +247,8 @@ fn line_at(text: &str, start: usize) -> &str {
     line.strip_suffix('\r').unwrap_or(line)
 }
 
-fn is_method_definition(line: &str, name: &str) -> bool {
-    let Some(item) = line.strip_prefix("    ") else {
+fn is_function_definition(line: &str, name: &str, indent: &str) -> bool {
+    let Some(item) = line.strip_prefix(indent) else {
         return false;
     };
     if item.starts_with(' ') {
@@ -234,8 +258,13 @@ fn is_method_definition(line: &str, name: &str) -> bool {
         .iter()
         .find_map(|visibility| item.strip_prefix(visibility))
         .unwrap_or(item);
-    item.strip_prefix("async fn ")
-        .and_then(|rest| rest.strip_prefix(name))
+    let signature = match item.strip_prefix("async fn ") {
+        Some(signature) => Some(signature),
+        None if indent.is_empty() => item.strip_prefix("fn "),
+        None => None,
+    };
+    signature
+        .and_then(|signature| signature.strip_prefix(name))
         .is_some_and(|rest| rest.starts_with(['(', '<']))
 }
 
@@ -714,6 +743,35 @@ impl Usecase {
     }
 }
 ";
+
+    #[test]
+    fn function_body_follows_a_split_without_matching_methods_or_neighbours() {
+        let text = "pub(crate) async fn guarded(\n    value: bool,\n) {\n    if value {\n        publish();\n    }\n}\n";
+        let root = fixture_root(&[
+            (MAIN, METHODS),
+            ("src/app/usecase/later.rs", &format!("{text}fn next() {{ needle(); }}\n")),
+        ]);
+        let set = SourceSet::production_under(root.path(), MAIN, SPLIT);
+        assert_eq!(set.function_body("guarded"), text.trim_end());
+        assert_eq!(set.function_body("next"), "fn next() { needle(); }");
+        assert!(set.method_body("guarded").contains("first();"));
+    }
+
+    #[test]
+    fn function_body_rejects_missing_duplicate_and_unterminated_helpers() {
+        for (text, reason) in [
+            ("fn guarded_more() {}\n#[cfg(test)]\nfn guarded() {}\n", "exactly once"),
+            ("async fn guarded() {}\nfn guarded() {}\n", "exactly once"),
+            ("async fn guarded() {\n    first();\n    }\n", "no closing"),
+        ] {
+            let root = fixture_root(&[(MAIN, METHODS), ("src/app/usecase/later.rs", text)]);
+            let set = SourceSet::production_under(root.path(), MAIN, SPLIT);
+            let message = panic_message(|| {
+                set.function_body("guarded");
+            });
+            assert!(message.contains(reason), "{message}");
+        }
+    }
 
     #[test]
     fn method_body_stops_at_its_own_closing_line_before_any_neighbour() {

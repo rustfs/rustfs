@@ -406,6 +406,7 @@ async fn gateway_post_policy_projects_effective_write_conditions() {
     let mut wire_only_sse = request(Method::POST)
         .header("x-amz-server-side-encryption", "AES256")
         .header("x-amz-server-side-encryption-customer-algorithm", "AES256")
+        .header("x-amz-server-side-encryption-bucket-key-enabled", "true")
         .build();
     PostObjectFormPolicy::new(PostObjectPolicyFields::default())
         .expect("empty form policy")
@@ -413,10 +414,12 @@ async fn gateway_post_policy_projects_effective_write_conditions() {
     let projected = &wire_only_sse.post_object_policy_headers().expect("projected headers").0;
     assert!(!projected.contains_key("x-amz-server-side-encryption"));
     assert!(!projected.contains_key("x-amz-server-side-encryption-customer-algorithm"));
+    assert!(!projected.contains_key("x-amz-server-side-encryption-bucket-key-enabled"));
 
     let action = Action::S3Action(S3Action::PutObjectAction);
     let conditions = remaining_retention_days_conditions(&wire_only_sse, action);
     assert!(!conditions.contains_key("x-amz-server-side-encryption"));
+    assert!(!conditions.contains_key("x-amz-server-side-encryption-bucket-key-enabled"));
     let require_sse_policy = Policy::parse_config(
         br#"{
         "Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket/*",
@@ -438,6 +441,47 @@ async fn gateway_post_policy_projects_effective_write_conditions() {
     assert!(
         !require_sse_policy.is_allowed(&args).await,
         "unsigned wire SSE headers must not satisfy a PostObject preflight encryption policy"
+    );
+}
+
+#[tokio::test]
+async fn post_object_policy_projects_bucket_key_condition_from_form_only() {
+    let action = Action::S3Action(S3Action::PutObjectAction);
+    for value in ["true", "false"] {
+        let mut req = request(Method::POST)
+            .header("x-amz-server-side-encryption-bucket-key-enabled", "opposite-wire")
+            .build();
+        PostObjectFormPolicy::new(PostObjectPolicyFields {
+            bucket_key_enabled: Some(value),
+            ..Default::default()
+        })
+        .expect("bucket-key form policy")
+        .install_gateway(&mut req);
+        let projected = &req.post_object_policy_headers().expect("projected headers").0;
+        assert_eq!(
+            projected
+                .get("x-amz-server-side-encryption-bucket-key-enabled")
+                .and_then(|v| v.to_str().ok()),
+            Some(value)
+        );
+        let conditions = remaining_retention_days_conditions(&req, action);
+        assert_eq!(
+            conditions.get("x-amz-server-side-encryption-bucket-key-enabled"),
+            Some(&vec![value.to_owned()])
+        );
+        assert_requested_value_denied(action, "s3:x-amz-server-side-encryption-bucket-key-enabled", value, &conditions).await;
+    }
+
+    let mut wire_only = request(Method::POST)
+        .header("x-amz-server-side-encryption-bucket-key-enabled", "true")
+        .build();
+    PostObjectFormPolicy::new(PostObjectPolicyFields::default())
+        .expect("empty form policy")
+        .install_gateway(&mut wire_only);
+    let projected = &wire_only.post_object_policy_headers().expect("projected headers").0;
+    assert!(!projected.contains_key("x-amz-server-side-encryption-bucket-key-enabled"));
+    assert!(
+        !remaining_retention_days_conditions(&wire_only, action).contains_key("x-amz-server-side-encryption-bucket-key-enabled")
     );
 }
 
@@ -838,4 +882,22 @@ async fn discovery_root_access_key_stays_isolated_to_bound_server_context() {
     let slot_with_root = ServerContextSlot::new();
     assert!(slot_with_root.install(isolated_ctx));
     assert_eq!(request_root_access_key(Some(&slot_with_root)), "server-b-root");
+
+    let principal_type = |slot: Option<&Arc<ServerContextSlot>>, name: &str| {
+        let req = request(Method::GET);
+        let req = match slot {
+            Some(slot) => req.server_context(slot),
+            None => req,
+        }
+        .build();
+        let cred = rustfs_credentials::Credentials {
+            access_key: name.to_owned(),
+            ..Default::default()
+        };
+        crate::storage::authorization::resource_free_condition_values(&req, &cred)["principaltype"].clone()
+    };
+    assert_eq!(principal_type(None, &global_root), ["Account"]);
+    assert_eq!(principal_type(Some(&slot_without_root), &global_root), ["User"]);
+    assert_eq!(principal_type(Some(&slot_with_root), &global_root), ["User"]);
+    assert_eq!(principal_type(Some(&slot_with_root), "server-b-root"), ["Account"]);
 }

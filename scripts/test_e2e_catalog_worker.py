@@ -199,6 +199,30 @@ for key in ("RUSTFS_NOTIFY_ENDPOINT", "RUSTFS_E2E_BUILD_UNEXPECTED"):
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_launcher_requires_distinct_loopback_listeners_for_catalog_nodes(self):
+        self.build()
+        result = self.run_code('''import os, subprocess
+launcher = os.environ["RUSTFS_CATALOG_WORKER_LAUNCHER"]
+env = dict(os.environ, RUSTFS_ADDRESS="127.0.0.1:23023", RUSTFS_CONSOLE_ADDRESS="127.0.0.1:34037",
+           RUSTFS_ADMIN_LEGACY_ON_S3="false", RUSTFS_CATALOG_WORKER_NODE_ID="node-0")
+subprocess.run([launcher], env=env, check=True)
+for change in (
+    {"RUSTFS_CONSOLE_ADDRESS": "0.0.0.0:34037"},
+    {"RUSTFS_CONSOLE_ADDRESS": "127.0.0.1:0"},
+    {"RUSTFS_CONSOLE_ADDRESS": "127.0.0.1:65536"},
+    {"RUSTFS_CONSOLE_ADDRESS": env["RUSTFS_ADDRESS"]},
+    {"RUSTFS_ADDRESS": "192.0.2.1:23023"},
+    {"RUSTFS_ADMIN_LEGACY_ON_S3": "true"},
+    {"RUSTFS_ADMIN_LEGACY_ON_S3": None},
+    {"RUSTFS_CONSOLE_ADDRESS": None},
+    {"RUSTFS_CONSOLE_ADDRESS": None, "RUSTFS_ADMIN_LEGACY_ON_S3": None},
+):
+    invalid = {key: value for key, value in (env | change).items() if value is not None}
+    denied = subprocess.run([launcher], env=invalid, capture_output=True)
+    assert denied.returncode != 0 and b"Catalog worker listeners" in denied.stderr, denied
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_launcher_removes_cargo_build_metadata_before_worker(self):
         self.build()
         result = self.run_code('''import os, subprocess

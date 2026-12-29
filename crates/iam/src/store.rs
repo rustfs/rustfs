@@ -25,13 +25,48 @@ use time::OffsetDateTime;
 #[async_trait::async_trait]
 pub trait GroupEdit: Send + Sync {
     async fn save(&self, group: &GroupInfo) -> Result<()>;
+    /// Verify changed memberships against their observed owners before saving.
+    async fn save_with_cache(&self, group: &GroupInfo, _cache: &Cache) -> Result<()> {
+        self.save(group).await
+    }
     /// Remove the policy mapping, then the group record, after the caller verified emptiness.
     async fn delete_empty(&self) -> Result<()>;
+}
+
+/// A single operation on an existing group. Empty membership changes are invalid.
+pub enum GroupChange {
+    AddMembers(Vec<String>),
+    RemoveMembers(Vec<String>),
+    /// Apply one batch item atomically. Its two lists must contain 1–100 distinct users in total.
+    ModifyMembers {
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+    SetEnabled(bool),
+}
+
+/// Group data and the storage generation read from the same object. A legacy
+/// record without a generation can be displayed, but not conditionally changed.
+pub struct GroupRecord {
+    pub group: GroupInfo,
+    pub revision: Option<[u8; 16]>,
+}
+
+/// Current storage state of the cached references to one regular user.
+pub struct CachedOwnerReferences {
+    pub(crate) before: crate::cache::CacheState,
+    pub(crate) groups: HashSet<String>,
+    pub(crate) services: Vec<(String, Option<UserIdentity>)>,
 }
 
 #[async_trait::async_trait]
 pub trait Store: Clone + Send + Sync + 'static {
     fn has_watcher(&self) -> bool;
+
+    /// Shared stores coordinate account and reference edits across IAM instances.
+    fn distributed(&self) -> bool {
+        false
+    }
     async fn save_iam_config<Item: Serialize + Send>(&self, item: Item, path: impl AsRef<str> + Send) -> Result<()>;
     async fn load_iam_config<Item: DeserializeOwned>(&self, path: impl AsRef<str> + Send) -> Result<Item>;
     /// Only confirmed storage absence may return ConfigNotFound. Corrupt or
@@ -42,6 +77,18 @@ pub trait Store: Clone + Send + Sync + 'static {
     async fn delete_iam_config(&self, path: impl AsRef<str> + Send) -> Result<()>;
 
     async fn save_user_identity(&self, name: &str, user_type: UserType, item: UserIdentity, ttl: Option<usize>) -> Result<()>;
+    /// Publish a service or temporary identity, checking the observed parent
+    /// and any prior service identity before a shared backend accepts the write.
+    async fn save_derived_identity(
+        &self,
+        name: &str,
+        kind: UserType,
+        identity: UserIdentity,
+        _cache: &Cache,
+        _previous: Option<&UserIdentity>,
+    ) -> Result<()> {
+        self.save_user_identity(name, kind, identity, None).await
+    }
     /// Read the authoritative identity and its opaque storage revision. Only confirmed absence yields None.
     async fn regular_user_revision(&self, _name: &str) -> Result<Option<(UserIdentity, String)>> {
         Err(crate::error::Error::IAMActionNotAllowed)
@@ -55,8 +102,28 @@ pub trait Store: Clone + Send + Sync + 'static {
     /// Persist the secret and its generation in a single conditional write. A same-secret
     /// upsert preserves sessions, including those predating generation tracking.
     async fn upsert_regular_user(&self, name: &str, item: &mut UserIdentity, allow_status_change: bool) -> Result<bool> {
+        self.upsert_observed_user(name, item, allow_status_change, None).await
+    }
+
+    /// An observed absence permits creation only. A cached owner that has
+    /// since been removed or replaced cannot authorize a stale legacy update.
+    async fn upsert_observed_user(
+        &self,
+        name: &str,
+        item: &mut UserIdentity,
+        allow_status_change: bool,
+        observed: Option<Option<&UserIdentity>>,
+    ) -> Result<bool> {
         let current = self.regular_user_revision(name).await?;
         let previous = current.as_ref().map(|(user, _)| user);
+        if let Some(observed) = observed {
+            match (observed, previous) {
+                (None, Some(_)) => return Err(crate::error::Error::AccessKeyAlreadyExists),
+                (Some(old), Some(now)) if old.sts_generation == now.sts_generation => {}
+                (None, None) => {}
+                _ => return Err(crate::error::Error::UserRevisionMismatch),
+            }
+        }
         if previous.is_some_and(|user| !allow_status_change && user.credentials.status != item.credentials.status) {
             return Err(crate::error::Error::IAMActionNotAllowed);
         }
@@ -74,6 +141,25 @@ pub trait Store: Clone + Send + Sync + 'static {
     async fn save_regular_user_preserving_status(&self, name: &str, item: &UserIdentity) -> Result<bool> {
         self.upsert_regular_user(name, &mut item.clone(), false).await
     }
+    /// Backends that own the durable cascade must also handle single-node
+    /// deletions themselves. Notifications may only invalidate local state.
+    fn owns_user_cascade(&self) -> bool {
+        self.distributed()
+    }
+
+    /// Resolve cached memberships and service accounts when a peer learns
+    /// about a replacement before receiving the prior deletion.
+    async fn load_cached_owner_references(&self, _name: &str, _cache: &Cache) -> Result<CachedOwnerReferences> {
+        Err(crate::error::Error::IAMActionNotAllowed)
+    }
+
+    /// Cascade a legacy regular user deletion under the owner lock. A checked
+    /// cache miss (Some(None)) must never authorize deletion of a live owner.
+    /// A retry after a partial commit may finish only the same generation.
+    async fn delete_shared_user(&self, _name: &str, _observed: Option<Option<&UserIdentity>>) -> Result<()> {
+        Err(crate::error::Error::IAMActionNotAllowed)
+    }
+
     async fn delete_user_identity(&self, name: &str, user_type: UserType) -> Result<()>;
     /// Read the authoritative service-account identity and its opaque storage revision.
     /// Only confirmed absence yields `None`; corrupt, undecryptable, or malformed records remain errors.
@@ -112,6 +198,14 @@ pub trait Store: Clone + Send + Sync + 'static {
     async fn begin_group_edit(&self, _name: &str) -> Result<(Box<dyn GroupEdit>, Option<GroupInfo>)> {
         Err(crate::error::Error::other("backend does not support serialized group edits"))
     }
+    /// Load a group and its durable revision together. Policy bindings live in a separate record.
+    async fn group_record(&self, _name: &str) -> Result<GroupRecord> {
+        Err(crate::error::Error::other("backend does not support group revisions"))
+    }
+    /// Exclude both group edits and direct object rewrites from this read through publication.
+    async fn begin_group_update(&self, _name: &str) -> Result<(Box<dyn GroupEdit>, GroupRecord)> {
+        Err(crate::error::Error::other("backend does not support conditional group edits"))
+    }
     async fn save_group_info(&self, name: &str, item: GroupInfo) -> Result<()>;
     async fn delete_group_info(&self, name: &str) -> Result<()>;
     async fn load_group(&self, name: &str, m: &mut HashMap<String, GroupInfo>) -> Result<()>;
@@ -131,6 +225,26 @@ pub trait Store: Clone + Send + Sync + 'static {
         item: MappedPolicy,
         ttl: Option<usize>,
     ) -> Result<()>;
+    /// Check the cached owner and assignment against durable state on shared storage.
+    async fn publish_mapping(
+        &self,
+        name: &str,
+        kind: UserType,
+        group: bool,
+        mapping: MappedPolicy,
+        _cache: &Cache,
+    ) -> Result<()> {
+        if kind == UserType::Reg && mapping.policies.is_empty() {
+            self.clear_regular_binding(name, group, mapping.update_at).await
+        } else {
+            self.save_mapped_policy(name, kind, group, mapping, None).await
+        }
+    }
+
+    /// Remove a direct assignment without removing the principal itself.
+    async fn clear_regular_binding(&self, name: &str, is_group: bool, _updated_at: OffsetDateTime) -> Result<()> {
+        self.delete_mapped_policy(name, UserType::Reg, is_group).await
+    }
     async fn delete_mapped_policy(&self, name: &str, user_type: UserType, is_group: bool) -> Result<()>;
     async fn load_mapped_policy(
         &self,

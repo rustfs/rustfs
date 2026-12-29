@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use super::*;
-use crate::runtime_sources::current_endpoints_handle;
 use rustfs_madmin::SRRemoveV2Req;
 use rustfs_s3_types::s3_error;
 
@@ -24,7 +23,7 @@ pub(super) struct SiteRemovalV2PeerHandler;
 #[cfg(test)]
 pub(super) static FAIL_NEXT_LOCAL_REMOVAL_CLEANUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn with_removal_admission<T, F, Fut>(
+pub(super) fn with_removal_admission<T, F, Fut>(
     store: std::sync::Arc<crate::storage_api::site_replication::ECStore>,
     operation: F,
 ) -> BoxFuture<'static, S3Result<T>>
@@ -54,51 +53,38 @@ where
 #[async_trait::async_trait]
 impl Operation for SiteRemovalV2CapabilitiesHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationRemoveAction).await?;
-        if !req
-            .uri()
-            .query()
-            .is_some_and(|query| form_urlencoded::parse(query.as_bytes()).any(|(key, value)| key == "local" && value == "true"))
-        {
-            require_local_removal_nodes(&cred).await?;
+        validate_site_replication_admin_request(&req, AdminAction::SiteReplicationRemoveAction).await?;
+        // Legacy capability requests retain their exact response. An ordinary
+        // removal needs a cleanup acknowledgement from the departing peer too.
+        if req.uri().query() == Some("all-peers=true") {
+            let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+            let state = load_site_replication_state().await?;
+            let ready = super::removal_v5::participant_ready(&store, &state).await;
+            return owned_json_response(
+                StatusCode::OK,
+                &serde_json::json!({"contractVersion":2,"durableCleanup":true,"allPeers":ready}),
+            );
+        }
+        // A local capability read describes this handler only. Executing a
+        // removal still requires the authenticated cluster roster.
+        if req.uri().query() != Some("local=true") {
+            require_local_removal_nodes(&req).await?;
         }
         owned_json_response(StatusCode::OK, &serde_json::json!({"contractVersion": 2, "durableCleanup": true}))
     }
 }
 
-/// Probe every node directly; a load balancer hitting one upgraded node cannot
-/// authorize a mixed-version site's destructive operation.
-fn require_local_removal_nodes(cred: &rustfs_credentials::Credentials) -> BoxFuture<'_, S3Result<()>> {
-    Box::pin(async move {
-        let Some(endpoints) = current_endpoints_handle() else {
-            return Err(s3_error!(InternalError, "site topology is unavailable"));
-        };
-        let (nodes, local_host) = endpoints.peers();
-        let state = load_site_replication_state().await?;
-        let local = current_local_runtime_peer(&state);
-        let scheme = if is_https_endpoint(&local.endpoint) { "https" } else { "http" };
-        for node in nodes.into_iter().filter(|node| *node != local_host) {
-            let peer = PeerInfo {
-                endpoint: format!("{scheme}://{node}"),
-                ..local.clone()
-            };
-            let connection = runtime_peer_connection(&peer)?;
-            let body = PeerAdminRequest::get(
-                &connection,
-                "/rustfs/admin/v3/site-replication/remove-v2/capabilities?local=true",
-                &cred.access_key,
-            )
-            .with_session_token(&cred.session_token)
-            .send_get(&cred.secret_key)
-            .await?;
-            let capability: Value = serde_json::from_slice(&body)
-                .map_err(|_| s3_error!(NotImplemented, "a node does not advertise durable removal"))?;
-            if capability["contractVersion"] != 2 || capability["durableCleanup"] != true {
-                return Err(s3_error!(NotImplemented, "all nodes must support durable removal v2"));
-            }
-        }
-        Ok(())
-    })
+/// The capability exchange uses the authenticated cluster RPC roster.
+/// Storage endpoints identify the nodes but cannot accept admin traffic.
+async fn require_local_removal_nodes(req: &AdminRequest) -> S3Result<()> {
+    let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
+    if !super::super::admin_v5::deployment_methods(req, &store)
+        .await
+        .contains(&"GetSiteRemovalCapabilities")
+    {
+        return Err(s3_error!(NotImplemented, "all nodes must support durable site removal"));
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -107,12 +93,13 @@ impl Operation for SiteRemovalV2Handler {
         let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationRemoveAction).await?;
         reject_site_replicator_on_public_admin(&cred)?;
         let endpoint = site_replication_local_endpoint(req.uri(), req.headers(), req.client_info());
+        let readiness = require_local_removal_nodes(&req).await;
         let input: SRRemoveV2Req = read_site_replication_json(req, "", false).await?;
         if input.mode == "dry-run" && input.preflight_token.is_some() {
             return Err(s3_error!(InvalidRequest, "dry-run does not accept preflightToken"));
         }
         if input.mode == "execute" {
-            require_local_removal_nodes(&cred).await?;
+            readiness?;
         }
         let signing_key =
             current_token_signing_key().ok_or_else(|| s3_error!(InternalError, "token signing key is unavailable"))?;
@@ -142,10 +129,11 @@ impl Operation for SiteRemovalV2Handler {
                 return Ok(site_removal_status(&plan, None, token, true, Vec::new()));
             }
             if state.pending_remove_v2.is_none() {
+                admin_endpoint::registered_peers().await?;
                 probe_removal_peers(&plan, &state).await?;
                 let planned = plan.clone();
                 let local_id = local.deployment_id;
-                update_site_replication_state(move |state| admit_site_removal(state, planned, &local_id, true)).await?;
+                update_site_replication_topology(move |state| admit_site_removal(state, planned, &local_id, true)).await?;
             }
             let errors = drive_site_removal_v2_locked(&plan.id).await?;
             let final_state = load_site_replication_state().await?;
@@ -180,7 +168,7 @@ fn probe_removal_peers<'a>(plan: &'a SiteRemovalPlan, state: &'a SiteReplication
                 .original_peers
                 .get(&id)
                 .ok_or_else(|| s3_error!(InvalidRequest, "required peer is missing"))?;
-            let connection = runtime_peer_connection(peer)?;
+            let connection = runtime_peer_admin_connection(peer).await?;
             let body = PeerAdminRequest::get(&connection, SITE_REMOVE_V2_CAPABILITY_PATH, access_key)
                 .send_get(&secret)
                 .await?;
@@ -197,8 +185,25 @@ fn probe_removal_peers<'a>(plan: &'a SiteRemovalPlan, state: &'a SiteReplication
 #[async_trait::async_trait]
 impl Operation for SiteRemovalV2PeerHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        validate_site_replication_admin_request(&req, AdminAction::SiteReplicationRemoveAction).await?;
+        let cred = validate_site_replication_admin_request(&req, AdminAction::SiteReplicationRemoveAction).await?;
+        let expected = req
+            .uri()
+            .query()
+            .and_then(|raw| raw.strip_prefix("expectedDeploymentId="))
+            .map(str::to_owned);
+        let store = object_store_from_envelope(req.envelope());
         let input: SiteRemovalPeerRequest = read_site_replication_json(req, "", false).await?;
+        if input.plan.decommissioned.is_empty() {
+            let store = store.ok_or_else(|| s3_error!(ServiceUnavailable))?;
+            if !crate::admin::handlers::admin_v5::single_node_deployment(&store)
+                || current_deployment_id() != Some(store.id.to_string())
+            {
+                return Err(s3_error!(ServiceUnavailable));
+            }
+            super::removal_v5::validate_participant(&cred.access_key, expected.as_deref(), current_deployment_id().as_deref())?;
+        } else if expected.is_some() {
+            return Err(s3_error!(InvalidRequest));
+        }
         if !matches!(input.phase.as_str(), "prepare" | "commit") {
             return Err(s3_error!(InvalidRequest, "phase must be prepare or commit"));
         }
@@ -225,12 +230,13 @@ impl Operation for SiteRemovalV2PeerHandler {
                 }
                 let plan = input.plan.clone();
                 let local_id = local.deployment_id;
-                update_site_replication_state(move |state| admit_site_removal(state, plan, &local_id, false)).await?;
+                update_site_replication_topology(move |state| admit_site_removal(state, plan, &local_id, false)).await?;
             }
+            admin_endpoint::registered_peers().await?;
             cleanup_site_removal_v2_local(&input.plan.id).await?;
             if input.phase == "commit" {
                 let id = input.plan.id.clone();
-                update_site_replication_state(move |state| {
+                update_site_replication_topology(move |state| {
                     let pending = state
                         .pending_remove_v2
                         .as_mut()
@@ -265,6 +271,9 @@ pub(super) fn drive_site_removal_v2_locked(id: &str) -> BoxFuture<'_, S3Result<V
         let Some(pending) = state.pending_remove_v2.as_ref().filter(|pending| pending.plan.id == id) else {
             return Ok(Vec::new());
         };
+        // A coordinator can have no remote participants. Check before any
+        // cleanup, including resumed operations with no outstanding peer IO.
+        admin_endpoint::registered_peers().await?;
         if !pending.coordinator {
             cleanup_site_removal_v2_local(id).await?;
             return Ok(Vec::new());
@@ -294,7 +303,7 @@ pub(super) fn drive_site_removal_v2_locked(id: &str) -> BoxFuture<'_, S3Result<V
             if candidates != pending.secret_candidates {
                 let id = id.to_string();
                 let saved = candidates.clone();
-                update_site_replication_state(move |state| {
+                update_site_replication_topology(move |state| {
                     let pending = state
                         .pending_remove_v2
                         .as_mut()
@@ -316,8 +325,16 @@ pub(super) fn drive_site_removal_v2_locked(id: &str) -> BoxFuture<'_, S3Result<V
                     plan: pending.plan.clone(),
                 };
                 let result = async {
-                    let connection = runtime_peer_connection(peer)?;
-                    let body = PeerAdminRequest::put(&connection, SITE_PEER_REMOVE_V2_PATH, &pending.access_key)
+                    let connection = runtime_peer_admin_connection(peer).await?;
+                    let path = if pending.plan.decommissioned.is_empty() {
+                        let query = form_urlencoded::Serializer::new(String::new())
+                            .append_pair("expectedDeploymentId", peer_id)
+                            .finish();
+                        format!("{SITE_PEER_REMOVE_V2_PATH}?{query}")
+                    } else {
+                        SITE_PEER_REMOVE_V2_PATH.to_owned()
+                    };
+                    let body = PeerAdminRequest::put(&connection, &path, &pending.access_key)
                         .send_with_secret_candidates(&candidates, &request)
                         .await?;
                     let response: SiteRemovalPeerResponse = serde_json::from_slice(&body)
@@ -338,7 +355,7 @@ pub(super) fn drive_site_removal_v2_locked(id: &str) -> BoxFuture<'_, S3Result<V
                         let id = id.to_string();
                         let peer_id = peer_id.clone();
                         let commit = phase == "commit";
-                        update_site_replication_state_when_changed(move |state| {
+                        update_site_replication_topology_when_changed(move |state| {
                             let pending = state
                                 .pending_remove_v2
                                 .as_mut()
@@ -362,7 +379,7 @@ pub(super) fn drive_site_removal_v2_locked(id: &str) -> BoxFuture<'_, S3Result<V
             }
             if phase == "prepare" {
                 let id = id.to_string();
-                update_site_replication_state_when_changed(move |state| {
+                update_site_replication_topology_when_changed(move |state| {
                     let pending = state
                         .pending_remove_v2
                         .as_mut()
@@ -381,7 +398,7 @@ pub(super) fn drive_site_removal_v2_locked(id: &str) -> BoxFuture<'_, S3Result<V
             }
         }
         let id = id.to_string();
-        update_site_replication_state_when_changed(move |state| {
+        update_site_replication_topology_when_changed(move |state| {
             let Some(pending) = state.pending_remove_v2.as_ref().filter(|pending| pending.plan.id == id) else {
                 return Ok(StateCommit::Unchanged(()));
             };
@@ -426,7 +443,7 @@ fn cleanup_site_removal_v2_local(id: &str) -> BoxFuture<'_, S3Result<()>> {
         }
         cleanup_removed_site_replication_buckets(&removed).await?;
         let id = id.to_string();
-        update_site_replication_state(move |state| {
+        update_site_replication_topology(move |state| {
             let pending = state
                 .pending_remove_v2
                 .as_mut()

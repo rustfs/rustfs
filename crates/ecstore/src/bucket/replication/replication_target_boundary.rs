@@ -776,6 +776,7 @@ mod tests {
             arn: "arn:replication:target".to_owned(),
             reset_id: String::new(),
             site_peer_deployment_id: String::new(),
+            replica_repair_endpoint: None,
             secure,
             health_check_duration: std::time::Duration::from_secs(5),
             replicate_sync: false,
@@ -1898,6 +1899,54 @@ mod tests {
                 .any(|key| key.to_ascii_lowercase().starts_with("x-rustfs-replication-")),
             "non-SSE-C objects must never emit SSE replication transport keys"
         );
+    }
+
+    #[test]
+    fn replication_put_options_strip_bucket_key_intent_and_inherited_marker() {
+        use rustfs_utils::http::{AMZ_SERVER_SIDE_ENCRYPTION_BUCKET_KEY_ENABLED, SUFFIX_BUCKET_KEY_INHERITED, insert_str};
+
+        for bucket_key in ["true", "false"] {
+            let mut metadata = HashMap::from([
+                (AMZ_SERVER_SIDE_ENCRYPTION.to_string(), "aws:kms".to_string()),
+                (AMZ_SERVER_SIDE_ENCRYPTION_KMS_ID.to_string(), "key-1".to_string()),
+                (AMZ_SERVER_SIDE_ENCRYPTION_BUCKET_KEY_ENABLED.to_string(), bucket_key.to_string()),
+                ("x-user-meta".to_string(), "value".to_string()),
+            ]);
+            insert_str(&mut metadata, SUFFIX_BUCKET_KEY_INHERITED, "true".to_string());
+            let object_info = ObjectInfo {
+                user_defined: Arc::new(metadata),
+                ..Default::default()
+            };
+
+            let (options, _) = replication_put_object_options("", &object_info).expect("build put options");
+            let wire_headers = options.header();
+
+            assert_eq!(
+                options.user_metadata.get(AMZ_SERVER_SIDE_ENCRYPTION).map(String::as_str),
+                Some("aws:kms"),
+                "managed SSE intent still travels for re-encryption on the target"
+            );
+            assert_eq!(options.user_metadata.get("x-user-meta").map(String::as_str), Some("value"));
+            for key in [
+                "x-amz-server-side-encryption-bucket-key-enabled",
+                "x-amz-meta-x-amz-server-side-encryption-bucket-key-enabled",
+                "x-amz-meta-bucket-key-inherited",
+            ] {
+                assert!(
+                    !options.user_metadata.contains_key(key),
+                    "{key} must be stripped from replication metadata (bucket_key={bucket_key})"
+                );
+                assert!(
+                    !wire_headers.contains_key(key),
+                    "{key} must not reach the replica wire (bucket_key={bucket_key})"
+                );
+            }
+            assert!(
+                !wire_headers.contains_key("x-amz-server-side-encryption-bucket-key-enabled"),
+                "the source Bucket Key setting must not travel to the replica (bucket_key={bucket_key})"
+            );
+            assert!(!options.user_metadata.keys().any(|key| is_internal_key(key)));
+        }
     }
 
     #[test]

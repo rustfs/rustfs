@@ -206,12 +206,13 @@ FAKE_CARGO_COMMANDS="$TMP_ROOT/single-build-commands" \
 CARGO_TARGET_DIR='' \
 FUZZ_TARGET=path_containment,path_containment \
 FUZZ_CODEGEN_UNITS=16 \
+FUZZ_TOOLCHAIN=nightly-2026-12-27 \
 BUILD_ONLY=1 \
     "$REPO_ROOT/scripts/fuzz/run.sh"
 
-printf '%s\n' '+nightly fuzz build --codegen-units 16 --no-default-features --features core path_containment' > "$TMP_ROOT/expected-single-build-command"
+printf '%s\n' '+nightly-2026-12-27 fuzz build --codegen-units 16 --no-default-features --features core path_containment' > "$TMP_ROOT/expected-single-build-command"
 cmp "$TMP_ROOT/single-build-commands" "$TMP_ROOT/expected-single-build-command"
-grep -Fx '+nightly' "$TMP_ROOT/build-cgu-args"
+grep -Fx '+nightly-2026-12-27' "$TMP_ROOT/build-cgu-args"
 grep -Fx 'fuzz' "$TMP_ROOT/build-cgu-args"
 grep -Fx 'build' "$TMP_ROOT/build-cgu-args"
 grep -Fx -- '--codegen-units' "$TMP_ROOT/build-cgu-args"

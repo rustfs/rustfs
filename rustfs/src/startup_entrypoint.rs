@@ -1069,7 +1069,7 @@ fn execute_connect_client_performance(options: ConnectClientPerformanceOpts) -> 
             None
         };
         let probe = HttpClientProbe::new(
-            &options.endpoint,
+            &options.admin_endpoint,
             root_ca.as_deref(),
             options.proxy.as_deref(),
             access_key,
@@ -1131,6 +1131,7 @@ fn execute_connect_client_performance(options: ConnectClientPerformanceOpts) -> 
             measurement.result.outcome().as_str(),
             measurement.result.reason_code().as_str()
         );
+        println!("measurement_scope=management_endpoint measures_object_bandwidth=false");
         println!("target={target_json}");
         std::io::stdout().flush()?;
         if measurement.result.outcome() != ClientOutcome::Succeeded {
@@ -1368,7 +1369,10 @@ fn execute_connect_site_replication_performance(
             duration,
         )
         .map_err(Error::other)?;
-        let probe = S3SiteReplicationProbe::new(source, destination);
+        let ca = read_optional_root_ca(options.source_admin_ca_file.as_deref(), "source management")?;
+        let probe = S3SiteReplicationProbe::new(source, destination)
+            .with_source_admin_endpoint(&options.source_admin_endpoint, ca.as_deref(), duration)
+            .map_err(Error::other)?;
         let executable_sha256 = hash_current_executable()?;
         let produced_at_unix = unix_now()?;
         let mut nonce = [0_u8; 32];

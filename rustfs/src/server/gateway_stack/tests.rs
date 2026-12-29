@@ -35,6 +35,21 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 
 #[test]
+fn v5_gateway_denials_distinguish_expired_credentials_from_invalid_requests() {
+    use rustfs_gateway::{ErrorCode, ErrorContext, HandlerError, ResponseKind, S3Error, resolve};
+    for (code, expected) in [
+        (ErrorCode::EXPIRED_TOKEN, StatusCode::UNAUTHORIZED),
+        (ErrorCode::INVALID_ACCESS_KEY_ID, StatusCode::UNAUTHORIZED),
+        (ErrorCode::BAD_REQUEST, StatusCode::BAD_REQUEST),
+    ] {
+        let context = ErrorContext::ordinary(HandlerError::new(code, "request refused")).unwrap();
+        let error = S3Error::from(resolve(context, ResponseKind::Head));
+        let response = Response::builder().status(error.status()).extension(error).body(()).unwrap();
+        assert_eq!(v5_gateway_status(&response), expected);
+    }
+}
+
+#[test]
 fn sts_uses_the_verified_location_and_keeps_web_identity_separate() {
     use rustfs_gateway_core::{MetaView, OperationCodec, RequestBody, TargetKind};
     use rustfs_gateway_http::{Limits, WireRequest};

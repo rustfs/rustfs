@@ -247,6 +247,10 @@ impl DefaultAdminUsecase {
         Self { context: None }
     }
 
+    pub(crate) fn from_context(context: Arc<AppContext>) -> Self {
+        Self { context: Some(context) }
+    }
+
     pub fn from_global() -> Self {
         Self {
             context: current_app_context(),
@@ -427,7 +431,11 @@ impl DefaultAdminUsecase {
         info
     }
 
-    fn apply_storage_capacity(info: &mut DataUsageInfo, storage: &StorageInfo, endpoints: Option<&EndpointServerPools>) {
+    pub(crate) fn apply_storage_capacity(
+        info: &mut DataUsageInfo,
+        storage: &StorageInfo,
+        endpoints: Option<&EndpointServerPools>,
+    ) {
         let backend = &storage.backend;
         let widths = &backend.standard_sc_data;
         let sets = &backend.total_sets;

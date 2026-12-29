@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     num::{NonZeroU8, NonZeroU32, NonZeroUsize},
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex, Weak},
     time::Duration,
 };
 
@@ -39,6 +39,7 @@ use super::{
     protocol::{ErrorCode, MAX_TEXT_SEARCH_CONFIGURATIONS, Operation, ProtocolError, Request, Response, dto},
 };
 
+pub(crate) mod by_key;
 mod pages;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +113,7 @@ pub(crate) trait VectorRequestAccess: Send + Sync {
     }
 
     /// Check the main and additional actions against this guarded current definition.
-    /// QueryVectors with queryTexts, a filter, or returnMetadata also requires GetVectors.
+    /// A key query, queryTexts, a filter, or returnMetadata also requires GetVectors.
     /// Finish these checks before granting Managed dataset access.
     async fn authorize_index(
         &self,
@@ -149,6 +150,48 @@ pub(crate) trait VectorRequestAccess: Send + Sync {
     ) -> Result<ManagedDatasetAccess, VectorServiceError>;
 }
 
+type LocalIndexMutationKey = (String, Uuid, String, &'static str);
+
+/// Serializes local retries that target one catalog resource identity.
+///
+/// Each server/usecase/service instance owns its registry, so parallel tests
+/// and simulated nodes never share locks. A recreated index has a new table id
+/// and therefore cannot collide with an in-flight retry on the deleted index.
+#[derive(Default)]
+pub(crate) struct LocalIndexMutationLocks {
+    entries: StdMutex<HashMap<LocalIndexMutationKey, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl LocalIndexMutationLocks {
+    fn resource_key(resource: &CatalogResourceIdentity) -> LocalIndexMutationKey {
+        (
+            resource.storage_bucket_id().to_owned(),
+            resource.incarnation(),
+            resource.table_id().as_str().to_owned(),
+            resource.format().as_str(),
+        )
+    }
+
+    async fn lock_key(&self, key: LocalIndexMutationKey) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
+            let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            entries.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = entries.get(&key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let mutex = Arc::new(tokio::sync::Mutex::new(()));
+                entries.insert(key, Arc::downgrade(&mutex));
+                mutex
+            }
+        };
+        mutex.lock_owned().await
+    }
+
+    pub(crate) async fn lock(&self, resource: &CatalogResourceIdentity) -> tokio::sync::OwnedMutexGuard<()> {
+        self.lock_key(Self::resource_key(resource)).await
+    }
+}
+
 pub(crate) struct VectorService<B: TableCatalogObjectBackend> {
     catalog: Arc<ObjectTableCatalogStore<B>>,
     limits: VectorIoLimits,
@@ -156,6 +199,7 @@ pub(crate) struct VectorService<B: TableCatalogObjectBackend> {
     numeric_proof_cache: Arc<VectorEngineCache>,
     list_budget: Option<Arc<ListVectorsMemoryBudget>>,
     diagnostics: Arc<crate::table_catalog::VectorDiagnostics>,
+    local_mutation_locks: Arc<LocalIndexMutationLocks>,
 }
 
 pub(crate) enum VectorExecution<B: TableCatalogObjectBackend> {
@@ -252,6 +296,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             numeric_proof_cache: Arc::new(VectorEngineCache::default()),
             list_budget: None,
             diagnostics: crate::table_catalog::global_vector_diagnostics(),
+            local_mutation_locks: Arc::new(LocalIndexMutationLocks::default()),
         }
     }
 
@@ -268,6 +313,11 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
 
     pub(crate) fn with_diagnostics(mut self, diagnostics: Arc<crate::table_catalog::VectorDiagnostics>) -> Self {
         self.diagnostics = diagnostics;
+        self
+    }
+
+    pub(crate) fn with_local_mutation_locks(mut self, locks: Arc<LocalIndexMutationLocks>) -> Self {
+        self.local_mutation_locks = locks;
         self
     }
 
@@ -660,8 +710,23 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         Box::pin(async move {
             let mut expected_resource = None;
             for attempt in 0..self.max_write_attempts.get() {
+                // Initial attempts remain optimistic CAS racers. Contended
+                // retries serialize per catalog resource identity so each local
+                // writer rebounds from the latest committed head and writes
+                // once instead of amplifying writes on every conflict.
+                let local_guard = match expected_resource.as_ref() {
+                    Some(resource) => Some(self.local_mutation_locks.lock(resource).await),
+                    None => None,
+                };
                 let begun = self.begin_index(context, expected_resource.as_ref()).await?;
-                let resource = expected_resource.get_or_insert_with(|| begun.0.resource_identity().clone());
+                let resource = match expected_resource.as_ref() {
+                    Some(resource) => resource.clone(),
+                    None => {
+                        let resource = begun.0.resource_identity().clone();
+                        expected_resource = Some(resource.clone());
+                        resource
+                    }
+                };
                 let index = index_from_catalog::<B>(&begun.1)?;
                 let result = {
                     // Batch admission precedes lifecycle and GC locks. Rebind after waiting:
@@ -670,8 +735,8 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                     let (begun, index) = if index.search.build.is_some() && !matches!(mutation, IndexMutation::UpdateMetadata(_))
                     {
                         drop(begun);
-                        _text_write = self.catalog.begin_vector_text_write(resource).await?;
-                        let fresh = self.begin_index(context, Some(resource)).await?;
+                        _text_write = self.catalog.begin_vector_text_write(&resource).await?;
+                        let fresh = self.begin_index(context, Some(&resource)).await?;
                         let index = index_from_catalog::<B>(&fresh.1)?;
                         (fresh, index)
                     } else {
@@ -707,13 +772,18 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                         }
                     }
                 };
+                drop(local_guard);
                 match result {
                     Ok(()) => return Ok(()),
                     Err(error) if error.is_definite_conflict() && attempt + 1 < self.max_write_attempts.get() => {
                         tokio::time::sleep(write_retry_backoff(attempt + 1)).await;
                     }
-                    Err(error) if matches!(mutation, IndexMutation::UpdateMetadata(_)) && error.is_definite_conflict() => {
-                        return Err(ProtocolError::new(ErrorCode::Conflict, "Vector Index changed").into());
+                    Err(error) if error.is_definite_conflict() => {
+                        let code = match &mutation {
+                            IndexMutation::UpdateMetadata(_) => ErrorCode::Conflict,
+                            IndexMutation::Put(_) | IndexMutation::Delete(_) => ErrorCode::TooManyRequests,
+                        };
+                        return Err(ProtocolError::new(code, "Vector Index changed").into());
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -927,7 +997,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
         Box::pin(async move {
             use crate::table_catalog::{
                 VectorDiagnosticResourceRef, VectorIndexKind, VectorQueryDiagnosticInput, VectorQueryFallbackReason,
-                VectorQueryIndexState, VectorQueryMode, VectorQueryOutcome,
+                VectorQueryIndexState, VectorQueryMode, VectorQueryOutcome, VectorTextQueryStats,
             };
 
             let started = std::time::Instant::now();
@@ -956,6 +1026,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             let mut index_used = false;
             let mut fallback_reason = VectorQueryFallbackReason::None;
             let mut rows_read: u64 = 0;
+            let mut text = VectorTextQueryStats::default();
             let mut bytes_read: u64 = 0;
             let mut io_read_ops: u64 = 0;
             let mut catalog_generation: Option<u64> = None;
@@ -969,6 +1040,16 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
             };
 
             let execution: Result<PreparedVectorQuery<B>, VectorServiceError> = async {
+                let text_permit = if input.next_token.is_none() && !fields.is_empty() {
+                    Some(
+                        self.numeric_proof_cache
+                            .acquire_text_query_upfront()
+                            .await
+                            .map_err(text_query_error)?,
+                    )
+                } else {
+                    None
+                };
                 let issued_at = context.pagination_now();
                 let bound = self.bind_current_index(context).await?;
                 resource_ref =
@@ -1065,6 +1146,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                             &fields,
                             top_k,
                             filter,
+                            text_permit,
                         )
                         .await;
                     let (mut candidates, obs) = match query_result {
@@ -1073,7 +1155,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                             let io = snapshot.io_snapshot();
                             bytes_read = bytes_read.saturating_add(io.read_bytes);
                             io_read_ops = io_read_ops.saturating_add(io.read_ops);
-                            return Err(err.into());
+                            return Err(text_query_error(err));
                         }
                     };
                     mode = obs.mode;
@@ -1083,6 +1165,7 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                     index_used = obs.index_used;
                     fallback_reason = obs.fallback_reason;
                     rows_read = obs.rows_read;
+                    text = obs.text;
                     let next = if candidates.len() > pagination::QUERY_PAGE_SIZE {
                         let matches = candidates
                             .iter()
@@ -1168,12 +1251,22 @@ impl<B: TableCatalogObjectBackend> VectorService<B> {
                 top_k: top_k_requested,
                 returned_count,
                 rows_read,
+                text,
                 bytes_read,
                 io_read_ops,
                 duration_ns,
             });
             execution
         })
+    }
+}
+
+fn text_query_error(error: VectorDatasetError) -> VectorServiceError {
+    match error {
+        VectorDatasetError::TextQuerySaturated => {
+            ProtocolError::new(ErrorCode::ServiceUnavailable, "Vector service is temporarily overloaded").into()
+        }
+        other => other.into(),
     }
 }
 
@@ -1374,6 +1467,29 @@ mod tests {
                 .get("body"),
             Some(&None)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_index_mutation_locks_serialize_same_key_and_allow_distinct_keys() {
+        let locks = LocalIndexMutationLocks::default();
+        let key = ("bucket".to_string(), Uuid::new_v4(), "index".to_string(), "lance");
+        let other = ("bucket".to_string(), Uuid::new_v4(), "index".to_string(), "lance");
+
+        let held = locks.lock_key(key.clone()).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), locks.lock_key(key.clone()))
+                .await
+                .is_err(),
+            "a second local writer for the same index must wait"
+        );
+        let other_guard = tokio::time::timeout(Duration::from_secs(1), locks.lock_key(other))
+            .await
+            .expect("a distinct index must not wait behind another index");
+        drop(other_guard);
+        drop(held);
+        let _reacquired = tokio::time::timeout(Duration::from_secs(1), locks.lock_key(key))
+            .await
+            .expect("dropping the local writer guard must release the key");
     }
 
     #[test]

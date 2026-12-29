@@ -29,7 +29,7 @@ use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use uuid::Uuid;
 
-pub const AUDITED_REPLICA_REPAIR_PATH: &str = "/rustfs/admin/v3/replication/replica-metadata";
+pub const AUDITED_REPLICA_REPAIR_PATH: &str = "/rustfs/admin/peer/v5/replicaRepair/metadata";
 pub const REPLICA_REPAIR_EVIDENCE_SHA256: &str = "x-rustfs-replication-evidence-sha256";
 
 #[derive(Clone, Copy, PartialEq, Eq)]

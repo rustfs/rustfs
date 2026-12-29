@@ -43,6 +43,98 @@ const MAX_NATIVE_THREADS: usize = 4_096;
 #[cfg(target_os = "linux")]
 const MAX_PROC_STAT_BYTES: u64 = 4_096;
 
+/// Exclusive, process-local access to the serving runtime's aggregate thread
+/// counters. This does not create or sign a Connect profile or authorize export.
+pub struct RuntimeThreadSampler {
+    #[cfg(target_has_atomic = "64")]
+    metrics: tokio::runtime::RuntimeMetrics,
+    #[cfg(target_has_atomic = "64")]
+    _lease: super::profile_cpu::CollectorLease,
+}
+
+impl RuntimeThreadSampler {
+    /// Whether this runtime can produce a bounded pair of worker snapshots.
+    pub fn supported() -> bool {
+        #[cfg(target_has_atomic = "64")]
+        return tokio::runtime::Handle::try_current()
+            .is_ok_and(|handle| validate_runtime_workers(handle.metrics().num_workers()).is_ok());
+        #[cfg(not(target_has_atomic = "64"))]
+        false
+    }
+
+    /// Reserve the current runtime, including the lease shared by Connect's
+    /// local collectors. No measurements are taken before the caller commits.
+    ///
+    /// # Errors
+    /// Returns an error if the source is unsupported, too large or in use.
+    pub fn reserve() -> Result<Self, ProfileError> {
+        #[cfg(target_has_atomic = "64")]
+        {
+            let metrics = tokio::runtime::Handle::try_current()
+                .map_err(|_| ProfileError::SourceUnavailable)?
+                .metrics();
+            validate_runtime_workers(metrics.num_workers())?;
+            Ok(Self {
+                metrics,
+                _lease: super::profile_cpu::CollectorLease::acquire()?,
+            })
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        Err(ProfileError::UnsupportedCapability)
+    }
+
+    /// Return two real counter snapshots as JSON. A stop request takes the
+    /// closing snapshot immediately. Dropping the future releases the lease.
+    ///
+    /// # Errors
+    /// Rejects invalid durations, counter resets, unavailable or oversized data.
+    pub fn collect(
+        self,
+        duration: std::time::Duration,
+        stop: CancellationToken,
+    ) -> Result<futures::future::BoxFuture<'static, Result<Vec<u8>, ProfileError>>, ProfileError> {
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let _ = (duration, stop);
+            Err(ProfileError::UnsupportedCapability)
+        }
+        #[cfg(target_has_atomic = "64")]
+        {
+            use super::profile_cpu::{MAX_PROFILE_DURATION, MAX_RESULT_BYTES, RuntimeProfileData};
+            if duration.is_zero() || duration > MAX_PROFILE_DURATION {
+                return Err(ProfileError::LimitExceeded);
+            }
+            let worker_count = self.metrics.num_workers();
+            validate_runtime_workers(worker_count)?;
+            let started = std::time::Instant::now();
+            let first = runtime_sample(&self.metrics, worker_count, 0)?;
+            // Establish the first sample and deadline before acknowledging
+            // admission, including when the worker first runs after a stop.
+            let deadline = tokio::time::Instant::now() + duration;
+            Ok(Box::pin(async move {
+                let _lease = self._lease;
+                tokio::select! {
+                    _ = stop.cancelled() => {},
+                    _ = tokio::time::sleep_until(deadline) => {},
+                }
+                let offset = u64::try_from(started.elapsed().as_micros()).map_err(|_| ProfileError::LimitExceeded)?;
+                let second = runtime_sample(&self.metrics, worker_count, offset)?;
+                validate_runtime_counters(&first, &second)?;
+                let bytes = serde_json::to_vec(&RuntimeProfileData {
+                    scope: ThreadProfileScope::TokioRuntime,
+                    worker_count,
+                    samples: [first, second],
+                })
+                .map_err(|_| ProfileError::Encoding)?;
+                if bytes.len() > MAX_RESULT_BYTES {
+                    return Err(ProfileError::LimitExceeded);
+                }
+                Ok(bytes)
+            }))
+        }
+    }
+}
+
 pub fn capture_thread_profile(
     request: &ProfileCaptureRequest,
     scope: ThreadProfileScope,

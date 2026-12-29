@@ -68,6 +68,8 @@ use std::sync::Arc;
 use tracing::{error, info};
 use zeroize::Zeroizing;
 
+pub(in crate::admin) mod v5;
+
 const LOG_COMPONENT_ADMIN: &str = "admin";
 const LOG_SUBSYSTEM_KMS_BACKUP: &str = "kms_backup";
 const EVENT_ADMIN_KMS_BACKUP: &str = "admin_kms_backup";
@@ -784,6 +786,7 @@ fn execute_restore<'a>(
     request: &'a KmsRestoreRequest,
 ) -> BoxFuture<'a, Result<LocalRestoreReport, Failure>> {
     Box::pin(async move {
+        let _guard = context.service_manager.admin_write().await;
         // A live service holds the key directory open and caches what it has
         // already read, so a restore underneath it could publish material the
         // running process never observes. Refusing is the only outcome that keeps
@@ -823,6 +826,7 @@ fn execute_restore_abort<'a>(
     request: &'a KmsRestoreAbortRequest,
 ) -> BoxFuture<'a, Result<KmsRestoreAbortResponse, Failure>> {
     Box::pin(async move {
+        let _guard = context.service_manager.admin_write().await;
         let local = context.local_config()?;
         let target = local.key_dir.display().to_string();
         if request.confirm_target_key_dir != target {
@@ -843,9 +847,38 @@ fn execute_restore_abort<'a>(
     })
 }
 
+/// Check the same prerequisites as export without creating a bundle or
+/// exposing the storage paths, key identifiers or a backend failure message.
+pub(super) async fn export_readiness(manager: &KmsServiceManager, deployment: Option<&str>) -> S3Result<&'static str> {
+    let snapshot = manager.admin_snapshot(false);
+    let config = manager.get_config().await;
+    if manager.admin_snapshot(false).revision != snapshot.revision {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    let Some(config) = config else {
+        return Ok("NOT_CONFIGURED");
+    };
+    if !matches!(config.backend, KmsBackend::Local)
+        || declared_responsibility(&config.backend) != Some(BackupResponsibility::FullMaterial)
+    {
+        return Ok("UNSUPPORTED");
+    }
+    if snapshot.service.is_none() || deployment.is_none_or(str::is_empty) || BackupEnvironment::from_env(&config).is_err() {
+        return Ok("UNAVAILABLE");
+    }
+    Ok("READY")
+}
+
 fn backup_status() -> BoxFuture<'static, KmsBackupStatusResponse> {
+    backup_status_for(current_kms_runtime_service_manager(), current_deployment_id())
+}
+
+fn backup_status_for(
+    manager: Option<Arc<KmsServiceManager>>,
+    deployment: Option<String>,
+) -> BoxFuture<'static, KmsBackupStatusResponse> {
     Box::pin(async move {
-        let Some(service_manager) = current_kms_runtime_service_manager() else {
+        let Some(service_manager) = manager else {
             return KmsBackupStatusResponse {
                 service_status: "unavailable".to_string(),
                 backend: None,
@@ -863,7 +896,7 @@ fn backup_status() -> BoxFuture<'static, KmsBackupStatusResponse> {
 
         let status = service_manager.get_status().await;
         let config = service_manager.get_config().await;
-        let deployment_identity = current_deployment_id().filter(|id| !id.is_empty());
+        let deployment_identity = deployment.filter(|id| !id.is_empty());
 
         let (backend, responsibility, target_key_dir) = match &config {
             Some(config) => (
@@ -1202,7 +1235,7 @@ mod tests {
         BASE64.decode_to_vec(TEST_KEK_B64).expect("test KEK must decode")
     }
 
-    fn local_config(key_dir: PathBuf) -> KmsConfig {
+    pub(super) fn local_config(key_dir: PathBuf) -> KmsConfig {
         KmsConfig::local(key_dir).with_insecure_development_defaults()
     }
 
@@ -1251,7 +1284,7 @@ mod tests {
         BackupEnvironment::build(root, TEST_KEK_B64, "backup-kek-test".to_string(), 1, config).expect("environment should build")
     }
 
-    fn backup_context(root: PathBuf, config: KmsConfig) -> BackupContext {
+    pub(super) fn backup_context(root: PathBuf, config: KmsConfig) -> BackupContext {
         let environment = environment(root, &config);
         BackupContext {
             service_manager: Arc::new(KmsServiceManager::new()),
@@ -1261,7 +1294,7 @@ mod tests {
         }
     }
 
-    async fn manager_with_keys(config: &KmsConfig, key_names: &[&str]) -> KmsManager {
+    pub(super) async fn manager_with_keys(config: &KmsConfig, key_names: &[&str]) -> KmsManager {
         let backend = Arc::new(
             LocalKmsBackend::new(config.clone())
                 .await

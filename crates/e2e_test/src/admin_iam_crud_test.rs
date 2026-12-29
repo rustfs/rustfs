@@ -171,9 +171,16 @@ async fn assert_admin_status(
     context: &str,
 ) -> TestResult {
     let (access_key, secret_key, session_token) = credentials;
-    let (status, response) =
-        admin_request_with_session_token(&env.url, http::Method::POST, path, Some(body), access_key, secret_key, session_token)
-            .await?;
+    let (status, response) = admin_request_with_session_token(
+        &env.management_url()?,
+        http::Method::POST,
+        path,
+        Some(body),
+        access_key,
+        secret_key,
+        session_token,
+    )
+    .await?;
     assert_eq!(status, expected, "{context}: got {status}: {response}");
     if expected == StatusCode::FORBIDDEN {
         assert!(response.contains("AccessDenied"), "{context}: expected AccessDenied body, got {response}");
@@ -185,7 +192,7 @@ async fn assert_admin_status(
 async fn test_update_service_account_enforces_owner_and_parent_scope() -> TestResult {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     let parent = "updateparent";
@@ -330,7 +337,7 @@ async fn test_update_service_account_enforces_owner_and_parent_scope() -> TestRe
     );
 
     let (missing_status, missing_body) = admin_request(
-        &env.url,
+        &env.management_url()?,
         http::Method::POST,
         "/rustfs/admin/v3/update-service-account?accessKey=missing-service-account",
         Some(serde_json::json!({}).to_string()),
@@ -351,7 +358,7 @@ async fn test_update_service_account_enforces_owner_and_parent_scope() -> TestRe
 #[tokio::test]
 async fn test_delegated_service_account_creation_through_console_sessions() -> TestResult {
     init_logging();
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server_without_cleanup(vec![]).await?;
     let bucket = "delegated-backups";
     let target = "backup-user";
@@ -361,6 +368,7 @@ async fn test_delegated_service_account_creation_through_console_sessions() -> T
     let wildcard_secret = "adminSecret123";
     let s3 = env.create_s3_client();
     s3.create_bucket().bucket(bucket).send().await?;
+    let management_url = env.management_url()?;
     for (name, secret) in [
         (target, "backupSecret123"),
         (operator, operator_secret),
@@ -424,7 +432,7 @@ async fn test_delegated_service_account_creation_through_console_sessions() -> T
         let caller = session.credentials().ok_or("missing console session")?;
         let create = |user: &str| {
             admin_request_with_session_token(
-                &env.url,
+                &management_url,
                 http::Method::PUT,
                 "/rustfs/admin/v3/add-service-account",
                 Some(serde_json::json!({"targetUser":user}).to_string()),
@@ -463,7 +471,7 @@ async fn test_delegated_service_account_creation_through_console_sessions() -> T
         .await?;
     let caller = restricted.credentials().ok_or("missing restricted root session")?;
     let (status, _) = admin_request_with_session_token(
-        &env.url,
+        &management_url,
         http::Method::PUT,
         "/rustfs/admin/v3/add-service-account",
         Some(serde_json::json!({"targetUser":target}).to_string()),
@@ -482,7 +490,7 @@ async fn test_delegated_service_account_creation_through_console_sessions() -> T
 async fn test_admin_user_policy_service_account_crud_lifecycle() -> TestResult {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     let bucket = "peri2-crud";
@@ -702,7 +710,7 @@ async fn test_admin_user_policy_service_account_crud_lifecycle() -> TestResult {
     )
     .await?;
     let (status, _) = admin_request(
-        &env.url,
+        &env.management_url()?,
         http::Method::GET,
         &format!("/rustfs/admin/v3/info-canned-policy?name={policy}"),
         None,
@@ -723,7 +731,7 @@ async fn test_admin_user_policy_service_account_crud_lifecycle() -> TestResult {
 async fn test_admin_iam_endpoints_deny_non_admin_credential() -> TestResult {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
     let limited = "peri2limited";
@@ -779,7 +787,7 @@ async fn test_admin_iam_endpoints_deny_non_admin_credential() -> TestResult {
     ];
 
     for (method, path, body) in probes {
-        let (status, text) = admin_request(&env.url, method.clone(), &path, body, limited, limited_secret).await?;
+        let (status, text) = admin_request(&env.management_url()?, method.clone(), &path, body, limited, limited_secret).await?;
         assert_eq!(
             status,
             StatusCode::FORBIDDEN,

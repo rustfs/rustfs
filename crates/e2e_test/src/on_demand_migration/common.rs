@@ -330,7 +330,7 @@ impl OdmTestEnv {
     /// caller-supplied entry with the same name wins.
     pub async fn start_with(options: OdmEnvOptions<'_>) -> Result<Self, BoxError> {
         let source = FakeS3Target::start_with_options(options.source).await?;
-        let mut rustfs = RustFSTestEnvironment::new().await?;
+        let mut rustfs = RustFSTestEnvironment::new_with_management().await?;
         let mut env: Vec<(&str, &str)> = ODM_SERVER_ENV.to_vec();
         for (name, value) in &options.env {
             match env.iter_mut().find(|(existing, _)| existing == name) {
@@ -500,7 +500,7 @@ impl OdmTestEnv {
         path_and_query: &str,
         body: Option<serde_json::Value>,
     ) -> Result<AdminResponse, BoxError> {
-        let url = format!("{}{ODM_ADMIN_ROUTE}{path_and_query}", self.rustfs.url);
+        let url = format!("{}{ODM_ADMIN_ROUTE}{path_and_query}", self.rustfs.admin_url());
         let body = body.map(|value| serde_json::to_vec(&value)).transpose()?;
         let content_type = body.is_some().then_some("application/json");
         let response = signed_request(method, &url, &self.rustfs.access_key, &self.rustfs.secret_key, body, content_type).await?;
@@ -811,7 +811,7 @@ pub fn fake_source_client(source: &FakeS3Target) -> Client {
 /// spawned the same way `reliant::tiering` starts its cold tier; the process
 /// is stopped and its directory removed when the returned environment drops.
 pub async fn start_source_rustfs() -> Result<RustFSTestEnvironment, BoxError> {
-    let mut source = RustFSTestEnvironment::new().await?;
+    let mut source = RustFSTestEnvironment::new_with_management().await?;
     source.start_rustfs_server_without_cleanup(vec![]).await?;
     Ok(source)
 }
@@ -820,7 +820,7 @@ pub async fn start_source_rustfs() -> Result<RustFSTestEnvironment, BoxError> {
 /// second server too, so it can be given a source of its own (the anti-loop
 /// scenario chains two migrating servers).
 pub async fn start_source_rustfs_with_odm() -> Result<RustFSTestEnvironment, BoxError> {
-    let mut source = RustFSTestEnvironment::new().await?;
+    let mut source = RustFSTestEnvironment::new_with_management().await?;
     source
         .start_rustfs_server_without_cleanup_with_env(&[(ODM_MODULE_SWITCH_ENV, "true"), (ALLOW_LOOPBACK_SOURCE_ENV, "true")])
         .await?;

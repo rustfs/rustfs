@@ -59,6 +59,9 @@ cat > "${PKG_DIR}/DEBIAN/conffiles" << 'CONFFILES'
 /etc/default/rustfs
 CONFFILES
 
+./scripts/release/package_service_scripts.sh before-install > "${PKG_DIR}/DEBIAN/preinst"
+chmod 755 "${PKG_DIR}/DEBIAN/preinst"
+
 ./scripts/release/package_service_scripts.sh after-install > "${PKG_DIR}/DEBIAN/postinst"
 chmod 755 "${PKG_DIR}/DEBIAN/postinst"
 

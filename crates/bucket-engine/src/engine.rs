@@ -65,6 +65,15 @@ pub struct EngineObject {
     pub rdma_bytes: Option<u64>,
 }
 
+/// Result of checking a whole object without returning its contents.
+/// A transport, storage or integrity failure is an engine error, never a miss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ReadVerification {
+    Readable(u64),
+    Missing,
+    Exhausted,
+}
+
 /// How a PUT delivers its value: inline in `body`, or by RDMA from the
 /// client's buffer when `rdma` is set (then `body` is empty and
 /// `content_length` is the size to pull).
@@ -86,6 +95,11 @@ pub struct CustomResponse {
     pub body: Bytes,
     pub headers: Vec<(String, String)>,
 }
+
+/// A single-use, process-local deletion of an observed generation. Run on a
+/// blocking thread under the bucket binding fence. False means the selected
+/// entry or its owner changed and no tombstone was written.
+pub type PreparedLocalDelete = Box<dyn FnOnce() -> EngineResult<bool> + Send>;
 
 /// A bucket engine. The framework authenticates and authorizes every request
 /// before calling an engine, refuses object operations the engine's descriptor
@@ -139,6 +153,11 @@ pub trait BucketEngine: Send + Sync + 'static {
         Err(self.unsupported("HeadObject"))
     }
 
+    /// Verify the complete stored value without warming a cache or modifying the index.
+    async fn verify_object_read(&self, _bucket: &BucketContext, _key: &str) -> EngineResult<ReadVerification> {
+        Err(self.unsupported("VerifyObjectRead"))
+    }
+
     async fn put_object(
         &self,
         _bucket: &BucketContext,
@@ -147,6 +166,12 @@ pub trait BucketEngine: Send + Sync + 'static {
         _meta: ObjectWriteMeta,
     ) -> EngineResult<EngineObjectInfo> {
         Err(self.unsupported("PutObject"))
+    }
+
+    /// Select the exact local entry without mutating it. Engines without a
+    /// generation fence must not fall back to unconditional deletion.
+    fn prepare_local_delete(&self, _bucket: &BucketContext, _key: &str) -> EngineResult<PreparedLocalDelete> {
+        Err(self.unsupported("PrepareLocalDelete"))
     }
 
     async fn delete_object(&self, _bucket: &BucketContext, _key: &str) -> EngineResult<()> {
@@ -246,10 +271,18 @@ mod tests {
         ));
         assert!(matches!(engine.head_object(&bucket, "k").await, Err(EngineError::Unsupported { .. })));
         assert!(matches!(
+            engine.verify_object_read(&bucket, "k").await,
+            Err(EngineError::Unsupported { ref operation, .. }) if operation == "VerifyObjectRead"
+        ));
+        assert!(matches!(
             engine
                 .put_object(&bucket, "k", Bytes::new(), ObjectWriteMeta::default())
                 .await,
             Err(EngineError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            engine.prepare_local_delete(&bucket, "k"),
+            Err(EngineError::Unsupported { ref operation, .. }) if operation == "PrepareLocalDelete"
         ));
         assert!(matches!(engine.delete_object(&bucket, "k").await, Err(EngineError::Unsupported { .. })));
         assert!(matches!(

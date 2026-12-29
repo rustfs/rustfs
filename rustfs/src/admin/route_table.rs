@@ -23,7 +23,7 @@
 //!
 //! Upstream: `router::S3Router` registers routes and dispatches through it.
 
-use crate::server::{ADMIN_PREFIX, MINIO_ADMIN_PREFIX, is_admin_path};
+use crate::server::{ADMIN_PREFIX, MINIO_ADMIN_PREFIX, has_path_prefix, is_admin_path};
 use hyper::Method;
 use matchit::Router;
 
@@ -33,8 +33,21 @@ pub(crate) struct RouteTable<T> {
     registered_routes: Vec<String>,
 }
 
+/// Reserve both spellings before legacy path normalization. Only the RustFS
+/// spelling has routes, including for future byte transfers.
+pub(crate) fn is_admin_v5_path(path: &str) -> bool {
+    path.strip_prefix(ADMIN_PREFIX)
+        .or_else(|| path.strip_prefix(MINIO_ADMIN_PREFIX))
+        .is_some_and(|suffix| {
+            ["/v5", "/media/v5", "/auth/v5", "/peer/v5"]
+                .iter()
+                .any(|prefix| has_path_prefix(suffix, prefix))
+        })
+}
+
 pub(crate) fn canonicalize_admin_path(path: &str) -> std::borrow::Cow<'_, str> {
     if is_admin_path(path)
+        && !is_admin_v5_path(path)
         && let Some(suffix) = path.strip_prefix(MINIO_ADMIN_PREFIX)
     {
         return std::borrow::Cow::Owned(format!("{ADMIN_PREFIX}{suffix}"));
@@ -81,6 +94,13 @@ impl<T> RouteTable<T> {
         self.registered_routes.push(registered_path);
 
         Ok(())
+    }
+
+    pub(crate) fn remove(&mut self, method: &Method, path: &str) -> bool {
+        let key = route_key(method, path);
+        #[cfg(test)]
+        self.registered_routes.retain(|registered| registered != &key);
+        self.router.remove(key).is_some()
     }
 
     /// Looks up a key built by [`route_key_canonical`] or [`route_key`].

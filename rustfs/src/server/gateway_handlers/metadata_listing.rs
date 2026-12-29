@@ -101,6 +101,16 @@ impl Listings {
             .ok_or_else(|| handler_error(s3_error!(InternalError, "the listing names no bucket")))?
             .as_str()
             .to_owned();
+        let app_ctx = self.server_ctx.app_context();
+        if crate::app::express_usecase::ExpressUsecase::resolve_directory_target(app_ctx.as_deref(), &bucket)
+            .await
+            .is_some()
+        {
+            return Err(handler_error(s3_error!(
+                NotImplemented,
+                "Metadata listing is not supported on S3 Express One Zone directory buckets"
+            )));
+        }
         let authorized = metadata_listing::authorize(&mut envelope, O::LISTING, &bucket).await;
         let deferred = request.sse().deferred_refusal().map(|refusal| refusal.error().clone());
         super::authorized_then(authorized, deferred, || {

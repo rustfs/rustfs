@@ -133,13 +133,15 @@ mod acl;
 mod core;
 pub(crate) use self::core::requested_location_constraint;
 mod cors;
+pub(crate) use cors::replace_bucket_cors;
 #[cfg(test)]
 mod delete_config_tests;
 mod encryption;
+pub(crate) use encryption::replace_bucket_encryption;
 #[cfg(test)]
 mod guards;
 mod lifecycle;
-pub(crate) use lifecycle::{PreparedLifecycleConfiguration, validate_lifecycle_rule_status};
+pub(crate) use lifecycle::{PreparedLifecycleConfiguration, replace_bucket_standard_lifecycle, validate_lifecycle_rule_status};
 mod list_object_versions;
 pub(crate) mod list_objects;
 mod listing;
@@ -147,12 +149,16 @@ mod logging;
 mod notification;
 pub(crate) use notification::NotificationDestination;
 mod object_lock;
-pub(crate) use object_lock::validate_object_lock_configuration_input;
+pub(crate) use object_lock::{replace_bucket_object_lock_retention, validate_object_lock_configuration_input};
+pub(crate) use versioning::replace_bucket_versioning_status;
 mod policy;
+pub(crate) use policy::{bucket_policy_has_unconditional_public_grant, replace_bucket_policy};
 mod public_access_block;
 mod replication;
+pub(crate) use replication::validate_replication_config_targets;
 mod request_payment;
 mod tagging;
+pub(crate) use tagging::replace_bucket_tags;
 #[cfg(test)]
 mod test_support;
 mod versioning;
@@ -266,7 +272,7 @@ fn to_internal_error(err: impl Display) -> S3Error {
     S3Error::with_message(S3ErrorCode::InternalError, format!("{err}"))
 }
 
-fn sr_bucket_meta_item(bucket: String, item_type: &str) -> SRBucketMeta {
+pub(crate) fn sr_bucket_meta_item(bucket: String, item_type: &str) -> SRBucketMeta {
     SRBucketMeta {
         bucket,
         r#type: item_type.to_string(),
@@ -366,7 +372,7 @@ fn record_bucket_metadata_reload(bucket: &str, completed: bool, operation: &'sta
     });
 }
 
-fn notify_bucket_metadata_reload_with_context(
+pub(crate) fn notify_bucket_metadata_reload_with_context(
     bucket: String,
     operation: &'static str,
     request_context: Option<request_context::RequestContext>,

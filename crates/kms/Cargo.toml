@@ -52,6 +52,7 @@ chacha20poly1305 = { workspace = true }
 rand = { workspace = true, features = ["serde"] }
 base64-simd = { workspace = true }
 hex-simd = { workspace = true }
+same-file = { workspace = true }
 sha2 = { workspace = true }
 subtle = { workspace = true }
 zeroize = { workspace = true, features = ["derive"] }

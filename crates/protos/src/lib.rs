@@ -20,6 +20,8 @@ pub mod compat_manifest;
 #[allow(unsafe_code)]
 mod generated;
 pub mod heal_control;
+mod iam_cache;
+pub use iam_cache::{IamCacheRevision, canonical_iam_cache_response_body};
 mod runtime_sources;
 
 use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioIo};
@@ -351,6 +353,9 @@ pub const REPLACEMENT_RECOVERY_STATUS_PROTOCOL_VERSION: u32 = 2;
 pub const HEAL_CONTROL_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-heal-control-capability-v4\0";
 pub const REMOTE_VERSION_STATE_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-tier-remote-version-state-capability-v1\0";
 pub const RESTORE_COPYBACK_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-restore-copyback-capability-v1\0";
+/// Independent challenge for the directory writer. The cross-pool probe's
+/// version does not grant permission to publish v8 directory checkpoints.
+pub const DIRECTORY_WRITER_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-directory-writer-capability-v2\0";
 pub const CROSS_POOL_FENCE_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-cross-pool-fence-capability-v1\0";
 pub const MRF_LIFECYCLE_READER_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-mrf-lifecycle-reader-capability-v1\0";
 pub const ILM_RECOVERY_EXPORT_CAPABILITY_PROBE_PREFIX: &[u8] = b"rustfs-ilm-recovery-export-capability-v1\0";
@@ -406,6 +411,11 @@ pub fn restore_copyback_capability_probe(nonce: &[u8; 16]) -> Vec<u8> {
 pub fn is_restore_copyback_capability_probe(command: &[u8]) -> bool {
     command.len() == RESTORE_COPYBACK_CAPABILITY_PROBE_PREFIX.len() + 16
         && command.starts_with(RESTORE_COPYBACK_CAPABILITY_PROBE_PREFIX)
+}
+
+pub fn is_directory_writer_capability_probe(command: &[u8]) -> bool {
+    command.len() == DIRECTORY_WRITER_CAPABILITY_PROBE_PREFIX.len() + 32 + 16
+        && command.starts_with(DIRECTORY_WRITER_CAPABILITY_PROBE_PREFIX)
 }
 
 pub fn is_cross_pool_fence_capability_probe(command: &[u8]) -> bool {
@@ -1088,6 +1098,12 @@ pub const PEER_RESTSIGNAL: &str = "signal";
 pub const PEER_RESTSUB_SYS: &str = "sub-sys";
 pub const PEER_RESTDRY_RUN: &str = "dry-run";
 
+/// This dedicated subsystem binds the requested revision and acknowledgement
+/// challenge without changing the request shape of established signals.
+pub const KMS_RELOAD_V5: &str = "kms_reload_v5";
+pub const KMS_RELOAD_CHALLENGE: &str = "kms-reload-challenge";
+pub const KMS_RELOAD_PROOF: &str = "kms-reload-proof";
+
 /// A stable semantic body for a side-effecting unary RPC.
 ///
 /// Implementations deliberately enumerate handler-consumed fields instead of re-encoding the
@@ -1153,6 +1169,10 @@ impl_canonical_mutation_body!(
         body.push_optional_str(vars.and_then(|vars| vars.get(PEER_RESTSIGNAL).map(String::as_str)))?;
         body.push_optional_str(vars.and_then(|vars| vars.get(PEER_RESTSUB_SYS).map(String::as_str)))?;
         body.push_optional_str(vars.and_then(|vars| vars.get(PEER_RESTDRY_RUN).map(String::as_str)))?;
+        if let Some(vars) = vars.filter(|vars| vars.get(PEER_RESTSUB_SYS).is_some_and(|subsystem| subsystem == KMS_RELOAD_V5)) {
+            body.push_optional_str(vars.get(KMS_RELOAD_CHALLENGE).map(String::as_str))?;
+            body.push_optional_str(vars.get(KMS_RELOAD_PROOF).map(String::as_str))?;
+        }
     }
 );
 impl_canonical_mutation_body!(
@@ -2686,6 +2706,32 @@ mod non_disk_mutation_canonical_tests {
         }
         SignalServiceRequest {
             vars: Some(Mss { value }),
+        }
+    }
+
+    #[test]
+    fn kms_reload_signal_binds_each_optional_field_without_changing_other_subsystems() {
+        let request = |subsystem: &str, challenge: Option<&str>, proof: Option<&str>| {
+            let mut request = signal_request(Some("2"), Some(subsystem), Some("false"));
+            let vars = &mut request.vars.as_mut().expect("signal variables").value;
+            for (key, value) in [("kms-reload-challenge", challenge), ("kms-reload-proof", proof)] {
+                if let Some(value) = value {
+                    vars.insert(key.to_owned(), value.to_owned());
+                }
+            }
+            request.canonical_body().expect("small signal body")
+        };
+        let original = request("kms_reload_v5", Some("challenge"), Some("proof"));
+        for (challenge, proof) in [
+            (None, Some("proof")),
+            (Some("challenge"), None),
+            (Some("different"), Some("proof")),
+            (Some("challenge"), Some("different")),
+        ] {
+            assert_ne!(original, request("kms_reload_v5", challenge, proof));
+        }
+        for other in ["kms", "scanner"] {
+            assert_eq!(request(other, None, None), request(other, Some("challenge"), Some("proof")));
         }
     }
 

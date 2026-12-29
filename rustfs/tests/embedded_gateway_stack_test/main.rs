@@ -27,6 +27,7 @@ mod bucket_configs;
 mod bucket_core;
 mod bucket_engine;
 mod bucket_replication_lifecycle;
+mod express;
 mod hourly_lifecycle;
 mod listing_multipart;
 mod object_attributes;
@@ -87,6 +88,7 @@ const MATRIX: &[&[MatrixRow]] = &[
     object_write::MATRIX,
     object_commit::MATRIX,
     object_misc::MATRIX,
+    express::MATRIX,
 ];
 
 fn matrix() -> impl Iterator<Item = &'static MatrixRow> {
@@ -182,16 +184,18 @@ where
     });
 }
 
-/// Starts an embedded server on a free port. A host without a free port fails the test rather
-/// than passing it unobserved.
-async fn start_server() -> Result<RustFSServer, String> {
+fn server_builder() -> RustFSServerBuilder {
     let port = find_available_port().expect("a free local port");
-    let started = RustFSServerBuilder::new()
+    RustFSServerBuilder::new()
         .address(format!("127.0.0.1:{port}"))
         .access_key(ROOT_ACCESS_KEY)
         .secret_key(ROOT_SECRET_KEY)
-        .build()
-        .await;
+}
+
+/// Starts an embedded server on a free port. A host without a free port fails the test rather
+/// than passing it unobserved.
+async fn start_server() -> Result<RustFSServer, String> {
+    let started = server_builder().build().await;
     // Both renderings: the refusal's text may be in either.
     started.map_err(|error| format!("{error} {error:?}"))
 }
@@ -369,6 +373,7 @@ async fn every_served_operation_serves_root_and_refuses_the_callers_it_cannot_ad
     create_user_without_a_policy(NO_POLICY_USER).await;
     let endpoint = server.endpoint();
     let root = s3_client(&endpoint, server.access_key(), server.secret_key());
+    express::seed_matrix(&root).await;
     // The caller, its client, the code it is refused with, and whether authentication refuses it
     // before any operation is known.
     let refused = [
@@ -476,9 +481,17 @@ async fn every_served_operation_serves_root_and_refuses_the_callers_it_cannot_ad
 
 #[test]
 fn the_refusal_matrix_holds_on_the_gateway_stack() {
-    bucket_access::with_notification_stack(GATEWAY, |server| {
-        every_served_operation_serves_root_and_refuses_the_callers_it_cannot_admit(server, false)
-    });
+    temp_env::with_vars(
+        [
+            ("RUSTFS_ZONE_ID", Some(express::MATRIX_ZONE_ID)),
+            ("RUSTFS_SSE_S3_MASTER_KEY", Some(express::MATRIX_SSE_MASTER_KEY)),
+        ],
+        || {
+            bucket_access::with_notification_stack(GATEWAY, |server| {
+                every_served_operation_serves_root_and_refuses_the_callers_it_cannot_admit(server, false)
+            });
+        },
+    );
 }
 
 /// Names RustFS creates and the AWS bucket grammar refuses. An IP-shaped name such as `256.1.1.1`

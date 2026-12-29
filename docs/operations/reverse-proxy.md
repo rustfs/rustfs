@@ -8,9 +8,13 @@ RustFS speaks plain S3 over HTTP/1.1 and HTTP/2. Most proxy problems are not Rus
 
 ## Embedded Console
 
-When publishing only the Console, forward its entire origin to the configured Console listener (default TCP port 9001), including the root path and bucket paths. The default embedded Console uses that origin for S3 requests, uploads, previews and presigned downloads. These requests use the normal S3 authentication and bucket policies. The Console listener sandboxes object content and serves executable media types as binary downloads. Use the S3 listener for applications that need the original HTTP representation of every object type.
+With `RUSTFS_ADMIN_LEGACY_ON_S3=false`, route the Console and Admin V5 to the management listener (default port 9001). Route STS and S3 to the data listener (default port 9000). Sending every request to the management listener makes the Console load but causes login to fail when the browser posts the token exchange to `/`.
 
-To expose the Console and the requests it makes under one path prefix, set `RUSTFS_CONSOLE_API_PREFIX`; the proxy forwards the prefixed paths unchanged, as described in "Console API prefix" in `crates/config/README.md`. Unprefixed `/rustfs/admin/v3/oidc/` requests from the current bundled console and unprefixed S3 clients still need to reach the same listener when those features are used.
+For separate public origins, set both `RUSTFS_CONSOLE_S3_ENDPOINT` and `RUSTFS_CONSOLE_STS_ENDPOINT` to their browser-facing URLs. Include the Console origin in `RUSTFS_CORS_ALLOWED_ORIGINS` on the data service. See [Browser endpoints for the embedded Console](../../crates/config/README.md#browser-endpoints-for-the-embedded-console) for an example. An existing same-origin proxy can keep both settings unset if it already routes STS, signed S3 requests and presigned downloads to the data listener. Preserve the signed host and path.
+
+To expose the Console APIs under one prefix, set `RUSTFS_CONSOLE_API_PREFIX` and forward the prefixed paths unchanged as described in [Console API prefix](../../crates/config/README.md#console-api-prefix). Route V5 browser login paths under `/rustfs/admin/auth/v5/oidc/` to the management listener with the same prefix. Keep authorization and callback requests on the same node.
+
+When `RUSTFS_ADMIN_LEGACY_ON_S3` is unset, the legacy Console listener also handles S3 requests, uploads, previews and presigned downloads. It enforces S3 authentication and bucket policies, sandboxes object content and serves executable media types as binary downloads. Use the S3 listener for applications that need the original HTTP representation of every object type.
 
 ## Experimental HTTP/3
 

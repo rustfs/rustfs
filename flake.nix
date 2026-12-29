@@ -32,7 +32,34 @@
         "aarch64-linux"
         "aarch64-darwin"
       ];
-      forAllSystems = nixpkgs.lib.genAttrs systems;
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system:
+        let
+          overlays = [ (import rust-overlay) ];
+          pkgs = import nixpkgs { inherit system overlays; };
+
+          # Use the latest stable rust toolchain
+          rustToolchain = pkgs.rust-bin.stable.latest.default.override {
+            extensions = [
+              "rust-src"
+              "rust-analyzer"
+              "clippy"
+              "rustfmt"
+            ];
+          };
+        in
+        f {
+          inherit system pkgs rustToolchain;
+          nativeBuildInputs = with pkgs; [
+            pkg-config
+            protobuf
+          ];
+
+          buildInputs = with pkgs; [
+            aws-lc
+            zstd
+          ];
+        }
+      );
     in
     {
       nixosModules.rustfs = import ./nix/rustfs-module.nix {
@@ -53,21 +80,8 @@
         };
 
       packages = forAllSystems (
-        system:
+        { system, pkgs, rustToolchain, nativeBuildInputs, buildInputs }:
         let
-          overlays = [ (import rust-overlay) ];
-          pkgs = import nixpkgs { inherit system overlays; };
-
-          # Use the latest stable rust toolchain
-          rustToolchain = pkgs.rust-bin.stable.latest.default.override {
-            extensions = [
-              "rust-src"
-              "rust-analyzer"
-              "clippy"
-              "rustfmt"
-            ];
-          };
-
           rustPlatform = pkgs.makeRustPlatform {
             cargo = rustToolchain;
             rustc = rustToolchain;
@@ -77,7 +91,7 @@
 
           rustfs = rustPlatform.buildRustPackage {
             pname = "rustfs";
-            version = "1.0.8";
+            version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
             src = ./.;
 
@@ -86,16 +100,7 @@
               allowBuiltinFetchGit = true;
             };
 
-            nativeBuildInputs = with pkgs; [
-              pkg-config
-              protobuf
-            ];
-
-            buildInputs = with pkgs; [
-              aws-lc
-              openssl
-              zstd
-            ];
+            inherit nativeBuildInputs buildInputs;
 
             # Gateway crates include files from their workspace's shared generated directory.
             prePatch = ''
@@ -171,27 +176,15 @@
       );
 
       devShells = forAllSystems (
-        system:
-        let
-          overlays = [ (import rust-overlay) ];
-          pkgs = import nixpkgs { inherit system overlays; };
-          rustToolchain = pkgs.rust-bin.stable.latest.default.override {
-            extensions = [
-              "rust-src"
-              "rust-analyzer"
-              "clippy"
-              "rustfmt"
-            ];
-          };
-        in
+        { pkgs, rustToolchain, nativeBuildInputs, buildInputs, ... }:
         {
           default = pkgs.mkShell {
-            packages = [
-              rustToolchain
-              pkgs.pkg-config
-              pkgs.protobuf
-              pkgs.openssl
-            ];
+            inherit nativeBuildInputs buildInputs;
+            packages = [ rustToolchain ];
+
+            # Match the system library policy of cargoSetupHook in buildRustPackage.
+            AWS_LC_SYS_USE_SYSTEM = "1";
+            ZSTD_SYS_USE_PKG_CONFIG = "1";
 
             PROTOC = "${pkgs.protobuf}/bin/protoc";
           };

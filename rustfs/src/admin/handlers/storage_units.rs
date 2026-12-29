@@ -14,6 +14,10 @@
 
 //! Deployment-wide Console storage-unit preference, stored in the shared server config.
 
+mod update_v5;
+
+pub struct UpdateStorageUnitsV5Handler;
+
 use super::supervise_admin_mutation;
 use crate::admin::auth::{
     AdminResourceScope, authenticate_envelope_credentials_with_context, authorize_admin_envelope_with_context_and_scope,
@@ -85,11 +89,24 @@ fn mode_from_config(config: &Config) -> S3Result<StorageUnitMode> {
     }
 }
 
+impl StorageUnitMode {
+    fn persisted(self) -> &'static str {
+        match self {
+            Self::Binary => "binary",
+            Self::Decimal => "decimal",
+        }
+    }
+
+    fn v5(self) -> &'static str {
+        match self {
+            Self::Binary => "BINARY",
+            Self::Decimal => "DECIMAL",
+        }
+    }
+}
+
 fn set_mode(config: &mut Config, mode: StorageUnitMode) {
-    let value = match mode {
-        StorageUnitMode::Binary => "binary",
-        StorageUnitMode::Decimal => "decimal",
-    };
+    let value = mode.persisted();
     config
         .0
         .entry(SUBSYSTEM.to_owned())
@@ -100,8 +117,11 @@ fn set_mode(config: &mut Config, mode: StorageUnitMode) {
 }
 
 fn response(mode: StorageUnitMode, can_update: bool, request_id: Option<&http::HeaderValue>) -> S3Result<AdminResponse> {
-    let body = serde_json::to_vec(&StorageUnitsResponse { mode, can_update })
-        .map_err(|_| s3_error!(InternalError, "failed to serialize storage units response"))?;
+    json_response(&StorageUnitsResponse { mode, can_update }, request_id)
+}
+
+fn json_response(payload: &impl Serialize, request_id: Option<&http::HeaderValue>) -> S3Result<AdminResponse> {
+    let body = serde_json::to_vec(payload).map_err(|_| s3_error!(InternalError, "failed to serialize storage units response"))?;
     let mut headers = HeaderMap::new();
     headers.insert(
         CONTENT_TYPE,
@@ -127,36 +147,58 @@ fn storage_config_error(error: StorageError) -> S3Error {
     ApiError::from(error).into()
 }
 
+async fn read_preference(req: &AdminRequest) -> S3Result<(StorageUnitsResponse, Option<String>)> {
+    let credentials = req
+        .credentials()
+        .ok_or_else(|| s3_error!(AccessDenied, "authentication required"))?;
+    let (caller, is_owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
+    let can_update = match authorize_authenticated_admin_envelope_with_context_and_scope(
+        req.envelope(),
+        &caller,
+        is_owner,
+        vec![Action::AdminAction(AdminAction::ConfigUpdateAdminAction)],
+        AdminResourceScope::bucket_object("", ""),
+    )
+    .await
+    {
+        Ok(_) => true,
+        Err(error) if error.code() == &S3ErrorCode::AccessDenied => false,
+        Err(error) => return Err(error),
+    };
+    let context =
+        app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(InternalError, "storage layer not initialized"))?;
+    let config = read_optional_admin_server_config(context.object_store())
+        .await
+        .map_err(storage_config_error)?;
+    let (mode, etag) = match config {
+        Some(read) => (mode_from_config(&read.config)?, read.generation.map(update_v5::etag)),
+        None => (StorageUnitMode::Binary, Some(update_v5::UNCONFIGURED.to_owned())),
+    };
+    Ok((StorageUnitsResponse { mode, can_update }, etag))
+}
+
 #[async_trait::async_trait]
 impl Operation for GetStorageUnitsHandler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let credentials = req
-            .credentials()
-            .ok_or_else(|| s3_error!(AccessDenied, "authentication required"))?;
-        let (caller, is_owner) = authenticate_envelope_credentials_with_context(credentials, req.envelope()).await?;
-        let can_update = match authorize_authenticated_admin_envelope_with_context_and_scope(
-            req.envelope(),
-            &caller,
-            is_owner,
-            vec![Action::AdminAction(AdminAction::ConfigUpdateAdminAction)],
-            AdminResourceScope::bucket_object("", ""),
+        let (preference, _) = read_preference(&req).await?;
+        json_response(&preference, req.headers().get("x-request-id"))
+    }
+}
+
+pub struct GetStorageUnitsV5Handler;
+
+#[async_trait::async_trait]
+impl Operation for GetStorageUnitsV5Handler {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        if req.uri().query().is_some_and(|query| !query.is_empty()) {
+            return Err(s3_error!(InvalidArgument, "storageUnits takes no query parameters"));
+        }
+        let (StorageUnitsResponse { mode, can_update }, etag) = read_preference(&req).await?;
+        let etag = etag.ok_or_else(|| s3_error!(ServiceUnavailable, "configuration generation unavailable"))?;
+        json_response(
+            &serde_json::json!({"name": "storageUnits", "mode": mode.v5(), "canUpdate": can_update, "etag": etag}),
+            req.headers().get("x-request-id"),
         )
-        .await
-        {
-            Ok(_) => true,
-            Err(error) if error.code() == &S3ErrorCode::AccessDenied => false,
-            Err(error) => return Err(error),
-        };
-        let context =
-            app_context_from_envelope(req.envelope()).ok_or_else(|| s3_error!(InternalError, "storage layer not initialized"))?;
-        let config = read_optional_admin_server_config(context.object_store())
-            .await
-            .map_err(storage_config_error)?;
-        let mode = match config {
-            Some(config) => mode_from_config(&config)?,
-            None => StorageUnitMode::Binary,
-        };
-        response(mode, can_update, req.headers().get("x-request-id"))
     }
 }
 
@@ -174,6 +216,7 @@ impl Operation for UpdateStorageUnitsHandler {
 /// The configuration permission for one PUT, bound to its serving store.
 /// There is no constructor without the scoped authorization check.
 pub(crate) struct AuthorizedStorageUnitsUpdate {
+    caller: [u8; 32],
     context: Arc<AppContext>,
     slot: Option<Arc<ServerContextSlot>>,
 }
@@ -181,13 +224,14 @@ pub(crate) struct AuthorizedStorageUnitsUpdate {
 impl AuthorizedStorageUnitsUpdate {
     pub(crate) async fn authorize(envelope: &RequestEnvelope) -> S3Result<Self> {
         let context = app_context_from_envelope(envelope);
-        authorize_admin_envelope_with_context_and_scope(
+        let credential = authorize_admin_envelope_with_context_and_scope(
             envelope,
             vec![Action::AdminAction(AdminAction::ConfigUpdateAdminAction)],
             AdminResourceScope::bucket_object("", ""),
         )
         .await?;
         let update = Self {
+            caller: super::operation_claims_v5::credential_digest(&credential),
             context: context.ok_or_else(|| s3_error!(ServiceUnavailable, "storage layer not initialized"))?,
             slot: envelope.server_context().cloned(),
         };
@@ -450,6 +494,12 @@ mod tests {
                     .credentials(key, secret, token)
                     .build()
             };
+            let v5 = |key: &str, secret: &str, token: Option<&str>| {
+                TestRequest::new(Method::GET, "/rustfs/admin/v5/storageUnits")
+                    .extension(slot.clone())
+                    .credentials(key, secret, token)
+                    .build()
+            };
             let put = |key: &str, secret: &str, token: Option<&str>, body: &'static str| {
                 TestRequest::new(Method::PUT, ROUTE)
                     .extension(slot.clone())
@@ -496,6 +546,13 @@ mod tests {
                 assert_eq!(error.code(), &expected);
                 let error = with_scoped_root_credentials(
                     Some(colliding_root(key)),
+                    GetStorageUnitsV5Handler.call(v5(key, secret, token), Params::new()),
+                )
+                .await
+                .expect_err("v5 GET must reject invalid credentials");
+                assert_eq!(error.code(), &expected);
+                let error = with_scoped_root_credentials(
+                    Some(colliding_root(key)),
                     UpdateStorageUnitsHandler {}.call(put(key, secret, token, r#"{"mode":"decimal"}"#), Params::new()),
                 )
                 .await
@@ -503,6 +560,7 @@ mod tests {
                 assert_eq!(error.code(), &expected);
             }
 
+            let mut original_etag = None;
             for (key, secret, token, can_update) in [
                 (VIEWER, USER_SECRET, None, false),
                 (EDITOR, USER_SECRET, None, true),
@@ -527,6 +585,23 @@ mod tests {
                         .expect("valid JSON");
                 assert_eq!(payload["can_update"], can_update);
                 assert_eq!(payload["mode"], "binary");
+
+                let (status, headers, mut body) = with_scoped_root_credentials(
+                    Some(colliding_root(key)),
+                    GetStorageUnitsV5Handler.call(v5(key, secret, token), Params::new()),
+                )
+                .await
+                .expect("v5 uses the same serving instance and permissions")
+                .into_parts();
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(headers[CACHE_CONTROL], "private, no-store");
+                let payload: serde_json::Value = serde_json::from_slice(&body.store_all_limited(1024).await.unwrap()).unwrap();
+                let etag = original_etag.get_or_insert_with(|| payload["etag"].as_str().unwrap().to_owned());
+                assert!(etag.starts_with('"') && etag.ends_with('"'));
+                assert_eq!(
+                    payload,
+                    serde_json::json!({"name":"storageUnits", "mode":"BINARY", "canUpdate":can_update, "etag":etag})
+                );
             }
 
             for (key, expected) in [(VIEWER, S3ErrorCode::AccessDenied), (EDITOR, S3ErrorCode::InvalidRequest)] {
@@ -554,6 +629,88 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
             let payload: serde_json::Value = serde_json::from_slice(&body.store_all_limited(1024).await.unwrap()).unwrap();
             assert_eq!(payload, serde_json::json!({ "mode": "decimal", "can_update": false }));
+
+            let (_, _, mut body) = GetStorageUnitsV5Handler
+                .call(v5(VIEWER, USER_SECRET, None), Params::new())
+                .await
+                .expect("read the legacy update through v5")
+                .into_parts();
+            let payload: serde_json::Value = serde_json::from_slice(&body.store_all_limited(1024).await.unwrap()).unwrap();
+            assert_eq!(payload["mode"], "DECIMAL");
+            assert_ne!(payload["etag"].as_str(), original_etag.as_deref());
+            assert_eq!(payload["canUpdate"], false);
+
+            // A v5 mutation must observe the generation produced by the v3
+            // writer. Two callers replaying one authorization share a commit.
+            let current = payload["etag"].as_str().unwrap();
+            let patch = |key: &str, mode: &str, etag: &str, id: uuid::Uuid| {
+                let uri = format!("/rustfs/admin/v5/storageUnits?updateMask=mode&requestId={id}");
+                TestRequest::new(Method::PATCH, uri.as_str())
+                    .extension(slot.clone())
+                    .credentials(key, USER_SECRET, None)
+                    .header("content-type", "application/json")
+                    .body(serde_json::to_vec(&serde_json::json!({"name":"storageUnits","mode":mode,"etag":etag})).unwrap())
+                    .build()
+            };
+            let id = uuid::Uuid::new_v4();
+            let apply = |key: &str, mode: &str, expected: &str| {
+                UpdateStorageUnitsV5Handler.call(patch(key, mode, expected, id), Params::new())
+            };
+            let denied = apply(VIEWER, "BINARY", current).await.unwrap_err();
+            assert_eq!(denied.code(), &S3ErrorCode::AccessDenied);
+            let stale = apply(EDITOR, "BINARY", original_etag.as_deref().unwrap()).await.unwrap_err();
+            assert_eq!(stale.code().as_str(), "EtagMismatch");
+            let (first, second) = tokio::join!(apply(EDITOR, "BINARY", current), apply(EDITOR, "BINARY", current));
+            let mut committed = None;
+            for response in [first, second] {
+                let (status, headers, mut body) = response.expect("commit or replay").into_parts();
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(headers[CACHE_CONTROL], "private, no-store");
+                let row: serde_json::Value = serde_json::from_slice(&body.store_all_limited(1024).await.unwrap()).unwrap();
+                assert_eq!(row["mode"], "BINARY");
+                assert_eq!(row["canUpdate"], true);
+                assert_ne!(row["etag"], current);
+                assert_eq!(&*committed.get_or_insert_with(|| row.clone()), &row);
+            }
+            let reused = apply(EDITOR, "DECIMAL", current).await.unwrap_err();
+            assert_eq!(reused.code().as_str(), "RequestIdReused");
+            let (_, _, mut body) = GetStorageUnitsV5Handler
+                .call(v5(EDITOR, USER_SECRET, None), Params::new())
+                .await
+                .unwrap()
+                .into_parts();
+            let after: serde_json::Value = serde_json::from_slice(&body.store_all_limited(1024).await.unwrap()).unwrap();
+            assert_eq!(Some(&after), committed.as_ref());
+            let unchanged = patch(EDITOR, "BINARY", after["etag"].as_str().unwrap(), uuid::Uuid::new_v4());
+            let (_, _, mut body) = UpdateStorageUnitsV5Handler
+                .call(unchanged, Params::new())
+                .await
+                .unwrap()
+                .into_parts();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body.store_all_limited(1024).await.unwrap()).unwrap(),
+                after
+            );
+            UpdateStorageUnitsHandler {}
+                .call(put(EDITOR, USER_SECRET, None, r#"{"mode":"decimal"}"#), Params::new())
+                .await
+                .unwrap();
+            let (_, _, mut body) = apply(EDITOR, "BINARY", current).await.unwrap().into_parts();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body.store_all_limited(1024).await.unwrap()).unwrap(),
+                after
+            );
+            let (_, _, mut body) = GetStorageUnitsV5Handler
+                .call(v5(EDITOR, USER_SECRET, None), Params::new())
+                .await
+                .unwrap()
+                .into_parts();
+            let latest: serde_json::Value = serde_json::from_slice(&body.store_all_limited(1024).await.unwrap()).unwrap();
+            assert_eq!(latest["mode"], "DECIMAL");
+            assert_ne!(latest["etag"], current);
+            assert_ne!(latest["etag"], after["etag"]);
+            iam.policy_db_set(EDITOR, UserType::Reg, false, "readonly").await.unwrap();
+            assert_eq!(apply(EDITOR, "BINARY", current).await.unwrap_err().code(), &S3ErrorCode::AccessDenied);
 
             // The root credential can authenticate while IAM policy evaluation is unready.
             iam_handle.ready.store(false, Ordering::Relaxed);

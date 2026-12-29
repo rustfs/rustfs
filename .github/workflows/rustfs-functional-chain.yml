@@ -618,11 +618,18 @@ jobs:
         if: ${{ !inputs.validation_tools_only && inputs.validation_cleanup_run_id == '' && inputs.validation_case != 'environment.inspect' }}
         env:
           VALIDATION_CASE: ${{ inputs.validation_case }}
+          SUITE_ADMIN_ENDPOINT: ${{ secrets.RUSTFS_ADMIN_ENDPOINT || vars.RUSTFS_ADMIN_ENDPOINT || 'http://rustfs-node1:9001' }}
           AUTO_TESTING_SHA: ${{ inputs.auto_testing_sha }}
           I05_DIAGNOSTIC_BRANCH: ${{ inputs.i05_diagnostic_branch }}
         run: |
           set -euo pipefail
           test "$(git -C auto-testing rev-parse HEAD)" = "${AUTO_TESTING_SHA}"
+          case "${VALIDATION_CASE}" in
+            iam.policy-enforcement|oidc.login-and-session|source-procedure.security.*|source-procedure.upgrade.*)
+              export RUSTFS_ADMIN_ENDPOINT="${SUITE_ADMIN_ENDPOINT}"
+              ;;
+          esac
+          unset SUITE_ADMIN_ENDPOINT
           ./auto-testing/scripts/run_validation_case.sh \
             "${VALIDATION_CASE}" "${VALIDATION_ROOT}/candidate.json" \
             "${AUTO_TESTING_SHA}" "${VALIDATION_ROOT}/run"

@@ -87,20 +87,34 @@ fn rebalance_status_preserves_http_contract_and_log_severity() {
 
     common::run_embedded_test(move || async move {
         let port = find_available_port().expect("find local test port");
+        let management_port = loop {
+            let candidate = find_available_port().expect("find management port");
+            if candidate.abs_diff(port) > 1 {
+                break candidate;
+            }
+        };
         let server = RustFSServerBuilder::new()
             .address(format!("127.0.0.1:{port}"))
+            .management_address(format!("127.0.0.1:{management_port}"))
             .access_key(ACCESS_KEY)
             .secret_key(SECRET_KEY)
             .build()
             .await
             .expect("start embedded RustFS");
-        let endpoint = server.endpoint();
+        let management = server.management_endpoint().expect("management listener");
         let client = Client::builder().no_proxy().timeout(Duration::from_secs(30)).build().unwrap();
 
         for path in [STATUS_PATH, "/minio/admin/v3/rebalance/status"] {
+            // An idle rebalance and an unmounted admin API are both 404s.
+            let data = signed_status_request(&client, &server.endpoint(), path, ACCESS_KEY, SECRET_KEY)
+                .send()
+                .await
+                .expect("signed request to S3");
+            assert_eq!(data.status(), StatusCode::NOT_FOUND);
+            assert_ne!(data.bytes().await.expect("read S3 error").as_ref(), IDLE_XML);
             for _ in 0..2 {
                 let (status, headers, body, logs) = status_response_with_logs(
-                    signed_status_request(&client, &endpoint, path, ACCESS_KEY, SECRET_KEY),
+                    signed_status_request(&client, &management, path, ACCESS_KEY, SECRET_KEY),
                     log.path(),
                 )
                 .await;
@@ -113,7 +127,7 @@ fn rebalance_status_preserves_http_contract_and_log_severity() {
         }
 
         let (status, _, body, _) = status_response_with_logs(
-            signed_status_request(&client, &endpoint, STATUS_PATH, ACCESS_KEY, "incorrect-secret"),
+            signed_status_request(&client, &management, STATUS_PATH, ACCESS_KEY, "incorrect-secret"),
             log.path(),
         )
         .await;
@@ -134,9 +148,11 @@ fn rebalance_status_preserves_http_contract_and_log_severity() {
             )
             .await
             .expect("create user without rebalance permission");
-        let (status, _, body, _) =
-            status_response_with_logs(signed_status_request(&client, &endpoint, STATUS_PATH, DENIED_KEY, SECRET_KEY), log.path())
-                .await;
+        let (status, _, body, _) = status_response_with_logs(
+            signed_status_request(&client, &management, STATUS_PATH, DENIED_KEY, SECRET_KEY),
+            log.path(),
+        )
+        .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(String::from_utf8_lossy(&body).contains("AccessDenied"));
 
@@ -149,9 +165,11 @@ fn rebalance_status_preserves_http_contract_and_log_severity() {
         meta.save(Arc::clone(&store.pools[0]))
             .await
             .expect("persist valid rebalance metadata");
-        let (status, headers, body, logs) =
-            status_response_with_logs(signed_status_request(&client, &endpoint, STATUS_PATH, ACCESS_KEY, SECRET_KEY), log.path())
-                .await;
+        let (status, headers, body, logs) = status_response_with_logs(
+            signed_status_request(&client, &management, STATUS_PATH, ACCESS_KEY, SECRET_KEY),
+            log.path(),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[reqwest::header::CONTENT_TYPE], "application/json");
         let status: serde_json::Value = serde_json::from_slice(&body).expect("status JSON");
@@ -161,9 +179,11 @@ fn rebalance_status_preserves_http_contract_and_log_severity() {
         save_config(store, "rebalance.bin", b"bad".to_vec())
             .await
             .expect("inject corrupt rebalance metadata");
-        let (status, _, body, logs) =
-            status_response_with_logs(signed_status_request(&client, &endpoint, STATUS_PATH, ACCESS_KEY, SECRET_KEY), log.path())
-                .await;
+        let (status, _, body, logs) = status_response_with_logs(
+            signed_status_request(&client, &management, STATUS_PATH, ACCESS_KEY, SECRET_KEY),
+            log.path(),
+        )
+        .await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(String::from_utf8_lossy(&body).contains("<Code>InternalError</Code>"));
         assert!(

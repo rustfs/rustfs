@@ -12,12 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::common::{RustFSTestEnvironment, init_logging, local_http_client};
-use http::header::HOST;
-use reqwest::StatusCode;
-use rustfs_s3_types::Body;
-use rustfs_signer::constants::UNSIGNED_PAYLOAD;
-use rustfs_signer::sign_v4;
+use crate::common::{RustFSTestEnvironment, admin_request, init_logging};
+use http::{Method, StatusCode};
 use serde::Deserialize;
 use std::error::Error;
 
@@ -28,46 +24,35 @@ struct PoolListItem {
     status: String,
 }
 
-async fn signed_admin_get(env: &RustFSTestEnvironment, path: &str) -> Result<reqwest::Response, Box<dyn Error + Send + Sync>> {
-    let url = format!("{}{path}", env.url);
-    let uri = url.parse::<http::Uri>()?;
-    let authority = uri.authority().ok_or("admin URL missing authority")?.to_string();
-    let request = http::Request::builder()
-        .method(http::Method::GET)
-        .uri(uri)
-        .header(HOST, authority)
-        .header("x-amz-content-sha256", UNSIGNED_PAYLOAD)
-        .body(Body::empty())?;
-    let signed = sign_v4(request, 0, &env.access_key, &env.secret_key, "", "us-east-1");
-
-    let mut request = local_http_client().get(&url);
-    for (name, value) in signed.headers() {
-        request = request.header(name, value);
-    }
-    Ok(request.send().await?)
-}
-
 #[tokio::test]
 async fn single_drive_pools_list_succeeds_without_enabling_decommission_status() -> Result<(), Box<dyn Error + Send + Sync>> {
     init_logging();
 
-    let mut env = RustFSTestEnvironment::new().await?;
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
     env.start_rustfs_server(vec![]).await?;
 
-    let response = signed_admin_get(&env, "/rustfs/admin/v3/pools/list").await?;
-    let status = response.status();
-    let body = response.bytes().await?;
+    let management = env.management_url()?;
+    let list = "/rustfs/admin/v3/pools/list";
+    let (status, _) = admin_request(&env.url, Method::GET, list, None, &env.access_key, &env.secret_key).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "pool operations must not use S3");
 
-    assert_eq!(status, StatusCode::OK, "pools list failed: {}", String::from_utf8_lossy(&body));
-    let pools: Vec<PoolListItem> = serde_json::from_slice(&body)?;
+    let (status, body) = admin_request(&management, Method::GET, list, None, &env.access_key, &env.secret_key).await?;
+    assert_eq!(status, StatusCode::OK, "pools list failed: {body}");
+    let pools: Vec<PoolListItem> = serde_json::from_str(&body)?;
     assert_eq!(pools.len(), 1);
     assert_eq!(pools[0].id, 0);
     assert_eq!(pools[0].cmdline, env.temp_dir);
     assert_eq!(pools[0].status, "active");
 
-    let response = signed_admin_get(&env, "/rustfs/admin/v3/decommission/status").await?;
-    let status = response.status();
-    let body = response.text().await?;
+    let (status, body) = admin_request(
+        &management,
+        Method::GET,
+        "/rustfs/admin/v3/decommission/status",
+        None,
+        &env.access_key,
+        &env.secret_key,
+    )
+    .await?;
     assert_eq!(
         status,
         StatusCode::NOT_IMPLEMENTED,

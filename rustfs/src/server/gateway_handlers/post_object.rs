@@ -73,6 +73,17 @@ impl PostObjectHandler for GatewayBackend {
         let ssec_form_fields = has_ssec_form_fields(&input.fields);
         Box::pin(async move {
             let mut envelope = admission.await.map_err(handler_error)?;
+            let app_ctx = self.server_ctx.app_context();
+            if super::resolve_directory_target(app_ctx.as_deref(), &bucket)
+                .await
+                .map_err(handler_error)?
+                .is_some()
+            {
+                return Err(handler_error(s3_error!(
+                    NotImplemented,
+                    "PostObject is not supported on S3 Express One Zone directory buckets"
+                )));
+            }
             if ssec_form_fields {
                 report_post_object_plaintext_ssec(&envelope);
             }
@@ -222,8 +233,9 @@ fn is_specific_etag(value: Option<&str>) -> bool {
     value.is_some_and(|value| value != "*")
 }
 
-// The legacy form grammar preserves raw KMS qualifiers, but the PUT input drops
-// context and bucket-key settings. Validate them before projecting the form.
+// The legacy form grammar preserves raw KMS qualifiers, and the PUT input drops
+// the KMS encryption context. Validate every projected qualifier first so an
+// unsupported KMS combination cannot fall through to execution.
 fn validate_post_kms_fields(fields: &dto::PostObjectFields) -> S3Result<()> {
     let algorithm = fields.server_side_encryption.as_ref().map(|algorithm| algorithm.as_str());
     if matches!(algorithm, None | Some("AES256"))
@@ -284,6 +296,9 @@ fn form_policy(fields: &dto::PostObjectFields, retain_until: Option<time::Offset
         storage_class: fields.storage_class.as_ref().map(|value| value.as_str()),
         encryption: fields.server_side_encryption.as_ref().map(|value| value.as_str()),
         kms_key_id: fields.ssekms_key_id.as_deref(),
+        bucket_key_enabled: fields
+            .bucket_key_enabled
+            .map(|enabled| if enabled { "true" } else { "false" }),
         customer_algorithm: fields.sse_customer_algorithm.as_deref(),
         grant_full_control: fields.grant_full_control.as_deref(),
         grant_read: fields.grant_read.as_deref(),
@@ -377,6 +392,7 @@ fn write_input<'a>(
             sse_customer_key: fields.sse_customer_key.map(|value| value.expose_secret().to_owned()),
             sse_customer_key_md5: fields.sse_customer_key_md5,
             ssekms_key_id: fields.ssekms_key_id,
+            bucket_key_enabled: fields.bucket_key_enabled,
             content_md5: fields.content_md5,
             object_lock_legal_hold_status: fields.object_lock_legal_hold_status.map(|value| value.as_str().to_owned()),
             object_lock_mode: fields.object_lock_mode.map(|value| value.as_str().to_owned()),
@@ -457,6 +473,30 @@ mod tests {
             ..Default::default()
         };
         assert!(has_ssec_form_fields(&with_md5));
+    }
+
+    #[test]
+    fn form_policy_projects_bucket_key_form_field_without_wire_bleed() {
+        for (value, expected) in [(Some(true), Some("true")), (Some(false), Some("false")), (None, None)] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-amz-server-side-encryption-bucket-key-enabled", http::HeaderValue::from_static("true"));
+            let mut req = envelope(headers, Some(false), None);
+            let fields = dto::PostObjectFields {
+                bucket_key_enabled: value,
+                ..Default::default()
+            };
+            form_policy(&fields, None)
+                .expect("form policy should project")
+                .install_gateway(&mut req);
+            let projected = &req.post_object_policy_headers().expect("projected headers").0;
+            assert_eq!(
+                projected
+                    .get("x-amz-server-side-encryption-bucket-key-enabled")
+                    .and_then(|value| value.to_str().ok()),
+                expected,
+                "form bucket_key_enabled={value:?}"
+            );
+        }
     }
 
     #[test]
