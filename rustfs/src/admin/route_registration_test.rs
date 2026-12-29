@@ -511,6 +511,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
             "/v5/nodes/{node}/healResponsibilities/{responsibility}:acceptUnverifiedRisk",
             "/v5/nodes/sample/healResponsibilities/sample:acceptUnverifiedRisk",
         ),
+        admin_route(Method::GET, "/v5/topLocks"),
         admin_route(Method::GET, "/v5/locks"),
         admin_route_sample(Method::POST, "/v5/locks/{lock}:forceUnlock", "/v5/locks/sample:forceUnlock"),
         admin_route(Method::GET, "/v5/deleteResidues"),

@@ -4245,6 +4245,22 @@
           }
         }
       },
+      "/topLocks": {
+        "get": {
+          "operationId": "GetTopLocks",
+          "description": "Requires admin:TopLocksInfo. Read a bounded snapshot of namespace holders and lease timing on the responding node, including distributed deployments. Entries do not grant a generation or etag for ForceUnlock.",
+          "parameters": [
+            {"name": "count", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 1, "maximum": 10000, "default": 1000}}
+          ],
+          "responses": {
+            "200": {
+              "description": "Owner cohorts and physical holder counts before truncation. A disabled lock manager reports a capability note.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TopLocks"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/locks": {
         "get": {
           "operationId": "ListLocks",
@@ -16812,6 +16828,11 @@
             "progress": {
               "$ref": "#/components/schemas/HealJobProgress"
             },
+            "deleteRecoveryDryRunDiscovered": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$",
+              "description": "Delete transactions discovered in the exact bucket or prefix of a recursive dry run. Returned only on a detailed result window with one unambiguous, retained observation. Absence does not mean zero."
+            },
             "etag": {
               "type": "string",
               "pattern": "^\"[0-9a-fA-F]{64}\"$"
@@ -18936,6 +18957,38 @@
             "etag": {
               "type": "string",
               "pattern": "^\"[0-9a-fA-F]{64}\"$"
+            }
+          }
+        },
+        "TopLocks": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["total", "truncated", "locks"],
+          "properties": {
+            "total": {"type": "integer", "minimum": 0},
+            "truncated": {"type": "boolean"},
+            "capability_note": {"type": "string"},
+            "locks": {
+              "type": "array",
+              "maxItems": 10000,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["resource", "bucket", "object", "type", "owner", "holder_count", "priority", "elapsed_secs", "ttl_secs"],
+                "properties": {
+                  "resource": {"type": "string"},
+                  "bucket": {"type": "string"},
+                  "object": {"type": "string"},
+                  "version": {"type": "string"},
+                  "type": {"type": "string", "enum": ["READ", "WRITE"]},
+                  "owner": {"type": "string"},
+                  "holder_count": {"type": "integer", "minimum": 1},
+                  "priority": {"type": "string", "enum": ["LOW", "NORMAL", "HIGH", "CRITICAL"]},
+                  "since": {"type": "string", "format": "date-time"},
+                  "elapsed_secs": {"type": "integer", "minimum": 0},
+                  "ttl_secs": {"type": "integer", "minimum": 0}
+                }
+              }
             }
           }
         },

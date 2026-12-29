@@ -136,6 +136,23 @@ fn ghsa_cq6h_v5_cache_flush_and_unlock_recheck_the_original_object_on_replay() {
                 signed("/rustfs/admin/v5/locks", "", AUTHORITY, ROOT, ROOT_SECRET, Signed::Header),
             )
         };
+        let top = |key, secret, query| {
+            answer(
+                edge.clone(),
+                signed("/rustfs/admin/v5/topLocks", query, AUTHORITY, key, secret, Signed::Header),
+            )
+        };
+        v5_json(top(user, USER_SECRET, "count=1").await, StatusCode::FORBIDDEN);
+        let observed = v5_json(top(ROOT, ROOT_SECRET, "count=100").await, StatusCode::OK);
+        let cohort = observed["locks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["resource"] == "photos/shared/item")
+            .unwrap();
+        assert_eq!(cohort["holder_count"], 1);
+        assert!(cohort.get("generation").is_none() && cohort.get("etag").is_none());
+
         let inventory = v5_json(list().await, StatusCode::OK);
         let row = inventory["locks"]
             .as_array()

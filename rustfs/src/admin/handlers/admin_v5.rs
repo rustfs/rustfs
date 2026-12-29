@@ -52,6 +52,7 @@ use super::{
     },
     decommission_v5::{CancelDecommissionV5Handler, ClearDecommissionV5Handler, CreateDecommissionV5Handler},
     delete_residue_v5::{DiscardDeleteResidueV5Handler, GetDeleteResidueV5Handler, ListDeleteResiduesV5Handler},
+    diagnostics::GetTopLocksV5Handler,
     diagnostics::locks_v5::{ForceUnlockV5Handler, ListLocksV5Handler},
     diagnostics::speed_v5::CreateSpeedTestV5Handler,
     diagnostics_v5::{GetObjectDataCacheV5Handler, GetProfilingStatusV5Handler, GetTlsDiagnosticsV5Handler},
@@ -1175,6 +1176,7 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}:acceptUnverifiedRisk",
         AdminOperation(&AcceptNodeHealUnverifiedRiskV5Handler),
     )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/topLocks", AdminOperation(&GetTopLocksV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/locks", AdminOperation(&ListLocksV5Handler {}))?;
     router.insert(
         Method::POST,
@@ -2191,6 +2193,7 @@ fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
         "RefreshNodeHealResponsibility",
         "RecheckNodeHealResponsibility",
         "AcceptNodeHealUnverifiedRisk",
+        "GetTopLocks",
         "ListLocks",
         "ForceUnlock",
         "ListDeleteResidues",
@@ -2674,6 +2677,7 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "ListTraceEntries"
                     | "ListMetricSamples"
                     | "GetBackgroundHeal"
+                    | "GetTopLocks"
                     | "GetHealSummary"
                     | "GetReplacementRecovery"
                     | "GetConfigSection"

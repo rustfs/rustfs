@@ -745,6 +745,7 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         HEAL,
         RouteRiskLevel::High,
     ),
+    admin(HttpMethod::Get, "/rustfs/admin/v5/topLocks", TOP_LOCKS, RouteRiskLevel::Sensitive),
     admin(HttpMethod::Get, "/rustfs/admin/v5/locks", TOP_LOCKS, RouteRiskLevel::Sensitive),
     admin(
         HttpMethod::Post,

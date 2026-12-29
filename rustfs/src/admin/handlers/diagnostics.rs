@@ -446,6 +446,53 @@ fn parse_top_locks_limit(uri: &Uri) -> usize {
         .min(TOP_LOCKS_MAX_LIMIT)
 }
 
+pub(super) struct GetTopLocksV5Handler;
+
+fn top_locks_v5_limit(req: &AdminRequest) -> S3Result<usize> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Query {
+        count: Option<String>,
+    }
+
+    if req.method() != Method::GET || !req.body_is_known_empty() {
+        return Err(s3_error!(InvalidArgument));
+    }
+    let Query { count } = super::pagination_v5::parse_query(req.uri().query())?;
+    let Some(raw) = count else {
+        return Ok(TOP_LOCKS_DEFAULT_LIMIT);
+    };
+    raw.parse::<usize>()
+        .ok()
+        .filter(|count| (1..=TOP_LOCKS_MAX_LIMIT).contains(count) && count.to_string() == raw)
+        .ok_or_else(|| s3_error!(InvalidArgument))
+}
+
+#[async_trait::async_trait]
+impl Operation for GetTopLocksV5Handler {
+    async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
+        let limit = top_locks_v5_limit(&req)?;
+        let app = super::cluster_v5::authorize(&req, AdminAction::TopLocksAdminAction).await?;
+        // A node's physical holders and leases are diagnostic evidence only.
+        // Their identities cannot authorize a V5 force-unlock.
+        let snapshot = super::cluster_v5::detail::running(&req, &app, async {
+            let store = app.object_store();
+            let instance = store
+                .weak_instance_ctx()
+                .upgrade()
+                .ok_or_else(|| s3_error!(ServiceUnavailable))?;
+            let clients = app.lock_clients().snapshot();
+            if store.setup_is_dist_erasure().await && clients.as_ref().is_none_or(|clients| clients.is_empty()) {
+                return Err(s3_error!(ServiceUnavailable));
+            }
+            let clients = clients.map(|clients| clients.values().cloned().collect()).unwrap_or_default();
+            Ok(collect_top_locks_with_clients(limit, instance.lock_manager(), clients).await)
+        })
+        .await?;
+        owned_json_response(StatusCode::OK, &snapshot)
+    }
+}
+
 pub struct TopLocksHandler {}
 
 #[async_trait::async_trait]
