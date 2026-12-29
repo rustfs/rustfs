@@ -17,6 +17,7 @@ mod storage_api;
 
 use rustfs_heal::heal::storage::{ECStoreHealStorage, HealStorageAPI};
 use rustfs_heal_contracts::heal_channel::{HealOpts, HealScanMode};
+use rustfs_heal_contracts::outcome::HealObjectDisposition;
 use storage_api::endpoint_index::{ECStore, Endpoint, EndpointServerPools, Endpoints, PoolEndpoints, init_local_disks};
 use storage_api::integration::{
     BucketOperations as _, MakeBucketOptions, ObjectIO as _, ObjectOperations as _, ObjectOptions, PutObjReader,
@@ -101,6 +102,25 @@ async fn durable_mrf_targets_historical_null_not_latest() {
             .await
             .is_err()
     );
+    for (dry_run, no_lock) in [(true, false), (false, true)] {
+        let diagnostic = HealOpts {
+            dry_run,
+            no_lock,
+            ..opts
+        };
+        let observed = store
+            .heal_mrf_object_at_incarnation(bucket, key, "", incarnation, &diagnostic)
+            .await
+            .unwrap();
+        assert!(observed.error.is_none(), "{:?}", observed.error);
+        assert_eq!(observed.item.resolved_version_id, Some([0; 16]));
+        assert!(observed.absence.is_none());
+        let absent = store
+            .heal_mrf_object_at_incarnation(bucket, "absent", "", incarnation, &diagnostic)
+            .await
+            .unwrap();
+        assert!(absent.absence.is_none());
+    }
     let storage = ECStoreHealStorage::new(store.clone());
     for (selector, expected) in [(None, Uuid::nil()), (Some(latest.to_string().as_str()), latest)] {
         let result = storage
@@ -137,17 +157,6 @@ async fn durable_mrf_targets_historical_null_not_latest() {
         reader.stream.read_to_end(&mut data).await.unwrap();
         assert!(data == expected);
     }
-    let only_version = "only-version";
-    set.put_object(bucket, only_version, &mut PutObjReader::from_vec(vec![7; 8192]), &write)
-        .await
-        .unwrap();
-    let missing = store
-        .heal_mrf_object_at_incarnation(bucket, only_version, "", incarnation, &opts)
-        .await
-        .unwrap();
-    assert!(missing.error.is_some());
-    assert!(missing.absence.is_none(), "missing null slot cannot prove the whole key absent");
-
     let absent = store
         .heal_mrf_object_at_incarnation(bucket, "absent", "", incarnation, &opts)
         .await
@@ -168,5 +177,40 @@ async fn durable_mrf_targets_historical_null_not_latest() {
             .await
             .is_err()
     );
+    // Purging only the historical slot must let the original intent retire.
+    set.delete_object(
+        bucket,
+        key,
+        ObjectOptions {
+            versioned: true,
+            version_id: Some(Uuid::nil().to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let purged = storage
+        .heal_mrf_object_at_incarnation(bucket, key, None, incarnation, &opts)
+        .await
+        .unwrap();
+    assert!(purged.error.is_none(), "{:?}", purged.error);
+    let receipt = purged.receipt.expect("all drives confirmed the null slot is absent");
+    assert_eq!(receipt.disposition, HealObjectDisposition::AuthoritativelyAbsent);
+    assert_eq!(receipt.identity.version_id, None);
+    assert_eq!(receipt.identity.bucket_incarnation_id, Some(incarnation));
+    assert_eq!(receipt.identity.pool_index, opts.pool);
+    assert_eq!(receipt.identity.set_index, opts.set);
+    let read = ObjectOptions {
+        versioned: true,
+        version_id: Some(latest.to_string()),
+        ..Default::default()
+    };
+    let mut reader = set
+        .get_object_reader(bucket, key, None, Default::default(), &read)
+        .await
+        .unwrap();
+    let mut data = Vec::new();
+    reader.stream.read_to_end(&mut data).await.unwrap();
+    assert!(data == vec![0x22; 65539]);
     shutdown.cancel();
 }

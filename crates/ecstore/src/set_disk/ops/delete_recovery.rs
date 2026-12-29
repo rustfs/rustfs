@@ -1340,7 +1340,7 @@ impl SetDisks {
             return Ok(false);
         };
         let missing = async |disk: &DiskStore| match disk
-            .read_version("", bucket, object, "", &crate::disk::ReadOptions::default())
+            .read_version("", bucket, object, Self::MRF_NULL_VERSION, &crate::disk::ReadOptions::default())
             .await
         {
             Err(DiskError::FileNotFound | DiskError::FileVersionNotFound) => Ok(true),

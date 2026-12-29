@@ -192,8 +192,6 @@ pub(crate) struct AbsenceProofRequest<'a> {
     pub allow_unversioned: bool,
 }
 
-const NULL_VERSION_SLOT: &str = "00000000-0000-0000-0000-000000000000";
-
 fn heal_rollback_backup_dir(response: &disk::RenameDataResp) -> Option<Uuid> {
     // A dedicated cleanup directory identifies a current response whose absent
     // rollback is intentional. Older peers report only old_data_dir.
@@ -837,6 +835,9 @@ impl HealWriterFailures {
 }
 
 impl SetDisks {
+    /// Explicit selector for the unversioned write recorded by a durable MRF intent.
+    pub(crate) const MRF_NULL_VERSION: &str = "00000000-0000-0000-0000-000000000000";
+
     pub(crate) async fn purge_delete_marker_exact(
         &self,
         bucket: &str,
@@ -1771,10 +1772,6 @@ impl SetDisks {
             }
             // Nothing to do, file is already gone.
             if uses_shared_lock {
-                // A missing historical null slot alone does not prove that the key is gone.
-                let key_absent = !allow_unversioned_absence
-                    || version_id != NULL_VERSION_SLOT
-                    || Self::probe_all_drives_missing(&disks, bucket, object, false).await.is_some();
                 let lock_lost = _read_repair_read_lock_guard
                     .as_ref()
                     .is_some_and(|guard| guard.is_lock_lost())
@@ -1784,7 +1781,6 @@ impl SetDisks {
                 }
                 if !opts.dry_run
                     && !opts.read_repair
-                    && key_absent
                     && (allow_unversioned_absence || !version_id.is_empty())
                     && !disks.is_empty()
                     && disks.iter().all(Option::is_some)
@@ -3170,7 +3166,7 @@ impl SetDisks {
                     }
                     return Ok((item, cleanup.err()));
                 }
-                if !opts.dry_run && allow_explicit_version_regen && !version_id.is_empty() {
+                if !opts.dry_run && allow_explicit_version_regen && !Self::is_null_version_request(version_id) {
                     if uses_shared_lock && upgraded_write_guard.is_none() {
                         drop(_read_repair_read_lock_guard.take());
                         let (guard, fresh_meta, fresh_errs) = self
@@ -4397,7 +4393,7 @@ impl SetDisks {
 
             let mut drive_state = DriveState::Corrupt;
             if let Some(err) = &errs[index] {
-                if err == &DiskError::FileNotFound || err == &DiskError::VolumeNotFound {
+                if matches!(err, DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::VolumeNotFound) {
                     drive_state = DriveState::Missing;
                 }
             } else {
@@ -4851,13 +4847,6 @@ impl SetDisks {
     ) -> Result<(HealResultItem, Option<Error>)> {
         async move {
         *absence = None;
-        // Durable MRF binds an unversioned write to the null slot. An empty
-        // selector would instead heal the newest version and walk its history.
-        let version_id = if proof.allow_unversioned && version_id.is_empty() {
-            NULL_VERSION_SLOT
-        } else {
-            version_id
-        };
         if opts.read_repair && !opts.no_lock && !opts.dry_run && !opts.remove && !has_suffix(object, SLASH_SEPARATOR) {
             // Read repair may stage under a shared lock (including `.rustfs.sys`
             // metadata like `.bucket-incarnation` and `config.json` so a hung
@@ -5219,9 +5208,6 @@ impl SetDisks {
                 && errs
                     .iter()
                     .all(|err| matches!(err, Some(DiskError::FileNotFound | DiskError::FileVersionNotFound)))
-                && (!proof.allow_unversioned
-                    || version_id != NULL_VERSION_SLOT
-                    || Self::probe_all_drives_missing(&disks, bucket, object, false).await.is_some())
                 && !locks_lost()
             {
                 *absence = Some(HealedObjectAbsence {
@@ -9473,6 +9459,14 @@ mod heal_result_report_tests {
                 "after endpoint aligned at {i}"
             );
         }
+
+        let mut version_errs = errs;
+        version_errs[2] = Some(DiskError::FileVersionNotFound);
+        let missing = set
+            .default_heal_result(FileInfo::default(), &version_errs, "bucket", "object", SetDisks::MRF_NULL_VERSION)
+            .await;
+        assert_eq!(missing.before.drives[2].state, DriveState::Missing.to_string());
+        assert_eq!(missing.after.drives[2].state, DriveState::Missing.to_string());
 
         // The offline endpoint appears exactly once, never as a second Corrupt row.
         let offline_ep = set.set_endpoints[1].to_string();
