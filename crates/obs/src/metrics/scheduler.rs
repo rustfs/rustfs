@@ -214,6 +214,44 @@ enum MetricsCollectorTaskId {
     CompressionClusterStats = 11,
 }
 
+impl MetricsCollectorTaskId {
+    fn name(self) -> &'static str {
+        match self {
+            Self::ClusterStats => "cluster_stats",
+            Self::SupplementaryClusterStats => "supplementary_cluster_stats",
+            Self::BucketStats => "bucket_stats",
+            Self::NodeDiskStats => "node_disk_stats",
+            Self::BucketReplicationBandwidth => "bucket_replication_bandwidth",
+            Self::AuditTargetStats => "audit_target_stats",
+            Self::NotificationStats => "notification_stats",
+            Self::BackgroundWorkflowStats => "background_workflow_stats",
+            Self::ProcessMetrics => "process_metrics",
+            Self::InternodeNetworkStats => "internode_network_stats",
+            Self::RequestStats => "request_stats",
+            Self::CompressionClusterStats => "compression_cluster_stats",
+        }
+    }
+
+    // Cancellation competes only with the timer. A tick already in progress
+    // must finish (or report a panic) before we check for shutdown again.
+    async fn next_tick(self, interval: &mut Interval, token: &CancellationToken) -> bool {
+        tokio::select! {
+            _ = interval.tick() => true,
+            _ = token.cancelled() => {
+                warn!(
+                    event = EVENT_METRICS_RUNTIME_STATE,
+                    component = LOG_COMPONENT_OBS,
+                    subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME,
+                    collector = self.name(),
+                    state = "cancelled",
+                    "metrics runtime state changed"
+                );
+                false
+            }
+        }
+    }
+}
+
 const BASE_COLLECTOR_TASK_IDS: [MetricsCollectorTaskId; METRICS_RUNTIME_BASE_COLLECTOR_TASKS as usize] = [
     MetricsCollectorTaskId::ClusterStats,
     MetricsCollectorTaskId::SupplementaryClusterStats,
@@ -1586,32 +1624,25 @@ pub fn init_metrics_runtime(token: CancellationToken) {
     // Spawn task for cluster metrics
     let token_clone = token.clone();
     tokio::spawn(async move {
+        let task = MetricsCollectorTaskId::ClusterStats;
         let mut interval = metrics_interval(cluster_interval, Duration::ZERO);
         let mut snapshot = storage_snapshot_metrics("cluster", cluster_interval);
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    run_metrics_collector_tick(health, MetricsCollectorTaskId::ClusterStats, "cluster_stats", async {
-                        let collection_started = std::time::Instant::now();
-                        let storage = collect_cluster_storage_and_usage(|usage| {
-                            let _ = usage_tx.try_send((collection_started, usage));
-                        }).await;
-                        if let Some(stats) = storage {
-                            let mut metrics = collect_cluster_metrics(&stats.cluster);
-                            metrics.extend(collect_cluster_health_metrics(&stats.health));
-                            metrics.extend(collect_cluster_drive_metrics(&stats.drives));
-                            metrics.extend(collect_erasure_set_metrics(&stats.erasure_sets));
-                            if let Err(error) = snapshot.replace_collected(metrics, collection_started) {
-                                error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "cluster_stats", result = "invalid_snapshot", error = %error, "storage metrics snapshot rejected");
-                            }
-                        }
-                    }).await;
+        while task.next_tick(&mut interval, &token_clone).await {
+            run_metrics_collector_tick(health, task, task.name(), async {
+                let collection_started = std::time::Instant::now();
+                let storage = collect_cluster_storage_and_usage(|usage| {
+                    let _ = usage_tx.try_send((collection_started, usage));
+                }).await;
+                if let Some(stats) = storage {
+                    let mut metrics = collect_cluster_metrics(&stats.cluster);
+                    metrics.extend(collect_cluster_health_metrics(&stats.health));
+                    metrics.extend(collect_cluster_drive_metrics(&stats.drives));
+                    metrics.extend(collect_erasure_set_metrics(&stats.erasure_sets));
+                    if let Err(error) = snapshot.replace_collected(metrics, collection_started) {
+                        error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = task.name(), result = "invalid_snapshot", error = %error, "storage metrics snapshot rejected");
+                    }
                 }
-                _ = token_clone.cancelled() => {
-                    warn!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "cluster_stats", state = "cancelled", "metrics runtime state changed");
-                    return;
-                }
-            }
+            }).await;
         }
     });
 
@@ -1619,6 +1650,7 @@ pub fn init_metrics_runtime(token: CancellationToken) {
     // but filled by later task-specific runtime sources.
     let token_clone = token.clone();
     tokio::spawn(async move {
+        let task = MetricsCollectorTaskId::SupplementaryClusterStats;
         let mut interval = metrics_interval(cluster_interval, stagger_duration(cluster_interval, 1, 3));
         let tombstone_cycles = config.replication_bandwidth_zero_tombstone_cycles;
         let mut has_seen_bucket_usage_snapshot = false;
@@ -1635,8 +1667,8 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                 _ = interval.tick() => {
                     run_metrics_collector_tick(
                         health,
-                        MetricsCollectorTaskId::SupplementaryClusterStats,
-                        "supplementary_cluster_stats",
+                        task,
+                        task.name(),
                         async {
                             let mut metrics = Vec::new();
                             if let Some(stats) = collect_cluster_config_stats().await {
@@ -1660,13 +1692,13 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                     }
                     run_metrics_collector_tick(
                         health,
-                        MetricsCollectorTaskId::SupplementaryClusterStats,
-                        "supplementary_cluster_stats",
+                        task,
+                        task.name(),
                         async {
                             let tier_usage = collect_tier_usage_metric_stats(usage.as_ref()).await;
                             let tier_metrics = tier_usage.as_ref().map(collect_tier_usage_metrics).unwrap_or_default();
                             if let Err(error) = tier_usage_snapshot.replace_collected(tier_metrics, usage_collection_started) {
-                                error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "supplementary_cluster_stats", result = "invalid_tier_snapshot", error = %error, "tier usage metrics snapshot rejected");
+                                error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = task.name(), result = "invalid_tier_snapshot", error = %error, "tier usage metrics snapshot rejected");
                             }
 
                             let cluster_bucket_usage = match usage {
@@ -1708,14 +1740,14 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                                 let _ = expire_series_zero_tombstones(&mut bucket_usage_object_size_zero_tombstones);
                                 let _ = expire_series_zero_tombstones(&mut bucket_usage_version_zero_tombstones);
                                 if let Err(error) = bucket_usage_snapshot.replace_collected(usage_metrics, usage_collection_started) {
-                                    error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "supplementary_cluster_stats", result = "invalid_bucket_snapshot", error = %error, "bucket usage metrics snapshot rejected");
+                                    error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = task.name(), result = "invalid_bucket_snapshot", error = %error, "bucket usage metrics snapshot rejected");
                                 }
                             }
                         },
                     ).await;
                 }
                 _ = token_clone.cancelled() => {
-                    warn!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "supplementary_cluster_stats", state = "cancelled", "metrics runtime state changed");
+                    warn!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = task.name(), state = "cancelled", "metrics runtime state changed");
                     return;
                 }
             }
@@ -1725,63 +1757,50 @@ pub fn init_metrics_runtime(token: CancellationToken) {
     // Spawn task for bucket metrics
     let token_clone = token.clone();
     tokio::spawn(async move {
+        let task = MetricsCollectorTaskId::BucketStats;
         let mut interval = metrics_interval(bucket_interval, Duration::ZERO);
         let tombstone_cycles = config.replication_bandwidth_zero_tombstone_cycles;
         let mut series_state = BucketSeriesState::default();
         let mut snapshot = bucket_metrics_snapshot(bucket_interval);
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    run_metrics_collector_tick(health, MetricsCollectorTaskId::BucketStats, "bucket_stats", async {
-                        let collection_started = std::time::Instant::now();
-                        let stats = collect_bucket_stats().await;
-                        let Some(update) = series_state.observe(stats.as_deref(), tombstone_cycles) else {
-                            return;
-                        };
-                        if let Err(error) = snapshot.replace_collected(update.metrics, collection_started) {
-                            error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "bucket_stats", result = "invalid_snapshot", error = %error, "bucket metrics snapshot rejected");
-                        }
-                    }).await;
-                }
-                _ = token_clone.cancelled() => {
-                    warn!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "bucket_stats", state = "cancelled", "metrics runtime state changed");
+        while task.next_tick(&mut interval, &token_clone).await {
+            run_metrics_collector_tick(health, task, task.name(), async {
+                let collection_started = std::time::Instant::now();
+                let stats = collect_bucket_stats().await;
+                let Some(update) = series_state.observe(stats.as_deref(), tombstone_cycles) else {
                     return;
+                };
+                if let Err(error) = snapshot.replace_collected(update.metrics, collection_started) {
+                    error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = task.name(), result = "invalid_snapshot", error = %error, "bucket metrics snapshot rejected");
                 }
-            }
+            }).await;
         }
     });
 
     // Spawn task for node/disk metrics
     let token_clone = token.clone();
     tokio::spawn(async move {
+        let task = MetricsCollectorTaskId::NodeDiskStats;
         let mut interval = metrics_interval(node_interval, Duration::ZERO);
         let mut snapshot = storage_snapshot_metrics("local", node_interval);
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    run_metrics_collector_tick(health, MetricsCollectorTaskId::NodeDiskStats, "node_disk_stats", async {
-                        let collection_started = std::time::Instant::now();
-                        if let Some((disk_stats, drive_stats, drive_counts)) = collect_disk_and_system_drive_runtime_stats().await {
-                            let mut metrics = collect_node_metrics(&disk_stats);
-                            metrics.extend(collect_drive_runtime_detailed_metrics(&drive_stats));
-                            metrics.extend(collect_drive_count_metrics(&drive_counts));
-                            if let Err(error) = snapshot.replace_collected(metrics, collection_started) {
-                                error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "node_disk_stats", result = "invalid_snapshot", error = %error, "storage metrics snapshot rejected");
-                            }
-                        }
-                    }).await;
+        while task.next_tick(&mut interval, &token_clone).await {
+            run_metrics_collector_tick(health, task, task.name(), async {
+                let collection_started = std::time::Instant::now();
+                if let Some((disk_stats, drive_stats, drive_counts)) = collect_disk_and_system_drive_runtime_stats().await {
+                    let mut metrics = collect_node_metrics(&disk_stats);
+                    metrics.extend(collect_drive_runtime_detailed_metrics(&drive_stats));
+                    metrics.extend(collect_drive_count_metrics(&drive_counts));
+                    if let Err(error) = snapshot.replace_collected(metrics, collection_started) {
+                        error!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = task.name(), result = "invalid_snapshot", error = %error, "storage metrics snapshot rejected");
+                    }
                 }
-                _ = token_clone.cancelled() => {
-                    warn!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "node_disk_stats", state = "cancelled", "metrics runtime state changed");
-                    return;
-                }
-            }
+            }).await;
         }
     });
 
     // Spawn task for bucket replication bandwidth metrics
     let token_clone = token.clone();
     tokio::spawn(async move {
+        let task = MetricsCollectorTaskId::BucketReplicationBandwidth;
         let mut interval = metrics_interval(bucket_replication_bandwidth_interval, Duration::ZERO);
         let repl_bw_zero_tombstone_cycles = config.replication_bandwidth_zero_tombstone_cycles;
         let mut prev_live_keys: HashSet<ReplBwKey> = HashSet::new();
@@ -1802,161 +1821,153 @@ pub fn init_metrics_runtime(token: CancellationToken) {
         let mut has_seen_on_demand_migration_snapshot = false;
         let mut prev_on_demand_migration_backfill_live_keys: HashSet<BucketKey> = HashSet::new();
         let mut has_seen_on_demand_migration_backfill_snapshot = false;
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    run_metrics_collector_tick(
-                        health,
-                        MetricsCollectorTaskId::BucketReplicationBandwidth,
-                        "bucket_replication_bandwidth",
-                        async {
-                            let monitor_available = bucket_monitor_available();
-                            let stats = collect_bucket_replication_bandwidth_stats();
+        while task.next_tick(&mut interval, &token_clone).await {
+            run_metrics_collector_tick(health, task, task.name(), async {
+                let monitor_available = bucket_monitor_available();
+                let stats = collect_bucket_replication_bandwidth_stats();
 
-                            let current_live_keys = repl_bw_live_keys(&stats);
+                let current_live_keys = repl_bw_live_keys(&stats);
 
-                            if !monitor_available {
-                                warn!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "bucket_replication_bandwidth", result = "bucket_monitor_unavailable", "metrics runtime state changed");
-                            }
-                            update_repl_bw_zero_tombstones(
-                                monitor_available,
-                                &mut has_seen_valid_snapshot,
-                                &mut prev_live_keys,
-                                &mut zero_tombstones,
-                                current_live_keys,
-                                repl_bw_zero_tombstone_cycles,
-                            );
-                            let mut metrics = collect_bucket_replication_bandwidth_metrics(&stats);
-
-                            // Phase-1 action: force zero for removed keys during tombstone cycles.
-                            metrics.extend(collect_repl_bw_zero_tombstone_metrics(&zero_tombstones));
-
-                            let (bucket_replication, bucket_replication_backlog) = collect_bucket_replication_stats_bundle().await;
-                            let current_proxy_bucket_live_keys = repl_proxy_bucket_live_keys(&bucket_replication);
-                            let retire_proxy_buckets = if has_seen_proxy_bucket_snapshot {
-                                prev_proxy_bucket_live_keys
-                                    .difference(&current_proxy_bucket_live_keys)
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                            } else {
-                                Vec::new()
-                            };
-                            prev_proxy_bucket_live_keys = current_proxy_bucket_live_keys;
-                            has_seen_proxy_bucket_snapshot = true;
-                            let durable_mrf_available = bucket_replication_backlog.iter().any(|stat| stat.durable_mrf_available);
-                            let backlog_target_metrics_available =
-                                durable_mrf_available || monitor_available || !bucket_replication_backlog.is_empty();
-                            update_repl_backlog_zero_tombstones(
-                                monitor_available,
-                                &mut has_seen_valid_backlog_snapshot,
-                                &mut prev_backlog_live_keys,
-                                &mut backlog_zero_tombstones,
-                                repl_backlog_live_keys(&bucket_replication_backlog),
-                                repl_bw_zero_tombstone_cycles,
-                            );
-                            if backlog_target_metrics_available {
-                                update_series_zero_tombstones(
-                                    &mut has_seen_valid_backlog_target_snapshot,
-                                    &mut prev_backlog_target_live_keys,
-                                    &mut backlog_target_zero_tombstones,
-                                    repl_backlog_target_live_keys(&bucket_replication_backlog),
-                                    repl_bw_zero_tombstone_cycles,
-                                );
-                            }
-                            metrics.extend(collect_bucket_replication_runtime_metrics(&bucket_replication));
-                            update_series_zero_tombstones(
-                                &mut has_seen_valid_flow_snapshot,
-                                &mut prev_flow_live_keys,
-                                &mut flow_zero_tombstones,
-                                repl_flow_live_keys(&bucket_replication),
-                                repl_bw_zero_tombstone_cycles,
-                            );
-                            metrics.extend(collect_bucket_replication_backlog_metrics(&bucket_replication_backlog));
-                            metrics.extend(collect_repl_backlog_zero_tombstone_metrics(&backlog_zero_tombstones));
-                            metrics.extend(collect_repl_backlog_target_zero_tombstone_metrics(&backlog_target_zero_tombstones));
-                            metrics.extend(collect_repl_flow_zero_tombstone_metrics(&flow_zero_tombstones));
-                            // A bucket whose on-demand migration config is gone leaves the
-                            // snapshot; its series are retired after this cycle's report.
-                            let on_demand_migration = collect_on_demand_migration_stats();
-                            let current_on_demand_migration_live_keys = on_demand_migration_bucket_live_keys(&on_demand_migration);
-                            let retire_on_demand_migration_buckets = if has_seen_on_demand_migration_snapshot {
-                                prev_on_demand_migration_live_keys
-                                    .difference(&current_on_demand_migration_live_keys)
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                            } else {
-                                Vec::new()
-                            };
-                            prev_on_demand_migration_live_keys = current_on_demand_migration_live_keys;
-                            has_seen_on_demand_migration_snapshot = true;
-                            metrics.extend(collect_on_demand_migration_metrics(&on_demand_migration));
-                            // Backfill jobs come and go independently of the bucket's config,
-                            // so their series are retired on their own key set.
-                            let on_demand_migration_backfill = collect_on_demand_migration_backfill_stats();
-                            let current_on_demand_migration_backfill_live_keys =
-                                on_demand_migration_backfill_bucket_live_keys(&on_demand_migration_backfill);
-                            let retire_on_demand_migration_backfill_buckets = if has_seen_on_demand_migration_backfill_snapshot
-                            {
-                                prev_on_demand_migration_backfill_live_keys
-                                    .difference(&current_on_demand_migration_backfill_live_keys)
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                            } else {
-                                Vec::new()
-                            };
-                            prev_on_demand_migration_backfill_live_keys = current_on_demand_migration_backfill_live_keys;
-                            has_seen_on_demand_migration_backfill_snapshot = true;
-                            let on_demand_migration_backfill_server = on_demand_migration_backfill.server.clone();
-                            metrics.extend(collect_on_demand_migration_backfill_metrics(&on_demand_migration_backfill));
-                            let replication = collect_replication_stats().await;
-                            metrics.extend(collect_replication_runtime_metrics(&ReplicationRuntimeStats {
-                                server: current_local_node_identity(),
-                                stats: replication,
-                            }));
-                            report_metrics(&metrics);
-
-                            // Phase-2: after N cycles, stop reporting -> series becomes absent after expiration.
-                            for (bucket, target_arn) in expire_repl_bw_zero_tombstones(monitor_available, &mut zero_tombstones) {
-                                let _ = retire_repl_bw_metric_series(&bucket, &target_arn);
-                            }
-                            for bucket in expire_repl_backlog_zero_tombstones(monitor_available, &mut backlog_zero_tombstones) {
-                                let _ = retire_repl_backlog_metric_series(&bucket);
-                            }
-                            for (bucket, target_arn) in expire_repl_backlog_target_zero_tombstones(
-                                backlog_target_metrics_available,
-                                &mut backlog_target_zero_tombstones,
-                            ) {
-                                let _ = retire_repl_backlog_target_metric_series(&bucket, &target_arn);
-                            }
-                            for (bucket, target_arn) in expire_series_zero_tombstones(&mut flow_zero_tombstones) {
-                                let _ = retire_repl_flow_metric_series(&bucket, &target_arn);
-                            }
-                            for bucket in retire_proxy_buckets {
-                                let _ = retire_bucket_replication_proxy_request_metric_series(&bucket);
-                            }
-                            for bucket in retire_on_demand_migration_buckets {
-                                let _ = retire_on_demand_migration_metric_series(&bucket);
-                            }
-                            for bucket in retire_on_demand_migration_backfill_buckets {
-                                let _ = retire_on_demand_migration_backfill_metric_series(
-                                    &on_demand_migration_backfill_server,
-                                    &bucket,
-                                );
-                            }
-                        },
-                    ).await;
+                if !monitor_available {
+                    warn!(
+                        event = EVENT_METRICS_RUNTIME_STATE,
+                        component = LOG_COMPONENT_OBS,
+                        subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME,
+                        collector = task.name(),
+                        result = "bucket_monitor_unavailable",
+                        "metrics runtime state changed"
+                    );
                 }
-                _ = token_clone.cancelled() => {
-                    warn!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "bucket_replication_bandwidth", state = "cancelled", "metrics runtime state changed");
-                    return;
+                update_repl_bw_zero_tombstones(
+                    monitor_available,
+                    &mut has_seen_valid_snapshot,
+                    &mut prev_live_keys,
+                    &mut zero_tombstones,
+                    current_live_keys,
+                    repl_bw_zero_tombstone_cycles,
+                );
+                let mut metrics = collect_bucket_replication_bandwidth_metrics(&stats);
+
+                // Phase-1 action: force zero for removed keys during tombstone cycles.
+                metrics.extend(collect_repl_bw_zero_tombstone_metrics(&zero_tombstones));
+
+                let (bucket_replication, bucket_replication_backlog) = collect_bucket_replication_stats_bundle().await;
+                let current_proxy_bucket_live_keys = repl_proxy_bucket_live_keys(&bucket_replication);
+                let retire_proxy_buckets = if has_seen_proxy_bucket_snapshot {
+                    prev_proxy_bucket_live_keys
+                        .difference(&current_proxy_bucket_live_keys)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                prev_proxy_bucket_live_keys = current_proxy_bucket_live_keys;
+                has_seen_proxy_bucket_snapshot = true;
+                let durable_mrf_available = bucket_replication_backlog.iter().any(|stat| stat.durable_mrf_available);
+                let backlog_target_metrics_available =
+                    durable_mrf_available || monitor_available || !bucket_replication_backlog.is_empty();
+                update_repl_backlog_zero_tombstones(
+                    monitor_available,
+                    &mut has_seen_valid_backlog_snapshot,
+                    &mut prev_backlog_live_keys,
+                    &mut backlog_zero_tombstones,
+                    repl_backlog_live_keys(&bucket_replication_backlog),
+                    repl_bw_zero_tombstone_cycles,
+                );
+                if backlog_target_metrics_available {
+                    update_series_zero_tombstones(
+                        &mut has_seen_valid_backlog_target_snapshot,
+                        &mut prev_backlog_target_live_keys,
+                        &mut backlog_target_zero_tombstones,
+                        repl_backlog_target_live_keys(&bucket_replication_backlog),
+                        repl_bw_zero_tombstone_cycles,
+                    );
                 }
-            }
+                metrics.extend(collect_bucket_replication_runtime_metrics(&bucket_replication));
+                update_series_zero_tombstones(
+                    &mut has_seen_valid_flow_snapshot,
+                    &mut prev_flow_live_keys,
+                    &mut flow_zero_tombstones,
+                    repl_flow_live_keys(&bucket_replication),
+                    repl_bw_zero_tombstone_cycles,
+                );
+                metrics.extend(collect_bucket_replication_backlog_metrics(&bucket_replication_backlog));
+                metrics.extend(collect_repl_backlog_zero_tombstone_metrics(&backlog_zero_tombstones));
+                metrics.extend(collect_repl_backlog_target_zero_tombstone_metrics(&backlog_target_zero_tombstones));
+                metrics.extend(collect_repl_flow_zero_tombstone_metrics(&flow_zero_tombstones));
+                // A bucket whose on-demand migration config is gone leaves the
+                // snapshot; its series are retired after this cycle's report.
+                let on_demand_migration = collect_on_demand_migration_stats();
+                let current_on_demand_migration_live_keys = on_demand_migration_bucket_live_keys(&on_demand_migration);
+                let retire_on_demand_migration_buckets = if has_seen_on_demand_migration_snapshot {
+                    prev_on_demand_migration_live_keys
+                        .difference(&current_on_demand_migration_live_keys)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                prev_on_demand_migration_live_keys = current_on_demand_migration_live_keys;
+                has_seen_on_demand_migration_snapshot = true;
+                metrics.extend(collect_on_demand_migration_metrics(&on_demand_migration));
+                // Backfill jobs come and go independently of the bucket's config,
+                // so their series are retired on their own key set.
+                let on_demand_migration_backfill = collect_on_demand_migration_backfill_stats();
+                let current_on_demand_migration_backfill_live_keys =
+                    on_demand_migration_backfill_bucket_live_keys(&on_demand_migration_backfill);
+                let retire_on_demand_migration_backfill_buckets = if has_seen_on_demand_migration_backfill_snapshot {
+                    prev_on_demand_migration_backfill_live_keys
+                        .difference(&current_on_demand_migration_backfill_live_keys)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                prev_on_demand_migration_backfill_live_keys = current_on_demand_migration_backfill_live_keys;
+                has_seen_on_demand_migration_backfill_snapshot = true;
+                let on_demand_migration_backfill_server = on_demand_migration_backfill.server.clone();
+                metrics.extend(collect_on_demand_migration_backfill_metrics(&on_demand_migration_backfill));
+                let replication = collect_replication_stats().await;
+                metrics.extend(collect_replication_runtime_metrics(&ReplicationRuntimeStats {
+                    server: current_local_node_identity(),
+                    stats: replication,
+                }));
+                report_metrics(&metrics);
+
+                // Phase-2: after N cycles, stop reporting -> series becomes absent after expiration.
+                for (bucket, target_arn) in expire_repl_bw_zero_tombstones(monitor_available, &mut zero_tombstones) {
+                    let _ = retire_repl_bw_metric_series(&bucket, &target_arn);
+                }
+                for bucket in expire_repl_backlog_zero_tombstones(monitor_available, &mut backlog_zero_tombstones) {
+                    let _ = retire_repl_backlog_metric_series(&bucket);
+                }
+                for (bucket, target_arn) in expire_repl_backlog_target_zero_tombstones(
+                    backlog_target_metrics_available,
+                    &mut backlog_target_zero_tombstones,
+                ) {
+                    let _ = retire_repl_backlog_target_metric_series(&bucket, &target_arn);
+                }
+                for (bucket, target_arn) in expire_series_zero_tombstones(&mut flow_zero_tombstones) {
+                    let _ = retire_repl_flow_metric_series(&bucket, &target_arn);
+                }
+                for bucket in retire_proxy_buckets {
+                    let _ = retire_bucket_replication_proxy_request_metric_series(&bucket);
+                }
+                for bucket in retire_on_demand_migration_buckets {
+                    let _ = retire_on_demand_migration_metric_series(&bucket);
+                }
+                for bucket in retire_on_demand_migration_backfill_buckets {
+                    let _ = retire_on_demand_migration_backfill_metric_series(&on_demand_migration_backfill_server, &bucket);
+                }
+            })
+            .await;
         }
     });
 
     // Spawn task for audit target delivery metrics
     let token_clone = token.clone();
     tokio::spawn(async move {
+        let task = MetricsCollectorTaskId::AuditTargetStats;
         let mut interval = metrics_interval(audit_interval, Duration::ZERO);
         let tombstone_cycles = config.replication_bandwidth_zero_tombstone_cycles;
         let mut has_seen_audit_snapshot = false;
@@ -1965,61 +1976,56 @@ pub fn init_metrics_runtime(token: CancellationToken) {
         let mut has_seen_audit_legacy_snapshot = false;
         let mut prev_audit_legacy_target_keys: HashSet<AuditLegacyTargetKey> = HashSet::new();
         let mut audit_legacy_zero_tombstones: HashMap<AuditLegacyTargetKey, u8> = HashMap::new();
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    run_metrics_collector_tick(health, MetricsCollectorTaskId::AuditTargetStats, "audit_target_stats", async {
-                        let server = current_local_node_identity();
-                        let stats = audit_target_metrics().await
-                            .into_iter()
-                            .map(|snapshot| AuditTargetRuntimeStats {
-                                server: server.clone(),
-                                target: AuditTargetStats {
-                                    failed_messages: snapshot.failed_messages,
-                                    failed_store_length: snapshot.failed_store_length,
-                                    queue_length: snapshot.queue_length,
-                                    target_id: snapshot.target_id,
-                                    total_messages: snapshot.total_messages,
-                                },
-                            })
-                            .collect::<Vec<_>>();
-                        update_series_zero_tombstones(
-                            &mut has_seen_audit_snapshot,
-                            &mut prev_audit_target_keys,
-                            &mut audit_zero_tombstones,
-                            audit_target_live_keys(&stats),
-                            tombstone_cycles,
-                        );
-                        update_series_zero_tombstones(
-                            &mut has_seen_audit_legacy_snapshot,
-                            &mut prev_audit_legacy_target_keys,
-                            &mut audit_legacy_zero_tombstones,
-                            audit_legacy_target_live_keys(&stats),
-                            tombstone_cycles,
-                        );
-                        let mut metrics = collect_audit_runtime_metrics(&stats);
-                        metrics.extend(collect_audit_legacy_zero_tombstone_metrics(&audit_legacy_zero_tombstones));
-                        metrics.extend(collect_audit_zero_tombstone_metrics(&audit_zero_tombstones));
-                        report_metrics(&metrics);
-                        for target_id in expire_series_zero_tombstones(&mut audit_legacy_zero_tombstones) {
-                            let _ = retire_audit_legacy_target_metric_series(&target_id);
-                        }
-                        for (server, target_id) in expire_series_zero_tombstones(&mut audit_zero_tombstones) {
-                            let _ = retire_audit_target_metric_series(&server, &target_id);
-                        }
-                    }).await;
+        while task.next_tick(&mut interval, &token_clone).await {
+            run_metrics_collector_tick(health, task, task.name(), async {
+                let server = current_local_node_identity();
+                let stats = audit_target_metrics()
+                    .await
+                    .into_iter()
+                    .map(|snapshot| AuditTargetRuntimeStats {
+                        server: server.clone(),
+                        target: AuditTargetStats {
+                            failed_messages: snapshot.failed_messages,
+                            failed_store_length: snapshot.failed_store_length,
+                            queue_length: snapshot.queue_length,
+                            target_id: snapshot.target_id,
+                            total_messages: snapshot.total_messages,
+                        },
+                    })
+                    .collect::<Vec<_>>();
+                update_series_zero_tombstones(
+                    &mut has_seen_audit_snapshot,
+                    &mut prev_audit_target_keys,
+                    &mut audit_zero_tombstones,
+                    audit_target_live_keys(&stats),
+                    tombstone_cycles,
+                );
+                update_series_zero_tombstones(
+                    &mut has_seen_audit_legacy_snapshot,
+                    &mut prev_audit_legacy_target_keys,
+                    &mut audit_legacy_zero_tombstones,
+                    audit_legacy_target_live_keys(&stats),
+                    tombstone_cycles,
+                );
+                let mut metrics = collect_audit_runtime_metrics(&stats);
+                metrics.extend(collect_audit_legacy_zero_tombstone_metrics(&audit_legacy_zero_tombstones));
+                metrics.extend(collect_audit_zero_tombstone_metrics(&audit_zero_tombstones));
+                report_metrics(&metrics);
+                for target_id in expire_series_zero_tombstones(&mut audit_legacy_zero_tombstones) {
+                    let _ = retire_audit_legacy_target_metric_series(&target_id);
                 }
-                _ = token_clone.cancelled() => {
-                    warn!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "audit_target_stats", state = "cancelled", "metrics runtime state changed");
-                    return;
+                for (server, target_id) in expire_series_zero_tombstones(&mut audit_zero_tombstones) {
+                    let _ = retire_audit_target_metric_series(&server, &target_id);
                 }
-            }
+            })
+            .await;
         }
     });
 
     // Spawn task for notification delivery metrics
     let token_clone = token.clone();
     tokio::spawn(async move {
+        let task = MetricsCollectorTaskId::NotificationStats;
         let mut interval = metrics_interval(notification_interval, Duration::ZERO);
         let tombstone_cycles = config.replication_bandwidth_zero_tombstone_cycles;
         let mut has_seen_notification_target_snapshot = false;
@@ -2028,165 +2034,143 @@ pub fn init_metrics_runtime(token: CancellationToken) {
         let mut has_seen_notification_legacy_target_snapshot = false;
         let mut prev_notification_legacy_target_keys: HashSet<NotificationLegacyTargetKey> = HashSet::new();
         let mut notification_legacy_target_zero_tombstones: HashMap<NotificationLegacyTargetKey, u8> = HashMap::new();
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    run_metrics_collector_tick(health, MetricsCollectorTaskId::NotificationStats, "notification_stats", async {
-                        let snapshot = notification_metrics_snapshot();
-                        let server = current_local_node_identity();
-                        let mut metrics = collect_notification_runtime_metrics(&NotificationStats {
-                            current_send_in_progress: snapshot.current_send_in_progress,
-                            events_errors_total: snapshot.events_errors_total,
-                            events_sent_total: snapshot.events_sent_total,
-                            events_skipped_total: snapshot.events_skipped_total,
-                        }, &server);
+        while task.next_tick(&mut interval, &token_clone).await {
+            run_metrics_collector_tick(health, task, task.name(), async {
+                let snapshot = notification_metrics_snapshot();
+                let server = current_local_node_identity();
+                let mut metrics = collect_notification_runtime_metrics(
+                    &NotificationStats {
+                        current_send_in_progress: snapshot.current_send_in_progress,
+                        events_errors_total: snapshot.events_errors_total,
+                        events_sent_total: snapshot.events_sent_total,
+                        events_skipped_total: snapshot.events_skipped_total,
+                    },
+                    &server,
+                );
 
-                        let target_stats = notification_target_metrics().await
-                            .into_iter()
-                            .map(|snapshot| NotificationTargetRuntimeStats {
-                                server: server.clone(),
-                                target: NotificationTargetStats {
-                                    failed_messages: snapshot.failed_messages,
-                                    failed_store_length: snapshot.failed_store_length,
-                                    queue_length: snapshot.queue_length,
-                                    target_id: snapshot.target_id,
-                                    target_type: snapshot.target_type,
-                                    total_messages: snapshot.total_messages,
-                                },
-                            })
-                            .collect::<Vec<_>>();
-                        update_series_zero_tombstones(
-                            &mut has_seen_notification_target_snapshot,
-                            &mut prev_notification_target_keys,
-                            &mut notification_target_zero_tombstones,
-                            notification_target_live_keys(&target_stats),
-                            tombstone_cycles,
-                        );
-                        update_series_zero_tombstones(
-                            &mut has_seen_notification_legacy_target_snapshot,
-                            &mut prev_notification_legacy_target_keys,
-                            &mut notification_legacy_target_zero_tombstones,
-                            notification_legacy_target_live_keys(&target_stats),
-                            tombstone_cycles,
-                        );
-                        metrics.extend(collect_notification_target_runtime_metrics(&target_stats));
-                        metrics.extend(collect_notification_legacy_target_zero_tombstone_metrics(
-                            &notification_legacy_target_zero_tombstones,
-                        ));
-                        metrics.extend(collect_notification_target_zero_tombstone_metrics(
-                            &notification_target_zero_tombstones,
-                        ));
-                        report_metrics(&metrics);
-                        for (target_id, target_type) in expire_series_zero_tombstones(&mut notification_legacy_target_zero_tombstones) {
-                            let _ = retire_notification_legacy_target_metric_series(&target_id, &target_type);
-                        }
-                        for (server, target_id, target_type) in expire_series_zero_tombstones(&mut notification_target_zero_tombstones) {
-                            let _ = retire_notification_target_metric_series(&server, &target_id, &target_type);
-                        }
-                    }).await;
+                let target_stats = notification_target_metrics()
+                    .await
+                    .into_iter()
+                    .map(|snapshot| NotificationTargetRuntimeStats {
+                        server: server.clone(),
+                        target: NotificationTargetStats {
+                            failed_messages: snapshot.failed_messages,
+                            failed_store_length: snapshot.failed_store_length,
+                            queue_length: snapshot.queue_length,
+                            target_id: snapshot.target_id,
+                            target_type: snapshot.target_type,
+                            total_messages: snapshot.total_messages,
+                        },
+                    })
+                    .collect::<Vec<_>>();
+                update_series_zero_tombstones(
+                    &mut has_seen_notification_target_snapshot,
+                    &mut prev_notification_target_keys,
+                    &mut notification_target_zero_tombstones,
+                    notification_target_live_keys(&target_stats),
+                    tombstone_cycles,
+                );
+                update_series_zero_tombstones(
+                    &mut has_seen_notification_legacy_target_snapshot,
+                    &mut prev_notification_legacy_target_keys,
+                    &mut notification_legacy_target_zero_tombstones,
+                    notification_legacy_target_live_keys(&target_stats),
+                    tombstone_cycles,
+                );
+                metrics.extend(collect_notification_target_runtime_metrics(&target_stats));
+                metrics.extend(collect_notification_legacy_target_zero_tombstone_metrics(
+                    &notification_legacy_target_zero_tombstones,
+                ));
+                metrics.extend(collect_notification_target_zero_tombstone_metrics(&notification_target_zero_tombstones));
+                report_metrics(&metrics);
+                for (target_id, target_type) in expire_series_zero_tombstones(&mut notification_legacy_target_zero_tombstones) {
+                    let _ = retire_notification_legacy_target_metric_series(&target_id, &target_type);
                 }
-                _ = token_clone.cancelled() => {
-                    warn!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "notification_stats", state = "cancelled", "metrics runtime state changed");
-                    return;
+                for (server, target_id, target_type) in expire_series_zero_tombstones(&mut notification_target_zero_tombstones) {
+                    let _ = retire_notification_target_metric_series(&server, &target_id, &target_type);
                 }
-            }
+            })
+            .await;
         }
     });
 
     // Spawn task for background workflow metrics such as ILM and scanner.
     let token_clone = token.clone();
     tokio::spawn(async move {
+        let task = MetricsCollectorTaskId::BackgroundWorkflowStats;
         let mut interval = metrics_interval(cluster_interval, stagger_duration(cluster_interval, 2, 3));
         let mut has_seen_scanner_snapshot = false;
         let mut prev_scanner_cycle_bucket_drive_result_keys: HashSet<ScannerCycleBucketDriveResultKey> = HashSet::new();
         let mut prev_scanner_bucket_drive_result_keys: HashSet<ScannerBucketDriveResultKey> = HashSet::new();
         let mut prev_scanner_active_bucket_drive_keys: HashSet<ScannerActiveBucketDriveKey> = HashSet::new();
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    run_metrics_collector_tick(
-                        health,
-                        MetricsCollectorTaskId::BackgroundWorkflowStats,
-                        "background_workflow_stats",
-                        async {
-                            let mut metrics = Vec::new();
+        while task.next_tick(&mut interval, &token_clone).await {
+            run_metrics_collector_tick(health, task, task.name(), async {
+                let mut metrics = Vec::new();
 
-                            if let Some(stats) = collect_ilm_runtime_metric_stats().await {
-                                metrics.extend(collect_ilm_runtime_metrics(&stats));
-                            }
-
-                            metrics.extend(collect_tier_request_metrics(&collect_tier_request_metric_stats()));
-
-                            let mut retire_scanner_cycle_bucket_drive_result_keys = Vec::new();
-                            let mut retire_scanner_bucket_drive_result_keys = Vec::new();
-                            let mut retire_scanner_active_bucket_drive_keys = Vec::new();
-                            if let Some(stats) = collect_scanner_runtime_metric_stats().await {
-                                let current_cycle_keys = scanner_cycle_bucket_drive_result_live_keys(&stats);
-                                let current_keys = scanner_bucket_drive_result_live_keys(&stats);
-                                let current_active_keys = scanner_active_bucket_drive_live_keys(&stats);
-                                if has_seen_scanner_snapshot {
-                                    retire_scanner_cycle_bucket_drive_result_keys = prev_scanner_cycle_bucket_drive_result_keys
-                                        .difference(&current_cycle_keys)
-                                        .cloned()
-                                        .collect();
-                                    retire_scanner_bucket_drive_result_keys = prev_scanner_bucket_drive_result_keys
-                                        .difference(&current_keys)
-                                        .cloned()
-                                        .collect();
-                                    retire_scanner_active_bucket_drive_keys = prev_scanner_active_bucket_drive_keys
-                                        .difference(&current_active_keys)
-                                        .cloned()
-                                        .collect();
-                                }
-                                prev_scanner_cycle_bucket_drive_result_keys = current_cycle_keys;
-                                prev_scanner_bucket_drive_result_keys = current_keys;
-                                prev_scanner_active_bucket_drive_keys = current_active_keys;
-                                has_seen_scanner_snapshot = true;
-                                metrics.extend(collect_scanner_runtime_metrics(&stats));
-                            }
-
-                            if !metrics.is_empty() {
-                                report_metrics(&metrics);
-                            }
-                            for key in retire_scanner_cycle_bucket_drive_result_keys {
-                                let _ = retire_scanner_cycle_bucket_drive_result_metric_series(&key);
-                            }
-                            for key in retire_scanner_bucket_drive_result_keys {
-                                let _ = retire_scanner_bucket_drive_result_metric_series(&key);
-                            }
-                            for key in retire_scanner_active_bucket_drive_keys {
-                                let _ = retire_scanner_active_bucket_drive_metric_series(&key);
-                            }
-                        },
-                    ).await;
+                if let Some(stats) = collect_ilm_runtime_metric_stats().await {
+                    metrics.extend(collect_ilm_runtime_metrics(&stats));
                 }
-                _ = token_clone.cancelled() => {
-                    warn!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "background_workflow_stats", state = "cancelled", "metrics runtime state changed");
-                    return;
+
+                metrics.extend(collect_tier_request_metrics(&collect_tier_request_metric_stats()));
+
+                let mut retire_scanner_cycle_bucket_drive_result_keys = Vec::new();
+                let mut retire_scanner_bucket_drive_result_keys = Vec::new();
+                let mut retire_scanner_active_bucket_drive_keys = Vec::new();
+                if let Some(stats) = collect_scanner_runtime_metric_stats().await {
+                    let current_cycle_keys = scanner_cycle_bucket_drive_result_live_keys(&stats);
+                    let current_keys = scanner_bucket_drive_result_live_keys(&stats);
+                    let current_active_keys = scanner_active_bucket_drive_live_keys(&stats);
+                    if has_seen_scanner_snapshot {
+                        retire_scanner_cycle_bucket_drive_result_keys = prev_scanner_cycle_bucket_drive_result_keys
+                            .difference(&current_cycle_keys)
+                            .cloned()
+                            .collect();
+                        retire_scanner_bucket_drive_result_keys = prev_scanner_bucket_drive_result_keys
+                            .difference(&current_keys)
+                            .cloned()
+                            .collect();
+                        retire_scanner_active_bucket_drive_keys = prev_scanner_active_bucket_drive_keys
+                            .difference(&current_active_keys)
+                            .cloned()
+                            .collect();
+                    }
+                    prev_scanner_cycle_bucket_drive_result_keys = current_cycle_keys;
+                    prev_scanner_bucket_drive_result_keys = current_keys;
+                    prev_scanner_active_bucket_drive_keys = current_active_keys;
+                    has_seen_scanner_snapshot = true;
+                    metrics.extend(collect_scanner_runtime_metrics(&stats));
                 }
-            }
+
+                if !metrics.is_empty() {
+                    report_metrics(&metrics);
+                }
+                for key in retire_scanner_cycle_bucket_drive_result_keys {
+                    let _ = retire_scanner_cycle_bucket_drive_result_metric_series(&key);
+                }
+                for key in retire_scanner_bucket_drive_result_keys {
+                    let _ = retire_scanner_bucket_drive_result_metric_series(&key);
+                }
+                for key in retire_scanner_active_bucket_drive_keys {
+                    let _ = retire_scanner_active_bucket_drive_metric_series(&key);
+                }
+            })
+            .await;
         }
     });
 
     // Spawn task for API request metrics.
     let token_clone = token.clone();
     tokio::spawn(async move {
+        let task = MetricsCollectorTaskId::RequestStats;
         let mut interval = metrics_interval(resource_interval, stagger_duration(resource_interval, 1, 2));
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    run_metrics_collector_tick(health, MetricsCollectorTaskId::RequestStats, "request_stats", async {
-                        let metrics = collect_request_metrics(&collect_api_request_stats());
-                        if !metrics.is_empty() {
-                            report_metrics(&metrics);
-                        }
-                    }).await;
+        while task.next_tick(&mut interval, &token_clone).await {
+            run_metrics_collector_tick(health, task, task.name(), async {
+                let metrics = collect_request_metrics(&collect_api_request_stats());
+                if !metrics.is_empty() {
+                    report_metrics(&metrics);
                 }
-                _ = token_clone.cancelled() => {
-                    warn!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "request_stats", state = "cancelled", "metrics runtime state changed");
-                    return;
-                }
-            }
+            })
+            .await;
         }
     });
 
@@ -2195,6 +2179,7 @@ pub fn init_metrics_runtime(token: CancellationToken) {
 
     let token_clone = token.clone();
     tokio::spawn(async move {
+        let task = MetricsCollectorTaskId::ProcessMetrics;
         let process_attribute_labels = current_process_attribute_labels();
         let mut host_system = System::new_all().inspect_err(|error| {
             warn!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, result = "system_info_unavailable", collector = "system_monitoring", error = %error, "metrics source unavailable");
@@ -2237,55 +2222,43 @@ pub fn init_metrics_runtime(token: CancellationToken) {
             }
         });
 
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    run_metrics_collector_tick(health, MetricsCollectorTaskId::ProcessMetrics, "process_metrics", async {
-                        let now = Instant::now();
-                    let bundle = collect_process_metric_bundle_with(&mut process_sampler);
+        while task.next_tick(&mut interval, &token_clone).await {
+            run_metrics_collector_tick(health, task, task.name(), async {
+                let now = Instant::now();
+                let bundle = collect_process_metric_bundle_with(&mut process_sampler);
 
-                        if now >= next_resource_run {
-                            let mut metrics = collect_resource_metrics(&bundle.resource);
-                            metrics.extend(collect_process_metrics(&bundle.process));
-                            report_metrics(&metrics);
-                            advance_deadline(&mut next_resource_run, resource_interval, now);
-                        }
+                    if now >= next_resource_run {
+                        let mut metrics = collect_resource_metrics(&bundle.resource);
+                        metrics.extend(collect_process_metrics(&bundle.process));
+                        report_metrics(&metrics);
+                        advance_deadline(&mut next_resource_run, resource_interval, now);
+                    }
 
-                        if now >= next_system_run {
-                            let labels = current_process_metric_labels(&process_attribute_labels);
-                            #[cfg(feature = "gpu")]
-                            let mut metrics =
-                                collect_system_monitoring_metrics(&bundle, &labels, &mut host_system, &mut host_networks);
-                            #[cfg(not(feature = "gpu"))]
-                            let mut metrics =
-                                collect_system_monitoring_metrics(&bundle, &labels, &mut host_system, &mut host_networks);
+                    if now >= next_system_run {
+                        let labels = current_process_metric_labels(&process_attribute_labels);
+                        let mut metrics =
+                            collect_system_monitoring_metrics(&bundle, &labels, &mut host_system, &mut host_networks);
 
-                            metrics.extend(collect_current_dial9_metrics());
+                        metrics.extend(collect_current_dial9_metrics());
 
-                            #[cfg(feature = "gpu")]
-                            if let Some(collector) = gpu_collector.as_ref() {
-                                use crate::metrics::collectors::collect_gpu_metrics;
+                        #[cfg(feature = "gpu")]
+                        if let Some(collector) = gpu_collector.as_ref() {
+                            use crate::metrics::collectors::collect_gpu_metrics;
 
-                                match collector.collect() {
-                                    Ok(gpu_stats) => {
-                                        metrics.extend(collect_gpu_metrics(&gpu_stats, &labels));
-                                    }
-                                    Err(e) => {
-                                        warn!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "gpu_metrics", result = "collect_failed", error = %e, "metrics runtime state changed");
-                                    }
+                            match collector.collect() {
+                                Ok(gpu_stats) => {
+                                    metrics.extend(collect_gpu_metrics(&gpu_stats, &labels));
+                                }
+                                Err(e) => {
+                                    warn!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "gpu_metrics", result = "collect_failed", error = %e, "metrics runtime state changed");
                                 }
                             }
-
-                            report_metrics(&metrics);
-                            advance_deadline(&mut next_system_run, system_interval, now);
                         }
-                    }).await;
-                }
-                _ = token_clone.cancelled() => {
-                    warn!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "process_metrics", state = "cancelled", "metrics runtime state changed");
-                    return;
-                }
-            }
+
+                        report_metrics(&metrics);
+                        advance_deadline(&mut next_system_run, system_interval, now);
+                    }
+            }).await;
         }
     });
 
@@ -2293,29 +2266,18 @@ pub fn init_metrics_runtime(token: CancellationToken) {
     if compression_enabled {
         let token_clone = token.clone();
         tokio::spawn(async move {
+            let task = MetricsCollectorTaskId::CompressionClusterStats;
             let mut interval = metrics_interval(cluster_interval, stagger_duration(cluster_interval, 3, 4));
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {
-                        run_metrics_collector_tick(
-                            health,
-                            MetricsCollectorTaskId::CompressionClusterStats,
-                            "compression_cluster_stats",
-                            async {
-                                if let Some(stats) = collect_compression_cluster_stats().await {
-                                    let metrics = collect_compression_cluster_metrics(&stats);
-                                    if !metrics.is_empty() {
-                                        report_metrics(&metrics);
-                                    }
-                                }
-                            }
-                        ).await;
+            while task.next_tick(&mut interval, &token_clone).await {
+                run_metrics_collector_tick(health, task, task.name(), async {
+                    if let Some(stats) = collect_compression_cluster_stats().await {
+                        let metrics = collect_compression_cluster_metrics(&stats);
+                        if !metrics.is_empty() {
+                            report_metrics(&metrics);
+                        }
                     }
-                    _ = token_clone.cancelled() => {
-                        warn!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "compression_cluster_stats", state = "cancelled", "metrics runtime state changed");
-                        return;
-                    }
-                }
+                })
+                .await;
             }
         });
     }
@@ -2323,29 +2285,18 @@ pub fn init_metrics_runtime(token: CancellationToken) {
     // Spawn task for internode/system network metrics.
     let token_clone = token;
     tokio::spawn(async move {
+        let task = MetricsCollectorTaskId::InternodeNetworkStats;
         let mut interval = metrics_interval(system_interval, Duration::ZERO);
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    run_metrics_collector_tick(
-                        health,
-                        MetricsCollectorTaskId::InternodeNetworkStats,
-                        "internode_network_stats",
-                        async {
-                            if let Some(stats) = collect_internode_network_stats() {
-                                let metrics = collect_network_metrics(&stats);
-                                if !metrics.is_empty() {
-                                    report_metrics(&metrics);
-                                }
-                            }
-                        },
-                    ).await;
+        while task.next_tick(&mut interval, &token_clone).await {
+            run_metrics_collector_tick(health, task, task.name(), async {
+                if let Some(stats) = collect_internode_network_stats() {
+                    let metrics = collect_network_metrics(&stats);
+                    if !metrics.is_empty() {
+                        report_metrics(&metrics);
+                    }
                 }
-                _ = token_clone.cancelled() => {
-                    warn!(event = EVENT_METRICS_RUNTIME_STATE, component = LOG_COMPONENT_OBS, subsystem = LOG_SUBSYSTEM_METRICS_RUNTIME, collector = "internode_network_stats", state = "cancelled", "metrics runtime state changed");
-                    return;
-                }
-            }
+            })
+            .await;
         }
     });
 }
