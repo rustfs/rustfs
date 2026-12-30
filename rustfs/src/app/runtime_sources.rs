@@ -18,8 +18,8 @@ use crate::app::storage_api::runtime_sources::TierConfigMgr;
 use crate::runtime_sources as root_runtime_sources;
 pub(crate) use crate::runtime_sources::ServerContextSlot;
 pub(crate) use crate::runtime_sources::{
-    AppContext, current_encryption_service, current_endpoints_handle, current_notification_system,
-    current_notification_system_for_context, current_object_data_cache_handle_for_context,
+    AppContext, current_app_context, current_encryption_service, current_endpoints_handle, current_notification_system,
+    current_notification_system_for_context, current_object_data_cache_handle_for_context, current_object_store_handle,
     current_object_store_handle_for_context,
 };
 use rustfs_s3select_api::request::SelectObjectContentInput;
@@ -27,10 +27,6 @@ use rustfs_s3select_api::{QueryResult, server::dbms::DatabaseManagerSystem};
 use std::sync::Arc;
 #[cfg(test)]
 use tokio::sync::RwLock;
-
-pub(crate) fn current_app_context() -> Option<Arc<AppContext>> {
-    crate::runtime_sources::current_app_context()
-}
 
 pub(crate) fn current_notify_interface_for_context(
     app_context: Option<&AppContext>,
@@ -67,11 +63,6 @@ pub(crate) fn current_tier_config_handle() -> Arc<RwLock<TierConfigMgr>> {
 /// (rustfs/backlog#1148 ilm-1).
 #[cfg(test)]
 pub(crate) use crate::runtime_sources::install_test_app_context;
-
-pub(crate) fn current_object_store_handle() -> Option<Arc<crate::app::storage_api::table_usecase::ECStore>> {
-    let context = current_app_context();
-    current_object_store_handle_for_context(context.as_deref())
-}
 
 pub(crate) fn app_context_from_envelope(envelope: &crate::app::RequestEnvelope) -> Option<Arc<AppContext>> {
     match envelope.server_context() {
