@@ -14,99 +14,6 @@
 
 use rustfs_s3_types::EventName;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(usize)]
-pub enum S3Operation {
-    AbortMultipartUpload,
-    CompleteMultipartUpload,
-    CopyObject,
-    CreateBucket,
-    CreateMultipartUpload,
-    DeleteBucket,
-    DeleteBucketCors,
-    DeleteBucketEncryption,
-    DeleteBucketLifecycle,
-    DeleteBucketPolicy,
-    DeleteBucketReplication,
-    DeleteBucketTagging,
-    DeleteObject,
-    DeleteObjectTagging,
-    DeleteObjects,
-    DeletePublicAccessBlock,
-    GetBucketAcl,
-    GetBucketCors,
-    GetBucketEncryption,
-    GetBucketLifecycleConfiguration,
-    GetBucketLocation,
-    GetBucketLogging,
-    GetBucketNotificationConfiguration,
-    GetBucketPolicy,
-    GetBucketPolicyStatus,
-    GetBucketReplication,
-    GetBucketTagging,
-    GetBucketVersioning,
-    GetObject,
-    GetObjectAcl,
-    GetObjectAttributes,
-    GetObjectLegalHold,
-    GetObjectLockConfiguration,
-    GetObjectRetention,
-    GetObjectTagging,
-    GetObjectTorrent,
-    GetPublicAccessBlock,
-    HeadBucket,
-    HeadObject,
-    ListBuckets,
-    ListMultipartUploads,
-    ListObjectVersions,
-    ListObjects,
-    ListObjectsV2,
-    ListParts,
-    PutBucketAcl,
-    PutBucketCors,
-    PutBucketEncryption,
-    PutBucketLifecycleConfiguration,
-    PutBucketLogging,
-    PutBucketNotificationConfiguration,
-    PutBucketPolicy,
-    PutBucketReplication,
-    PutBucketTagging,
-    PutBucketVersioning,
-    PutObject,
-    PutObjectAcl,
-    PutObjectLegalHold,
-    PutObjectLockConfiguration,
-    PutObjectRetention,
-    PutObjectTagging,
-    PutPublicAccessBlock,
-    RestoreObject,
-    SelectObjectContent,
-    UploadPart,
-    UploadPartCopy,
-    GetBucketAccelerateConfiguration,
-    GetBucketRequestPayment,
-    GetBucketWebsite,
-    PutBucketAccelerateConfiguration,
-    PutBucketRequestPayment,
-    PutBucketWebsite,
-    DeleteBucketWebsite,
-    PostObject,
-    DeleteBucketNotificationConfiguration,
-    DeleteBucketLogging,
-    GetPart,
-    CreateSession,
-    ListDirectoryBuckets,
-    RenameObject,
-    PutBucketInventoryConfiguration,
-    GetBucketInventoryConfiguration,
-    ListBucketInventoryConfigurations,
-    DeleteBucketInventoryConfiguration,
-    PutBucketMetricsConfiguration,
-    GetBucketMetricsConfiguration,
-    ListBucketMetricsConfigurations,
-    DeleteBucketMetricsConfiguration,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EventMapping {
     None,
@@ -147,288 +54,132 @@ impl EventMapping {
     }
 }
 
-impl S3Operation {
-    pub const ALL: [Self; 88] = [
-        Self::AbortMultipartUpload,
-        Self::CompleteMultipartUpload,
-        Self::CopyObject,
-        Self::CreateBucket,
-        Self::CreateMultipartUpload,
-        Self::DeleteBucket,
-        Self::DeleteBucketCors,
-        Self::DeleteBucketEncryption,
-        Self::DeleteBucketLifecycle,
-        Self::DeleteBucketPolicy,
-        Self::DeleteBucketReplication,
-        Self::DeleteBucketTagging,
-        Self::DeleteObject,
-        Self::DeleteObjectTagging,
-        Self::DeleteObjects,
-        Self::DeletePublicAccessBlock,
-        Self::GetBucketAcl,
-        Self::GetBucketCors,
-        Self::GetBucketEncryption,
-        Self::GetBucketLifecycleConfiguration,
-        Self::GetBucketLocation,
-        Self::GetBucketLogging,
-        Self::GetBucketNotificationConfiguration,
-        Self::GetBucketPolicy,
-        Self::GetBucketPolicyStatus,
-        Self::GetBucketReplication,
-        Self::GetBucketTagging,
-        Self::GetBucketVersioning,
-        Self::GetObject,
-        Self::GetObjectAcl,
-        Self::GetObjectAttributes,
-        Self::GetObjectLegalHold,
-        Self::GetObjectLockConfiguration,
-        Self::GetObjectRetention,
-        Self::GetObjectTagging,
-        Self::GetObjectTorrent,
-        Self::GetPublicAccessBlock,
-        Self::HeadBucket,
-        Self::HeadObject,
-        Self::ListBuckets,
-        Self::ListMultipartUploads,
-        Self::ListObjectVersions,
-        Self::ListObjects,
-        Self::ListObjectsV2,
-        Self::ListParts,
-        Self::PutBucketAcl,
-        Self::PutBucketCors,
-        Self::PutBucketEncryption,
-        Self::PutBucketLifecycleConfiguration,
-        Self::PutBucketLogging,
-        Self::PutBucketNotificationConfiguration,
-        Self::PutBucketPolicy,
-        Self::PutBucketReplication,
-        Self::PutBucketTagging,
-        Self::PutBucketVersioning,
-        Self::PutObject,
-        Self::PutObjectAcl,
-        Self::PutObjectLegalHold,
-        Self::PutObjectLockConfiguration,
-        Self::PutObjectRetention,
-        Self::PutObjectTagging,
-        Self::PutPublicAccessBlock,
-        Self::RestoreObject,
-        Self::SelectObjectContent,
-        Self::UploadPart,
-        Self::UploadPartCopy,
-        Self::GetBucketAccelerateConfiguration,
-        Self::GetBucketRequestPayment,
-        Self::GetBucketWebsite,
-        Self::PutBucketAccelerateConfiguration,
-        Self::PutBucketRequestPayment,
-        Self::PutBucketWebsite,
-        Self::DeleteBucketWebsite,
-        Self::PostObject,
-        Self::DeleteBucketNotificationConfiguration,
-        Self::DeleteBucketLogging,
-        Self::GetPart,
-        Self::CreateSession,
-        Self::ListDirectoryBuckets,
-        Self::RenameObject,
-        Self::PutBucketInventoryConfiguration,
-        Self::GetBucketInventoryConfiguration,
-        Self::ListBucketInventoryConfigurations,
-        Self::DeleteBucketInventoryConfiguration,
-        Self::PutBucketMetricsConfiguration,
-        Self::GetBucketMetricsConfiguration,
-        Self::ListBucketMetricsConfigurations,
-        Self::DeleteBucketMetricsConfiguration,
-    ];
+// Declaration order fixes the metric indices. Keep new operations at the end.
+macro_rules! s3_operations {
+    ($($operation:ident => ($label:literal, $event:expr)),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[repr(usize)]
+        pub enum S3Operation {
+            $($operation,)+
+        }
 
+        impl S3Operation {
+            pub const ALL: [Self; 88] = [$(Self::$operation,)+];
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$operation => $label,)+
+                }
+            }
+
+            #[inline]
+            fn event_mapping(self) -> EventMapping {
+                match self {
+                    $(Self::$operation => $event,)+
+                }
+            }
+        }
+    };
+}
+
+s3_operations! {
+    AbortMultipartUpload => ("s3:AbortMultipartUpload", EventMapping::Single(EventName::ObjectRemovedAbortMultipartUpload)),
+    CompleteMultipartUpload => (
+        "s3:CompleteMultipartUpload",
+        EventMapping::Single(EventName::ObjectCreatedCompleteMultipartUpload)
+    ),
+    CopyObject => ("s3:CopyObject", EventMapping::Single(EventName::ObjectCreatedCopy)),
+    CreateBucket => ("s3:CreateBucket", EventMapping::Single(EventName::BucketCreated)),
+    CreateMultipartUpload => ("s3:CreateMultipartUpload", EventMapping::Single(EventName::ObjectCreatedCreateMultipartUpload)),
+    DeleteBucket => ("s3:DeleteBucket", EventMapping::Single(EventName::BucketRemoved)),
+    DeleteBucketCors => ("s3:DeleteBucketCors", EventMapping::None),
+    DeleteBucketEncryption => ("s3:DeleteBucketEncryption", EventMapping::None),
+    DeleteBucketLifecycle => ("s3:DeleteBucketLifecycle", EventMapping::None),
+    DeleteBucketPolicy => ("s3:DeleteBucketPolicy", EventMapping::None),
+    DeleteBucketReplication => ("s3:DeleteBucketReplication", EventMapping::None),
+    DeleteBucketTagging => ("s3:DeleteBucketTagging", EventMapping::None),
+    DeleteObject => ("s3:DeleteObject", EventMapping::DeleteObject),
+    DeleteObjectTagging => ("s3:DeleteObjectTagging", EventMapping::Single(EventName::ObjectTaggingDelete)),
+    DeleteObjects => ("s3:DeleteObjects", EventMapping::DeleteObjects),
+    DeletePublicAccessBlock => ("s3:DeletePublicAccessBlock", EventMapping::None),
+    GetBucketAcl => ("s3:GetBucketAcl", EventMapping::None),
+    GetBucketCors => ("s3:GetBucketCors", EventMapping::None),
+    GetBucketEncryption => ("s3:GetBucketEncryption", EventMapping::None),
+    GetBucketLifecycleConfiguration => ("s3:GetBucketLifecycleConfiguration", EventMapping::None),
+    GetBucketLocation => ("s3:GetBucketLocation", EventMapping::None),
+    GetBucketLogging => ("s3:GetBucketLogging", EventMapping::None),
+    GetBucketNotificationConfiguration => ("s3:GetBucketNotificationConfiguration", EventMapping::None),
+    GetBucketPolicy => ("s3:GetBucketPolicy", EventMapping::None),
+    GetBucketPolicyStatus => ("s3:GetBucketPolicyStatus", EventMapping::None),
+    GetBucketReplication => ("s3:GetBucketReplication", EventMapping::None),
+    GetBucketTagging => ("s3:GetBucketTagging", EventMapping::None),
+    GetBucketVersioning => ("s3:GetBucketVersioning", EventMapping::None),
+    GetObject => ("s3:GetObject", EventMapping::Single(EventName::ObjectAccessedGet)),
+    GetObjectAcl => ("s3:GetObjectAcl", EventMapping::None),
+    GetObjectAttributes => ("s3:GetObjectAttributes", EventMapping::Single(EventName::ObjectAccessedAttributes)),
+    GetObjectLegalHold => ("s3:GetObjectLegalHold", EventMapping::Single(EventName::ObjectAccessedGetLegalHold)),
+    GetObjectLockConfiguration => ("s3:GetObjectLockConfiguration", EventMapping::None),
+    GetObjectRetention => ("s3:GetObjectRetention", EventMapping::Single(EventName::ObjectAccessedGetRetention)),
+    GetObjectTagging => ("s3:GetObjectTagging", EventMapping::None),
+    GetObjectTorrent => ("s3:GetObjectTorrent", EventMapping::None),
+    GetPublicAccessBlock => ("s3:GetPublicAccessBlock", EventMapping::None),
+    HeadBucket => ("s3:HeadBucket", EventMapping::None),
+    HeadObject => ("s3:HeadObject", EventMapping::Single(EventName::ObjectAccessedHead)),
+    ListBuckets => ("s3:ListBuckets", EventMapping::None),
+    ListMultipartUploads => ("s3:ListMultipartUploads", EventMapping::None),
+    ListObjectVersions => ("s3:ListObjectVersions", EventMapping::None),
+    ListObjects => ("s3:ListObjects", EventMapping::None),
+    ListObjectsV2 => ("s3:ListObjectsV2", EventMapping::None),
+    ListParts => ("s3:ListParts", EventMapping::None),
+    PutBucketAcl => ("s3:PutBucketAcl", EventMapping::None),
+    PutBucketCors => ("s3:PutBucketCors", EventMapping::None),
+    PutBucketEncryption => ("s3:PutBucketEncryption", EventMapping::None),
+    PutBucketLifecycleConfiguration => ("s3:PutBucketLifecycleConfiguration", EventMapping::None),
+    PutBucketLogging => ("s3:PutBucketLogging", EventMapping::None),
+    PutBucketNotificationConfiguration => ("s3:PutBucketNotificationConfiguration", EventMapping::None),
+    PutBucketPolicy => ("s3:PutBucketPolicy", EventMapping::None),
+    PutBucketReplication => ("s3:PutBucketReplication", EventMapping::None),
+    PutBucketTagging => ("s3:PutBucketTagging", EventMapping::None),
+    PutBucketVersioning => ("s3:PutBucketVersioning", EventMapping::None),
+    PutObject => ("s3:PutObject", EventMapping::PutObject),
+    PutObjectAcl => ("s3:PutObjectAcl", EventMapping::Single(EventName::ObjectAclPut)),
+    PutObjectLegalHold => ("s3:PutObjectLegalHold", EventMapping::Single(EventName::ObjectCreatedPutLegalHold)),
+    PutObjectLockConfiguration => ("s3:PutObjectLockConfiguration", EventMapping::None),
+    PutObjectRetention => ("s3:PutObjectRetention", EventMapping::Single(EventName::ObjectCreatedPutRetention)),
+    PutObjectTagging => ("s3:PutObjectTagging", EventMapping::Single(EventName::ObjectTaggingPut)),
+    PutPublicAccessBlock => ("s3:PutPublicAccessBlock", EventMapping::None),
+    RestoreObject => ("s3:RestoreObject", EventMapping::Single(EventName::ObjectRestorePost)),
+    SelectObjectContent => ("s3:SelectObjectContent", EventMapping::Single(EventName::ObjectAccessedGet)),
+    UploadPart => ("s3:UploadPart", EventMapping::Single(EventName::MultipartUploadPartUploaded)),
+    UploadPartCopy => ("s3:UploadPartCopy", EventMapping::None),
+    GetBucketAccelerateConfiguration => ("s3:GetBucketAccelerateConfiguration", EventMapping::None),
+    GetBucketRequestPayment => ("s3:GetBucketRequestPayment", EventMapping::None),
+    GetBucketWebsite => ("s3:GetBucketWebsite", EventMapping::None),
+    PutBucketAccelerateConfiguration => ("s3:PutBucketAccelerateConfiguration", EventMapping::None),
+    PutBucketRequestPayment => ("s3:PutBucketRequestPayment", EventMapping::None),
+    PutBucketWebsite => ("s3:PutBucketWebsite", EventMapping::None),
+    DeleteBucketWebsite => ("s3:DeleteBucketWebsite", EventMapping::None),
+    PostObject => ("s3:PostObject", EventMapping::Single(EventName::ObjectCreatedPost)),
+    DeleteBucketNotificationConfiguration => ("s3:DeleteBucketNotificationConfiguration", EventMapping::None),
+    DeleteBucketLogging => ("s3:DeleteBucketLogging", EventMapping::None),
+    GetPart => ("s3:GetPart", EventMapping::None),
+    CreateSession => ("s3express:CreateSession", EventMapping::None),
+    ListDirectoryBuckets => ("s3express:ListAllMyDirectoryBuckets", EventMapping::None),
+    RenameObject => ("s3express:RenameObject", EventMapping::None),
+    PutBucketInventoryConfiguration => ("s3:PutInventoryConfiguration", EventMapping::None),
+    GetBucketInventoryConfiguration => ("s3:GetInventoryConfiguration", EventMapping::None),
+    ListBucketInventoryConfigurations => ("s3:ListInventoryConfiguration", EventMapping::None),
+    DeleteBucketInventoryConfiguration => ("s3:DeleteInventoryConfiguration", EventMapping::None),
+    PutBucketMetricsConfiguration => ("s3:PutMetricsConfiguration", EventMapping::None),
+    GetBucketMetricsConfiguration => ("s3:GetMetricsConfiguration", EventMapping::None),
+    ListBucketMetricsConfigurations => ("s3:ListMetricsConfiguration", EventMapping::None),
+    DeleteBucketMetricsConfiguration => ("s3:DeleteMetricsConfiguration", EventMapping::None),
+}
+
+impl S3Operation {
     #[inline]
     pub const fn metric_index(self) -> usize {
         self as usize
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::AbortMultipartUpload => "s3:AbortMultipartUpload",
-            Self::CompleteMultipartUpload => "s3:CompleteMultipartUpload",
-            Self::CopyObject => "s3:CopyObject",
-            Self::CreateBucket => "s3:CreateBucket",
-            Self::CreateMultipartUpload => "s3:CreateMultipartUpload",
-            Self::DeleteBucket => "s3:DeleteBucket",
-            Self::DeleteBucketCors => "s3:DeleteBucketCors",
-            Self::DeleteBucketEncryption => "s3:DeleteBucketEncryption",
-            Self::DeleteBucketLifecycle => "s3:DeleteBucketLifecycle",
-            Self::DeleteBucketPolicy => "s3:DeleteBucketPolicy",
-            Self::DeleteBucketReplication => "s3:DeleteBucketReplication",
-            Self::DeleteBucketTagging => "s3:DeleteBucketTagging",
-            Self::DeleteBucketWebsite => "s3:DeleteBucketWebsite",
-            Self::DeleteObject => "s3:DeleteObject",
-            Self::DeleteObjectTagging => "s3:DeleteObjectTagging",
-            Self::DeleteObjects => "s3:DeleteObjects",
-            Self::DeletePublicAccessBlock => "s3:DeletePublicAccessBlock",
-            Self::GetBucketAccelerateConfiguration => "s3:GetBucketAccelerateConfiguration",
-            Self::GetBucketAcl => "s3:GetBucketAcl",
-            Self::GetBucketCors => "s3:GetBucketCors",
-            Self::GetBucketEncryption => "s3:GetBucketEncryption",
-            Self::GetBucketLifecycleConfiguration => "s3:GetBucketLifecycleConfiguration",
-            Self::GetBucketLocation => "s3:GetBucketLocation",
-            Self::GetBucketLogging => "s3:GetBucketLogging",
-            Self::GetBucketNotificationConfiguration => "s3:GetBucketNotificationConfiguration",
-            Self::GetBucketPolicy => "s3:GetBucketPolicy",
-            Self::GetBucketPolicyStatus => "s3:GetBucketPolicyStatus",
-            Self::GetBucketReplication => "s3:GetBucketReplication",
-            Self::GetBucketRequestPayment => "s3:GetBucketRequestPayment",
-            Self::GetBucketTagging => "s3:GetBucketTagging",
-            Self::GetBucketVersioning => "s3:GetBucketVersioning",
-            Self::GetBucketWebsite => "s3:GetBucketWebsite",
-            Self::GetObject => "s3:GetObject",
-            Self::GetObjectAcl => "s3:GetObjectAcl",
-            Self::GetObjectAttributes => "s3:GetObjectAttributes",
-            Self::GetObjectLegalHold => "s3:GetObjectLegalHold",
-            Self::GetObjectLockConfiguration => "s3:GetObjectLockConfiguration",
-            Self::GetObjectRetention => "s3:GetObjectRetention",
-            Self::GetObjectTagging => "s3:GetObjectTagging",
-            Self::GetObjectTorrent => "s3:GetObjectTorrent",
-            Self::GetPublicAccessBlock => "s3:GetPublicAccessBlock",
-            Self::HeadBucket => "s3:HeadBucket",
-            Self::HeadObject => "s3:HeadObject",
-            Self::ListBuckets => "s3:ListBuckets",
-            Self::ListMultipartUploads => "s3:ListMultipartUploads",
-            Self::ListObjectVersions => "s3:ListObjectVersions",
-            Self::ListObjects => "s3:ListObjects",
-            Self::ListObjectsV2 => "s3:ListObjectsV2",
-            Self::ListParts => "s3:ListParts",
-            Self::PutBucketAccelerateConfiguration => "s3:PutBucketAccelerateConfiguration",
-            Self::PutBucketAcl => "s3:PutBucketAcl",
-            Self::PutBucketCors => "s3:PutBucketCors",
-            Self::PutBucketEncryption => "s3:PutBucketEncryption",
-            Self::PutBucketLifecycleConfiguration => "s3:PutBucketLifecycleConfiguration",
-            Self::PutBucketLogging => "s3:PutBucketLogging",
-            Self::PutBucketNotificationConfiguration => "s3:PutBucketNotificationConfiguration",
-            Self::PutBucketPolicy => "s3:PutBucketPolicy",
-            Self::PutBucketReplication => "s3:PutBucketReplication",
-            Self::PutBucketRequestPayment => "s3:PutBucketRequestPayment",
-            Self::PutBucketTagging => "s3:PutBucketTagging",
-            Self::PutBucketVersioning => "s3:PutBucketVersioning",
-            Self::PutBucketWebsite => "s3:PutBucketWebsite",
-            Self::PostObject => "s3:PostObject",
-            Self::DeleteBucketNotificationConfiguration => "s3:DeleteBucketNotificationConfiguration",
-            Self::DeleteBucketLogging => "s3:DeleteBucketLogging",
-            Self::PutObject => "s3:PutObject",
-            Self::PutObjectAcl => "s3:PutObjectAcl",
-            Self::PutObjectLegalHold => "s3:PutObjectLegalHold",
-            Self::PutObjectLockConfiguration => "s3:PutObjectLockConfiguration",
-            Self::PutObjectRetention => "s3:PutObjectRetention",
-            Self::PutObjectTagging => "s3:PutObjectTagging",
-            Self::PutPublicAccessBlock => "s3:PutPublicAccessBlock",
-            Self::RestoreObject => "s3:RestoreObject",
-            Self::SelectObjectContent => "s3:SelectObjectContent",
-            Self::UploadPart => "s3:UploadPart",
-            Self::UploadPartCopy => "s3:UploadPartCopy",
-            Self::GetPart => "s3:GetPart",
-            Self::CreateSession => "s3express:CreateSession",
-            Self::ListDirectoryBuckets => "s3express:ListAllMyDirectoryBuckets",
-            Self::RenameObject => "s3express:RenameObject",
-            Self::PutBucketInventoryConfiguration => "s3:PutInventoryConfiguration",
-            Self::GetBucketInventoryConfiguration => "s3:GetInventoryConfiguration",
-            Self::ListBucketInventoryConfigurations => "s3:ListInventoryConfiguration",
-            Self::DeleteBucketInventoryConfiguration => "s3:DeleteInventoryConfiguration",
-            Self::PutBucketMetricsConfiguration => "s3:PutMetricsConfiguration",
-            Self::GetBucketMetricsConfiguration => "s3:GetMetricsConfiguration",
-            Self::ListBucketMetricsConfigurations => "s3:ListMetricsConfiguration",
-            Self::DeleteBucketMetricsConfiguration => "s3:DeleteMetricsConfiguration",
-        }
-    }
-
-    #[inline]
-    fn event_mapping(self) -> EventMapping {
-        match self {
-            Self::AbortMultipartUpload => EventMapping::Single(EventName::ObjectRemovedAbortMultipartUpload),
-            Self::CompleteMultipartUpload => EventMapping::Single(EventName::ObjectCreatedCompleteMultipartUpload),
-            Self::CopyObject => EventMapping::Single(EventName::ObjectCreatedCopy),
-            Self::CreateBucket => EventMapping::Single(EventName::BucketCreated),
-            Self::CreateMultipartUpload => EventMapping::Single(EventName::ObjectCreatedCreateMultipartUpload),
-            Self::DeleteBucket => EventMapping::Single(EventName::BucketRemoved),
-            Self::DeleteObjectTagging => EventMapping::Single(EventName::ObjectTaggingDelete),
-            Self::DeleteObject => EventMapping::DeleteObject,
-            Self::DeleteObjects => EventMapping::DeleteObjects,
-            Self::GetObject => EventMapping::Single(EventName::ObjectAccessedGet),
-            Self::GetPart => EventMapping::None,
-            Self::GetObjectAttributes => EventMapping::Single(EventName::ObjectAccessedAttributes),
-            Self::GetObjectLegalHold => EventMapping::Single(EventName::ObjectAccessedGetLegalHold),
-            Self::GetObjectRetention => EventMapping::Single(EventName::ObjectAccessedGetRetention),
-            Self::HeadObject => EventMapping::Single(EventName::ObjectAccessedHead),
-            Self::PostObject => EventMapping::Single(EventName::ObjectCreatedPost),
-            Self::PutObject => EventMapping::PutObject,
-            Self::PutObjectAcl => EventMapping::Single(EventName::ObjectAclPut),
-            Self::PutObjectLegalHold => EventMapping::Single(EventName::ObjectCreatedPutLegalHold),
-            Self::PutObjectRetention => EventMapping::Single(EventName::ObjectCreatedPutRetention),
-            Self::PutObjectTagging => EventMapping::Single(EventName::ObjectTaggingPut),
-            Self::RestoreObject => EventMapping::Single(EventName::ObjectRestorePost),
-            Self::SelectObjectContent => EventMapping::Single(EventName::ObjectAccessedGet),
-            Self::DeleteBucketCors
-            | Self::DeleteBucketEncryption
-            | Self::DeleteBucketLifecycle
-            | Self::DeleteBucketLogging
-            | Self::DeleteBucketNotificationConfiguration
-            | Self::DeleteBucketPolicy
-            | Self::DeleteBucketReplication
-            | Self::DeleteBucketTagging
-            | Self::DeleteBucketWebsite
-            | Self::DeletePublicAccessBlock
-            | Self::GetBucketAccelerateConfiguration
-            | Self::GetBucketAcl
-            | Self::GetBucketCors
-            | Self::GetBucketEncryption
-            | Self::GetBucketLifecycleConfiguration
-            | Self::GetBucketLocation
-            | Self::GetBucketLogging
-            | Self::GetBucketNotificationConfiguration
-            | Self::GetBucketPolicy
-            | Self::GetBucketPolicyStatus
-            | Self::GetBucketReplication
-            | Self::GetBucketRequestPayment
-            | Self::GetBucketTagging
-            | Self::GetBucketVersioning
-            | Self::GetBucketWebsite
-            | Self::GetObjectAcl
-            | Self::GetObjectLockConfiguration
-            | Self::GetObjectTagging
-            | Self::GetObjectTorrent
-            | Self::GetPublicAccessBlock
-            | Self::HeadBucket
-            | Self::ListBuckets
-            | Self::ListMultipartUploads
-            | Self::ListObjectVersions
-            | Self::ListObjects
-            | Self::ListObjectsV2
-            | Self::ListParts
-            | Self::PutBucketAccelerateConfiguration
-            | Self::PutBucketAcl
-            | Self::PutBucketCors
-            | Self::PutBucketEncryption
-            | Self::PutBucketLifecycleConfiguration
-            | Self::PutBucketLogging
-            | Self::PutBucketNotificationConfiguration
-            | Self::PutBucketPolicy
-            | Self::PutBucketReplication
-            | Self::PutBucketRequestPayment
-            | Self::PutBucketTagging
-            | Self::PutBucketVersioning
-            | Self::PutBucketWebsite
-            | Self::PutObjectLockConfiguration
-            | Self::PutPublicAccessBlock
-            | Self::UploadPartCopy
-            | Self::CreateSession
-            | Self::ListDirectoryBuckets
-            | Self::RenameObject
-            | Self::PutBucketInventoryConfiguration
-            | Self::GetBucketInventoryConfiguration
-            | Self::ListBucketInventoryConfigurations
-            | Self::DeleteBucketInventoryConfiguration
-            | Self::PutBucketMetricsConfiguration
-            | Self::GetBucketMetricsConfiguration
-            | Self::ListBucketMetricsConfigurations
-            | Self::DeleteBucketMetricsConfiguration => EventMapping::None,
-            Self::UploadPart => EventMapping::Single(EventName::MultipartUploadPartUploaded),
-        }
     }
 
     pub fn to_event_name(self) -> Option<EventName> {
