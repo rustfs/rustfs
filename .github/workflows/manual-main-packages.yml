@@ -95,17 +95,16 @@ jobs:
         id: inputs
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
         run: |
           set -euo pipefail
           toolchain=$(rustc --version | awk '{print $2}')
           [[ "$toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          gh api repos/rustfs/console/releases/latest > console-release.json
           TOOLCHAIN="$toolchain" python3 - <<'PY'
           import json, os, sys
           sys.path.insert(0, "scripts/release")
           import candidate
-          console = candidate.console_asset(candidate.read_json("console-release.json"))
+          console = candidate.pinned_console(os.environ["SOURCE_SHA"])
           candidate.emit_output("console", json.dumps(console, separators=(",", ":")))
           candidate.emit_output("toolchain", os.environ["TOOLCHAIN"])
           print(f"toolchain={os.environ['TOOLCHAIN']}")
