@@ -19,14 +19,12 @@
 //! arbitrary attributes cannot enter the captured representation.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Write as _};
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64_simd::URL_SAFE_NO_PAD;
-use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
-use p256::pkcs8::DecodePrivateKey as _;
 use rustfs_common::trace_bus::{
     TelemetryTraceEvent, TelemetryTraceOperation, TelemetryTraceStatus, subscribe_telemetry_trace_events,
 };
@@ -36,8 +34,8 @@ use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::artifact::{self, ArtifactError};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -50,10 +48,6 @@ pub const TELEMETRY_RECORD_CAPABILITY: &str = "telemetry.record@1";
 pub const TELEMETRY_OTLP_CAPABILITY: &str = "telemetry.otlp@1";
 pub const TELEMETRY_REPLAY_CAPABILITY: &str = "telemetry.replay@1";
 
-const SIGNATURE_DOMAIN: &[u8] = b"rustfs-diagnostic-envelope-v1\0";
-const ENVELOPE_PATH: &str = "envelope.json";
-const SIGNATURE_PATH: &str = "envelope.sig";
-const RESULT_PATH: &str = "result.json";
 const MAX_ARCHIVE_BYTES: usize = 524_288;
 const MAX_ENVELOPE_BYTES: usize = 16_384;
 const MAX_DECOMPRESSED_BYTES: usize = 278_528;
@@ -61,8 +55,6 @@ const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
 const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 const MAX_BUILD_FEATURES: usize = 64;
 static TELEMETRY_LEASED: AtomicBool = AtomicBool::new(false);
-#[cfg(unix)]
-const OUTPUT_MODE: u32 = 0o600;
 
 pub(super) struct TelemetryLease;
 
@@ -559,6 +551,16 @@ pub enum TelemetryArtifactError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
+impl From<ArtifactError> for TelemetryArtifactError {
+    fn from(error: ArtifactError) -> Self {
+        match error {
+            ArtifactError::Signing => Self::Signing,
+            ArtifactError::Encoding => Self::Encoding,
+            ArtifactError::Io(error) => Self::Io(error),
+        }
+    }
+}
+
 /// Capture classified spans until the bounded window ends.
 ///
 /// Reaching `max_spans` stops capture immediately and increments the drop count
@@ -792,7 +794,7 @@ pub fn encode_signed_telemetry_export<T: Serialize>(
         return Err(TelemetryArtifactError::LimitExceeded);
     }
     let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
-    let envelope = TelemetryEnvelope {
+    let envelope = artifact::Envelope {
         format_version: "rustfs.connect.diagnosticEnvelope/1",
         protocol_version: "v1",
         organization_name: &request.organization_name,
@@ -809,18 +811,18 @@ pub fn encode_signed_telemetry_export<T: Serialize>(
         expires_at: timestamp(request.expires_at_unix)?,
         nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
         device_key_id: &device_key_id,
-        payload: TelemetryPayload {
-            path: RESULT_PATH,
+        payload: artifact::Payload {
+            path: artifact::RESULT_PATH,
             media_type: "application/json",
             size_bytes: result_bytes.len() as u64,
-            sha256: hex_lower(&Sha256::digest(&result_bytes)),
+            sha256: &hex_lower(&Sha256::digest(&result_bytes)),
         },
     };
     let envelope_bytes = serde_json::to_vec(&envelope).map_err(|_| TelemetryArtifactError::Encoding)?;
     if envelope_bytes.is_empty() || envelope_bytes.len() > MAX_ENVELOPE_BYTES {
         return Err(TelemetryArtifactError::LimitExceeded);
     }
-    let signature_bytes = signature_document(key, &device_key_id, &envelope_bytes)?;
+    let signature_bytes = artifact::signature_document(key, &device_key_id, &envelope_bytes)?;
     let decompressed = result_bytes
         .len()
         .checked_add(envelope_bytes.len())
@@ -833,7 +835,7 @@ pub fn encode_signed_telemetry_export<T: Serialize>(
     if unix_now()? >= request.expires_at_unix {
         return Err(TelemetryArtifactError::Expired);
     }
-    let archive_bytes = archive(&envelope_bytes, &signature_bytes, &result_bytes)?;
+    let archive_bytes = artifact::archive(&envelope_bytes, &signature_bytes, &result_bytes)?;
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(TelemetryArtifactError::LimitExceeded);
     }
@@ -874,7 +876,7 @@ pub fn save_signed_telemetry_export(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(OUTPUT_MODE);
+        options.mode(artifact::OUTPUT_MODE);
     }
     let mut file = options.open(&temporary).map_err(map_create_error)?;
     let result = (|| {
@@ -942,78 +944,6 @@ impl TelemetryArtifactRequest {
         }
         Ok(())
     }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TelemetryEnvelope<'a> {
-    format_version: &'static str,
-    protocol_version: &'static str,
-    organization_name: &'a str,
-    cluster_name: &'a str,
-    device_name: &'a str,
-    run_uid: &'a str,
-    artifact_uid: &'a str,
-    tool_id: TelemetryTool,
-    schema_version: u16,
-    classification: &'static str,
-    consent_uid: &'a str,
-    policy_revision: u64,
-    produced_at: String,
-    expires_at: String,
-    nonce: String,
-    device_key_id: &'a str,
-    payload: TelemetryPayload,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TelemetryPayload {
-    path: &'static str,
-    media_type: &'static str,
-    size_bytes: u64,
-    sha256: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SignatureDocument<'a> {
-    algorithm: &'static str,
-    key_id: &'a str,
-    value: String,
-}
-
-fn signature_document(key: &DeviceIdentity, key_id: &str, envelope: &[u8]) -> Result<Vec<u8>, TelemetryArtifactError> {
-    let pkcs8 = key.to_pkcs8_der().map_err(|_| TelemetryArtifactError::Signing)?;
-    let signing_key = SigningKey::from_pkcs8_der(pkcs8.as_slice()).map_err(|_| TelemetryArtifactError::Signing)?;
-    let mut input = Vec::with_capacity(SIGNATURE_DOMAIN.len() + envelope.len());
-    input.extend_from_slice(SIGNATURE_DOMAIN);
-    input.extend_from_slice(envelope);
-    let signature: Signature = signing_key.sign(&input);
-    serde_json::to_vec(&SignatureDocument {
-        algorithm: "ES256",
-        key_id,
-        value: URL_SAFE_NO_PAD.encode_to_string(signature.normalize_s().to_bytes()),
-    })
-    .map_err(|_| TelemetryArtifactError::Encoding)
-}
-
-fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Result<Vec<u8>, TelemetryArtifactError> {
-    let cursor = Cursor::new(Vec::with_capacity(envelope.len() + signature.len() + result.len() + 512));
-    let mut writer = ZipWriter::new(cursor);
-    let options = SimpleFileOptions::DEFAULT
-        .compression_method(CompressionMethod::Stored)
-        .unix_permissions(0o600);
-    for (name, bytes) in [(ENVELOPE_PATH, envelope), (SIGNATURE_PATH, signature), (RESULT_PATH, result)] {
-        writer
-            .start_file(name, options)
-            .map_err(|_| TelemetryArtifactError::Encoding)?;
-        writer.write_all(bytes).map_err(TelemetryArtifactError::Io)?;
-    }
-    writer
-        .finish()
-        .map(|cursor| cursor.into_inner())
-        .map_err(|_| TelemetryArtifactError::Encoding)
 }
 
 fn timestamp(unix: i64) -> Result<String, TelemetryArtifactError> {

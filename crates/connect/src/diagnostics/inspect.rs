@@ -20,14 +20,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64_simd::URL_SAFE_NO_PAD;
-use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
-use p256::pkcs8::DecodePrivateKey as _;
 use rustfs_filemeta::{FileInfo, FileMeta};
 use rustfs_utils::HashAlgorithm;
 use serde::Serialize;
@@ -36,8 +34,8 @@ use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::artifact::{self, ArtifactError};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 use crate::host::InspectBitrotReadError;
@@ -54,11 +52,6 @@ const MAX_ENVELOPE_BYTES: usize = 16 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 96 * 1024;
 const MAX_VALIDITY_SECONDS: i64 = 30 * 24 * 60 * 60;
 const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
-const OUTPUT_MODE: u32 = 0o600;
-const SIGNATURE_DOMAIN: &[u8] = b"rustfs-diagnostic-envelope-v1\0";
-const RESULT_PATH: &str = "result.json";
-const ENVELOPE_PATH: &str = "envelope.json";
-const SIGNATURE_PATH: &str = "envelope.sig";
 static INSPECT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug)]
@@ -308,6 +301,16 @@ pub enum InspectError {
     Encoding,
     #[error("inspect_durability_failed_after_commit")]
     DurabilityAfterCommit(#[source] std::io::Error),
+}
+
+impl From<ArtifactError> for InspectError {
+    fn from(error: ArtifactError) -> Self {
+        match error {
+            ArtifactError::Signing => Self::Signing,
+            ArtifactError::Encoding => Self::Encoding,
+            ArtifactError::Io(error) => Self::Io(error),
+        }
+    }
 }
 
 pub fn export_inspect_summary(
@@ -978,7 +981,7 @@ fn sign_result(
         return Err(InspectError::LimitExceeded);
     }
     let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
-    let envelope = Envelope {
+    let envelope = artifact::Envelope {
         format_version: "rustfs.connect.diagnosticEnvelope/1",
         protocol_version: "v1",
         organization_name: &request.organization_name,
@@ -995,20 +998,20 @@ fn sign_result(
         expires_at: timestamp(request.expires_at_unix)?,
         nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
         device_key_id: &device_key_id,
-        payload: Payload {
-            path: RESULT_PATH,
+        payload: artifact::Payload {
+            path: artifact::RESULT_PATH,
             media_type: "application/json",
             size_bytes: u64::try_from(result_json.len()).map_err(|_| InspectError::LimitExceeded)?,
-            sha256: hex_lower(&Sha256::digest(&result_json)),
+            sha256: &hex_lower(&Sha256::digest(&result_json)),
         },
     };
     let envelope_json = serde_json::to_vec(&envelope).map_err(|_| InspectError::Encoding)?;
     if envelope_json.is_empty() || envelope_json.len() > MAX_ENVELOPE_BYTES {
         return Err(InspectError::LimitExceeded);
     }
-    let envelope_signature = signature_document(key, &device_key_id, &envelope_json)?;
+    let envelope_signature = artifact::signature_document(key, &device_key_id, &envelope_json)?;
     check_cancel(cancel)?;
-    let archive_bytes = archive(&envelope_json, &envelope_signature, &result_json)?;
+    let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(InspectError::LimitExceeded);
     }
@@ -1042,7 +1045,7 @@ pub fn save_signed_inspect_export(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(OUTPUT_MODE);
+        options.mode(artifact::OUTPUT_MODE);
     }
     let mut file = options.open(&temporary).map_err(map_create_error)?;
     let saved = (|| {
@@ -1243,76 +1246,6 @@ impl Architecture {
             Self::Other
         }
     }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Envelope<'a> {
-    format_version: &'static str,
-    protocol_version: &'static str,
-    organization_name: &'a str,
-    cluster_name: &'a str,
-    device_name: &'a str,
-    run_uid: &'a str,
-    artifact_uid: &'a str,
-    tool_id: &'static str,
-    schema_version: u16,
-    classification: &'static str,
-    consent_uid: &'a str,
-    policy_revision: u64,
-    produced_at: String,
-    expires_at: String,
-    nonce: String,
-    device_key_id: &'a str,
-    payload: Payload,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Payload {
-    path: &'static str,
-    media_type: &'static str,
-    size_bytes: u64,
-    sha256: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SignatureDocument<'a> {
-    algorithm: &'static str,
-    key_id: &'a str,
-    value: String,
-}
-
-fn signature_document(key: &DeviceIdentity, key_id: &str, envelope: &[u8]) -> Result<Vec<u8>, InspectError> {
-    let pkcs8 = key.to_pkcs8_der().map_err(|_| InspectError::Signing)?;
-    let signing_key = SigningKey::from_pkcs8_der(pkcs8.as_slice()).map_err(|_| InspectError::Signing)?;
-    let mut input = Vec::with_capacity(SIGNATURE_DOMAIN.len() + envelope.len());
-    input.extend_from_slice(SIGNATURE_DOMAIN);
-    input.extend_from_slice(envelope);
-    let signature: Signature = signing_key.sign(&input);
-    serde_json::to_vec(&SignatureDocument {
-        algorithm: "ES256",
-        key_id,
-        value: URL_SAFE_NO_PAD.encode_to_string(signature.normalize_s().to_bytes()),
-    })
-    .map_err(|_| InspectError::Encoding)
-}
-
-fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Result<Vec<u8>, InspectError> {
-    let cursor = Cursor::new(Vec::with_capacity(envelope.len() + signature.len() + result.len() + 512));
-    let mut writer = ZipWriter::new(cursor);
-    let options = SimpleFileOptions::DEFAULT
-        .compression_method(CompressionMethod::Stored)
-        .unix_permissions(OUTPUT_MODE);
-    for (name, bytes) in [(ENVELOPE_PATH, envelope), (SIGNATURE_PATH, signature), (RESULT_PATH, result)] {
-        writer.start_file(name, options).map_err(|_| InspectError::Encoding)?;
-        writer.write_all(bytes).map_err(InspectError::Io)?;
-    }
-    writer
-        .finish()
-        .map(|cursor| cursor.into_inner())
-        .map_err(|_| InspectError::Encoding)
 }
 
 fn map_create_error(error: std::io::Error) -> InspectError {
