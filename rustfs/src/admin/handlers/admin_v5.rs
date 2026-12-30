@@ -211,1407 +211,357 @@ static PEER_CONTRACT_REVISION: LazyLock<String> =
     LazyLock::new(|| faster_hex::hex_string(&Sha256::digest(include_bytes!("../openapi.v5.json"))));
 
 pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/apiCapabilities",
-        AdminOperation(&GetApiCapabilitiesHandler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/operations/{operation}",
-        AdminOperation(&GetOperationV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/operations", AdminOperation(&ListOperationsV5Handler))?;
-    router.insert(
-        Method::DELETE,
-        "/rustfs/admin/v5/buckets/{bucket}",
-        AdminOperation(&DeleteBucketV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/objects:modifyTags",
-        AdminOperation(&ModifyObjectTagsV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/objectZipDownloads",
-        AdminOperation(&CreateObjectZipDownloadV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/objectDeletions",
-        AdminOperation(&CreateObjectDeletionV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/objectTransfers",
-        AdminOperation(&CreateObjectTransferV5Handler),
-    )?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/buckets/{bucket}/migration",
-        AdminOperation(&UpdateBucketMigrationV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/migration:reset",
-        AdminOperation(&ResetBucketMigrationV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/backfill:start",
-        AdminOperation(&StartBucketBackfillV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/durability",
-        AdminOperation(&GetBucketDurabilityV5Handler),
-    )?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/buckets/{bucket}/durability",
-        AdminOperation(&UpdateBucketDurabilityV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/durability:reset",
-        AdminOperation(&ResetBucketDurabilityV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/etagConfig",
-        AdminOperation(&GetBucketEtagConfigV5Handler),
-    )?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/buckets/{bucket}/etagConfig",
-        AdminOperation(&UpdateBucketEtagConfigV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/etagConfig:reset",
-        AdminOperation(&ResetBucketEtagConfigV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/hourlyLifecycle",
-        AdminOperation(&GetHourlyLifecycleV5Handler),
-    )?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/buckets/{bucket}/hourlyLifecycle",
-        AdminOperation(&UpdateHourlyLifecycleV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/usage",
-        AdminOperation(&GetBucketUsageV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/integrityReadiness",
-        AdminOperation(&GetIntegrityReadinessV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/integrityInventory",
-        AdminOperation(&GetBucketIntegrityInventoryV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs/{job}",
-        AdminOperation(&GetIntegrityJobV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/siteReplication/adminEndpoint",
-        AdminOperation(&GetSiteAdminEndpointHandler),
-    )?;
-    router.insert(
-        Method::PUT,
-        "/rustfs/admin/v5/siteReplication/adminEndpoint",
-        AdminOperation(&SiteAdminEndpointHandler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/siteReplication/metadata",
-        AdminOperation(&GetSiteReplicationMetadataV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/siteReplication/repairStatus",
-        AdminOperation(&GetSiteRepairStatusV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/siteReplication/removalCapabilities",
-        AdminOperation(&GetSiteRemovalCapabilitiesV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/quota:check",
-        AdminOperation(&CheckBucketQuotaV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets:migrateQuotaProtocol",
-        AdminOperation(&MigrateQuotaProtocolV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs:createFromManifest",
-        AdminOperation(&CreateIntegrityJobFromManifestV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs",
-        AdminOperation(&CreateIntegrityJobV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs/{job}:pause",
-        AdminOperation(&PauseIntegrityJobV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs/{job}:resume",
-        AdminOperation(&ResumeIntegrityJobV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs/{job}:cancel",
-        AdminOperation(&CancelIntegrityJobV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/tierStats", AdminOperation(&GetTierStatsV5Handler))?;
-    router.insert(Method::POST, "/rustfs/admin/v5/tiers/{tier}:verify", AdminOperation(&VerifyTierV5Handler))?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/tiers/{tier}/latestMutation",
-        AdminOperation(&GetLatestTierMutationV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/tiers/{tier}/mutations/{mutation}",
-        AdminOperation(&GetTierMutationV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/batchJobs", AdminOperation(&ListBatchJobsV5Handler))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/batchJobs/{job}", AdminOperation(&GetBatchJobV5Handler))?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/batchJobs/{job}/status",
-        AdminOperation(&GetBatchJobStatusV5Handler),
-    )?;
-    router.insert(Method::POST, "/rustfs/admin/v5/batchJobs", AdminOperation(&CreateBatchJobV5Handler))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/batchJobs/{job}:cancel",
-        AdminOperation(&CancelBatchJobV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/transitionJobs/{job}",
-        AdminOperation(&GetTransitionJobV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/transitionTransactions/{transaction}",
-        AdminOperation(&GetTransitionTransactionV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/transitionState",
-        AdminOperation(&GetTransitionStateV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/recoveryRecords",
-        AdminOperation(&ListRecoveryRecordsV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/recoveryRecords/{record}",
-        AdminOperation(&GetRecoveryRecordV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/replicationMetrics",
-        AdminOperation(&GetReplicationMetricsV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/replicationFailures",
-        AdminOperation(&ListReplicationFailuresV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/legacyReplicaMetadata",
-        AdminOperation(&GetLegacyReplicaMetadataV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/siteReplication:testNetwork",
-        AdminOperation(&TestSiteNetworkV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}:recover",
-        AdminOperation(&RecoverOrphanedBucketV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/bucketMetadataExports",
-        AdminOperation(&CreateBucketMetadataExportV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/bucketMetadataImports",
-        AdminOperation(&CreateBucketMetadataImportV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/replicationDiffs",
-        AdminOperation(&CreateReplicationDiffV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}:repairReplicaMetadata",
-        AdminOperation(&RepairReplicaMetadataV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}:repairReplicaTags",
-        AdminOperation(&RepairReplicaTagsV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/legacyReplicaMetadata:repair",
-        AdminOperation(&RepairLegacyReplicaMetadataV5Handler),
-    )?;
-    router.insert(Method::POST, "/rustfs/admin/v5/siteResyncs", AdminOperation(&CreateSiteResyncV5Handler))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/siteResyncs/{resync}:cancel",
-        AdminOperation(&CancelSiteResyncV5Handler),
-    )?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/siteReplication",
-        AdminOperation(&UpdateSiteReplicationV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/siteReplication:editState",
-        AdminOperation(&EditSiteReplicationStateV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/replicationTargets",
-        AdminOperation(&CreateReplicationTargetV5Handler),
-    )?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/buckets/{bucket}/replicationTargets/{target}",
-        AdminOperation(&UpdateReplicationTargetV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/siteReplication:rotateServiceAccount",
-        AdminOperation(&RotateSiteServiceAccountV5Handler),
-    )?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/replicationSites/{site}",
-        AdminOperation(&UpdateReplicationSiteV5Handler),
-    )?;
-    router.insert(Method::POST, "/rustfs/admin/v5/tiers", AdminOperation(&CreateTierV5Handler))?;
-    router.insert(Method::PATCH, "/rustfs/admin/v5/tiers/{tier}", AdminOperation(&UpdateTierV5Handler))?;
-    router.insert(Method::DELETE, "/rustfs/admin/v5/tiers/{tier}", AdminOperation(&DeleteTierV5Handler))?;
-    router.insert(Method::POST, "/rustfs/admin/v5/tiers:clear", AdminOperation(&ClearTiersV5Handler))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/tiers/{tier}:retryCleanup",
-        AdminOperation(&RetryTierCleanupV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/tiers/{tier}/mutations/{mutation}:cancel",
-        AdminOperation(&CancelTierMutationV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/recoveryRecords/{record}:export",
-        AdminOperation(&ExportRecoveryRecordV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/transitionJobs",
-        AdminOperation(&CreateTransitionJobV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/transitionJobs/{job}:cancel",
-        AdminOperation(&CancelTransitionJobV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/transitionTransactions/{transaction}:reconcile",
-        AdminOperation(&ReconcileTransitionTransactionV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/transitionState:reconcile",
-        AdminOperation(&ReconcileTransitionStateV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/recoveryRecords/{record}:abandonRemoteCleanup",
-        AdminOperation(&AbandonRemoteCleanupV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/recoveryRecords/{record}:retryTransition",
-        AdminOperation(&RetryTransitionRecoveryV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/siteReplication:addSites",
-        AdminOperation(&AddReplicationSitesV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/siteReplication:removeSites",
-        AdminOperation(&RemoveReplicationSitesV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/siteReplication:repair",
-        AdminOperation(&RepairSiteReplicationV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets:provision",
-        AdminOperation(&ProvisionBucketV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/bucketSetups/{setup}:resume",
-        AdminOperation(&ResumeBucketProvisioningV5Handler),
-    )?;
-    router.insert(Method::POST, "/rustfs/admin/v5/iamImports", AdminOperation(&CreateIamImportV5Handler))?;
-    router.insert(Method::POST, "/rustfs/admin/v5/uploads", AdminOperation(&CreateUpload))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/uploads/{upload}", AdminOperation(&GetUpload))?;
-    router.insert(Method::DELETE, "/rustfs/admin/v5/uploads/{upload}", AdminOperation(&DeleteUpload))?;
-    router.insert(Method::PUT, "/rustfs/admin/media/v5/uploads/{upload}", AdminOperation(&WriteUpload))?;
-    router.insert(Method::POST, "/rustfs/admin/v5/iamExports", AdminOperation(&CreateIamExport))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/artifacts/{artifact}", AdminOperation(&GetArtifact))?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/media/v5/artifacts/{artifact}",
-        AdminOperation(&DownloadArtifact),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/operations/{operation}:cancel",
-        AdminOperation(&CancelOperationV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/operations/{operation}/results",
-        AdminOperation(&ListOperationResultsV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/quota",
-        AdminOperation(&GetBucketQuotaV5Handler),
-    )?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/buckets/{bucket}/quota",
-        AdminOperation(&UpdateBucketQuotaV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/quota:clear",
-        AdminOperation(&ClearBucketQuotaV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/account", AdminOperation(&GetAccountV5Handler))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/account/usage", AdminOperation(&GetAccountUsageV5Handler))?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/account/adminStatus",
-        AdminOperation(&GetAccountAdminStatusV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/account/mfa", AdminOperation(&GetAccountMfaV5Handler))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/account:changePassword",
-        AdminOperation(&ChangeOwnPasswordHandler::V5),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/account/mfa:enroll",
-        AdminOperation(&AccountMfaEnrollHandler::V5),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/account/mfa:activate",
-        AdminOperation(&AccountMfaActivateHandler::V5),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/account/mfa:disable",
-        AdminOperation(&AccountMfaDisableHandler::V5),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/account/mfa:regenerateRecoveryCodes",
-        AdminOperation(&AccountMfaRecoveryCodesHandler::V5),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/account:beginMfaChallenge",
-        AdminOperation(&BeginMfaChallengeV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/account:checkPermissions",
-        AdminOperation(&CheckAccountPermissionsV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/users", AdminOperation(&ListUsersV5Handler))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/users/{user}:setAccess",
-        AdminOperation(&SetUserAccessV5Handler),
-    )?;
-    router.insert(Method::POST, "/rustfs/admin/v5/users", AdminOperation(&UserCredentialV5Handler::Create))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/users/{user}:resetSecret",
-        AdminOperation(&UserCredentialV5Handler::Reset),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/users/{user}", AdminOperation(&GetUserV5Handler))?;
-    router.insert(
-        Method::DELETE,
-        "/rustfs/admin/v5/users/{user}",
-        AdminOperation(&UserMutationV5Handler::Delete),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/users/{user}:enable",
-        AdminOperation(&UserMutationV5Handler::Enable),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/users/{user}:disable",
-        AdminOperation(&UserMutationV5Handler::Disable),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/users/{user}/mfa", AdminOperation(&GetUserMfaV5Handler))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/users/{user}:resetMfa",
-        AdminOperation(&ResetUserMfaV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/serviceAccounts",
-        AdminOperation(&ListServiceAccountsV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/serviceAccounts/{service_account}",
-        AdminOperation(&GetServiceAccountV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/serviceAccounts",
-        AdminOperation(&ServiceAccountWriteV5Handler::Create),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/serviceAccounts:issue",
-        AdminOperation(&ServiceAccountWriteV5Handler::Issue),
-    )?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/serviceAccounts/{service_account}",
-        AdminOperation(&ServiceAccountWriteV5Handler::Update),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/serviceAccounts/{service_account}:rotateSecret",
-        AdminOperation(&ServiceAccountWriteV5Handler::RotateSecret),
-    )?;
-    router.insert(
-        Method::DELETE,
-        "/rustfs/admin/v5/serviceAccounts/{service_account}",
-        AdminOperation(&ServiceAccountWriteV5Handler::Delete),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/accessKeys", AdminOperation(&ListAccessKeysV5Handler))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/accessKeys/{key}", AdminOperation(&GetAccessKeyV5Handler))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/accessKeys:search",
-        AdminOperation(&SearchAccessKeysV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/temporaryAccounts/{temporary_account}",
-        AdminOperation(&GetTemporaryAccountV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/oidcRuntime",
-        AdminOperation(&super::oidc::GetOidcRuntimeV5Handler {}),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/identityProviders",
-        AdminOperation(&ListIdentityProvidersV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/identityProviders/{provider}",
-        AdminOperation(&GetIdentityProviderV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/identityProviders",
-        AdminOperation(&IdentityProviderWriteV5Handler::Create),
-    )?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/identityProviders/{provider}",
-        AdminOperation(&IdentityProviderWriteV5Handler::Update),
-    )?;
-    router.insert(
-        Method::DELETE,
-        "/rustfs/admin/v5/identityProviders/{provider}",
-        AdminOperation(&IdentityProviderWriteV5Handler::Delete),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/identityProviders:validate",
-        AdminOperation(&IdentityProviderWriteV5Handler::Validate),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/identityProviders/{provider}:revokeTokens",
-        AdminOperation(&IdentityProviderWriteV5Handler::RevokeTokens),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/policyBindings:batchReplace",
-        AdminOperation(&PrincipalBatchV5Handler::ReplaceBindings),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/users:batchDelete",
-        AdminOperation(&PrincipalBatchV5Handler::DeleteUsers),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/serviceAccounts:batchDelete",
-        AdminOperation(&PrincipalBatchV5Handler::DeleteServiceAccounts),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/groups", AdminOperation(&ListGroupsV5Handler))?;
-    router.insert(Method::POST, "/rustfs/admin/v5/groups", AdminOperation(&CreateGroupV5Handler))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/groups:batchModifyMembers",
-        AdminOperation(&BatchModifyGroupMembersV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/groups/{group}", AdminOperation(&GetGroupV5Handler))?;
-    router.insert(Method::DELETE, "/rustfs/admin/v5/groups/{group}", AdminOperation(&DeleteGroupV5Handler))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/groups/{group}:addMembers",
-        AdminOperation(&GroupMutationV5Handler::AddMembers),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/groups/{group}:removeMembers",
-        AdminOperation(&GroupMutationV5Handler::RemoveMembers),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/groups/{group}:enable",
-        AdminOperation(&GroupMutationV5Handler::Enable),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/groups/{group}:disable",
-        AdminOperation(&GroupMutationV5Handler::Disable),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/policies", AdminOperation(&ListPoliciesV5Handler))?;
-    router.insert(Method::POST, "/rustfs/admin/v5/policies", AdminOperation(&CreatePolicyV5Handler))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/policies/{policy}", AdminOperation(&GetPolicyV5Handler))?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/policies/{policy}",
-        AdminOperation(&UpdatePolicyV5Handler),
-    )?;
-    router.insert(
-        Method::DELETE,
-        "/rustfs/admin/v5/policies/{policy}",
-        AdminOperation(&DeletePolicyV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/policyBindings:search",
-        AdminOperation(&SearchPolicyBindingsV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/policyBindings:attach",
-        AdminOperation(&AttachPoliciesV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/policyBindings:detach",
-        AdminOperation(&DetachPoliciesV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/policyBindings:replace",
-        AdminOperation(&ReplacePolicyBindingsV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/configuration/directives",
-        AdminOperation(&GetConfigurationDirectivesHandler),
-    )?;
-    router.insert(
-        Method::PUT,
-        "/rustfs/admin/v5/configuration/directives",
-        AdminOperation(&UpdateConfigurationDirectivesHandler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/deleteResidueInspection",
-        AdminOperation(&InspectDeleteResidueV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/configuration", AdminOperation(&GetConfigurationV5Handler))?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/configuration",
-        AdminOperation(&UpdateConfigurationV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/configRevisions/{revision}:restore",
-        AdminOperation(&RestoreConfigRevisionV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/configRevisions:purge",
-        AdminOperation(&PurgeConfigRevisionsV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/configSections/{section}",
-        AdminOperation(&GetConfigSectionV5Handler),
-    )?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/configSections/{section}",
-        AdminOperation(&UpdateConfigSectionV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/configSections/{section}:reset",
-        AdminOperation(&ResetConfigSectionV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/configSchemas/{schema}",
-        AdminOperation(&GetConfigSchemaV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/configRevisions",
-        AdminOperation(&ListConfigRevisionsV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/storageUnits", AdminOperation(&GetStorageUnitsV5Handler))?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/storageUnits",
-        AdminOperation(&UpdateStorageUnitsV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/moduleSwitches",
-        AdminOperation(&GetModuleSwitchesV5Handler),
-    )?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/moduleSwitches",
-        AdminOperation(&UpdateModuleSwitchesV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/extensions", AdminOperation(&ListExtensionsV5Handler))?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/extensionInstances",
-        AdminOperation(&ListExtensionInstancesV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/plugins", AdminOperation(&ListPluginsV5Handler))?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/pluginInstances",
-        AdminOperation(&ListPluginInstancesV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/pluginInstances/{instance}",
-        AdminOperation(&GetPluginInstanceV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/pluginInstances",
-        AdminOperation(&CreatePluginInstanceV5Handler),
-    )?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/pluginInstances/{instance}",
-        AdminOperation(&UpdatePluginInstanceV5Handler),
-    )?;
-    router.insert(
-        Method::DELETE,
-        "/rustfs/admin/v5/pluginInstances/{instance}",
-        AdminOperation(&DeletePluginInstanceV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/auditTargets", AdminOperation(&ListAuditTargetsV5Handler))?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/notificationTargets",
-        AdminOperation(&ListNotificationTargetsV5Handler),
-    )?;
-    router.insert(Method::POST, "/rustfs/admin/v5/auditTargets", AdminOperation(&CreateAuditTargetV5Handler))?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/auditTargets/{target}",
-        AdminOperation(&UpdateAuditTargetV5Handler),
-    )?;
-    router.insert(
-        Method::DELETE,
-        "/rustfs/admin/v5/auditTargets/{target}",
-        AdminOperation(&DeleteAuditTargetV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/notificationTargets",
-        AdminOperation(&CreateNotificationTargetV5Handler),
-    )?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/notificationTargets/{target}",
-        AdminOperation(&UpdateNotificationTargetV5Handler),
-    )?;
-    router.insert(
-        Method::DELETE,
-        "/rustfs/admin/v5/notificationTargets/{target}",
-        AdminOperation(&DeleteNotificationTargetV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/notificationTargets/{target}/subscriptions",
-        AdminOperation(&ListTargetSubscriptionsV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/kvOverview",
-        AdminOperation(&GetKvOverviewV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/kvEntries:verifyRead",
-        AdminOperation(&VerifyKvEntryReadV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/quotaStats",
-        AdminOperation(&GetBucketQuotaStatsV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/runtimeCapabilities",
-        AdminOperation(&GetRuntimeCapabilitiesV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/releaseInfo", AdminOperation(&GetReleaseInfoV5Handler))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/cluster", AdminOperation(&GetClusterV5Handler))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/pools", AdminOperation(&PoolRead::ListPools))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/pools/{pool}", AdminOperation(&PoolRead::GetPool))?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/poolMaintenance",
-        AdminOperation(&PoolRead::GetPoolMaintenance),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/decommissions",
-        AdminOperation(&PoolRead::ListDecommissions),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/pools:checkConfig",
-        AdminOperation(&CheckPoolConfigV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/pools:enterMaintenance",
-        AdminOperation(&EnterPoolMaintenanceV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/pools:exitMaintenance",
-        AdminOperation(&ExitPoolMaintenanceV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/pools:preflightReload",
-        AdminOperation(&PreflightPoolReloadV5Handler),
-    )?;
-    router.insert(Method::POST, "/rustfs/admin/v5/pools:reload", AdminOperation(&ReloadPoolsV5Handler))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/nodes/{node}:restart",
-        AdminOperation(&RestartNodeV5Handler),
-    )?;
-    router.insert(Method::POST, "/rustfs/admin/v5/nodes/{node}:stop", AdminOperation(&StopNodeV5Handler))?;
-    router.insert(Method::POST, "/rustfs/admin/v5/nodes/{node}:freeze", AdminOperation(&FreezeNodeV5Handler))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/nodes/{node}:unfreeze",
-        AdminOperation(&UnfreezeNodeV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/objectDataCache:flush",
-        AdminOperation(&FlushObjectDataCacheV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/scanner:resetCycle",
-        AdminOperation(&ResetScannerCycleV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/scanner:resetUsage",
-        AdminOperation(&ResetScannerUsageV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/decommissions",
-        AdminOperation(&CreateDecommissionV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/decommissions/{decommission}:cancel",
-        AdminOperation(&CancelDecommissionV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/decommissions/{decommission}:clear",
-        AdminOperation(&ClearDecommissionV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/cluster:startRebalance",
-        AdminOperation(&StartRebalanceV5Handler),
-    )?;
-    router.insert(Method::POST, "/rustfs/admin/v5/speedTests", AdminOperation(&CreateSpeedTestV5Handler))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/diagnosticReports",
-        AdminOperation(&CreateDiagnosticReportV5Handler),
-    )?;
-    router.insert(Method::POST, "/rustfs/admin/v5/healJobs", AdminOperation(&CreateHealJobV5Handler))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/healJobs/{job}", AdminOperation(&GetHealJobV5Handler))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/healJobs/{job}:cancel",
-        AdminOperation(&CancelHealJobV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/healResponsibilities",
-        AdminOperation(&ListHealResponsibilitiesV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/nodes/{node}/healResponsibilities",
-        AdminOperation(&ListNodeHealResponsibilitiesV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}",
-        AdminOperation(&GetNodeHealResponsibilityV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/healResponsibilities/{responsibility}:refresh",
-        AdminOperation(&RefreshHealResponsibilityV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/healResponsibilities/{responsibility}:recheck",
-        AdminOperation(&RecheckHealResponsibilityV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/healResponsibilities/{responsibility}:acceptUnverifiedRisk",
-        AdminOperation(&AcceptHealUnverifiedRiskV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}:refresh",
-        AdminOperation(&RefreshNodeHealResponsibilityV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}:recheck",
-        AdminOperation(&RecheckNodeHealResponsibilityV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}:acceptUnverifiedRisk",
-        AdminOperation(&AcceptNodeHealUnverifiedRiskV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/topLocks", AdminOperation(&GetTopLocksV5Handler))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/locks", AdminOperation(&ListLocksV5Handler {}))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/locks/{lock}:forceUnlock",
-        AdminOperation(&ForceUnlockV5Handler {}),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/deleteResidues",
-        AdminOperation(&ListDeleteResiduesV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/deleteResidues/{residue}",
-        AdminOperation(&GetDeleteResidueV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/deleteResidues/{residue}:discard",
-        AdminOperation(&DiscardDeleteResidueV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/logEntries",
-        AdminOperation(&ListObservationsV5Handler::LogEntries),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/traceEntries",
-        AdminOperation(&ListObservationsV5Handler::TraceEntries),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/metricSamples",
-        AdminOperation(&ListObservationsV5Handler::MetricSamples),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/rebalance", AdminOperation(&PoolRead::GetRebalance))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/kms", AdminOperation(&GetKmsV5Handler))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kms:configure",
-        AdminOperation(&KmsConfigurationV5Handler::Configure),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kms:reconfigure",
-        AdminOperation(&KmsConfigurationV5Handler::Reconfigure),
-    )?;
-    router.insert(Method::POST, "/rustfs/admin/v5/kms:start", AdminOperation(&KmsServiceV5Handler::Start))?;
-    router.insert(Method::POST, "/rustfs/admin/v5/kms:stop", AdminOperation(&KmsServiceV5Handler::Stop))?;
-    router.insert(Method::POST, "/rustfs/admin/v5/kms:reload", AdminOperation(&KmsServiceV5Handler::Reload))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kms:clearCache",
-        AdminOperation(&KmsServiceV5Handler::ClearCache),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/kms/status", AdminOperation(&GetKmsStatusV5Handler))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/kms/config", AdminOperation(&GetKmsConfigV5Handler))?;
-    router.insert(Method::PATCH, "/rustfs/admin/v5/kms/config", AdminOperation(&UpdateKmsConfigV5Handler))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/kmsKeys", AdminOperation(&ListKmsKeysV5Handler))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/kmsKeys/{key}", AdminOperation(&GetKmsKeyV5Handler))?;
-    router.insert(Method::POST, "/rustfs/admin/v5/kmsKeys", AdminOperation(&CreateKmsKeyV5Handler))?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/kmsKeys/{key}",
-        AdminOperation(&KmsMetadataV5Handler::Update),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kmsKeys/{key}:addTags",
-        AdminOperation(&KmsMetadataV5Handler::AddTags),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kmsKeys/{key}:removeTags",
-        AdminOperation(&KmsMetadataV5Handler::RemoveTags),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kmsKeys/{key}:enable",
-        AdminOperation(&KeyLifecycleV5Handler::Enable),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kmsKeys/{key}:disable",
-        AdminOperation(&KeyLifecycleV5Handler::Disable),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kmsKeys/{key}:scheduleDeletion",
-        AdminOperation(&KeyLifecycleV5Handler::ScheduleDeletion),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kmsKeys/{key}:cancelDeletion",
-        AdminOperation(&KeyLifecycleV5Handler::CancelDeletion),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kmsKeys/{key}:rotate",
-        AdminOperation(&RotateKmsKeyV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kmsKeys/{key}:destroy",
-        AdminOperation(&OneShotKmsV5Handler::Destroy),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kmsKeys/{key}:generateDataKey",
-        AdminOperation(&OneShotKmsV5Handler::GenerateDataKey),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/kms/backupStatus",
-        AdminOperation(&GetKmsBackupStatusV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/pluginDelegations",
-        AdminOperation(&PluginDelegationV5Handler::Create),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}",
-        AdminOperation(&PluginDelegationV5Handler::Get),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}:revoke",
-        AdminOperation(&PluginDelegationV5Handler::Revoke),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}:issueAttempt",
-        AdminOperation(&Issue::V5),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs",
-        AdminOperation(&PluginRunV5Handler::Create),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}",
-        AdminOperation(&PluginRunV5Handler::Get),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs",
-        AdminOperation(&PluginRunV5Handler::List),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}/events",
-        AdminOperation(&PluginRunV5Handler::Events),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}:cancel",
-        AdminOperation(&PluginRunV5Handler::Cancel),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}:replay",
-        AdminOperation(&PluginRunV5Handler::Replay),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/gatewayKeyInventory",
-        AdminOperation(&GetGatewayKeyInventoryV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/inspectionArchives",
-        AdminOperation(&CreateInspectionArchiveV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/tlsCertificate",
-        AdminOperation(&GetTlsCertificateV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/tlsCertificate:publish",
-        AdminOperation(&PublishTlsCertificateV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/kms/rekeyStatus",
-        AdminOperation(&GetKmsRekeyStatusV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/kms/localBackupStatus",
-        AdminOperation(&GetKmsLocalBackupStatusV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kmsLocalBackups",
-        AdminOperation(&KmsBackupV5Handler::LocalBackup),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kmsLocalRestores:validate",
-        AdminOperation(&KmsBackupV5Handler::LocalValidate),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kmsLocalRestores",
-        AdminOperation(&KmsBackupV5Handler::LocalRestore),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kmsLocalRestores:abort",
-        AdminOperation(&KmsBackupV5Handler::LocalAbort),
-    )?;
-    router.insert(Method::POST, "/rustfs/admin/v5/kmsBackups", AdminOperation(&KmsBackupV5Handler::Backup))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kmsRestores:validate",
-        AdminOperation(&KmsBackupV5Handler::Validate),
-    )?;
-    router.insert(Method::POST, "/rustfs/admin/v5/kmsRestores", AdminOperation(&KmsBackupV5Handler::Restore))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/kmsRestores/{restore}:abort",
-        AdminOperation(&KmsBackupV5Handler::Abort),
-    )?;
-    router.insert(Method::POST, "/rustfs/admin/v5/kms:rekey", AdminOperation(&RekeyKmsV5Handler))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/storage", AdminOperation(&GetStorageV5Handler))?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/clusterSnapshot",
-        AdminOperation(&GetClusterSnapshotV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/dataUsage", AdminOperation(&GetDataUsageV5Handler))?;
-    router.insert(Method::GET, "/rustfs/admin/v5/healthReport", AdminOperation(&GetHealthReportV5Handler))?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/backgroundHeal",
-        AdminOperation(&GetBackgroundHealV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/healSummary", AdminOperation(&GetHealSummaryV5Handler))?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/replacementRecovery",
-        AdminOperation(&GetReplacementRecoveryV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/objectDataCache",
-        AdminOperation(&GetObjectDataCacheV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/profilingStatus",
-        AdminOperation(&GetProfilingStatusV5Handler),
-    )?;
-    router.insert(Method::POST, "/rustfs/admin/v5/profiles", AdminOperation(&CreateProfileV5Handler))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/profiles/{profile}:stop",
-        AdminOperation(&StopProfileV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/tlsDiagnostics",
-        AdminOperation(&GetTlsDiagnosticsV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/scanner", AdminOperation(&GetScannerV5Handler))?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/scanner/progress",
-        AdminOperation(&GetScannerProgressV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/scanner/config", AdminOperation(&GetScannerConfigV5Handler))?;
-    router.insert(
-        Method::PUT,
-        "/rustfs/admin/v5/scanner/config",
-        AdminOperation(&UpdateScannerConfigV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/expiryStatus", AdminOperation(&GetExpiryStatusV5Handler))?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/usageRecoveryIntents/{intent}",
-        AdminOperation(&GetUsageRecoveryIntentV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/siteReplication",
-        AdminOperation(&GetSiteReplicationV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/siteReplication/status",
-        AdminOperation(&GetSiteReplicationStatusV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/siteResyncs/{resync}",
-        AdminOperation(&GetSiteResyncV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/bucketSummaries",
-        AdminOperation(&ListBucketSummariesV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/objectEntries",
-        AdminOperation(&ListObjectEntriesV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/settings",
-        AdminOperation(&GetBucketSettingsV5Handler),
-    )?;
-    router.insert(
-        Method::PATCH,
-        "/rustfs/admin/v5/buckets/{bucket}/settings",
-        AdminOperation(&UpdateBucketSettingsV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/settings:clear",
-        AdminOperation(&ClearBucketSettingV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/notifications",
-        AdminOperation(&GetBucketNotificationsV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/notifications:saveRule",
-        AdminOperation(&SaveBucketNotificationRuleV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/notifications:removeRule",
-        AdminOperation(&RemoveBucketNotificationRuleV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/lifecycle",
-        AdminOperation(&GetBucketLifecycleV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/lifecycle:saveRule",
-        AdminOperation(&SaveBucketLifecycleRuleV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/lifecycle:removeRule",
-        AdminOperation(&RemoveBucketLifecycleRuleV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/replication",
-        AdminOperation(&GetBucketReplicationV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/replicationTargets",
-        AdminOperation(&ListReplicationTargetsV5Handler),
-    )?;
-    router.insert(
-        Method::DELETE,
-        "/rustfs/admin/v5/buckets/{bucket}/replicationTargets/{target}",
-        AdminOperation(&DeleteReplicationTargetV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/replication:removeRule",
-        AdminOperation(&RemoveBucketReplicationRuleV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/replication:saveRule",
-        AdminOperation(&SaveBucketReplicationRuleV5Handler),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/migration",
-        AdminOperation(&BucketMigrationRead::Config),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/migrationStatus",
-        AdminOperation(&BucketMigrationRead::Status),
-    )?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/buckets/{bucket}/backfill",
-        AdminOperation(&BucketMigrationRead::Backfill),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/backfill:cancel",
-        AdminOperation(&CancelBucketBackfillV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/tiers", AdminOperation(&ListTiersV5Handler))?;
-    router.insert(
-        Method::GET,
-        "/rustfs/admin/v5/tiers/{tier}/deletionCheck",
-        AdminOperation(&GetTierDeletionCheckV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/objectVersions:search",
-        AdminOperation(&SearchObjectVersionsV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/buckets/{bucket}/objects:inspect",
-        AdminOperation(&InspectObjectV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:checkKeys",
-        AdminOperation(&CheckVectorKeysV5Handler),
-    )?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:queryByKey",
-        AdminOperation(&QueryVectorsByKeyV5Handler),
-    )?;
-    router.insert(Method::GET, "/rustfs/admin/v5/serverLicense", AdminOperation(&GetServerLicenseV5Handler))?;
-    router.insert(
-        Method::POST,
-        "/rustfs/admin/v5/serverLicense:import",
-        AdminOperation(&ImportServerLicenseV5Handler),
-    )
+    // Expand in declaration order so a failed insert stops registration immediately.
+    macro_rules! routes {
+        ($($method:ident $path:literal => $operation:expr;)+) => {
+            $(router.insert(Method::$method, concat!("/rustfs/admin", $path), $operation)?;)+
+        };
+    }
+
+    routes! {
+        GET "/v5/apiCapabilities" => AdminOperation(&GetApiCapabilitiesHandler);
+        GET "/v5/operations/{operation}" => AdminOperation(&GetOperationV5Handler);
+        GET "/v5/operations" => AdminOperation(&ListOperationsV5Handler);
+        DELETE "/v5/buckets/{bucket}" => AdminOperation(&DeleteBucketV5Handler);
+        POST "/v5/buckets/{bucket}/objects:modifyTags" => AdminOperation(&ModifyObjectTagsV5Handler);
+        POST "/v5/objectZipDownloads" => AdminOperation(&CreateObjectZipDownloadV5Handler);
+        POST "/v5/buckets/{bucket}/objectDeletions" => AdminOperation(&CreateObjectDeletionV5Handler);
+        POST "/v5/objectTransfers" => AdminOperation(&CreateObjectTransferV5Handler);
+        PATCH "/v5/buckets/{bucket}/migration" => AdminOperation(&UpdateBucketMigrationV5Handler);
+        POST "/v5/buckets/{bucket}/migration:reset" => AdminOperation(&ResetBucketMigrationV5Handler);
+        POST "/v5/buckets/{bucket}/backfill:start" => AdminOperation(&StartBucketBackfillV5Handler);
+        GET "/v5/buckets/{bucket}/durability" => AdminOperation(&GetBucketDurabilityV5Handler);
+        PATCH "/v5/buckets/{bucket}/durability" => AdminOperation(&UpdateBucketDurabilityV5Handler);
+        POST "/v5/buckets/{bucket}/durability:reset" => AdminOperation(&ResetBucketDurabilityV5Handler);
+        GET "/v5/buckets/{bucket}/etagConfig" => AdminOperation(&GetBucketEtagConfigV5Handler);
+        PATCH "/v5/buckets/{bucket}/etagConfig" => AdminOperation(&UpdateBucketEtagConfigV5Handler);
+        POST "/v5/buckets/{bucket}/etagConfig:reset" => AdminOperation(&ResetBucketEtagConfigV5Handler);
+        GET "/v5/buckets/{bucket}/hourlyLifecycle" => AdminOperation(&GetHourlyLifecycleV5Handler);
+        PATCH "/v5/buckets/{bucket}/hourlyLifecycle" => AdminOperation(&UpdateHourlyLifecycleV5Handler);
+        GET "/v5/buckets/{bucket}/usage" => AdminOperation(&GetBucketUsageV5Handler);
+        GET "/v5/integrityReadiness" => AdminOperation(&GetIntegrityReadinessV5Handler);
+        GET "/v5/buckets/{bucket}/integrityInventory" => AdminOperation(&GetBucketIntegrityInventoryV5Handler);
+        GET "/v5/buckets/{bucket}/integrityJobs/{job}" => AdminOperation(&GetIntegrityJobV5Handler);
+        GET "/v5/siteReplication/adminEndpoint" => AdminOperation(&GetSiteAdminEndpointHandler);
+        PUT "/v5/siteReplication/adminEndpoint" => AdminOperation(&SiteAdminEndpointHandler);
+        GET "/v5/siteReplication/metadata" => AdminOperation(&GetSiteReplicationMetadataV5Handler);
+        GET "/v5/siteReplication/repairStatus" => AdminOperation(&GetSiteRepairStatusV5Handler);
+        GET "/v5/siteReplication/removalCapabilities" => AdminOperation(&GetSiteRemovalCapabilitiesV5Handler);
+        POST "/v5/buckets/{bucket}/quota:check" => AdminOperation(&CheckBucketQuotaV5Handler);
+        POST "/v5/buckets:migrateQuotaProtocol" => AdminOperation(&MigrateQuotaProtocolV5Handler);
+        POST "/v5/buckets/{bucket}/integrityJobs:createFromManifest" => AdminOperation(&CreateIntegrityJobFromManifestV5Handler);
+        POST "/v5/buckets/{bucket}/integrityJobs" => AdminOperation(&CreateIntegrityJobV5Handler);
+        POST "/v5/buckets/{bucket}/integrityJobs/{job}:pause" => AdminOperation(&PauseIntegrityJobV5Handler);
+        POST "/v5/buckets/{bucket}/integrityJobs/{job}:resume" => AdminOperation(&ResumeIntegrityJobV5Handler);
+        POST "/v5/buckets/{bucket}/integrityJobs/{job}:cancel" => AdminOperation(&CancelIntegrityJobV5Handler);
+        GET "/v5/tierStats" => AdminOperation(&GetTierStatsV5Handler);
+        POST "/v5/tiers/{tier}:verify" => AdminOperation(&VerifyTierV5Handler);
+        GET "/v5/tiers/{tier}/latestMutation" => AdminOperation(&GetLatestTierMutationV5Handler);
+        GET "/v5/tiers/{tier}/mutations/{mutation}" => AdminOperation(&GetTierMutationV5Handler);
+        GET "/v5/batchJobs" => AdminOperation(&ListBatchJobsV5Handler);
+        GET "/v5/batchJobs/{job}" => AdminOperation(&GetBatchJobV5Handler);
+        GET "/v5/batchJobs/{job}/status" => AdminOperation(&GetBatchJobStatusV5Handler);
+        POST "/v5/batchJobs" => AdminOperation(&CreateBatchJobV5Handler);
+        POST "/v5/batchJobs/{job}:cancel" => AdminOperation(&CancelBatchJobV5Handler);
+        GET "/v5/transitionJobs/{job}" => AdminOperation(&GetTransitionJobV5Handler);
+        GET "/v5/transitionTransactions/{transaction}" => AdminOperation(&GetTransitionTransactionV5Handler);
+        GET "/v5/transitionState" => AdminOperation(&GetTransitionStateV5Handler);
+        GET "/v5/recoveryRecords" => AdminOperation(&ListRecoveryRecordsV5Handler);
+        GET "/v5/recoveryRecords/{record}" => AdminOperation(&GetRecoveryRecordV5Handler);
+        GET "/v5/replicationMetrics" => AdminOperation(&GetReplicationMetricsV5Handler);
+        GET "/v5/replicationFailures" => AdminOperation(&ListReplicationFailuresV5Handler);
+        GET "/v5/legacyReplicaMetadata" => AdminOperation(&GetLegacyReplicaMetadataV5Handler);
+        POST "/v5/siteReplication:testNetwork" => AdminOperation(&TestSiteNetworkV5Handler);
+        POST "/v5/buckets/{bucket}:recover" => AdminOperation(&RecoverOrphanedBucketV5Handler);
+        POST "/v5/bucketMetadataExports" => AdminOperation(&CreateBucketMetadataExportV5Handler);
+        POST "/v5/bucketMetadataImports" => AdminOperation(&CreateBucketMetadataImportV5Handler);
+        POST "/v5/replicationDiffs" => AdminOperation(&CreateReplicationDiffV5Handler);
+        POST "/v5/buckets/{bucket}:repairReplicaMetadata" => AdminOperation(&RepairReplicaMetadataV5Handler);
+        POST "/v5/buckets/{bucket}:repairReplicaTags" => AdminOperation(&RepairReplicaTagsV5Handler);
+        POST "/v5/legacyReplicaMetadata:repair" => AdminOperation(&RepairLegacyReplicaMetadataV5Handler);
+        POST "/v5/siteResyncs" => AdminOperation(&CreateSiteResyncV5Handler);
+        POST "/v5/siteResyncs/{resync}:cancel" => AdminOperation(&CancelSiteResyncV5Handler);
+        PATCH "/v5/siteReplication" => AdminOperation(&UpdateSiteReplicationV5Handler);
+        POST "/v5/siteReplication:editState" => AdminOperation(&EditSiteReplicationStateV5Handler);
+        POST "/v5/buckets/{bucket}/replicationTargets" => AdminOperation(&CreateReplicationTargetV5Handler);
+        PATCH "/v5/buckets/{bucket}/replicationTargets/{target}" => AdminOperation(&UpdateReplicationTargetV5Handler);
+        POST "/v5/siteReplication:rotateServiceAccount" => AdminOperation(&RotateSiteServiceAccountV5Handler);
+        PATCH "/v5/replicationSites/{site}" => AdminOperation(&UpdateReplicationSiteV5Handler);
+        POST "/v5/tiers" => AdminOperation(&CreateTierV5Handler);
+        PATCH "/v5/tiers/{tier}" => AdminOperation(&UpdateTierV5Handler);
+        DELETE "/v5/tiers/{tier}" => AdminOperation(&DeleteTierV5Handler);
+        POST "/v5/tiers:clear" => AdminOperation(&ClearTiersV5Handler);
+        POST "/v5/tiers/{tier}:retryCleanup" => AdminOperation(&RetryTierCleanupV5Handler);
+        POST "/v5/tiers/{tier}/mutations/{mutation}:cancel" => AdminOperation(&CancelTierMutationV5Handler);
+        POST "/v5/recoveryRecords/{record}:export" => AdminOperation(&ExportRecoveryRecordV5Handler);
+        POST "/v5/transitionJobs" => AdminOperation(&CreateTransitionJobV5Handler);
+        POST "/v5/transitionJobs/{job}:cancel" => AdminOperation(&CancelTransitionJobV5Handler);
+        POST "/v5/transitionTransactions/{transaction}:reconcile" => AdminOperation(&ReconcileTransitionTransactionV5Handler);
+        POST "/v5/transitionState:reconcile" => AdminOperation(&ReconcileTransitionStateV5Handler);
+        POST "/v5/recoveryRecords/{record}:abandonRemoteCleanup" => AdminOperation(&AbandonRemoteCleanupV5Handler);
+        POST "/v5/recoveryRecords/{record}:retryTransition" => AdminOperation(&RetryTransitionRecoveryV5Handler);
+        POST "/v5/siteReplication:addSites" => AdminOperation(&AddReplicationSitesV5Handler);
+        POST "/v5/siteReplication:removeSites" => AdminOperation(&RemoveReplicationSitesV5Handler);
+        POST "/v5/siteReplication:repair" => AdminOperation(&RepairSiteReplicationV5Handler);
+        POST "/v5/buckets:provision" => AdminOperation(&ProvisionBucketV5Handler);
+        POST "/v5/bucketSetups/{setup}:resume" => AdminOperation(&ResumeBucketProvisioningV5Handler);
+        POST "/v5/iamImports" => AdminOperation(&CreateIamImportV5Handler);
+        POST "/v5/uploads" => AdminOperation(&CreateUpload);
+        GET "/v5/uploads/{upload}" => AdminOperation(&GetUpload);
+        DELETE "/v5/uploads/{upload}" => AdminOperation(&DeleteUpload);
+        PUT "/media/v5/uploads/{upload}" => AdminOperation(&WriteUpload);
+        POST "/v5/iamExports" => AdminOperation(&CreateIamExport);
+        GET "/v5/artifacts/{artifact}" => AdminOperation(&GetArtifact);
+        GET "/media/v5/artifacts/{artifact}" => AdminOperation(&DownloadArtifact);
+        POST "/v5/operations/{operation}:cancel" => AdminOperation(&CancelOperationV5Handler);
+        GET "/v5/operations/{operation}/results" => AdminOperation(&ListOperationResultsV5Handler);
+        GET "/v5/buckets/{bucket}/quota" => AdminOperation(&GetBucketQuotaV5Handler);
+        PATCH "/v5/buckets/{bucket}/quota" => AdminOperation(&UpdateBucketQuotaV5Handler);
+        POST "/v5/buckets/{bucket}/quota:clear" => AdminOperation(&ClearBucketQuotaV5Handler);
+        GET "/v5/account" => AdminOperation(&GetAccountV5Handler);
+        GET "/v5/account/usage" => AdminOperation(&GetAccountUsageV5Handler);
+        GET "/v5/account/adminStatus" => AdminOperation(&GetAccountAdminStatusV5Handler);
+        GET "/v5/account/mfa" => AdminOperation(&GetAccountMfaV5Handler);
+        POST "/v5/account:changePassword" => AdminOperation(&ChangeOwnPasswordHandler::V5);
+        POST "/v5/account/mfa:enroll" => AdminOperation(&AccountMfaEnrollHandler::V5);
+        POST "/v5/account/mfa:activate" => AdminOperation(&AccountMfaActivateHandler::V5);
+        POST "/v5/account/mfa:disable" => AdminOperation(&AccountMfaDisableHandler::V5);
+        POST "/v5/account/mfa:regenerateRecoveryCodes" => AdminOperation(&AccountMfaRecoveryCodesHandler::V5);
+        POST "/v5/account:beginMfaChallenge" => AdminOperation(&BeginMfaChallengeV5Handler);
+        POST "/v5/account:checkPermissions" => AdminOperation(&CheckAccountPermissionsV5Handler);
+        GET "/v5/users" => AdminOperation(&ListUsersV5Handler);
+        POST "/v5/users/{user}:setAccess" => AdminOperation(&SetUserAccessV5Handler);
+        POST "/v5/users" => AdminOperation(&UserCredentialV5Handler::Create);
+        POST "/v5/users/{user}:resetSecret" => AdminOperation(&UserCredentialV5Handler::Reset);
+        GET "/v5/users/{user}" => AdminOperation(&GetUserV5Handler);
+        DELETE "/v5/users/{user}" => AdminOperation(&UserMutationV5Handler::Delete);
+        POST "/v5/users/{user}:enable" => AdminOperation(&UserMutationV5Handler::Enable);
+        POST "/v5/users/{user}:disable" => AdminOperation(&UserMutationV5Handler::Disable);
+        GET "/v5/users/{user}/mfa" => AdminOperation(&GetUserMfaV5Handler);
+        POST "/v5/users/{user}:resetMfa" => AdminOperation(&ResetUserMfaV5Handler);
+        GET "/v5/serviceAccounts" => AdminOperation(&ListServiceAccountsV5Handler);
+        GET "/v5/serviceAccounts/{service_account}" => AdminOperation(&GetServiceAccountV5Handler);
+        POST "/v5/serviceAccounts" => AdminOperation(&ServiceAccountWriteV5Handler::Create);
+        POST "/v5/serviceAccounts:issue" => AdminOperation(&ServiceAccountWriteV5Handler::Issue);
+        PATCH "/v5/serviceAccounts/{service_account}" => AdminOperation(&ServiceAccountWriteV5Handler::Update);
+        POST "/v5/serviceAccounts/{service_account}:rotateSecret" => AdminOperation(&ServiceAccountWriteV5Handler::RotateSecret);
+        DELETE "/v5/serviceAccounts/{service_account}" => AdminOperation(&ServiceAccountWriteV5Handler::Delete);
+        GET "/v5/accessKeys" => AdminOperation(&ListAccessKeysV5Handler);
+        GET "/v5/accessKeys/{key}" => AdminOperation(&GetAccessKeyV5Handler);
+        POST "/v5/accessKeys:search" => AdminOperation(&SearchAccessKeysV5Handler);
+        GET "/v5/temporaryAccounts/{temporary_account}" => AdminOperation(&GetTemporaryAccountV5Handler);
+        GET "/v5/oidcRuntime" => AdminOperation(&super::oidc::GetOidcRuntimeV5Handler {});
+        GET "/v5/identityProviders" => AdminOperation(&ListIdentityProvidersV5Handler);
+        GET "/v5/identityProviders/{provider}" => AdminOperation(&GetIdentityProviderV5Handler);
+        POST "/v5/identityProviders" => AdminOperation(&IdentityProviderWriteV5Handler::Create);
+        PATCH "/v5/identityProviders/{provider}" => AdminOperation(&IdentityProviderWriteV5Handler::Update);
+        DELETE "/v5/identityProviders/{provider}" => AdminOperation(&IdentityProviderWriteV5Handler::Delete);
+        POST "/v5/identityProviders:validate" => AdminOperation(&IdentityProviderWriteV5Handler::Validate);
+        POST "/v5/identityProviders/{provider}:revokeTokens" => AdminOperation(&IdentityProviderWriteV5Handler::RevokeTokens);
+        POST "/v5/policyBindings:batchReplace" => AdminOperation(&PrincipalBatchV5Handler::ReplaceBindings);
+        POST "/v5/users:batchDelete" => AdminOperation(&PrincipalBatchV5Handler::DeleteUsers);
+        POST "/v5/serviceAccounts:batchDelete" => AdminOperation(&PrincipalBatchV5Handler::DeleteServiceAccounts);
+        GET "/v5/groups" => AdminOperation(&ListGroupsV5Handler);
+        POST "/v5/groups" => AdminOperation(&CreateGroupV5Handler);
+        POST "/v5/groups:batchModifyMembers" => AdminOperation(&BatchModifyGroupMembersV5Handler);
+        GET "/v5/groups/{group}" => AdminOperation(&GetGroupV5Handler);
+        DELETE "/v5/groups/{group}" => AdminOperation(&DeleteGroupV5Handler);
+        POST "/v5/groups/{group}:addMembers" => AdminOperation(&GroupMutationV5Handler::AddMembers);
+        POST "/v5/groups/{group}:removeMembers" => AdminOperation(&GroupMutationV5Handler::RemoveMembers);
+        POST "/v5/groups/{group}:enable" => AdminOperation(&GroupMutationV5Handler::Enable);
+        POST "/v5/groups/{group}:disable" => AdminOperation(&GroupMutationV5Handler::Disable);
+        GET "/v5/policies" => AdminOperation(&ListPoliciesV5Handler);
+        POST "/v5/policies" => AdminOperation(&CreatePolicyV5Handler);
+        GET "/v5/policies/{policy}" => AdminOperation(&GetPolicyV5Handler);
+        PATCH "/v5/policies/{policy}" => AdminOperation(&UpdatePolicyV5Handler);
+        DELETE "/v5/policies/{policy}" => AdminOperation(&DeletePolicyV5Handler);
+        POST "/v5/policyBindings:search" => AdminOperation(&SearchPolicyBindingsV5Handler);
+        POST "/v5/policyBindings:attach" => AdminOperation(&AttachPoliciesV5Handler);
+        POST "/v5/policyBindings:detach" => AdminOperation(&DetachPoliciesV5Handler);
+        POST "/v5/policyBindings:replace" => AdminOperation(&ReplacePolicyBindingsV5Handler);
+        GET "/v5/configuration/directives" => AdminOperation(&GetConfigurationDirectivesHandler);
+        PUT "/v5/configuration/directives" => AdminOperation(&UpdateConfigurationDirectivesHandler);
+        GET "/v5/deleteResidueInspection" => AdminOperation(&InspectDeleteResidueV5Handler);
+        GET "/v5/configuration" => AdminOperation(&GetConfigurationV5Handler);
+        PATCH "/v5/configuration" => AdminOperation(&UpdateConfigurationV5Handler);
+        POST "/v5/configRevisions/{revision}:restore" => AdminOperation(&RestoreConfigRevisionV5Handler);
+        POST "/v5/configRevisions:purge" => AdminOperation(&PurgeConfigRevisionsV5Handler);
+        GET "/v5/configSections/{section}" => AdminOperation(&GetConfigSectionV5Handler);
+        PATCH "/v5/configSections/{section}" => AdminOperation(&UpdateConfigSectionV5Handler);
+        POST "/v5/configSections/{section}:reset" => AdminOperation(&ResetConfigSectionV5Handler);
+        GET "/v5/configSchemas/{schema}" => AdminOperation(&GetConfigSchemaV5Handler);
+        GET "/v5/configRevisions" => AdminOperation(&ListConfigRevisionsV5Handler);
+        GET "/v5/storageUnits" => AdminOperation(&GetStorageUnitsV5Handler);
+        PATCH "/v5/storageUnits" => AdminOperation(&UpdateStorageUnitsV5Handler);
+        GET "/v5/moduleSwitches" => AdminOperation(&GetModuleSwitchesV5Handler);
+        PATCH "/v5/moduleSwitches" => AdminOperation(&UpdateModuleSwitchesV5Handler);
+        GET "/v5/extensions" => AdminOperation(&ListExtensionsV5Handler);
+        GET "/v5/extensionInstances" => AdminOperation(&ListExtensionInstancesV5Handler);
+        GET "/v5/plugins" => AdminOperation(&ListPluginsV5Handler);
+        GET "/v5/pluginInstances" => AdminOperation(&ListPluginInstancesV5Handler);
+        GET "/v5/pluginInstances/{instance}" => AdminOperation(&GetPluginInstanceV5Handler);
+        POST "/v5/pluginInstances" => AdminOperation(&CreatePluginInstanceV5Handler);
+        PATCH "/v5/pluginInstances/{instance}" => AdminOperation(&UpdatePluginInstanceV5Handler);
+        DELETE "/v5/pluginInstances/{instance}" => AdminOperation(&DeletePluginInstanceV5Handler);
+        GET "/v5/auditTargets" => AdminOperation(&ListAuditTargetsV5Handler);
+        GET "/v5/notificationTargets" => AdminOperation(&ListNotificationTargetsV5Handler);
+        POST "/v5/auditTargets" => AdminOperation(&CreateAuditTargetV5Handler);
+        PATCH "/v5/auditTargets/{target}" => AdminOperation(&UpdateAuditTargetV5Handler);
+        DELETE "/v5/auditTargets/{target}" => AdminOperation(&DeleteAuditTargetV5Handler);
+        POST "/v5/notificationTargets" => AdminOperation(&CreateNotificationTargetV5Handler);
+        PATCH "/v5/notificationTargets/{target}" => AdminOperation(&UpdateNotificationTargetV5Handler);
+        DELETE "/v5/notificationTargets/{target}" => AdminOperation(&DeleteNotificationTargetV5Handler);
+        GET "/v5/notificationTargets/{target}/subscriptions" => AdminOperation(&ListTargetSubscriptionsV5Handler);
+        GET "/v5/buckets/{bucket}/kvOverview" => AdminOperation(&GetKvOverviewV5Handler);
+        POST "/v5/buckets/{bucket}/kvEntries:verifyRead" => AdminOperation(&VerifyKvEntryReadV5Handler);
+        GET "/v5/buckets/{bucket}/quotaStats" => AdminOperation(&GetBucketQuotaStatsV5Handler);
+        GET "/v5/runtimeCapabilities" => AdminOperation(&GetRuntimeCapabilitiesV5Handler);
+        GET "/v5/releaseInfo" => AdminOperation(&GetReleaseInfoV5Handler);
+        GET "/v5/cluster" => AdminOperation(&GetClusterV5Handler);
+        GET "/v5/pools" => AdminOperation(&PoolRead::ListPools);
+        GET "/v5/pools/{pool}" => AdminOperation(&PoolRead::GetPool);
+        GET "/v5/poolMaintenance" => AdminOperation(&PoolRead::GetPoolMaintenance);
+        GET "/v5/decommissions" => AdminOperation(&PoolRead::ListDecommissions);
+        POST "/v5/pools:checkConfig" => AdminOperation(&CheckPoolConfigV5Handler);
+        POST "/v5/pools:enterMaintenance" => AdminOperation(&EnterPoolMaintenanceV5Handler);
+        POST "/v5/pools:exitMaintenance" => AdminOperation(&ExitPoolMaintenanceV5Handler);
+        POST "/v5/pools:preflightReload" => AdminOperation(&PreflightPoolReloadV5Handler);
+        POST "/v5/pools:reload" => AdminOperation(&ReloadPoolsV5Handler);
+        POST "/v5/nodes/{node}:restart" => AdminOperation(&RestartNodeV5Handler);
+        POST "/v5/nodes/{node}:stop" => AdminOperation(&StopNodeV5Handler);
+        POST "/v5/nodes/{node}:freeze" => AdminOperation(&FreezeNodeV5Handler);
+        POST "/v5/nodes/{node}:unfreeze" => AdminOperation(&UnfreezeNodeV5Handler);
+        POST "/v5/objectDataCache:flush" => AdminOperation(&FlushObjectDataCacheV5Handler);
+        POST "/v5/scanner:resetCycle" => AdminOperation(&ResetScannerCycleV5Handler);
+        POST "/v5/scanner:resetUsage" => AdminOperation(&ResetScannerUsageV5Handler);
+        POST "/v5/decommissions" => AdminOperation(&CreateDecommissionV5Handler);
+        POST "/v5/decommissions/{decommission}:cancel" => AdminOperation(&CancelDecommissionV5Handler);
+        POST "/v5/decommissions/{decommission}:clear" => AdminOperation(&ClearDecommissionV5Handler);
+        POST "/v5/cluster:startRebalance" => AdminOperation(&StartRebalanceV5Handler);
+        POST "/v5/speedTests" => AdminOperation(&CreateSpeedTestV5Handler);
+        POST "/v5/diagnosticReports" => AdminOperation(&CreateDiagnosticReportV5Handler);
+        POST "/v5/healJobs" => AdminOperation(&CreateHealJobV5Handler);
+        GET "/v5/healJobs/{job}" => AdminOperation(&GetHealJobV5Handler);
+        POST "/v5/healJobs/{job}:cancel" => AdminOperation(&CancelHealJobV5Handler);
+        GET "/v5/healResponsibilities" => AdminOperation(&ListHealResponsibilitiesV5Handler);
+        GET "/v5/nodes/{node}/healResponsibilities" => AdminOperation(&ListNodeHealResponsibilitiesV5Handler);
+        GET "/v5/nodes/{node}/healResponsibilities/{responsibility}" => AdminOperation(&GetNodeHealResponsibilityV5Handler);
+        POST "/v5/healResponsibilities/{responsibility}:refresh" => AdminOperation(&RefreshHealResponsibilityV5Handler);
+        POST "/v5/healResponsibilities/{responsibility}:recheck" => AdminOperation(&RecheckHealResponsibilityV5Handler);
+        POST "/v5/healResponsibilities/{responsibility}:acceptUnverifiedRisk" => AdminOperation(&AcceptHealUnverifiedRiskV5Handler);
+        POST "/v5/nodes/{node}/healResponsibilities/{responsibility}:refresh" => AdminOperation(&RefreshNodeHealResponsibilityV5Handler);
+        POST "/v5/nodes/{node}/healResponsibilities/{responsibility}:recheck" => AdminOperation(&RecheckNodeHealResponsibilityV5Handler);
+        POST "/v5/nodes/{node}/healResponsibilities/{responsibility}:acceptUnverifiedRisk" => AdminOperation(&AcceptNodeHealUnverifiedRiskV5Handler);
+        GET "/v5/topLocks" => AdminOperation(&GetTopLocksV5Handler);
+        GET "/v5/locks" => AdminOperation(&ListLocksV5Handler {});
+        POST "/v5/locks/{lock}:forceUnlock" => AdminOperation(&ForceUnlockV5Handler {});
+        GET "/v5/deleteResidues" => AdminOperation(&ListDeleteResiduesV5Handler);
+        GET "/v5/deleteResidues/{residue}" => AdminOperation(&GetDeleteResidueV5Handler);
+        POST "/v5/deleteResidues/{residue}:discard" => AdminOperation(&DiscardDeleteResidueV5Handler);
+        GET "/v5/logEntries" => AdminOperation(&ListObservationsV5Handler::LogEntries);
+        GET "/v5/traceEntries" => AdminOperation(&ListObservationsV5Handler::TraceEntries);
+        GET "/v5/metricSamples" => AdminOperation(&ListObservationsV5Handler::MetricSamples);
+        GET "/v5/rebalance" => AdminOperation(&PoolRead::GetRebalance);
+        GET "/v5/kms" => AdminOperation(&GetKmsV5Handler);
+        POST "/v5/kms:configure" => AdminOperation(&KmsConfigurationV5Handler::Configure);
+        POST "/v5/kms:reconfigure" => AdminOperation(&KmsConfigurationV5Handler::Reconfigure);
+        POST "/v5/kms:start" => AdminOperation(&KmsServiceV5Handler::Start);
+        POST "/v5/kms:stop" => AdminOperation(&KmsServiceV5Handler::Stop);
+        POST "/v5/kms:reload" => AdminOperation(&KmsServiceV5Handler::Reload);
+        POST "/v5/kms:clearCache" => AdminOperation(&KmsServiceV5Handler::ClearCache);
+        GET "/v5/kms/status" => AdminOperation(&GetKmsStatusV5Handler);
+        GET "/v5/kms/config" => AdminOperation(&GetKmsConfigV5Handler);
+        PATCH "/v5/kms/config" => AdminOperation(&UpdateKmsConfigV5Handler);
+        GET "/v5/kmsKeys" => AdminOperation(&ListKmsKeysV5Handler);
+        GET "/v5/kmsKeys/{key}" => AdminOperation(&GetKmsKeyV5Handler);
+        POST "/v5/kmsKeys" => AdminOperation(&CreateKmsKeyV5Handler);
+        PATCH "/v5/kmsKeys/{key}" => AdminOperation(&KmsMetadataV5Handler::Update);
+        POST "/v5/kmsKeys/{key}:addTags" => AdminOperation(&KmsMetadataV5Handler::AddTags);
+        POST "/v5/kmsKeys/{key}:removeTags" => AdminOperation(&KmsMetadataV5Handler::RemoveTags);
+        POST "/v5/kmsKeys/{key}:enable" => AdminOperation(&KeyLifecycleV5Handler::Enable);
+        POST "/v5/kmsKeys/{key}:disable" => AdminOperation(&KeyLifecycleV5Handler::Disable);
+        POST "/v5/kmsKeys/{key}:scheduleDeletion" => AdminOperation(&KeyLifecycleV5Handler::ScheduleDeletion);
+        POST "/v5/kmsKeys/{key}:cancelDeletion" => AdminOperation(&KeyLifecycleV5Handler::CancelDeletion);
+        POST "/v5/kmsKeys/{key}:rotate" => AdminOperation(&RotateKmsKeyV5Handler);
+        POST "/v5/kmsKeys/{key}:destroy" => AdminOperation(&OneShotKmsV5Handler::Destroy);
+        POST "/v5/kmsKeys/{key}:generateDataKey" => AdminOperation(&OneShotKmsV5Handler::GenerateDataKey);
+        GET "/v5/kms/backupStatus" => AdminOperation(&GetKmsBackupStatusV5Handler);
+        POST "/v5/pluginDelegations" => AdminOperation(&PluginDelegationV5Handler::Create);
+        GET "/v5/pluginDelegations/{delegation}" => AdminOperation(&PluginDelegationV5Handler::Get);
+        POST "/v5/pluginDelegations/{delegation}:revoke" => AdminOperation(&PluginDelegationV5Handler::Revoke);
+        POST "/v5/pluginDelegations/{delegation}:issueAttempt" => AdminOperation(&Issue::V5);
+        POST "/v5/pluginDelegations/{delegation}/runs" => AdminOperation(&PluginRunV5Handler::Create);
+        GET "/v5/pluginDelegations/{delegation}/runs/{run}" => AdminOperation(&PluginRunV5Handler::Get);
+        GET "/v5/pluginDelegations/{delegation}/runs" => AdminOperation(&PluginRunV5Handler::List);
+        GET "/v5/pluginDelegations/{delegation}/runs/{run}/events" => AdminOperation(&PluginRunV5Handler::Events);
+        POST "/v5/pluginDelegations/{delegation}/runs/{run}:cancel" => AdminOperation(&PluginRunV5Handler::Cancel);
+        POST "/v5/pluginDelegations/{delegation}/runs/{run}:replay" => AdminOperation(&PluginRunV5Handler::Replay);
+        GET "/v5/gatewayKeyInventory" => AdminOperation(&GetGatewayKeyInventoryV5Handler);
+        POST "/v5/inspectionArchives" => AdminOperation(&CreateInspectionArchiveV5Handler);
+        GET "/v5/tlsCertificate" => AdminOperation(&GetTlsCertificateV5Handler);
+        POST "/v5/tlsCertificate:publish" => AdminOperation(&PublishTlsCertificateV5Handler);
+        GET "/v5/kms/rekeyStatus" => AdminOperation(&GetKmsRekeyStatusV5Handler);
+        GET "/v5/kms/localBackupStatus" => AdminOperation(&GetKmsLocalBackupStatusV5Handler);
+        POST "/v5/kmsLocalBackups" => AdminOperation(&KmsBackupV5Handler::LocalBackup);
+        POST "/v5/kmsLocalRestores:validate" => AdminOperation(&KmsBackupV5Handler::LocalValidate);
+        POST "/v5/kmsLocalRestores" => AdminOperation(&KmsBackupV5Handler::LocalRestore);
+        POST "/v5/kmsLocalRestores:abort" => AdminOperation(&KmsBackupV5Handler::LocalAbort);
+        POST "/v5/kmsBackups" => AdminOperation(&KmsBackupV5Handler::Backup);
+        POST "/v5/kmsRestores:validate" => AdminOperation(&KmsBackupV5Handler::Validate);
+        POST "/v5/kmsRestores" => AdminOperation(&KmsBackupV5Handler::Restore);
+        POST "/v5/kmsRestores/{restore}:abort" => AdminOperation(&KmsBackupV5Handler::Abort);
+        POST "/v5/kms:rekey" => AdminOperation(&RekeyKmsV5Handler);
+        GET "/v5/storage" => AdminOperation(&GetStorageV5Handler);
+        GET "/v5/clusterSnapshot" => AdminOperation(&GetClusterSnapshotV5Handler);
+        GET "/v5/dataUsage" => AdminOperation(&GetDataUsageV5Handler);
+        GET "/v5/healthReport" => AdminOperation(&GetHealthReportV5Handler);
+        GET "/v5/backgroundHeal" => AdminOperation(&GetBackgroundHealV5Handler);
+        GET "/v5/healSummary" => AdminOperation(&GetHealSummaryV5Handler);
+        GET "/v5/replacementRecovery" => AdminOperation(&GetReplacementRecoveryV5Handler);
+        GET "/v5/objectDataCache" => AdminOperation(&GetObjectDataCacheV5Handler);
+        GET "/v5/profilingStatus" => AdminOperation(&GetProfilingStatusV5Handler);
+        POST "/v5/profiles" => AdminOperation(&CreateProfileV5Handler);
+        POST "/v5/profiles/{profile}:stop" => AdminOperation(&StopProfileV5Handler);
+        GET "/v5/tlsDiagnostics" => AdminOperation(&GetTlsDiagnosticsV5Handler);
+        GET "/v5/scanner" => AdminOperation(&GetScannerV5Handler);
+        GET "/v5/scanner/progress" => AdminOperation(&GetScannerProgressV5Handler);
+        GET "/v5/scanner/config" => AdminOperation(&GetScannerConfigV5Handler);
+        PUT "/v5/scanner/config" => AdminOperation(&UpdateScannerConfigV5Handler);
+        GET "/v5/expiryStatus" => AdminOperation(&GetExpiryStatusV5Handler);
+        GET "/v5/usageRecoveryIntents/{intent}" => AdminOperation(&GetUsageRecoveryIntentV5Handler);
+        GET "/v5/siteReplication" => AdminOperation(&GetSiteReplicationV5Handler);
+        GET "/v5/siteReplication/status" => AdminOperation(&GetSiteReplicationStatusV5Handler);
+        GET "/v5/siteResyncs/{resync}" => AdminOperation(&GetSiteResyncV5Handler);
+        GET "/v5/bucketSummaries" => AdminOperation(&ListBucketSummariesV5Handler);
+        GET "/v5/buckets/{bucket}/objectEntries" => AdminOperation(&ListObjectEntriesV5Handler);
+        GET "/v5/buckets/{bucket}/settings" => AdminOperation(&GetBucketSettingsV5Handler);
+        PATCH "/v5/buckets/{bucket}/settings" => AdminOperation(&UpdateBucketSettingsV5Handler);
+        POST "/v5/buckets/{bucket}/settings:clear" => AdminOperation(&ClearBucketSettingV5Handler);
+        GET "/v5/buckets/{bucket}/notifications" => AdminOperation(&GetBucketNotificationsV5Handler);
+        POST "/v5/buckets/{bucket}/notifications:saveRule" => AdminOperation(&SaveBucketNotificationRuleV5Handler);
+        POST "/v5/buckets/{bucket}/notifications:removeRule" => AdminOperation(&RemoveBucketNotificationRuleV5Handler);
+        GET "/v5/buckets/{bucket}/lifecycle" => AdminOperation(&GetBucketLifecycleV5Handler);
+        POST "/v5/buckets/{bucket}/lifecycle:saveRule" => AdminOperation(&SaveBucketLifecycleRuleV5Handler);
+        POST "/v5/buckets/{bucket}/lifecycle:removeRule" => AdminOperation(&RemoveBucketLifecycleRuleV5Handler);
+        GET "/v5/buckets/{bucket}/replication" => AdminOperation(&GetBucketReplicationV5Handler);
+        GET "/v5/buckets/{bucket}/replicationTargets" => AdminOperation(&ListReplicationTargetsV5Handler);
+        DELETE "/v5/buckets/{bucket}/replicationTargets/{target}" => AdminOperation(&DeleteReplicationTargetV5Handler);
+        POST "/v5/buckets/{bucket}/replication:removeRule" => AdminOperation(&RemoveBucketReplicationRuleV5Handler);
+        POST "/v5/buckets/{bucket}/replication:saveRule" => AdminOperation(&SaveBucketReplicationRuleV5Handler);
+        GET "/v5/buckets/{bucket}/migration" => AdminOperation(&BucketMigrationRead::Config);
+        GET "/v5/buckets/{bucket}/migrationStatus" => AdminOperation(&BucketMigrationRead::Status);
+        GET "/v5/buckets/{bucket}/backfill" => AdminOperation(&BucketMigrationRead::Backfill);
+        POST "/v5/buckets/{bucket}/backfill:cancel" => AdminOperation(&CancelBucketBackfillV5Handler);
+        GET "/v5/tiers" => AdminOperation(&ListTiersV5Handler);
+        GET "/v5/tiers/{tier}/deletionCheck" => AdminOperation(&GetTierDeletionCheckV5Handler);
+        POST "/v5/buckets/{bucket}/objectVersions:search" => AdminOperation(&SearchObjectVersionsV5Handler);
+        POST "/v5/buckets/{bucket}/objects:inspect" => AdminOperation(&InspectObjectV5Handler);
+        POST "/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:checkKeys" => AdminOperation(&CheckVectorKeysV5Handler);
+        POST "/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:queryByKey" => AdminOperation(&QueryVectorsByKeyV5Handler);
+        GET "/v5/serverLicense" => AdminOperation(&GetServerLicenseV5Handler);
+        POST "/v5/serverLicense:import" => AdminOperation(&ImportServerLicenseV5Handler);
+    }
+    Ok(())
 }
 
 struct GetApiCapabilitiesHandler;
