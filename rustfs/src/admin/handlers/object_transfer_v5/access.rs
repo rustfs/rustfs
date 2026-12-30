@@ -99,21 +99,28 @@ impl ObjectRef {
             Err(_) => Err(unavailable()),
         }
     }
-    pub(in crate::admin::handlers) async fn authorize_copy_to(
+    pub(in crate::admin::handlers) fn copy_request(
         &self,
         req: &AdminRequest,
         destination: &ObjectRef,
         create_only: bool,
     ) -> S3Result<RequestEnvelope> {
-        let server = req.envelope().server_context().ok_or_else(unavailable)?;
         let mut headers = self.copy_headers()?;
         if create_only {
             headers.insert(IF_NONE_MATCH, HeaderValue::from_static("*"));
         }
-        let mut copy = destination.request(req, Method::PUT, "", headers)?;
+        destination.request(req, Method::PUT, "", headers)
+    }
+
+    pub(in crate::admin::handlers) async fn authorize_copy_envelope(
+        &self,
+        copy: &mut RequestEnvelope,
+        destination: &ObjectRef,
+    ) -> S3Result<()> {
+        let server = copy.server_context().ok_or_else(unavailable)?.clone();
         authorize_copy_object(
-            &mut copy,
-            server,
+            copy,
+            &server,
             CopyObjectAuthorization {
                 bucket: &destination.bucket,
                 key: &destination.object,
@@ -126,7 +133,17 @@ impl ObjectRef {
                 retention: false,
             },
         )
-        .await?;
+        .await
+    }
+
+    pub(in crate::admin::handlers) async fn authorize_copy_to(
+        &self,
+        req: &AdminRequest,
+        destination: &ObjectRef,
+        create_only: bool,
+    ) -> S3Result<RequestEnvelope> {
+        let mut copy = self.copy_request(req, destination, create_only)?;
+        self.authorize_copy_envelope(&mut copy, destination).await?;
         Ok(copy)
     }
 }

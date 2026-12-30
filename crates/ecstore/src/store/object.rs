@@ -3155,13 +3155,17 @@ fn check_batch_delete_condition(object: &ObjectToDelete, snapshot: &ConditionalD
 /// version-only same-key copies do not use this helper and continue to preserve
 /// the existing version's protected state.
 fn materialized_copy_options(source: &HashMap<String, String>, dst_opts: &ObjectOptions) -> ObjectOptions {
+    let admin_publication = dst_opts
+        .admin_publication_id
+        .filter(|id| !id.is_nil())
+        .zip(dst_opts.expected_bucket_incarnation_id.filter(|id| !id.is_nil()));
     let mut user_defined = materialized_copy_user_defined(source);
-    if let Some(id) = dst_opts.admin_publication_id.filter(|id| !id.is_nil()) {
-        rustfs_utils::http::insert_str(&mut user_defined, crate::disk::local::admin_publication::BODY, id.to_string());
+    if let Some((attempt, _)) = admin_publication {
+        rustfs_utils::http::insert_str(&mut user_defined, crate::disk::local::admin_publication::BODY, attempt.to_string());
     }
     ObjectOptions {
         user_defined,
-        admin_publication_id: dst_opts.admin_publication_id,
+        admin_publication_id: admin_publication.map(|(attempt, _)| attempt),
         versioned: dst_opts.versioned,
         version_suspended: dst_opts.version_suspended,
         shard_integrity_write_mode: dst_opts.shard_integrity_write_mode,
@@ -9165,13 +9169,32 @@ mod tests {
             crate::disk::local::admin_publication::PROTECTION
         ));
 
-        let restore = materialized_copy_options(
+        let missing_incarnation = materialized_copy_options(
             &source,
             &ObjectOptions {
                 admin_publication_id: Some(restore_attempt),
                 ..Default::default()
             },
         );
+        assert!(missing_incarnation.admin_publication_id.is_none());
+        assert!(!rustfs_utils::http::contains_key_str(
+            &missing_incarnation.user_defined,
+            crate::disk::local::admin_publication::BODY
+        ));
+        assert!(!rustfs_utils::http::contains_key_str(
+            &missing_incarnation.user_defined,
+            crate::disk::local::admin_publication::PROTECTION
+        ));
+
+        let restore = materialized_copy_options(
+            &source,
+            &ObjectOptions {
+                expected_bucket_incarnation_id: Some(Uuid::new_v4()),
+                admin_publication_id: Some(restore_attempt),
+                ..Default::default()
+            },
+        );
+        assert_eq!(restore.admin_publication_id, Some(restore_attempt));
         assert_eq!(
             rustfs_utils::http::try_get_consistent_str(&restore.user_defined, crate::disk::local::admin_publication::BODY)
                 .expect("consistent body marker"),

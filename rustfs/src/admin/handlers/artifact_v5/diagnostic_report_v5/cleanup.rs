@@ -181,6 +181,7 @@ enum SweepPhase {
     Uploads,
     ObjectUploads,
     ObjectUploadReceipts,
+    ObjectUploadStaging,
     MediaGrants,
     AdminWitnesses,
 }
@@ -192,7 +193,8 @@ impl SweepPhase {
             Self::Artifacts => Self::Uploads,
             Self::Uploads => Self::ObjectUploads,
             Self::ObjectUploads => Self::ObjectUploadReceipts,
-            Self::ObjectUploadReceipts => Self::MediaGrants,
+            Self::ObjectUploadReceipts => Self::ObjectUploadStaging,
+            Self::ObjectUploadStaging => Self::MediaGrants,
             Self::MediaGrants => Self::AdminWitnesses,
             Self::AdminWitnesses => Self::Diagnostics,
         }
@@ -225,6 +227,9 @@ pub(crate) fn start_diagnostic_cleanup(store: &Arc<ECStore>, shutdown: Cancellat
                     SweepPhase::ObjectUploads => crate::admin::handlers::object_upload::sweep(current, cursor.take()).await,
                     SweepPhase::ObjectUploadReceipts => {
                         crate::admin::handlers::object_upload::sweep_terminal_receipts(current, cursor.take(), now).await
+                    }
+                    SweepPhase::ObjectUploadStaging => {
+                        crate::admin::handlers::object_upload::sweep_orphan_staging(current, cursor.take(), now).await
                     }
                     SweepPhase::MediaGrants => sweep_media_grants(current, cursor.take(), now).await,
                     SweepPhase::AdminWitnesses => current.gc_admin_publication_witnesses_once(cursor.take(), now).await,

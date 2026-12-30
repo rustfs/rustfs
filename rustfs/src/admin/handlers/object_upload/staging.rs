@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 const CHUNK: usize = 8 * 1024 * 1024;
 const MAX_SEALED: usize = CHUNK + 64 * 1024;
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const ORPHAN_STAGING_RETENTION: Duration = Duration::hours(48);
 
 struct Stage {
     store: Arc<ECStore>,
@@ -132,6 +133,97 @@ async fn cleanup_part(store: &Arc<ECStore>, key: Key, part: &Part) -> S3Result<(
         }
     }
     Ok(())
+}
+
+fn parse_staged_chunk_path(deployment: Uuid, name: &str) -> Option<(Key, u32, Uuid)> {
+    let root = format!("admin-v5/object-upload-data/{deployment}/");
+    let rest = name.strip_prefix(&root)?;
+    let mut parts = rest.split('/');
+    let raw_owner = parts.next()?;
+    let raw_id = parts.next()?;
+    let raw_part = parts.next()?;
+    let raw_stage = parts.next()?;
+    let raw_chunk = parts.next()?;
+    if parts.next().is_some()
+        || !protocol::valid_digest(raw_owner)
+        || raw_chunk.len() != 6
+        || !raw_chunk.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let part_number = raw_part.parse::<u32>().ok()?;
+    if !(1..=10_000).contains(&part_number) || raw_part != part_number.to_string() {
+        return None;
+    }
+    let mut owner = [0; 32];
+    faster_hex::hex_decode(raw_owner.as_bytes(), &mut owner).ok()?;
+    let id = canonical_id(raw_id)?;
+    let stage = canonical_id(raw_stage)?;
+    let key = Key { deployment, owner, id };
+    let reconstructed = format!("{root}{raw_owner}/{id}/{part_number}/{stage}/{raw_chunk}");
+    (reconstructed == name).then_some((key, part_number, stage))
+}
+
+/// Bounded TTL garbage collection for orphaned encrypted staging chunks under
+/// `.rustfs.sys/admin-v5/object-upload-data/` past `ORPHAN_STAGING_RETENTION`
+/// (48h, safely beyond the 24h upload TTL). Chunks still referenced by an
+/// unsettled session are preserved for normal settlement.
+pub(in crate::admin::handlers) async fn sweep_orphan_staging(
+    store: Arc<ECStore>,
+    cursor: Option<String>,
+    now: OffsetDateTime,
+) -> Result<Option<String>, StorageError> {
+    use crate::storage::storage_api::{RUSTFS_META_BUCKET, contract::list::ListOperations as _};
+    use std::collections::HashMap;
+
+    let root = format!("admin-v5/object-upload-data/{}/", store.id);
+    let page = store
+        .clone()
+        .list_objects_v2(RUSTFS_META_BUCKET, &root, cursor.clone(), None, 64, false, None, false)
+        .await?;
+    let mut sessions: HashMap<([u8; 32], Uuid), Result<Option<Session>, ()>> = HashMap::new();
+    for object in page.objects {
+        let Some((key, part_number, stage_id)) = parse_staged_chunk_path(store.id, &object.name) else {
+            continue;
+        };
+        if object
+            .mod_time
+            .is_some_and(|modified| now - modified < ORPHAN_STAGING_RETENTION)
+        {
+            continue;
+        }
+        let cached = match sessions.entry((key.owner, key.id)) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let loaded = key.read(&store).await.map(|opt| opt.map(|(row, _)| row)).map_err(|_| ());
+                entry.insert(loaded)
+            }
+        };
+        let orphan = match cached {
+            Ok(None) => true,
+            Ok(Some(session)) => {
+                let released = session.state == State::Aborted
+                    || (session.state == State::Completed
+                        && session.publication.as_ref().is_some_and(|proof| proof.staging_released));
+                let referenced = !released
+                    && (session.parts.get(&part_number).is_some_and(|p| p.stage == stage_id)
+                        || session.pending.get(&part_number).is_some_and(|p| p.part.stage == stage_id));
+                !referenced
+            }
+            Err(()) => false,
+        };
+        if orphan {
+            let _ = com::delete_config(store.clone(), &object.name).await;
+        }
+    }
+    if page.is_truncated {
+        return page
+            .next_continuation_token
+            .filter(|next| !next.is_empty() && cursor.as_ref() != Some(next))
+            .map(Some)
+            .ok_or(StorageError::CorruptedFormat);
+    }
+    Ok(None)
 }
 
 struct Payload {
@@ -509,6 +601,7 @@ pub(super) async fn write_part(
                     let _ = with_config_object_write_lock(store_c.clone(), key.lock(), move |guard| async move {
                         let mut claim = Claim::acquire(store_c, guard, key).await?;
                         if let Some(row) = claim.row.as_mut()
+                            && row.active().is_ok()
                             && row
                                 .pending
                                 .get(&number)
@@ -524,12 +617,13 @@ pub(super) async fn write_part(
                 return Err(error);
             }
             let part_stage = part.stage;
-            let (req, phase2) = with_config_object_write_lock(store.clone(), key.lock(), {
+            let phase2_locked = with_config_object_write_lock(store.clone(), key.lock(), {
                 let store = store.clone();
                 let part = part.clone();
                 let digest = digest.clone();
                 move |guard| async move {
                     let mut req = req;
+                    let mut commit_attempted = false;
                     let result = async {
                         key.reauthorize(&mut req, &store).await?;
                         let mut claim = Claim::acquire(store.clone(), guard, key).await?;
@@ -543,6 +637,7 @@ pub(super) async fn write_part(
                         }
                         let envelope = row.authorize_part(&req, &store, number, &digest).await?;
                         if !row.plan.multipart() {
+                            commit_attempted = true;
                             return claim.acknowledge(part).await.map(Phase2Outcome::Done);
                         }
                         let target = NativePartTarget::from_session(row)?;
@@ -552,6 +647,7 @@ pub(super) async fn write_part(
                             .get_mut(&number)
                             .ok_or_else(unavailable)?
                             .native_started = true;
+                        commit_attempted = true;
                         claim.save().await?;
                         Ok(Phase2Outcome::UploadNative {
                             envelope: Box::new(envelope),
@@ -559,17 +655,58 @@ pub(super) async fn write_part(
                         })
                     }
                     .await;
-                    (req, result)
+                    (req, result, commit_attempted)
                 }
             })
-            .await
-            .map_err(|_| unavailable())?;
+            .await;
+            let (req, phase2, commit_attempted) = match phase2_locked {
+                Ok(tuple) => tuple,
+                Err(_) => {
+                    if cleanup_part(&store, key, &part).await.is_ok() {
+                        let store_c = store.clone();
+                        let _ = with_config_object_write_lock(store_c.clone(), key.lock(), move |guard| async move {
+                            let mut claim = Claim::acquire(store_c, guard, key).await?;
+                            if let Some(row) = claim.row.as_mut()
+                                && row.active().is_ok()
+                                && row
+                                    .pending
+                                    .get(&number)
+                                    .is_some_and(|pending| pending.part.stage == part_stage && !pending.native_started)
+                            {
+                                row.pending.remove(&number);
+                                let _ = claim.save().await;
+                            }
+                            Ok::<_, S3Error>(())
+                        })
+                        .await;
+                    }
+                    return Err(unavailable());
+                }
+            };
             let (envelope, target) = match phase2 {
                 Ok(Phase2Outcome::Done(value)) => return Ok(value),
                 Ok(Phase2Outcome::UploadNative { envelope, target }) => (*envelope, target),
                 Err(error) => {
-                    if error.status_code() == Some(StatusCode::CONFLICT) {
-                        let _ = cleanup_part(&store, key, &part).await;
+                    if !commit_attempted
+                        && cleanup_part(&store, key, &part).await.is_ok()
+                        && error.status_code() != Some(StatusCode::CONFLICT)
+                    {
+                        let store_c = store.clone();
+                        let _ = with_config_object_write_lock(store_c.clone(), key.lock(), move |guard| async move {
+                            let mut claim = Claim::acquire(store_c, guard, key).await?;
+                            if let Some(row) = claim.row.as_mut()
+                                && row.active().is_ok()
+                                && row
+                                    .pending
+                                    .get(&number)
+                                    .is_some_and(|pending| pending.part.stage == part_stage && !pending.native_started)
+                            {
+                                row.pending.remove(&number);
+                                let _ = claim.save().await;
+                            }
+                            Ok::<_, S3Error>(())
+                        })
+                        .await;
                     }
                     return Err(error);
                 }
@@ -886,6 +1023,276 @@ mod tests {
             );
             assert!(aborted_key.read(&store).await.unwrap().is_none());
             assert!(active_key.read(&store).await.unwrap().is_some());
+        });
+    }
+
+    #[test]
+    fn object_upload_sweep_orphan_staging_reaps_only_aged_unreferenced_chunks() {
+        crate::app::gating_test_env::run_isolated_root_test("object-upload-orphan-staging-gc", || async {
+            let dir = tempfile::tempdir().unwrap();
+            let env = rustfs_test_utils::TestECStoreEnv::builder()
+                .base_dir(dir.path())
+                .init_bucket_metadata(true)
+                .build()
+                .await;
+            let store = env.ecstore;
+            let base_now = OffsetDateTime::now_utc();
+
+            // 1. Orphan chunk with no receipt at all.
+            let missing_row = super::super::tests::open(3);
+            let mut missing_key = missing_row.key;
+            missing_key.deployment = store.id;
+            let missing_part = Part {
+                number: 1,
+                size: 3,
+                sha256: faster_hex::hex_string(&Sha256::digest(b"abc")),
+                stage: Uuid::new_v4(),
+                native_etag: None,
+            };
+            let missing_chunk = format!("{}000000", Stage::prefix(missing_key, &missing_part));
+
+            // 2. Active unsettled session referencing part 1 (stage A) while an orphaned stage B exists.
+            let mut unsettled = super::super::tests::open(10 * 1024 * 1024);
+            unsettled.key.deployment = store.id;
+            let referenced_part = Part {
+                number: 1,
+                size: unsettled.plan.bytes(1).unwrap(),
+                sha256: faster_hex::hex_string(&Sha256::digest(b"ref")),
+                stage: Uuid::new_v4(),
+                native_etag: None,
+            };
+            let orphan_stage_part = Part {
+                stage: Uuid::new_v4(),
+                ..referenced_part.clone()
+            };
+            unsettled.pending.insert(
+                1,
+                Pending {
+                    part: referenced_part.clone(),
+                    native_started: false,
+                },
+            );
+            let unsettled_key = unsettled.key;
+            let current = store.clone();
+            with_config_object_write_lock(store.clone(), unsettled_key.lock(), move |guard| async move {
+                let mut claim = Claim::acquire(current, guard, unsettled_key).await?;
+                claim.row = Some(unsettled);
+                claim.save().await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            let referenced_chunk = format!("{}000000", Stage::prefix(unsettled_key, &referenced_part));
+            let orphan_stage_chunk = format!("{}000000", Stage::prefix(unsettled_key, &orphan_stage_part));
+
+            for path in [&missing_chunk, &referenced_chunk, &orphan_stage_chunk] {
+                let opts = StorageObjectOptions {
+                    mod_time: Some(base_now),
+                    ..Default::default()
+                };
+                com::save_config_with_opts_quiet(store.clone(), path, b"sealed".to_vec(), &opts)
+                    .await
+                    .unwrap();
+            }
+
+            // Within 48h retention: nothing deleted.
+            assert!(
+                sweep_orphan_staging(store.clone(), None, base_now + Duration::hours(25))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            for path in [&missing_chunk, &referenced_chunk, &orphan_stage_chunk] {
+                assert!(com::read_config(store.clone(), path).await.is_ok());
+            }
+
+            // Past 48h retention: unreferenced orphans deleted, referenced unsettled chunk preserved.
+            assert!(
+                sweep_orphan_staging(store.clone(), None, base_now + Duration::hours(49))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(matches!(
+                com::read_config(store.clone(), &missing_chunk).await,
+                Err(StorageError::ConfigNotFound)
+            ));
+            assert!(matches!(
+                com::read_config(store.clone(), &orphan_stage_chunk).await,
+                Err(StorageError::ConfigNotFound)
+            ));
+            assert!(com::read_config(store.clone(), &referenced_chunk).await.is_ok());
+        });
+    }
+
+    #[test]
+    fn object_upload_post_cancel_receive_failure_preserves_cleanup_cursor_and_pending() {
+        use crate::admin::handlers::object_api::Routes;
+        use crate::admin::operation::test_support::TestRequest;
+        use crate::admin::runtime_sources::{AppContext, ServerContextSlot, publish_test_app_context};
+        use rustfs_iam::store::{
+            Store as _, UserType,
+            object::{IAM_CONFIG_PREFIX, ObjectStore},
+        };
+        use rustfs_madmin::{AccountStatus, AddOrUpdateUserReq};
+        use rustfs_policy::policy::Policy;
+        use tokio::sync::Notify;
+
+        crate::app::gating_test_env::run_isolated_root_test("object-upload-cleanup-cursor", || async {
+            let dir = tempfile::tempdir().unwrap();
+            let env = rustfs_test_utils::TestECStoreEnv::builder()
+                .base_dir(dir.path())
+                .init_bucket_metadata(true)
+                .build()
+                .await;
+            crate::admin::storage_api::runtime::bootstrap_ctx().set_endpoints(env.endpoint_pools.clone());
+            env.make_bucket("photos", true).await;
+            ObjectStore::new(env.ecstore.clone())
+                .save_iam_config(json!({"version":1}), format!("{}/format.json", *IAM_CONFIG_PREFIX))
+                .await
+                .unwrap();
+            let iam = rustfs_iam::build_iam_sys(env.ecstore.clone()).await.unwrap();
+            let principal = "cursor-uploader";
+            let secret = Uuid::new_v4().to_string();
+            let policy = json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Action": ["s3:PutObject", "s3:AbortMultipartUpload"],
+                    "Resource": ["arn:aws:s3:::photos/*"]
+                }]
+            });
+            iam.set_policy(principal, Policy::parse_config(&serde_json::to_vec(&policy).unwrap()).unwrap())
+                .await
+                .unwrap();
+            iam.create_user(
+                principal,
+                &AddOrUpdateUserReq {
+                    secret_key: secret.clone(),
+                    policy: None,
+                    status: AccountStatus::Enabled,
+                },
+            )
+            .await
+            .unwrap();
+            iam.policy_db_set(principal, UserType::Reg, false, principal).await.unwrap();
+            let app = Arc::new(AppContext::with_default_interfaces(
+                env.ecstore.clone(),
+                iam.clone(),
+                Arc::new(rustfs_kms::KmsServiceManager::new()),
+            ));
+            assert!(app.publish_action_credentials(rustfs_credentials::Credentials {
+                access_key: "test-cursor-root".to_owned(),
+                secret_key: Uuid::new_v4().to_string(),
+                status: "on".to_owned(),
+                ..Default::default()
+            }));
+            publish_test_app_context(app.clone());
+            let slot = ServerContextSlot::new();
+            assert!(slot.install(app));
+            let routes = Arc::new(Routes::from_contract().unwrap());
+            let request = |method: Method, path: &str| {
+                TestRequest::new(method, format!("/rustfs/admin/{path}"))
+                    .extension(slot.clone())
+                    .credentials(principal, &secret, None)
+                    .console_enabled(true)
+                    .header("host", "console.test")
+                    .header("x-rustfs-admin-contract", "distributed-v2")
+            };
+
+            let create = json!({
+                "requestId": Uuid::new_v4(),
+                "file": {
+                    "object": "cursor/test",
+                    "sizeBytes": "4",
+                    "contentType": "application/octet-stream"
+                }
+            });
+            let resp = routes
+                .call(
+                    request(Method::POST, "buckets/photos/objectUploads")
+                        .header("content-type", "application/json")
+                        .body(create.to_string())
+                        .build(),
+                )
+                .await
+                .unwrap();
+            let (status, _, mut body) = resp.into_parts();
+            assert_eq!(status, StatusCode::OK);
+            let row: Value = serde_json::from_slice(&body.store_all_limited(16 * 1024).await.unwrap()).unwrap();
+            let name = row["name"].as_str().unwrap().to_owned();
+            let id = Uuid::parse_str(name.strip_prefix("objectUploads/").unwrap()).unwrap();
+
+            let started = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let failing_stream = {
+                let started = started.clone();
+                let release = release.clone();
+                futures_util::stream::unfold(0u8, move |step| {
+                    let started = started.clone();
+                    let release = release.clone();
+                    async move {
+                        match step {
+                            0 => Some((Ok::<Bytes, std::io::Error>(Bytes::from_static(b"ab")), 1)),
+                            1 => {
+                                started.notify_one();
+                                release.notified().await;
+                                Some((Err(std::io::Error::other("client disconnected")), 2))
+                            }
+                            _ => None,
+                        }
+                    }
+                })
+            };
+            let digest = format!("sha-256=:{}:", base64_simd::STANDARD.encode_to_string(Sha256::digest(b"abcd")));
+            let put_req = request(Method::PUT, &format!("media/{name}/parts/1"))
+                .header("content-type", "application/octet-stream")
+                .header("content-digest", &digest)
+                .body(rustfs_s3_types::Body::from_stream(failing_stream))
+                .build();
+            let put_task = {
+                let routes = routes.clone();
+                tokio::spawn(async move { routes.call(put_req).await })
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
+                .await
+                .expect("part 1 entered receive");
+
+            // Transition session to CleanupPending with a nonzero cleanup_cursor (simulating cancel/sweep in progress).
+            let mut auth_req = request(Method::GET, &name).build();
+            authenticate_settings_request(&mut auth_req).await.unwrap();
+            let key = Key::new(&auth_req, &env.ecstore, id).await.unwrap();
+            let store_c = env.ecstore.clone();
+            with_config_object_write_lock(env.ecstore.clone(), key.lock(), move |guard| async move {
+                let mut claim = Claim::acquire(store_c, guard, key).await?;
+                let session = claim.session_mut()?;
+                session.cancellation = Some(Cancel {
+                    etag: session.etag(),
+                    request_id: Uuid::new_v4().to_string(),
+                });
+                session.state = State::CleanupPending;
+                session.cleanup_cursor = 1;
+                claim.save().await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+            // Let receive() fail; it must NOT remove part 1 from pending while session is not active.
+            release.notify_one();
+            let put_res = tokio::time::timeout(std::time::Duration::from_secs(10), put_task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(put_res.is_err());
+
+            let (after, _) = key.read(&env.ecstore).await.unwrap().unwrap();
+            assert!(after.state == State::CleanupPending);
+            assert_eq!(after.cleanup_cursor, 1);
+            assert!(
+                after.pending.contains_key(&1),
+                "post-cancel receive failure must not shift pending under nonzero cleanup_cursor"
+            );
         });
     }
 }

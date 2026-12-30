@@ -5243,8 +5243,11 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
     ];
 
     let mut changed = false;
+    let mut lock_changed = false;
     for (inbound_timestamp, timestamp_suffix, value_keys) in categories {
         let Some(inbound_timestamp) = inbound_timestamp else { continue };
+        let is_lock_category = timestamp_suffix == SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP
+            || timestamp_suffix == SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP;
         let is_category_value_key = |key: &str| value_keys.iter().any(|value_key| key.eq_ignore_ascii_case(value_key));
         if let Some(stored_value) = get_str_ref(target, timestamp_suffix)
             && OffsetDateTime::parse(stored_value, &Rfc3339).is_ok_and(|stored| stored > inbound_timestamp)
@@ -5285,6 +5288,7 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
                 rotate_tag_revision(target);
             }
             changed = true;
+            lock_changed |= is_lock_category;
         }
 
         if let Ok(source_authored) = inbound_timestamp.format(&Rfc3339) {
@@ -5295,8 +5299,13 @@ pub(in crate::set_disk) fn apply_replication_lww_categories_to_locked_metadata(
             {
                 insert_str(target, timestamp_suffix, source_authored);
                 changed = true;
+                lock_changed |= is_lock_category;
             }
         }
+    }
+
+    if lock_changed && opts.admin_publication_id.is_none() {
+        rustfs_utils::http::metadata_compat::remove_str(target, crate::disk::local::admin_publication::PROTECTION);
     }
 
     changed
@@ -13212,13 +13221,18 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 // content headers, tags, lock state, and the encryption
                 // material sealing the rewritten bytes. The destination
                 // options carry none of it.
+                let admin_publication = dst_opts
+                    .admin_publication_id
+                    .filter(|id| !id.is_nil())
+                    .zip(dst_opts.expected_bucket_incarnation_id.filter(|id| !id.is_nil()));
                 let mut put_opts = dst_opts.clone();
+                put_opts.admin_publication_id = admin_publication.map(|(attempt, _)| attempt);
                 put_opts.user_defined = crate::store::materialized_copy_user_defined(&src_info.user_defined);
-                if let Some(id) = dst_opts.admin_publication_id.filter(|id| !id.is_nil()) {
+                if let Some((attempt, _)) = admin_publication {
                     rustfs_utils::http::insert_str(
                         &mut put_opts.user_defined,
                         crate::disk::local::admin_publication::BODY,
-                        id.to_string(),
+                        attempt.to_string(),
                     );
                 }
                 put_opts.inherit_shard_integrity(src_info);

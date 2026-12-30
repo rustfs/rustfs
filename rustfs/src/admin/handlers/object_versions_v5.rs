@@ -218,7 +218,13 @@ async fn version_actions(
             version_id: None,
             ..source.clone()
         };
-        if let Ok(mut copy) = source.authorize_copy_to(req, &target, false).await
+        let mut copy = source.copy_request(req, &target, false)?;
+        if let Some(info) = copy.req_info_mut() {
+            info.suppress_denial_log = true;
+            info.suppress_denial_audit = true;
+        }
+        bind_tag_conditions(&mut copy, bucket, &item.name, Some(&version), item)?;
+        if source.authorize_copy_envelope(&mut copy, &target).await.is_ok()
             && (item.user_tags.is_empty()
                 || authorize_copy_object_tags(&mut copy, source.source_facts(), true, &item.user_tags, &item.user_tags)
                     .await

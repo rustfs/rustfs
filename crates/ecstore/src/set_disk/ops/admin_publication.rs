@@ -156,16 +156,15 @@ impl Publication {
         info
     }
 
-    fn release_timestamp(&self) -> i64 {
+    fn release_timestamp(&self) -> Option<i64> {
         let mut ts = self.modified.unix_timestamp();
         if self.protection {
             for raw in self.lock_updates.iter().flatten() {
-                if let Ok(parsed) = OffsetDateTime::parse(raw, &Rfc3339) {
-                    ts = ts.max(parsed.unix_timestamp());
-                }
+                let parsed = OffsetDateTime::parse(raw, &Rfc3339).ok()?.unix_timestamp();
+                ts = ts.max(parsed);
             }
         }
-        ts
+        Some(ts)
     }
 }
 
@@ -334,7 +333,10 @@ impl Publication {
         let bytes = Bytes::from(serde_json::to_vec(self).map_err(|_| StorageError::CorruptedBackend)?);
         install_verified(disks, ids, &path(&self.scope), bytes, self.quorum).await?;
         let path = release_path(self.attempt);
-        let value = Bytes::copy_from_slice(&encode_release_token(self.attempt, self.release_timestamp()));
+        let value = match self.release_timestamp() {
+            Some(ts) => Bytes::copy_from_slice(&encode_release_token(self.attempt, ts)),
+            None => Bytes::copy_from_slice(self.attempt.as_bytes()),
+        };
         install_verified(disks, ids, &path, value, self.quorum).await
     }
 }
@@ -723,7 +725,9 @@ impl ECStore {
                                         let Ok(row) = serde_json::from_slice::<Publication>(&raw) else {
                                             continue;
                                         };
-                                        let ts = row.release_timestamp();
+                                        let Some(ts) = row.release_timestamp() else {
+                                            continue;
+                                        };
                                         if ts > retention_cutoff {
                                             continue;
                                         }
@@ -1717,6 +1721,191 @@ mod tests {
                 .await
                 .is_err(),
             "post-horizon unsettled object must still block deletion"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn malformed_protection_lock_timestamp_writes_unreapable_16b_release_token() {
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "malformed-lock-ts";
+        let key = "locked";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let incarnation = store.bucket_incarnation_id(bucket).await.expect("incarnation");
+        let set = store.pools[0].get_disks_by_key(key);
+        let ids = set.cohort_disk_ids().expect("ids");
+        let disks = set.disk_inventory().await;
+        let base_now = OffsetDateTime::now_utc();
+        let attempt = Uuid::new_v4();
+
+        let mut info = ObjectInfo {
+            bucket: bucket.to_owned(),
+            name: key.to_owned(),
+            size: 16,
+            actual_size: 16,
+            data_dir: Some(Uuid::new_v4()),
+            mod_time: Some(base_now),
+            ..Default::default()
+        };
+        insert_str(Arc::make_mut(&mut info.user_defined), PROTECTION, attempt.to_string());
+        insert_str(
+            Arc::make_mut(&mut info.user_defined),
+            rustfs_utils::http::SUFFIX_OBJECTLOCK_RETENTION_TIMESTAMP,
+            "not-a-valid-rfc3339-timestamp".to_owned(),
+        );
+        let rec_scope = scope(store.id, bucket, key, incarnation, attempt, ids);
+        let row = Publication::capture(rec_scope, attempt, 3, &info).expect("capture protection");
+        assert!(row.release_timestamp().is_none(), "malformed lock timestamp must fail closed");
+        row.persist_and_release(&disks, ids).await.expect("persist and release");
+
+        let rec_path = path(&rec_scope);
+        let rel_path = release_path(attempt);
+        for dir in &dirs {
+            let rel_bytes = std::fs::read(dir.path().join(RUSTFS_META_BUCKET).join(&rel_path)).expect("release bytes");
+            assert_eq!(rel_bytes.len(), 16, "fail-closed release must be 16-byte unreapable token");
+            assert_eq!(rel_bytes.as_slice(), attempt.as_bytes());
+        }
+
+        // GC far past retention must preserve both the 16-byte release token and record.
+        let future_now = base_now + ADMIN_WITNESS_RETENTION + Duration::days(10);
+        let mut cursor = None;
+        loop {
+            cursor = store
+                .gc_admin_publication_witnesses_once(cursor, future_now)
+                .await
+                .expect("gc pass");
+            if cursor.is_none() {
+                break;
+            }
+        }
+        for dir in &dirs {
+            let meta = dir.path().join(RUSTFS_META_BUCKET);
+            assert!(meta.join(&rel_path).is_file(), "16-byte fail-closed release must not be GCd");
+            assert!(meta.join(&rec_path).is_file(), "record with malformed lock timestamp must not be GCd");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sets_copy_object_strips_admin_markers_and_lww_lock_update_strips_stale_protection() {
+        let (_dirs, store) = isolated_store_over_temp_disks().await;
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        let bucket = "sets-copy-and-lww";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let incarnation = store.bucket_incarnation_id(bucket).await.expect("incarnation");
+        let src_attempt = Uuid::new_v4();
+        let src_protection = Uuid::new_v4();
+        let mut src_opts = ObjectOptions {
+            expected_bucket_incarnation_id: Some(incarnation),
+            admin_publication_id: Some(src_attempt),
+            ..Default::default()
+        };
+        insert_str(&mut src_opts.user_defined, BODY, src_attempt.to_string());
+        insert_str(&mut src_opts.user_defined, PROTECTION, src_protection.to_string());
+        let mut reader = PutObjReader::from_vec(b"sets-copy-payload".to_vec());
+        let mut src_info = store
+            .put_object(bucket, "src", &mut reader, &src_opts)
+            .await
+            .expect("put src");
+
+        // 1. Direct Sets::copy_object with admin_publication_id: None must strip BODY and PROTECTION.
+        src_info.put_object_reader = Some(PutObjReader::from_vec(b"sets-copy-payload".to_vec()));
+        let copied = store.pools[0]
+            .copy_object(
+                bucket,
+                "src",
+                bucket,
+                "sets-copied",
+                &mut src_info,
+                &ObjectOptions::default(),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("Sets::copy_object ordinary");
+        assert!(!rustfs_utils::http::contains_key_str(&copied.user_defined, BODY));
+        assert!(!rustfs_utils::http::contains_key_str(&copied.user_defined, PROTECTION));
+
+        // Direct Sets::copy_object with explicit admin_publication_id + incarnation archives publication.
+        let restore_attempt = Uuid::new_v4();
+        src_info.put_object_reader = Some(PutObjReader::from_vec(b"sets-copy-payload".to_vec()));
+        let restored = store.pools[0]
+            .copy_object(
+                bucket,
+                "src",
+                bucket,
+                "sets-restored",
+                &mut src_info,
+                &ObjectOptions::default(),
+                &ObjectOptions {
+                    expected_bucket_incarnation_id: Some(incarnation),
+                    admin_publication_id: Some(restore_attempt),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("Sets::copy_object admin restore");
+        assert_eq!(
+            try_get_consistent_str(&restored.user_defined, BODY).expect("body"),
+            Some(restore_attempt.to_string().as_str())
+        );
+        assert!(!rustfs_utils::http::contains_key_str(&restored.user_defined, PROTECTION));
+        assert!(
+            store
+                .read_admin_publication(bucket, "sets-restored", incarnation, restore_attempt)
+                .await
+                .expect("read sets restore proof")
+                .is_some()
+        );
+
+        // 2. apply_replication_lww_categories_to_locked_metadata strips stale PROTECTION when lock metadata/timestamps change,
+        //    but preserves PROTECTION when only tags change.
+        let t_old = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("t_old");
+        let t_new = OffsetDateTime::from_unix_timestamp(1_710_000_000).expect("t_new");
+        let mut target_tag_only = HashMap::new();
+        insert_str(&mut target_tag_only, PROTECTION, src_protection.to_string());
+        insert_str(
+            &mut target_tag_only,
+            rustfs_utils::http::SUFFIX_OBJECTLOCK_LEGALHOLD_TIMESTAMP,
+            t_old.format(&Rfc3339).expect("rfc3339"),
+        );
+        let inbound_tag_only = HashMap::from([(rustfs_utils::http::headers::AMZ_OBJECT_TAGGING.to_owned(), "k=v".to_owned())]);
+        let tag_opts = ObjectOptions {
+            replication_request: true,
+            replication_tagging_timestamp: Some(t_new),
+            ..Default::default()
+        };
+        assert!(crate::set_disk::ops::object::apply_replication_lww_categories_to_locked_metadata(
+            &mut target_tag_only,
+            &inbound_tag_only,
+            &tag_opts,
+        ));
+        assert!(
+            rustfs_utils::http::contains_key_str(&target_tag_only, PROTECTION),
+            "tag-only LWW update must keep PROTECTION"
+        );
+
+        let mut target_lock_change = target_tag_only.clone();
+        let inbound_lock = HashMap::from([(rustfs_filemeta::metadata_keys::OBJECT_LOCK_LEGAL_HOLD.to_owned(), "ON".to_owned())]);
+        let lock_opts = ObjectOptions {
+            replication_request: true,
+            replication_legalhold_timestamp: Some(t_new),
+            ..Default::default()
+        };
+        assert!(crate::set_disk::ops::object::apply_replication_lww_categories_to_locked_metadata(
+            &mut target_lock_change,
+            &inbound_lock,
+            &lock_opts,
+        ));
+        assert!(
+            !rustfs_utils::http::contains_key_str(&target_lock_change, PROTECTION),
+            "replicated LWW lock update must strip stale PROTECTION"
         );
     }
 }

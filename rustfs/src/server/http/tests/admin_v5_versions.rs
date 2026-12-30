@@ -300,3 +300,265 @@ fn admin_v5_versions_includes_preview_and_authorizes_null_version_with_existing_
         assert_eq!(denied_null["allowedActions"], json!([]));
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_versions_restore_and_transfer_authorize_null_version_with_existing_object_tag_and_quiet_probe() {
+    use crate::app::storage_api::bucket::metadata::BUCKET_VERSIONING_CONFIG;
+    use crate::server::gateway_handlers::test_support::signed_body_request_with_headers;
+    use rustfs_utils::http::headers::AMZ_OBJECT_TAGGING;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    struct DenialLogCounter(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DenialLogCounter {
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+            let target = event.metadata().target();
+            if target.contains("authorization") && *event.metadata().level() <= tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    crate::app::gating_test_env::run_isolated_root_test("admin-v5-null-restore-transfer-tag", || async {
+        const ALLOWED: &str = "null-restore/allowed";
+        const DENIED: &str = "null-restore/denied";
+        const MGMT_SEARCH: &str = "/rustfs/admin/buckets/admin-v5-versions/objectVersions:search";
+        const MGMT_RESTORE: &str = "/rustfs/admin/buckets/admin-v5-versions/objects:restoreVersion";
+
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket(BUCKET, false).await;
+        let opts = |versioned, security: &str| StorageObjectOptions {
+            versioned,
+            user_defined: [(AMZ_OBJECT_TAGGING.to_owned(), format!("security={security}"))].into(),
+            ..Default::default()
+        };
+        for (key, tag) in [(ALLOWED, "public"), (DENIED, "private")] {
+            env.ecstore
+                .put_object(
+                    BUCKET,
+                    key,
+                    &mut StoragePutObjReader::from_vec(b"null-payload".to_vec()),
+                    &opts(false, tag),
+                )
+                .await
+                .unwrap();
+        }
+        env.ecstore
+            .update_bucket_metadata_config(
+                BUCKET,
+                BUCKET_VERSIONING_CONFIG,
+                b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+            )
+            .await
+            .unwrap();
+        for (key, tag) in [(ALLOWED, "private"), (DENIED, "public")] {
+            env.ecstore
+                .put_object(
+                    BUCKET,
+                    key,
+                    &mut StoragePutObjReader::from_vec(b"latest-payload".to_vec()),
+                    &opts(true, tag),
+                )
+                .await
+                .unwrap();
+        }
+
+        let iam = slot.installed_app_context().unwrap().iam().handle();
+        let set_policy = |policy: Value| {
+            let iam = iam.clone();
+            async move {
+                iam.set_policy(READER, Policy::parse_config(&serde_json::to_vec(&policy).unwrap()).unwrap())
+                    .await
+                    .unwrap();
+                iam.policy_db_set(READER, UserType::Reg, false, READER).await.unwrap();
+            }
+        };
+
+        // 1. Read-only caller probing RESTORE on non-latest version must NOT emit authorization denial logs.
+        set_policy(json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:ListBucketVersions"],
+                    "Resource": format!("arn:aws:s3:::{BUCKET}")
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:GetObjectVersion"],
+                    "Resource": format!("arn:aws:s3:::{BUCKET}/null-restore/*"),
+                    "Condition": {
+                        "StringEquals": {
+                            "s3:versionid": "null",
+                            "s3:ExistingObjectTag/security": "public"
+                        }
+                    }
+                }
+            ]
+        }))
+        .await;
+
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let post_json = |path: &str, query: &str, payload: Value| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-rustfs-admin-contract", "distributed-v2".parse().unwrap());
+            headers.insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
+            let body = serde_json::to_vec(&payload).unwrap();
+            answer(
+                edge.clone(),
+                signed_body_request_with_headers(Method::POST, path, query, READER, USER_SECRET, Bytes::from(body), headers),
+            )
+        };
+
+        let denial_warnings = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(DenialLogCounter(denial_warnings.clone()));
+        let read_only = post_json(MGMT_SEARCH, "", json!({"object": ALLOWED, "includeActions": true}))
+            .with_subscriber(subscriber)
+            .await;
+        let read_only_json = v5_json(read_only, StatusCode::OK);
+        let null_row = read_only_json["objectVersions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["versionId"] == "null")
+            .expect("null version row");
+        let actions: Vec<&str> = null_row["allowedActions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(actions.contains(&"DOWNLOAD"));
+        assert!(actions.contains(&"PREVIEW"));
+        assert!(!actions.contains(&"RESTORE"));
+        assert_eq!(
+            denial_warnings.load(Ordering::Relaxed),
+            0,
+            "RESTORE probe on read-only user must suppress denial logs/audit"
+        );
+
+        // 2. Caller with tag-conditioned GetObjectVersion/GetObjectVersionTagging on "null" + PutObject/PutObjectTagging
+        //    must get RESTORE in SearchObjectVersions, succeed on RestoreObjectVersion, and succeed on CreateObjectTransfer
+        //    for ALLOWED while DENIED is rejected.
+        set_policy(json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:ListBucketVersions"],
+                    "Resource": format!("arn:aws:s3:::{BUCKET}")
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:GetObjectVersion", "s3:GetObjectVersionTagging"],
+                    "Resource": format!("arn:aws:s3:::{BUCKET}/null-restore/*"),
+                    "Condition": {
+                        "StringEquals": {
+                            "s3:versionid": "null",
+                            "s3:ExistingObjectTag/security": "public"
+                        }
+                    }
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:PutObject", "s3:PutObjectTagging"],
+                    "Resource": [
+                        format!("arn:aws:s3:::{BUCKET}/null-restore/*"),
+                        format!("arn:aws:s3:::{BUCKET}/copied-out/*")
+                    ]
+                }
+            ]
+        }))
+        .await;
+
+        let allowed_search = v5_json(
+            post_json(MGMT_SEARCH, "", json!({"object": ALLOWED, "includeActions": true})).await,
+            StatusCode::OK,
+        );
+        let allowed_null = allowed_search["objectVersions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["versionId"] == "null")
+            .expect("allowed null row");
+        let allowed_actions: Vec<&str> = allowed_null["allowedActions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(allowed_actions.contains(&"RESTORE"), "expected RESTORE in {allowed_actions:?}");
+
+        let denied_search = v5_json(
+            post_json(MGMT_SEARCH, "", json!({"object": DENIED, "includeActions": true})).await,
+            StatusCode::OK,
+        );
+        let denied_null = denied_search["objectVersions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["versionId"] == "null")
+            .expect("denied null row");
+        assert_eq!(denied_null["allowedActions"], json!([]));
+
+        // RestoreObjectVersion on "null"
+        v5_json(
+            post_json(
+                MGMT_RESTORE,
+                "",
+                json!({"object": ALLOWED, "versionId": "null", "requestId": uuid::Uuid::new_v4().to_string()}),
+            )
+            .await,
+            StatusCode::OK,
+        );
+        v5_json(
+            post_json(
+                MGMT_RESTORE,
+                "",
+                json!({"object": DENIED, "versionId": "null", "requestId": uuid::Uuid::new_v4().to_string()}),
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+        );
+
+        // CreateObjectTransfer (COPY) from "null"
+        let allowed_transfer_query = format!("requestId={}", uuid::Uuid::new_v4());
+        let allowed_op = v5_json(
+            post_json(
+                "/rustfs/admin/objectTransfers",
+                &allowed_transfer_query,
+                json!({
+                    "source": {"bucket": BUCKET, "object": ALLOWED, "versionId": "null"},
+                    "destination": {"bucket": BUCKET, "object": "copied-out/allowed"},
+                    "mode": "COPY"
+                }),
+            )
+            .await,
+            StatusCode::ACCEPTED,
+        );
+        assert!(
+            allowed_op["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("operations/object-transfer-"))
+        );
+        let denied_transfer_query = format!("requestId={}", uuid::Uuid::new_v4());
+        v5_json(
+            post_json(
+                "/rustfs/admin/objectTransfers",
+                &denied_transfer_query,
+                json!({
+                    "source": {"bucket": BUCKET, "object": DENIED, "versionId": "null"},
+                    "destination": {"bucket": BUCKET, "object": "copied-out/denied"},
+                    "mode": "COPY"
+                }),
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+        );
+    });
+}
