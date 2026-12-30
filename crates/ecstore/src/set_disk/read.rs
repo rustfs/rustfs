@@ -76,14 +76,12 @@ pub(super) fn has_legacy_preserved_etag_marker(fi: &FileInfo) -> bool {
     // an opaque preserved public ETag in part.etag on pre-sidecar records.
     let replica_status_metadata = fi.metadata.iter().any(|(key, value)| {
         key.eq_ignore_ascii_case(rustfs_filemeta::metadata_keys::REPLICATION_STATUS)
-            && value
-                .trim()
-                .eq_ignore_ascii_case(rustfs_filemeta::ReplicationStatusType::Replica.as_str())
+            && value.trim().eq_ignore_ascii_case("REPLICA")
     });
     rustfs_utils::http::contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_ODM_SOURCE_ETAG)
         || rustfs_utils::http::contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_RESTORE_COPYBACK)
         || rustfs_filemeta::is_restored_object_on_disk(&fi.metadata)
-        || matches!(fi.replication_status(), rustfs_filemeta::ReplicationStatusType::Replica)
+        || fi.replication_status().as_str().eq_ignore_ascii_case("REPLICA")
         || replica_status_metadata
 }
 
@@ -8975,10 +8973,10 @@ mod tests {
         );
 
         let structured_replica = FileInfo {
-            replication_state_internal: Some(rustfs_filemeta::ReplicationState {
-                replica_status: rustfs_filemeta::ReplicationStatusType::Replica,
-                ..Default::default()
-            }),
+            replication_state_internal: rustfs_filemeta::get_internal_replication_state(&std::collections::HashMap::from([(
+                format!("x-rustfs-internal-{}", rustfs_utils::http::SUFFIX_REPLICA_STATUS),
+                "REPLICA".to_owned(),
+            )])),
             ..Default::default()
         };
         assert!(has_legacy_preserved_etag_marker(&structured_replica));
