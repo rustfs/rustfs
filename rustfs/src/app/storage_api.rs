@@ -194,89 +194,26 @@ pub(crate) mod data_usage {
 }
 
 pub(crate) mod runtime {
-    use std::{collections::HashMap, sync::Arc};
+    #[cfg(test)]
+    use std::sync::Arc;
 
-    pub(crate) type BucketBandwidthMonitor = crate::storage::storage_api::BucketBandwidthMonitor;
-    pub(crate) type DailyAllTierStats = crate::storage::storage_api::DailyAllTierStats;
-    pub(crate) type DynReplicationPool = crate::storage::storage_api::DynReplicationPool;
-    pub(crate) type ExpiryState = crate::storage::storage_api::ExpiryState;
-    pub(crate) type NotificationSys = crate::storage::storage_api::NotificationSys;
-    pub(crate) type ObjectStoreResolver = crate::storage::storage_api::ObjectStoreResolver;
-    pub(crate) type ReplicationStats = crate::storage::storage_api::ReplicationStats;
+    pub(crate) use crate::storage::storage_api::ecstore_config::{
+        set_global_storage_class, storageclass::Config as StorageClassConfig,
+    };
+    pub(crate) use crate::storage::storage_api::{
+        BucketBandwidthMonitor, DailyAllTierStats, DynReplicationPool, ExpiryState, NotificationSys, ReplicationStats,
+        TierConfigMgr, TransitionState, get_global_boot_time, get_global_bucket_monitor, get_global_deployment_id,
+        get_global_endpoints_opt, get_global_expiry_state, get_global_lock_client, get_global_lock_clients,
+        get_global_notification_sys, get_global_region, get_global_replication_pool, get_global_replication_stats,
+        get_global_tier_config_mgr, get_global_transition_state, global_rustfs_port, set_object_store_resolver,
+    };
     pub(crate) type ScannerMetricsReport = rustfs_scanner_metrics::metrics::ScannerMetricsReport;
-    pub(crate) type StorageClassConfig = crate::storage::storage_api::ecstore_config::storageclass::Config;
-    pub(crate) type TierConfigMgr = crate::storage::storage_api::TierConfigMgr;
-    pub(crate) type TransitionState = crate::storage::storage_api::TransitionState;
 
     // Shared MockWarmBackend + register_mock_tier helper (rustfs/backlog#1148 ilm-6).
     // The mock (and the tier types it used to need) now live in ecstore behind
     // the `test-util` feature.
     #[cfg(test)]
     pub(crate) use crate::storage::storage_api::ecstore_tier::test_util::{MockWarmBackend, MockWarmOp, register_mock_tier};
-
-    pub(crate) fn set_global_storage_class(cfg: StorageClassConfig) {
-        crate::storage::storage_api::ecstore_config::set_global_storage_class(cfg);
-    }
-
-    pub(crate) fn get_global_endpoints_opt() -> Option<crate::storage::storage_api::EndpointServerPools> {
-        crate::storage::storage_api::get_global_endpoints_opt()
-    }
-
-    pub(crate) fn get_global_deployment_id() -> Option<String> {
-        crate::storage::storage_api::get_global_deployment_id()
-    }
-
-    pub(crate) fn get_global_lock_client() -> Option<Arc<dyn rustfs_lock::client::LockClient>> {
-        crate::storage::storage_api::get_global_lock_client()
-    }
-
-    pub(crate) fn get_global_lock_clients() -> Option<Arc<HashMap<String, Arc<dyn rustfs_lock::client::LockClient>>>> {
-        crate::storage::storage_api::get_global_lock_clients()
-    }
-
-    pub(crate) fn get_global_region() -> Option<rustfs_s3_types::Region> {
-        crate::storage::storage_api::get_global_region()
-    }
-
-    pub(crate) fn global_rustfs_port() -> u16 {
-        crate::storage::storage_api::global_rustfs_port()
-    }
-
-    pub(crate) fn get_global_tier_config_mgr() -> Arc<tokio::sync::RwLock<TierConfigMgr>> {
-        crate::storage::storage_api::get_global_tier_config_mgr()
-    }
-
-    pub(crate) fn get_global_expiry_state() -> Arc<tokio::sync::RwLock<ExpiryState>> {
-        crate::storage::storage_api::get_global_expiry_state()
-    }
-
-    pub(crate) fn get_global_transition_state() -> Arc<TransitionState> {
-        crate::storage::storage_api::get_global_transition_state()
-    }
-
-    pub(crate) fn set_object_store_resolver(resolver: Arc<ObjectStoreResolver>) -> bool {
-        crate::storage::storage_api::set_object_store_resolver(resolver)
-    }
-
-    pub(crate) fn get_global_notification_sys() -> Option<std::sync::Arc<NotificationSys>> {
-        crate::storage::storage_api::get_global_notification_sys()
-    }
-
-    pub(crate) fn get_global_bucket_monitor() -> Option<Arc<BucketBandwidthMonitor>> {
-        crate::storage::storage_api::get_global_bucket_monitor()
-    }
-
-    pub(crate) fn get_global_replication_pool() -> Option<Arc<DynReplicationPool>> {
-        crate::storage::storage_api::get_global_replication_pool()
-    }
-
-    pub(crate) fn get_global_replication_stats() -> Option<Arc<ReplicationStats>> {
-        crate::storage::storage_api::get_global_replication_stats()
-    }
-
-    pub(crate) fn get_global_boot_time() -> Option<std::time::SystemTime> {
-        crate::storage::storage_api::get_global_boot_time()
-    }
 
     pub(crate) fn collect_scanner_metrics_report() -> super::BoxFuture<'static, ScannerMetricsReport> {
         Box::pin(async move { rustfs_scanner_metrics::metrics::global_metrics().report().await })
@@ -889,6 +826,7 @@ pub(crate) mod bucket {
             BucketSettingsSnapshot, get_accelerate_config, get_logging_config, get_request_payment_config, get_website_config,
         };
         pub(crate) use crate::storage::storage_api::update_versioned_bucket_replication;
+        #[cfg(test)]
         use std::sync::Arc;
 
         use rustfs_gateway_types::cors_tagging::{PersistedCorsConfiguration, PersistedTagging};
@@ -898,7 +836,6 @@ pub(crate) mod bucket {
         };
         use rustfs_policy::policy::BucketPolicy;
         use time::OffsetDateTime;
-        use tokio::sync::RwLock;
 
         use super::target::BucketTargets;
 
@@ -969,12 +906,8 @@ pub(crate) mod bucket {
             Box::pin(async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_cors_config(bucket).await })
         }
 
-        pub(crate) fn get_global_bucket_metadata_sys() -> Option<Arc<RwLock<BucketMetadataSys>>> {
-            crate::storage::storage_api::ecstore_bucket::metadata_sys::get_global_bucket_metadata_sys()
-        }
-
         pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
-            HourlyLifecycleConfiguration, get_expiration_lifecycle_configs,
+            HourlyLifecycleConfiguration, get_expiration_lifecycle_configs, get_global_bucket_metadata_sys,
         };
 
         pub(crate) fn get_lifecycle_config<'a>(
