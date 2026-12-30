@@ -10780,19 +10780,30 @@ mod tests {
                 client.rename_data_stream(legacy).await.expect_err("v1 must fall back").code(),
                 tonic::Code::Unimplemented
             );
+            let mut v2 = signed_stream(audience, tokio_stream::empty(), rustfs_protos::RENAME_STREAM_PATH);
+            v2.metadata_mut()
+                .insert(rustfs_protos::RENAME_STREAM_VERSION_HEADER, "2".parse().expect("version"));
+            assert_eq!(
+                client.rename_data_stream(v2).await.expect_err("v2 must fall back").code(),
+                tonic::Code::Unimplemented
+            );
             let mut request = signed_stream(
                 audience,
                 tokio_stream::wrappers::ReceiverStream::new(rx),
                 rustfs_protos::RENAME_STREAM_PATH,
             );
-            request
-                .metadata_mut()
-                .insert(rustfs_protos::RENAME_STREAM_VERSION_HEADER, "2".parse().expect("version"));
+            request.metadata_mut().insert(
+                rustfs_protos::RENAME_STREAM_VERSION_HEADER,
+                rustfs_protos::RENAME_STREAM_VERSION.parse().expect("version"),
+            );
             let mut stream = client.rename_data_stream(request).await.expect("authenticated").into_inner();
             let ready = stream.message().await.expect("ready").expect("first frame");
             assert_eq!(ready.request_id, 0);
-            assert!(matches!(ready.result,Some(Outcome::ReadySessionV2(ref bytes)) if bytes.len()==16));
+            assert!(matches!(ready.result,Some(Outcome::ReadySessionV3(ref bytes)) if bytes.len()==16));
             rotation.cancel();
+            let marker = stream.message().await.expect("retirement").expect("boundary frame");
+            assert_eq!(marker.request_id, 0);
+            assert_eq!(marker.result, Some(Outcome::RetiredAfterRequestId(0)));
             assert!(stream.message().await.expect("retired").is_none());
             drop(tx);
         })

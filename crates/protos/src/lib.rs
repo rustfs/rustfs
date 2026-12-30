@@ -285,6 +285,7 @@ pub const READ_STREAM_RESPONSE_LIMIT: usize = 256 * 1024;
 pub const READ_STREAM_VERSION: u32 = 1;
 pub const RENAME_STREAM_PATH: &str = "/node_service.RenameStreamService/RenameDataStream";
 pub const RENAME_STREAM_VERSION_HEADER: &str = "x-rustfs-rename-stream-version";
+pub const RENAME_STREAM_VERSION: &str = "3";
 pub const RENAME_STREAM_SESSION_LIMIT: &str = "rename session limit";
 /// Admission bound for a new rename request, not for the overwritten metadata.
 pub const RENAME_STREAM_LIMIT: usize = 128 * 1024;

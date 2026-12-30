@@ -1650,6 +1650,8 @@ message RenameStreamResponse {
     RenameDataBatchResult item = 3;
     bytes ready_session_v2 = 4; // Relative admission budget and correlated rejection.
     int32 rejected_code = 5; // gRPC code before any disk dispatch for this ID.
+    bytes ready_session_v3 = 6; // Adds an explicit retirement boundary.
+    uint64 retired_after_request_id = 7; // ID zero only. Higher IDs were never admitted.
   }
 }
 

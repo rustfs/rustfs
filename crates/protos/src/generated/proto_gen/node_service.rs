@@ -2362,7 +2362,7 @@ pub struct RenameStreamRequest {
 pub struct RenameStreamResponse {
     #[prost(uint64, tag = "1")]
     pub request_id: u64,
-    #[prost(oneof = "rename_stream_response::Result", tags = "2, 3, 4, 5")]
+    #[prost(oneof = "rename_stream_response::Result", tags = "2, 3, 4, 5, 6, 7")]
     pub result: ::core::option::Option<rename_stream_response::Result>,
 }
 /// Nested message and enum types in `RenameStreamResponse`.
@@ -2381,6 +2381,12 @@ pub mod rename_stream_response {
         /// gRPC code before any disk dispatch for this ID.
         #[prost(int32, tag = "5")]
         RejectedCode(i32),
+        /// Adds an explicit retirement boundary.
+        #[prost(bytes, tag = "6")]
+        ReadySessionV3(::prost::bytes::Bytes),
+        /// ID zero only. Higher IDs were never admitted.
+        #[prost(uint64, tag = "7")]
+        RetiredAfterRequestId(u64),
     }
 }
 #[allow(clippy::all)]

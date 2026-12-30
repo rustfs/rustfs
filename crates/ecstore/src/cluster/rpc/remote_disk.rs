@@ -9098,6 +9098,10 @@ mod tests {
             let end = tokio::time::Instant::now() + Duration::from_secs(3);
             let channel = remote.peer_health.writes.channel(&peer.addr, end).await.expect("probe");
             assert!(channel.is_none());
+            let concurrent = (0..16).map(|_| remote.peer_health.writes.channel(&peer.addr, end));
+            for fallback in futures::future::join_all(concurrent).await {
+                assert!(fallback.expect("cached fallback").is_none());
+            }
             assert_eq!(peer.peer.rename_batch_calls(), 0);
             assert_eq!(
                 *peer.peer.unsupported_methods.lock().expect("methods"),

@@ -42,18 +42,41 @@ static GROUPS: Semaphore = Semaphore::const_new(256);
 // Poll disk replies before pulling another signed batch. Tonic buffers a run
 // of ready frames until its encoder fills or the source returns Pending.
 // Yield after a burst so the first results can leave before more disk work.
-fn scheduled_replies<S>(
-    batches: impl Stream<Item = Result<S, Status>>,
+fn scheduled_replies<S, F>(
+    batches: impl Stream<Item = Result<(u64, F), Status>>,
+    retire: impl Future<Output = ()>,
 ) -> impl Stream<Item = Result<RenameStreamResponse, Status>>
 where
     S: Stream<Item = Result<RenameStreamResponse, Status>> + Unpin,
+    F: Future<Output = S>,
 {
     let mut input = Box::pin(batches);
     let mut replies = stream::SelectAll::new();
+    let mut retire = Box::pin(retire);
+    let mut admitting = Box::pin(None::<F>);
+    let mut last_admitted = 0;
     let mut eof = false;
     let mut terminal = None;
     let mut flush = false;
     stream::poll_fn(move |cx| {
+        // Poll retirement even when the window is full or disk replies are
+        // continuously ready. No new input is polled after sending this fence.
+        if !eof && retire.poll_unpin(cx).is_ready() {
+            eof = true;
+            return Poll::Ready(Some(Ok(RenameStreamResponse {
+                request_id: 0,
+                result: Some(Outcome::RetiredAfterRequestId(last_admitted)),
+            })));
+        }
+        if eof && admitting.is_some() {
+            // Dispatch has never returned Ready, so this verified frame is
+            // still waiting for a permit and cannot have published.
+            admitting.as_mut().set(None);
+            return Poll::Ready(Some(Ok(RenameStreamResponse {
+                request_id: last_admitted,
+                result: Some(Outcome::RejectedCode(tonic::Code::Unavailable.into())),
+            })));
+        }
         if let Poll::Ready(Some(item)) = replies.poll_next_unpin(cx) {
             flush = true;
             return Poll::Ready(Some(item));
@@ -65,17 +88,26 @@ where
             if eof {
                 return Poll::Ready(terminal.take().map(Err));
             }
-            match ready!(input.as_mut().poll_next(cx)) {
-                Some(Ok(batch)) => replies.push(batch),
-                end => {
-                    terminal = end.and_then(Result::err);
-                    eof = true;
-                    return if replies.is_empty() {
-                        Poll::Ready(terminal.take().map(Err))
-                    } else {
-                        Poll::Pending
-                    };
+            if admitting.is_none() {
+                match ready!(input.as_mut().poll_next(cx)) {
+                    Some(Ok((id, dispatch))) => {
+                        last_admitted = id;
+                        admitting.as_mut().set(Some(dispatch));
+                    }
+                    end => {
+                        terminal = end.and_then(Result::err);
+                        eof = true;
+                        return if replies.is_empty() {
+                            Poll::Ready(terminal.take().map(Err))
+                        } else {
+                            Poll::Pending
+                        };
+                    }
                 }
+            }
+            if let Some(dispatch) = admitting.as_mut().as_pin_mut() {
+                replies.push(ready!(dispatch.poll(cx)));
+                admitting.as_mut().set(None);
             }
         }
         // At most one new batch per poll. Newly inserted streams have not
@@ -172,22 +204,9 @@ where
             () = rotation.cancelled() => {},
             () = tokio::time::sleep_until(expires) => {},
         }
-    }
-    .shared();
-    let batches = input.take_until(retire.clone()).and_then(move |(id, dispatch)| {
-        let retire = retire.clone();
-        async move {
-            // A verified frame waiting for a group still deserves a correlated
-            // rejection. Once dispatch returns, only the disk task owns the permit.
-            let result = tokio::select! {
-                biased;
-                () = retire => Err(Status::unavailable("rename stream retiring")),
-                result = dispatch => result,
-            };
-            Ok(batch_replies(id, result))
-        }
-    });
-    scheduled_replies(batches)
+    };
+    let batches = input.map_ok(|(id, dispatch)| (id, dispatch.map(move |result| batch_replies(id, result))));
+    scheduled_replies(batches, retire)
 }
 
 #[tonic::async_trait]
@@ -204,9 +223,9 @@ impl RenameStreamService for Service {
         if request
             .metadata()
             .get(rustfs_protos::RENAME_STREAM_VERSION_HEADER)
-            .is_none_or(|v| v != "2")
+            .is_none_or(|v| v != rustfs_protos::RENAME_STREAM_VERSION)
         {
-            return Err(Status::unimplemented("rename stream requires v2"));
+            return Err(Status::unimplemented("rename stream requires v3"));
         }
         if self.rotation.is_cancelled() || self.shutdown.is_cancelled() {
             return Err(Status::unavailable("rename stream retiring"));
@@ -240,7 +259,7 @@ impl RenameStreamService for Service {
         let ready = stream::once(async move {
             Ok(RenameStreamResponse {
                 request_id: 0,
-                result: Some(Outcome::ReadySessionV2(session_id.as_bytes().to_vec().into())),
+                result: Some(Outcome::ReadySessionV3(session_id.as_bytes().to_vec().into())),
             })
         });
         let replies = session_replies(batches, shutdown, rotation, started + RENAME_STREAM_LIFETIME);
@@ -254,7 +273,7 @@ impl RenameStreamService for Service {
 
 #[cfg(test)]
 mod tests {
-    use super::{scheduled_replies, validate};
+    use super::validate;
     use futures::{StreamExt, stream};
     use rustfs_protos::{
         RENAME_STREAM_LIMIT, RENAME_STREAM_WINDOW,
@@ -265,6 +284,18 @@ mod tests {
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio_stream::wrappers::ReceiverStream;
+
+    fn scheduled_replies<S>(
+        batches: impl futures::Stream<Item = Result<S, tonic::Status>>,
+    ) -> impl futures::Stream<Item = Result<RenameStreamResponse, tonic::Status>>
+    where
+        S: futures::Stream<Item = Result<RenameStreamResponse, tonic::Status>> + Unpin,
+    {
+        super::scheduled_replies(
+            batches.map(|batch| batch.map(|replies| (1, std::future::ready(replies)))),
+            std::future::pending(),
+        )
+    }
 
     fn reply(id: u64) -> RenameStreamResponse {
         RenameStreamResponse {
@@ -357,6 +388,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn rename_stream_retirement_preempts_a_full_window_and_ready_receipts() {
+        let rotation = tokio_util::sync::CancellationToken::new();
+        let mut senders = Vec::new();
+        let mut batches = Vec::new();
+        for id in 1..=RENAME_STREAM_WINDOW {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            senders.push(tx);
+            let id = u64::try_from(id).expect("small ID") * 2;
+            batches.push(Ok((id, std::future::ready(ReceiverStream::new(rx)))));
+        }
+        let mut output = super::scheduled_replies(stream::iter(batches), rotation.clone().cancelled_owned());
+        for _ in 0..RENAME_STREAM_WINDOW {
+            assert!(futures::poll!(output.next()).is_pending());
+        }
+        senders[0].try_send(Ok(reply(2))).expect("ready disk receipt");
+        rotation.cancel();
+        let marker = output.next().await.expect("marker").expect("success");
+        assert_eq!(marker.request_id, 0);
+        assert_eq!(
+            marker.result,
+            Some(Outcome::RetiredAfterRequestId(u64::try_from(RENAME_STREAM_WINDOW).expect("window") * 2))
+        );
+        drop(senders);
+        assert_eq!(output.next().await.expect("receipt").expect("success").request_id, 2);
+        assert!(output.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn rename_stream_retirement_stops_admission_and_drains_accepted_work() {
         for cause in ["lifetime", "rotation", "shutdown"] {
             let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -381,6 +440,9 @@ mod tests {
                 "shutdown" => shutdown.cancel(),
                 _ => tokio::time::advance(rustfs_protos::RENAME_STREAM_LIFETIME).await,
             }
+            let marker = output.next().await.expect("retirement").expect("response");
+            assert_eq!(marker.request_id, 0, "announce retirement before draining");
+            assert_eq!(marker.result, Some(Outcome::RetiredAfterRequestId(2)));
             let rejected = output.next().await.expect("rejection").expect("response");
             assert_eq!(rejected.request_id, 2);
             assert_eq!(rejected.result, Some(Outcome::RejectedCode(tonic::Code::Unavailable.into())));

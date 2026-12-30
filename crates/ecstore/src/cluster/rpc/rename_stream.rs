@@ -61,6 +61,12 @@ pub(super) struct PeerWrites {
 enum Session {
     Open(Arc<Channel>),
     Unsupported(Lease),
+    Backoff {
+        addr: Arc<str>,
+        epoch: Option<Uuid>,
+        tls: TlsGeneration,
+        expires: Instant,
+    },
 }
 
 #[derive(Debug)]
@@ -199,6 +205,7 @@ impl QueuedFrame {
 #[derive(Default, Debug)]
 struct State {
     pending: HashMap<u64, Pending>,
+    highest_reply: u64,
     closed: bool,
 }
 
@@ -224,7 +231,41 @@ impl Drop for Reader {
 }
 
 impl Reader {
+    fn retire(&self, last: u64) -> Result<()> {
+        let unread = {
+            let mut state = self.0.lock();
+            // IDs can have gaps. A nonzero frontier must be either a pending
+            // handoff or the highest ID for which a reply has already arrived.
+            if state.closed || last < state.highest_reply || (last > state.highest_reply && !state.pending.contains_key(&last)) {
+                return Err(DiskError::Unexpected);
+            }
+            state.closed = true;
+            state
+                .pending
+                .extract_if(|id, _| *id > last)
+                .map(|(_, group)| group)
+                .collect::<Vec<_>>()
+        };
+        for mut group in unread {
+            let status = tonic::Status::unavailable("rename stream retired before admission");
+            let _ = group.reply.try_send(Err(RenameBatchFailure::Rejected(status.into())));
+            let first = group.first.take();
+            drop(group);
+            if let Some(first) = first {
+                first.assist();
+            }
+        }
+        Ok(())
+    }
+
     fn deliver(&self, frame: RenameStreamResponse) -> Result<()> {
+        if let Some(Outcome::RetiredAfterRequestId(last)) = frame.result {
+            return if frame.request_id == 0 {
+                self.retire(last)
+            } else {
+                Err(DiskError::Unexpected)
+            };
+        }
         let mut state = self.0.lock();
         let group = state.pending.get_mut(&frame.request_id).ok_or(DiskError::Unexpected)?;
         let (reply, remaining) = match frame.result {
@@ -261,6 +302,7 @@ impl Reader {
         } else {
             None
         };
+        state.highest_reply = state.highest_reply.max(frame.request_id);
         // Both credit release and processing can wake other tasks. In
         // particular, never poll an application future under the reply lock.
         drop(state);
@@ -429,17 +471,33 @@ impl PeerWrites {
             return Ok(session.channel());
         }
         let end = deadline.min(Instant::now() + Duration::from_secs(3));
-        tokio::time::timeout_at(end, async {
-            let mut active = self.active.lock().await;
-            // The previous opener may have populated the cache while we waited.
-            if let Some(session) = active.as_ref().filter(|s| s.current()) {
-                return Ok(session.channel());
-            }
-            *active = Session::open(addr, end).await?;
-            Ok(active.as_ref().and_then(Session::channel))
-        })
-        .await
-        .unwrap_or(Ok(None))
+        let Ok(mut active) = tokio::time::timeout_at(end, self.active.lock()).await else {
+            return Ok(None);
+        };
+        // The previous opener may have populated the cache while we waited.
+        if let Some(session) = active.as_ref().filter(|s| s.current()) {
+            return Ok(session.channel());
+        }
+        if Instant::now() >= end {
+            return Ok(None);
+        }
+        // Bind the open and its fallback to the same epoch, including one
+        // learned by the first probe of a cold peer.
+        let epoch = match peer_authenticated_boot_epoch_for_addr(addr) {
+            Some(epoch) => Some(epoch),
+            None => probe_authenticated_peer_boot_epoch_for_addr(addr, end.saturating_duration_since(Instant::now())).await,
+        };
+        let tls = load_global_outbound_tls_generation();
+        let opened = match epoch {
+            Some(epoch) if Instant::now() < end => tokio::time::timeout_at(end, Session::open(addr, epoch, tls))
+                .await
+                .unwrap_or(Ok(None))?,
+            _ => None,
+        };
+        // Only pre-handoff fallback is cacheable. Authentication and protocol
+        // errors above propagate to the caller without installing a backoff.
+        *active = Some(opened.unwrap_or_else(|| Session::backoff(addr, epoch, tls)));
+        Ok(active.as_ref().and_then(Session::channel))
     }
 }
 
@@ -465,29 +523,40 @@ fn open_fallback(status: &tonic::Status) -> bool {
 }
 
 impl Session {
+    fn backoff(addr: &str, epoch: Option<Uuid>, tls: TlsGeneration) -> Self {
+        Self::Backoff {
+            addr: Arc::from(addr),
+            tls,
+            epoch,
+            expires: Instant::now() + Duration::from_millis(rand::random_range(1000..=3000)),
+        }
+    }
+
     fn current(&self) -> bool {
         match self {
             Self::Open(c) => c.lease.current() && !c.wire.is_closed() && !c.state.lock().closed,
             Self::Unsupported(lease) => lease.current(),
+            Self::Backoff {
+                addr,
+                epoch,
+                tls,
+                expires,
+            } => {
+                Instant::now() < *expires
+                    && *tls == load_global_outbound_tls_generation()
+                    && *epoch == peer_authenticated_boot_epoch_for_addr(addr)
+            }
         }
     }
 
     fn channel(&self) -> Option<Arc<Channel>> {
         match self {
             Self::Open(c) => Some(Arc::clone(c)),
-            Self::Unsupported(_) => None,
+            Self::Unsupported(_) | Self::Backoff { .. } => None,
         }
     }
 
-    async fn open(addr: &str, end: Instant) -> Result<Option<Self>> {
-        let tls = load_global_outbound_tls_generation();
-        if peer_authenticated_boot_epoch_for_addr(addr).is_none() {
-            probe_authenticated_peer_boot_epoch_for_addr(addr, end.saturating_duration_since(Instant::now())).await;
-        }
-        let Some(epoch) = peer_authenticated_boot_epoch_for_addr(addr) else {
-            // Older peers can still serve the ordinary authenticated batch RPC.
-            return Ok(None);
-        };
+    async fn open(addr: &str, epoch: Uuid, tls: TlsGeneration) -> Result<Option<Self>> {
         let (mut client, connection) = match rename_stream_client(addr).await {
             Ok(client) => client,
             Err(DiskError::UnsupportedDisk | DiskError::RemoteClientUnavailable(_)) => return Ok(None),
@@ -498,7 +567,7 @@ impl Session {
         let mut request = tonic::Request::new(ReceiverStream::new(outbound).map(QueuedFrame::into_request));
         request.metadata_mut().insert(
             rustfs_protos::RENAME_STREAM_VERSION_HEADER,
-            tonic::metadata::MetadataValue::from_static("2"),
+            tonic::metadata::MetadataValue::from_static(rustfs_protos::RENAME_STREAM_VERSION),
         );
         let response = client.rename_data_stream(request).await;
         let snapshot = connection.snapshot();
@@ -512,14 +581,14 @@ impl Session {
             Ok((
                 Some(RenameStreamResponse {
                     request_id: 0,
-                    result: Some(Outcome::ReadySessionV2(bytes)),
+                    result: Some(Outcome::ReadySessionV3(bytes)),
                 }),
                 input,
             )) => Some((bytes, input)),
             Ok((
                 Some(RenameStreamResponse {
                     request_id: 0,
-                    result: Some(Outcome::ReadySessionV1(_)),
+                    result: Some(Outcome::ReadySessionV1(_) | Outcome::ReadySessionV2(_)),
                 }),
                 _,
             )) => None,
@@ -1006,6 +1075,78 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn rename_stream_backoff_expires_and_tracks_boot_and_tls_generations() {
+        use super::super::client::set_peer_authenticated_boot_epoch_for_addr_for_test as set_epoch;
+        let addr = format!("https://{}.test:9000", Uuid::new_v4());
+        let tls = load_global_outbound_tls_generation();
+        let missing = Session::backoff(&addr, None, tls);
+        assert!(missing.current());
+        let epoch = Some(Uuid::new_v4());
+        set_epoch(&addr, epoch);
+        assert!(!missing.current());
+        let limited = Session::backoff(&addr, epoch, tls);
+        assert!(limited.channel().is_none());
+        assert!(!Session::backoff(&addr, epoch, TlsGeneration(tls.0.wrapping_add(1))).current());
+        tokio::time::advance(Duration::from_millis(999)).await;
+        assert!(limited.current());
+        tokio::time::advance(Duration::from_millis(2001)).await;
+        assert!(!limited.current());
+        let refreshed = Session::backoff(&addr, epoch, tls);
+        set_epoch(&addr, Some(Uuid::new_v4()));
+        assert!(!refreshed.current());
+        set_epoch(&addr, None);
+    }
+
+    #[tokio::test]
+    async fn rename_stream_session_limit_shares_one_open_across_writers() {
+        use super::super::client::set_peer_authenticated_boot_epoch_for_addr_for_test as set_epoch;
+        use rustfs_protos::proto_gen::node_service::rename_stream_service_server::{
+            RenameStreamService, RenameStreamServiceServer,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Busy(Arc<AtomicUsize>);
+
+        #[tonic::async_trait]
+        impl RenameStreamService for Busy {
+            type RenameDataStreamStream = tokio_stream::Empty<std::result::Result<RenameStreamResponse, tonic::Status>>;
+
+            async fn rename_data_stream(
+                &self,
+                _: tonic::Request<tonic::Streaming<RenameStreamRequest>>,
+            ) -> std::result::Result<tonic::Response<Self::RenameDataStreamStream>, tonic::Status> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(tonic::Status::resource_exhausted(rustfs_protos::RENAME_STREAM_SESSION_LIMIT))
+            }
+        }
+
+        crate::runtime::sources::ensure_test_rpc_secret();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind peer");
+        let addr = format!("http://{}", listener.local_addr().expect("peer address"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let service = RenameStreamServiceServer::new(Busy(calls.clone()));
+        let incoming = futures::stream::unfold(listener, |listener| async {
+            Some((listener.accept().await.map(|(socket, _)| socket), listener))
+        });
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(incoming),
+        );
+        set_epoch(&addr, Some(tonic_rpc_boot_epoch()));
+        let writes = PeerWrites::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for result in futures::future::join_all((0..16).map(|_| writes.channel(&addr, deadline))).await {
+            assert!(result.expect("batch fallback").is_none());
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        set_epoch(&addr, None);
+        rustfs_protos::evict_failed_connection(&addr).await;
+        server.abort();
+        let _ = server.await;
+    }
+
     #[test]
     fn rename_stream_open_fallback_distinguishes_transport_and_admission_from_auth() {
         use tonic::Status;
@@ -1049,6 +1190,72 @@ mod tests {
         assert_eq!(c.window.available_permits(), RENAME_STREAM_WINDOW);
         drop(tx);
         task.await.expect("reader");
+    }
+
+    fn retired(last: u64) -> RenameStreamResponse {
+        RenameStreamResponse {
+            request_id: 0,
+            result: Some(Outcome::RetiredAfterRequestId(last)),
+        }
+    }
+
+    #[tokio::test]
+    async fn rename_stream_retirement_rejects_unread_before_draining_accepted_receipts() {
+        let (c, reader, _wire) = channel();
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut first = c.submit(batch(), 9, end, || Ok(())).await.expect("accepted").sent();
+        let mut waiting = c.submit(batch(), 9, end, || Ok(())).await.expect("waiting").sent();
+        let mut unread = c.submit(batch(), 9, end, || Ok(())).await.expect("unread").sent();
+        let (tx, frames) = mpsc::channel(4);
+        let task = tokio::spawn(reader.drain(ReceiverStream::new(frames), end));
+        tx.send(Ok(retired(2))).await.expect("retire");
+        assert!(matches!(unread.rx.recv().await, Some(Err(RenameBatchFailure::Rejected(_)))));
+        assert_eq!(c.window.available_permits(), RENAME_STREAM_WINDOW - 2);
+        assert!(matches!(
+            c.submit(batch(), 9, end, || panic!("retired handoff")).await,
+            Ok(Submission::Unsent(_))
+        ));
+        tx.send(Ok(RenameStreamResponse {
+            request_id: 2,
+            result: Some(Outcome::RejectedCode(Code::Unavailable.into())),
+        }))
+        .await
+        .expect("queued rejection");
+        tx.send(Ok(item(1, 3))).await.expect("accepted receipt");
+        drop(tx);
+        task.await.expect("drain");
+        assert!(matches!(waiting.rx.recv().await, Some(Err(RenameBatchFailure::Rejected(_)))));
+        assert_eq!(first.rx.recv().await.expect("receipt").expect("item").item_index, 3);
+        assert!(first.rx.recv().await.is_none(), "missing accepted slot stays uncertain");
+        assert_eq!(c.window.available_permits(), RENAME_STREAM_WINDOW);
+    }
+
+    #[tokio::test]
+    async fn rename_stream_retirement_requires_a_consistent_boundary() {
+        let (c, reader, _wire) = channel();
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut pending = c.submit(batch(), 9, end, || Ok(())).await.expect("batch").sent();
+        let mut invalid = retired(0);
+        invalid.request_id = 1;
+        assert!(reader.deliver(invalid).is_err());
+        assert!(reader.deliver(retired(2)).is_err());
+        reader.deliver(item(1, 0)).expect("first slot");
+        assert!(reader.deliver(retired(0)).is_err());
+        reader.deliver(retired(1)).expect("valid boundary");
+        assert!(reader.deliver(retired(1)).is_err());
+        reader.deliver(item(1, 3)).expect("last slot");
+        assert!(pending.rx.recv().await.expect("slot").is_ok());
+        assert!(pending.rx.recv().await.expect("slot").is_ok());
+        assert!(pending.rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn rename_stream_eof_without_retirement_never_proves_rejection() {
+        let (c, reader, _wire) = channel();
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut pending = c.submit(batch(), 9, end, || Ok(())).await.expect("batch").sent();
+        reader.drain(tokio_stream::empty(), end).await;
+        assert!(pending.rx.recv().await.is_none());
     }
 
     #[tokio::test]
