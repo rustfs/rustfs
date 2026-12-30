@@ -2715,7 +2715,9 @@ impl NodeService {
             {
                 return Err(Status::invalid_argument("invalid bounded delete settlement"));
             }
-            DeleteRecoveryRpcOperation::Discover { limit, .. } if *limit == 0 || *limit > 256 => {
+            DeleteRecoveryRpcOperation::Discover { limit, .. } | DeleteRecoveryRpcOperation::DiscoverPrefix { limit, .. }
+                if *limit == 0 || *limit > 256 =>
+            {
                 return Err(Status::invalid_argument("delete recovery page limit must be between 1 and 256"));
             }
             DeleteRecoveryRpcOperation::Inspect { transaction, .. }
@@ -2848,6 +2850,10 @@ impl NodeService {
                     .discover_delete_transactions_bounded(&request.volume, &object, max_entries)
                     .await
                     .map(DeleteRecoveryRpcReply::DiscoveredBounded),
+                DeleteRecoveryRpcOperation::DiscoverPrefix { prefix, cursor, limit } => disk
+                    .discover_delete_prefix_transactions(&request.volume, &prefix, cursor, limit)
+                    .await
+                    .map(DeleteRecoveryRpcReply::Discovered),
                 DeleteRecoveryRpcOperation::Discover { object, cursor, limit } => disk
                     .discover_delete_transactions(&request.volume, object.as_deref(), cursor, limit)
                     .await

@@ -19890,6 +19890,15 @@ impl DiskAPI for LocalDisk {
     ) -> Result<super::BoundedDeleteRecoveryDiscovery> {
         self.delete_recovery_discover_bounded(volume, object, max_entries).await
     }
+    async fn discover_delete_prefix_transactions(
+        &self,
+        volume: &str,
+        prefix: &str,
+        cursor: Option<super::DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> Result<super::DeleteRecoveryPage> {
+        self.delete_recovery_discover(volume, None, prefix, cursor, limit).await
+    }
     async fn discover_delete_transactions(
         &self,
         volume: &str,
@@ -19897,7 +19906,7 @@ impl DiskAPI for LocalDisk {
         cursor: Option<super::DeleteRecoveryCursor>,
         limit: u32,
     ) -> Result<super::DeleteRecoveryPage> {
-        self.delete_recovery_discover(volume, object, cursor, limit).await
+        self.delete_recovery_discover(volume, object, "", cursor, limit).await
     }
     async fn settle_delete_transaction_bounded(
         &self,
