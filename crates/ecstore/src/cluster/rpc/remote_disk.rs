@@ -832,23 +832,11 @@ impl<T> Drop for AbortOnDropTask<T> {
     }
 }
 
-fn retry_cutoff_elapsed(
-    initial_read_timeout: &mut Option<Duration>,
-    cutoff: &mut Option<Pin<Box<time::Sleep>>>,
-    cx: &mut Context<'_>,
-) -> bool {
-    if cutoff.is_none()
-        && let Some(timeout) = initial_read_timeout.take()
-    {
-        *cutoff = Some(Box::pin(time::sleep(timeout)));
-    }
-    cutoff.as_mut().is_some_and(|cutoff| cutoff.as_mut().poll(cx).is_ready())
-}
+type RetryingRemoteReader = RetryingRemoteRead<FileReader, FileReader>;
+type RetryingRemoteChunkReader = RetryingRemoteRead<rustfs_rio::ChunkReaderBox, Option<rustfs_rio::ChunkReaderBox>>;
 
-type ReadResumeFuture = AbortOnDropTask<Result<FileReader>>;
-
-struct RetryingRemoteReader {
-    reader: Option<FileReader>,
+struct RetryingRemoteRead<R, Fresh> {
+    reader: Option<R>,
     transport: Arc<dyn InternodeDataTransport>,
     request: ReadStreamRequest,
     background: bool,
@@ -857,12 +845,15 @@ struct RetryingRemoteReader {
     initial_read_timeout: Option<Duration>,
     retry_cutoff: Option<Pin<Box<time::Sleep>>>,
     recovery_timeout: Option<Duration>,
-    resume: Option<ReadResumeFuture>,
+    resume: Option<AbortOnDropTask<Result<Fresh>>>,
 }
 
-impl RetryingRemoteReader {
+impl<R, Fresh> RetryingRemoteRead<R, Fresh>
+where
+    Fresh: Into<Option<R>> + Send + 'static,
+{
     fn new_with_timeouts(
-        reader: FileReader,
+        reader: R,
         transport: Arc<dyn InternodeDataTransport>,
         request: ReadStreamRequest,
         initial_read_timeout: Option<Duration>,
@@ -882,7 +873,13 @@ impl RetryingRemoteReader {
         }
     }
 
-    fn start_resume(&mut self) -> io::Result<()> {
+    fn start_resume<F>(
+        &mut self,
+        open: impl FnOnce(Arc<dyn InternodeDataTransport>, ReadStreamRequest, Option<Duration>) -> F,
+    ) -> io::Result<()>
+    where
+        F: Future<Output = Result<Fresh>> + Send + 'static,
+    {
         if self.request.length != 0 && self.emitted >= self.request.length {
             self.reader = None;
             return Ok(());
@@ -892,13 +889,46 @@ impl RetryingRemoteReader {
         let transport = Arc::clone(&self.transport);
         self.resume = Some(AbortOnDropTask::new(tokio::spawn(with_rpc_background_request(
             self.background,
-            async move { with_remote_read_recovery_timeout(recovery_timeout, transport.open_read_fresh(request)).await },
+            open(transport, request, recovery_timeout),
         ))));
         Ok(())
     }
 
+    // A speculative open races the original reader. Ignore a failed open
+    // while the original is still available, but surface it after a body error.
+    fn poll_resume(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
+        let Some(resume) = self.resume.as_mut() else {
+            return Ok(false);
+        };
+        let result = match Pin::new(resume).poll(cx) {
+            Poll::Pending => return Ok(true),
+            Poll::Ready(result) => result,
+        };
+        self.resume = None;
+        match result {
+            Ok(Ok(opened)) => match opened.into() {
+                Some(reader) => self.reader = Some(reader),
+                None if self.reader.is_none() => {
+                    return Err(remote_terminal_message_to_io("remote resume transport did not provide a chunk reader"));
+                }
+                None => {}
+            },
+            Ok(Err(error)) if self.reader.is_none() => return Err(remote_read_error_to_io(error)),
+            Err(error) if self.reader.is_none() => return Err(remote_terminal_task_error_to_io(error)),
+            _ => {}
+        }
+        Ok(false)
+    }
+
     fn retry_cutoff_elapsed(&mut self, cx: &mut Context<'_>) -> bool {
-        retry_cutoff_elapsed(&mut self.initial_read_timeout, &mut self.retry_cutoff, cx)
+        if self.retry_cutoff.is_none()
+            && let Some(timeout) = self.initial_read_timeout.take()
+        {
+            self.retry_cutoff = Some(Box::pin(time::sleep(timeout)));
+        }
+        self.retry_cutoff
+            .as_mut()
+            .is_some_and(|cutoff| cutoff.as_mut().poll(cx).is_ready())
     }
 }
 
@@ -907,40 +937,15 @@ impl AsyncRead for RetryingRemoteReader {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        let open = |transport: Arc<dyn InternodeDataTransport>, request, timeout| async move {
+            with_remote_read_recovery_timeout(timeout, transport.open_read_fresh(request)).await
+        };
         loop {
             // After the absolute cutoff, let initial progress win over a stale fresh-open.
-            let resume_pending = if let Some(resume) = self.resume.as_mut() {
-                match Pin::new(resume).poll(cx) {
-                    Poll::Pending => true,
-                    Poll::Ready(Ok(Ok(reader))) => {
-                        self.resume = None;
-                        self.reader = Some(reader);
-                        false
-                    }
-                    Poll::Ready(Ok(Err(error))) => {
-                        self.resume = None;
-                        if self.reader.is_none() {
-                            return Poll::Ready(Err(remote_read_error_to_io(error)));
-                        }
-                        continue;
-                    }
-                    Poll::Ready(Err(error)) => {
-                        self.resume = None;
-                        if self.reader.is_none() {
-                            return Poll::Ready(Err(remote_terminal_task_error_to_io(error)));
-                        }
-                        continue;
-                    }
-                }
-            } else {
-                false
-            };
-
+            let resume_pending = self.poll_resume(cx)?;
             if !self.retried && self.retry_cutoff_elapsed(cx) {
                 self.retried = true;
-                if let Err(resume_error) = self.start_resume() {
-                    return Poll::Ready(Err(resume_error));
-                }
+                self.start_resume(open)?;
                 continue;
             }
 
@@ -977,9 +982,7 @@ impl AsyncRead for RetryingRemoteReader {
                 Poll::Ready(Err(error)) if !self.retried && is_retryable_remote_body_error(&error) => {
                     self.retried = true;
                     self.reader = None;
-                    if let Err(resume_error) = self.start_resume() {
-                        return Poll::Ready(Err(resume_error));
-                    }
+                    self.start_resume(open)?;
                     continue;
                 }
                 Poll::Ready(Err(error)) if resume_pending && is_retryable_remote_body_error(&error) => {
@@ -992,63 +995,6 @@ impl AsyncRead for RetryingRemoteReader {
                 }
             }
         }
-    }
-}
-
-type ChunkResumeFuture = AbortOnDropTask<Result<Option<rustfs_rio::ChunkReaderBox>>>;
-
-struct RetryingRemoteChunkReader {
-    reader: Option<rustfs_rio::ChunkReaderBox>,
-    transport: Arc<dyn InternodeDataTransport>,
-    request: ReadStreamRequest,
-    background: bool,
-    emitted: usize,
-    retried: bool,
-    initial_read_timeout: Option<Duration>,
-    retry_cutoff: Option<Pin<Box<time::Sleep>>>,
-    recovery_timeout: Option<Duration>,
-    resume: Option<ChunkResumeFuture>,
-}
-
-impl RetryingRemoteChunkReader {
-    fn new_with_timeouts(
-        reader: rustfs_rio::ChunkReaderBox,
-        transport: Arc<dyn InternodeDataTransport>,
-        request: ReadStreamRequest,
-        initial_read_timeout: Option<Duration>,
-        recovery_timeout: Option<Duration>,
-    ) -> Self {
-        Self {
-            reader: Some(reader),
-            transport,
-            request,
-            background: current_rpc_background_request(),
-            emitted: 0,
-            retried: false,
-            initial_read_timeout,
-            retry_cutoff: None,
-            recovery_timeout,
-            resume: None,
-        }
-    }
-
-    fn start_resume(&mut self) -> io::Result<()> {
-        if self.request.length != 0 && self.emitted >= self.request.length {
-            self.reader = None;
-            return Ok(());
-        }
-        let request = resumed_read_request(&self.request, self.emitted)?;
-        let recovery_timeout = self.recovery_timeout;
-        let transport = Arc::clone(&self.transport);
-        self.resume = Some(AbortOnDropTask::new(tokio::spawn(with_rpc_background_request(
-            self.background,
-            async move { with_remote_read_recovery_timeout(recovery_timeout, transport.open_read_chunks_fresh(request)).await },
-        ))));
-        Ok(())
-    }
-
-    fn retry_cutoff_elapsed(&mut self, cx: &mut Context<'_>) -> bool {
-        retry_cutoff_elapsed(&mut self.initial_read_timeout, &mut self.retry_cutoff, cx)
     }
 }
 
@@ -1071,48 +1017,14 @@ impl AsyncRead for RetryingRemoteChunkReader {
 
 impl rustfs_rio::ChunkReader for RetryingRemoteChunkReader {
     fn poll_read_chunk(mut self: Pin<&mut Self>, cx: &mut Context<'_>, max: usize) -> Poll<io::Result<Option<Bytes>>> {
+        let open = |transport: Arc<dyn InternodeDataTransport>, request, timeout| async move {
+            with_remote_read_recovery_timeout(timeout, transport.open_read_chunks_fresh(request)).await
+        };
         loop {
-            let resume_pending = if let Some(resume) = self.resume.as_mut() {
-                match Pin::new(resume).poll(cx) {
-                    Poll::Pending => true,
-                    Poll::Ready(Ok(Ok(Some(reader)))) => {
-                        self.resume = None;
-                        self.reader = Some(reader);
-                        false
-                    }
-                    Poll::Ready(Ok(Ok(None))) => {
-                        self.resume = None;
-                        if self.reader.is_none() {
-                            return Poll::Ready(Err(remote_terminal_message_to_io(
-                                "remote resume transport did not provide a chunk reader",
-                            )));
-                        }
-                        continue;
-                    }
-                    Poll::Ready(Ok(Err(error))) => {
-                        self.resume = None;
-                        if self.reader.is_none() {
-                            return Poll::Ready(Err(remote_read_error_to_io(error)));
-                        }
-                        continue;
-                    }
-                    Poll::Ready(Err(error)) => {
-                        self.resume = None;
-                        if self.reader.is_none() {
-                            return Poll::Ready(Err(remote_terminal_task_error_to_io(error)));
-                        }
-                        continue;
-                    }
-                }
-            } else {
-                false
-            };
-
+            let resume_pending = self.poll_resume(cx)?;
             if !self.retried && self.retry_cutoff_elapsed(cx) {
                 self.retried = true;
-                if let Err(resume_error) = self.start_resume() {
-                    return Poll::Ready(Err(resume_error));
-                }
+                self.start_resume(open)?;
                 continue;
             }
 
@@ -1158,9 +1070,7 @@ impl rustfs_rio::ChunkReader for RetryingRemoteChunkReader {
                 Poll::Ready(Err(error)) if !self.retried && is_retryable_remote_body_error(&error) => {
                     self.retried = true;
                     self.reader = None;
-                    if let Err(resume_error) = self.start_resume() {
-                        return Poll::Ready(Err(resume_error));
-                    }
+                    self.start_resume(open)?;
                     continue;
                 }
                 Poll::Ready(Err(error)) if resume_pending && is_retryable_remote_body_error(&error) => {
