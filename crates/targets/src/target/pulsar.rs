@@ -24,9 +24,8 @@ use crate::{
     store::{Key, Store},
     target::{
         ChannelTargetType, EntityTarget, QueuedPayload, QueuedPayloadMeta, TargetDeliveryCounters, TargetDeliverySnapshot,
-        TargetTlsState, TargetType, build_queued_payload_with_records, build_target_tls_fingerprint, is_connectivity_error,
-        open_target_queue_store, persist_queued_payload_to_store, redacted_secret, sanitize_queue_dir_component,
-        with_delivery_deadline,
+        TargetTlsState, TargetType, build_queued_payload_with_records, build_target_tls_fingerprint, enqueue_or_return_payload,
+        is_connectivity_error, open_target_queue_store, redacted_secret, sanitize_queue_dir_component, with_delivery_deadline,
     },
 };
 use async_trait::async_trait;
@@ -798,27 +797,13 @@ where
     }
 
     async fn save(&self, event: Arc<EntityTarget<E>>) -> Result<(), TargetError> {
-        let queued = match self.build_queued_payload(&event) {
-            Ok(queued) => queued,
-            Err(err) => {
-                self.delivery_counters.record_final_failure();
-                return Err(err);
-            }
+        let Some(queued) = enqueue_or_return_payload(self, self.build_queued_payload(&event))? else {
+            return Ok(());
         };
 
-        if let Some(store) = &self.store {
-            if let Err(e) = persist_queued_payload_to_store(store.as_ref(), &queued) {
-                self.delivery_counters.record_final_failure();
-                return Err(e);
-            }
-            Ok(())
-        } else {
-            if let Err(err) = self.send_body(queued.body).await {
-                self.delivery_counters.record_final_failure();
-                return Err(err);
-            }
-            Ok(())
-        }
+        self.send_body(queued.body)
+            .await
+            .inspect_err(|_| self.delivery_counters.record_final_failure())
     }
 
     async fn send_raw_from_store(&self, _key: Key, body: Vec<u8>, _meta: QueuedPayloadMeta) -> Result<(), TargetError> {

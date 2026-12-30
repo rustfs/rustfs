@@ -25,7 +25,7 @@ use crate::{
     target::{
         ChannelTargetType, EntityTarget, QueuedPayload, QueuedPayloadMeta, TargetDeliveryCounters, TargetDeliverySnapshot,
         TargetHealth, TargetHealthReason, TargetHealthState, TargetTlsState, TargetType, build_queued_payload,
-        build_target_tls_fingerprint, open_target_queue_store, persist_queued_payload_to_store, redacted_secret,
+        build_target_tls_fingerprint, enqueue_or_return_payload, open_target_queue_store, redacted_secret,
     },
 };
 use async_trait::async_trait;
@@ -616,19 +616,7 @@ where
     }
 
     async fn save(&self, event: Arc<EntityTarget<E>>) -> Result<(), TargetError> {
-        let queued = match self.build_queued_payload(&event) {
-            Ok(queued) => queued,
-            Err(err) => {
-                self.delivery_counters.record_final_failure();
-                return Err(err);
-            }
-        };
-
-        if let Some(store) = &self.store {
-            if let Err(e) = persist_queued_payload_to_store(store.as_ref(), &queued) {
-                self.delivery_counters.record_final_failure();
-                return Err(e);
-            }
+        let Some(queued) = enqueue_or_return_payload(self, self.build_queued_payload(&event))? else {
             debug!(
                 event = EVENT_WEBHOOK_DELIVERY_STATE,
                 component = LOG_COMPONENT_TARGETS,
@@ -637,30 +625,28 @@ where
                 state = "store_enqueued",
                 "webhook delivery state"
             );
-            Ok(())
-        } else {
-            match self.init().await {
-                Ok(_) => (),
-                Err(e) => {
-                    error!(
-                        event = EVENT_WEBHOOK_TARGET_STATE,
-                        component = LOG_COMPONENT_TARGETS,
-                        subsystem = LOG_SUBSYSTEM_WEBHOOK,
-                        target_id = %self.id.id,
-                        state = "init_failed",
-                        error = %e,
-                        "webhook target state"
-                    );
-                    self.delivery_counters.record_final_failure();
-                    return Err(TargetError::NotConnected);
-                }
-            }
-            if let Err(err) = self.send_body(queued.body, &queued.meta).await {
+            return Ok(());
+        };
+
+        match self.init().await {
+            Ok(_) => (),
+            Err(e) => {
+                error!(
+                    event = EVENT_WEBHOOK_TARGET_STATE,
+                    component = LOG_COMPONENT_TARGETS,
+                    subsystem = LOG_SUBSYSTEM_WEBHOOK,
+                    target_id = %self.id.id,
+                    state = "init_failed",
+                    error = %e,
+                    "webhook target state"
+                );
                 self.delivery_counters.record_final_failure();
-                return Err(err);
+                return Err(TargetError::NotConnected);
             }
-            Ok(())
         }
+        self.send_body(queued.body, &queued.meta)
+            .await
+            .inspect_err(|_| self.delivery_counters.record_final_failure())
     }
 
     async fn send_raw_from_store(&self, key: Key, body: Vec<u8>, meta: QueuedPayloadMeta) -> Result<(), TargetError> {

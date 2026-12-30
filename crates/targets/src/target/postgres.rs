@@ -37,7 +37,7 @@ use crate::{
     store::{Key, Store},
     target::{
         ChannelTargetType, EntityTarget, QueuedPayload, QueuedPayloadMeta, TargetDeliveryCounters, TargetDeliverySnapshot,
-        TargetType, build_queued_payload, open_target_queue_store, persist_queued_payload_to_store, redacted_optional_secret,
+        TargetType, build_queued_payload, enqueue_or_return_payload, open_target_queue_store, redacted_optional_secret,
         redacted_secret, with_delivery_deadline,
     },
 };
@@ -856,30 +856,16 @@ where
     }
 
     async fn save(&self, event: Arc<EntityTarget<E>>) -> Result<(), TargetError> {
-        let queued = match build_queued_payload(event.as_ref()) {
-            Ok(queued) => queued,
-            Err(err) => {
-                self.delivery_counters.record_final_failure();
-                return Err(err);
-            }
+        let Some(queued) = enqueue_or_return_payload(self, build_queued_payload(event.as_ref()))? else {
+            return Ok(());
         };
 
-        if let Some(store) = &self.store {
-            if let Err(e) = persist_queued_payload_to_store(store.as_ref(), &queued) {
-                self.delivery_counters.record_final_failure();
-                return Err(e);
-            }
-            Ok(())
-        } else {
-            // No queue: deliver immediately. Fresh UUID acts as the access-format
-            // event_id so retries from the caller produce distinct rows.
-            let event_id = Uuid::new_v4().to_string();
-            if let Err(err) = self.send_body(&queued.body, &event_id, &queued.meta).await {
-                self.delivery_counters.record_final_failure();
-                return Err(err);
-            }
-            Ok(())
-        }
+        // No queue: deliver immediately. Fresh UUID acts as the access-format
+        // event_id so retries from the caller produce distinct rows.
+        let event_id = Uuid::new_v4().to_string();
+        self.send_body(&queued.body, &event_id, &queued.meta)
+            .await
+            .inspect_err(|_| self.delivery_counters.record_final_failure())
     }
 
     async fn send_raw_from_store(&self, key: Key, body: Vec<u8>, meta: QueuedPayloadMeta) -> Result<(), TargetError> {
