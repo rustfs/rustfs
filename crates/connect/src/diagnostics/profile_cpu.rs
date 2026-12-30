@@ -132,36 +132,9 @@ impl ProfileReasonCode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProfileProvenance {
-    repository: &'static str,
-    source_commit: String,
-    executable_sha256: String,
-    rustfs_version: String,
-    os_family: ProfileOsFamily,
-    architecture: ProfileArchitecture,
-    build_features: Vec<String>,
-}
+super::provenance::define_provenance!(ProfileProvenance, pub ProfileOsFamily, pub ProfileArchitecture);
 
 impl ProfileProvenance {
-    pub fn new(
-        source_commit: impl Into<String>,
-        executable_sha256: impl Into<String>,
-        rustfs_version: impl Into<String>,
-        build_features: Vec<String>,
-    ) -> Self {
-        Self {
-            repository: "rustfs/rustfs",
-            source_commit: source_commit.into(),
-            executable_sha256: executable_sha256.into(),
-            rustfs_version: rustfs_version.into(),
-            os_family: ProfileOsFamily::current(),
-            architecture: ProfileArchitecture::current(),
-            build_features,
-        }
-    }
-
     pub(crate) fn executable_sha256(&self) -> &str {
         &self.executable_sha256
     }
@@ -184,47 +157,6 @@ impl ProfileProvenance {
             && version(&self.rustfs_version)
             && self.build_features.len() <= MAX_BUILD_FEATURES
             && self.build_features.iter().all(|feature| build_feature(feature))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ProfileOsFamily {
-    Linux,
-    Darwin,
-    Windows,
-    Freebsd,
-    Other,
-}
-
-impl ProfileOsFamily {
-    fn current() -> Self {
-        match std::env::consts::OS {
-            "linux" => Self::Linux,
-            "macos" => Self::Darwin,
-            "windows" => Self::Windows,
-            "freebsd" => Self::Freebsd,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProfileArchitecture {
-    #[serde(rename = "x86_64")]
-    X86_64,
-    Aarch64,
-    Other,
-}
-
-impl ProfileArchitecture {
-    fn current() -> Self {
-        match std::env::consts::ARCH {
-            "x86_64" => Self::X86_64,
-            "aarch64" => Self::Aarch64,
-            _ => Self::Other,
-        }
     }
 }
 

@@ -118,77 +118,7 @@ pub enum SiteReplicationTargetReasonCode {
     ProtocolFailure,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SiteReplicationProvenance {
-    repository: &'static str,
-    source_commit: String,
-    executable_sha256: String,
-    rustfs_version: String,
-    os_family: OsFamily,
-    architecture: Architecture,
-    build_features: Vec<String>,
-}
-
-impl SiteReplicationProvenance {
-    pub fn new(
-        source_commit: impl Into<String>,
-        executable_sha256: impl Into<String>,
-        rustfs_version: impl Into<String>,
-        build_features: Vec<String>,
-    ) -> Self {
-        Self {
-            repository: "rustfs/rustfs",
-            source_commit: source_commit.into(),
-            executable_sha256: executable_sha256.into(),
-            rustfs_version: rustfs_version.into(),
-            os_family: OsFamily::current(),
-            architecture: Architecture::current(),
-            build_features,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum OsFamily {
-    Linux,
-    Darwin,
-    Windows,
-    Freebsd,
-    Other,
-}
-
-impl OsFamily {
-    fn current() -> Self {
-        match std::env::consts::OS {
-            "linux" => Self::Linux,
-            "macos" => Self::Darwin,
-            "windows" => Self::Windows,
-            "freebsd" => Self::Freebsd,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Architecture {
-    #[serde(rename = "x86_64")]
-    X86_64,
-    Aarch64,
-    Other,
-}
-
-impl Architecture {
-    fn current() -> Self {
-        match std::env::consts::ARCH {
-            "x86_64" => Self::X86_64,
-            "aarch64" => Self::Aarch64,
-            _ => Self::Other,
-        }
-    }
-}
+super::provenance::define_provenance!(SiteReplicationProvenance, OsFamily, Architecture);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalSiteReplicationConsent {
