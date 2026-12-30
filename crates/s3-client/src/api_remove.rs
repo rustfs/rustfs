@@ -168,18 +168,7 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
     ) -> Receiver<RemoveObjectError> {
         let (error_tx, error_rx) = mpsc::channel(1);
 
-        let self_clone = Arc::clone(&self);
-        let bucket_name_owned = bucket_name.to_string();
-
-        let (result_tx, mut result_rx) = mpsc::channel(1);
-        tokio::spawn(
-            async move {
-                self_clone
-                    .remove_objects_inner(&bucket_name_owned, objects_rx, &result_tx, opts)
-                    .await;
-            }
-            .instrument(tracing::Span::current()),
-        );
+        let mut result_rx = self.remove_objects_with_result(bucket_name, objects_rx, opts).await;
         tokio::spawn(
             async move {
                 while let Some(res) = result_rx.recv().await {
@@ -191,7 +180,6 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
                             object_name: res.object_name,
                             version_id: res.object_version_id,
                             err: res.err,
-                            ..Default::default()
                         })
                         .await;
                 }
@@ -408,6 +396,24 @@ pub struct RemoveObjectResult {
     pub err: Option<std::io::Error>,
 }
 
+impl RemoveObjectResult {
+    fn failure(bucket_name: &str, key: String, version: String, code: RemoteErrorCode, message: String) -> Self {
+        Self {
+            object_name: key.clone(),
+            object_version_id: version,
+            err: Some(std::io::Error::other(ErrorResponse {
+                code,
+                message,
+                bucket_name: bucket_name.to_string(),
+                key,
+                status_code: StatusCode::OK,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+}
+
 impl Clone for RemoveObjectResult {
     fn clone(&self) -> Self {
         Self {
@@ -474,42 +480,25 @@ pub async fn process_remove_multi_objects_response(
     objects: &[ObjectInfo],
     result_tx: Sender<RemoveObjectResult>,
 ) {
-    let mut body_vec = Vec::new();
-    match body {
-        ReaderImpl::Body(content_body) => {
-            body_vec = content_body.to_vec();
-        }
+    let body_vec = match body {
+        ReaderImpl::Body(content_body) => content_body.to_vec(),
         ReaderImpl::ObjectBody(mut object_body) => match object_body.read_all().await {
-            Ok(content) => {
-                body_vec = content;
-            }
+            Ok(content) => content,
             Err(err) => {
                 for object in objects {
-                    let version_id = object.version_id.as_ref().map(|v| v.to_string()).unwrap_or_default();
-                    let _ = result_tx
-                        .send(RemoveObjectResult {
-                            object_name: object.name.clone(),
-                            object_version_id: version_id,
-                            err: Some(std::io::Error::other(ErrorResponse {
-                                code: RemoteErrorCode::custom("ReadDeleteResponseFailed"),
-                                message: format!("read multi remove response failed: {err}"),
-                                bucket_name: bucket_name.to_string(),
-                                key: object.name.clone(),
-                                resource: "".to_string(),
-                                request_id: "".to_string(),
-                                host_id: "".to_string(),
-                                region: "".to_string(),
-                                server: "".to_string(),
-                                status_code: StatusCode::OK,
-                            })),
-                            ..Default::default()
-                        })
-                        .await;
+                    let failure = RemoveObjectResult::failure(
+                        bucket_name,
+                        object.name.clone(),
+                        object.version_id.map(|id| id.to_string()).unwrap_or_default(),
+                        RemoteErrorCode::custom("ReadDeleteResponseFailed"),
+                        format!("read multi remove response failed: {err}"),
+                    );
+                    let _ = result_tx.send(failure).await;
                 }
                 return;
             }
         },
-    }
+    };
 
     #[derive(Debug, Deserialize)]
     #[serde(rename = "DeleteResult")]
@@ -544,43 +533,29 @@ pub async fn process_remove_multi_objects_response(
         message: String,
     }
 
-    let mut pending = HashSet::with_capacity(objects.len());
-    for object in objects {
-        pending.insert((object.name.clone(), object.version_id.as_ref().map(|v| v.to_string()).unwrap_or_default()));
-    }
-
-    let body = String::from_utf8_lossy(&body_vec).into_owned();
+    let body = String::from_utf8_lossy(&body_vec);
     let parsed: Deleted = match quick_xml::de::from_str(&body) {
         Ok(parsed) => parsed,
         Err(err) => {
+            let preview: String = body.chars().take(DELETE_RESPONSE_PREVIEW_LEN).collect();
             for object in objects {
-                let version_id = object.version_id.as_ref().map(|v| v.to_string()).unwrap_or_default();
-                let _ = result_tx
-                    .send(RemoveObjectResult {
-                        object_name: object.name.clone(),
-                        object_version_id: version_id,
-                        err: Some(std::io::Error::other(ErrorResponse {
-                            code: RemoteErrorCode::custom("UnmarshalDeleteResponseFailed"),
-                            message: format!(
-                                "unmarshal multi remove response failed: {err}; response_body={}",
-                                body.chars().take(DELETE_RESPONSE_PREVIEW_LEN).collect::<String>()
-                            ),
-                            bucket_name: bucket_name.to_string(),
-                            key: object.name.clone(),
-                            resource: "".to_string(),
-                            request_id: "".to_string(),
-                            host_id: "".to_string(),
-                            region: "".to_string(),
-                            server: "".to_string(),
-                            status_code: StatusCode::OK,
-                        })),
-                        ..Default::default()
-                    })
-                    .await;
+                let failure = RemoveObjectResult::failure(
+                    bucket_name,
+                    object.name.clone(),
+                    object.version_id.map(|id| id.to_string()).unwrap_or_default(),
+                    RemoteErrorCode::custom("UnmarshalDeleteResponseFailed"),
+                    format!("unmarshal multi remove response failed: {err}; response_body={preview}"),
+                );
+                let _ = result_tx.send(failure).await;
             }
             return;
         }
     };
+
+    let mut pending = HashSet::with_capacity(objects.len());
+    for object in objects {
+        pending.insert((object.name.clone(), object.version_id.map(|id| id.to_string()).unwrap_or_default()));
+    }
 
     for deleted in parsed.deleted {
         if !pending.remove(&(deleted.key.clone(), deleted.version_id.clone())) {
@@ -603,55 +578,26 @@ pub async fn process_remove_multi_objects_response(
             continue;
         }
 
-        let _ = result_tx
-            .send(RemoveObjectResult {
-                object_name: removed.key.clone(),
-                object_version_id: removed.version_id,
-                err: Some(std::io::Error::other(ErrorResponse {
-                    code: RemoteErrorCode::custom(removed.code),
-                    message: removed.message,
-                    bucket_name: "".to_string(),
-                    key: removed.key,
-                    resource: "".to_string(),
-                    request_id: "".to_string(),
-                    host_id: "".to_string(),
-                    region: "".to_string(),
-                    server: "".to_string(),
-                    status_code: StatusCode::OK,
-                })),
-                ..Default::default()
-            })
-            .await;
+        let failure = RemoveObjectResult::failure(
+            "",
+            removed.key,
+            removed.version_id,
+            RemoteErrorCode::custom(removed.code),
+            removed.message,
+        );
+        let _ = result_tx.send(failure).await;
     }
 
-    for (object_name, object_version_id) in pending {
-        let bucket_name = bucket_name.to_string();
-        let object_name = object_name;
-        let object_version_id = object_version_id;
-        let error_message = format!(
-            "remove response did not contain an entry for object {} with version {}",
-            object_name, object_version_id
+    for (key, version) in pending {
+        let message = format!("remove response did not contain an entry for object {key} with version {version}");
+        let failure = RemoveObjectResult::failure(
+            bucket_name,
+            key,
+            version,
+            RemoteErrorCode::custom("UnmatchedDeleteResponseEntry"),
+            message,
         );
-
-        let _ = result_tx
-            .send(RemoveObjectResult {
-                object_name: object_name.clone(),
-                object_version_id: object_version_id.clone(),
-                err: Some(std::io::Error::other(ErrorResponse {
-                    code: RemoteErrorCode::custom("UnmatchedDeleteResponseEntry"),
-                    message: error_message,
-                    bucket_name,
-                    key: object_name,
-                    resource: "".to_string(),
-                    request_id: "".to_string(),
-                    host_id: "".to_string(),
-                    region: "".to_string(),
-                    server: "".to_string(),
-                    status_code: StatusCode::OK,
-                })),
-                ..Default::default()
-            })
-            .await;
+        let _ = result_tx.send(failure).await;
     }
 }
 
