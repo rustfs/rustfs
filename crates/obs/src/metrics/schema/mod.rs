@@ -12,6 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Keep one lazy static per descriptor. A subsystem is shared only by the
+// declarations in its block, and each row chooses its own metric constructor.
+macro_rules! metric_descriptors {
+    ($subsystem:expr; $(
+        $(#[$attr:meta])*
+        $id:ident = $constructor:ident($name:expr, $help:expr, $labels:expr $(,)?);
+    )+) => {
+        $(
+            $(#[$attr])*
+            pub static $id: std::sync::LazyLock<$crate::MetricDescriptor> =
+                std::sync::LazyLock::new(|| $crate::$constructor($name, $help, $labels, $subsystem));
+        )+
+    };
+}
+
 pub mod audit;
 pub mod bucket;
 pub mod bucket_replication;
