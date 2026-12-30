@@ -215,6 +215,10 @@ impl Drop for TestServer {
 }
 
 async fn server(pki: &TestPki, replies: Vec<Reply>) -> TestServer {
+    test_server(pki, replies, false).await
+}
+
+async fn test_server(pki: &TestPki, replies: Vec<Reply>, usage: bool) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
     let address = listener.local_addr().expect("server address");
     let acceptor = TlsAcceptor::from(Arc::new(pki.server_config()));
@@ -237,9 +241,24 @@ async fn server(pki: &TestPki, replies: Vec<Reply>) -> TestServer {
                     let replies = replies.clone();
                     let seen = seen.clone();
                     async move {
-                        assert_eq!(request.uri().path(), format!("/agent/clusters/{CLUSTER_UID}/inventorySnapshots"));
+                        let path = request.uri().path().to_owned();
                         let body = request.into_body().collect().await.expect("request body").to_bytes();
-                        let request = serde_json::from_slice(&body).expect("request JSON");
+                        let request: Value = serde_json::from_slice(&body).expect("request JSON");
+                        if usage && path == format!("/agent/clusters/{CLUSTER_UID}/supportUsage:challenge") {
+                            assert_eq!(request.as_object().unwrap().len(), 2);
+                            let challenge = json!({
+                                "protocolVersion":"v1", "requestId":request["requestId"], "sequence":7,
+                                "challenge":"1".repeat(64), "periodId":"a".repeat(32)
+                            });
+                            return Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(challenge.to_string())))
+                                    .expect("challenge response"),
+                            );
+                        }
+                        let operation = if usage { "supportUsage:report" } else { "inventorySnapshots" };
+                        assert_eq!(path, format!("/agent/clusters/{CLUSTER_UID}/{operation}"));
                         seen.send_modify(|requests| requests.push(request));
                         let reply = replies
                             .lock()
@@ -498,6 +517,40 @@ async fn connect_inventory_rejects_deserialized_invalid_snapshots_before_state_o
         runtime.shutdown().await;
     }
     assert!(server.seen.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn connect_support_usage_reports_over_mtls_while_inventory_is_pending() {
+    let pki = TestPki::new();
+    let peer = test_server(&pki, vec![Reply::error(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE")], true).await;
+    let temp = safe_tempdir();
+    let shutdown = CancellationToken::new();
+    let settings = config(&temp, &pki, &peer);
+    let mut runtime = spawn_inventory_runtime(Some(settings.clone()), schedule(), &shutdown, std::future::pending)
+        .expect("inventory startup")
+        .expect("configured inventory");
+    let measured_at = std::time::SystemTime::now() - Duration::from_secs(10);
+    let deployment_id = uuid::Uuid::new_v4();
+    runtime.start_support_usage(settings, move || {
+        std::future::ready(Some(rustfs::connect::support_usage::UsageSnapshot {
+            deployment_id,
+            measured_at,
+            node_count: 2,
+            used_bytes: 25_000_000_000_001,
+        }))
+    });
+    let report = peer.first_request().await;
+    assert_eq!(report["deploymentId"], deployment_id.to_string());
+    assert_eq!(report["measuredAt"], measured_at.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
+    assert_eq!(report["usedBytes"], "25000000000001");
+    assert_eq!(report["nodeCount"], 2);
+    assert_eq!(report["sequence"], 7);
+    assert_eq!(report["challenge"], "1".repeat(64));
+    assert_eq!(report["periodId"], "a".repeat(32));
+    tokio::time::timeout(INVENTORY_STATUS_WAIT_TIMEOUT, runtime.shutdown())
+        .await
+        .expect("independent shutdown");
+    assert!(!shutdown.is_cancelled());
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 # Show purchased support in RustFS Console
 
-A support subscription covers one deployment, including all its nodes and pools. The signed file records the service plan and its paid period. Importing it, renewing it or letting it expire never changes S3 access, available features or storage capacity.
+Connect bills support once per organization. Each signed file records a deployment, service plan and paid period. Importing it, renewing it or letting it expire never changes S3 access, available features or storage capacity.
 
 Private editions can enforce their own feature and capacity limits through the existing license provider and Permitry. Keep that license and any legacy AppAuth settings in place. The support file is separate from those licenses and from a Connect agent's credentials.
 
@@ -24,6 +24,18 @@ Copy the **Deployment ID**. This is the cluster UUID. Do not use a node ID, an a
 2. Select the organization that will own the subscription. An owner or admin enters the deployment ID and continues to Stripe to review the price and renewal terms.
 3. Wait for payment confirmation. You can close the page and return via the email. An open checkout can be resumed. A pending payment can take longer than the return from Stripe.
 4. Under **My services**, choose **Download file** or **Copy signed link** for the target deployment. Treat both as private. The link lasts up to five minutes and never past the paid period.
+
+## Report used capacity
+
+The capacity plan costs USD 250 at the start of each monthly subscription period. It includes 25 TB across the organization. At period end Connect adds the most recent verified logical object byte counts across deployments, counts each cluster once, and rounds the sum up to decimal TB (1 TB = 1,000,000,000,000 bytes). Each additional TB costs USD 10. For example, two clusters with 12.3 TB and 17.7 TB together incur a USD 50 supplement.
+
+1. Enroll each node under its own device identity in the correct Connect cluster. Use a separate state directory and credential on each node. Never share a device key.
+2. With Connect configured, set `RUSTFS_CONNECT_CAPACITY_REPORTING=true` on each participating node at startup. The default is off. Installing a support credential does not turn reporting on.
+3. After a complete scanner cycle, open **My services** in Connect. Check the deployment IDs and node counts against your own inventory before approving the roster. Confirm changes before the next settlement.
+
+Every 15 minutes an opted-in node requests a short-lived challenge over the existing outbound mTLS connection. Only a paid period can receive a report. The response contains the deployment ID, active node count, cluster-wide logical bytes, original scan time and protocol identifiers. It contains no bucket, object, path, address or credential data. Each node reads the existing persisted snapshot. This task never initiates a scan.
+
+Missing reports, stale or incomplete scans, conflicting measurements and unapproved roster changes require manual review before a supplement can be billed. Disabling reports or losing connectivity leaves storage operations available. Device authentication proves who sent a report. A host administrator who modifies the collector can still misstate usage.
 
 ## Import the service period
 

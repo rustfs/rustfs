@@ -45,6 +45,7 @@ pub mod relay;
 mod report_bundle;
 pub mod report_upload;
 pub mod runtime;
+pub mod support_usage;
 mod telemetry;
 
 pub use client::{ClientError, ConnectClient, ConnectConfig};
