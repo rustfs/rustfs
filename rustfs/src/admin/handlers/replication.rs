@@ -23,6 +23,7 @@ pub(super) use reads_v5::{
 };
 
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_scope};
+use crate::admin::handlers::bucket_settings_v5::present_value;
 use crate::admin::handlers::site_replication::site_replication_peer_deployment_id_for_endpoint;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
@@ -434,7 +435,7 @@ impl From<RemoteTargetCredentialsRequest> for TargetCredentials {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 struct RemoteTargetRequest {
     #[serde(rename = "sourcebucket", default)]
     source_bucket: String,
@@ -466,9 +467,10 @@ struct RemoteTargetRequest {
     replication_sync: bool,
     #[serde(alias = "storageclass", default)]
     storage_class: String,
-    // Accept madmin-go v4's `insecureTLS` JSON tag alongside RustFS's `skipTlsVerify`.
-    #[serde(rename = "skipTlsVerify", alias = "insecureTLS", default)]
-    skip_tls_verify: bool,
+    #[serde(rename = "skipTlsVerify", default, deserialize_with = "present_value")]
+    skip_tls_verify: Option<bool>,
+    #[serde(rename = "insecureTLS", default, deserialize_with = "present_value")]
+    insecure_tls: Option<bool>,
     #[serde(rename = "caCertPem", default)]
     ca_cert_pem: String,
     #[serde(rename = "healthCheckDuration", default)]
@@ -497,6 +499,19 @@ struct RemoteTargetRequest {
     edge_sync_before_expiry: bool,
     #[serde(rename = "offlineCount", default)]
     offline_count: u64,
+}
+
+impl<'de> Deserialize<'de> for RemoteTargetRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        // A client can echo both fields from list-remote-targets. Never guess which value wins.
+        let request = Self::deserialize(decoder)?;
+        if let (Some(legacy), Some(v4)) = (request.skip_tls_verify, request.insecure_tls)
+            && legacy != v4
+        {
+            return Err(serde::de::Error::custom("conflicting skipTlsVerify and insecureTLS"));
+        }
+        Ok(request)
+    }
 }
 
 impl RemoteTargetRequest {
@@ -592,7 +607,7 @@ impl RemoteTargetRequest {
             bandwidth_limit: self.bandwidth_limit,
             replication_sync: self.replication_sync,
             storage_class: self.storage_class,
-            skip_tls_verify: self.skip_tls_verify,
+            skip_tls_verify: self.skip_tls_verify.or(self.insecure_tls).unwrap_or_default(),
             ca_cert_pem: self.ca_cert_pem,
             // madmin/mc encode these Go `time.Duration` fields as nanoseconds;
             // legacy RustFS clients sent seconds. Accepted for mc compatibility;
@@ -641,6 +656,8 @@ fn remote_target_admin_json(target: &BucketTarget) -> Result<serde_json::Value, 
     }
 
     let mut value = serde_json::to_value(target)?;
+    // Console reads skipTlsVerify, while madmin-go v4 only reads insecureTLS.
+    value["insecureTLS"] = target.skip_tls_verify.into();
     value["healthCheckDuration"] = go_duration_nanos(target.health_check_duration);
     value["totalDowntime"] = go_duration_nanos(target.total_downtime);
     value["latency"] = serde_json::json!({
@@ -658,12 +675,22 @@ fn remote_target_admin_json(target: &BucketTarget) -> Result<serde_json::Value, 
 
 pub(super) fn validate_remote_target_tls_settings(remote_target: &BucketTarget) -> S3Result<()> {
     let has_custom_ca = !remote_target.ca_cert_pem.trim().is_empty();
+    // TLS-only updates can see legacy endpoints whose explicit scheme overrides `secure`.
+    let secure = if remote_target.endpoint.contains("://") {
+        remote_target
+            .url()
+            .map_err(|err| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("invalid target url: {err}")))?
+            .scheme()
+            == "https"
+    } else {
+        remote_target.secure
+    };
 
-    if !remote_target.secure && remote_target.skip_tls_verify {
+    if !secure && remote_target.skip_tls_verify {
         return Err(s3_error!(InvalidRequest, "skipTlsVerify requires an HTTPS remote target"));
     }
 
-    if !remote_target.secure && has_custom_ca {
+    if !secure && has_custom_ca {
         return Err(s3_error!(InvalidRequest, "caCertPem requires an HTTPS remote target"));
     }
 
@@ -2449,6 +2476,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tls_only_update_uses_legacy_endpoint_scheme_without_rewriting_connection() {
+        let update = BucketTarget {
+            skip_tls_verify: true,
+            ..Default::default()
+        };
+        for (endpoint, secure) in [("https://remote.example:9000", false), ("http://remote.example:9000", true)] {
+            let mut stored = BucketTarget {
+                endpoint: endpoint.into(),
+                secure,
+                ..Default::default()
+            };
+            let result = super::apply_remote_target_update(&mut stored, &update, &[TargetUpdateOp::Tls]).await;
+            if endpoint.starts_with("https://") {
+                result.expect("the stored HTTPS origin permits a TLS update");
+                assert!(stored.skip_tls_verify);
+            } else {
+                let err = result.expect_err("the stored HTTP origin forbids insecure TLS");
+                assert!(err.to_string().contains("skipTlsVerify requires an HTTPS remote target"));
+            }
+            assert_eq!(stored.endpoint, endpoint);
+            assert_eq!(stored.secure, secure);
+        }
+    }
+
+    #[tokio::test]
     async fn combined_credentials_and_tls_check_only_the_stored_peer_identity() {
         let mut stored = BucketTarget {
             endpoint: "ordinary.example:9000".into(),
@@ -2840,6 +2892,73 @@ mod tests {
             std::time::Duration::ZERO,
             "nanosecond latency echoed back by mc must not be persisted as milliseconds"
         );
+    }
+
+    #[tokio::test]
+    async fn madmin_v4_credential_rotation_preserves_listed_tls_setting() {
+        #[derive(serde::Deserialize)]
+        struct V4Target {
+            #[serde(rename = "insecureTLS", default)]
+            insecure_tls: bool,
+        }
+
+        for insecure in [true, false] {
+            let mut create = valid_remote_target_request();
+            create["insecureTLS"] = insecure.into();
+            let mut stored = serde_json::from_value::<RemoteTargetRequest>(create)
+                .expect("decode v4 create")
+                .into_bucket_target()
+                .expect("create HTTPS target");
+            stored.arn = "arn:rustfs:replication:us-east-1:dep:target".into();
+            validate_remote_target_tls_settings(&stored).expect("valid initial TLS settings");
+            let listed = super::remote_target_admin_json(&stored.redacted_credentials()).expect("list target");
+            assert_eq!(listed["skipTlsVerify"], insecure);
+            let v4: V4Target = serde_json::from_value(listed.clone()).expect("read v4 list response");
+            let mut rotation = valid_remote_target_request();
+            rotation["arn"] = listed["arn"].clone();
+            rotation["credentials"]["secretKey"] = "rotated".into();
+            rotation["insecureTLS"] = v4.insecure_tls.into();
+            let ops = [TargetUpdateOp::Credentials];
+            let update = serde_json::from_value::<RemoteTargetRequest>(rotation)
+                .expect("decode v4 credentials update")
+                .into_update_bucket_target(&ops)
+                .expect("validate replacement credentials");
+            super::apply_remote_target_update(&mut stored, &update, &ops)
+                .await
+                .expect("rotate credentials");
+            assert_eq!(stored.skip_tls_verify, insecure);
+            assert_eq!(stored.credentials.as_ref().expect("rotated credentials").secret_key, "rotated");
+            assert_eq!(listed["insecureTLS"], insecure);
+            assert!(
+                serde_json::to_value(&stored)
+                    .expect("persist target")
+                    .get("insecureTLS")
+                    .is_none()
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn remote_target_tls_flags_must_be_unambiguous(
+            legacy: bool,
+            v4: bool,
+            invalid in proptest::sample::select(vec![serde_json::Value::Null, 1.into(), "true".into(), serde_json::json!([])]),
+        ) {
+            let mut body = valid_remote_target_request();
+            body["skipTlsVerify"] = legacy.into();
+            body["insecureTLS"] = v4.into();
+            let decoded = serde_json::from_value::<RemoteTargetRequest>(body);
+            proptest::prop_assert_eq!(decoded.is_ok(), legacy == v4);
+            if let Ok(request) = decoded {
+                proptest::prop_assert_eq!(request.into_bucket_target().expect("matching TLS fields").skip_tls_verify, legacy);
+            }
+            for key in ["skipTlsVerify", "insecureTLS"] {
+                let mut malformed = valid_remote_target_request();
+                malformed[key] = invalid.clone();
+                proptest::prop_assert!(serde_json::from_value::<RemoteTargetRequest>(malformed).is_err());
+            }
+        }
     }
 
     #[test]
