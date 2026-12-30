@@ -2802,6 +2802,68 @@ async fn data_movement_multipart_from_real_inline_object_normalizes_new_and_lega
 
 #[tokio::test]
 #[serial]
+async fn data_movement_multipart_preserves_source_part_content_digest_descriptor() {
+    let (_dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "data-movement-content-digest";
+    make_bucket_on_all(&disks, bucket).await;
+    let body = b"data movement must not rewrite the source digest descriptor";
+    let preserve_etag = "0123456789abcdef0123456789abcdef".to_owned();
+    let computed_digest = rustfs_utils::crypto::hex(rustfs_utils::hash::FastMd5::digest(body));
+
+    for (object, source_descriptor, expected_descriptor) in [("absent", None, None), ("opaque-marker", Some("1="), Some("1="))] {
+        let mut user_defined = HashMap::new();
+        if let Some(descriptor) = source_descriptor {
+            insert_str(&mut user_defined, rustfs_filemeta::SUFFIX_PART_CONTENT_DIGEST, descriptor.to_owned());
+        }
+        let opts = ObjectOptions {
+            data_movement: true,
+            preserve_etag: Some(preserve_etag.clone()),
+            user_defined,
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        let (upload_id, parts) = stage_upload_with_create_opts(&set, bucket, object, body, &opts).await;
+        let completed = set
+            .clone()
+            .complete_multipart_upload(bucket, object, &upload_id, parts, &opts)
+            .await
+            .expect("data movement multipart completion");
+        assert_eq!(completed.etag.as_deref(), Some(preserve_etag.as_str()), "{object}");
+        assert_eq!(
+            get_consistent_str(completed.user_defined.as_ref(), rustfs_filemeta::SUFFIX_PART_CONTENT_DIGEST),
+            expected_descriptor,
+            "{object}: completion metadata must preserve the source descriptor"
+        );
+        for disk in &disks {
+            let fi = disk
+                .read_version("", bucket, object, "", &ReadOptions::default())
+                .await
+                .expect("committed data movement metadata");
+            assert_eq!(
+                get_consistent_str(&fi.metadata, rustfs_filemeta::SUFFIX_PART_CONTENT_DIGEST),
+                expected_descriptor,
+                "{object}: persisted metadata must preserve the source descriptor"
+            );
+            assert_eq!(
+                fi.parts[0].content_digest.as_deref(),
+                match expected_descriptor {
+                    Some("1=") => Some(""),
+                    None => None,
+                    Some(_) => unreachable!(),
+                },
+                "{object}: the source descriptor must hydrate onto the restored part record"
+            );
+            assert_ne!(
+                fi.parts[0].content_digest.as_deref(),
+                Some(computed_digest.as_str()),
+                "{object}: data movement must not inject a locally computed digest"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[serial]
 async fn data_movement_complete_accepts_unknown_compressed_part_actual_size() {
     let (_temp_dirs, disk_stores, set_disks) = hermetic_set_disks(4).await;
     let bucket = "data-movement-unknown-actual-size-bucket";

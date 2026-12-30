@@ -1445,7 +1445,10 @@ impl FileInfo {
         for entry in raw.split(';').filter(|entry| !entry.is_empty()) {
             let (number, digest) = entry.split_once('=').ok_or(Error::FileCorrupt)?;
             let number: usize = number.parse().map_err(|_| Error::FileCorrupt)?;
-            if digest.len() > 32 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            // Only an empty marker (preserved ETag without a resolvable local
+            // digest) or a full 128-bit hex digest is valid; short hex strings
+            // would silently disable verification later.
+            if !(digest.is_empty() || (digest.len() == 32 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))) {
                 return Err(Error::FileCorrupt);
             }
             if pending.insert(number, digest.to_ascii_lowercase()).is_some() {
@@ -1469,7 +1472,7 @@ impl FileInfo {
         let mut entries = Vec::new();
         for part in &self.parts {
             if let Some(digest) = &part.content_digest {
-                if digest.len() > 32 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                if !(digest.is_empty() || (digest.len() == 32 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))) {
                     return Err(Error::FileCorrupt);
                 }
                 entries.push(format!("{}={}", part.number, digest.to_ascii_lowercase()));
@@ -1480,6 +1483,9 @@ impl FileInfo {
             return Ok(());
         }
         entries.sort();
+        // Clear any stale alias (for example a MinIO-prefixed twin) before
+        // writing the canonical pair so both internal prefixes always agree.
+        rustfs_utils::http::remove_str(&mut self.metadata, SUFFIX_PART_CONTENT_DIGEST);
         insert_str(&mut self.metadata, SUFFIX_PART_CONTENT_DIGEST, entries.join(";"));
         self.hydrate_part_content_digest()
     }
@@ -3465,6 +3471,56 @@ mod tests {
             let actual = fi.to_json_string_fast().expect("fast json");
             assert_eq!(actual, expected, "fast FileInfo JSON must match serde_json byte-for-byte");
         }
+    }
+
+    #[test]
+    fn part_content_digest_sidecar_rejects_partial_hex_and_clears_stale_aliases() {
+        let full_digest = "0123456789abcdef0123456789abcdef";
+        let mut fi = FileInfo {
+            parts: vec![ObjectPartInfo {
+                number: 1,
+                content_digest: Some("abc".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(
+            fi.persist_part_content_digest().is_err(),
+            "a partial hex sidecar must fail instead of silently disabling verification"
+        );
+
+        for invalid in ["abc", "0123456789abcdef0123456789abcdeg"] {
+            let mut invalid_fi = FileInfo {
+                parts: vec![ObjectPartInfo {
+                    number: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            rustfs_utils::http::insert_str(&mut invalid_fi.metadata, SUFFIX_PART_CONTENT_DIGEST, format!("1={invalid}"));
+            assert!(
+                invalid_fi.hydrate_part_content_digest().is_err(),
+                "hydrate must reject invalid sidecar {invalid:?}"
+            );
+        }
+
+        fi.parts[0].content_digest = Some(full_digest.to_ascii_uppercase());
+        rustfs_utils::http::insert_str(&mut fi.metadata, SUFFIX_PART_CONTENT_DIGEST, "stale".to_owned());
+        fi.persist_part_content_digest().expect("full hex digest persists");
+        let expected_descriptor = format!("1={full_digest}");
+        assert_eq!(
+            rustfs_utils::http::get_consistent_str(&fi.metadata, SUFFIX_PART_CONTENT_DIGEST),
+            Some(expected_descriptor.as_str())
+        );
+        assert_eq!(fi.parts[0].content_digest.as_deref(), Some(full_digest));
+
+        fi.parts[0].content_digest = Some(String::new());
+        fi.persist_part_content_digest()
+            .expect("empty preserved-ETag marker persists");
+        assert_eq!(
+            rustfs_utils::http::get_consistent_str(&fi.metadata, SUFFIX_PART_CONTENT_DIGEST),
+            Some("1=")
+        );
     }
 
     #[test]

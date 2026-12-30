@@ -23,13 +23,15 @@ use crate::disk::error::Error as DiskError;
 use crate::erasure::codec::bridge::{ErasureDecodeEngine, GET_RECONSTRUCT_OUTCOME_SKIP_DATA_COMPLETE};
 use crate::erasure::codec::buffer_pool::{checkout_ec_vec, return_ec_vec};
 use crate::set_disk::shard_source::{ShardStripeSource, StripeReadState};
+use bytes::Bytes;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io;
 use std::io::ErrorKind;
 use std::pin::Pin;
-use std::sync::Mutex;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Instant;
 use tokio::io::{AsyncRead, ReadBuf};
@@ -70,12 +72,52 @@ struct FillResult {
     deferred_error: Option<io::Error>,
 }
 
-/// Bytes of already-emitted healthy stripes kept for deferred whole-part
-/// verification. Large enough to cover the 64-256 MiB parts targeted by the
-/// auto rollout without hashing on the healthy surplus path; larger objects
-/// hash only the prefix that falls out of the window, so the replay stays
-/// bounded (256 MiB per in-flight digest-verified part).
-const MAX_PART_VERIFICATION_REPLAY_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum bytes of **owned copies** one in-flight part may retain for
+/// deferred whole-part verification when its shard readers cannot share their
+/// backing buffers. This matches the legacy shared replay cap
+/// (`MAX_SHARED_MD5_BYTES` in `set_disk/read.rs`) and is further capped to a
+/// small share of the process-wide read budget below, so one GET cannot pin
+/// the budget that batch shard reads rely on.
+const MAX_PART_VERIFICATION_REPLAY_BYTES: usize = 16 * 1024 * 1024;
+/// A single part may own at most 1/16 of the configured read budget in replay
+/// copies. With the default 256 MiB budget this is 16 MiB; a smaller
+/// configured budget scales the owned replay window down with it.
+const PART_VERIFICATION_REPLAY_BUDGET_DIVISOR: usize = 16;
+/// Zero-copy replay stores only `Bytes` handles pointing at the part's shard
+/// readers. Those readers already own (and budget) the batch-pread backing
+/// allocations for the lifetime of the part. Bound the handle count so tiny
+/// blocks or very large objects cannot grow metadata without limit.
+const MAX_PART_VERIFICATION_SHARED_VIEWS: usize = 4096;
+
+fn replay_limit_for_read_budget(budget_bytes: usize) -> usize {
+    MAX_PART_VERIFICATION_REPLAY_BYTES.min(budget_bytes / PART_VERIFICATION_REPLAY_BUDGET_DIVISOR)
+}
+
+enum PartReplayChunk {
+    /// A zero-copy slice into a shard reader's already-owned `Bytes` frame.
+    Shared(Bytes),
+    /// An owned copy for streaming/arena sources, with its budgeted permit.
+    Owned {
+        bytes: Vec<u8>,
+        _permit: crate::set_disk::read_budget::ReadMemoryPermit,
+    },
+}
+
+impl PartReplayChunk {
+    fn len(&self) -> usize {
+        match self {
+            Self::Shared(bytes) => bytes.len(),
+            Self::Owned { bytes, .. } => bytes.len(),
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Shared(bytes) => bytes,
+            Self::Owned { bytes, .. } => bytes,
+        }
+    }
+}
 
 struct PartVerification {
     expected: [u8; 16],
@@ -83,12 +125,26 @@ struct PartVerification {
     exact_quorum: bool,
     /// Emitted stripes not yet hashed while every stripe so far had a
     /// surplus source. Drained in order into the hasher as soon as a stripe
-    /// is decoded from exactly data_shards sources. Each entry holds a
-    /// process-wide read-memory permit so deferred replay is bounded by the
-    /// shared in-flight read budget, not only by replay_limit.
-    replay: VecDeque<(Vec<u8>, crate::set_disk::read_budget::ReadMemoryPermit)>,
+    /// is decoded from exactly data_shards sources. Shared chunks are cheap
+    /// `Bytes` views; owned fallback chunks hold a read-memory permit so they
+    /// remain bounded by replay_limit and the shared budget.
+    replay: VecDeque<PartReplayChunk>,
+    budget: Arc<crate::set_disk::read_budget::InFlightReadBudget>,
     replay_bytes: usize,
+    owned_replay_bytes: usize,
+    shared_views: usize,
     replay_limit: usize,
+    /// Logical bytes emitted before the current stripe. Used to replay the
+    /// already-delivered prefix from the immutable shard snapshot if a late
+    /// exact-quorum stripe forces full-part verification.
+    emitted_bytes: usize,
+    /// Whether the emitted prefix has already been supplied by a replay
+    /// verifier instead of the retained window.
+    prefix_replayed: bool,
+    /// A replay verifier can recompute the whole delivered prefix from the
+    /// immutable shard snapshot on a late exact-quorum stripe. Healthy stripes
+    /// then need neither retained copies nor speculative hashing.
+    replay_verifier_available: bool,
     /// Set when a replay reserve failed or an oversized stripe forced eager
     /// hashing; every later stripe must be hashed in order as well.
     eager_hash: bool,
@@ -98,17 +154,38 @@ struct PartVerification {
 
 impl PartVerification {
     fn new(expected: [u8; 16]) -> Self {
-        Self::with_replay_limit(expected, MAX_PART_VERIFICATION_REPLAY_BYTES)
+        let budget = Arc::clone(crate::set_disk::read_budget::global_in_flight_read_budget());
+        let replay_limit = replay_limit_for_read_budget(budget.limit());
+        Self::with_replay_limit_and_budget(expected, replay_limit, budget)
     }
 
+    #[cfg(test)]
     fn with_replay_limit(expected: [u8; 16], replay_limit: usize) -> Self {
+        Self::with_replay_limit_and_budget(
+            expected,
+            replay_limit,
+            Arc::clone(crate::set_disk::read_budget::global_in_flight_read_budget()),
+        )
+    }
+
+    fn with_replay_limit_and_budget(
+        expected: [u8; 16],
+        replay_limit: usize,
+        budget: Arc<crate::set_disk::read_budget::InFlightReadBudget>,
+    ) -> Self {
         Self {
             expected,
             hasher: super::erasure::LegacyPartDigest::default(),
             exact_quorum: false,
             replay: VecDeque::new(),
+            budget,
             replay_bytes: 0,
+            owned_replay_bytes: 0,
+            shared_views: 0,
             replay_limit,
+            emitted_bytes: 0,
+            prefix_replayed: false,
+            replay_verifier_available: false,
             eager_hash: false,
             #[cfg(test)]
             hashed_bytes: 0,
@@ -123,12 +200,34 @@ impl PartVerification {
         }
     }
 
-    fn flush_replay(&mut self) {
-        while let Some((chunk, _permit)) = self.replay.pop_front() {
-            self.replay_bytes -= chunk.len();
-            self.hash(&chunk);
+    fn evict_oldest(&mut self) -> bool {
+        let Some(chunk) = self.replay.pop_front() else {
+            return false;
+        };
+        let len = chunk.len();
+        self.replay_bytes = self.replay_bytes.saturating_sub(len);
+        match &chunk {
+            PartReplayChunk::Shared(_) => self.shared_views = self.shared_views.saturating_sub(1),
+            PartReplayChunk::Owned { .. } => {
+                self.owned_replay_bytes = self.owned_replay_bytes.saturating_sub(len);
+            }
         }
+        self.hash(chunk.as_slice());
+        true
+    }
+
+    fn flush_replay(&mut self) {
+        while self.evict_oldest() {}
+        debug_assert_eq!(self.replay_bytes, 0);
+        debug_assert_eq!(self.owned_replay_bytes, 0);
+        debug_assert_eq!(self.shared_views, 0);
+    }
+
+    fn clear_replay(&mut self) {
+        self.replay.clear();
         self.replay_bytes = 0;
+        self.owned_replay_bytes = 0;
+        self.shared_views = 0;
     }
 
     fn hash_eager_from_now_on(&mut self, output: &[u8]) {
@@ -138,46 +237,119 @@ impl PartVerification {
     }
 
     /// Record one decoded stripe. While every stripe is backed by surplus
-    /// sources the bytes are only retained (up to replay_limit, hashing the
-    /// part that falls out of the window). The first exact-quorum stripe
-    /// drains the retained prefix in order and hashes from then on, so the
-    /// final comparison still covers every logical byte of the part.
+    /// sources the bytes are retained for deferred verification. When the
+    /// shard readers expose shared `Bytes` frames, only zero-copy views are
+    /// retained and no additional read budget is charged. Otherwise owned
+    /// copies are bounded by replay_limit and evicted before reserving budget.
+    /// The first exact-quorum stripe drains the retained prefix in order and
+    /// hashes from then on, so the final comparison covers every logical byte.
+    #[cfg(test)]
     fn observe(&mut self, output: &[u8], last: bool) {
-        if self.exact_quorum || self.eager_hash {
+        self.observe_with_views(output, None, last);
+    }
+
+    fn observe_with_views(&mut self, output: &[u8], shared_views: Option<&[Bytes]>, last: bool) {
+        self.emitted_bytes = self.emitted_bytes.saturating_add(output.len());
+        if self.eager_hash {
+            self.hash(output);
+            return;
+        }
+        if self.exact_quorum {
             self.hash_eager_from_now_on(output);
+            return;
+        }
+        if self.replay_verifier_available {
+            // The verifier recomputes the delivered prefix from the immutable
+            // shard snapshot only if a later stripe reaches exact quorum.
+            // Healthy surplus stripes therefore retain no replay copy/handles
+            // and hash nothing.
             return;
         }
         if last {
             // Surplus sources verified every stripe; no whole-part digest is
             // needed, so drop the deferred bytes without hashing them.
-            self.replay.clear();
-            self.replay_bytes = 0;
+            self.clear_replay();
+            return;
+        }
+        if let Some(shared_views) = shared_views {
+            // The backing allocations already belong to the part's shard
+            // readers for the rest of this read; cloning Bytes only retains a
+            // cheap handle and must not charge the read budget a second time.
+            for view in shared_views {
+                if view.is_empty() {
+                    continue;
+                }
+                self.replay.push_back(PartReplayChunk::Shared(view.clone()));
+                self.replay_bytes += view.len();
+                self.shared_views += 1;
+            }
+            while self.shared_views > MAX_PART_VERIFICATION_SHARED_VIEWS && self.evict_oldest() {}
             return;
         }
         if self.replay_limit == 0 || output.len() > self.replay_limit {
             self.hash_eager_from_now_on(output);
             return;
         }
+        // Evict and hash the oldest prefix before asking the shared budget for
+        // the new stripe. Checking the reserve first would temporarily require
+        // replay_limit + output.len() bytes and make a full window self-fail.
+        while self.owned_replay_bytes > self.replay_limit - output.len() {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
         // Deferred copies are charged to the shared in-flight read budget.
         // When the budget is exhausted, verify eagerly instead of growing heap.
-        let Some(permit) = crate::set_disk::read_budget::global_in_flight_read_budget().try_reserve(output.len()) else {
+        let Some(permit) = self.budget.try_reserve(output.len()) else {
             self.hash_eager_from_now_on(output);
             return;
         };
-        self.replay.push_back((output.to_vec(), permit));
+        self.replay.push_back(PartReplayChunk::Owned {
+            bytes: output.to_vec(),
+            _permit: permit,
+        });
         self.replay_bytes += output.len();
-        while self.replay_bytes > self.replay_limit {
-            let Some((oldest, _permit)) = self.replay.pop_front() else {
-                break;
-            };
-            self.replay_bytes -= oldest.len();
-            self.hash(&oldest);
-        }
+        self.owned_replay_bytes += output.len();
+    }
+
+    #[cfg(test)]
+    fn with_replay_verifier(mut self, available: bool) -> Self {
+        self.replay_verifier_available = available;
+        self
+    }
+
+    fn set_replay_verifier_available(&mut self, available: bool) {
+        self.replay_verifier_available = available;
+    }
+
+    /// Prefix length that must be recomputed when a replay verifier is
+    /// available and the first exact-quorum stripe has been reached.
+    fn prefix_replay_len(&self) -> Option<usize> {
+        (self.exact_quorum && !self.prefix_replayed && self.replay_verifier_available).then_some(self.emitted_bytes)
+    }
+
+    fn apply_prefix_replay(&mut self, hasher: super::erasure::LegacyPartDigest, output: &[u8]) {
+        self.hasher = hasher;
+        self.clear_replay();
+        self.prefix_replayed = true;
+        self.hash(output);
+        self.emitted_bytes = self.emitted_bytes.saturating_add(output.len());
+        self.eager_hash = true;
     }
 
     fn verified(&self) -> bool {
         self.hasher.matches(self.expected)
     }
+}
+
+pub(crate) type PartReplayDigestFuture = Pin<Box<dyn Future<Output = io::Result<super::erasure::LegacyPartDigest>> + Send>>;
+
+/// Recomputes the whole-part digest of an already-delivered prefix when a
+/// later stripe loses parity reserve. Production implementations re-read the
+/// immutable shard snapshot, keeping the healthy path free of both owned
+/// replay memory beyond the bounded window and speculative prefix hashing.
+pub(crate) trait PartReplayVerifier: Send + Sync {
+    fn verify_prefix(&self, prefix_len: usize) -> PartReplayDigestFuture;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -243,6 +415,7 @@ where
     engine: Option<E>,
     workspace: Option<E::Workspace>,
     expected_part_digest: Option<[u8; 16]>,
+    part_replay_verifier: Option<Arc<dyn PartReplayVerifier>>,
     worker: Option<FillWorker>,
     output_buf: Vec<u8>,
     output_pos: usize,
@@ -320,6 +493,7 @@ where
             engine: Some(engine),
             workspace: Some(workspace),
             expected_part_digest: None,
+            part_replay_verifier: None,
             worker: None,
             output_buf: Vec::new(),
             output_pos: 0,
@@ -370,6 +544,11 @@ where
         self
     }
 
+    pub(crate) fn with_part_replay_verifier(mut self, verifier: Option<Arc<dyn PartReplayVerifier>>) -> Self {
+        self.part_replay_verifier = verifier;
+        self
+    }
+
     fn fill_worker_tx(&mut self) -> io::Result<mpsc::Sender<FillRequest>> {
         if self.worker.is_none() {
             let Some(source) = self.source.take() else {
@@ -394,6 +573,7 @@ where
                 self.fill_policy,
                 (self.metrics_path, self.stage_metrics_enabled),
                 self.expected_part_digest,
+                self.part_replay_verifier.take(),
                 rx,
             ));
             self.worker = Some(FillWorker { tx, task });
@@ -585,6 +765,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_fill_worker<S, E>(
     mut source: S,
     engine: E,
@@ -592,12 +773,18 @@ async fn run_fill_worker<S, E>(
     fill_policy: FillPolicy,
     (metrics_path, stage_metrics_enabled): (&'static str, bool),
     expected_part_digest: Option<[u8; 16]>,
+    part_replay_verifier: Option<Arc<dyn PartReplayVerifier>>,
     mut rx: mpsc::Receiver<FillRequest>,
 ) where
     S: ShardStripeSource + Send + 'static,
     E: ErasureDecodeEngine + Send + Sync + 'static,
 {
-    let mut part_digest = expected_part_digest.map(PartVerification::new);
+    let replay_verifier_available = part_replay_verifier.is_some();
+    let mut part_digest = expected_part_digest.map(|expected| {
+        let mut verification = PartVerification::new(expected);
+        verification.set_replay_verifier_available(replay_verifier_available);
+        verification
+    });
     while let Some(request) = rx.recv().await {
         let response = request.response;
         let result = run_fill_request(FillRequestWork {
@@ -605,6 +792,7 @@ async fn run_fill_worker<S, E>(
             engine: &engine,
             workspace: &mut workspace,
             part_digest: part_digest.as_mut(),
+            part_replay_verifier: part_replay_verifier.as_ref(),
             fill_policy,
             metrics_path,
             stage_metrics_enabled,
@@ -634,6 +822,7 @@ where
     engine: &'a E,
     workspace: &'a mut E::Workspace,
     part_digest: Option<&'a mut PartVerification>,
+    part_replay_verifier: Option<&'a Arc<dyn PartReplayVerifier>>,
     fill_policy: FillPolicy,
     metrics_path: &'static str,
     stage_metrics_enabled: bool,
@@ -651,6 +840,7 @@ where
         engine,
         workspace,
         mut part_digest,
+        part_replay_verifier,
         fill_policy,
         metrics_path,
         stage_metrics_enabled,
@@ -661,20 +851,48 @@ where
     let mut deferred_error = None;
     // Count sources before reconstruction fills missing slots. A later stripe
     // can lose parity, so the digest must include all preceding logical bytes.
-    let mut decode = |state: &mut StripeReadState, remaining, output: &mut Vec<u8>| {
-        if let Some(check) = &mut part_digest {
+    #[allow(clippy::too_many_arguments)]
+    async fn decode_and_observe<E>(
+        metrics_path: &'static str,
+        stage_metrics_enabled: bool,
+        engine: &E,
+        workspace: &mut E::Workspace,
+        state: &mut StripeReadState,
+        remaining: usize,
+        output: &mut Vec<u8>,
+        part_digest: &mut Option<&mut PartVerification>,
+        part_replay_verifier: Option<&Arc<dyn PartReplayVerifier>>,
+    ) -> io::Result<bool>
+    where
+        E: ErasureDecodeEngine,
+    {
+        if let Some(check) = part_digest.as_deref_mut() {
             check.exact_quorum |= state.available_shards() == engine.data_shards();
         }
         let decoded = decode_stripe_into(metrics_path, stage_metrics_enabled, engine, workspace, state, remaining, output)?;
-        if decoded && let Some(check) = &mut part_digest {
+        if decoded && let Some(check) = part_digest.as_deref_mut() {
             let last = output.len() == remaining;
-            check.observe(output, last);
+            if let Some(prefix_len) = check.prefix_replay_len()
+                && let Some(verifier) = part_replay_verifier
+            {
+                let hasher = if prefix_len == 0 {
+                    super::erasure::LegacyPartDigest::default()
+                } else {
+                    verifier.verify_prefix(prefix_len).await?
+                };
+                check.apply_prefix_replay(hasher, output);
+            } else {
+                let shared_views = (!last && !check.exact_quorum && !check.eager_hash)
+                    .then(|| state.data_shard_views(engine.data_shards(), output.len()))
+                    .flatten();
+                check.observe_with_views(output, shared_views.as_deref(), last);
+            }
             if last && check.exact_quorum && !check.verified() {
                 return Err(io::Error::new(ErrorKind::InvalidData, "inconsistent read source shards"));
             }
         }
         Ok(decoded)
-    };
+    }
     let fill_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
     let stripe_read_stage_start = get_stage_timer_if_enabled(stage_metrics_enabled);
     let mut state = source.read_next_stripe().await;
@@ -683,7 +901,19 @@ where
     let mut output_buf = reusable_buffers
         .pop()
         .unwrap_or_else(|| checkout_ec_vec(engine.block_size().min(remaining)));
-    let result = match decode(&mut state, remaining, &mut output_buf) {
+    let result = match decode_and_observe(
+        metrics_path,
+        stage_metrics_enabled,
+        engine,
+        workspace,
+        &mut state,
+        remaining,
+        &mut output_buf,
+        &mut part_digest,
+        part_replay_verifier,
+    )
+    .await
+    {
         Ok(true) => Ok(Some(output_buf)),
         Ok(false) => {
             reusable_buffers.push(output_buf);
@@ -709,7 +939,18 @@ where
             let mut queued_buf = reusable_buffers
                 .pop()
                 .unwrap_or_else(|| checkout_ec_vec(engine.block_size().min(remaining_after_first)));
-            let queued_result = decode(&mut state, remaining_after_first, &mut queued_buf);
+            let queued_result = decode_and_observe(
+                metrics_path,
+                stage_metrics_enabled,
+                engine,
+                workspace,
+                &mut state,
+                remaining_after_first,
+                &mut queued_buf,
+                &mut part_digest,
+                part_replay_verifier,
+            )
+            .await;
             source.recycle_stripe(state);
             record_get_stage_duration_if_enabled(metrics_path, GET_STAGE_DECODE, decode_stage_start);
             match queued_result {
@@ -923,7 +1164,7 @@ where
     }
 }
 
-fn decode_stripe_into<E>(
+pub(crate) fn decode_stripe_into<E>(
     metrics_path: &'static str,
     stage_metrics_enabled: bool,
     engine: &E,
@@ -1065,7 +1306,6 @@ mod tests {
     use std::collections::VecDeque;
     use std::future::{pending, poll_fn};
     use std::io::Cursor;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use temp_env::with_var;
     use tokio::io::AsyncReadExt;
@@ -2480,6 +2720,93 @@ mod tests {
     }
 
     #[test]
+    fn part_verification_replay_limit_is_bounded_share_of_read_budget() {
+        assert_eq!(replay_limit_for_read_budget(256 * 1024 * 1024), MAX_PART_VERIFICATION_REPLAY_BYTES);
+        assert_eq!(replay_limit_for_read_budget(64 * 1024 * 1024), 4 * 1024 * 1024);
+        assert_eq!(replay_limit_for_read_budget(1024), 64);
+        assert_eq!(replay_limit_for_read_budget(0), 0);
+    }
+
+    #[test]
+    fn part_verification_evicts_before_reserving_the_new_stripe() {
+        let data: Vec<u8> = (0..1200u32).map(|index| (index % 251) as u8).collect();
+        let chunks = data.chunks(300).collect::<Vec<_>>();
+        let expected = rustfs_utils::hash::FastMd5::digest(&data);
+        let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(1024);
+        let mut verification = PartVerification::with_replay_limit_and_budget(expected, 1024, Arc::clone(&budget));
+        for chunk in &chunks[..3] {
+            verification.observe(chunk, false);
+        }
+        assert_eq!(verification.replay_bytes, 900);
+        assert_eq!(budget.in_flight_bytes(), 900);
+
+        // A 300-byte stripe does not fit alongside the 900-byte replay window.
+        // The oldest stripe must be evicted and released before try_reserve(300),
+        // otherwise a window equal to the budget self-fails and switches eager.
+        verification.observe(chunks[3], false);
+        assert!(!verification.eager_hash);
+        assert_eq!(verification.hashed_bytes, 300);
+        assert_eq!(verification.replay_bytes, 900);
+        assert_eq!(budget.in_flight_bytes(), 900);
+    }
+
+    #[test]
+    fn part_verification_with_replay_verifier_skips_healthy_copies_and_hashing() {
+        let data: Vec<u8> = (0..1200u32).map(|index| (index % 251) as u8).collect();
+        let chunks = data.chunks(300).collect::<Vec<_>>();
+        let expected = rustfs_utils::hash::FastMd5::digest(&data);
+        let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(1024);
+        let mut verification =
+            PartVerification::with_replay_limit_and_budget(expected, 1024, Arc::clone(&budget)).with_replay_verifier(true);
+        for chunk in &chunks[..3] {
+            verification.observe(chunk, false);
+        }
+        assert_eq!(verification.hashed_bytes, 0);
+        assert_eq!(verification.replay_bytes, 0);
+        assert_eq!(verification.owned_replay_bytes, 0);
+        assert_eq!(budget.in_flight_bytes(), 0);
+        assert_eq!(verification.emitted_bytes, 900);
+        verification.exact_quorum = true;
+        assert_eq!(verification.prefix_replay_len(), Some(900));
+
+        let mut replayed = crate::erasure::coding::erasure::LegacyPartDigest::default();
+        replayed.update(&data[..900]);
+        verification.apply_prefix_replay(replayed, chunks[3]);
+        assert!(verification.verified());
+        assert_eq!(verification.hashed_bytes, 300, "only the exact-quorum tail is hashed after replay");
+    }
+
+    #[test]
+    fn part_verification_retains_zero_copy_views_without_extra_read_budget() {
+        let data: Vec<u8> = (0..1200u32).map(|index| (index % 251) as u8).collect();
+        let chunks = data.chunks(300).collect::<Vec<_>>();
+        let expected = rustfs_utils::hash::FastMd5::digest(&data);
+        let budget = crate::set_disk::read_budget::InFlightReadBudget::with_limit(1024);
+        let mut verification = PartVerification::with_replay_limit_and_budget(expected, 600, Arc::clone(&budget));
+        let views = chunks.iter().map(|chunk| Bytes::copy_from_slice(chunk)).collect::<Vec<_>>();
+        for (index, chunk) in chunks[..3].iter().enumerate() {
+            let shared = std::slice::from_ref(&views[index]);
+            verification.observe_with_views(chunk, Some(shared), false);
+        }
+        assert_eq!(verification.hashed_bytes, 0, "zero-copy shared stripes must not be hashed while healthy");
+        assert_eq!(verification.replay_bytes, 900);
+        assert_eq!(verification.owned_replay_bytes, 0);
+        assert_eq!(verification.shared_views, 3);
+        assert_eq!(budget.in_flight_bytes(), 0, "shared views must not charge the read budget");
+
+        verification.exact_quorum = true;
+        verification.observe(chunks[3], true);
+        assert_eq!(
+            verification.hashed_bytes,
+            data.len(),
+            "late exact-quorum degradation hashes every retained shared byte in order"
+        );
+        assert!(verification.verified());
+        assert_eq!(verification.shared_views, 0);
+        assert_eq!(verification.owned_replay_bytes, 0);
+    }
+
+    #[test]
     fn part_verification_bounds_replay_and_hashes_evicted_prefix_before_late_degradation() {
         let data: Vec<u8> = (0..1200u32).map(|index| (index % 251) as u8).collect();
         let chunks = data.chunks(300).collect::<Vec<_>>();
@@ -2498,6 +2825,123 @@ mod tests {
             "evicted prefix + replayed window + tail cover the part once"
         );
         assert!(verification.verified());
+    }
+
+    struct PrefixReplayTestVerifier {
+        prefix: Vec<u8>,
+        calls: Arc<AtomicUsize>,
+        last_prefix_len: Arc<AtomicUsize>,
+    }
+
+    impl PartReplayVerifier for PrefixReplayTestVerifier {
+        fn verify_prefix(&self, prefix_len: usize) -> PartReplayDigestFuture {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.last_prefix_len.store(prefix_len, Ordering::Relaxed);
+            let prefix = self.prefix[..prefix_len.min(self.prefix.len())].to_vec();
+            Box::pin(async move {
+                let mut hasher = crate::erasure::coding::erasure::LegacyPartDigest::default();
+                hasher.update(&prefix);
+                Ok(hasher)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn codec_streaming_verifier_replays_degraded_prefix_and_is_unused_when_healthy() {
+        let erasure = Erasure::new(2, 2, 16);
+        let data: Vec<u8> = (0..48u8).collect();
+        let expected = rustfs_utils::hash::FastMd5::digest(&data);
+        let stale_block = vec![0xAAu8; 16];
+        let stale = erasure.encode_data(&stale_block).expect("encode stale stripe");
+        for policy in [FillPolicy::SingleInFlight, FillPolicy::DualInFlight] {
+            // Healthy surplus path: the replay verifier is never invoked.
+            let calls = Arc::new(AtomicUsize::new(0));
+            let verifier = PrefixReplayTestVerifier {
+                prefix: data[..32].to_vec(),
+                calls: Arc::clone(&calls),
+                last_prefix_len: Arc::new(AtomicUsize::new(0)),
+            };
+            let mut reader = ErasureDecodeReader::new_with_fill_policy(
+                source_from_data(&erasure, &data, &[]),
+                LegacyEcDecodeEngine::new(erasure.clone()),
+                data.len(),
+                GET_OBJECT_PATH_CODEC_STREAMING,
+                policy,
+            )
+            .expect("build healthy reader")
+            .with_part_digest(Some(expected))
+            .with_part_replay_verifier(Some(Arc::new(verifier)));
+            let mut output = Vec::new();
+            reader.read_to_end(&mut output).await.expect("healthy read passes");
+            assert_eq!(output, data);
+            assert_eq!(calls.load(Ordering::Relaxed), 0, "healthy reads must not replay the prefix");
+
+            // Late exact quorum with a stale final stripe: recompute the prefix
+            // through the verifier, then reject the unverified tail.
+            let calls = Arc::new(AtomicUsize::new(0));
+            let last_prefix_len = Arc::new(AtomicUsize::new(0));
+            let verifier = PrefixReplayTestVerifier {
+                prefix: data[..32].to_vec(),
+                calls: Arc::clone(&calls),
+                last_prefix_len: Arc::clone(&last_prefix_len),
+            };
+            let mut source = source_from_data(&erasure, &data, &[]);
+            let last = source.stripes[2].shards_mut();
+            last[0] = Some(stale[0].to_vec().into());
+            last[1] = Some(stale[1].to_vec().into());
+            last[2] = None;
+            last[3] = None;
+            let mut reader = ErasureDecodeReader::new_with_fill_policy(
+                source,
+                LegacyEcDecodeEngine::new(erasure.clone()),
+                data.len(),
+                GET_OBJECT_PATH_CODEC_STREAMING,
+                policy,
+            )
+            .expect("build degraded reader")
+            .with_part_digest(Some(expected))
+            .with_part_replay_verifier(Some(Arc::new(verifier)));
+            let mut output = Vec::new();
+            let err = reader
+                .read_to_end(&mut output)
+                .await
+                .expect_err("stale exact-quorum tail must be rejected");
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert_eq!(output, data[..32], "healthy prefix may stream before failure");
+            assert_eq!(calls.load(Ordering::Relaxed), 1, "degraded reads replay the prefix once");
+            assert_eq!(last_prefix_len.load(Ordering::Relaxed), 32);
+
+            // Intact exact-quorum tail passes with the same replayed prefix.
+            let calls = Arc::new(AtomicUsize::new(0));
+            let last_prefix_len = Arc::new(AtomicUsize::new(0));
+            let verifier = PrefixReplayTestVerifier {
+                prefix: data[..32].to_vec(),
+                calls: Arc::clone(&calls),
+                last_prefix_len: Arc::clone(&last_prefix_len),
+            };
+            let mut source = source_from_data(&erasure, &data, &[]);
+            let last = source.stripes[2].shards_mut();
+            last[2] = None;
+            last[3] = None;
+            let mut reader = ErasureDecodeReader::new_with_fill_policy(
+                source,
+                LegacyEcDecodeEngine::new(erasure.clone()),
+                data.len(),
+                GET_OBJECT_PATH_CODEC_STREAMING,
+                policy,
+            )
+            .expect("build exact reader")
+            .with_part_digest(Some(expected))
+            .with_part_replay_verifier(Some(Arc::new(verifier)));
+            let mut output = Vec::new();
+            reader
+                .read_to_end(&mut output)
+                .await
+                .expect("intact exact-quorum read passes");
+            assert_eq!(output, data);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(last_prefix_len.load(Ordering::Relaxed), 32);
+        }
     }
 
     #[tokio::test]
@@ -2583,6 +3027,7 @@ mod tests {
             engine: &engine,
             workspace: &mut workspace,
             part_digest: None,
+            part_replay_verifier: None,
             fill_policy: FillPolicy::DualInFlight,
             metrics_path: GET_OBJECT_PATH_CODEC_STREAMING,
             stage_metrics_enabled: false,
@@ -2622,6 +3067,7 @@ mod tests {
             engine: &engine,
             workspace: &mut workspace,
             part_digest: None,
+            part_replay_verifier: None,
             fill_policy: FillPolicy::DualInFlight,
             metrics_path: GET_OBJECT_PATH_CODEC_STREAMING,
             stage_metrics_enabled: false,

@@ -13606,6 +13606,10 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
                 rustfs_utils::http::insert_str(&mut replacement_metadata, suffix, quantum.to_owned());
             }
         }
+        // Never inherit a caller or source part-content-digest descriptor: only
+        // the destination FileInfo sidecar (copied below when present) may
+        // claim a part local digest.
+        rustfs_utils::http::remove_str(&mut replacement_metadata, rustfs_filemeta::SUFFIX_PART_CONTENT_DIGEST);
         for suffix in [
             rustfs_filemeta::shard_integrity::SUFFIX_SHARD_INTEGRITY,
             rustfs_filemeta::shard_integrity::SUFFIX_INLINE_INTEGRITY,

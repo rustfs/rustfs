@@ -45,10 +45,12 @@ use crate::diagnostics::get::{
     record_get_object_pipeline_failure_for_path, record_get_stage_duration_if_enabled,
 };
 use crate::disk::{DiskAPI, new_disk_for_instance};
+use crate::erasure::codec::bridge::ErasureDecodeEngine;
+use crate::erasure::coding::decode_reader::{PartReplayDigestFuture, PartReplayVerifier};
 use crate::io_support::bitrot::{BitrotReaderStageMetrics, DeferredReaderStripeHandle, object_mmap_read_enabled};
 use crate::set_disk::coding;
 use crate::set_disk::runtime_sources;
-use crate::set_disk::shard_source::{ShardReadCost, ShardReadRepair};
+use crate::set_disk::shard_source::{ShardReadCost, ShardReadRepair, ShardStripeSource};
 use futures::FutureExt as _;
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::{
@@ -68,8 +70,21 @@ pub(super) const GET_OBJECT_PATH_MID_SIZE_STREAMING: &str = "mid_size_streaming"
 /// rather than a content digest, so exact-quorum verification must not
 /// compare decoded bytes against it.
 pub(super) fn has_legacy_preserved_etag_marker(fi: &FileInfo) -> bool {
+    // ODM source ETag, in-progress restore copyback, finalized archive restore
+    // (which removes the copyback marker but leaves x-amz-restore), and
+    // inbound S3 replication (x-amz-replication-status = REPLICA) can all carry
+    // an opaque preserved public ETag in part.etag on pre-sidecar records.
+    let replica_status_metadata = fi.metadata.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case(rustfs_filemeta::metadata_keys::REPLICATION_STATUS)
+            && value
+                .trim()
+                .eq_ignore_ascii_case(rustfs_filemeta::ReplicationStatusType::Replica.as_str())
+    });
     rustfs_utils::http::contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_ODM_SOURCE_ETAG)
         || rustfs_utils::http::contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_RESTORE_COPYBACK)
+        || rustfs_filemeta::is_restored_object_on_disk(&fi.metadata)
+        || matches!(fi.replication_status(), rustfs_filemeta::ReplicationStatusType::Replica)
+        || replica_status_metadata
 }
 
 pub(super) fn full_part_digest(fi: &FileInfo, part: &ObjectPartInfo, offset: usize, length: usize) -> Option<[u8; 16]> {
@@ -840,6 +855,110 @@ fn dangling_read_not_found(
     } else {
         DiskError::FileVersionNotFound
     })
+}
+
+/// Snapshot needed to recompute an already-delivered codec prefix digest when
+/// a later stripe reaches exact quorum. Healthy codec reads retain no replay
+/// copies when this verifier is installed; only the rare degraded path uses
+/// this context to re-read the immutable shard snapshot.
+#[derive(Clone)]
+struct CodecPartPrefixReplay {
+    bucket: String,
+    object: String,
+    files: Vec<FileInfo>,
+    disks: Vec<Option<DiskStore>>,
+    erasure: coding::Erasure,
+    part_number: usize,
+    part_size: usize,
+    part_offset: usize,
+    read_offset: usize,
+    read_length: usize,
+    frame_size: usize,
+    checksum_algo: HashAlgorithm,
+    skip_verify_bitrot: bool,
+}
+
+impl PartReplayVerifier for CodecPartPrefixReplay {
+    fn verify_prefix(&self, prefix_len: usize) -> PartReplayDigestFuture {
+        let context = self.clone();
+        Box::pin(async move { context.compute_prefix_digest(prefix_len).await })
+    }
+}
+
+impl CodecPartPrefixReplay {
+    async fn compute_prefix_digest(&self, prefix_len: usize) -> std::io::Result<coding::erasure::LegacyPartDigest> {
+        let mut hasher = coding::erasure::LegacyPartDigest::default();
+        if prefix_len == 0 {
+            return Ok(hasher);
+        }
+        let setup = create_bitrot_readers_until_quorum_with_preference_and_frame_size(
+            &self.files,
+            &self.disks,
+            &self.bucket,
+            &self.object,
+            self.part_number,
+            self.read_offset,
+            self.read_length,
+            self.erasure.shard_size(),
+            self.frame_size,
+            self.checksum_algo.clone(),
+            self.skip_verify_bitrot,
+            object_mmap_read_enabled(),
+            self.erasure.data_shards,
+            self.erasure.parity_shards,
+            BitrotReaderSetupMode::VerifyReconstruction,
+            false,
+            None,
+            None,
+        )
+        .await;
+        if setup.available_shards() < self.erasure.data_shards {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "prefix replay reader quorum unavailable",
+            ));
+        }
+        let readers = setup.readers;
+        let deferred_stripe_handles = setup.deferred_stripe_handles;
+        let deferred_reopeners = setup.deferred_reopeners;
+        let mut source = coding::decode::ParallelReader::new_with_metrics_path_and_reconstruction_verification(
+            readers,
+            self.erasure.clone(),
+            self.part_offset,
+            self.part_size,
+            None,
+        )
+        .with_deferred_parity_handles(deferred_stripe_handles)
+        .with_deferred_parity_reopeners(deferred_reopeners);
+        let engine = build_get_codec_streaming_decode_engine(self.erasure.clone())
+            .map_err(|err| std::io::Error::other(format!("prefix replay decode engine: {err}")))?;
+        let shard_len = engine.block_size().div_ceil(engine.data_shards());
+        let mut workspace = engine.prepare_workspace(shard_len)?;
+        let mut remaining = prefix_len;
+        let mut output = Vec::with_capacity(engine.block_size().min(prefix_len));
+        while remaining > 0 {
+            let mut state = source.read_next_stripe().await;
+            let decoded = coding::decode_reader::decode_stripe_into(
+                get_codec_streaming_metrics_path(),
+                false,
+                &engine,
+                &mut workspace,
+                &mut state,
+                remaining,
+                &mut output,
+            )?;
+            source.recycle_stripe(state);
+            if !decoded || output.is_empty() || output.len() > remaining {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "prefix replay ended before the requested length",
+                ));
+            }
+            hasher.update(&output);
+            remaining -= output.len();
+        }
+        Ok(hasher)
+    }
 }
 
 impl SetDisks {
@@ -4304,7 +4423,7 @@ impl SetDisks {
                 read_length,
                 shard_size,
                 frame_size,
-                checksum_algo,
+                checksum_algo.clone(),
                 skip_verify_bitrot,
                 object_mmap_read_enabled(),
                 erasure.data_shards,
@@ -4450,6 +4569,31 @@ impl SetDisks {
         #[cfg(test)]
         crate::set_disk::disk_call_counters::record(object, crate::set_disk::disk_call_counters::KIND_BODY_DECODE, 0);
         let engine = build_get_codec_streaming_decode_engine(erasure.clone())?;
+        let part_replay_verifier: Option<Arc<dyn PartReplayVerifier>> = part_digest.map(|_| {
+            let replay_files = files
+                .iter()
+                .map(|fi| FileInfo {
+                    data_dir: fi.data_dir,
+                    data: fi.data.clone(),
+                    ..Default::default()
+                })
+                .collect();
+            Arc::new(CodecPartPrefixReplay {
+                bucket: bucket.to_owned(),
+                object: object.to_owned(),
+                files: replay_files,
+                disks: disks.to_vec(),
+                erasure: erasure.clone(),
+                part_number,
+                part_size,
+                part_offset,
+                read_offset,
+                read_length,
+                frame_size,
+                checksum_algo: checksum_algo.clone(),
+                skip_verify_bitrot,
+            }) as Arc<dyn PartReplayVerifier>
+        });
         let reader = if single_inflight {
             coding::decode_reader::ErasureDecodeReader::new_single_inflight_with_metrics_path(
                 source,
@@ -4460,7 +4604,8 @@ impl SetDisks {
         } else {
             coding::decode_reader::ErasureDecodeReader::new_with_metrics_path(source, engine, part_length, metrics_path)?
         }
-        .with_part_digest(part_digest);
+        .with_part_digest(part_digest)
+        .with_part_replay_verifier(part_replay_verifier);
         let inner: Box<dyn AsyncRead + Unpin + Send + Sync> = if single_inflight {
             Box::new(reader)
         } else {
@@ -8806,6 +8951,38 @@ mod tests {
     const CODEC_STREAMING_TEST_BUCKET: &str = "bucket";
     const CODEC_STREAMING_TEST_OBJECT: &str = "object";
     static CAPTURED_READ_REPAIR_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn legacy_preserved_etag_marker_recognizes_finalized_restore_and_inbound_replica() {
+        let mut restored = FileInfo::default();
+        assert!(!has_legacy_preserved_etag_marker(&restored));
+        restored.metadata.insert(
+            rustfs_filemeta::metadata_keys::RESTORE.to_owned(),
+            "ongoing-request=\"false\", expiry-date=\"9999-01-01T00:00:00Z\"".to_owned(),
+        );
+        assert!(
+            has_legacy_preserved_etag_marker(&restored),
+            "a finalized restore retains x-amz-restore after copyback metadata is removed"
+        );
+
+        let mut replica = FileInfo::default();
+        replica
+            .metadata
+            .insert(rustfs_filemeta::metadata_keys::REPLICATION_STATUS.to_owned(), "REPLICA".to_owned());
+        assert!(
+            has_legacy_preserved_etag_marker(&replica),
+            "a pre-upgrade inbound replica stores REPLICA only in object metadata"
+        );
+
+        let structured_replica = FileInfo {
+            replication_state_internal: Some(rustfs_filemeta::ReplicationState {
+                replica_status: rustfs_filemeta::ReplicationStatusType::Replica,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(has_legacy_preserved_etag_marker(&structured_replica));
+    }
 
     #[test]
     fn metadata_quorum_outcome_uses_bounded_error_categories() {

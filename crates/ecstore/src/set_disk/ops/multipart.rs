@@ -5460,7 +5460,15 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             let content_digest = opts
                 .preserve_etag
                 .as_ref()
-                .filter(|_| !data.stream.encrypted_etag && !has_encryption_marker && !fi.is_compressed())
+                // Data movement copies the source metadata verbatim (including
+                // its part-content-digest descriptor), so it must not compute
+                // or rewrite a fresh sidecar here.
+                .filter(|_| {
+                    !opts.data_movement
+                        && !data.stream.encrypted_etag
+                        && !has_encryption_marker
+                        && !fi.is_compressed()
+                })
                 .and_then(|_| {
                     if computed_etag.is_empty() {
                         Some(String::new())
@@ -7486,7 +7494,13 @@ impl SetDisks {
         }
         rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_filemeta::shard_integrity::SUFFIX_UPLOAD_INTEGRITY);
         fi.persist_shard_integrity()?;
-        fi.persist_part_content_digest()?;
+        if opts.data_movement {
+            // Keep the source descriptor verbatim and hydrate it onto the
+            // restored part records instead of regenerating it.
+            fi.hydrate_part_content_digest()?;
+        } else {
+            fi.persist_part_content_digest()?;
+        }
 
         // The staging directory is removed after commit. Recording the upload id
         // on the object is what lets a retried CompleteMultipartUpload return this

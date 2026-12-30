@@ -9509,6 +9509,9 @@ async fn set_level_metadata_self_copy_preserves_body_and_updates_metadata() {
         .expect("object info should be readable");
     let mut metadata = (*source.user_defined).clone();
     metadata.insert("x-amz-meta-copy-check".to_string(), "present".to_string());
+    // A caller/source descriptor must not survive a copy onto a plain object
+    // and mark part 1 as an uncheckable opaque digest.
+    rustfs_utils::http::insert_str(&mut metadata, rustfs_filemeta::SUFFIX_PART_CONTENT_DIGEST, "1=".to_string());
     source.user_defined = Arc::new(metadata);
     source.metadata_only = true;
     source.etag = Some("metadata-copy-etag".to_string());
@@ -9540,6 +9543,13 @@ async fn set_level_metadata_self_copy_preserves_body_and_updates_metadata() {
         .await
         .expect("copied object info should be readable");
     assert_eq!(reread.user_defined.get("x-amz-meta-copy-check").map(String::as_str), Some("present"));
+    for user_defined in [copied.user_defined.as_ref(), reread.user_defined.as_ref()] {
+        assert_eq!(
+            rustfs_utils::http::get_consistent_str(user_defined, rustfs_filemeta::SUFFIX_PART_CONTENT_DIGEST),
+            None,
+            "copy must strip caller-supplied part-content-digest metadata when the destination has no sidecar"
+        );
+    }
 }
 
 #[tokio::test]

@@ -262,6 +262,35 @@ pub(in crate::set_disk) fn is_confirmed_missing_part_error(err: Option<&str>) ->
         || (err.starts_with("part.") && err.ends_with(" not found"))
 }
 
+/// Aggregates the optional local content digest across peers that agree on the
+/// base part identity. Older peers omit the extension (`None`); an empty
+/// string is an explicit marker that the public ETag is opaque and has no
+/// resolvable local digest. Conflicting digests fail the part closed.
+#[derive(Clone, Default)]
+struct PartContentDigestVote {
+    digest: Option<String>,
+    conflict: bool,
+}
+
+impl PartContentDigestVote {
+    fn observe(&mut self, digest: Option<&str>) {
+        let Some(digest) = digest else {
+            return;
+        };
+        match self.digest.as_deref() {
+            Some(agreed) => self.conflict |= agreed != digest,
+            None => self.digest = Some(digest.to_owned()),
+        }
+    }
+}
+
+struct PartQuorumCandidate {
+    count: usize,
+    protected_count: usize,
+    disk_idx: usize,
+    content_digest: PartContentDigestVote,
+}
+
 /// Consumes the winning slot on success. The caller resolves each part index once.
 pub(in crate::set_disk) fn resolve_read_part_from_responses(
     bucket: &str,
@@ -278,6 +307,7 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
         let mut same = 0usize;
         let mut protected = 0usize;
         let mut missing = 0usize;
+        let mut content_digest = PartContentDigestVote::default();
         for parts in responses.iter_mut().flatten() {
             if parts.len() != expected_part_count {
                 continue;
@@ -291,10 +321,10 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
                         && part.actual_size == first.actual_size
                         && part.etag == first.etag
                         && part.integrity == first.integrity
-                        && part.content_digest == first.content_digest
                 }) {
                     same += 1;
                     protected += usize::from(part.encrypted_etag);
+                    content_digest.observe(part.content_digest.as_deref());
                     first.get_or_insert(part);
                 }
             } else if is_confirmed_missing_part_error(part.error.as_deref()) {
@@ -305,8 +335,12 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
             && same > (present - same).max(missing)
             && let Some(first) = first
         {
+            if content_digest.conflict {
+                return Err(DiskError::ErasureReadQuorum);
+            }
             let mut part = std::mem::take(first);
             part.encrypted_etag = protected >= read_quorum;
+            part.content_digest = content_digest.digest;
             return Ok(part);
         }
     }
@@ -330,17 +364,16 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
         if !parts[part_idx].etag.is_empty() && parts[part_idx].error.is_none() {
             present_count += 1;
             let part = &parts[part_idx];
-            let key = (
-                part.etag.as_str(),
-                part.number,
-                part.size,
-                part.actual_size,
-                part.integrity.as_ref(),
-                part.content_digest.as_deref(),
-            );
-            let (count, protected_count, _) = part_quorum.entry(key).or_insert((0, 0, disk_idx));
-            *count += 1;
-            *protected_count += usize::from(part.encrypted_etag);
+            let key = (part.etag.as_str(), part.number, part.size, part.actual_size, part.integrity.as_ref());
+            let candidate = part_quorum.entry(key).or_insert_with(|| PartQuorumCandidate {
+                count: 0,
+                protected_count: 0,
+                disk_idx,
+                content_digest: PartContentDigestVote::default(),
+            });
+            candidate.count += 1;
+            candidate.protected_count += usize::from(part.encrypted_etag);
+            candidate.content_digest.observe(part.content_digest.as_deref());
             continue;
         }
 
@@ -352,18 +385,21 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
     }
 
     let mut best_part: Option<(usize, usize, usize)> = None;
+    let mut best_content_digest = PartContentDigestVote::default();
     let mut best_part_ties = false;
-    for &(count, protected_count, disk_idx) in part_quorum.values() {
+    for candidate in part_quorum.values() {
         match best_part {
-            Some((best_count, _, _)) if count > best_count => {
-                best_part = Some((count, protected_count, disk_idx));
+            Some((best_count, _, _)) if candidate.count > best_count => {
+                best_part = Some((candidate.count, candidate.protected_count, candidate.disk_idx));
+                best_content_digest = candidate.content_digest.clone();
                 best_part_ties = false;
             }
-            Some((best_count, _, _)) if count == best_count => {
+            Some((best_count, _, _)) if candidate.count == best_count => {
                 best_part_ties = true;
             }
             None => {
-                best_part = Some((count, protected_count, disk_idx));
+                best_part = Some((candidate.count, candidate.protected_count, candidate.disk_idx));
+                best_content_digest = candidate.content_digest.clone();
                 best_part_ties = false;
             }
             _ => {}
@@ -377,10 +413,14 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
         && count > (present_count - count).max(missing_count)
         && let Some(parts) = &mut responses[disk_idx]
     {
+        if best_content_digest.conflict {
+            return Err(DiskError::ErasureReadQuorum);
+        }
         let mut part = std::mem::take(&mut parts[part_idx]);
         // Older peers may omit the extension while agreeing on the part itself.
         // Require independent proof quorum without reducing part availability.
         part.encrypted_etag = protected_count >= read_quorum;
+        part.content_digest = best_content_digest.digest;
         return Ok(part);
     }
 
@@ -17461,6 +17501,55 @@ mod tests {
             assert_eq!(part.etag, protected.etag);
             assert_eq!(part.encrypted_etag, expected);
         }
+    }
+
+    #[test]
+    fn resolve_read_part_propagates_content_digest_across_mixed_versions_and_rejects_conflicts() {
+        let base = read_part_test_part(1, "etag");
+        let digest_a = "a".repeat(32);
+        let digest_b = "b".repeat(32);
+        let updated = ObjectPartInfo {
+            content_digest: Some(digest_a.clone()),
+            ..base.clone()
+        };
+        let mut responses = vec![
+            Some(vec![updated.clone()]),
+            Some(vec![base.clone()]),
+            Some(vec![base.clone()]),
+            Some(vec![updated.clone()]),
+        ];
+        let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
+            .expect("2 upgraded + 2 pre-upgrade peers must remain readable");
+        assert_eq!(part.content_digest.as_deref(), Some(digest_a.as_str()));
+
+        // A single upgraded peer is unambiguous while all pre-upgrade peers omit
+        // the extension; the agreed digest is still propagated post-quorum.
+        let mut responses = vec![
+            Some(vec![ObjectPartInfo {
+                content_digest: Some(String::new()),
+                ..base.clone()
+            }]),
+            Some(vec![base.clone()]),
+            Some(vec![base.clone()]),
+        ];
+        let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
+            .expect("an explicit empty marker from one upgraded peer is preserved");
+        assert_eq!(part.content_digest.as_deref(), Some(""));
+
+        let conflicting = ObjectPartInfo {
+            content_digest: Some(digest_b),
+            ..updated.clone()
+        };
+        let mut responses = vec![
+            Some(vec![updated.clone()]),
+            Some(vec![base.clone()]),
+            Some(vec![updated]),
+            Some(vec![base]),
+            Some(vec![conflicting]),
+        ];
+        let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
+            .expect_err("conflicting non-empty digests on the winning part identity must fail closed");
+        assert_eq!(err, DiskError::ErasureReadQuorum);
     }
 
     #[test]
