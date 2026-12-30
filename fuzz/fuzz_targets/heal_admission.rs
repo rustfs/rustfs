@@ -164,12 +164,21 @@ fn check_read_quorum_window(input: &[u8]) {
     let mut first = [None; 2];
     let mut until = [None; 2];
     let mut cooled = [None; 2];
-    for entry in input.chunks_exact(2).take(256) {
-        let slot = usize::from(entry[0] & 1);
-        let key = if entry[0] & 2 == 0 { "a" } else { "b" };
-        let bucket = if entry[0] & 4 == 0 { "left" } else { "right" };
-        now += Duration::from_millis(u64::from(entry[1]) * 10);
-        if entry[0] & 8 == 0 {
+    for &[flags, step] in input.as_chunks::<2>().0.iter().take(256) {
+        let slot = usize::from(flags & 1);
+        let key = if flags & 2 == 0 { "a" } else { "b" };
+        let bucket = if flags & 4 == 0 { "left" } else { "right" };
+        // Exercise the short failure gaps and both sides of the 2 s deadline.
+        let delta_ms = match flags >> 4 {
+            8 => 6,
+            9 => 17,
+            10 => 1999,
+            11 => 2000,
+            12 => 2001,
+            _ => u64::from(step) * 10,
+        };
+        now += Duration::from_millis(delta_ms);
+        if flags & 8 == 0 {
             if let Some(window) = &mut windows[slot] {
                 window.observe_failure(bucket, key, now);
             } else {
