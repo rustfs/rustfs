@@ -3048,6 +3048,33 @@ where
         self.try_eval_prepared_with_bucket_tags(prepared, args, None).await
     }
 
+    /// Preserve missing OPA decisions so an inventory cannot silently skip a bucket.
+    /// Pass the snapshot's tags when projecting data from a particular revision.
+    ///
+    /// # Errors
+    /// An OPA denial is terminal for the action and forbids bucket-policy fallback.
+    /// Lookup and transport errors remain distinct from an authorization refusal.
+    pub async fn try_eval_prepared_for_discovery(
+        &self,
+        prepared: &PreparedIamAuth,
+        args: &Args<'_>,
+        bucket_tags: Option<&HashMap<String, String>>,
+    ) -> Result<bool> {
+        if prepared.uses_opa() {
+            return match self.opa_decision(args, bucket_tags).await? {
+                Some(true) => Ok(true),
+                Some(false) => Err(Error::IAMActionNotAllowed),
+                None => Err(Error::other("OPA decision unavailable")),
+            };
+        }
+        if prepared.denies_all_without_policy_evaluation()
+            && !matches!(**get_policy_plugin_state().load(), PolicyPluginState::Disabled)
+        {
+            return Err(Error::IAMActionNotAllowed);
+        }
+        self.try_eval_prepared(prepared, args).await
+    }
+
     /// Evaluate OPA with authoritative tags already read for this bucket, if supplied.
     /// A caller taking a conditional snapshot must supply facts from that same revision.
     pub async fn try_eval_prepared_with_bucket_tags(
@@ -3071,7 +3098,7 @@ where
                 }
                 true
             }
-            PreparedIamMode::Opa => self.eval_opa_prepared(args, bucket_tags).await?,
+            PreparedIamMode::Opa => self.opa_decision(args, bucket_tags).await?.unwrap_or(false),
             PreparedIamMode::Owner => true,
             PreparedIamMode::Deny => false,
             PreparedIamMode::Regular { combined_policy } => combined_policy.is_allowed(args).await,
@@ -3127,15 +3154,15 @@ where
         })
     }
 
-    fn eval_opa_prepared<'a>(
+    fn opa_decision<'a>(
         &'a self,
         args: &'a Args<'a>,
         bucket_tags: Option<&'a HashMap<String, String>>,
-    ) -> BoxFuture<'a, Result<bool>> {
+    ) -> BoxFuture<'a, Result<Option<bool>>> {
         Box::pin(async move {
             let Some(opa_enable) = Self::get_policy_plugin_client().await else {
                 tracing::warn!("eval_prepared: OPA mode requested but plugin is unavailable");
-                return Ok(false);
+                return Ok(None);
             };
             let tags = if args.bucket.is_empty() {
                 HashMap::new()
@@ -3159,7 +3186,7 @@ where
             };
             let conditions = opa_bucket_tag_conditions(args.conditions, tags);
             Ok(opa_enable
-                .is_allowed(&Args {
+                .decision(&Args {
                     conditions: conditions.as_ref(),
                     ..args.clone()
                 })
@@ -3731,7 +3758,7 @@ where
             match plugin {
                 PolicyPluginState::Ready(client) => {
                     if matches!(effective_args.action, Action::S3Action(_)) {
-                        return self.eval_opa_prepared(&effective_args, None).await;
+                        return Ok(self.opa_decision(&effective_args, None).await?.unwrap_or(false));
                     }
                     return Ok(client.is_allowed(&effective_args).await);
                 }
@@ -7505,6 +7532,10 @@ mod tests {
                 args.bucket = "unavailable";
                 let prepared = iam.prepare_auth(&args).await;
                 let error = iam.try_eval_prepared(&prepared, &args).await;
+                assert!(matches!(
+                    iam.try_eval_prepared_for_discovery(&prepared, &args, None).await,
+                    Err(Error::Io(_))
+                ));
                 let denied = !iam.eval_prepared(&prepared, &args).await;
                 args.action = Action::S3Action(S3Action::PutBucketTaggingAction);
                 assert!(

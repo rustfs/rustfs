@@ -1,6 +1,6 @@
 use super::admin_v5::v5_json;
 use super::*;
-use crate::admin::storage_api::bucket::metadata::BUCKET_POLICY_CONFIG;
+use crate::admin::storage_api::bucket::metadata::{BUCKET_POLICY_CONFIG, BUCKET_TAGGING_CONFIG};
 use crate::app::storage_api::bucket::metadata_sys;
 use crate::app::storage_api::test::data_usage::{live_bucket_usage_computations, store_data_usage_in_backend};
 use rustfs_bucket_engine::{BUCKET_ENGINE_CONFIG_FILE, CREATE_BUCKET_ENGINE_HEADER};
@@ -9,6 +9,170 @@ use serde_json::json;
 
 const PATH: &str = "/rustfs/admin/v5/bucketSummaries";
 const READER: &str = "info-no-policy";
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_bucket_engine_page_requires_a_complete_opa_decision() {
+    use axum::{Json, Router, routing::post};
+    use rustfs_iam::{store::object::ObjectStore, sys::IamSys};
+    use rustfs_policy::policy::opa;
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-engine-opa", || async {
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        for bucket in ["opa-denied", "opa-error", "opa-visible"] {
+            env.make_bucket(bucket, false).await;
+        }
+        for bucket in ["opa-denied", "opa-error"] {
+            let policy = json!({"Version":"2012-10-17","Statement":[{
+                "Effect":"Allow", "Principal":"*", "Action":"s3:GetBucketLocation", "Resource":format!("arn:aws:s3:::{bucket}")
+            }]});
+            env.ecstore
+                .update_bucket_metadata_config(bucket, BUCKET_POLICY_CONFIG, policy.to_string().into_bytes())
+                .await
+                .unwrap();
+        }
+        let tags = b"<Tagging><TagSet><Tag><Key>team</Key><Value>images</Value></Tag></TagSet></Tagging>";
+        env.ecstore
+            .update_bucket_metadata_config("opa-visible", BUCKET_TAGGING_CONFIG, tags.to_vec())
+            .await
+            .unwrap();
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let get = |query: &str| answer(edge.clone(), signed(PATH, query, "localhost:9001", READER, USER_SECRET, Signed::Header));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/decision", listener.local_addr().unwrap());
+        let store = env.ecstore.clone();
+        let app = Router::new().route(
+            "/decision",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let store = store.clone();
+                async move {
+                    let bucket = body["input"]["resource"]["bucket"].as_str().unwrap();
+                    match bucket {
+                        "opa-error" => Err(StatusCode::SERVICE_UNAVAILABLE),
+                        "opa-visible" => {
+                            let permitted = body["input"]["context"]["conditions"]["ExistingBucketTag/team"] == json!(["images"]);
+                            if permitted && body["input"]["action"] == "s3:ListBucket" {
+                                // Change the binding while OPA evaluates the earlier revision.
+                                store
+                                    .update_bucket_metadata_config(
+                                        bucket,
+                                        BUCKET_ENGINE_CONFIG_FILE,
+                                        br#"{"engine":"kv-cache","config_version":1,"config":{}}"#.to_vec(),
+                                    )
+                                    .await
+                                    .unwrap();
+                            }
+                            Ok(Json(json!({"result":permitted})))
+                        }
+                        _ => Ok(Json(json!({"result":false}))),
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let _opa = IamSys::<ObjectStore>::set_policy_plugin_client_for_test(opa::AuthZPlugin::new(opa::Args {
+            url,
+            auth_token: String::new(),
+        }));
+        let query = "view=ENGINE&engine=object&prefix=opa-";
+        let page = v5_json(get(&format!("{query}v")).await, StatusCode::OK);
+        assert_eq!(page["bucketSummaries"][0]["bucket"], "opa-visible");
+        assert_eq!(page["bucketSummaries"][0]["engine"], "object");
+        let lookup = |bucket: &str| {
+            answer(
+                edge.clone(),
+                signed(
+                    &format!("/rustfs/admin/v5/buckets/{bucket}/settings"),
+                    "view=ENGINE",
+                    "localhost:9001",
+                    READER,
+                    USER_SECRET,
+                    Signed::Header,
+                ),
+            )
+        };
+        assert_eq!(v5_json(lookup("opa-visible").await, StatusCode::OK)["engine"], "kv-cache");
+        for bucket in ["opa-denied", "opa-error"] {
+            v5_json(lookup(bucket).await, StatusCode::FORBIDDEN);
+        }
+        v5_json(get(query).await, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _, body) = answer(edge, signed("/", "", "localhost:9001", READER, USER_SECRET, Signed::Header)).await;
+        assert_eq!(status, StatusCode::OK);
+        let xml = std::str::from_utf8(&body).unwrap();
+        assert!(xml.contains("opa-visible") && !xml.contains("opa-error") && !xml.contains("opa-denied"));
+        server.abort();
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_bucket_engine_queries_apply_admin_policy_to_derived_root_credentials() {
+    use crate::server::gateway_handlers::test_support::signed_session_request;
+    use rustfs_iam::{
+        store::object::ObjectStore,
+        sys::{IamSys, NewServiceAccountOpts, with_scoped_root_credentials},
+    };
+
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-engine-owner", || async {
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket("engine-owner", false).await;
+        let app = slot.installed_app_context().unwrap();
+        let iam = app.iam().handle();
+        let (service, _) = with_scoped_root_credentials(
+            app.action_credentials().get(),
+            iam.new_service_account(
+                ROOT,
+                None,
+                NewServiceAccountOpts {
+                    access_key: "engine-root-service".into(),
+                    secret_key: "engine-service-secret".into(),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        let claims = std::collections::HashMap::from([
+            ("parent".to_owned(), json!(ROOT)),
+            ("exp".to_owned(), json!(chrono::Utc::now().timestamp() + 900)),
+        ]);
+        let mut session = rustfs_policy::auth::get_new_credentials_with_metadata(&claims, ROOT_SECRET).unwrap();
+        session.parent_user = ROOT.to_owned();
+        iam.set_temp_user(&session.access_key, &session, None).await.unwrap();
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let _failed = IamSys::<ObjectStore>::set_policy_plugin_failed_for_test();
+        for (path, query) in [
+            (PATH, "view=ENGINE&engine=object"),
+            ("/rustfs/admin/v5/buckets/engine-owner/settings", "view=ENGINE"),
+        ] {
+            v5_json(
+                answer(edge.clone(), signed(path, query, "localhost:9001", ROOT, ROOT_SECRET, Signed::Header)).await,
+                StatusCode::OK,
+            );
+            for (cred, token) in [(&service, None), (&session, Some(session.session_token.as_str()))] {
+                let mut headers = HeaderMap::new();
+                headers.insert(http::header::HOST, "localhost:9001".parse().unwrap());
+                let request = signed_session_request(
+                    Signed::Header,
+                    Method::GET,
+                    path,
+                    query,
+                    &cred.access_key,
+                    &cred.secret_key,
+                    token,
+                    headers,
+                );
+                v5_json(answer(edge.clone(), request).await, StatusCode::FORBIDDEN);
+            }
+        }
+    });
+}
 
 #[test]
 #[serial_test::serial]
@@ -85,6 +249,15 @@ fn admin_v5_bucket_engine_discovery_filters_before_paging_and_respects_scoped_gr
         }
         let empty = v5_json(get(READER, PATH, "view=ENGINE&engine=kv-cache&prefix=app-c").await, StatusCode::OK);
         assert_eq!(empty, json!({"bucketSummaries":[]}));
+        // More visible names can remain after a full page even when their engines differ.
+        let objects = "view=ENGINE&engine=object&prefix=app-&pageSize=1";
+        let mut page = v5_json(get(READER, PATH, objects).await, StatusCode::OK);
+        for expected in ["app-a", "app-d"] {
+            assert_eq!(page["bucketSummaries"][0]["bucket"], expected);
+            let token = page["nextPageToken"].as_str().expect("visible candidates remain");
+            page = v5_json(get(READER, PATH, &format!("{objects}&pageToken={token}")).await, StatusCode::OK);
+        }
+        assert_eq!(page, json!({"bucketSummaries":[]}));
         let listed = v5_json(get("list-allowed", PATH, selection).await, StatusCode::OK);
         assert_eq!(listed["bucketSummaries"].as_array().unwrap().len(), 4);
         v5_json(get("list-allowed", lookup, "view=ENGINE").await, StatusCode::FORBIDDEN);
@@ -96,6 +269,25 @@ fn admin_v5_bucket_engine_discovery_filters_before_paging_and_respects_scoped_gr
         let visible = v5_json(get(READER, PATH, selection).await, StatusCode::OK);
         assert_eq!(visible["bucketSummaries"].as_array().unwrap().len(), 3);
         v5_json(get(ROOT, PATH, selection).await, StatusCode::SERVICE_UNAVAILABLE);
+        // A directory without a committed bucket identity cannot establish
+        // access to the engine view, even if the scanner finds it.
+        for disk in &env.disk_paths {
+            std::fs::create_dir_all(disk.join("legacy-bucket")).unwrap();
+        }
+        let legacy = "view=ENGINE&engine=object&prefix=legacy-";
+        let empty = v5_json(get(ROOT, PATH, legacy).await, StatusCode::OK);
+        assert_eq!(empty, json!({"bucketSummaries":[]}));
+        let legacy_only = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::legacy-bucket"}
+            ]}"#,
+        )
+        .unwrap();
+        iam.set_policy("engine-read", legacy_only).await.unwrap();
+        for query in [legacy, selection] {
+            v5_json(get(READER, PATH, query).await, StatusCode::FORBIDDEN);
+            v5_json(get(READER, PATH, &format!("{query}&pageToken=invalid")).await, StatusCode::FORBIDDEN);
+        }
         let deny_list = Policy::parse_config(
             br#"{"Version":"2012-10-17","Statement":[
                 {"Effect":"Allow","Action":"s3:GetBucketLocation","Resource":"arn:aws:s3:::app-b"},
@@ -155,6 +347,7 @@ fn admin_v5_bucket_engine_verifies_duplicate_create_and_reports_unreadable_bindi
         }
         let query = "view=ENGINE&engine=object";
         v5_json(get(READER, PATH, query).await, StatusCode::FORBIDDEN);
+        v5_json(get(READER, PATH, &format!("{query}&pageToken=invalid")).await, StatusCode::FORBIDDEN);
         v5_json(get(ROOT, broken, "view=ENGINE").await, StatusCode::SERVICE_UNAVAILABLE);
         v5_json(get(ROOT, PATH, query).await, StatusCode::SERVICE_UNAVAILABLE);
         let selected = v5_json(get(ROOT, PATH, &format!("{query}&prefix=app")).await, StatusCode::OK);

@@ -3,7 +3,7 @@
 
 //! Bucket discovery pages with independently authorized, read-only projections.
 
-use super::bucket_settings_v5::{authenticate_settings_request, engine_name};
+use super::bucket_settings_v5::{authenticate_engine_request, engine_name};
 use super::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
 use crate::admin::auth::{
     AdminResourceScope, action_credentials_from_envelope, authenticate_envelope_credentials_with_context,
@@ -19,7 +19,7 @@ use crate::admin::utils::owned_json_response;
 use crate::app::bucket_usecase::bucket_policy_has_unconditional_public_grant;
 use crate::auth::get_scoped_admin_condition_values;
 use crate::storage::authorization::prepare_list_buckets_iam_authorization;
-use futures::future::try_join_all;
+use futures::future::join_all;
 use http::StatusCode;
 use jiff::Timestamp;
 use matchit::Params;
@@ -352,52 +352,84 @@ fn summary_response(rows: Vec<Value>, next: Option<String>) -> S3Result<AdminRes
     owned_json_response(StatusCode::OK, &response)
 }
 
-/// Read at most one extra match to decide whether a continuation is needed.
-/// A permission check can call an external policy service. Keep both checks
-/// and metadata reads limited to the candidates needed for this page.
-async fn matching_buckets<A, M>(
-    mut names: impl Iterator<Item = String>,
+#[derive(PartialEq, Eq)]
+enum Candidate {
+    Hidden,
+    Visible,
+    Match,
+}
+
+const ENGINE_SCAN_LIMIT: usize = 500;
+
+async fn require_visible_bucket<'a, F>(names: impl Iterator<Item = &'a str>, probe: impl Fn(&'a str, bool) -> F) -> S3Result<()>
+where
+    F: Future<Output = S3Result<Candidate>>,
+{
+    for name in names {
+        if probe(name, false).await? != Candidate::Hidden {
+            return Ok(());
+        }
+    }
+    Err(s3_error!(AccessDenied))
+}
+
+/// Scan the requested prefix and continuation first. A grant elsewhere matters
+/// only when distinguishing an empty selection from a caller with no access.
+async fn matching_buckets<'a, F>(
+    names: &'a [String],
     size: usize,
     mut visible: bool,
     selected: impl Fn(&str) -> bool,
-    mut authorized_bucket: impl FnMut(String) -> A,
-    matching_bucket: impl Fn(String) -> M,
-) -> S3Result<Vec<String>>
+    probe: impl Fn(&'a str, bool) -> F,
+) -> S3Result<(Vec<&'a str>, Option<&'a str>)>
 where
-    A: Future<Output = Option<String>>,
-    M: Future<Output = S3Result<Option<String>>>,
+    F: Future<Output = S3Result<Candidate>>,
 {
-    let mut found = Vec::with_capacity(size + 1);
-    while found.len() <= size {
-        let limit = (size + 1 - found.len()).min(8);
-        let mut batch = Vec::with_capacity(limit);
-        for name in names.by_ref() {
-            let include = selected(&name);
-            // ListBuckets distinguishes a caller with no discovery rights from
-            // one who can see a bucket outside the requested selection.
-            if !include && visible {
-                continue;
-            }
-            let Some(name) = authorized_bucket(name).await else {
-                continue;
-            };
-            visible = true;
-            if include {
-                batch.push(matching_bucket(name));
-                if batch.len() == limit {
-                    break;
-                }
-            }
-        }
-        if batch.is_empty() {
+    const CONCURRENCY: usize = 8;
+    let mut found = Vec::with_capacity(size);
+    let mut remaining = ENGINE_SCAN_LIMIT;
+    let mut candidates = names.iter().map(String::as_str).filter(|name| selected(name));
+    // A small, dense first page needs at most one extra read. If the first
+    // batch misses, use the full read window even when only one row is missing.
+    let mut limit = (size + 1).min(CONCURRENCY);
+    while found.len() < size && remaining > 0 {
+        let batch = candidates.by_ref().take(limit.min(remaining)).map(|name| {
+            let read = probe(name, true);
+            async move { (name, read.await) }
+        });
+        let results = join_all(batch).await;
+        if results.is_empty() {
             break;
         }
-        found.extend(try_join_all(batch).await?.into_iter().flatten());
+        remaining -= results.len();
+        for (name, result) in results {
+            match result? {
+                Candidate::Hidden => continue,
+                Candidate::Visible => {}
+                Candidate::Match if found.len() == size => return Ok((found, Some(name))),
+                Candidate::Match => found.push(name),
+            }
+            visible = true;
+        }
+        limit = CONCURRENCY;
+    }
+    // Once access is established, never scan a hidden tail past the page
+    // budget just to prove another visible bucket exists.
+    if found.len() == size || remaining == 0 {
+        for name in candidates {
+            if remaining == 0 && visible {
+                return Ok((found, Some(name)));
+            }
+            remaining = remaining.saturating_sub(1);
+            if probe(name, false).await? != Candidate::Hidden {
+                return Ok((found, Some(name)));
+            }
+        }
     }
     if !visible {
-        return Err(s3_error!(AccessDenied));
+        require_visible_bucket(names.iter().map(String::as_str).filter(|name| !selected(name)), probe).await?;
     }
-    Ok(found)
+    Ok((found, None))
 }
 
 async fn engine_page(
@@ -408,56 +440,96 @@ async fn engine_page(
     token: Option<String>,
 ) -> S3Result<AdminResponse> {
     let unavailable = || s3_error!(ServiceUnavailable, "bucket engine metadata unavailable");
-    let store = authenticate_settings_request(&mut req).await?;
+    let store = authenticate_engine_request(&mut req).await?;
     let auth = prepare_list_buckets_iam_authorization(req.envelope()).await?;
     if auth.denies_all_without_policy_evaluation() || auth.is_list_all_my_buckets_explicitly_denied().await {
         return Err(s3_error!(AccessDenied));
     }
-    let list_all = auth.is_allowed("", S3Action::ListAllMyBucketsAction).await;
-    let scope = PageScope::new(&req, "ListBucketSummaries", &("ENGINE", &engine, &prefix))?;
-    let after = scope.decode::<String>(token.as_deref())?;
+    let list_all = auth.try_is_allowed("", S3Action::ListAllMyBucketsAction, None).await?;
+    // OPA has no local policy document. Only a per-bucket decision can
+    // establish visibility when the provider does not grant ListAllMyBuckets.
+    let potential = !list_all && auth.has_bucket_discovery_potential().await;
+    if !list_all && !potential && !auth.needs_bucket_tags() {
+        return Err(s3_error!(AccessDenied));
+    }
     let generation = store.topology_generation();
-    let mut names = inventory_bucket_names(&store).await?.peekable();
-    let visible = list_all || (names.peek().is_none() && auth.has_bucket_discovery_potential().await);
-    let mut matches = matching_buckets(
-        names,
+    let names = inventory_bucket_names(&store).await?.collect::<Vec<_>>();
+    let mut visible = list_all || (names.is_empty() && potential);
+    let auth = &auth;
+    let store = &store;
+    let engine = engine.as_str();
+    let probe = |bucket, check_engine: bool| async move {
+        // Pin OPA's tags and the projected binding to one bucket incarnation.
+        let snapshot = if !list_all && auth.needs_bucket_tags() {
+            let snapshot = BucketSettingsSnapshot::read_for_engine_listing(store.clone(), bucket)
+                .await
+                .map_err(|_| unavailable())?;
+            if snapshot.metadata().is_none() {
+                return Ok(Candidate::Hidden);
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
+        if !list_all {
+            let tags = snapshot
+                .as_ref()
+                .map(BucketSettingsSnapshot::tags_for_engine_discovery)
+                .transpose()
+                .map_err(|_| unavailable())?;
+            if !auth.try_is_allowed(bucket, S3Action::ListBucketAction, tags.as_ref()).await?
+                && !auth
+                    .try_is_allowed(bucket, S3Action::GetBucketLocationAction, tags.as_ref())
+                    .await?
+            {
+                return Ok(Candidate::Hidden);
+            }
+        }
+        let snapshot = match snapshot {
+            Some(snapshot) => snapshot,
+            None => BucketSettingsSnapshot::read_for_engine_listing(store.clone(), bucket)
+                .await
+                .map_err(|_| unavailable())?,
+        };
+        let Some(row) = snapshot.metadata() else {
+            return Ok(Candidate::Hidden);
+        };
+        if !check_engine {
+            return Ok(Candidate::Visible);
+        }
+        let name = engine_name(row)?;
+        Ok(if name == engine {
+            Candidate::Match
+        } else {
+            Candidate::Visible
+        })
+    };
+    if token.is_some() && !visible {
+        let all = names.iter().map(String::as_str);
+        let inside = all.clone().filter(|name| name.starts_with(&prefix));
+        let outside = all.filter(|name| !name.starts_with(&prefix));
+        require_visible_bucket(inside.chain(outside), probe).await?;
+        visible = true;
+    }
+    let scope = PageScope::new(&req, "ListBucketSummaries", &("ENGINE", engine, &prefix))?;
+    let start = scope.decode::<String>(token.as_deref())?;
+    let (matches, position) = matching_buckets(
+        &names,
         size,
         visible,
-        |name| name.starts_with(&prefix) && after.as_deref().is_none_or(|last| name > last),
-        |name| {
-            let auth = &auth;
-            async move {
-                (list_all
-                    || auth.is_allowed(&name, S3Action::ListBucketAction).await
-                    || auth.is_allowed(&name, S3Action::GetBucketLocationAction).await)
-                    .then_some(name)
-            }
-        },
-        |bucket| {
-            let store = store.clone();
-            let engine = engine.as_str();
-            async move {
-                let snapshot = BucketSettingsSnapshot::read(store, &bucket)
-                    .await
-                    .map_err(|_| unavailable())?;
-                let name = engine_name(snapshot.metadata().ok_or_else(unavailable)?)?;
-                Ok((name == engine).then_some(bucket))
-            }
-        },
+        |name| name.starts_with(&prefix) && start.as_deref().is_none_or(|first| name >= first.trim_end()),
+        probe,
     )
     .await?;
-    let next = if matches.len() > size {
-        matches.pop();
-        matches.last().map(|last| scope.encode(last)).transpose()?
-    } else {
-        None
-    };
+    // The next unexamined bucket may be private. Hide its length as well
+    // as its name inside the opaque cursor.
+    let next = position.map(|first| scope.encode(&format!("{first:<63}"))).transpose()?;
     if store.topology_generation() != generation {
         return Err(s3_error!(ServiceUnavailable, "bucket inventory changed"));
     }
     let rows = matches
         .iter()
-        .map(|bucket| json!({"name":format!("buckets/{bucket}"), "bucket":bucket, "engine":engine.as_str()}))
+        .map(|bucket| json!({"name":format!("buckets/{bucket}"), "bucket":bucket, "engine":engine}))
         .collect();
     summary_response(rows, next)
 }
@@ -472,7 +544,11 @@ impl Operation for ListBucketSummariesV5Handler {
                 prefix,
                 size,
                 token,
-            } => return engine_page(req, engine, prefix, size, token).await,
+            } => {
+                return timeout(Duration::from_secs(10), engine_page(req, engine, prefix, size, token))
+                    .await
+                    .map_err(|_| s3_error!(ServiceUnavailable, "bucket engine discovery timed out"))?;
+            }
         };
         let input = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
         let (cred, owner) = authenticate_envelope_credentials_with_context(input, req.envelope()).await?;
@@ -727,24 +803,146 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bucket_summary_engine_page_stops_authorizing_after_one_extra_match() {
-        let mut checks = 0;
-        let names = (0..10_000).map(|index| format!("cache-{index:05}"));
-        let found = matching_buckets(
-            names,
+    async fn bucket_summary_engine_page_stops_at_the_next_visible_candidate() {
+        use std::cell::Cell;
+        use std::future::ready;
+
+        let names = (0..10_000).map(|index| format!("cache-{index:05}")).collect::<Vec<_>>();
+        let checks = Cell::new(0);
+        let reads = Cell::new(0);
+        let (first, cursor) = matching_buckets(
+            &names,
             1,
             false,
             |_| true,
-            |name| {
-                checks += 1;
-                std::future::ready((name != "cache-00001").then_some(name))
+            |name, check_engine| {
+                checks.set(checks.get() + 1);
+                if check_engine {
+                    reads.set(reads.get() + 1);
+                }
+                ready(Ok(match name {
+                    "cache-00000" if check_engine => Candidate::Match,
+                    "cache-00002" => Candidate::Hidden,
+                    _ => Candidate::Visible,
+                }))
             },
-            |name| std::future::ready(Ok((name != "cache-00002").then_some(name))),
         )
         .await
         .unwrap();
-        assert_eq!(found, ["cache-00000", "cache-00003"]);
-        assert_eq!(checks, 4);
+        assert_eq!(first, ["cache-00000"]);
+        assert_eq!(checks.get(), 4);
+        assert_eq!(reads.get(), 2);
+        assert_eq!(cursor, Some("cache-00003"));
+
+        let (last, cursor) = matching_buckets(
+            &names,
+            2,
+            false,
+            |name| name.starts_with("cache-0999") && name > "cache-09997",
+            |name, _| {
+                assert!(name >= "cache-09998", "unrelated permission check for {name}");
+                ready(Ok(Candidate::Match))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(last, ["cache-09998", "cache-09999"]);
+        assert_eq!(cursor, None);
+    }
+
+    #[tokio::test]
+    async fn bucket_summary_sparse_engine_pages_keep_reads_parallel_and_ordered() {
+        use std::cell::Cell;
+
+        let names = (0..32).map(|index| format!("cache-{index:02}")).collect::<Vec<_>>();
+        let active = Cell::new(0);
+        let peak = Cell::new(0);
+        let (active, peak) = (&active, &peak);
+        let read = |name, check_engine| async move {
+            active.set(active.get() + 1);
+            peak.set(peak.get().max(active.get()));
+            tokio::task::yield_now().await;
+            active.set(active.get() - 1);
+            Ok(if check_engine && matches!(name, "cache-00" | "cache-15" | "cache-16" | "cache-31") {
+                Candidate::Match
+            } else {
+                Candidate::Visible
+            })
+        };
+        let (first, cursor) = matching_buckets(&names, 2, true, |_| true, read).await.unwrap();
+        assert_eq!(first, ["cache-00", "cache-15"]);
+        assert_eq!(peak.get(), 8);
+        let start = cursor.expect("more matching buckets");
+        let (last, cursor) = matching_buckets(&names, 2, true, |name| name >= start, read).await.unwrap();
+        assert_eq!(last, ["cache-16", "cache-31"]);
+        assert_eq!(cursor, None);
+    }
+
+    #[tokio::test]
+    async fn bucket_summary_engine_empty_windows_are_bounded_and_resume_at_the_next_candidate() {
+        use std::cell::Cell;
+        use std::future::ready;
+
+        let names = (0..10_000).map(|i| format!("bucket-{i:05}")).collect::<Vec<_>>();
+        let reads = Cell::new(0);
+        let probe = |name, check_engine| {
+            reads.set(reads.get() + 1);
+            ready(Ok(match name {
+                "bucket-00500" => Candidate::Hidden,
+                "bucket-00501" if check_engine => Candidate::Match,
+                _ => Candidate::Visible,
+            }))
+        };
+        let (empty, next) = matching_buckets(&names, 1, false, |_| true, probe).await.unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(reads.get(), 500);
+        let start = next.expect("more candidates");
+        assert_eq!(start, "bucket-00500");
+        let (page, _) = matching_buckets(&names, 1, false, |name| name >= start, probe).await.unwrap();
+        assert_eq!(page, ["bucket-00501"]);
+        reads.set(0);
+        let (_, next) = matching_buckets(
+            &names,
+            1,
+            false,
+            |_| true,
+            |name, _| {
+                reads.set(reads.get() + 1);
+                ready(Ok(if name == "bucket-00000" {
+                    Candidate::Match
+                } else {
+                    Candidate::Hidden
+                }))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reads.get(), 500);
+        assert_eq!(next, Some("bucket-00500"));
+    }
+
+    #[tokio::test]
+    async fn bucket_summary_engine_page_never_continues_for_hidden_buckets() {
+        use std::future::ready;
+        let names = ["allowed", "denied-a", "denied-b"].map(str::to_owned);
+        let probe = |name, check_engine| {
+            ready(Ok(match (name, check_engine) {
+                ("allowed", true) => Candidate::Match,
+                ("allowed", false) => Candidate::Visible,
+                _ => Candidate::Hidden,
+            }))
+        };
+        let (page, cursor) = matching_buckets(&names, 1, false, |_| true, probe).await.unwrap();
+        assert_eq!(page, ["allowed"]);
+        assert_eq!(cursor, None);
+        let outside = matching_buckets(&names, 1, false, |name| name.starts_with("denied"), probe)
+            .await
+            .unwrap();
+        assert_eq!(outside, (Vec::new(), None));
+        let forbidden = matching_buckets(&names, 1, false, |_| false, |_, _| ready(Ok(Candidate::Hidden)))
+            .await
+            .unwrap_err();
+        assert_eq!(forbidden.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied);
     }
 
     #[test]

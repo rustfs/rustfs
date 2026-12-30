@@ -575,7 +575,11 @@ impl Operation for GetBucketSettingsV5Handler {
         let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidBucketName))?;
         check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
         let (selected, include_navigation) = settings_read(req.uri().query())?;
-        let store = authenticate_settings_request(&mut req).await?;
+        let store = if matches!(selected.as_slice(), [("engine", _)]) {
+            authenticate_engine_request(&mut req).await?
+        } else {
+            authenticate_settings_request(&mut req).await?
+        };
         let Ok(snapshot) = BucketSettingsSnapshot::read(Arc::clone(&store), bucket).await else {
             return unavailable(&req, bucket, &selected).await;
         };
@@ -653,6 +657,17 @@ impl Operation for GetBucketSettingsV5Handler {
         }
         owned_json_response(StatusCode::OK, &result)
     }
+}
+
+/// Only the direct root identity can skip policy evaluation on an Admin request.
+pub(super) async fn authenticate_engine_request(
+    req: &mut AdminRequest,
+) -> S3Result<Arc<crate::admin::storage_api::runtime::ECStore>> {
+    let store = authenticate_settings_request(req).await?;
+    let info = req.req_info_mut().ok_or_else(|| s3_error!(AccessDenied))?;
+    let cred = info.cred.as_ref().ok_or_else(|| s3_error!(AccessDenied))?;
+    info.is_owner = info.is_owner && cred.session_token.is_empty() && !cred.is_service_account();
+    Ok(store)
 }
 
 pub(super) async fn authenticate_settings_request(

@@ -40,12 +40,14 @@ An engine declares and implements the following. The contract types live in `cra
 
 ### Discovering a bucket's engine
 
-Admin API v5 advertises the `ENGINE` view on `GetBucketSettings` and `ListBucketSummaries` in `apiCapabilities`. Both read the persisted binding. An ordinary bucket reports `object`. An engine name such as `kv-cache` identifies the binding even when the local engine is offline. Neither view returns engine configuration or cache data.
+Admin API v5 advertises the `ENGINE` view on `GetBucketSettings` and `ListBucketSummaries` in `apiCapabilities`. A cluster advertises each view only when all management nodes agree on the API revision and enable its method. Both views read the persisted binding. An ordinary bucket reports `object`. An engine name such as `kv-cache` identifies the binding even when the local engine is offline. Neither view returns engine configuration or cache data.
 
 - To verify a known bucket, including after a successful S3 CreateBucket, call `GET /rustfs/admin/v5/buckets/my-cache/settings?view=ENGINE` and check the top-level `engine`. This requires `s3:GetBucketLocation` on that bucket. It works without permission to list buckets or read objects. A successful duplicate CreateBucket in the default region can leave the existing bucket on `object`.
 - To list visible KV buckets, call `GET /rustfs/admin/v5/bucketSummaries?view=ENGINE&engine=kv-cache&prefix=my-&pageSize=50`. The IAM rules match S3 ListBuckets. An explicit denial of `s3:ListAllMyBuckets` rejects the request. A grant covers all user buckets. Otherwise, only buckets with `s3:ListBucket` or `s3:GetBucketLocation` are visible. The server applies visibility, the optional case-sensitive name prefix and the exact engine name before counting results in ascending bucket name order.
 
-Each entry in `bucketSummaries` contains `name`, `bucket` and `engine`. Pass `nextPageToken` as `pageToken` with the same caller, engine and prefix until the response omits it. Page size defaults to 50 and is capped at 500. A caller with discovery permission can receive an empty page. A denied request returns HTTP 403, a missing bucket on an authorized lookup returns HTTP 404, and a failed metadata read or invalid binding returns HTTP 503. Clients should only infer the default engine from an explicit `object` value.
+Each entry in `bucketSummaries` contains `name`, `bucket` and `engine`. Pass `nextPageToken` as `pageToken` with the same caller, engine and prefix until the response omits it. Page size defaults to 50 and is capped at 500. Each request checks the engine of at most 500 candidates and has a 10-second deadline. A short or empty page can include a token when visible candidates remain. Continue until the token is absent.
+
+The listing skips deleted buckets, legacy entries without a verified identity, and buckets whose creation or retirement is in progress. A denied request returns HTTP 403, a missing bucket on an authorized lookup returns HTTP 404, and a failed metadata read or invalid binding returns HTTP 503. If a tag lookup or OPA request fails during listing, or the deadline expires, retry the same page after HTTP 503. Clients should only infer the default engine from an explicit `object` value.
 
 ### Request dispatch
 

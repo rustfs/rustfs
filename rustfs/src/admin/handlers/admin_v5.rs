@@ -2699,6 +2699,8 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "UpdateScannerConfig"
                     | "GetExpiryStatus"
                     | "GetUsageRecoveryIntent"
+                    | "ListBucketSummaries"
+                    | "GetBucketSettings"
                     | "GetBucketReplication"
                     | "GetOperation"
                     | "GetSiteReplication"
@@ -2923,7 +2925,12 @@ fn render_capabilities(enabled: Vec<&str>, single_node: bool, strict_paths: bool
         views.push(json!({"method": "GetSiteReplication", "views": ["BASIC", "HEALTH"]}));
     }
     if enabled.contains(&"ListBucketSummaries") {
-        views.push(json!({"method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG", "ENGINE"]}));
+        let supported: &[&str] = if single_node {
+            &["BASIC", "FULL", "CATALOG", "ENGINE"]
+        } else {
+            &["ENGINE"]
+        };
+        views.push(json!({"method": "ListBucketSummaries", "views": supported}));
     }
     for method in [
         "GetCluster",
@@ -2985,8 +2992,13 @@ fn render_capabilities(enabled: Vec<&str>, single_node: bool, strict_paths: bool
         features.push("BUCKET_QUOTA_REQUEST_ID");
     }
     if enabled.contains(&"GetBucketSettings") {
-        features.push("BUCKET_SETTINGS_NAVIGATION");
-        views.push(json!({"method": "GetBucketSettings", "views": ["NAVIGATION", "ENGINE"]}));
+        let supported: &[&str] = if single_node {
+            features.push("BUCKET_SETTINGS_NAVIGATION");
+            &["NAVIGATION", "ENGINE"]
+        } else {
+            &["ENGINE"]
+        };
+        views.push(json!({"method": "GetBucketSettings", "views": supported}));
     }
     let has_settings_write = enabled.contains(&"GetBucketSettings") && enabled.contains(&"UpdateBucketSettings");
     if has_settings_write && enabled.contains(&"ClearBucketSetting") {
@@ -3191,6 +3203,40 @@ mod tests {
             capabilities(false, &[]),
             json!({"name": "apiCapabilities", "apiVersion": "v5", "methods": []})
         );
+    }
+
+    #[test]
+    fn bucket_engine_views_require_cluster_agreement_per_method() {
+        let all = cluster_methods(&[]);
+        let current = peer_capabilities(&all);
+        let negotiate =
+            |peers: &[AdminV5PeerCapabilities]| render_capabilities(intersect_peer_methods(all.clone(), peers), false, false);
+        let full = negotiate(std::slice::from_ref(&current));
+        assert!(
+            !full["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("BUCKET_SETTINGS_NAVIGATION"))
+        );
+        for method in ["GetBucketSettings", "ListBucketSummaries"] {
+            let view = json!({"method":method, "views":["ENGINE"]});
+            assert!(full["supportedViews"].as_array().unwrap().contains(&view));
+            let limited = peer_capabilities(&cluster_methods(&[method.to_owned()]));
+            let reduced = negotiate(&[current.clone(), limited]);
+            assert!(!reduced["methods"].as_array().unwrap().contains(&json!(method)));
+            assert!(
+                !reduced["supportedViews"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["method"] == method)
+            );
+            let local = intersect_peer_methods(cluster_methods(&[method.to_owned()]), std::slice::from_ref(&current));
+            assert!(!local.contains(&method));
+        }
+        let mut old = current.clone();
+        old.contract_revision.clear();
+        assert!(negotiate(&[current, old]).get("supportedViews").is_none());
     }
 
     #[test]

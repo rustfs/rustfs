@@ -1249,9 +1249,11 @@ impl BucketMetadata {
     }
 
     pub(crate) fn tags_for_policy(&self, bucket: &str) -> Result<HashMap<String, String>> {
-        let Some(tagging) =
-            ConfigState::of(&self.tagging_config_xml, &self.tagging_config).require(bucket, BUCKET_TAGGING_CONFIG)?
-        else {
+        self.checked_policy_tags(bucket, &self.tagging_config)
+    }
+
+    pub(super) fn checked_policy_tags(&self, bucket: &str, config: &Option<Tagging>) -> Result<HashMap<String, String>> {
+        let Some(tagging) = ConfigState::of(&self.tagging_config_xml, config).require(bucket, BUCKET_TAGGING_CONFIG)? else {
             return Ok(HashMap::new());
         };
         let unreadable = || unreadable_config_error(bucket, BUCKET_TAGGING_CONFIG, self.tagging_config_xml.len());
