@@ -1254,6 +1254,10 @@ impl ObjectLockDiagGuard {
         }
     }
 
+    pub(crate) fn is_released(&self) -> bool {
+        self.guard.as_ref().is_released() || self.target.as_ref().is_some_and(|guard| guard.is_released())
+    }
+
     pub(crate) fn is_lock_lost(&self) -> bool {
         self.target.as_ref().is_some_and(|target| target.is_lock_lost()) || self.guard.as_ref().is_lock_lost() || {
             #[cfg(test)]

@@ -1651,19 +1651,18 @@ pub(crate) fn cleanup_retired_bucket_ledger(store: Arc<ECStore>, bucket: &str, i
                 });
             }
             let control = reconcile_control_object(&object, retired);
-            match store
-                .delete_object(
-                    RUSTFS_META_BUCKET,
-                    &control,
-                    ObjectOptions {
-                        no_lock: true,
-                        ..Default::default()
-                    },
-                )
-                .await
-            {
+            // The scanner owns a separate lock. Serialize only with an
+            // actual publication of the throttle, never the full scan.
+            let mut delete = ObjectOptions::default();
+            delete.add_namespace_lock_guard(&guard);
+            match store.delete_object(RUSTFS_META_BUCKET, &control, delete).await {
                 Ok(_) => {}
                 Err(error) if is_err_object_not_found(&error) => {}
+                Err(StorageError::SlowDown)
+                    if crate::core::pools::pool_meta_has_active_decommission(&*store.pool_meta.read().await) =>
+                {
+                    confirm_retired_quota_control_absent(&store, &control, &guard).await?;
+                }
                 Err(error) => return Err(error),
             }
             let allocator_prefix = format!("{object}.allocator.{retired}.");
@@ -1694,6 +1693,37 @@ pub(crate) fn cleanup_retired_bucket_ledger(store: Arc<ECStore>, bucket: &str, i
             Err(error) => Err(error),
         }
     })
+}
+
+// A missing-key DELETE cannot reclaim orphaned data on a suspended pool.
+// Only the retired incarnation's optional throttle may settle that refusal
+// by proving absence on every drive, including the decommission source.
+async fn confirm_retired_quota_control_absent(store: &ECStore, control: &str, ledger: &NamespaceLockGuard) -> Result<()> {
+    if store.ctx.lock_manager().is_disabled() {
+        return Err(StorageError::SlowDown);
+    }
+
+    // Lock order: lifecycle, ledger, control object (fixed, then hashed
+    // domains). Reconciliation drops the control writer before taking a
+    // configuration snapshot or a ledger lock.
+    let mut opts = ObjectOptions::default();
+    let guards = store
+        .acquire_all_object_read_locks("quota_ledger_retirement", RUSTFS_META_BUCKET, control, &mut opts)
+        .await?;
+    for pool in &store.pools {
+        let set = pool.get_disks_by_key(control);
+        if set
+            .load_file_info_versions_exact(RUSTFS_META_BUCKET, control)
+            .await?
+            .is_some()
+        {
+            return Err(StorageError::SlowDown);
+        }
+    }
+    if ledger.is_lock_lost() || ledger.is_released() || guards.iter().any(|guard| guard.is_lock_lost() || guard.is_released()) {
+        return Err(StorageError::SlowDown);
+    }
+    Ok(())
 }
 
 /// Delete all metadata objects under `prefix` in `RUSTFS_META_BUCKET` using an
@@ -1990,14 +2020,21 @@ impl ReconcileJob {
         reconcile_control_object(&ledger_object(&self.bucket), self.bucket_incarnation)
     }
 
+    // This is a namespace lock only. The durable throttle stays at its
+    // original key, where deletion and migration fence the physical write.
+    fn owner_object(&self) -> String {
+        format!("quota-reconcile-owner/{}/{}", self.bucket, self.bucket_incarnation)
+    }
+
     fn save_control<'a>(
         &'a self,
         object: &'a str,
         control: &'a ReconcileControl,
         guard: &'a Arc<NamespaceLockGuard>,
+        owner: &'a NamespaceLockGuard,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            if guard.is_lock_lost() {
+            if guard.is_lock_lost() || guard.is_released() || owner.is_lock_lost() || owner.is_released() {
                 return Err(StorageError::SlowDown);
             }
             let mut opts = ObjectOptions {
@@ -2007,6 +2044,9 @@ impl ReconcileJob {
             };
             let _ = opts.set_quota_admission(0, u64::MAX);
             opts.add_owned_write_lock(Arc::clone(guard), RUSTFS_META_BUCKET, object);
+            if let Some(signal) = crate::core::pools::decommission_lock_lost_signal(owner) {
+                opts.add_namespace_lock_lost_signal(signal);
+            }
             opts.write_completion = crate::object_api::WriteCompletion::TailDrained;
             save_config_with_opts(Arc::clone(&self.store), object, serde_json::to_vec(control)?, &opts).await
         })
@@ -2014,6 +2054,12 @@ impl ReconcileJob {
 
     fn run(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
+            // Own the scan independently of the two short control writes.
+            // Neither control critical section takes lifecycle or ledger locks.
+            let ownership = self.store.new_ns_lock(RUSTFS_META_BUCKET, &self.owner_object()).await?;
+            let Ok(owner) = ownership.get_write_lock_quiet(Duration::from_millis(50)).await else {
+                return Ok(());
+            };
             let control_object = self.control_object();
             let lock = self.store.new_ns_lock(RUSTFS_META_BUCKET, &control_object).await?;
             let Ok(guard) = lock.get_write_lock_quiet(Duration::from_millis(50)).await else {
@@ -2038,6 +2084,12 @@ impl ReconcileJob {
                 Err(StorageError::ConfigNotFound) => {}
                 Err(error) => return Err(error),
             }
+            // A queued job may not start until after retirement has removed
+            // its throttle. The control writer serializes this check with
+            // cleanup, which follows durable retirement publication.
+            if crate::bucket::retirement::is_retired(Arc::clone(&self.store), &self.bucket, self.bucket_incarnation).await? {
+                return Err(StorageError::PreconditionFailed);
+            }
             fence_namespace_mutations(&self.store, RUSTFS_META_BUCKET, &control_object, None).await?;
             let mut control = ReconcileControl {
                 bucket_incarnation: self.bucket_incarnation,
@@ -2045,16 +2097,25 @@ impl ReconcileJob {
                 next_attempt_at: now.saturating_add(RECONCILE_RETRY_SECONDS),
             };
             // Persist the throttle before work, including bootstrap and failed scans.
-            self.save_control(&control_object, &control, &guard).await?;
-            let result = self.scan_and_publish(&guard).await;
+            self.save_control(&control_object, &control, &guard, &owner).await?;
+            drop(guard);
+            let result = self.scan_and_publish(&owner).await;
             // The throttle outlives a successful scan on purpose: denied requests
             // keep scheduling the job, and they must not rescan a full bucket more
             // than once per interval. A scan refused because the bucket generation
             // or its quota no longer matches writes nothing back: the retirement
             // cleanup may already have removed this object.
             if !matches!(result, Err(StorageError::PreconditionFailed)) {
+                let guard = Arc::new(lock.get_write_lock(get_lock_acquire_timeout()).await?);
+                // Retirement or a replacement can win while the scan runs.
+                // Never recreate a removed throttle or overwrite a different revision.
+                match read_config_no_lock(Arc::clone(&self.store), &control_object).await {
+                    Ok(bytes) if bytes == serde_json::to_vec(&control)? => {}
+                    Ok(_) | Err(StorageError::ConfigNotFound) => return result,
+                    Err(error) => return Err(error),
+                }
                 control.next_attempt_at = now_unix().saturating_add(RECONCILE_RETRY_SECONDS);
-                self.save_control(&control_object, &control, &guard).await?;
+                self.save_control(&control_object, &control, &guard, &owner).await?;
             }
             result
         })
@@ -3885,7 +3946,7 @@ pub fn retry_quota_reconciliation_for_test(store: Arc<ECStore>, bucket: &str) ->
                     let mut control: ReconcileControl = serde_json::from_slice(&bytes)?;
                     control.next_attempt_at = 0;
                     fence_namespace_mutations(&store, RUSTFS_META_BUCKET, &object, None).await?;
-                    job.save_control(&object, &control, &guard).await?;
+                    job.save_control(&object, &control, &guard, &guard).await?;
                 }
                 Err(StorageError::ConfigNotFound) => {}
                 Err(error) => return Err(error),
@@ -4321,11 +4382,13 @@ mod tests {
         fence_namespace_mutations(&job.store, RUSTFS_META_BUCKET, &object, None)
             .await
             .expect("control fence");
-        job.save_control(&object, &control, &guard).await.expect("advance test clock");
+        job.save_control(&object, &control, &guard, &guard)
+            .await
+            .expect("advance test clock");
     }
 
     async fn wait_for_reconcile_owner(job: &ReconcileJob) {
-        let object = job.control_object();
+        let object = job.owner_object();
         let lock = job.store.new_ns_lock(RUSTFS_META_BUCKET, &object).await.expect("owner lock");
         let _guard = tokio::time::timeout(Duration::from_secs(10), lock.get_write_lock(get_lock_acquire_timeout()))
             .await
@@ -5335,6 +5398,47 @@ mod tests {
             async move { job.run().await }
         });
         pause.reached().await;
+        let owner = job
+            .store
+            .new_ns_lock(RUSTFS_META_BUCKET, &job.owner_object())
+            .await
+            .expect("scan owner lock");
+        assert!(
+            matches!(
+                owner.get_write_lock_quiet(Duration::from_millis(50)).await,
+                Err(rustfs_lock::LockError::Timeout { .. } | rustfs_lock::LockError::AlreadyLocked { .. })
+            ),
+            "the paused worker must retain exclusive scan ownership"
+        );
+        let control = job.control_object();
+        {
+            let lock = job
+                .store
+                .new_ns_lock(RUSTFS_META_BUCKET, &control)
+                .await
+                .expect("control lock");
+            let _writer = lock
+                .get_write_lock_quiet(Duration::from_secs(1))
+                .await
+                .expect("the scan must not hold the control key");
+            let bytes = read_ledger_record(Arc::clone(&job.store), &control)
+                .await
+                .expect("initial throttle");
+            let throttle: ReconcileControl = serde_json::from_slice(&bytes).expect("valid throttle");
+            assert_eq!(throttle.bucket_incarnation, job.bucket_incarnation);
+        }
+        let assert_old_control_absent = async || {
+            for pool in &job.store.pools {
+                assert!(
+                    pool.get_disks_by_key(&control)
+                        .load_file_info_versions_exact(RUSTFS_META_BUCKET, &control)
+                        .await
+                        .expect("check the retired throttle on every drive")
+                        .is_none(),
+                    "retired throttle must remain absent"
+                );
+            }
+        };
         job.store
             .delete_object(&job.bucket, "seed", ObjectOptions::default())
             .await
@@ -5343,6 +5447,7 @@ mod tests {
             .delete_bucket(&job.bucket, &DeleteBucketOptions::default())
             .await
             .expect("retire bucket while scan is paused");
+        assert_old_control_absent().await;
         job.store
             .make_bucket(&job.bucket, &MakeBucketOptions::default())
             .await
@@ -5357,6 +5462,11 @@ mod tests {
             .expect("replacement quota");
         pause.0.release.notify_one();
         assert!(worker.await.expect("old worker join").is_err(), "old incarnation must not publish");
+        assert!(
+            matches!(job.run().await, Err(StorageError::PreconditionFailed)),
+            "a queued job cannot recreate a retired control"
+        );
+        assert_old_control_absent().await;
         assert!(matches!(
             load_ledger_locked(Arc::clone(&job.store), &ledger_object(&job.bucket)).await,
             Err(StorageError::ConfigNotFound)
@@ -7667,6 +7777,53 @@ mod tests {
             .put_object(&bucket, "after-delete-object", &mut after_delete, &opts)
             .await
             .expect("multi-pool sharded quota must recount and reclaim deleted bytes instead of permanent lockout");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn issue_11028_retired_quota_control_requires_all_drives_and_live_guards() {
+        let (_dirs, store, _peer) =
+            Box::pin(crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None)).await;
+        store
+            .ctx
+            .update_erasure_type(crate::layout::endpoints::SetupType::Erasure)
+            .await;
+        let ledger = ledger_object("retired-control");
+        let control = reconcile_control_object(&ledger, Uuid::new_v4());
+        let lock = store.new_ns_lock(RUSTFS_META_BUCKET, &ledger).await.expect("ledger lock");
+        let mut guard = lock.get_write_lock(get_lock_acquire_timeout()).await.expect("ledger writer");
+        confirm_retired_quota_control_absent(&store, &control, &guard)
+            .await
+            .expect("all drives report missing");
+
+        let set = store.pools[0].get_disks_by_key(&control);
+        let disk = set.disks.write().await[1].take().expect("second source disk");
+        let unavailable = confirm_retired_quota_control_absent(&store, &control, &guard).await;
+        set.disks.write().await[1] = Some(disk);
+        assert!(matches!(unavailable, Err(StorageError::DiskNotFound)), "{unavailable:?}");
+
+        assert!(guard.release());
+        assert!(matches!(
+            confirm_retired_quota_control_absent(&store, &control, &guard).await,
+            Err(StorageError::SlowDown)
+        ));
+        let guard = lock
+            .get_write_lock(get_lock_acquire_timeout())
+            .await
+            .expect("new ledger writer");
+        crate::config::com::save_config(Arc::clone(&store.pools[1]), &control, b"{}".to_vec())
+            .await
+            .expect("seed only the other pool");
+        assert!(matches!(
+            confirm_retired_quota_control_absent(&store, &control, &guard).await,
+            Err(StorageError::SlowDown)
+        ));
+        assert_eq!(
+            read_config_no_lock(Arc::clone(&store.pools[1]), &control)
+                .await
+                .expect("preserved control"),
+            b"{}"
+        );
     }
 
     #[tokio::test]

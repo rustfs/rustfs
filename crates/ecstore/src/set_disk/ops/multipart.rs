@@ -7770,6 +7770,9 @@ impl SetDisks {
         let commit_version_id = opts.version_id.clone();
         let commit_namespace_lock_fence = opts.namespace_lock_fence.clone();
         let commit_bucket_lifecycle_lock_fence = opts.bucket_lifecycle_lock_fence.clone();
+        // A detached metadata move must keep its prefix reader until the
+        // last physical rename, even if the caller stops waiting.
+        let commit_lent_fence = opts.bucket_lifecycle_lock_owner.clone();
         let commit_is_versioned = opts.versioned || opts.version_suspended;
         let commit_capacity_scope_token = opts.capacity_scope_token;
         let commit_object_lock_guard = object_lock_guard.take().map(Arc::new);
@@ -7934,6 +7937,7 @@ impl SetDisks {
                 crate::set_disk::core::io_primitives::RenameDataFenceOptions::new(write_quorum, None)
                     .with_multipart_proof_authority(commit_set.multipart_proof_verification_context())
                     .with_multipart_commit_owner(multipart_commit_owner)
+                    .with_lent_fence(commit_lent_fence)
                     .with_namespace_commit_guard(
                         (!crate::bucket::utils::is_meta_bucketname(&commit_bucket))
                             .then(|| commit_set.ctx.begin_namespace_commit_for_bucket(&commit_bucket)),

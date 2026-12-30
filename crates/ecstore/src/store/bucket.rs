@@ -2157,20 +2157,50 @@ impl ECStore {
         if deleted { Ok(()) } else { Err(StorageError::VolumeNotFound) }
     }
 
+    // Lock order: publication, user lifecycle, metadata transaction, user
+    // namespace, catalog prefix, then exact system objects. Take the writer
+    // before physical deletion so a busy migration cannot strand a live
+    // catalog behind a best-effort metadata cleanup.
+    async fn acquire_catalog_cleanup_writer(&self, bucket: &str) -> Result<rustfs_lock::NamespaceLockGuard> {
+        let hash = crate::bucket::metadata::table_catalog_path_hash(bucket);
+        let object = crate::core::pools::table_catalog_cleanup_lock_object(&hash);
+        let lock = self.new_ns_lock(RUSTFS_META_BUCKET, &object).await?;
+        lock.get_write_lock(get_lock_acquire_timeout())
+            .await
+            .map_err(StorageError::Lock)
+    }
+
     async fn cleanup_deleted_bucket_metadata(
         &self,
         bucket: &str,
         include_deleted_marker: bool,
         guard: Option<&rustfs_lock::NamespaceLockGuard>,
+        catalog: &rustfs_lock::NamespaceLockGuard,
     ) -> Result<()> {
+        let mut catalog_result = Ok(());
         for prefix in bucket_delete_metadata_cleanup_prefixes(bucket) {
-            await_bucket_namespace_operation(
+            let sweep = await_bucket_namespace_operation(
                 guard,
                 bucket,
                 "deleted bucket metadata cleanup",
                 self.delete_all(RUSTFS_META_BUCKET, prefix.as_str()),
-            )
-            .await?;
+            );
+            if prefix.starts_with(crate::bucket::metadata::BUCKET_TABLE_CATALOG_META_PREFIX) {
+                // Losing this narrower grant must not prevent cleanup of
+                // independent bucket metadata behind the lifecycle writer.
+                catalog_result = match crate::core::pools::decommission_lock_lost_signal(catalog) {
+                    Some(signal) => tokio::select! {
+                        biased;
+                        _ = signal.notified() => Err(StorageError::SlowDown),
+                        result = sweep => result,
+                    },
+                    // A disabled local lock has no grant to revoke. Metadata
+                    // movement refuses it, but ordinary deletion still works.
+                    None => sweep.await,
+                };
+            } else {
+                sweep.await?;
+            }
         }
 
         if include_deleted_marker {
@@ -2192,7 +2222,7 @@ impl ECStore {
         )
         .await?;
         runtime_sources::delete_bucket_monitor_entry(bucket);
-        Ok(())
+        catalog_result
     }
 
     async fn delete_bucket_metadata_prefixes_strict(
@@ -2201,8 +2231,27 @@ impl ECStore {
         include_deleted_marker: bool,
         options: &ObjectOptions,
     ) -> Result<()> {
+        let root = format!("{BUCKET_META_PREFIX}/{bucket}");
         for prefix in bucket_delete_metadata_cleanup_prefixes(bucket) {
-            self.delete_prefix(RUSTFS_META_BUCKET, &prefix, options).await?;
+            let catalog = prefix.starts_with(crate::bucket::metadata::BUCKET_TABLE_CATALOG_META_PREFIX);
+            if catalog || prefix == root {
+                // Descendants can hash to sets other than the root's. Keep
+                // individual record deletes and replacement proofs separate.
+                let mut sweep = options.clone();
+                sweep.delete_prefix_object = false;
+                let _catalog_writer = if catalog {
+                    let guard = self.acquire_catalog_cleanup_writer(bucket).await?;
+                    if let Some(signal) = crate::core::pools::decommission_lock_lost_signal(&guard) {
+                        sweep.add_namespace_lock_lost_signal(signal);
+                    }
+                    Some(guard)
+                } else {
+                    None
+                };
+                self.delete_prefix(RUSTFS_META_BUCKET, &prefix, &sweep).await?;
+            } else {
+                self.delete_prefix(RUSTFS_META_BUCKET, &prefix, options).await?;
+            }
         }
 
         if include_deleted_marker {
@@ -2279,6 +2328,7 @@ impl ECStore {
                 async {
                     #[cfg(test)]
                     pause_bucket_creation(bucket, BucketCreationPausePoint::BeforeRollbackPhysicalDeletion).await;
+                    let catalog = self.acquire_catalog_cleanup_writer(bucket).await?;
                     let rollback_opts = DeleteBucketOptions {
                         no_lock: true,
                         no_recreate: true,
@@ -2298,7 +2348,10 @@ impl ECStore {
                     }
                     #[cfg(test)]
                     pause_bucket_creation(bucket, BucketCreationPausePoint::BeforeRollbackMetadataCleanup).await;
-                    if let Err(err) = self.cleanup_deleted_bucket_metadata(bucket, false, namespace_guard).await {
+                    if let Err(err) = self
+                        .cleanup_deleted_bucket_metadata(bucket, false, namespace_guard, &catalog)
+                        .await
+                    {
                         warn!(
                             bucket = %bucket,
                             error = ?err,
@@ -3712,6 +3765,14 @@ impl ECStore {
         #[cfg(test)]
         crate::cluster::rpc::peer_s3_client::pause_after_delete_bucket_empty_scan().await;
 
+        let catalog = await_bucket_lifecycle_operation(
+            bucket_lifecycle_guard.as_deref(),
+            ns_guard.as_deref(),
+            bucket,
+            "catalog cleanup lock acquisition",
+            self.acquire_catalog_cleanup_writer(bucket),
+        )
+        .await?;
         if sr_mark_delete {
             await_bucket_lifecycle_operation(
                 bucket_lifecycle_guard.as_deref(),
@@ -3851,7 +3912,7 @@ impl ECStore {
         self.cleanup_bucket_usage_best_effort(bucket, ns_guard.as_ref()).await;
 
         if let Err(err) = self
-            .cleanup_deleted_bucket_metadata(bucket, sr_purge, ns_guard.as_deref())
+            .cleanup_deleted_bucket_metadata(bucket, sr_purge, ns_guard.as_deref(), &catalog)
             .await
         {
             warn!(
@@ -5953,11 +6014,20 @@ mod tests {
         drives_per_pool: &[usize],
         standard_parity: Option<usize>,
     ) -> (tempfile::TempDir, Arc<ECStore>) {
+        setup_bucket_test_sets(instance_ctx, drives_per_pool, standard_parity, 1).await
+    }
+
+    async fn setup_bucket_test_sets(
+        instance_ctx: Arc<InstanceContext>,
+        drives_per_pool: &[usize],
+        standard_parity: Option<usize>,
+        set_count: usize,
+    ) -> (tempfile::TempDir, Arc<ECStore>) {
         let temp_dir = tempfile::tempdir().expect("multi-pool bucket test directory should be created");
         let mut pools = Vec::new();
         for (pool_index, &drive_count) in drives_per_pool.iter().enumerate() {
             let mut endpoints = Vec::new();
-            for disk_index in 0..drive_count {
+            for disk_index in 0..set_count * drive_count {
                 let disk_path = temp_dir.path().join(format!("pool{pool_index}-disk{disk_index}"));
                 tokio::fs::create_dir_all(&disk_path)
                     .await
@@ -5965,13 +6035,13 @@ mod tests {
                 let mut endpoint =
                     Endpoint::try_from(disk_path.to_str().expect("disk path should be utf8")).expect("endpoint should parse");
                 endpoint.set_pool_index(pool_index);
-                endpoint.set_set_index(0);
-                endpoint.set_disk_index(disk_index);
+                endpoint.set_set_index(disk_index / drive_count);
+                endpoint.set_disk_index(disk_index % drive_count);
                 endpoints.push(endpoint);
             }
             pools.push(PoolEndpoints {
                 legacy: false,
-                set_count: 1,
+                set_count,
                 drives_per_set: drive_count,
                 endpoints: Endpoints::from(endpoints),
                 cmd_line: format!("bucket-test-pool-{pool_index}"),
@@ -6793,6 +6863,66 @@ mod tests {
         assert!(matches!(err, StorageError::BucketNotEmpty(bucket) if bucket == "table-bucket"));
         assert!(validate_table_bucket_delete_allowed("table-bucket", true, false).is_ok());
         assert!(validate_table_bucket_delete_allowed("regular-bucket", false, true).is_ok());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn issue_11028_strict_catalog_sweep_reaches_children_on_other_sets() {
+        check_strict_bucket_sweep(Arc::new(InstanceContext::new())).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn issue_11028_strict_catalog_sweep_preserves_lock_disabled_cleanup() {
+        let ctx = InstanceContext::with_lock_manager_for_test(Arc::new(rustfs_lock::GlobalLockManager::Disabled(
+            rustfs_lock::DisabledLockManager::new(),
+        )));
+        check_strict_bucket_sweep(Arc::new(ctx)).await;
+    }
+
+    async fn check_strict_bucket_sweep(ctx: Arc<InstanceContext>) {
+        let (_dir, store) = setup_bucket_test_sets(ctx, &[4], Some(2), 2).await;
+        let pool = &store.pools[0];
+        let bucket = "catalog-cleanup";
+        let root = table_bucket_catalog_metadata_prefix(bucket);
+        let root_set = pool.get_disks_by_key(&root);
+        let child = (0..64)
+            .map(|i| format!("{root}/namespaces/ns{i}/namespace-entry.json"))
+            .find(|key| !Arc::ptr_eq(&pool.get_disks_by_key(key), &root_set))
+            .expect("select a catalog entry on the other set");
+        let neighbor = format!("{}/table-bucket.json", table_bucket_catalog_metadata_prefix("unrelated"));
+        let metadata_root = format!("{BUCKET_META_PREFIX}/{bucket}");
+        let metadata_set = pool.get_disks_by_key(&metadata_root);
+        let record = (0..64)
+            .map(|i| format!("{metadata_root}/hourly-lifecycle/{i}.json"))
+            .find(|key| !Arc::ptr_eq(&pool.get_disks_by_key(key), &metadata_set))
+            .expect("select bucket metadata on another set");
+        for key in [&child, &record, &neighbor] {
+            pool.put_object(
+                RUSTFS_META_BUCKET,
+                key,
+                &mut PutObjReader::from_vec(b"catalog".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("seed catalog record");
+        }
+        let options = ObjectOptions {
+            delete_prefix_object: true,
+            ..Default::default()
+        };
+        store
+            .delete_bucket_metadata_prefixes_strict(bucket, false, &options)
+            .await
+            .expect("strict sweep");
+        for (key, present) in [(&child, false), (&record, false), (&neighbor, true)] {
+            let versions = pool
+                .get_disks_by_key(key)
+                .load_file_info_versions_exact(RUSTFS_META_BUCKET, key)
+                .await
+                .expect("exact lookup");
+            assert_eq!(versions.is_some(), present, "{key}");
+        }
     }
 
     #[test]

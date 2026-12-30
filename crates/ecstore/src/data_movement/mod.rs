@@ -33,7 +33,7 @@ use crate::storage_api_contracts::{
     namespace::NamespaceLocking as _,
     object::{HTTPPreconditions, ObjectOperations as _},
 };
-use crate::store::{DecommissionFixedReadAnchor, ECStore, SourceCleanupMutationFence};
+use crate::store::{BucketIncarnationFenceGuard, DecommissionFixedReadAnchor, ECStore, SourceCleanupMutationFence};
 use bytes::Bytes;
 use futures::FutureExt as _;
 use rustfs_filemeta::shard_integrity::{
@@ -1796,6 +1796,7 @@ pub(crate) enum SourceCleanupError {
 
 #[derive(Clone, Default)]
 pub(crate) struct SourceCleanupBucketFence<'a> {
+    pub(crate) metadata_owner: Option<Arc<BucketIncarnationFenceGuard>>,
     pub(crate) expected_incarnation_id: Option<uuid::Uuid>,
     pub(crate) lifecycle_guard: Option<&'a rustfs_lock::NamespaceLockGuard>,
     pub(crate) namespace_lock_lost_signal: Option<Arc<rustfs_lock::distributed_lock::LockLostSignal>>,
@@ -2053,6 +2054,9 @@ pub(crate) async fn cleanup_source_entry_if_unchanged(
     if let Some(bucket_lifecycle_guard) = bucket_fence.lifecycle_guard {
         opts.add_bucket_lifecycle_lock_guard(bucket_lifecycle_guard);
     }
+    if let Some(owner) = bucket_fence.metadata_owner {
+        owner.attach_owner_to_object_options(&mut opts);
+    }
     if let Some(signal) = bucket_fence.namespace_lock_lost_signal {
         opts.add_namespace_lock_lost_signal(signal);
     }
@@ -2153,9 +2157,9 @@ async fn data_movement_target_has_write_quorum(
 }
 
 pub(crate) fn decommission_system_record_kind(bucket: &str, object: &str) -> Option<&'static str> {
-    if bucket != crate::disk::RUSTFS_META_BUCKET {
-        return None;
-    }
+    let prefix = crate::core::pools::decommission_meta_record_prefix(bucket, object)?;
+    // Specific labels refine diagnostics and incarnation checks, never the
+    // scope of protection. Unknown records under a migrated root are live too.
     if let Some(kind) = crate::bucket::migration::legacy_iam_migration_record_kind(object) {
         return Some(kind);
     }
@@ -2175,19 +2179,15 @@ pub(crate) fn decommission_system_record_kind(bucket: &str, object: &str) -> Opt
             return Some(kind);
         }
     }
-    let (name, file) = object
-        .strip_prefix(crate::disk::BUCKET_META_PREFIX)?
-        .strip_prefix('/')?
-        .split_once('/')?;
-    if crate::store::utils::is_reserved_or_invalid_bucket(name, false) {
-        return None;
+    if let Some((_, file)) = crate::core::pools::decommission_bucket_metadata_path(bucket, object) {
+        return Some(match file {
+            crate::bucket::metadata::BUCKET_METADATA_FILE => "bucket metadata",
+            crate::bucket::metadata::BUCKET_INCARNATION_FILE => "bucket incarnation",
+            ".replication/resync.bin" => "replication resync",
+            _ => prefix,
+        });
     }
-    match file {
-        crate::bucket::metadata::BUCKET_METADATA_FILE => Some("bucket metadata"),
-        crate::bucket::metadata::BUCKET_INCARNATION_FILE => Some("bucket incarnation"),
-        ".replication/resync.bin" => Some("replication resync"),
-        _ => None,
-    }
+    Some(prefix)
 }
 
 /// A concurrent legacy import could create the same system record on two
@@ -2623,12 +2623,41 @@ fn data_movement_part_upload_failure_stage(err: &Error) -> &'static str {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn migrate_decommission_object(
     store: Arc<ECStore>,
     pool_idx: usize,
     bucket: String,
     rd: GetObjectReader,
     source_bucket_incarnation_id: Option<uuid::Uuid>,
+    op_label: &str,
+    capacity_owner: Option<DecommissionCapacityOwner>,
+) -> Result<DataMovementCopy> {
+    migrate_decommission_object_fenced(
+        store,
+        pool_idx,
+        bucket,
+        rd,
+        source_bucket_incarnation_id.map(DecommissionCopyBucketFence::Incarnation),
+        op_label,
+        capacity_owner,
+    )
+    .await
+}
+
+pub(crate) enum DecommissionCopyBucketFence {
+    Incarnation(uuid::Uuid),
+    // The copy runs in its own task. Retain the lease even if the entry
+    // future is dropped while cancellation is propagating to that task.
+    Metadata(Arc<BucketIncarnationFenceGuard>),
+}
+
+pub(crate) async fn migrate_decommission_object_fenced(
+    store: Arc<ECStore>,
+    pool_idx: usize,
+    bucket: String,
+    rd: GetObjectReader,
+    bucket_fence: Option<DecommissionCopyBucketFence>,
     op_label: &str,
     capacity_owner: Option<DecommissionCapacityOwner>,
 ) -> Result<DataMovementCopy> {
@@ -2649,6 +2678,15 @@ pub(crate) async fn migrate_decommission_object(
         return Err(Error::FileNotFound);
     }
 
+    let (source_bucket_incarnation_id, metadata_owner) = match bucket_fence {
+        Some(DecommissionCopyBucketFence::Incarnation(id)) => (Some(id), None),
+        Some(DecommissionCopyBucketFence::Metadata(owner)) => (None, Some(owner)),
+        None => (None, None),
+    };
+    let lifecycle_loss = metadata_owner
+        .as_ref()
+        .and_then(|owner| owner.namespace_lock_guard())
+        .and_then(crate::core::pools::decommission_lock_lost_signal);
     migrate_object_inner(
         store,
         pool_idx,
@@ -2656,7 +2694,8 @@ pub(crate) async fn migrate_decommission_object(
         rd,
         source_bucket_incarnation_id,
         op_label,
-        None,
+        lifecycle_loss,
+        metadata_owner,
         capacity_owner,
         Some(mutation_fence),
     )
@@ -2695,6 +2734,7 @@ pub(crate) async fn migrate_object_with_lock_lost_signal(
         lock_lost_signal,
         None,
         None,
+        None,
     )
     .await
 }
@@ -2708,6 +2748,7 @@ async fn migrate_object_inner(
     source_bucket_incarnation_id: Option<uuid::Uuid>,
     op_label: &str,
     lock_lost_signal: Option<Arc<rustfs_lock::distributed_lock::LockLostSignal>>,
+    metadata_owner: Option<Arc<BucketIncarnationFenceGuard>>,
     capacity_owner: Option<DecommissionCapacityOwner>,
     mutation_fence: Option<DecommissionFixedReadAnchor>,
 ) -> Result<DataMovementCopy> {
@@ -2998,6 +3039,9 @@ async fn migrate_object_inner(
                     capacity_owner.apply_to(&mut complete_multipart_opts);
                 }
                 complete_multipart_opts.expected_bucket_incarnation_id = expected_bucket_incarnation_id;
+                if let Some(owner) = metadata_owner.as_ref() {
+                    Arc::clone(owner).attach_owner_to_object_options(&mut complete_multipart_opts);
+                }
                 if let Some(signal) = lock_lost_signal.as_ref() {
                     complete_multipart_opts.add_namespace_lock_lost_signal(Arc::clone(signal));
                 }
@@ -3235,6 +3279,9 @@ async fn migrate_object_inner(
             capacity_owner.apply_to(&mut put_opts);
         }
         put_opts.expected_bucket_incarnation_id = source_bucket_incarnation_id;
+        if let Some(owner) = metadata_owner {
+            owner.attach_owner_to_object_options(&mut put_opts);
+        }
         if let Some(signal) = lock_lost_signal {
             put_opts.add_namespace_lock_lost_signal(signal);
         }
@@ -3438,7 +3485,13 @@ mod tests {
             ("config/tier-config.bin", true),
             ("config/mfa/person/totp.json", true),
             ("config/iam/plugin-delegations/v1/app/owner.json", true),
-            ("config/unrelated.json", false),
+            ("config/unrelated.json", true),
+            ("config/kms_config.json", true),
+            ("buckets/interop/hourly-lifecycle/settings.json", true),
+            ("s3tables/catalog/tables/orders/@latest", true),
+            ("s3vectors/catalog/indexes/photos/@latest", true),
+            ("ilm/tier-delete-journal/entry.json", true),
+            ("config-other/unrelated.json", false),
         ] {
             verify_decommission_system_record_cleanup(&store, 0, bucket, key)
                 .await
@@ -6151,17 +6204,51 @@ mod tests {
             takeover.etag = Some("unrelated".to_owned());
             check_decommission_system_record(bucket, &source, &takeover, 0, 1).expect_err("mismatched takeover");
         }
+        for (key, prefix) in [
+            ("config/iam/format.json.old", "config"),
+            ("config/iam/groups/team/members.json.old", "config"),
+            ("config/iam/users/person/other.json", "config"),
+            ("buckets/interop/nested/.metadata.bin", "buckets"),
+        ] {
+            source.name = key.to_owned();
+            target.name = key.to_owned();
+            assert_eq!(decommission_system_record_kind(bucket, key), Some(prefix));
+            check_decommission_system_record(bucket, &source, &target, 0, 1).expect_err("generic system record conflict");
+        }
         for key in [
             "config/iam/plugin-delegations/",
             "config/mfa/",
-            "config/iam/format.json.old",
-            "config/iam/groups/team/members.json.old",
-            "config/iam/users/person/other.json",
-            "buckets/interop/nested/.metadata.bin",
             "buckets//.metadata.bin",
+            "buckets/photos/.usage-cache.bin",
+            "buckets/photos/.usage-progress.json",
+            scanner_backlog::SCANNER_PAUSE_BACKLOG_PATH,
+            "s3tables-old/catalog/head",
+            "s3express/state.json",
+            "tmp/config/config.json",
         ] {
             source.name = key.to_owned();
-            check_decommission_system_record(bucket, &source, &target, 0, 1).expect("different record");
+            target.name = key.to_owned();
+            assert_eq!(decommission_system_record_kind(bucket, key), None, "{key}");
+            check_decommission_system_record(bucket, &source, &target, 0, 1).expect("outside generic retirement");
+        }
+    }
+
+    #[test]
+    fn issue_11028_system_record_scope_follows_retired_namespaces() {
+        let bucket = crate::disk::RUSTFS_META_BUCKET;
+        for key in [
+            "config/erasure-ec-lock.json",
+            "config/iam/initial-access.json",
+            "config/replication/state.json",
+            "config/replication-v2/state.json",
+            "buckets/.usage.v2.json",
+            "buckets/interop/hourly-lifecycle/rules.json",
+            "ilm/recovery-controls/control.json",
+            "s3tables/catalog/namespaces/analytics/@latest",
+            "s3vectors/catalog/indexes/photos/@latest",
+        ] {
+            assert!(decommission_system_record_kind(bucket, key).is_some(), "{key}");
+            assert_eq!(decommission_system_record_kind("ordinary", key), None);
         }
     }
 

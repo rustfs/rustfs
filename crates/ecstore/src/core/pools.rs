@@ -778,6 +778,22 @@ fn decommission_meta_buckets() -> [DecomBucketInfo; DECOMMISSION_META_PREFIXES.l
     })
 }
 
+/// Use the retirement walk's namespace boundary for every live record. The
+/// set-local scanner files and the pause backlog have their own handoff paths.
+pub(crate) fn decommission_meta_record_prefix(bucket: &str, object: &str) -> Option<&'static str> {
+    if bucket != RUSTFS_META_BUCKET || object.ends_with('/') {
+        return None;
+    }
+    let (prefix, path) = object.split_once('/')?;
+    if path.starts_with('/')
+        || is_decommission_set_local_scanner_object(bucket, object)
+        || data_movement::scanner_backlog::is_scanner_pause_backlog(bucket, object)
+    {
+        return None;
+    }
+    DECOMMISSION_META_PREFIXES.into_iter().find(|root| *root == prefix)
+}
+
 // These namespaces are not in DECOMMISSION_META_PREFIXES. Generic movement
 // has no way to change a directory segment's durable pool UUID or AZ binding.
 // Probe the source itself, even after restart with Express disabled. A global
@@ -3987,6 +4003,20 @@ fn is_decommission_copy_quorum_error(err: &Error) -> bool {
     )
 }
 
+// A system record can be absent at read quorum while an unreadable
+// drive still holds a copy. Retry the exact probe without accepting absence.
+fn is_decommission_system_record_drive_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::DiskNotFound
+            | Error::FaultyDisk
+            | Error::FaultyRemoteDisk
+            | Error::DiskOngoingReq
+            | Error::RemoteClientUnavailable(_)
+            | Error::Timeout
+    ) || matches!(err, Error::Io(error) if error.kind() == std::io::ErrorKind::TimedOut)
+}
+
 #[cfg(all(test, feature = "test-util"))]
 pub(crate) fn is_decommission_copy_quorum_error_for_test(err: &Error) -> bool {
     is_decommission_copy_quorum_error(err)
@@ -4105,6 +4135,20 @@ fn is_decommission_usage_cache_page(name: &str) -> bool {
         && (is_sha256_checksum(leaf) || leaf == "staging")
 }
 
+pub(crate) fn decommission_bucket_metadata_path<'a>(bucket: &str, object: &'a str) -> Option<(&'a str, &'a str)> {
+    if bucket != RUSTFS_META_BUCKET {
+        return None;
+    }
+    let (name, path) = object.strip_prefix(BUCKET_META_PREFIX)?.strip_prefix('/')?.split_once('/')?;
+    (!crate::store::utils::is_reserved_or_invalid_bucket(name, false)).then_some((name, path))
+}
+
+// A separate sentinel cannot collide with an exact object lock taken
+// while sweeping the catalog root or migrating one of its children.
+pub(crate) fn table_catalog_cleanup_lock_object(hash: &str) -> String {
+    format!("decommission/table-bucket/{hash}")
+}
+
 fn is_decommission_set_local_scanner_object(bucket: &str, object: &str) -> bool {
     if bucket != RUSTFS_META_BUCKET {
         return false;
@@ -4182,6 +4226,28 @@ async fn load_decommission_entry_exact_versions(
     stage: &str,
 ) -> Result<FileInfoVersions> {
     resolve_decommission_entry_exact_versions(set.load_file_info_versions_exact(bucket, &entry.name).await, entry, bucket, stage)
+}
+
+// Entry replay and a target-gate retry both reload source identity. Only
+// these copy attempts can defer a drive outage. The final sweep must fail
+// if it cannot prove that every source disk was drained.
+async fn load_decommission_copy_exact_versions(
+    set: &SetDisks,
+    entry: &MetaCacheEntry,
+    bucket: &str,
+    stage: &str,
+) -> Result<FileInfoVersions> {
+    load_decommission_entry_exact_versions(set, entry, bucket, stage)
+        .await
+        .map_err(|err| {
+            if data_movement::data_movement_stage_source(&err).is_some_and(is_decommission_system_record_drive_error)
+                && data_movement::decommission_system_record_kind(bucket, &entry.name).is_some()
+            {
+                decommission_copy_quorum_deferral(stage, bucket, &entry.name, err)
+            } else {
+                err
+            }
+        })
 }
 
 /// A bucket can disappear or lose its creation or lock proof after enumeration.
@@ -5959,14 +6025,19 @@ impl DecommissionActivationWindow {
     }
 }
 
-fn add_decommission_window_fence(opts: &mut ObjectOptions, lease: &rustfs_lock::NamespaceLockGuard) {
+pub(crate) fn decommission_lock_lost_signal(
+    lease: &rustfs_lock::NamespaceLockGuard,
+) -> Option<Arc<rustfs_lock::distributed_lock::LockLostSignal>> {
     // The namespace helper only forwards distributed quorum loss. A local
-    // force-unlock must fence a queued replica write as well.
-    let signal = match lease {
+    // force-unlock must fence a queued write or deletion as well.
+    match lease {
         rustfs_lock::NamespaceLockGuard::Fast(guard) => guard.lock_lost_signal(),
         rustfs_lock::NamespaceLockGuard::Standard(_) => lease.lock_lost_signal(),
-    };
-    if let Some(signal) = signal {
+    }
+}
+
+fn add_decommission_window_fence(opts: &mut ObjectOptions, lease: &rustfs_lock::NamespaceLockGuard) {
+    if let Some(signal) = decommission_lock_lost_signal(lease) {
         opts.add_namespace_lock_lost_signal(signal);
     }
 }
@@ -20043,7 +20114,7 @@ impl ECStore {
 
         #[cfg(test)]
         notify_decommission_target_gate_exact_reload(self.id);
-        let current = load_decommission_entry_exact_versions(set, entry, bucket, "target_gate_retry").await?;
+        let current = load_decommission_copy_exact_versions(set, entry, bucket, "target_gate_retry").await?;
         ensure_decommission_capacity_target_fence(&target_guard, target_pool_index, "source identity revalidation")?;
         let expected_identity = data_movement::source_cleanup_version_identity(expected_version);
         let identity_current = current
@@ -20387,6 +20458,7 @@ impl ECStore {
             &[],
             &[],
             data_movement::SourceCleanupBucketFence {
+                metadata_owner: None,
                 expected_incarnation_id: None,
                 lifecycle_guard: None,
                 namespace_lock_lost_signal: pool_meta_guard.lock_lost_signal(),
@@ -20882,7 +20954,29 @@ impl ECStore {
             None => None,
         };
 
-        let mut fivs = load_decommission_entry_exact_versions(&set, &entry, &bucket, "file_info_versions").await?;
+        // DeleteBucket sweeps whole prefixes without taking each record's
+        // object lock. Acquire the lifecycle or catalog reader first, then the
+        // object and target fences. A legacy record can predate the volume or
+        // be the only incarnation proof. Reload under the reader on every retry.
+        let metadata_lease = self
+            .acquire_decommission_metadata_reader(&bucket, &entry.name)
+            .await
+            .map_err(|err| match err {
+                Error::Lock(
+                    rustfs_lock::LockError::Timeout { .. }
+                    | rustfs_lock::LockError::AlreadyLocked { .. }
+                    | rustfs_lock::LockError::QuorumNotReached { .. },
+                )
+                | Error::NamespaceLockQuorumUnavailable { .. } => {
+                    decommission_copy_lock_unavailable_deferral("bucket_metadata_read", &bucket, &entry.name, err)
+                }
+                _ => err,
+            })?;
+        if let Some(lease) = &metadata_lease {
+            lease.ensure_metadata_movement_held()?;
+        }
+
+        let mut fivs = load_decommission_copy_exact_versions(&set, &entry, &bucket, "file_info_versions").await?;
         #[cfg(test)]
         decommission_test_wrap_result("exact_versions_read", &bucket, &entry.name, entry_attempt, Ok(()))?;
 
@@ -21600,13 +21694,23 @@ impl ECStore {
                             version_attempt,
                             Ok(()),
                         )?;
-                        self.clone()
-                            .decommission_object(idx, bucket, rd, expected_bucket_incarnation_id, capacity_owner)
-                            .await
+                        if let Some(lease) = &metadata_lease {
+                            lease.ensure_metadata_movement_held()?;
+                        }
+                        let fence = metadata_lease
+                            .as_ref()
+                            .map(|lease| data_movement::DecommissionCopyBucketFence::Metadata(Arc::clone(lease)))
+                            .or_else(|| {
+                                expected_bucket_incarnation_id.map(data_movement::DecommissionCopyBucketFence::Incarnation)
+                            });
+                        self.clone().decommission_object(idx, bucket, rd, fence, capacity_owner).await
                     })
                     .await;
                 drop(target_permit.take());
                 check_decommission_copy_cancellation(&rx, &migrate_result)?;
+                if let Some(lease) = &metadata_lease {
+                    lease.ensure_metadata_movement_held()?;
+                }
                 if let Some(target_pool_index) = migrate_result
                     .as_ref()
                     .err()
@@ -21849,13 +21953,15 @@ impl ECStore {
             let source_cleanup_mutation_fence = self
                 .acquire_decommission_source_cleanup_fence(bucket.as_str(), entry.name.as_str(), set.as_ref())
                 .await?;
+            if let Some(lease) = &metadata_lease {
+                lease.ensure_metadata_movement_held()?;
+            }
             if verify_system_record {
                 data_movement::verify_decommission_system_record_cleanup(self, idx, &bucket, &entry.name)
                     .await
                     .map_err(|err| {
-                        // Only a drive quorum failure defers the copy. A missing
-                        // destination must stop automatic replay of this entry.
-                        if is_decommission_copy_quorum_error(&err) {
+                        // A missing destination still stops automatic replay.
+                        if is_decommission_copy_quorum_error(&err) || is_decommission_system_record_drive_error(&err) {
                             decommission_copy_quorum_deferral(DECOMMISSION_STAGE_CLEANUP_PREFLIGHT, &bucket, &entry.name, err)
                         } else {
                             err
@@ -21878,11 +21984,15 @@ impl ECStore {
                         &cleanup_preflight_allowed_missing,
                         &cleanup_transferred_tier_versions,
                         data_movement::SourceCleanupBucketFence {
+                            metadata_owner: metadata_lease.clone(),
                             expected_incarnation_id: expected_bucket_incarnation_id,
                             lifecycle_guard: bucket_incarnation_fence
                                 .as_ref()
                                 .and_then(|guard| guard.namespace_lock_guard()),
-                            namespace_lock_lost_signal: None,
+                            namespace_lock_lost_signal: metadata_lease
+                                .as_ref()
+                                .and_then(|lease| lease.namespace_lock_guard())
+                                .and_then(decommission_lock_lost_signal),
                             object_mutation_fence: Some(&source_cleanup_mutation_fence),
                         },
                         "decommission",
@@ -21893,6 +22003,20 @@ impl ECStore {
             match cleanup_result {
                 Ok(_) => source_cleaned = true,
                 Err(data_movement::SourceCleanupError::Storage(err)) => {
+                    // The locked preflight reads all drives even when the
+                    // record is still visible at read quorum. Never extend
+                    // this deferral to a failed delete or lost fence.
+                    if data_movement::data_movement_error_is_stage(&err, "source cleanup preflight")
+                        && data_movement::decommission_system_record_kind(&bucket, &entry.name).is_some()
+                        && data_movement::data_movement_stage_source(&err).is_some_and(is_decommission_system_record_drive_error)
+                    {
+                        return Err(decommission_copy_quorum_deferral(
+                            DECOMMISSION_STAGE_CLEANUP_PREFLIGHT,
+                            &bucket,
+                            &entry.name,
+                            err,
+                        ));
+                    }
                     resolve_decommission_entry_cleanup_delete_result(
                         Err::<(), Error>(err),
                         bucket.as_str(),
@@ -21967,6 +22091,7 @@ impl ECStore {
             );
         }
 
+        drop(metadata_lease);
         let should_save_progress = {
             let mut pool_meta = self.pool_meta.write().await;
             ensure_decommission_generation(&pool_meta, idx, generation)?;
@@ -25251,24 +25376,55 @@ impl ECStore {
             .map(|_| ())
     }
 
-    #[tracing::instrument(level = "trace", skip(self, rd))]
+    async fn acquire_decommission_metadata_reader(
+        &self,
+        bucket: &str,
+        object: &str,
+    ) -> Result<Option<Arc<crate::store::BucketIncarnationFenceGuard>>> {
+        use crate::bucket::metadata::{BUCKET_TABLE_CATALOG_META_PREFIX, BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX};
+        let guard = if let Some((name, _)) = decommission_bucket_metadata_path(bucket, object) {
+            self.acquire_bucket_lifecycle_read_lock(name).await?
+        } else if bucket == RUSTFS_META_BUCKET
+            && let Some(hash) = object
+                .strip_prefix(BUCKET_TABLE_CATALOG_META_PREFIX)
+                .and_then(|path| path.strip_prefix('/'))
+                .and_then(|path| path.strip_prefix(BUCKET_TABLE_CATALOG_TABLE_BUCKETS_PREFIX))
+                .and_then(|path| path.strip_prefix('/'))
+                .map(|path| path.split_once('/').map_or(path, |(hash, _)| hash))
+                .filter(|hash| is_sha256_checksum(hash))
+        {
+            // Catalog keys contain only a hash. A volume list or a lookup of
+            // the root record would race deletion and miss legacy descendants.
+            self.new_ns_lock(RUSTFS_META_BUCKET, &table_catalog_cleanup_lock_object(hash))
+                .await?
+                .get_read_lock(get_lock_acquire_timeout())
+                .await?
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(crate::store::BucketIncarnationFenceGuard::for_metadata_movement(
+            self, guard,
+        ))))
+    }
+
+    #[tracing::instrument(level = "trace", skip(self, rd, bucket_fence))]
     async fn decommission_object(
         self: Arc<Self>,
         pool_idx: usize,
         bucket: String,
         rd: GetObjectReader,
-        expected_bucket_incarnation_id: Option<uuid::Uuid>,
+        bucket_fence: Option<data_movement::DecommissionCopyBucketFence>,
         capacity_owner: Option<DecommissionCapacityOwner>,
     ) -> Result<data_movement::DataMovementCopy> {
         debug!("decommission_object: start {} {}", &bucket, &rd.object_info.name);
         let object_name = rd.object_info.name.clone();
         let mut migration = tokio::task::JoinSet::new();
-        migration.spawn(data_movement::migrate_decommission_object(
+        migration.spawn(data_movement::migrate_decommission_object_fenced(
             self,
             pool_idx,
             bucket.clone(),
             rd,
-            expected_bucket_incarnation_id,
+            bucket_fence,
             "decommission_object",
             capacity_owner,
         ));
@@ -25986,6 +26142,44 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn issue_11028_unreserved_catalog_heads_are_not_copied_to_a_third_pool() {
+        for root in ["s3tables", "s3vectors"] {
+            let key = format!(
+                "{root}/catalog/table-buckets/{}/table-bucket.json",
+                crate::bucket::metadata::table_catalog_path_hash("analytics")
+            );
+            Box::pin(assert_superseding_system_record_requires_write_quorum(&key, 2)).await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11028_bucket_record_conflict_preempts_generic_replica_routing() {
+        for pool in [1, 2] {
+            Box::pin(assert_system_record_conflict(
+                "buckets/reserved-replica-routing.json",
+                pool,
+                Duration::ZERO,
+            ))
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11028_unreserved_control_record_conflict_retains_source() {
+        for key in [
+            "config/kms_config.json",
+            "config/site-replication/state.json",
+            "buckets/interop/on-demand-migration-backfill.json",
+            "ilm/transition-transactions/records/12/34/1234567890abcdef1234567890abcdef.json",
+        ] {
+            Box::pin(assert_system_record_conflict(key, 2, -Duration::SECOND)).await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn issue_11024_unreserved_pool_conflict_prevents_copy_to_empty_pool() {
         assert_system_record_conflict("config/iam/format.json", 2, -Duration::SECOND).await;
     }
@@ -26063,6 +26257,223 @@ mod tests {
             .await
             .expect_err("the source can now retire");
         assert!(is_err_object_not_found(&missing));
+        assert_system_record_not_copied(&store, key, 2).await;
+    }
+
+    #[test]
+    fn decommission_system_record_drive_errors_exclude_permanent_failures() {
+        for err in [
+            Error::DiskNotFound,
+            Error::FaultyDisk,
+            Error::FaultyRemoteDisk,
+            Error::DiskOngoingReq,
+            Error::RemoteClientUnavailable("offline".to_owned()),
+            Error::Timeout,
+            Error::Io(std::io::ErrorKind::TimedOut.into()),
+        ] {
+            assert!(is_decommission_system_record_drive_error(&err), "{err:?}");
+            assert!(!is_decommission_copy_quorum_error(&err), "{err:?}");
+        }
+        for err in [
+            Error::PreconditionFailed,
+            Error::FileCorrupt,
+            Error::MetadataGenerationSplit,
+            Error::DiskAccessDenied,
+            Error::OperationCanceled,
+            Error::other("disk not found"),
+        ] {
+            assert!(!is_decommission_system_record_drive_error(&err), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11024_live_system_record_defers_on_source_cleanup_read_failure() {
+        use crate::config::com::read_config;
+
+        let key = "config/config.json";
+        let (_dirs, store, _peer) = Box::pin(system_record_decommission_fixture(key, 2, Duration::SECOND, &[0])).await;
+        let source = store.pools[0].get_disks_by_key(key);
+        let disk = source.disks.read().await[1].clone().expect("second source drive");
+        let hook = DecommissionCleanupMutationGuard::install(Arc::new({
+            let source = Arc::clone(&source);
+            move |bucket, object, _attempt| {
+                let matches = bucket == RUSTFS_META_BUCKET && object == key;
+                let source = Arc::clone(&source);
+                Box::pin(async move {
+                    if matches {
+                        source.disks.write().await[1] = None;
+                    }
+                })
+            }
+        }));
+
+        let error = run_system_record_decommission_entry(&store, key)
+            .await
+            .expect_err("the exact pre-delete read must see every drive");
+        drop(hook);
+        assert_eq!(read_config(store.pools[0].clone(), key).await.expect("source read quorum"), b"source");
+        assert_eq!(
+            classify_decommission_entry_failure(&error),
+            DecommissionEntryFailure::Deferred(DecommissionEntryDeferralCause::CopyQuorum),
+            "{error:?}"
+        );
+        let failure = data_movement::data_movement_stage_source_as::<DecommissionCopyQuorumFailure>(&error)
+            .expect("preserve the exact cleanup read failure");
+        assert!(data_movement::data_movement_error_is_stage(&failure.0, "source cleanup preflight"));
+        assert!(matches!(data_movement::data_movement_stage_source(&failure.0), Some(Error::DiskNotFound)));
+
+        source.disks.write().await[1] = Some(disk);
+        // The same error at the delete boundary must keep the existing failure policy.
+        let fault = DecommissionTestFaultGuard::install_with_error(
+            Arc::new(move |stage, bucket, object, _, _| {
+                stage == "source_cleanup" && bucket == RUSTFS_META_BUCKET && object == key
+            }),
+            Some(Arc::new(|_, _, _| Error::DiskNotFound)),
+        );
+        let deletion = run_system_record_decommission_entry(&store, key)
+            .await
+            .expect_err("an unstaged delete failure is not a retryable read");
+        drop(fault);
+        assert_eq!(classify_decommission_entry_failure(&deletion), DecommissionEntryFailure::Fatal);
+        run_system_record_decommission_entry(&store, key)
+            .await
+            .expect("retry cleanup after the drive returns");
+        assert!(
+            source
+                .load_file_info_versions_exact(RUSTFS_META_BUCKET, key)
+                .await
+                .expect("recheck source")
+                .is_none()
+        );
+        assert_system_record_not_copied(&store, key, 2).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11024_system_record_target_gate_reload_defers_on_drive_loss() {
+        let key = "config/config.json";
+        let (_dirs, store, _peer) = Box::pin(system_record_decommission_fixture(key, 2, Duration::SECOND, &[0])).await;
+        let generation = store.active_decommission_generation(0).await.expect("active generation");
+        let owner = store
+            .decommission_capacity_owner_for_worker(0, generation)
+            .await
+            .expect("capacity owner");
+        let source = store.pools[0].get_disks_by_key(key);
+        let versions = source
+            .load_file_info_versions_exact(RUSTFS_META_BUCKET, key)
+            .await
+            .expect("source before waiting for the target gate")
+            .expect("source record");
+        let entry = MetaCacheEntry {
+            name: key.to_owned(),
+            ..Default::default()
+        };
+        let disk = source.disks.write().await[1].take().expect("second source drive");
+        let result = store
+            .wait_decommission_target_gate_retry(
+                &CancellationToken::new(),
+                0,
+                generation,
+                1,
+                owner,
+                &source,
+                &entry,
+                RUSTFS_META_BUCKET,
+                versions.versions.first().expect("source version"),
+                1,
+            )
+            .await;
+        source.disks.write().await[1] = Some(disk);
+        let Err(error) = result else {
+            panic!("an incomplete source reload must not issue a target permit");
+        };
+        assert_eq!(
+            classify_decommission_entry_failure(&error),
+            DecommissionEntryFailure::Deferred(DecommissionEntryDeferralCause::CopyQuorum),
+            "{error:?}"
+        );
+        assert_system_record_not_copied(&store, key, 2).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11024_deleted_system_record_defers_until_source_absence_is_proven() {
+        let key = "config/config.json";
+        let (_dirs, store, _peer) = Box::pin(system_record_decommission_fixture(key, 2, Duration::SECOND, &[0])).await;
+        let source = store.pools[0].get_disks_by_key(key);
+        let disk = source.disks.read().await[1].clone().expect("second source drive");
+        let hook = DecommissionCleanupMutationGuard::install(Arc::new({
+            let source = Arc::clone(&source);
+            move |bucket, object, _attempt| {
+                let matches = bucket == RUSTFS_META_BUCKET && object == key;
+                let source = Arc::clone(&source);
+                Box::pin(async move {
+                    if matches {
+                        source
+                            .delete_object(RUSTFS_META_BUCKET, key, ObjectOptions::default())
+                            .await
+                            .expect("delete the source before cleanup preflight");
+                        source.disks.write().await[1] = None;
+                    }
+                })
+            }
+        }));
+
+        let error = run_system_record_decommission_entry(&store, key)
+            .await
+            .expect_err("one unavailable drive cannot prove the source is gone");
+        drop(hook);
+        assert_eq!(
+            classify_decommission_entry_failure(&error),
+            DecommissionEntryFailure::Deferred(DecommissionEntryDeferralCause::CopyQuorum),
+            "{error:?}"
+        );
+        let failure = data_movement::data_movement_stage_source_as::<DecommissionCopyQuorumFailure>(&error)
+            .expect("preserve the exact read failure");
+        assert!(matches!(failure.0, Error::DiskNotFound), "{failure:?}");
+        let replay = run_system_record_decommission_entry(&store, key)
+            .await
+            .expect_err("replay must wait for the same offline drive");
+        assert_eq!(
+            classify_decommission_entry_failure(&replay),
+            DecommissionEntryFailure::Deferred(DecommissionEntryDeferralCause::CopyQuorum),
+            "{replay:?}"
+        );
+        let blocked = decommission_replay_summary_for_test([replay])
+            .ensure_drained(RUSTFS_META_BUCKET, 0)
+            .expect_err("a round must not finish without the absence proof");
+        assert!(is_decommission_capacity_blocked_error(&blocked), "{blocked:?}");
+        {
+            let meta = store.pool_meta.read().await;
+            let info = meta.pools[0].decommission.as_ref().expect("entry counters");
+            assert_eq!((info.items_decommissioned, info.items_decommission_failed), (0, 0));
+        }
+
+        source.disks.write().await[1] = Some(disk.clone());
+        // The replay can start with an empty source and lose a drive
+        // between the initial reload and the final guarded preflight.
+        let hook = DecommissionCleanupMutationGuard::install(Arc::new({
+            let source = Arc::clone(&source);
+            move |bucket, object, _attempt| {
+                let matches = bucket == RUSTFS_META_BUCKET && object == key;
+                let source = Arc::clone(&source);
+                Box::pin(async move {
+                    if matches {
+                        source.disks.write().await[1] = None;
+                    }
+                })
+            }
+        }));
+        let deferred = run_system_record_decommission_entry(&store, key)
+            .await
+            .expect_err("lost absence proof");
+        drop(hook);
+        assert!(is_decommission_copy_quorum_deferral(&deferred), "{deferred:?}");
+        source.disks.write().await[1] = Some(disk);
+        run_system_record_decommission_entry(&store, key)
+            .await
+            .expect("all source drives now confirm the deletion");
         assert_system_record_not_copied(&store, key, 2).await;
     }
 
@@ -26485,6 +26896,373 @@ mod tests {
         let meta = store.pool_meta.read().await;
         let info = meta.pools[0].decommission.as_ref().expect("entry counters");
         assert_eq!((info.items_decommissioned, info.items_decommission_failed), (2, 1));
+    }
+
+    async fn bucket_metadata_decommission_fixture(bucket: &str, key: &str) -> (Vec<tempfile::TempDir>, Arc<ECStore>) {
+        let (dirs, store, _peer) =
+            Box::pin(crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None)).await;
+        // Observe the actual lifecycle queue, without timing sleeps or polling
+        // the peer's lock refresh interval.
+        store
+            .ctx
+            .update_erasure_type(crate::layout::endpoints::SetupType::Erasure)
+            .await;
+        Box::pin(store.make_bucket(bucket, &MakeBucketOptions::default()))
+            .await
+            .expect("create the user bucket");
+        Box::pin(store.pools[0].put_object(
+            RUSTFS_META_BUCKET,
+            key,
+            &mut crate::object_api::PutObjReader::from_vec(b"source".to_vec()),
+            &ObjectOptions::default(),
+        ))
+        .await
+        .expect("seed a nested bucket record on the retiring pool");
+        Box::pin(start_leftover_intent_test_decommission(
+            &store,
+            Vec::new(),
+            DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION,
+        ))
+        .await;
+        (dirs, store)
+    }
+
+    async fn assert_bucket_record_absent(store: &ECStore, key: &str) {
+        for pool in &store.pools {
+            let set = pool.get_disks_by_key(key);
+            assert!(
+                set.load_file_info_versions_exact(RUSTFS_META_BUCKET, key)
+                    .await
+                    .expect("exact record lookup after delete")
+                    .is_none(),
+                "delete must leave no bucket record on any drive: {key}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11024_bucket_metadata_waits_for_delete_before_source_read() {
+        let bucket = "delete-before-copy";
+        let key = "buckets/delete-before-copy/.replication/resync.bin";
+        let (_dirs, store) = Box::pin(bucket_metadata_decommission_fixture(bucket, key)).await;
+        let manager = store.ctx.lock_manager().as_fast_lock_manager().expect("local locks");
+        // Stop DeleteBucket after it owns the lifecycle writer, but before it
+        // removes either the volume or the metadata.
+        let namespace = store.new_ns_lock(bucket, bucket).await.expect("bucket namespace");
+        let blocker = namespace
+            .get_read_lock(get_lock_acquire_timeout())
+            .await
+            .expect("block volume deletion");
+        let opts = crate::storage_api_contracts::bucket::DeleteBucketOptions::default();
+        let mut deletion = Box::pin(store.delete_bucket(bucket, &opts));
+        assert!(futures::poll!(&mut deletion).is_pending());
+        assert_eq!(manager.current_lock_counts_for_bucket(bucket).1, 1, "delete waits for the namespace");
+
+        let read = Arc::new(AtomicBool::new(false));
+        let _hook = DecommissionTestFaultGuard::install(Arc::new({
+            let read = Arc::clone(&read);
+            move |stage, volume, object, _, _| {
+                if stage == "exact_versions_read" && volume == RUSTFS_META_BUCKET && object == key {
+                    read.store(true, Ordering::SeqCst);
+                }
+                false
+            }
+        }));
+        let mut movement = Box::pin(run_system_record_decommission_entry(&store, key));
+        tokio::select! {
+            result = &mut movement => panic!("migration ran through the lifecycle writer: {result:?}"),
+            () = async {
+                while manager.current_lock_counts_for_bucket(bucket).1 < 2 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        assert!(!read.load(Ordering::SeqCst), "the exact reload must wait for the delete");
+        drop(blocker);
+        deletion.await.expect("delete the bucket before migration");
+        movement.await.expect("a stale listing of the deleted record must settle");
+        assert!(read.load(Ordering::SeqCst), "reload after acquiring the lifecycle reader");
+        assert_bucket_record_absent(&store, key).await;
+        assert_no_system_record_capacity_charge(&store, key).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11024_bucket_metadata_blocks_delete_through_cleanup() {
+        let bucket = "delete-after-copy";
+        let key = "buckets/delete-after-copy/.replication/resync.bin";
+        let (_dirs, store) = Box::pin(bucket_metadata_decommission_fixture(bucket, key)).await;
+        let manager = store.ctx.lock_manager().as_fast_lock_manager().expect("local locks");
+        let barrier = data_movement::SourceCleanupDeleteBarrier::install(RUSTFS_META_BUCKET, key);
+        let mut movement = Box::pin(run_system_record_decommission_entry(&store, key));
+        tokio::select! {
+            result = &mut movement => panic!("migration did not reach source removal: {result:?}"),
+            () = barrier.wait_until_paused() => {}
+        }
+        assert_eq!(
+            read_config_no_lock_preserve_empty_with_metadata(store.pools[1].clone(), key)
+                .await
+                .expect("published target")
+                .0,
+            b"source"
+        );
+        let opts = crate::storage_api_contracts::bucket::DeleteBucketOptions::default();
+        let mut deletion = Box::pin(store.delete_bucket(bucket, &opts));
+        assert!(futures::poll!(&mut deletion).is_pending());
+        assert_eq!(
+            manager.current_lock_counts_for_bucket(bucket).1,
+            1,
+            "delete must queue behind the migration"
+        );
+        barrier.release();
+        movement.await.expect("finish source cleanup before deleting the bucket");
+        deletion.await.expect("delete the bucket and the migrated record");
+        assert_bucket_record_absent(&store, key).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11028_table_catalog_cleanup_waits_for_inflight_migration() {
+        let bucket = "catalog-delete-after-copy";
+        let key = format!(
+            "{}/namespaces/analytics/daily_events/namespace-entry.json",
+            crate::bucket::metadata::table_bucket_catalog_metadata_prefix(bucket)
+        );
+        let (_dirs, store) = Box::pin(bucket_metadata_decommission_fixture(bucket, &key)).await;
+        let manager = store.ctx.lock_manager().as_fast_lock_manager().expect("local locks");
+        let barrier = data_movement::SourceCleanupDeleteBarrier::install(RUSTFS_META_BUCKET, &key);
+        let mut movement = Box::pin(run_system_record_decommission_entry(&store, &key));
+        tokio::select! {
+            result = &mut movement => panic!("catalog migration did not reach cleanup: {result:?}"),
+            () = barrier.wait_until_paused() => {}
+        }
+        let opts = crate::storage_api_contracts::bucket::DeleteBucketOptions::default();
+        let mut deletion = Box::pin(store.delete_bucket(bucket, &opts));
+        tokio::select! {
+            result = &mut deletion => panic!("catalog sweep bypassed the prefix reader: {result:?}"),
+            () = async {
+                while manager.current_lock_counts_for_bucket(RUSTFS_META_BUCKET).1 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        barrier.release();
+        movement.await.expect("finish migration before catalog cleanup");
+        deletion.await.expect("sweep catalog and bucket metadata");
+        assert_bucket_record_absent(&store, &key).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11024_bucket_metadata_revocation_fences_target_and_cleanup_commits() {
+        let bucket = "metadata-lock-loss";
+        let key = "buckets/metadata-lock-loss/.replication/resync.bin";
+        let (_dirs, store) = Box::pin(bucket_metadata_decommission_fixture(bucket, key)).await;
+        let manager = store.ctx.lock_manager().as_fast_lock_manager().expect("local locks");
+        let lifecycle = rustfs_lock::ObjectKey::new(bucket, crate::storage_api_contracts::bucket::BUCKET_LIFECYCLE_LOCK_OBJECT);
+        let put = PutObjectCommitBarrier::install(RUSTFS_META_BUCKET, key, PutObjectCommitPause::BeforeQuotaRename);
+        let mut movement = Box::pin(run_system_record_decommission_entry(&store, key));
+        tokio::select! {
+            result = &mut movement => panic!("migration did not reach the target commit: {result:?}"),
+            () = put.wait_until_paused() => {}
+        }
+        assert_eq!(manager.force_unlock(&lifecycle), 1, "revoke the reader before target publication");
+        drop(put);
+        movement
+            .await
+            .expect_err("a revoked lifecycle reader cannot publish the target");
+        let target = store.pools[1].get_disks_by_key(key);
+        assert!(
+            target
+                .load_file_info_versions_exact(RUSTFS_META_BUCKET, key)
+                .await
+                .expect("check target after revocation")
+                .is_none()
+        );
+
+        let cleanup = data_movement::SourceCleanupDeleteBarrier::install(RUSTFS_META_BUCKET, key);
+        let mut retry = Box::pin(run_system_record_decommission_entry(&store, key));
+        tokio::select! {
+            result = &mut retry => panic!("a fresh reader did not reach source cleanup: {result:?}"),
+            () = cleanup.wait_until_paused() => {}
+        }
+        assert_eq!(manager.force_unlock(&lifecycle), 1, "revoke the new reader before source removal");
+        cleanup.release();
+        retry.await.expect_err("a revoked lifecycle reader cannot remove the source");
+        for pool in &store.pools {
+            assert_eq!(
+                crate::config::com::read_config(pool.clone(), key)
+                    .await
+                    .expect("recoverable record"),
+                b"source"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn issue_11028_revoked_metadata_reader_cannot_dispatch_queued_renames() {
+        use crate::set_disk::rename_fanout_barrier::{PHASE_RENAME, arm};
+
+        let bucket = "revoked-metadata-move";
+        let key = "buckets/revoked-metadata-move/.replication/resync.bin";
+        let (_dirs, store) = Box::pin(bucket_metadata_decommission_fixture(bucket, key)).await;
+        let manager = store.ctx.lock_manager().as_fast_lock_manager().expect("local locks");
+        let lifecycle = rustfs_lock::ObjectKey::new(bucket, crate::storage_api_contracts::bucket::BUCKET_LIFECYCLE_LOCK_OBJECT);
+        let first = arm(key, 0, PHASE_RENAME);
+        let second = arm(key, 1, PHASE_RENAME);
+        let mut movement = Box::pin(run_system_record_decommission_entry(&store, key));
+        tokio::select! {
+            result = &mut movement => panic!("migration ended before fanout: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                tokio::join!(first.wait_until_paused(), second.wait_until_paused());
+            }) => { result.expect("both target disks must reach dispatch"); }
+        }
+        assert_eq!(manager.force_unlock(&lifecycle), 1);
+        drop((first, second));
+        movement.await.expect_err("the revoked worker cannot finish");
+        for (pool, present) in [(0, true), (1, false)] {
+            let set = store.pools[pool].get_disks_by_key(key);
+            let versions = set
+                .load_file_info_versions_exact(RUSTFS_META_BUCKET, key)
+                .await
+                .expect("physical version check");
+            assert_eq!(versions.is_some(), present, "unexpected publication on pool {pool}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn issue_11028_cancelled_metadata_move_keeps_delete_behind_the_slowest_rename() {
+        use crate::set_disk::rename_fanout_barrier::{PHASE_RENAME, arm};
+
+        let bucket = "cancelled-metadata-move";
+        let key = "buckets/cancelled-metadata-move/.replication/resync.bin";
+        let (_dirs, store) = Box::pin(bucket_metadata_decommission_fixture(bucket, key)).await;
+        let manager = store.ctx.lock_manager().as_fast_lock_manager().expect("local locks");
+        let slow_drive = arm(key, 0, PHASE_RENAME);
+        let mut movement = Box::pin(run_system_record_decommission_entry(&store, key));
+        let deadline = std::time::Duration::from_secs(20);
+        tokio::select! {
+            result = &mut movement => panic!("migration ended before target publication: {result:?}"),
+            result = tokio::time::timeout(deadline, slow_drive.wait_until_paused()) => {
+                result.expect("pause a physical target rename");
+            }
+        }
+        // Cancel the entry and its migration task after the rename fanout
+        // was dispatched. Only the physical owners may keep the reader alive.
+        drop(movement);
+        let opts = crate::storage_api_contracts::bucket::DeleteBucketOptions::default();
+        let mut deletion = Box::pin(store.delete_bucket(bucket, &opts));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), &mut deletion)
+                .await
+                .is_err(),
+            "delete must wait for a cancelled migration's physical publication"
+        );
+        assert_eq!(manager.current_lock_counts_for_bucket(bucket).1, 1, "the lifecycle writer is queued");
+        assert!(slow_drive.is_paused());
+        slow_drive.release();
+        tokio::time::timeout(deadline, deletion)
+            .await
+            .expect("the final rename releases the reader")
+            .expect("delete the bucket and all copies");
+        assert_bucket_record_absent(&store, key).await;
+    }
+
+    // Prefix removal uses a native rename hook unavailable on Windows.
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn issue_11028_cancelled_metadata_cleanup_keeps_delete_behind_the_source_unlink() {
+        use crate::disk::os::prepared_publication_test_hooks::{Stage, install_at};
+
+        let bucket = "cancelled-metadata-cleanup";
+        let key = "buckets/cancelled-metadata-cleanup/.replication/resync.bin";
+        let (_dirs, store) = Box::pin(bucket_metadata_decommission_fixture(bucket, key)).await;
+        let source = store.pools[0].get_disks_by_key(key);
+        let path = {
+            let disks = source.disks.read().await;
+            let Some(crate::disk::Disk::Local(local)) = disks[0].as_deref() else {
+                panic!("expected a local source disk");
+            };
+            local
+                .get_disk()
+                .get_object_path_for_io(RUSTFS_META_BUCKET, key)
+                .expect("native source path")
+        };
+        let (arrived, paused) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let _hook = install_at(Stage::Rename, &path, move || {
+            let _ = arrived.send(());
+            let _ = released.recv();
+        });
+        let mut movement = Box::pin(run_system_record_decommission_entry(&store, key));
+        let deadline = std::time::Duration::from_secs(20);
+        tokio::select! {
+            result = &mut movement => panic!("migration ended before native source cleanup: {result:?}"),
+            result = tokio::time::timeout(deadline, paused) => {
+                result.expect("source cleanup deadline").expect("source rename reached the hook");
+            }
+        }
+        drop(movement);
+        let mut writer = Box::pin(store.acquire_bucket_lifecycle_write_lock(bucket));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer)
+                .await
+                .is_err(),
+            "a cancelled source deletion could still remove a new incarnation's record"
+        );
+        release.send(()).expect("release the source rename");
+        drop(
+            tokio::time::timeout(deadline, writer)
+                .await
+                .expect("cleanup completed")
+                .expect("lifecycle writer"),
+        );
+        assert!(!path.exists(), "the old record must be gone before admitting recreation");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11028_decommission_delete_bucket_without_quota_control() {
+        use crate::storage_api_contracts::bucket::DeleteBucketOptions;
+
+        let (_dirs, store, _peer) =
+            Box::pin(crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None)).await;
+        let bucket = "retire-no-quota";
+        Box::pin(store.make_bucket(bucket, &MakeBucketOptions::default()))
+            .await
+            .expect("create a bucket without a quota");
+        let incarnation = store.bucket_incarnation_id(bucket).await.expect("created incarnation");
+        Box::pin(start_leftover_intent_test_decommission(
+            &store,
+            Vec::new(),
+            DECOMMISSION_CAPACITY_TARGET_FENCE_MODEL_VERSION,
+        ))
+        .await;
+        let control = format!("{CONFIG_PREFIX}/quota-ledger/{bucket}.json.reconcile/{incarnation}");
+        let error = store
+            .delete_object(RUSTFS_META_BUCKET, &control, ObjectOptions::default())
+            .await
+            .expect_err("ordinary missing-key deletion must still refuse a suspended source");
+        assert!(matches!(error, Error::SlowDown), "{error:?}");
+        store
+            .delete_bucket(bucket, &DeleteBucketOptions::default())
+            .await
+            .expect("retire the bucket despite a missing optional quota control record");
+        assert!(
+            crate::bucket::retirement::is_retired(Arc::clone(&store), bucket, incarnation)
+                .await
+                .expect("read retirement proof")
+        );
+        assert!(
+            crate::bucket::metadata::load_bucket_incarnation(Arc::clone(&store), bucket)
+                .await
+                .expect("read remaining sidecar")
+                .is_none()
+        );
     }
 
     #[tokio::test]
