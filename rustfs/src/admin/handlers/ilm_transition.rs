@@ -236,61 +236,57 @@ struct ManualTransitionJobConflictResponse {
 }
 
 pub fn register_ilm_transition_route(r: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    r.insert(
-        Method::POST,
-        format!("{ADMIN_PREFIX}/v3/ilm/transition/run").as_str(),
-        AdminOperation(&ManualTransitionRunHandler {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/ilm/transition/jobs/{{job_id}}").as_str(),
-        AdminOperation(&ManualTransitionJobStatusHandler {}),
-    )?;
-    r.insert(
-        Method::DELETE,
-        format!("{ADMIN_PREFIX}/v3/ilm/transition/jobs/{{job_id}}").as_str(),
-        AdminOperation(&ManualTransitionJobCancelHandler {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/ilm/transition/reconcile/{{transaction_id}}").as_str(),
-        AdminOperation(&TransitionReconcileInspectHandler {}),
-    )?;
-    r.insert(
-        Method::POST,
-        format!("{ADMIN_PREFIX}/v3/ilm/transition/reconcile/{{transaction_id}}").as_str(),
-        AdminOperation(&TransitionReconcileApplyHandler {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/ilm/recovery/records").as_str(),
-        AdminOperation(&IlmRecoveryControlListHandler {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/ilm/recovery/records/{{control_id}}").as_str(),
-        AdminOperation(&IlmRecoveryControlInspectHandler {}),
-    )?;
-    r.insert(
-        Method::POST,
-        format!("{ADMIN_PREFIX}/v3/ilm/recovery/records/{{control_id}}").as_str(),
-        AdminOperation(&IlmRecoveryRecordMutationHandler {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/ilm/recovery/exports/{{export_id}}").as_str(),
-        AdminOperation(&IlmRecoveryExportDownloadHandler {}),
-    )?;
-    r.insert(
-        Method::GET,
-        format!("{ADMIN_PREFIX}/v3/ilm/transition/state/reconcile").as_str(),
-        AdminOperation(&LegacyTransitionStateReconcileInspectHandler {}),
-    )?;
-    r.insert(
-        Method::POST,
-        format!("{ADMIN_PREFIX}/v3/ilm/transition/state/reconcile").as_str(),
-        AdminOperation(&LegacyTransitionStateReconcileApplyHandler {}),
-    )?;
+    for (method, path, operation) in [
+        (Method::POST, "/v3/ilm/transition/run", AdminOperation(&ManualTransitionRunHandler {})),
+        (
+            Method::GET,
+            "/v3/ilm/transition/jobs/{job_id}",
+            AdminOperation(&ManualTransitionJobStatusHandler {}),
+        ),
+        (
+            Method::DELETE,
+            "/v3/ilm/transition/jobs/{job_id}",
+            AdminOperation(&ManualTransitionJobCancelHandler {}),
+        ),
+        (
+            Method::GET,
+            "/v3/ilm/transition/reconcile/{transaction_id}",
+            AdminOperation(&TransitionReconcileInspectHandler {}),
+        ),
+        (
+            Method::POST,
+            "/v3/ilm/transition/reconcile/{transaction_id}",
+            AdminOperation(&TransitionReconcileApplyHandler {}),
+        ),
+        (Method::GET, "/v3/ilm/recovery/records", AdminOperation(&IlmRecoveryControlListHandler {})),
+        (
+            Method::GET,
+            "/v3/ilm/recovery/records/{control_id}",
+            AdminOperation(&IlmRecoveryControlInspectHandler {}),
+        ),
+        (
+            Method::POST,
+            "/v3/ilm/recovery/records/{control_id}",
+            AdminOperation(&IlmRecoveryRecordMutationHandler {}),
+        ),
+        (
+            Method::GET,
+            "/v3/ilm/recovery/exports/{export_id}",
+            AdminOperation(&IlmRecoveryExportDownloadHandler {}),
+        ),
+        (
+            Method::GET,
+            "/v3/ilm/transition/state/reconcile",
+            AdminOperation(&LegacyTransitionStateReconcileInspectHandler {}),
+        ),
+        (
+            Method::POST,
+            "/v3/ilm/transition/state/reconcile",
+            AdminOperation(&LegacyTransitionStateReconcileApplyHandler {}),
+        ),
+    ] {
+        r.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
+    }
     Ok(())
 }
 
