@@ -550,6 +550,105 @@ fn retired_vector_gc_page_is_not_rediscovered_after_another_worker_deletes_the_b
 
 #[test]
 #[serial_test::serial]
+fn vector_gc_skips_lance_reads_for_fresh_pages_before_bucket_deletion() {
+    use crate::app::storage_api::object_usecase::StorageObjectOptions;
+    use crate::app::storage_api::test::contract::object::ObjectOperations as _;
+
+    run_large_stack_test("vector-gc-fresh-page", || async {
+        let (fixture, executor, catalog, initial, control) = fixture().await;
+        let head = initial.head();
+        let identity = head.resource_identity();
+        let resource = VectorMaintenanceResourceV1::try_new(identity, head.namespace(), head.name()).unwrap();
+        let bucket = identity.vector_bucket().unwrap().public_name().as_str();
+        let commit_id =
+            vector_maintenance_enroll_commit_id(identity, &VectorMaintenanceHeadV1::from_entry(&initial).unwrap()).unwrap();
+        executor
+            .prepare(
+                catalog.clone(),
+                VectorMaintenancePreparationAction::EnrollCurrent {
+                    commit_id,
+                    expected: Box::new(initial.clone()),
+                },
+                control,
+            )
+            .await
+            .expect("enroll the new index");
+
+        let prepare = async |kind, state| {
+            let snapshot = catalog
+                .read_vector_maintenance_resource(identity, head.namespace(), head.name())
+                .await
+                .unwrap();
+            assert_eq!(snapshot.state(), state);
+            let control = fresh_control();
+            executor
+                .prepare(
+                    catalog.clone(),
+                    VectorMaintenancePreparationAction::PrepareGc {
+                        resource: resource.clone(),
+                        expected_head: Box::new(snapshot.head().unwrap().clone()),
+                        kind,
+                    },
+                    control.clone(),
+                )
+                .await
+                .expect("prepare GC for a newly created manifest");
+            let io = control.telemetry().snapshot();
+            assert_eq!(io.io_write_ops, 0, "{state:?} {kind:?}");
+            io.io_read_ops
+        };
+        let history = VectorMaintenanceKind::HistoryGc;
+        let orphan = VectorMaintenanceKind::OrphanGc;
+        let deleted = VectorMaintenanceResourceState::Deleted;
+        assert_eq!(prepare(orphan, VectorMaintenanceResourceState::Active).await, 0);
+        fixture
+            .execute(Request::DeleteIndex(
+                serde_json::from_value(json!({"vectorBucketName":bucket,"indexName":head.name().as_str()})).unwrap(),
+            ))
+            .await
+            .expect("delete the last index");
+        assert_eq!(prepare(history, deleted).await, 0);
+        assert_eq!(prepare(orphan, deleted).await, 0);
+
+        // One full page of fresh objects precedes a mixed page with an aged orphan.
+        let storage = identity.storage_bucket_id();
+        let key = |index| format!("{}data/{index:02}.lance", identity.dataset_prefix());
+        for index in 0..=32 {
+            executor
+                .source
+                .backend
+                .put_object(storage, &key(index), vec![0x42; 32], TableCatalogPutPrecondition::Any)
+                .await
+                .expect("seed a fresh dataset object");
+        }
+        fixture
+            .app
+            .object_store()
+            .put_object_metadata(
+                storage,
+                &key(32),
+                &StorageObjectOptions {
+                    mod_time: Some(OffsetDateTime::now_utc() - time::Duration::minutes(20)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("backdate the final orphan");
+        assert_eq!(prepare(history, deleted).await, 0);
+        assert!(executor.source.gc_scan.lock().is_some(), "continue past the fresh page");
+        assert!(prepare(history, deleted).await > 0, "check the mixed page against live references");
+        assert!(executor.source.gc_scan.lock().is_none(), "finish the last page");
+        fixture
+            .execute(Request::DeleteVectorBucket(
+                serde_json::from_value(json!({"vectorBucketName":bucket})).unwrap(),
+            ))
+            .await
+            .expect("unbind the empty bucket");
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn vector_gc_stale_discovery_preserves_newer_progress() {
     use std::num::NonZeroUsize;
 
