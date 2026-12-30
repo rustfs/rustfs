@@ -391,16 +391,7 @@ pub fn generate_directory_listing(
             &obj.name
         };
 
-        // Format size
-        let size = if obj.bytes < 1024 {
-            format!("{} B", obj.bytes)
-        } else if obj.bytes < 1024 * 1024 {
-            format!("{:.1} KB", obj.bytes as f64 / 1024.0)
-        } else if obj.bytes < 1024 * 1024 * 1024 {
-            format!("{:.1} MB", obj.bytes as f64 / (1024.0 * 1024.0))
-        } else {
-            format!("{:.1} GB", obj.bytes as f64 / (1024.0 * 1024.0 * 1024.0))
-        };
+        let size = format_listing_size(obj.bytes);
 
         // Format date - last_modified is a String already
         let date = &obj.last_modified;
@@ -592,9 +583,37 @@ pub async fn handle_static_web_get(
     }
 }
 
+/// Formats an object size for the listing page with one decimal place.
+///
+/// The unit is chosen from the rounded value, so 1048575 bytes (1023.999 KB)
+/// is shown as "1.0 MB" instead of "1024.0 KB".
+fn format_listing_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{} B", bytes);
+    }
+    let mut value = bytes as f64 / 1024.0;
+    for unit in ["KB", "MB"] {
+        if (value * 10.0).round() < 10240.0 {
+            return format!("{:.1} {}", value, unit);
+        }
+        value /= 1024.0;
+    }
+    format!("{:.1} GB", value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_format_listing_size_picks_unit_after_rounding() {
+        assert_eq!(format_listing_size(1023), "1023 B");
+        assert_eq!(format_listing_size(1024), "1.0 KB");
+        assert_eq!(format_listing_size(1_048_524), "1023.9 KB");
+        assert_eq!(format_listing_size(1_048_575), "1.0 MB");
+        assert_eq!(format_listing_size(1_073_741_823), "1.0 GB");
+        assert_eq!(format_listing_size(5 * 1024 * 1024 * 1024), "5.0 GB");
+    }
 
     #[test]
     fn test_static_web_config_enabled() {
