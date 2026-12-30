@@ -209,6 +209,7 @@ native_routes!(
     get_v5_tiers_by_tier_mutations_by_mutation::GetV5TiersByTierMutationsByMutation,
     get_v5_tls_certificate::GetV5TlsCertificate,
     get_v5_tls_diagnostics::GetV5TlsDiagnostics,
+    get_v5_top_locks::GetV5TopLocks,
     get_v5_trace_entries::GetV5TraceEntries,
     get_v5_transition_jobs_by_job::GetV5TransitionJobsByJob,
     get_v5_transition_state::GetV5TransitionState,
