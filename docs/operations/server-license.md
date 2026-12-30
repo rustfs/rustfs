@@ -35,6 +35,8 @@ The capacity plan costs USD 250 at the start of each monthly subscription period
 
 Every 15 minutes the nodes of a deployment check the persisted scanner snapshot at a shared offset. The first check also waits for that offset. A leader change preserves a completed measurement when the buckets and sets still agree. After upgrading from a release without scan coverage, deleting a bucket or expanding a pool, wait for a complete scan of the current topology. A node up to 60 seconds behind the measurement waits for its clock to catch up.
 
+A scan that revisits only changed buckets still includes the bytes of idle buckets. The scanner must confirm that each reused value belongs to the same bucket and retains its previous certificate. The reporter uses the completed scan time for the total and waits if any bucket is still pending.
+
 Only a valid measurement triggers a short-lived challenge over the existing outbound mTLS connection. Only a paid period can receive a report. The response contains the deployment ID, active node count, cluster-wide logical bytes, original scan time and protocol identifiers. It contains no bucket, object, path, address or credential data. This task never initiates a scan. An authentication refusal stops the reporting task. Restore device enrollment and restart the node to resume reporting.
 
 Missing reports, stale or incomplete scans, conflicting measurements and unapproved roster changes require manual review before a supplement can be billed. Disabling reports or losing connectivity leaves storage operations available. Device authentication proves who sent a report. A host administrator who modifies the collector can still misstate usage.

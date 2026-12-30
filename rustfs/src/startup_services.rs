@@ -302,6 +302,8 @@ fn support_usage_snapshot(
     nodes: usize,
     sets_per_pool: &[usize],
 ) -> Option<support_usage::UsageSnapshot> {
+    use rustfs_data_usage::BucketUsageValueState;
+
     if !info.is_completed_usage_baseline()
         || info.usage_snapshot_converged != Some(true)
         || sets_per_pool.is_empty()
@@ -337,7 +339,7 @@ fn support_usage_snapshot(
                 node_count,
             });
     }
-    // A leader handoff advances only the root fence. All sets and buckets must still prove a single publication.
+    // A leader handoff advances only the root fence. All sets must still prove a single publication.
     let first = states.first()?;
     let epoch = first.scanner_epoch?;
     let plan = first.scan_plan_digest?;
@@ -365,16 +367,25 @@ fn support_usage_snapshot(
     if states.next().is_some() {
         return None;
     }
+    // Current certificates are issued after the scanner finishes verifying all buckets.
+    let latest = std::time::SystemTime::now().checked_add(support_usage::MAX_CLOCK_SKEW)?;
     let mut used_bytes = 0_u64;
     for bucket in info.buckets_usage.values() {
         let proof = bucket.usage_certification?;
-        if bucket.usage_value_state != Some(rustfs_data_usage::BucketUsageValueState::Certified)
-            || proof.epoch != epoch
-            || proof.cycle != cycle
-            || measured_at
-                .duration_since(proof.certified_at)
-                .is_ok_and(|skew| skew > support_usage::MAX_CLOCK_SKEW)
-        {
+        let valid = match bucket.usage_value_state? {
+            BucketUsageValueState::Certified => {
+                (proof.epoch, proof.cycle) == (epoch, cycle)
+                    && measured_at.duration_since(proof.certified_at).unwrap_or_default() <= support_usage::MAX_CLOCK_SKEW
+            }
+            // A converged scoped scan reuses an unchanged bucket's exact value and original certificate.
+            BucketUsageValueState::Carried => {
+                (proof.epoch, proof.cycle) < (epoch, cycle)
+                    && proof.certified_at.duration_since(measured_at).unwrap_or_default() <= support_usage::MAX_CLOCK_SKEW
+                    && uuid::Uuid::try_parse(bucket.bucket_incarnation.as_deref()?).is_ok_and(|id| !id.is_nil())
+            }
+            BucketUsageValueState::Observed | BucketUsageValueState::Unknown => false,
+        };
+        if !valid || proof.certified_at > latest {
             return None;
         }
         used_bytes = used_bytes.checked_add(bucket.size)?;
@@ -703,6 +714,133 @@ mod tests {
         ] {
             assert!(sample(&invalid).is_none());
         }
+    }
+
+    #[test]
+    fn support_usage_counts_idle_buckets_only_with_prior_certificates() {
+        use rustfs_data_usage::{
+            BucketUsageCertification, BucketUsageInfo, BucketUsageValueState, DataUsageInfo, DataUsageSnapshotSetState,
+        };
+        use std::time::{Duration, SystemTime};
+
+        let now = SystemTime::now();
+        let mut info = DataUsageInfo {
+            last_update: Some(now),
+            scanner_epoch: Some(12),
+            scanner_cycle: Some(2),
+            usage_snapshot_complete: true,
+            usage_snapshot_converged: Some(true),
+            usage_snapshot_scan_coverage: Some(rustfs_data_usage::DataUsageScanCoverage {
+                measured_at: now,
+                bucket_count: 2,
+                set_count: 1,
+            }),
+            usage_snapshot_set_states: vec![DataUsageSnapshotSetState {
+                scanner_epoch: Some(11),
+                scanner_cycle: Some(2),
+                scan_plan_digest: Some([1; 32]),
+                complete: true,
+                ..Default::default()
+            }],
+            buckets_count: 2,
+            objects_total_size: 80,
+            ..Default::default()
+        };
+        let mut hot = BucketUsageInfo {
+            size: 60,
+            ..Default::default()
+        };
+        hot.certify(BucketUsageCertification {
+            epoch: 11,
+            cycle: 2,
+            certified_at: now,
+        });
+        let mut idle = BucketUsageInfo {
+            size: 20,
+            bucket_incarnation: Some("00000000-0000-4000-8000-000000000001".into()),
+            ..Default::default()
+        };
+        let prior = BucketUsageCertification {
+            epoch: 11,
+            cycle: 1,
+            certified_at: now - Duration::from_secs(172_800),
+        };
+        idle.certify(prior);
+        idle.mark_carried();
+        info.buckets_usage.insert("hot".into(), hot);
+        info.buckets_usage.insert("idle".into(), idle);
+        let sample = |info: &DataUsageInfo| support_usage_snapshot(info, 3, &[1]);
+        let report = sample(&info).expect("converged scoped cycle with an untouched bucket");
+        assert_eq!((report.used_bytes, report.measured_at), (80, now));
+
+        let with_proof = |proof: BucketUsageCertification| {
+            let mut snapshot = info.clone();
+            snapshot.buckets_usage.get_mut("idle").unwrap().usage_certification = Some(proof);
+            sample(&snapshot)
+        };
+        assert!(
+            with_proof(BucketUsageCertification {
+                epoch: 10,
+                cycle: 9,
+                ..prior
+            })
+            .is_some()
+        );
+        assert!(with_proof(BucketUsageCertification { cycle: 2, ..prior }).is_none());
+        assert!(with_proof(BucketUsageCertification { cycle: 3, ..prior }).is_none());
+        assert!(with_proof(BucketUsageCertification { epoch: 12, ..prior }).is_none());
+        // The scanner verifies the buckets after recording the last set update.
+        let mut delayed = info.clone();
+        let measured = now - Duration::from_secs(120);
+        delayed.last_update = Some(measured);
+        delayed.usage_snapshot_scan_coverage.as_mut().unwrap().measured_at = measured;
+        assert_eq!(sample(&delayed).expect("delayed publication").measured_at, measured);
+        delayed
+            .buckets_usage
+            .get_mut("idle")
+            .unwrap()
+            .usage_certification
+            .as_mut()
+            .unwrap()
+            .certified_at = now;
+        assert!(sample(&delayed).is_none(), "a prior certificate cannot postdate this scan");
+        let future = now + Duration::from_secs(3600);
+        assert!(
+            with_proof(BucketUsageCertification {
+                certified_at: future,
+                ..prior
+            })
+            .is_none()
+        );
+        for state in [
+            BucketUsageValueState::Observed,
+            BucketUsageValueState::Unknown,
+            BucketUsageValueState::Certified,
+        ] {
+            let mut snapshot = info.clone();
+            snapshot.buckets_usage.get_mut("idle").unwrap().usage_value_state = Some(state);
+            assert!(sample(&snapshot).is_none());
+        }
+        let mut invalid = info.clone();
+        invalid.buckets_usage.get_mut("idle").unwrap().usage_certification = None;
+        assert!(sample(&invalid).is_none());
+        for incarnation in [None, Some("invalid"), Some("00000000-0000-0000-0000-000000000000")] {
+            let mut invalid = info.clone();
+            invalid.buckets_usage.get_mut("idle").unwrap().bucket_incarnation = incarnation.map(str::to_owned);
+            assert!(sample(&invalid).is_none());
+        }
+        let mut invalid = info.clone();
+        invalid
+            .buckets_usage
+            .get_mut("hot")
+            .unwrap()
+            .usage_certification
+            .as_mut()
+            .unwrap()
+            .certified_at = future;
+        assert!(sample(&invalid).is_none());
+        info.usage_snapshot_pending_buckets.push("idle".into());
+        assert!(sample(&info).is_none());
     }
 
     #[test]
