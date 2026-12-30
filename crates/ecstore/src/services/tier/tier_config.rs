@@ -539,19 +539,31 @@ pub struct TierRustFS {
     pub storage_class: String,
 }
 
-#[derive(Serialize, Deserialize, Default, Debug, Clone)]
-#[serde(default)]
-pub struct TierMinIO {
-    pub name: String,
-    pub endpoint: String,
-    #[serde(rename = "accessKey")]
-    pub access_key: String,
-    #[serde(rename = "secretKey")]
-    pub secret_key: String,
-    pub bucket: String,
-    pub prefix: String,
-    pub region: String,
+// These five backends have the same wire fields and defaults. Keep their
+// public Rust types distinct so a constructor cannot take another tier's config.
+macro_rules! s3_compatible_tier_config {
+    ($name:ident) => {
+        #[derive(Serialize, Deserialize, Default, Debug, Clone)]
+        #[serde(default)]
+        pub struct $name {
+            pub name: String,
+            pub endpoint: String,
+            #[serde(rename = "accessKey")]
+            pub access_key: String,
+            #[serde(rename = "secretKey")]
+            pub secret_key: String,
+            pub bucket: String,
+            pub prefix: String,
+            pub region: String,
+        }
+    };
 }
+
+s3_compatible_tier_config!(TierMinIO);
+s3_compatible_tier_config!(TierAliyun);
+s3_compatible_tier_config!(TierTencent);
+s3_compatible_tier_config!(TierHuaweicloud);
+s3_compatible_tier_config!(TierR2);
 
 impl TierMinIO {
     #[allow(dead_code, reason = "constructor for MinIO tier configuration (backlog#1823)")]
@@ -591,48 +603,6 @@ impl TierMinIO {
             ..Default::default()
         })
     }
-}
-
-#[derive(Serialize, Deserialize, Default, Debug, Clone)]
-#[serde(default)]
-pub struct TierAliyun {
-    pub name: String,
-    pub endpoint: String,
-    #[serde(rename = "accessKey")]
-    pub access_key: String,
-    #[serde(rename = "secretKey")]
-    pub secret_key: String,
-    pub bucket: String,
-    pub prefix: String,
-    pub region: String,
-}
-
-#[derive(Serialize, Deserialize, Default, Debug, Clone)]
-#[serde(default)]
-pub struct TierTencent {
-    pub name: String,
-    pub endpoint: String,
-    #[serde(rename = "accessKey")]
-    pub access_key: String,
-    #[serde(rename = "secretKey")]
-    pub secret_key: String,
-    pub bucket: String,
-    pub prefix: String,
-    pub region: String,
-}
-
-#[derive(Serialize, Deserialize, Default, Debug, Clone)]
-#[serde(default)]
-pub struct TierHuaweicloud {
-    pub name: String,
-    pub endpoint: String,
-    #[serde(rename = "accessKey")]
-    pub access_key: String,
-    #[serde(rename = "secretKey")]
-    pub secret_key: String,
-    pub bucket: String,
-    pub prefix: String,
-    pub region: String,
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
@@ -728,20 +698,6 @@ pub struct TierGCS {
     pub region: String,
     #[serde(rename = "storageClass", alias = "StorageClass")]
     pub storage_class: String,
-}
-
-#[derive(Serialize, Deserialize, Default, Debug, Clone)]
-#[serde(default)]
-pub struct TierR2 {
-    pub name: String,
-    pub endpoint: String,
-    #[serde(rename = "accessKey")]
-    pub access_key: String,
-    #[serde(rename = "secretKey")]
-    pub secret_key: String,
-    pub bucket: String,
-    pub prefix: String,
-    pub region: String,
 }
 
 #[cfg(test)]
