@@ -1183,6 +1183,33 @@ pub struct VectorMaintenanceObjectPage {
     next: Option<String>,
 }
 impl VectorMaintenanceObjectPage {
+    /// Whether any object on this page is old enough to warrant checking its references.
+    /// An eligible age alone never authorizes retirement.
+    ///
+    /// # Errors
+    /// Returns an error if the retention cutoff is out of range.
+    pub fn has_retirement_candidate(
+        &self,
+        retention: &VectorHistoryRetentionV1,
+        now: OffsetDateTime,
+        bucket_committed_for_retirement: bool,
+    ) -> TableCatalogStoreResult<bool> {
+        for (key, metadata) in &self.items {
+            if let Some(time) = metadata.mod_time
+                && vector_object_is_old_enough_for_retirement(
+                    key.as_str(),
+                    time,
+                    retention,
+                    now,
+                    bucket_committed_for_retirement,
+                )?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn into_parts(self) -> (Vec<(CatalogObjectKey, TableCatalogObjectMetadata)>, Option<String>) {
         (self.items, self.next)
     }
@@ -2621,23 +2648,45 @@ pub fn vector_retirement_target_is_old_enough_for_bucket(
     let Some(time) = &target.mod_time else {
         return Ok(false);
     };
-    if bucket_committed_for_retirement && retention == VectorHistoryRetentionV1::All {
-        return Ok(time.to_time()? <= now + Duration::seconds(60));
+    vector_object_is_old_enough_for_retirement(
+        &target.object_key,
+        time.to_time()?,
+        &retention,
+        now,
+        bucket_committed_for_retirement,
+    )
+}
+
+fn vector_object_is_old_enough_for_retirement(
+    key: &str,
+    time: OffsetDateTime,
+    retention: &VectorHistoryRetentionV1,
+    now: OffsetDateTime,
+    bucket_committed_for_retirement: bool,
+) -> TableCatalogStoreResult<bool> {
+    if bucket_committed_for_retirement && matches!(retention, VectorHistoryRetentionV1::All) {
+        let cutoff = now
+            .checked_add(Duration::seconds(60))
+            .ok_or_else(|| maintenance_error("retirement cutoff overflow"))?;
+        return Ok(time <= cutoff);
     }
     let minimum = match retention {
         VectorHistoryRetentionV1::All => TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS,
-        VectorHistoryRetentionV1::Last { min_age_seconds, .. } => i64::try_from(min_age_seconds)
+        VectorHistoryRetentionV1::Last { min_age_seconds, .. } => i64::try_from(*min_age_seconds)
             .map_err(|_| maintenance_error("retention age overflow"))?
             .max(TABLE_METADATA_CLEANUP_SAFETY_WINDOW_SECONDS),
     };
     // Immutable result objects are never retained less than the full session lifetime,
     // even when Dataset history uses a shorter retention policy.
-    let minimum = if target.object_key.split('/').nth(2) == Some("query-results") {
+    let minimum = if key.split('/').nth(2) == Some("query-results") {
         minimum.max(VECTOR_QUERY_RESULTS_RETENTION_SECONDS)
     } else {
         minimum
     };
-    Ok(time.to_time()? <= now - Duration::seconds(minimum))
+    let cutoff = now
+        .checked_sub(Duration::seconds(minimum))
+        .ok_or_else(|| maintenance_error("retirement cutoff overflow"))?;
+    Ok(time <= cutoff)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3545,6 +3594,46 @@ fn expired_vector_manifests(
         successor_time = version.commit_id().and_then(|id| finalized.get(id.as_str())).copied();
     }
     expired
+}
+
+#[test]
+fn vector_gc_page_respects_session_and_bucket_retention() -> TableCatalogStoreResult<()> {
+    let now = OffsetDateTime::UNIX_EPOCH + Duration::hours(2);
+    let item = |suffix: &str, mod_time| {
+        let key = CatalogObjectKey::try_new(format!(".rustfs-table/22222222-2222-4222-8222-222222222222/{suffix}"))
+            .expect("valid retirement candidate key");
+        let metadata = TableCatalogObjectMetadata {
+            body_revision: Some(Uuid::new_v4()),
+            etag: None,
+            mod_time,
+            size: 1,
+        };
+        (key, metadata)
+    };
+    let all = VectorHistoryRetentionV1::All;
+    let mut page = VectorMaintenanceObjectPage {
+        items: vec![item("dataset/data/unknown.lance", None)],
+        next: None,
+    };
+    assert!(!page.has_retirement_candidate(&all, now, true)?);
+    let session = format!("query-results/{}.session", "0".repeat(64));
+    page.items.push(item(&session, Some(now - Duration::seconds(3599))));
+    assert!(!page.has_retirement_candidate(&all, now, false)?);
+    assert!(page.has_retirement_candidate(&all, now + Duration::SECOND, false)?);
+    assert!(page.has_retirement_candidate(&all, now, true)?);
+    page.items
+        .push(item("dataset/data/aged.lance", Some(now - Duration::minutes(15))));
+    assert!(page.has_retirement_candidate(&all, now, false)?);
+    assert!(!page.has_retirement_candidate(&VectorHistoryRetentionV1::default_active_sliding_window(), now, false)?);
+    let excessive = VectorHistoryRetentionV1::Last {
+        count: 1,
+        min_age_seconds: u64::try_from(i64::MAX).unwrap(),
+    };
+    assert!(matches!(
+        page.has_retirement_candidate(&excessive, now, false),
+        Err(TableCatalogStoreError::Invalid(_))
+    ));
+    Ok(())
 }
 
 #[cfg(test)]
