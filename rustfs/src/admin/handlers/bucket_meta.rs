@@ -59,7 +59,7 @@ use rustfs_gateway_types::persistence::{
 use rustfs_gateway_types::persistence::{PersistedLifecycleConfiguration, PersistedReplicationConfiguration};
 use rustfs_madmin::{SITE_REPL_API_VERSION, SRBucketMeta};
 use rustfs_policy::policy::{
-    BucketPolicy,
+    BucketPolicy, Validator as _,
     action::{Action, AdminAction},
 };
 use rustfs_s3_types::{Body, S3Result, s3_error};
@@ -625,10 +625,15 @@ impl Operation for ImportBucketMetadata {
             if BucketMetadata::is_canonical_vector_storage_bucket_id(&bucket_name) {
                 continue;
             }
-            protections
-                .entry(bucket_name)
-                .or_default()
-                .record(file_path_split[1], content)?;
+            let config = file_path_split[1];
+            // An archive is a new write. Reject an invalid policy before restoring any of the other entries.
+            if config == BUCKET_POLICY_CONFIG
+                && !serde_json::from_slice::<BucketPolicy>(content)
+                    .is_ok_and(|policy| !policy.version.is_empty() && policy.is_valid().is_ok())
+            {
+                return Err(s3_error!(InvalidArgument, "invalid imported bucket policy"));
+            }
+            protections.entry(bucket_name).or_default().record(config, content)?;
         }
 
         // Get existing bucket metadata
@@ -735,28 +740,6 @@ impl Operation for ImportBucketMetadata {
 
             match conf_name {
                 BUCKET_POLICY_CONFIG => {
-                    let config: BucketPolicy = match serde_json::from_slice(&content) {
-                        Ok(config) => config,
-                        Err(e) => {
-                            warn!(
-                                event = EVENT_ADMIN_BUCKET_META_STATE,
-                                component = LOG_COMPONENT_ADMIN,
-                                subsystem = LOG_SUBSYSTEM_BUCKET_META,
-                                action = "import_bucket_metadata",
-                                result = "config_deserialize_failed",
-                                bucket = %bucket_name,
-                                config_name = %conf_name,
-                                error = %e,
-                                "admin bucket meta state"
-                            );
-                            continue;
-                        }
-                    };
-
-                    if config.version.is_empty() {
-                        continue;
-                    }
-
                     let metadata = match bucket_metadatas.get_mut(bucket_name) {
                         Some(m) => m,
                         None => continue,
@@ -2002,6 +1985,61 @@ mod backup_zip_compatibility_tests {
             Arc::new(rustfs_kms::KmsServiceManager::new()),
         )));
         (temp, env)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn import_rejects_invalid_bucket_policy_before_mutation() {
+        let (_temp, env) = setup_backup_test_bucket().await;
+        let valid = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::backup-compatibility/*","Condition":{"Null":{"aws:UserAgent":"false"}}}]}"#;
+        let legacy = valid.replace("Null", "NullIfExists");
+        let before = metadata_sys::get_config_from_disk(BUCKET).await.unwrap();
+        for policy in [
+            legacy.as_str(),
+            "not json",
+            r#"{"Statement":[]}"#,
+            r#"{"Version":"invalid","Statement":[]}"#,
+        ] {
+            let archive = zip_with_entries(
+                BUCKET,
+                &[
+                    (BUCKET_VERSIONING_CONFIG, VERSIONING_XML),
+                    (BUCKET_POLICY_CONFIG, policy.as_bytes()),
+                ],
+            );
+            let error = ImportBucketMetadata {}
+                .call(
+                    admin_request(Method::PUT, Uri::from_static("/rustfs/admin/v3/import-bucket-metadata"), archive),
+                    Params::new(),
+                )
+                .await
+                .expect_err("reject invalid bucket policy");
+            assert_eq!(*error.code(), rustfs_s3_types::S3ErrorCode::InvalidArgument);
+            let after = metadata_sys::get_config_from_disk(BUCKET).await.unwrap();
+            assert_eq!(after.versioning_config_xml, before.versioning_config_xml);
+            assert_eq!(after.policy_config_json, before.policy_config_json);
+        }
+
+        let new_bucket = "policy-archive-target";
+        let archive = zip_with_entries(new_bucket, &[(BUCKET_POLICY_CONFIG, legacy.as_bytes())]);
+        let error = ImportBucketMetadata {}
+            .call(
+                admin_request(Method::PUT, Uri::from_static("/rustfs/admin/v3/import-bucket-metadata"), archive),
+                Params::new(),
+            )
+            .await
+            .expect_err("reject the policy before bucket creation");
+        assert_eq!(*error.code(), rustfs_s3_types::S3ErrorCode::InvalidArgument);
+        assert!(
+            env.ecstore
+                .get_bucket_info(new_bucket, &BucketOptions::default())
+                .await
+                .is_err()
+        );
+
+        import_archive(zip_with_entries(BUCKET, &[(BUCKET_POLICY_CONFIG, valid.as_bytes())])).await;
+        let restored = metadata_sys::get_config_from_disk(BUCKET).await.unwrap();
+        assert_eq!(restored.policy_config_json, valid.as_bytes());
     }
 
     #[tokio::test]

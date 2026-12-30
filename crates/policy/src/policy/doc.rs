@@ -15,7 +15,40 @@
 use serde::{Deserialize, Serialize, de::Error};
 use time::OffsetDateTime;
 
-use super::Policy;
+use super::{BucketPolicy, Policy};
+
+// RUSTFS_COMPAT_TODO(rustfs-11032): older writers accepted NullIfExists. Remove after all retained IAM and bucket policies using it have been migrated.
+// Only these synchronous reads of persisted bytes opt in. Use the same serde
+// visitors so field validation and duplicate operator checks still apply.
+tokio::task_local! {
+    static READING_STORED_POLICY: ();
+}
+
+pub(super) fn reading_stored_policy() -> bool {
+    READING_STORED_POLICY.try_with(|_| ()).is_ok()
+}
+
+impl Policy {
+    /// Decode an IAM policy embedded in previously issued credentials.
+    /// Use regular deserialization for new policy submissions.
+    ///
+    /// # Errors
+    /// Returns the JSON decoding error for malformed stored policies.
+    pub fn from_stored_json(bytes: &[u8]) -> serde_json::Result<Self> {
+        READING_STORED_POLICY.sync_scope((), || serde_json::from_slice(bytes))
+    }
+}
+
+impl BucketPolicy {
+    /// Decode persisted bucket metadata, including operators accepted by older writers.
+    /// Use regular deserialization for new policy submissions.
+    ///
+    /// # Errors
+    /// Returns the JSON decoding error for malformed metadata.
+    pub fn from_stored_json(bytes: &[u8]) -> serde_json::Result<Self> {
+        READING_STORED_POLICY.sync_scope((), || serde_json::from_slice(bytes))
+    }
+}
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct PolicyDoc {
@@ -92,18 +125,19 @@ impl TryFrom<Vec<u8>> for PolicyDoc {
     type Error = serde_json::Error;
 
     fn try_from(value: Vec<u8>) -> Result<Self, Self::Error> {
-        // Try to parse as PolicyDoc first
-        if let Ok(policy_doc) = serde_json::from_slice::<PolicyDoc>(&value) {
-            return Ok(policy_doc);
-        }
+        READING_STORED_POLICY.sync_scope((), || {
+            if let Ok(policy_doc) = serde_json::from_slice::<PolicyDoc>(&value) {
+                return Ok(policy_doc);
+            }
 
-        // Fall back to parsing as Policy and wrap in PolicyDoc
-        serde_json::from_slice::<Policy>(&value)
-            .map(|policy| Self {
-                policy,
-                ..Default::default()
-            })
-            .map_err(|_| serde_json::Error::custom("Failed to parse as PolicyDoc or Policy".to_string()))
+            // Earlier IAM stores wrote the policy without its document envelope.
+            serde_json::from_slice::<Policy>(&value)
+                .map(|policy| Self {
+                    policy,
+                    ..Default::default()
+                })
+                .map_err(|_| serde_json::Error::custom("Failed to parse as PolicyDoc or Policy"))
+        })
     }
 }
 
@@ -111,6 +145,61 @@ impl TryFrom<Vec<u8>> for PolicyDoc {
 mod tests {
     use super::*;
     use crate::policy::Policy;
+
+    fn stored_policy(operator: &str) -> String {
+        format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Deny","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::example-bucket/*"],"Condition":{{"{operator}":{{"aws:UserAgent":"false","aws:SourceIp":"false"}}}}}}]}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn reload_null_if_exists_preserves_the_original_whole_condition() {
+        use std::collections::HashMap;
+
+        for prefix in ["", "ForAnyValue:", "ForAllValues:"] {
+            for suffix in ["IfExists", "IfExistsIfExists"] {
+                let operator = format!("{prefix}Null{suffix}");
+                let raw = stored_policy(&operator);
+                let wrapped = format!(r#"{{"Version":1,"Policy":{raw}}}"#);
+                for json in [&raw, &wrapped] {
+                    let doc = PolicyDoc::try_from(json.as_bytes().to_vec()).expect("reload persisted policy");
+                    let conditions = &doc.policy.statements[0].conditions;
+                    let mut values = HashMap::new();
+                    assert!(conditions.evaluate(&values).await);
+                    values.insert("SourceIp".to_owned(), vec![String::new()]);
+                    assert!(conditions.evaluate(&values).await);
+                    values.insert("UserAgent".to_owned(), Vec::new());
+                    assert!(!conditions.evaluate(&values).await);
+                    values.insert("UserAgent".to_owned(), vec![String::new()]);
+                    assert!(!conditions.evaluate(&values).await);
+                    values.insert("SourceIp".to_owned(), vec!["192.0.2.1".to_owned()]);
+                    assert!(conditions.evaluate(&values).await);
+                    assert!(serde_json::to_string(&doc).unwrap().contains(&operator));
+                }
+                assert!(serde_json::from_str::<PolicyDoc>(&wrapped).is_err());
+                assert!(Policy::parse_config(raw.as_bytes()).is_err());
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn stored_null_suffixes_are_bounded(count in 0..32usize) {
+            let policy = stored_policy(&format!("Null{}", "IfExists".repeat(count)));
+            proptest::prop_assert_eq!(PolicyDoc::try_from(policy.as_bytes().to_vec()).is_ok(), count <= 2);
+            proptest::prop_assert_eq!(serde_json::from_str::<Policy>(&policy).is_ok(), count == 0);
+        }
+    }
+
+    #[test]
+    fn stored_condition_exceptions_do_not_admit_malformed_policies() {
+        for op in ["NullIfExistsIfExistsIfExists", "UnknownIfExists", "Bad:NullIfExists"] {
+            assert!(PolicyDoc::try_from(stored_policy(op).into_bytes()).is_err());
+        }
+        let duplicate = stored_policy("NullIfExists")
+            .replace(r#""NullIfExists":"#, r#""NullIfExists":{"aws:UserAgent":"true"},"NullIfExists":"#);
+        assert!(PolicyDoc::try_from(duplicate.into_bytes()).is_err());
+    }
 
     #[test]
     fn test_policy_doc_timestamps_serialize_as_rfc3339() {
