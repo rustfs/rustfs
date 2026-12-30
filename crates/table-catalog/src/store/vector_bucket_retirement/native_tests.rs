@@ -184,12 +184,16 @@ fn retired_vector_missing_sidecar_requires_matching_authority() {
                     .expect("publish authority");
             }
             // Physical cleanup can remove the sidecar before the metadata file.
+            let key = format!("buckets/{}/.bucket-incarnation", bucket.storage_bucket_id().as_str());
+            let original = store
+                .backend
+                .read_object(store.catalog_bucket(), &key)
+                .await
+                .unwrap()
+                .expect("persisted sidecar");
             store
                 .backend
-                .delete_object(
-                    store.catalog_bucket(),
-                    &format!("buckets/{}/.bucket-incarnation", bucket.storage_bucket_id().as_str()),
-                )
+                .delete_object(store.catalog_bucket(), &key)
                 .await
                 .expect("remove incarnation sidecar");
             let error = store
@@ -208,6 +212,11 @@ fn retired_vector_missing_sidecar_requires_matching_authority() {
                 "{error:?}"
             );
             let result = ObjectTableCatalogStore::confirm_retired_vector_bucket(&store.backend, &bucket, error).await;
+            store
+                .backend
+                .put_object(store.catalog_bucket(), &key, original.data, TableCatalogPutPrecondition::IfAbsent)
+                .await
+                .expect("restore sidecar for shared directory scans");
             if retired {
                 result.expect("published authority covers the missing sidecar");
             } else {

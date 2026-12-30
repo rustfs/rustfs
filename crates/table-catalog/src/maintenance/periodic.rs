@@ -1886,7 +1886,7 @@ fn prepare_vector_maintenance_target<'a, B: TableCatalogObjectBackend>(
             if !budget.try_start_call() {
                 return Ok(None);
             }
-            match store.create_vector_maintenance_job(spec).await {
+            match store.create_scheduled_maintenance_job(spec).await {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     let Some(bucket) = error.retired_maintenance_bucket() else {

@@ -879,7 +879,7 @@ pub fn execute_vector_text_build<B: TableCatalogObjectBackend>(
             let spec =
                 VectorMaintenanceJobSpec::from_semantic(semantic).map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
             let job = store
-                .create_vector_maintenance_job(spec)
+                .create_scheduled_maintenance_job(spec)
                 .await
                 .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
             if let Some(due) = text_build_retry_deadline(job.job()).map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?

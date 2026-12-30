@@ -98,6 +98,14 @@ impl TableCatalogObjectPaths {
 struct RetiredMaintenanceBucket(BucketHandle);
 
 impl TableCatalogStoreError {
+    fn retired_maintenance_input(bucket: &BucketHandle) -> Self {
+        Self::Io {
+            classification: CatalogIoErrorKind::Conflict,
+            context: "read retired Vector maintenance input",
+            source: Box::new(RetiredMaintenanceBucket(bucket.clone())),
+        }
+    }
+
     pub(crate) fn retired_maintenance_bucket(&self) -> Option<&BucketHandle> {
         match self {
             Self::Io { source, .. } => source.downcast_ref::<RetiredMaintenanceBucket>().map(|retired| &retired.0),
@@ -105,6 +113,8 @@ impl TableCatalogStoreError {
         }
     }
 }
+
+const RETIREMENT_ADMISSION_CONFLICT: &str = "Vector bucket Catalog retirement prevents ordinary admission";
 
 struct CatalogBucketRetirementAuthority {
     record: VectorBucketCatalogRetirementV1,
@@ -150,9 +160,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let authority = self.read_bucket_retirement_authority(bucket, &fence).await?;
             fence.ensure_held()?;
             if authority.is_some() {
-                return Err(TableCatalogStoreError::Conflict(
-                    "Vector bucket Catalog retirement prevents ordinary admission".into(),
-                ));
+                return Err(TableCatalogStoreError::Conflict(RETIREMENT_ADMISSION_CONFLICT.into()));
             }
             Ok(())
         })
@@ -236,11 +244,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             Ok(value) => Ok(value),
             Err(error) => {
                 Self::confirm_retired_vector_bucket(backend, bucket, error).await?;
-                Err(TableCatalogStoreError::Io {
-                    classification: CatalogIoErrorKind::Conflict,
-                    context: "read retired Vector maintenance input",
-                    source: Box::new(RetiredMaintenanceBucket(bucket.clone())),
-                })
+                Err(TableCatalogStoreError::retired_maintenance_input(bucket))
             }
         }
     }
@@ -258,9 +262,25 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         bucket: &BucketHandle,
     ) -> TableCatalogStoreResult<TableCatalogLockGuard> {
         let lifecycle = self.acquire_maintenance_lifecycle(bucket).await?;
-        let admission = self.require_vector_bucket_catalog_admission(bucket, &lifecycle).await;
-        Self::maintenance_input(&self.backend, bucket, admission).await?;
+        self.require_vector_bucket_catalog_admission(bucket, &lifecycle).await?;
         Ok(lifecycle)
+    }
+
+    /// Only the scheduler treats a confirmed admission conflict as obsolete work.
+    /// A direct catalog caller still observes the rejected write as a conflict.
+    pub(crate) async fn create_scheduled_maintenance_job(
+        &self,
+        spec: VectorMaintenanceJobSpec,
+    ) -> TableCatalogStoreResult<VectorMaintenanceJobSnapshot> {
+        match self.create_vector_maintenance_job(spec).await {
+            Err(TableCatalogStoreError::Conflict(message)) if message == RETIREMENT_ADMISSION_CONFLICT => {
+                let Some(bucket) = self.vector_bucket.as_ref() else {
+                    return Err(TableCatalogStoreError::Conflict(message));
+                };
+                Err(TableCatalogStoreError::retired_maintenance_input(bucket))
+            }
+            result => result,
+        }
     }
 
     fn read_bucket_retirement_authority<'a>(
