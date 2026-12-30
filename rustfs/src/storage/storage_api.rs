@@ -972,7 +972,6 @@ pub(crate) type ScannerScopedDirtyUsageAckEntry = ecstore_rpc::ScannerScopedDirt
 pub(crate) type MetricType = ecstore_metrics::MetricType;
 pub(crate) type ObjectPartInfo = rustfs_filemeta::ObjectPartInfo;
 pub(crate) type ObjectLockBlockReason = ecstore_bucket::object_lock::objectlock_sys::ObjectLockBlockReason;
-pub(crate) type ObjectStoreResolver = dyn Fn() -> Option<Arc<ECStore>> + Send + Sync + 'static;
 #[cfg(test)]
 pub(crate) type PoolEndpoints = ecstore_layout::PoolEndpoints;
 pub(crate) type PolicySys = ecstore_bucket::policy_sys::PolicySys;
@@ -1523,24 +1522,22 @@ pub(crate) fn disk_endpoint(disk: &DiskStore) -> String {
     ecstore_disk::DiskAPI::endpoint(disk.as_ref()).to_string()
 }
 
+pub(crate) use ecstore_bucket::lifecycle::bucket_lifecycle_ops::{get_global_expiry_state, get_global_transition_state};
+pub(crate) use ecstore_global::set_object_store_resolver;
+pub(crate) use ecstore_notification::get_global_notification_sys;
+pub(crate) use ecstore_runtime::{
+    boot_time as get_global_boot_time, bucket_monitor as get_global_bucket_monitor, deployment_id as get_global_deployment_id,
+    endpoint_pools as get_global_endpoints_opt, global_lock_client as get_global_lock_client,
+    global_lock_clients as get_global_lock_clients, global_tier_config_mgr as get_global_tier_config_mgr,
+    region as get_global_region, rustfs_port as global_rustfs_port,
+};
+
 pub(crate) fn get_global_replication_pool() -> Option<Arc<DynReplicationPool>> {
     ecstore_bucket::replication::get_global_replication_pool().map(StorageReplicationPoolHandle::new)
 }
 
 pub(crate) fn get_global_replication_stats() -> Option<Arc<ReplicationStats>> {
     ecstore_bucket::replication::get_global_replication_stats().map(StorageReplicationStatsHandle::from_ecstore)
-}
-
-pub(crate) fn get_global_boot_time() -> Option<std::time::SystemTime> {
-    ecstore_runtime::boot_time()
-}
-
-pub(crate) fn get_global_expiry_state() -> Arc<tokio::sync::RwLock<ExpiryState>> {
-    ecstore_bucket::lifecycle::bucket_lifecycle_ops::get_global_expiry_state()
-}
-
-pub(crate) fn get_global_transition_state() -> Arc<TransitionState> {
-    ecstore_bucket::lifecycle::bucket_lifecycle_ops::get_global_transition_state()
 }
 
 pub(crate) fn try_migrate_bucket_metadata<'a>(store: Arc<ECStore>, buckets: &'a [String]) -> BoxFuture<'a, std::io::Result<()>> {
@@ -2773,51 +2770,10 @@ pub(crate) fn is_err_version_not_found(err: &Error) -> bool {
     ecstore_error::is_err_version_not_found(err)
 }
 
-pub(crate) fn get_global_lock_client() -> Option<Arc<dyn rustfs_lock::client::LockClient>> {
-    ecstore_runtime::global_lock_client()
-}
-
-pub(crate) fn get_global_lock_clients() -> Option<Arc<std::collections::HashMap<String, Arc<dyn rustfs_lock::client::LockClient>>>>
-{
-    ecstore_runtime::global_lock_clients()
-}
-
-pub(crate) fn get_global_bucket_monitor() -> Option<Arc<BucketBandwidthMonitor>> {
-    ecstore_runtime::bucket_monitor()
-}
-
-pub(crate) fn get_global_endpoints_opt() -> Option<EndpointServerPools> {
-    ecstore_runtime::endpoint_pools()
-}
-
-pub(crate) fn get_global_deployment_id() -> Option<String> {
-    ecstore_runtime::deployment_id()
-}
-
-pub(crate) fn get_global_region() -> Option<rustfs_s3_types::Region> {
-    ecstore_runtime::region()
-}
-
-pub(crate) fn global_rustfs_port() -> u16 {
-    ecstore_runtime::rustfs_port()
-}
-
-pub(crate) fn get_global_tier_config_mgr() -> Arc<tokio::sync::RwLock<TierConfigMgr>> {
-    ecstore_runtime::global_tier_config_mgr()
-}
-
-pub(crate) fn set_object_store_resolver(resolver: Arc<ObjectStoreResolver>) -> bool {
-    ecstore_global::set_object_store_resolver(resolver)
-}
-
 pub(crate) fn set_workload_admission_snapshot_provider(
     provider: WorkloadAdmissionSnapshotProviderRef,
 ) -> std::result::Result<(), WorkloadAdmissionSnapshotProviderRef> {
     rustfs_ecstore::set_workload_admission_snapshot_provider(provider)
-}
-
-pub(crate) fn get_global_notification_sys() -> Option<Arc<NotificationSys>> {
-    ecstore_notification::get_global_notification_sys()
 }
 
 pub(crate) fn is_dist_erasure() -> BoxFuture<'static, bool> {
