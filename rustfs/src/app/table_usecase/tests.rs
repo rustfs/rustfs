@@ -1259,21 +1259,21 @@ fn table_catalog_admin_operation_result_labels_are_stable() {
 }
 
 #[test]
-fn enable_table_bucket_response_publishes_the_marker_before_the_enabling_entry() {
+fn enable_table_bucket_response_stores_the_enabling_entry_before_the_marker() {
     let src = table_usecase_source();
     let block = function_block(&src, "fn begin_table_bucket_enablement");
     let publication_fence = block
         .find("TableCommitPublication::begin_table_bucket(publication, bucket)")
         .expect("enable should acquire the table-bucket publication fence");
     let marker_write = block
-        .find("set_table_bucket_marker(object_store, bucket, publication, true).await?;")
+        .rfind("set_table_bucket_marker(object_store, bucket, publication, true).await")
         .expect("enable should write the metadata marker");
     let enabling_entry = block
         .find("entry.state = Enabling;")
         .expect("enable should store the entry as enabling");
     assert!(
-        publication_fence < marker_write && marker_write < enabling_entry,
-        "the marker must be published under the fence before the entry turns enabling"
+        publication_fence < enabling_entry && enabling_entry < marker_write,
+        "the entry must turn enabling under the fence before the marker is published"
     );
 }
 

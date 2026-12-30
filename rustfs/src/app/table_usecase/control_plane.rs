@@ -302,15 +302,17 @@ async fn delete_table_bucket_locked(
             let rollback =
                 restore_table_bucket_after_failed_delete(&store, &publication, object_store.as_ref(), &name, was_active).await;
             drop(fence);
-            // The rollback may have stored the entry even if it then failed; the completer exits
-            // when there is no enabling entry.
-            if !was_active {
-                let enablement = TableBucketEnablementContext::for_request(object_store.clone(), app_context.as_deref());
+            // A rollback that fails, for example because the fence was lost, is repeated under a
+            // new fence: a marker with a retired entry would refuse every request.
+            let enablement = TableBucketEnablementContext::for_request(object_store.clone(), app_context.as_deref());
+            if rollback.is_err() {
+                crate::app::table_usecase::bucket_config::spawn_table_bucket_restore(enablement, name.clone());
+            } else if !was_active {
                 crate::app::table_usecase::bucket_config::spawn_table_bucket_enablement_completer(enablement, name.clone());
             }
             if let Err(rollback) = rollback {
                 return Err(TableBucketError::Internal(format!(
-                    "failed to delete table bucket {name}: {error}; restoring its table entry also failed: {rollback}"
+                    "failed to delete table bucket {name}: {error}; restoring its table entry also failed and is retried: {rollback}"
                 )));
             }
             crate::app::bucket_usecase::notify_table_bucket_metadata_reload(

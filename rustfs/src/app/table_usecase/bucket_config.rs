@@ -4,6 +4,7 @@
 //! Catalog discovery configuration and table-bucket lifecycle (enable, disable, cleanup, retirement).
 
 use super::*;
+use crate::storage::storage_api::contract::bucket::{BucketOperations as _, BucketOptions};
 use rustfs_s3_types::s3_error;
 
 pub(crate) fn catalog_config_response(warehouse: Option<&str>) -> S3Result<CatalogConfigResponse> {
@@ -295,8 +296,9 @@ const TABLE_BUCKET_ENABLEMENT_PENDING: &str = "some node may still be finishing 
 
 /// Completes the enablement of a bucket whose entry is `Enabling`: drains this node and then
 /// every peer, and activates the entry only if it is still the version read before the drain.
-/// Enablement publishes the marker before it writes an `Enabling` version, so every write
-/// admitted after that version is a table-bucket write. Any failure leaves enablement pending.
+/// The marker must be persisted before the drain, so every write admitted after the drain is a
+/// table-bucket write, and enablement never publishes the marker for an earlier `Enabling`
+/// version. Any failure leaves enablement pending.
 pub(crate) async fn complete_table_bucket_enablement<S>(
     context: &TableBucketEnablementContext,
     store: &S,
@@ -312,14 +314,16 @@ where
         Ok(_) => return TableBucketEnablement::Inactive,
         Err(err) => return TableBucketEnablement::Pending(err.to_string()),
     };
-    if let Err(err) = drain_local_ordinary_bucket_writers(context, bucket).await {
-        // A deleted bucket cannot reload its metadata. Stop only on confirmed
-        // marker absence, since a quorum or metadata error can be temporary.
-        if let Some(store) = &context.object_store
-            && matches!(table_bucket_marker_persisted(store, bucket).await, Ok(false))
-        {
-            return TableBucketEnablement::Inactive;
+    // Without a marker the drains below would wait for nothing: the enablement stopped before it
+    // published one, or the bucket is gone. A failed read can be temporary.
+    if let Some(object_store) = &context.object_store {
+        match table_bucket_marker_persisted(object_store, bucket).await {
+            Ok(true) => {}
+            Ok(false) => return TableBucketEnablement::Inactive,
+            Err(err) => return TableBucketEnablement::Pending(err.to_string()),
         }
+    }
+    if let Err(err) = drain_local_ordinary_bucket_writers(context, bucket).await {
         return TableBucketEnablement::Pending(err.to_string());
     }
     let multi_node = context.multi_node || context.object_store.as_deref().is_some_and(multi_node);
@@ -374,8 +378,7 @@ where
     let _fence = publication
         .as_ref()
         .map(|publication| crate::table_catalog::TableCommitPublicationCompletion::new(publication));
-    // An entry left `Enabling` without its marker, which only a cancelled or failed enable leaves,
-    // is not activated: the drains above would not have waited for anything.
+    // A bucket deleted during the drains can leave its entry behind; it is not activated.
     if let Some(object_store) = &context.object_store {
         match table_bucket_marker_persisted(object_store, bucket).await {
             Ok(true) => {}
@@ -680,7 +683,7 @@ pub(super) async fn next_table_bucket_for_resume<B: crate::table_catalog::TableC
     }
 }
 
-/// Enables `bucket` as a table bucket: publishes the marker and an `Enabling` entry under the
+/// Enables `bucket` as a table bucket: stores an `Enabling` entry and publishes the marker under the
 /// publication fence, registers a background completer, and tries once to complete inline. The
 /// completer finishes a pending enablement, also when this request is dropped; the bucket is
 /// protected from the marker on.
@@ -694,8 +697,8 @@ where
     S: crate::table_catalog::TableCatalogStore + Clone + 'static,
 {
     Box::pin(async move {
-        // Dropping the request must not separate publishing the marker from
-        // storing the enabling entry and registering its recovery task.
+        // Dropping the request must not separate storing the enabling entry and
+        // publishing the marker from registering the recovery task.
         let registration = {
             let (context, store, publication, bucket) = (context.clone(), store.clone(), publication.clone(), bucket.to_owned());
             tokio::spawn(async move {
@@ -703,9 +706,11 @@ where
                     .object_store
                     .as_deref()
                     .ok_or_else(|| s3_error!(InternalError, "table bucket enablement requires an object store"))?;
-                begin_table_bucket_enablement(&store, &publication, object_store, &bucket).await?;
+                let begun = begin_table_bucket_enablement(&store, &publication, object_store, &bucket).await;
+                // A marker write that reports an error can still have been persisted. Without a
+                // marker the completer stops at once.
                 spawn_table_bucket_enablement_completer(context, bucket);
-                Ok::<(), S3Error>(())
+                begun
             })
         };
         registration
@@ -720,12 +725,14 @@ where
     })
 }
 
-/// Publishes the marker and then stores the `Enabling` entry, both under the publication fence,
-/// which orders them against disablement and table-bucket writes. A marker is thus never published
-/// for an `Enabling` version that existed before it, whose drain may have waited for nothing. An
-/// `Active` entry keeps its marker, because disablement retires the entry before it clears the
-/// marker, so it only gets the marker again. The fence is released before the drain, so writes
-/// admitted after the marker never wait for earlier ones.
+/// Stores a new `Enabling` entry and then publishes the marker, both under the publication fence,
+/// which orders them against disablement and table-bucket writes. Losing the fence at any point
+/// thus leaves either a bucket without a marker, which is still an ordinary bucket, or a marker
+/// whose `Enabling` entry a completer or the startup scan finishes. An `Enabling` entry without its
+/// marker is written again rather than reused, because an earlier completion may have drained for
+/// that version. An `Active` entry keeps its marker, because disablement retires the entry before
+/// it clears the marker, so it only gets the marker again. The fence is released before the drain, so
+/// writes admitted after the marker never wait for earlier ones.
 async fn begin_table_bucket_enablement<S>(
     store: &S,
     publication: &impl crate::table_catalog::TableCatalogObjectBackend,
@@ -747,20 +754,13 @@ where
         None => enabling_table_bucket_entry(bucket),
         Some(entry) if entry.state == Active => return set_table_bucket_marker(object_store, bucket, publication, true).await,
         Some(entry) if entry.state == Deleted => entry,
-        Some(mut entry) if entry.state == Enabling => {
+        Some(entry) if entry.state == Enabling => {
             if table_bucket_marker_persisted(object_store, bucket)
                 .await
                 .map_err(ApiError::from)?
             {
                 return Ok(());
             }
-            // A completion of this version may have drained while there was no marker, so the
-            // version is retired before the marker returns, even if a later step fails.
-            entry.state = Deleted;
-            store
-                .put_table_bucket_with_publication(entry.clone(), publication)
-                .await
-                .map_err(catalog_store_error)?;
             entry
         }
         Some(_) => {
@@ -769,24 +769,25 @@ where
             ))));
         }
     };
-    set_table_bucket_marker(object_store, bucket, publication, true).await?;
+    // Without this check a missing bucket would be left with a catalog entry.
+    object_store
+        .get_bucket_info(bucket, &BucketOptions::default())
+        .await
+        .map_err(|err| s3_error!(InvalidRequest, "failed to enable table bucket {bucket}: {}", err))?;
     entry.state = Enabling;
-    let stored = store
+    store
         .put_table_bucket_with_publication(entry, publication)
         .await
-        .map_err(catalog_store_error);
-    // Without an `Enabling` entry nothing would finish the enablement, so take the marker back.
-    if stored.is_err() {
-        let _ = set_table_bucket_marker(object_store, bucket, publication, false).await;
-    }
-    stored
+        .map_err(catalog_store_error)?;
+    set_table_bucket_marker(object_store, bucket, publication, true).await
 }
 
 /// Reactivates the catalog entry of a table bucket whose delete failed after retiring it.
 ///
 /// The delete held the publication fence from its enabled check onwards and kept the marker,
 /// and it only retires an `Active` entry, so every write admitted meanwhile was a table-bucket
-/// write and there is nothing to drain.
+/// write and there is nothing to drain. A bucket without its marker is an ordinary bucket, for
+/// example after a disablement, and its entry stays retired.
 pub(crate) fn restore_table_bucket_after_failed_delete<'a, S>(
     store: &'a S,
     publication: &'a impl crate::table_catalog::TableCatalogObjectBackend,
@@ -805,7 +806,12 @@ where
             return Err(s3_error!(InternalError, "table bucket enablement requires a publication fence"));
         }
         let _publication_completion = crate::table_catalog::TableCommitPublicationCompletion::new(publication);
-        set_table_bucket_marker(object_store, bucket, publication, true).await?;
+        if !table_bucket_marker_persisted(object_store, bucket)
+            .await
+            .map_err(ApiError::from)?
+        {
+            return table_bucket_response(store, bucket, false).await;
+        }
         if let Some(mut entry) = store.get_table_bucket(bucket).await.map_err(catalog_store_error)?
             && entry.state == crate::table_catalog::TableCatalogEntryState::Deleted
         {
@@ -823,6 +829,45 @@ where
         }
         table_bucket_response(store, bucket, true).await
     })
+}
+
+/// Repeats [`restore_table_bucket_after_failed_delete`] in the background, each time under a new
+/// publication fence, after the delete lost its own. Other requests may have run since, so the
+/// entry comes back as enabling and its completer drains it.
+pub(crate) fn spawn_table_bucket_restore(context: TableBucketEnablementContext, bucket: String) {
+    let Some(object_store) = context.object_store.clone() else {
+        return;
+    };
+    let shutdown = object_store.background_cancel_token().unwrap_or_default();
+    tokio::spawn(shutdown.run_until_cancelled_owned(async move {
+        let mut attempts = 0u32;
+        loop {
+            // A pool reload replaces the store this task started with.
+            let object_store = object_store.live_generation().unwrap_or_else(|| object_store.clone());
+            let backend = crate::table_catalog::EcStoreTableCatalogObjectBackend::new(std::sync::Arc::clone(&object_store));
+            let store = crate::table_catalog::ObjectTableCatalogStore::new(backend.clone());
+            let publication = TableCommitObjectBackend::preauthorized(backend);
+            if restore_table_bucket_after_failed_delete(&store, &publication, &object_store, &bucket, false)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            attempts += 1;
+            if attempts.is_multiple_of(TABLE_BUCKET_ENABLEMENT_WARN_EVERY) {
+                tracing::warn!(
+                    event = "table_bucket_enablement",
+                    component = "table_catalog",
+                    result = "pending",
+                    bucket = %bucket,
+                    attempts,
+                    "restoring a table bucket after a failed delete is still pending"
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1 << attempts.min(5))).await;
+        }
+        spawn_table_bucket_enablement_completer(context, bucket);
+    }));
 }
 
 pub(crate) fn cleanup_empty_table_bucket_response<'a, B>(
