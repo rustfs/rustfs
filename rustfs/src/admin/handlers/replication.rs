@@ -23,6 +23,7 @@ pub(super) use reads_v5::{
 };
 
 use crate::admin::auth::{AdminResourceScope, authorize_admin_envelope_with_scope};
+use crate::admin::handlers::bucket_settings_v5::present_value;
 use crate::admin::handlers::site_replication::site_replication_peer_deployment_id_for_endpoint;
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::router::{AdminOperation, S3Router};
@@ -248,6 +249,8 @@ enum TargetUpdateOp {
     Sync,
     /// Per-target read-proxy opt-out (`disableProxy`).
     Proxy,
+    /// TLS verification setting (`skipTlsVerify` / madmin-go v4 `insecureTLS`).
+    Tls,
     /// The interval `healthCheckDuration` records for the target.
     HealthCheck,
     Bandwidth,
@@ -259,6 +262,7 @@ fn parse_remote_target_update_ops(queries: &HashMap<String, String>) -> S3Result
         ("creds", TargetUpdateOp::Credentials),
         ("sync", TargetUpdateOp::Sync),
         ("proxy", TargetUpdateOp::Proxy),
+        ("tls", TargetUpdateOp::Tls),
         ("healthcheck", TargetUpdateOp::HealthCheck),
         ("bandwidth", TargetUpdateOp::Bandwidth),
         ("path", TargetUpdateOp::Path),
@@ -311,6 +315,62 @@ fn reject_site_replication_peer_connection_update(
             target.arn
         ),
     ))
+}
+
+async fn ensure_not_site_replication_peer_connection_update(target: &BucketTarget) -> S3Result<()> {
+    let matched_peer_deployment_id = if target.deployment_id.trim().is_empty() {
+        match site_replication_peer_deployment_id_for_endpoint(&site_endpoint_for(&target.endpoint, true)).await {
+            Some(deployment_id) => Some(deployment_id),
+            None => site_replication_peer_deployment_id_for_endpoint(&site_endpoint_for(&target.endpoint, false)).await,
+        }
+    } else {
+        None
+    };
+    reject_site_replication_peer_connection_update(target, matched_peer_deployment_id.as_deref())
+}
+
+async fn apply_remote_target_update(
+    target: &mut BucketTarget,
+    remote_target: &BucketTarget,
+    update_ops: &[TargetUpdateOp],
+) -> S3Result<()> {
+    // Check ownership once against the stored target. The credentials update
+    // can itself install a peer deployment ID before the TLS operation.
+    if update_ops.contains(&TargetUpdateOp::Credentials) || update_ops.contains(&TargetUpdateOp::Tls) {
+        ensure_not_site_replication_peer_connection_update(target).await?;
+    }
+    for op in update_ops {
+        match op {
+            TargetUpdateOp::Credentials => {
+                target.credentials = remote_target.credentials.clone();
+                target.endpoint = remote_target.endpoint.clone();
+                target.secure = remote_target.secure;
+                target.target_bucket = remote_target.target_bucket.clone();
+                target.skip_tls_verify = remote_target.skip_tls_verify;
+                target.ca_cert_pem = remote_target.ca_cert_pem.clone();
+                target.deployment_id = remote_target.deployment_id.clone();
+                target.replica_repair_endpoint = None;
+            }
+            TargetUpdateOp::Sync => target.replication_sync = remote_target.replication_sync,
+            TargetUpdateOp::Proxy => target.disable_proxy = remote_target.disable_proxy,
+            TargetUpdateOp::Tls => target.skip_tls_verify = remote_target.skip_tls_verify,
+            // Recorded and listed, as on create. Like MinIO, which
+            // keeps this value on the target and probes every target
+            // on one fixed interval, the heartbeat does not read it.
+            TargetUpdateOp::HealthCheck => target.health_check_duration = remote_target.health_check_duration,
+            TargetUpdateOp::Bandwidth => target.bandwidth_limit = remote_target.bandwidth_limit,
+            TargetUpdateOp::Path => {
+                if target.path != remote_target.path {
+                    target.replica_repair_endpoint = None;
+                }
+                target.path = remote_target.path.clone();
+            }
+        }
+    }
+    if update_ops.contains(&TargetUpdateOp::Tls) {
+        validate_remote_target_tls_settings(target)?;
+    }
+    Ok(())
 }
 
 /// MinIO's error code for a locked source bucket whose replication destination
@@ -375,7 +435,7 @@ impl From<RemoteTargetCredentialsRequest> for TargetCredentials {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 struct RemoteTargetRequest {
     #[serde(rename = "sourcebucket", default)]
     source_bucket: String,
@@ -407,8 +467,10 @@ struct RemoteTargetRequest {
     replication_sync: bool,
     #[serde(alias = "storageclass", default)]
     storage_class: String,
-    #[serde(rename = "skipTlsVerify", default)]
-    skip_tls_verify: bool,
+    #[serde(rename = "skipTlsVerify", default, deserialize_with = "present_value")]
+    skip_tls_verify: Option<bool>,
+    #[serde(rename = "insecureTLS", default, deserialize_with = "present_value")]
+    insecure_tls: Option<bool>,
     #[serde(rename = "caCertPem", default)]
     ca_cert_pem: String,
     #[serde(rename = "healthCheckDuration", default)]
@@ -437,6 +499,19 @@ struct RemoteTargetRequest {
     edge_sync_before_expiry: bool,
     #[serde(rename = "offlineCount", default)]
     offline_count: u64,
+}
+
+impl<'de> Deserialize<'de> for RemoteTargetRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        // A client can echo both fields from list-remote-targets. Never guess which value wins.
+        let request = Self::deserialize(decoder)?;
+        if let (Some(legacy), Some(v4)) = (request.skip_tls_verify, request.insecure_tls)
+            && legacy != v4
+        {
+            return Err(serde::de::Error::custom("conflicting skipTlsVerify and insecureTLS"));
+        }
+        Ok(request)
+    }
 }
 
 impl RemoteTargetRequest {
@@ -532,7 +607,7 @@ impl RemoteTargetRequest {
             bandwidth_limit: self.bandwidth_limit,
             replication_sync: self.replication_sync,
             storage_class: self.storage_class,
-            skip_tls_verify: self.skip_tls_verify,
+            skip_tls_verify: self.skip_tls_verify.or(self.insecure_tls).unwrap_or_default(),
             ca_cert_pem: self.ca_cert_pem,
             // madmin/mc encode these Go `time.Duration` fields as nanoseconds;
             // legacy RustFS clients sent seconds. Accepted for mc compatibility;
@@ -581,6 +656,8 @@ fn remote_target_admin_json(target: &BucketTarget) -> Result<serde_json::Value, 
     }
 
     let mut value = serde_json::to_value(target)?;
+    // Console reads skipTlsVerify, while madmin-go v4 only reads insecureTLS.
+    value["insecureTLS"] = target.skip_tls_verify.into();
     value["healthCheckDuration"] = go_duration_nanos(target.health_check_duration);
     value["totalDowntime"] = go_duration_nanos(target.total_downtime);
     value["latency"] = serde_json::json!({
@@ -598,12 +675,22 @@ fn remote_target_admin_json(target: &BucketTarget) -> Result<serde_json::Value, 
 
 pub(super) fn validate_remote_target_tls_settings(remote_target: &BucketTarget) -> S3Result<()> {
     let has_custom_ca = !remote_target.ca_cert_pem.trim().is_empty();
+    // TLS-only updates can see legacy endpoints whose explicit scheme overrides `secure`.
+    let secure = if remote_target.endpoint.contains("://") {
+        remote_target
+            .url()
+            .map_err(|err| S3Error::with_message(S3ErrorCode::InvalidRequest, format!("invalid target url: {err}")))?
+            .scheme()
+            == "https"
+    } else {
+        remote_target.secure
+    };
 
-    if !remote_target.secure && remote_target.skip_tls_verify {
+    if !secure && remote_target.skip_tls_verify {
         return Err(s3_error!(InvalidRequest, "skipTlsVerify requires an HTTPS remote target"));
     }
 
-    if !remote_target.secure && has_custom_ca {
+    if !secure && has_custom_ca {
         return Err(s3_error!(InvalidRequest, "caCertPem requires an HTTPS remote target"));
     }
 
@@ -957,60 +1044,7 @@ impl Operation for SetRemoteTargetHandler {
                     .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "Failed to serialize target"))?,
             };
 
-            // Overlay only the requested field groups onto the stored target
-            // (MinIO `TargetUpdateType` semantics); everything else — including
-            // credentials — stays as persisted.
-            for op in &update_ops {
-                match op {
-                    TargetUpdateOp::Credentials => {
-                        // An operator never knows the site replicator's
-                        // credentials, so overwriting a peer-owned target's
-                        // connection settings would break sync. MinIO drops the
-                        // change and still reports success; reject it so the
-                        // caller learns the edit did not apply. Peer ownership
-                        // is probed three ways — the stored deployment id
-                        // (covers peers registered under an alternate
-                        // NAT/rewritten address) and either scheme derivation
-                        // of the stored endpoint (a stale `secure` flag must not
-                        // bypass the guard via a default-port mismatch).
-                        let matched_peer_deployment_id = if target.deployment_id.trim().is_empty() {
-                            match site_replication_peer_deployment_id_for_endpoint(&site_endpoint_for(&target.endpoint, true))
-                                .await
-                            {
-                                Some(deployment_id) => Some(deployment_id),
-                                None => {
-                                    site_replication_peer_deployment_id_for_endpoint(&site_endpoint_for(&target.endpoint, false))
-                                        .await
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        reject_site_replication_peer_connection_update(&target, matched_peer_deployment_id.as_deref())?;
-                        target.credentials = remote_target.credentials.clone();
-                        target.endpoint = remote_target.endpoint.clone();
-                        target.secure = remote_target.secure;
-                        target.target_bucket = remote_target.target_bucket.clone();
-                        target.skip_tls_verify = remote_target.skip_tls_verify;
-                        target.ca_cert_pem = remote_target.ca_cert_pem.clone();
-                        target.deployment_id = remote_target.deployment_id.clone();
-                        target.replica_repair_endpoint = None;
-                    }
-                    TargetUpdateOp::Sync => target.replication_sync = remote_target.replication_sync,
-                    TargetUpdateOp::Proxy => target.disable_proxy = remote_target.disable_proxy,
-                    // Recorded and listed, as on create. Like MinIO, which
-                    // keeps this value on the target and probes every target
-                    // on one fixed interval, the heartbeat does not read it.
-                    TargetUpdateOp::HealthCheck => target.health_check_duration = remote_target.health_check_duration,
-                    TargetUpdateOp::Bandwidth => target.bandwidth_limit = remote_target.bandwidth_limit,
-                    TargetUpdateOp::Path => {
-                        if target.path != remote_target.path {
-                            target.replica_repair_endpoint = None;
-                        }
-                        target.path = remote_target.path.clone();
-                    }
-                }
-            }
+            apply_remote_target_update(&mut target, &remote_target, &update_ops).await?;
 
             warn!(
                 bucket = %bucket,
@@ -1957,6 +1991,7 @@ mod tests {
             ("creds", "true"),
             ("sync", "true"),
             ("proxy", "true"),
+            ("tls", "true"),
             ("healthcheck", "true"),
             ("bandwidth", "true"),
             ("path", "true"),
@@ -1968,6 +2003,7 @@ mod tests {
                 TargetUpdateOp::Credentials,
                 TargetUpdateOp::Sync,
                 TargetUpdateOp::Proxy,
+                TargetUpdateOp::Tls,
                 TargetUpdateOp::HealthCheck,
                 TargetUpdateOp::Bandwidth,
                 TargetUpdateOp::Path
@@ -2439,6 +2475,61 @@ mod tests {
         assert_eq!(params.get("flag"), Some(&"a b".to_string()));
     }
 
+    #[tokio::test]
+    async fn tls_only_update_uses_legacy_endpoint_scheme_without_rewriting_connection() {
+        let update = BucketTarget {
+            skip_tls_verify: true,
+            ..Default::default()
+        };
+        for (endpoint, secure) in [("https://remote.example:9000", false), ("http://remote.example:9000", true)] {
+            let mut stored = BucketTarget {
+                endpoint: endpoint.into(),
+                secure,
+                ..Default::default()
+            };
+            let result = super::apply_remote_target_update(&mut stored, &update, &[TargetUpdateOp::Tls]).await;
+            if endpoint.starts_with("https://") {
+                result.expect("the stored HTTPS origin permits a TLS update");
+                assert!(stored.skip_tls_verify);
+            } else {
+                let err = result.expect_err("the stored HTTP origin forbids insecure TLS");
+                assert!(err.to_string().contains("skipTlsVerify requires an HTTPS remote target"));
+            }
+            assert_eq!(stored.endpoint, endpoint);
+            assert_eq!(stored.secure, secure);
+        }
+    }
+
+    #[tokio::test]
+    async fn combined_credentials_and_tls_check_only_the_stored_peer_identity() {
+        let mut stored = BucketTarget {
+            endpoint: "ordinary.example:9000".into(),
+            ..Default::default()
+        };
+        let replacement = BucketTarget {
+            endpoint: "peer.example:9000".into(),
+            deployment_id: "peer-b".into(),
+            secure: true,
+            skip_tls_verify: true,
+            ..Default::default()
+        };
+        let ops = [TargetUpdateOp::Credentials, TargetUpdateOp::Tls];
+        super::apply_remote_target_update(&mut stored, &replacement, &ops)
+            .await
+            .expect("ordinary target can become a peer");
+        assert_eq!(stored.deployment_id, "peer-b");
+        assert!(stored.skip_tls_verify);
+
+        for changes in [&ops[..], &[TargetUpdateOp::Tls][..], &[TargetUpdateOp::Credentials][..]] {
+            let err = super::apply_remote_target_update(&mut stored, &BucketTarget::default(), changes)
+                .await
+                .expect_err("stored peer must remain protected");
+            assert_eq!(err.code(), &rustfs_s3_types::S3ErrorCode::InvalidRequest);
+            assert_eq!(stored.deployment_id, "peer-b");
+            assert!(stored.skip_tls_verify);
+        }
+    }
+
     #[test]
     fn peer_connection_update_rejects_target_recording_a_peer_deployment_id() {
         let err = reject_site_replication_peer_connection_update(
@@ -2719,6 +2810,61 @@ mod tests {
     }
 
     #[test]
+    fn remote_target_request_accepts_madmin_v4_insecure_tls() {
+        // madmin-go v4 BucketTarget has an untagged `InsecureTLS bool `json:"insecureTLS"``
+        // field (no `omitempty`), so Terraform/OpenTofu providers and newer mc
+        // clients always send `"insecureTLS":false` or `"insecureTLS":true`.
+        let v4_http_create = r#"{"sourcebucket":"","endpoint":"192.168.1.10:9000","credentials":{"accessKey":"access","secretKey":"secret","expiration":"0001-01-01T00:00:00Z"},"targetbucket":"target","secure":false,"path":"auto","api":"s3v4","type":"replication","replicationSync":false,"healthCheckDuration":60000000000,"disableProxy":false,"resetBeforeDate":"0001-01-01T00:00:00Z","totalDowntime":0,"lastOnline":"0001-01-01T00:00:00Z","isOnline":false,"latency":{"curr":0,"avg":0,"max":0},"edge":false,"edgeSyncBeforeExpiry":false,"offlineCount":0,"insecureTLS":false}"#;
+        let target = serde_json::from_str::<RemoteTargetRequest>(v4_http_create)
+            .expect("madmin-go v4 BucketTarget with insecureTLS=false must deserialize")
+            .into_bucket_target()
+            .expect("madmin-go v4 create payload must pass semantic validation");
+        validate_remote_target_tls_settings(&target).expect("insecureTLS=false on HTTP target must pass TLS validation");
+        assert!(!target.skip_tls_verify);
+
+        let mut https_request = valid_remote_target_request();
+        https_request["insecureTLS"] = serde_json::json!(true);
+        let https_target = serde_json::from_value::<RemoteTargetRequest>(https_request)
+            .expect("madmin-go v4 insecureTLS=true should deserialize")
+            .into_bucket_target()
+            .expect("HTTPS target with insecureTLS=true should convert");
+        validate_remote_target_tls_settings(&https_target).expect("HTTPS target with insecureTLS=true must pass TLS validation");
+        assert!(https_target.skip_tls_verify);
+
+        let mut http_insecure_request = valid_remote_target_request();
+        http_insecure_request["secure"] = serde_json::json!(false);
+        http_insecure_request["insecureTLS"] = serde_json::json!(true);
+        let http_insecure_target = serde_json::from_value::<RemoteTargetRequest>(http_insecure_request)
+            .expect("insecureTLS=true should deserialize before TLS validation")
+            .into_bucket_target()
+            .expect("target conversion precedes TLS validation");
+        let err = validate_remote_target_tls_settings(&http_insecure_target)
+            .expect_err("HTTP target must still reject insecureTLS=true");
+        assert!(err.to_string().contains("skipTlsVerify requires an HTTPS remote target"));
+
+        // Reject ambiguous payloads that specify both field names at once.
+        let mut conflicting = valid_remote_target_request();
+        conflicting["skipTlsVerify"] = serde_json::json!(true);
+        conflicting["insecureTLS"] = serde_json::json!(false);
+        assert!(
+            serde_json::from_value::<RemoteTargetRequest>(conflicting).is_err(),
+            "conflicting skipTlsVerify and insecureTLS keys must be rejected"
+        );
+
+        // madmin-go v4 `UpdateRemoteTarget(..., InsecureTLSUpdateType)` sends `?update=true&tls=true`.
+        let update_body = serde_json::json!({
+            "arn": "arn:rustfs:replication:us-east-1:dep:target",
+            "type": "replication",
+            "insecureTLS": true
+        });
+        let updated = serde_json::from_value::<RemoteTargetRequest>(update_body)
+            .expect("tls-only update body should deserialize")
+            .into_update_bucket_target(&[TargetUpdateOp::Tls])
+            .expect("tls-only update must not require credentials");
+        assert!(updated.skip_tls_verify);
+    }
+
+    #[test]
     fn remote_target_request_accepts_go_zero_time_expiration_offset_forms() {
         // Go marshals the zero time.Time as 0001-01-01T00:00:00Z, but a body
         // that re-encoded the same instant with an offset is equally "unset".
@@ -2746,6 +2892,73 @@ mod tests {
             std::time::Duration::ZERO,
             "nanosecond latency echoed back by mc must not be persisted as milliseconds"
         );
+    }
+
+    #[tokio::test]
+    async fn madmin_v4_credential_rotation_preserves_listed_tls_setting() {
+        #[derive(serde::Deserialize)]
+        struct V4Target {
+            #[serde(rename = "insecureTLS", default)]
+            insecure_tls: bool,
+        }
+
+        for insecure in [true, false] {
+            let mut create = valid_remote_target_request();
+            create["insecureTLS"] = insecure.into();
+            let mut stored = serde_json::from_value::<RemoteTargetRequest>(create)
+                .expect("decode v4 create")
+                .into_bucket_target()
+                .expect("create HTTPS target");
+            stored.arn = "arn:rustfs:replication:us-east-1:dep:target".into();
+            validate_remote_target_tls_settings(&stored).expect("valid initial TLS settings");
+            let listed = super::remote_target_admin_json(&stored.redacted_credentials()).expect("list target");
+            assert_eq!(listed["skipTlsVerify"], insecure);
+            let v4: V4Target = serde_json::from_value(listed.clone()).expect("read v4 list response");
+            let mut rotation = valid_remote_target_request();
+            rotation["arn"] = listed["arn"].clone();
+            rotation["credentials"]["secretKey"] = "rotated".into();
+            rotation["insecureTLS"] = v4.insecure_tls.into();
+            let ops = [TargetUpdateOp::Credentials];
+            let update = serde_json::from_value::<RemoteTargetRequest>(rotation)
+                .expect("decode v4 credentials update")
+                .into_update_bucket_target(&ops)
+                .expect("validate replacement credentials");
+            super::apply_remote_target_update(&mut stored, &update, &ops)
+                .await
+                .expect("rotate credentials");
+            assert_eq!(stored.skip_tls_verify, insecure);
+            assert_eq!(stored.credentials.as_ref().expect("rotated credentials").secret_key, "rotated");
+            assert_eq!(listed["insecureTLS"], insecure);
+            assert!(
+                serde_json::to_value(&stored)
+                    .expect("persist target")
+                    .get("insecureTLS")
+                    .is_none()
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn remote_target_tls_flags_must_be_unambiguous(
+            legacy: bool,
+            v4: bool,
+            invalid in proptest::sample::select(vec![serde_json::Value::Null, 1.into(), "true".into(), serde_json::json!([])]),
+        ) {
+            let mut body = valid_remote_target_request();
+            body["skipTlsVerify"] = legacy.into();
+            body["insecureTLS"] = v4.into();
+            let decoded = serde_json::from_value::<RemoteTargetRequest>(body);
+            proptest::prop_assert_eq!(decoded.is_ok(), legacy == v4);
+            if let Ok(request) = decoded {
+                proptest::prop_assert_eq!(request.into_bucket_target().expect("matching TLS fields").skip_tls_verify, legacy);
+            }
+            for key in ["skipTlsVerify", "insecureTLS"] {
+                let mut malformed = valid_remote_target_request();
+                malformed[key] = invalid.clone();
+                proptest::prop_assert!(serde_json::from_value::<RemoteTargetRequest>(malformed).is_err());
+            }
+        }
     }
 
     #[test]
@@ -4090,6 +4303,62 @@ mod target_repair_tests {
                 .expect("the created target should be stored");
             assert_eq!(stored.endpoint, server.endpoint);
             assert!(!stored.secure, "the explicit http:// scheme should decide `secure`");
+
+            // A madmin-go v4 payload always carries `"insecureTLS"`: creating an
+            // HTTP target with `"insecureTLS": false` succeeds, while `?update=true&tls=true`
+            // with `"insecureTLS": true` rejects enabling insecure TLS on an HTTP target.
+            let mut madmin_v4_create = remote_target_admin_json(&target).expect("serialize target request");
+            if let Some(obj) = madmin_v4_create.as_object_mut() {
+                obj.remove("skipTlsVerify");
+                obj.insert("insecureTLS".to_string(), serde_json::json!(false));
+            }
+            let create_response = SetRemoteTargetHandler {}
+                .call(
+                    request(Method::PUT, "", serde_json::to_vec(&madmin_v4_create).expect("encode madmin v4 create")),
+                    Params::new(),
+                )
+                .await
+                .expect("madmin-go v4 create payload with insecureTLS=false must succeed");
+            let (create_status, _, _) = create_response.into_parts();
+            assert_eq!(create_status, StatusCode::OK);
+
+            let mut madmin_v4_update = serde_json::json!({
+                "arn": arn,
+                "type": "replication",
+                "insecureTLS": true
+            });
+            let error = SetRemoteTargetHandler {}
+                .call(
+                    request(
+                        Method::PUT,
+                        "update=true&tls=true",
+                        serde_json::to_vec(&madmin_v4_update).expect("encode tls update"),
+                    ),
+                    Params::new(),
+                )
+                .await
+                .expect_err("tls=true update must reject insecureTLS=true on an HTTP target");
+            assert_eq!(error.code(), &S3ErrorCode::InvalidRequest);
+            assert!(
+                error.to_string().contains("skipTlsVerify requires an HTTPS remote target"),
+                "unexpected error: {error}"
+            );
+
+            // Clearing via `"insecureTLS": false` on `?update=true&tls=true` succeeds.
+            madmin_v4_update["insecureTLS"] = serde_json::json!(false);
+            let response = SetRemoteTargetHandler {}
+                .call(
+                    request(
+                        Method::PUT,
+                        "update=true&tls=true",
+                        serde_json::to_vec(&madmin_v4_update).expect("encode tls clear"),
+                    ),
+                    Params::new(),
+                )
+                .await
+                .expect("tls=true update with insecureTLS=false must succeed on HTTP target");
+            let (status, _, _) = response.into_parts();
+            assert_eq!(status, StatusCode::OK);
         })
         .await;
     }
