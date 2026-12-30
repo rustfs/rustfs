@@ -70,10 +70,98 @@ struct FillResult {
     deferred_error: Option<io::Error>,
 }
 
+/// Bytes of already-emitted healthy stripes kept for deferred whole-part
+/// verification. Matches the legacy duplex reader replay window
+/// (MAX_REPLAY_MD5_BYTES in set_disk/read.rs): a 64 MiB part is verified
+/// without hashing on the healthy surplus path, larger parts hash only the
+/// prefix that falls out of the window, and the replay stays bounded for
+/// long objects.
+const MAX_PART_VERIFICATION_REPLAY_BYTES: usize = 64 * 1024 * 1024;
+
 struct PartVerification {
     expected: [u8; 16],
     hasher: super::erasure::LegacyPartDigest,
     exact_quorum: bool,
+    /// Emitted stripes not yet hashed while every stripe so far had a
+    /// surplus source. Drained in order into the hasher as soon as a stripe
+    /// is decoded from exactly data_shards sources.
+    replay: VecDeque<Vec<u8>>,
+    replay_bytes: usize,
+    replay_limit: usize,
+    #[cfg(test)]
+    hashed_bytes: usize,
+}
+
+impl PartVerification {
+    fn new(expected: [u8; 16]) -> Self {
+        Self::with_replay_limit(expected, MAX_PART_VERIFICATION_REPLAY_BYTES)
+    }
+
+    fn with_replay_limit(expected: [u8; 16], replay_limit: usize) -> Self {
+        Self {
+            expected,
+            hasher: super::erasure::LegacyPartDigest::default(),
+            exact_quorum: false,
+            replay: VecDeque::new(),
+            replay_bytes: 0,
+            replay_limit,
+            #[cfg(test)]
+            hashed_bytes: 0,
+        }
+    }
+
+    fn hash(&mut self, bytes: &[u8]) {
+        self.hasher.update(bytes);
+        #[cfg(test)]
+        {
+            self.hashed_bytes += bytes.len();
+        }
+    }
+
+    fn flush_replay(&mut self) {
+        while let Some(chunk) = self.replay.pop_front() {
+            self.replay_bytes -= chunk.len();
+            self.hash(&chunk);
+        }
+        self.replay_bytes = 0;
+    }
+
+    /// Record one decoded stripe. While every stripe is backed by surplus
+    /// sources the bytes are only retained (up to replay_limit, hashing the
+    /// part that falls out of the window). The first exact-quorum stripe
+    /// drains the retained prefix in order and hashes from then on, so the
+    /// final comparison still covers every logical byte of the part.
+    fn observe(&mut self, output: &[u8], last: bool) {
+        if self.exact_quorum {
+            self.flush_replay();
+            self.hash(output);
+            return;
+        }
+        if last {
+            // Surplus sources verified every stripe; no whole-part digest is
+            // needed, so drop the deferred bytes without hashing them.
+            self.replay.clear();
+            self.replay_bytes = 0;
+            return;
+        }
+        if self.replay_limit == 0 {
+            self.hash(output);
+            return;
+        }
+        self.replay.push_back(output.to_vec());
+        self.replay_bytes += output.len();
+        while self.replay_bytes > self.replay_limit {
+            let Some(oldest) = self.replay.pop_front() else {
+                break;
+            };
+            self.replay_bytes -= oldest.len();
+            self.hash(&oldest);
+        }
+    }
+
+    fn verified(&self) -> bool {
+        self.hasher.matches(self.expected)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -493,11 +581,7 @@ async fn run_fill_worker<S, E>(
     S: ShardStripeSource + Send + 'static,
     E: ErasureDecodeEngine + Send + Sync + 'static,
 {
-    let mut part_digest = expected_part_digest.map(|expected| PartVerification {
-        expected,
-        hasher: super::erasure::LegacyPartDigest::default(),
-        exact_quorum: false,
-    });
+    let mut part_digest = expected_part_digest.map(PartVerification::new);
     while let Some(request) = rx.recv().await {
         let response = request.response;
         let result = run_fill_request(FillRequestWork {
@@ -568,10 +652,8 @@ where
         let decoded = decode_stripe_into(metrics_path, stage_metrics_enabled, engine, workspace, state, remaining, output)?;
         if decoded && let Some(check) = &mut part_digest {
             let last = output.len() == remaining;
-            if check.exact_quorum || !last {
-                check.hasher.update(output);
-            }
-            if last && check.exact_quorum && !check.hasher.matches(check.expected) {
+            check.observe(output, last);
+            if last && check.exact_quorum && !check.verified() {
                 return Err(io::Error::new(ErrorKind::InvalidData, "inconsistent read source shards"));
             }
         }
@@ -2340,6 +2422,122 @@ mod tests {
                     assert_eq!(output, data);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn part_verification_defers_healthy_surplus_stripes_without_hashing() {
+        let data: Vec<u8> = (0..1200u32).map(|index| (index % 251) as u8).collect();
+        let chunks = data.chunks(300).collect::<Vec<_>>();
+        assert_eq!(chunks.len(), 4);
+        let expected = rustfs_utils::hash::FastMd5::digest(&data);
+        let mut verification = PartVerification::with_replay_limit(expected, 1024);
+        for (index, chunk) in chunks.iter().enumerate() {
+            verification.observe(chunk, index + 1 == chunks.len());
+        }
+        assert_eq!(verification.hashed_bytes, 0, "healthy surplus stripes must not be hashed");
+        assert!(verification.replay.is_empty(), "the deferred window is released at the final stripe");
+        let mut wrong = PartVerification::with_replay_limit([0; 16], 1024);
+        for (index, chunk) in chunks.iter().enumerate() {
+            wrong.observe(chunk, index + 1 == chunks.len());
+        }
+        assert_eq!(wrong.hashed_bytes, 0);
+        assert!(!wrong.verified());
+    }
+
+    #[test]
+    fn part_verification_flushes_deferred_prefix_on_late_exact_quorum() {
+        let data: Vec<u8> = (0..1200u32).map(|index| (index % 251) as u8).collect();
+        let chunks = data.chunks(300).collect::<Vec<_>>();
+        let expected = rustfs_utils::hash::FastMd5::digest(&data);
+        let mut verification = PartVerification::with_replay_limit(expected, 1024);
+        for chunk in &chunks[..3] {
+            verification.observe(chunk, false);
+        }
+        assert_eq!(verification.hashed_bytes, 0);
+        assert_eq!(verification.replay_bytes, 900);
+        verification.exact_quorum = true;
+        verification.observe(chunks[3], true);
+        assert_eq!(verification.hashed_bytes, data.len(), "every logical byte is hashed once, in order");
+        assert!(verification.verified());
+        assert!(verification.replay.is_empty() && verification.replay_bytes == 0);
+    }
+
+    #[test]
+    fn part_verification_bounds_replay_and_hashes_evicted_prefix_before_late_degradation() {
+        let data: Vec<u8> = (0..1200u32).map(|index| (index % 251) as u8).collect();
+        let chunks = data.chunks(300).collect::<Vec<_>>();
+        let expected = rustfs_utils::hash::FastMd5::digest(&data);
+        let mut verification = PartVerification::with_replay_limit(expected, 600);
+        for chunk in &chunks[..3] {
+            verification.observe(chunk, false);
+        }
+        assert_eq!(verification.hashed_bytes, 300, "only the prefix that fell out of the window was hashed");
+        assert_eq!(verification.replay_bytes, 600);
+        verification.exact_quorum = true;
+        verification.observe(chunks[3], true);
+        assert_eq!(
+            verification.hashed_bytes,
+            data.len(),
+            "evicted prefix + replayed window + tail cover the part once"
+        );
+        assert!(verification.verified());
+    }
+
+    #[tokio::test]
+    async fn codec_streaming_late_exact_quorum_replays_deferred_prefix_and_withholds_stale_tail() {
+        let erasure = Erasure::new(2, 2, 16);
+        let data: Vec<u8> = (0..48u8).collect();
+        let stale_block = vec![0xAAu8; 16];
+        let stale = erasure.encode_data(&stale_block).expect("encode stale stripe");
+        for policy in [FillPolicy::SingleInFlight, FillPolicy::DualInFlight] {
+            // Surplus sources on the first two stripes, exact quorum on the
+            // final stripe: the deferred prefix must still be verified.
+            let mut source = source_from_data(&erasure, &data, &[]);
+            let last = source.stripes[2].shards_mut();
+            last[0] = Some(stale[0].to_vec().into());
+            last[1] = Some(stale[1].to_vec().into());
+            last[2] = None;
+            last[3] = None;
+            let mut reader = ErasureDecodeReader::new_with_fill_policy(
+                source,
+                LegacyEcDecodeEngine::new(erasure.clone()),
+                data.len(),
+                GET_OBJECT_PATH_CODEC_STREAMING,
+                policy,
+            )
+            .expect("build streaming reader")
+            .with_part_digest(Some(rustfs_utils::hash::FastMd5::digest(&data)));
+            let mut output = Vec::new();
+            let err = reader
+                .read_to_end(&mut output)
+                .await
+                .expect_err("stale final stripe at exact quorum must fail after replaying the deferred prefix");
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert!(err.to_string().contains("inconsistent read source shards"), "{err}");
+            assert!(output.len() < data.len(), "the stale final stripe must be withheld");
+            assert_eq!(output, data[..32], "earlier healthy stripes may stream before the failure");
+
+            // Correct control: same late exact quorum with intact data passes.
+            let mut source = source_from_data(&erasure, &data, &[]);
+            let last = source.stripes[2].shards_mut();
+            last[2] = None;
+            last[3] = None;
+            let mut reader = ErasureDecodeReader::new_with_fill_policy(
+                source,
+                LegacyEcDecodeEngine::new(erasure.clone()),
+                data.len(),
+                GET_OBJECT_PATH_CODEC_STREAMING,
+                policy,
+            )
+            .expect("build streaming reader")
+            .with_part_digest(Some(rustfs_utils::hash::FastMd5::digest(&data)));
+            let mut output = Vec::new();
+            reader
+                .read_to_end(&mut output)
+                .await
+                .expect("intact late exact-quorum read must pass");
+            assert_eq!(output, data);
         }
     }
 
