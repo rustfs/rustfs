@@ -269,15 +269,24 @@ pub(super) fn validate_table_rename_intent_object(
     Ok(())
 }
 
-pub(super) fn next_table_catalog_update_time(previous: Option<&str>) -> String {
+/// Parses an optional RFC3339 catalog `updated_at` timestamp for causal ordering comparisons.
+pub fn parse_table_catalog_update_time(value: Option<&str>) -> Option<OffsetDateTime> {
+    value.and_then(|value| OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok())
+}
+
+pub(super) fn next_table_catalog_update_time_after<'a>(previous: impl IntoIterator<Item = Option<&'a str>>) -> String {
     let now = OffsetDateTime::now_utc();
-    let update_time = previous
-        .and_then(|value| OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok())
+    let max_previous = previous.into_iter().filter_map(parse_table_catalog_update_time).max();
+    let update_time = max_previous
         .filter(|previous| *previous >= now)
         .map_or(now, |previous| previous.saturating_add(Duration::nanoseconds(1)));
     update_time
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| update_time.to_string())
+}
+
+pub(super) fn next_table_catalog_update_time(previous: Option<&str>) -> String {
+    next_table_catalog_update_time_after([previous])
 }
 
 pub(super) fn validate_view_entry_object(
@@ -4155,7 +4164,7 @@ where
 
     pub fn put_external_catalog_bridge(
         &self,
-        entry: ExternalCatalogBridgeEntry,
+        mut entry: ExternalCatalogBridgeEntry,
     ) -> BoxFuture<'_, TableCatalogStoreResult<ExternalCatalogBridgeEntry>> {
         Box::pin(async move {
             validate_catalog_entry_version("external catalog bridge", entry.version)?;
@@ -4173,6 +4182,20 @@ where
                 .paths
                 .external_catalog_bridge_path(&entry.table_bucket, &namespace, &table);
             validate_external_catalog_bridge_entry_object(&self.paths, &bridge_path, &entry)?;
+            let existing_bridge_updated_at = self
+                .read_entry::<ExternalCatalogBridgeEntry>(self.catalog_bucket(), &bridge_path)
+                .await?
+                .and_then(|(existing, _)| existing.updated_at);
+            let table_path = self.paths.table_entry_path(&entry.table_bucket, &namespace, &table);
+            let existing_table_updated_at = self
+                .read_entry::<TableEntry>(self.catalog_bucket(), &table_path)
+                .await?
+                .and_then(|(existing, _)| existing.updated_at);
+            entry.updated_at = Some(next_table_catalog_update_time_after([
+                entry.updated_at.as_deref(),
+                existing_bridge_updated_at.as_deref(),
+                existing_table_updated_at.as_deref(),
+            ]));
             self.write_entry(self.catalog_bucket(), &bridge_path, &entry, TableCatalogPutPrecondition::Any)
                 .await?;
             Ok(entry)
@@ -6373,7 +6396,8 @@ where
                     )));
                 }
 
-                let now = next_table_catalog_update_time(bucket_entry.updated_at.as_deref());
+                let now =
+                    next_table_catalog_update_time_after([bucket_entry.updated_at.as_deref(), source.updated_at.as_deref()]);
                 let mut destination = source.clone();
                 destination.namespace = destination_namespace.public_name();
                 destination.table = destination_table.as_str().to_string();
@@ -7547,6 +7571,21 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 }
                 next.version_token = staged_commit_log.new_version_token.clone();
                 next.generation = prepared.expected_head().generation().checked_next()?.get();
+                if self.paths.scope == CatalogScope::Table {
+                    let table_segment = parse_table_for_store(&current.table)?;
+                    let bridge_path = self
+                        .paths
+                        .external_catalog_bridge_path(&current.table_bucket, &namespace, &table_segment);
+                    let bridge_updated_at = self
+                        .read_entry::<ExternalCatalogBridgeEntry>(self.catalog_bucket(), &bridge_path)
+                        .await?
+                        .and_then(|(bridge, _)| bridge.updated_at);
+                    next.updated_at = Some(next_table_catalog_update_time_after([
+                        current.updated_at.as_deref(),
+                        bridge_updated_at.as_deref(),
+                    ]));
+                    staged_commit_log.updated_at.clone_from(&next.updated_at);
+                }
                 if let Some(mutation) = prepared.vector_resource_mutation() {
                     next.vector_index_definition = Some(mutation.next_definition().clone());
                     next.state = mutation.next_state().clone();

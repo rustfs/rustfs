@@ -56,9 +56,9 @@ pub use backup_types::{
 };
 pub use cleanup::{EmptyTableBucketCleanup, TableBucketDisablement, cleanup_conflict};
 pub use manifest::table_catalog_backing_manifest;
-pub use object::ObjectTableCatalogStore;
 #[cfg(test)]
 pub(super) use object::bounded_table_entry_objects_for_data_plane_scan;
+pub use object::{ObjectTableCatalogStore, parse_table_catalog_update_time};
 
 pub struct PeriodicTableMaintenanceQueueGuard<'a> {
     pub table_id: &'a str,
