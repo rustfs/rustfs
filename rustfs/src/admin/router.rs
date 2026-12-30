@@ -567,6 +567,13 @@ fn insert_string_header(headers: &mut HeaderMap, name: HeaderName, value: String
     Ok(())
 }
 
+fn insert_opaque_header(headers: &mut HeaderMap, name: HeaderName, value: &str) -> S3Result<()> {
+    let header_value = HeaderValue::from_bytes(value.as_bytes())
+        .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "failed to build response header value"))?;
+    headers.insert(name, header_value);
+    Ok(())
+}
+
 fn build_get_object_response_headers(facts: &GetObjectOutputFacts, mut headers: HeaderMap) -> S3Result<HeaderMap> {
     let output = &facts.dto;
 
@@ -574,16 +581,16 @@ fn build_get_object_response_headers(facts: &GetObjectOutputFacts, mut headers: 
         insert_string_header(&mut headers, http::header::ACCEPT_RANGES, accept_ranges.clone())?;
     }
     if let Some(cache_control) = &output.cache_control {
-        insert_string_header(&mut headers, http::header::CACHE_CONTROL, cache_control.clone())?;
+        insert_opaque_header(&mut headers, http::header::CACHE_CONTROL, cache_control)?;
     }
     if let Some(content_disposition) = &output.content_disposition {
-        insert_string_header(&mut headers, http::header::CONTENT_DISPOSITION, content_disposition.clone())?;
+        insert_opaque_header(&mut headers, http::header::CONTENT_DISPOSITION, content_disposition)?;
     }
     if let Some(content_encoding) = &output.content_encoding {
-        insert_string_header(&mut headers, http::header::CONTENT_ENCODING, content_encoding.clone())?;
+        insert_opaque_header(&mut headers, http::header::CONTENT_ENCODING, content_encoding)?;
     }
     if let Some(content_language) = &output.content_language {
-        insert_string_header(&mut headers, http::header::CONTENT_LANGUAGE, content_language.clone())?;
+        insert_opaque_header(&mut headers, http::header::CONTENT_LANGUAGE, content_language)?;
     }
     if let Some(content_length) = output.content_length {
         insert_string_header(&mut headers, http::header::CONTENT_LENGTH, content_length.to_string())?;
@@ -592,7 +599,7 @@ fn build_get_object_response_headers(facts: &GetObjectOutputFacts, mut headers: 
         insert_string_header(&mut headers, http::header::CONTENT_RANGE, content_range.clone())?;
     }
     if let Some(content_type) = &output.content_type {
-        insert_string_header(&mut headers, http::header::CONTENT_TYPE, content_type.to_string())?;
+        insert_opaque_header(&mut headers, http::header::CONTENT_TYPE, content_type)?;
     }
     if let Some(etag) = &facts.etag {
         headers.insert(
@@ -611,7 +618,7 @@ fn build_get_object_response_headers(facts: &GetObjectOutputFacts, mut headers: 
         )?;
     }
     if let Some(expires) = &output.expires {
-        insert_string_header(&mut headers, http::header::EXPIRES, expires.as_str().to_owned())?;
+        insert_opaque_header(&mut headers, http::header::EXPIRES, expires.as_str())?;
     }
     if let Some(version_id) = &output.version_id {
         insert_string_header(&mut headers, HeaderName::from_static("x-amz-version-id"), version_id.clone())?;
@@ -677,7 +684,7 @@ fn build_get_object_response_headers(facts: &GetObjectOutputFacts, mut headers: 
         insert_string_header(&mut headers, HeaderName::from_static("x-amz-tagging-count"), tag_count.to_string())?;
     }
     if let Some(expiration) = &output.expiration {
-        insert_string_header(&mut headers, HeaderName::from_static("x-amz-expiration"), expiration.as_str().to_owned())?;
+        insert_opaque_header(&mut headers, HeaderName::from_static("x-amz-expiration"), expiration.as_str())?;
     }
     if let Some(restore) = &output.restore {
         insert_string_header(&mut headers, HeaderName::from_static("x-amz-restore"), restore.clone())?;
@@ -686,7 +693,9 @@ fn build_get_object_response_headers(facts: &GetObjectOutputFacts, mut headers: 
     for (key, value) in &output.metadata {
         let header_name = format!("x-amz-meta-{key}");
         if let Ok(parsed_name) = HeaderName::from_bytes(header_name.as_bytes()) {
-            let parsed_value = HeaderValue::from_str(value)
+            let encoded = rustfs_gateway_http::encode_metadata_value(value)
+                .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "failed to build metadata response header"))?;
+            let parsed_value = HeaderValue::from_str(encoded.as_ref())
                 .map_err(|_| S3Error::with_message(S3ErrorCode::InternalError, "failed to build metadata response header"))?;
             headers.insert(parsed_name, parsed_value);
         }
@@ -877,6 +886,18 @@ fn authorized_object_lambda_get_request<'a>(
     })
 }
 
+fn is_not_modified(error: &S3Error) -> bool {
+    error.code() == &S3ErrorCode::NotModified && error.status_code() == Some(StatusCode::NOT_MODIFIED)
+}
+
+fn object_lambda_not_modified_response(error: S3Error) -> AdminResponse {
+    let mut headers = error.into_parts().headers.unwrap_or_default();
+    headers.remove(http::header::CONTENT_LENGTH);
+    headers.remove(http::header::CONTENT_TYPE);
+    headers.remove(http::header::TRANSFER_ENCODING);
+    AdminResponse::with_headers(StatusCode::NOT_MODIFIED, rustfs_s3_types::Body::empty(), headers)
+}
+
 fn handle_object_lambda_request<'a>(
     req: RequestEnvelope,
     bucket: &'a str,
@@ -890,7 +911,11 @@ fn handle_object_lambda_request<'a>(
         let slot = req.server_context().ok_or_else(server_context_not_ready_error)?;
         let usecase = crate::app::object_usecase::DefaultObjectUsecase::with_context(slot.app_context());
         rustfs_io_metrics::record_s3_op(rustfs_s3_ops::S3Operation::GetObject);
-        let get_resp = usecase.execute_get_object(envelope, get_input).await?;
+        let get_resp = match usecase.execute_get_object(envelope, get_input).await {
+            Ok(get_resp) => get_resp,
+            Err(error) if is_not_modified(&error) => return Ok(object_lambda_not_modified_response(error)),
+            Err(error) => return Err(error),
+        };
         invoke_object_lambda_target(&req, bucket, object, get_resp).await
     })
 }
@@ -2975,6 +3000,151 @@ mod tests {
             headers.get("x-amz-meta-custom-key").and_then(|value| value.to_str().ok()),
             Some("custom-value")
         );
+    }
+
+    #[test]
+    fn object_lambda_maps_utf8_headers_and_encodes_user_metadata() {
+        let cache_control = r#"max-age=60, ext="café""#;
+        let content_disposition = r#"attachment; filename="café.txt""#;
+        let content_encoding = "br, café";
+        let content_language = "fr-FR, été";
+        let content_type = "text/plain; title=café";
+        let expires = "été-2030";
+        let expiration = r#"expiry-date="Fri, 21 Dec 2029 00:00:00 GMT", rule-id="保留策略""#;
+        let literal_encoded_word = "=?UTF-8?Q?literal?=";
+        let output = GetObjectOutputFacts {
+            dto: rustfs_gateway_types::dto::GetObjectOutput {
+                cache_control: Some(cache_control.to_owned()),
+                content_disposition: Some(content_disposition.to_owned()),
+                content_encoding: Some(content_encoding.to_owned()),
+                content_language: Some(content_language.to_owned()),
+                content_type: Some(content_type.to_owned()),
+                expires: Some(expires.to_owned().into()),
+                expiration: Some(expiration.to_owned().into()),
+                metadata: [
+                    ("ascii".to_owned(), "plain-value".to_owned()),
+                    ("caption".to_owned(), "中文".to_owned()),
+                    ("literal".to_owned(), literal_encoded_word.to_owned()),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let headers = build_get_object_response_headers(&output, HeaderMap::new()).expect("UTF-8 object headers");
+        assert_eq!(headers[http::header::CACHE_CONTROL].as_bytes(), cache_control.as_bytes());
+        assert_eq!(headers[http::header::CONTENT_DISPOSITION].as_bytes(), content_disposition.as_bytes());
+        assert_eq!(headers[http::header::CONTENT_ENCODING].as_bytes(), content_encoding.as_bytes());
+        assert_eq!(headers[http::header::CONTENT_LANGUAGE].as_bytes(), content_language.as_bytes());
+        assert_eq!(headers[http::header::CONTENT_TYPE].as_bytes(), content_type.as_bytes());
+        assert_eq!(headers[http::header::EXPIRES].as_bytes(), expires.as_bytes());
+        assert_eq!(headers["x-amz-expiration"].as_bytes(), expiration.as_bytes());
+        assert_eq!(headers["x-amz-meta-ascii"], "plain-value");
+        assert_eq!(headers["x-amz-meta-caption"], "=?UTF-8?B?5Lit5paH?=");
+        let encoded_literal = headers["x-amz-meta-literal"].to_str().expect("ASCII RFC 2047 metadata");
+        assert_ne!(encoded_literal, literal_encoded_word);
+        assert_eq!(
+            rustfs_gateway_http::decode_metadata_value(encoded_literal)
+                .expect("round-trip literal metadata")
+                .as_ref(),
+            literal_encoded_word
+        );
+
+        for invalid in ["café\rtest", "café\ntest", "café\0test"] {
+            for facts in [
+                GetObjectOutputFacts {
+                    dto: rustfs_gateway_types::dto::GetObjectOutput {
+                        cache_control: Some(invalid.to_owned()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                GetObjectOutputFacts {
+                    dto: rustfs_gateway_types::dto::GetObjectOutput {
+                        content_disposition: Some(invalid.to_owned()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                GetObjectOutputFacts {
+                    dto: rustfs_gateway_types::dto::GetObjectOutput {
+                        content_encoding: Some(invalid.to_owned()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                GetObjectOutputFacts {
+                    dto: rustfs_gateway_types::dto::GetObjectOutput {
+                        content_language: Some(invalid.to_owned()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                GetObjectOutputFacts {
+                    dto: rustfs_gateway_types::dto::GetObjectOutput {
+                        content_type: Some(invalid.to_owned()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                GetObjectOutputFacts {
+                    dto: rustfs_gateway_types::dto::GetObjectOutput {
+                        expires: Some(invalid.to_owned().into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                GetObjectOutputFacts {
+                    dto: rustfs_gateway_types::dto::GetObjectOutput {
+                        expiration: Some(invalid.to_owned().into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ] {
+                let err = build_get_object_response_headers(&facts, HeaderMap::new())
+                    .expect_err("control characters in stored headers must be rejected");
+                assert_eq!(err.code(), &S3ErrorCode::InternalError);
+            }
+        }
+    }
+
+    #[test]
+    fn object_lambda_not_modified_response_preserves_utf8_headers() {
+        let mut stored = HeaderMap::new();
+        let cache_control = r#"max-age=60, ext="café""#;
+        let expires = "été-2030";
+        stored.insert(http::header::ETAG, HeaderValue::from_bytes(b"\"\xc3\xa9\"").unwrap());
+        stored.insert(http::header::CACHE_CONTROL, HeaderValue::from_bytes(cache_control.as_bytes()).unwrap());
+        stored.insert(http::header::EXPIRES, HeaderValue::from_bytes(expires.as_bytes()).unwrap());
+        stored.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("7"));
+        stored.insert(http::header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        stored.insert(http::header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+
+        let mut error = S3Error::new(S3ErrorCode::NotModified);
+        error.set_status_code(StatusCode::NOT_MODIFIED);
+        error.set_headers(stored);
+        assert!(is_not_modified(&error));
+
+        let (status, headers, _) = object_lambda_not_modified_response(error).into_parts();
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert_eq!(headers[http::header::ETAG].as_bytes(), b"\"\xc3\xa9\"");
+        assert_eq!(headers[http::header::CACHE_CONTROL].as_bytes(), cache_control.as_bytes());
+        assert_eq!(headers[http::header::EXPIRES].as_bytes(), expires.as_bytes());
+        assert!(!headers.contains_key(http::header::CONTENT_LENGTH));
+        assert!(!headers.contains_key(http::header::CONTENT_TYPE));
+        assert!(!headers.contains_key(http::header::TRANSFER_ENCODING));
+
+        for (code, status) in [
+            (S3ErrorCode::NotModified, StatusCode::BAD_REQUEST),
+            (S3ErrorCode::AccessDenied, StatusCode::NOT_MODIFIED),
+        ] {
+            let mut other = S3Error::new(code);
+            other.set_status_code(status);
+            assert!(!is_not_modified(&other));
+        }
     }
 
     #[tokio::test]
