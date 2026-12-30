@@ -115,9 +115,14 @@ pub fn metadata_history_locations_to_revalidate(
         .flatten()
         .filter_map(|entry| entry.get("metadata-file").and_then(serde_json::Value::as_str))
         .collect();
-    let base_history = metadata_log_locations_matching(base_meta, &current.table_bucket, |location| {
-        is_valid_table_metadata_location_for_entry(current, location)
-    });
+    let base_keys: BTreeSet<String> = if current.table_bucket == target.table_bucket {
+        base_raw_files
+            .iter()
+            .filter_map(|location| table_catalog_object_key_from_location(&current.table_bucket, location))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     let Some(metadata_log) = candidate.get("metadata-log") else {
         return Ok(BTreeSet::new());
     };
@@ -138,12 +143,15 @@ pub fn metadata_history_locations_to_revalidate(
         let key = table_catalog_object_key_from_location(&target.table_bucket, location).ok_or_else(|| {
             TableCatalogStoreError::Invalid("catalog backup metadata history is outside its table bucket".to_string())
         })?;
+        if base_keys.contains(&key) {
+            continue;
+        }
         if !is_valid_table_metadata_location_for_entry(target, &key) {
             return Err(TableCatalogStoreError::Invalid(
                 "catalog backup metadata history is outside its metadata directory".to_string(),
             ));
         }
-        if key != new_metadata_location && key != expected_metadata_location && !base_history.contains(&key) {
+        if key != new_metadata_location && key != expected_metadata_location {
             introduced.insert(key);
         }
     }

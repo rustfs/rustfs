@@ -719,12 +719,37 @@ where
     })
 }
 
-fn prepare_explicit_commit_retry(
+async fn table_still_matches_staged_base<S>(
+    store: &S,
+    current: &crate::table_catalog::TableEntry,
+    commit: &crate::table_catalog::CommitLogEntry,
+) -> S3Result<bool>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    if !crate::table_catalog::table_matches_staged_base(current, commit) {
+        return Ok(false);
+    }
+    let Some(fresh) = store
+        .load_table(&current.table_bucket, &current.namespace, &current.table)
+        .await
+        .map_err(catalog_store_error)?
+    else {
+        return Err(iceberg_rest_error(ICEBERG_ERROR_NO_SUCH_TABLE, StatusCode::NOT_FOUND, "table not found"));
+    };
+    Ok(crate::table_catalog::table_matches_staged_base(&fresh, commit))
+}
+
+async fn prepare_explicit_commit_retry<S>(
+    store: &S,
     current: &crate::table_catalog::TableEntry,
     existing_commit: Option<&crate::table_catalog::CommitLogEntry>,
     request: &mut crate::table_catalog::TableCommitRequest,
     fingerprint: String,
-) -> S3Result<bool> {
+) -> S3Result<bool>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
     let Some(commit) = existing_commit else {
         request.request_fingerprint = Some(fingerprint);
         return Ok(false);
@@ -764,12 +789,14 @@ fn prepare_explicit_commit_retry(
             "failed commit record cannot be replayed",
         ));
     }
-    Ok(matches!(
-        commit.status,
-        crate::table_catalog::CommitLogStatus::Committed | crate::table_catalog::CommitLogStatus::Staged
-    ) && !crate::table_catalog::table_matches_staged_base(current, commit)
-        && commit.request_fingerprint.as_deref() == Some(fingerprint.as_str())
-        && crate::table_catalog::commit_log_matches_request(commit, request, &current.table_id))
+    if commit.request_fingerprint.as_deref() != Some(fingerprint.as_str())
+        || !crate::table_catalog::commit_log_matches_request(commit, request, &current.table_id)
+    {
+        return Ok(false);
+    }
+    Ok(matches!(commit.status, crate::table_catalog::CommitLogStatus::Committed)
+        || (matches!(commit.status, crate::table_catalog::CommitLogStatus::Staged)
+            && !table_still_matches_staged_base(store, current, commit).await?))
 }
 
 pub(crate) fn update_table_metadata_location_response<'a, S>(
@@ -826,7 +853,7 @@ where
             writer: Some("rustfs-metadata-location-api".to_string()),
         };
         let explicit_fp = explicit_commit_request_fingerprint(&commit_request)?;
-        if prepare_explicit_commit_retry(&current, existing_commit.as_ref(), &mut commit_request, explicit_fp)? {
+        if prepare_explicit_commit_retry(store, &current, existing_commit.as_ref(), &mut commit_request, explicit_fp).await? {
             let result = publish_table_commit(store, metadata_backend, false, commit_request, None).await?;
             return Ok(table_metadata_location_response_from_entry(result.table));
         }
@@ -923,7 +950,8 @@ where
         let client_requirements = request.requirements.clone();
         let mut request = table_commit_request_from_rest_request(bucket, namespace, table, request)?;
         let explicit_fp = explicit_commit_request_fingerprint(&request)?;
-        let can_replay = prepare_explicit_commit_retry(&current, existing_commit.as_ref(), &mut request, explicit_fp)?;
+        let can_replay =
+            prepare_explicit_commit_retry(store, &current, existing_commit.as_ref(), &mut request, explicit_fp).await?;
         if !crate::table_catalog::is_valid_table_metadata_location_for_entry(&current, &request.new_metadata_location) {
             return Err(s3_error!(InvalidRequest, "metadata location must be inside the table metadata directory"));
         }
@@ -1492,10 +1520,9 @@ where
                     "commit retry does not match the original request",
                 ));
             }
-            if matches!(
-                commit.status,
-                crate::table_catalog::CommitLogStatus::Committed | crate::table_catalog::CommitLogStatus::Staged
-            ) && !crate::table_catalog::table_matches_staged_base(current, &commit)
+            if matches!(commit.status, crate::table_catalog::CommitLogStatus::Committed)
+                || (matches!(commit.status, crate::table_catalog::CommitLogStatus::Staged)
+                    && !table_still_matches_staged_base(store, current, &commit).await?)
             {
                 let result = publish_table_commit(
                     store,
@@ -2397,7 +2424,7 @@ where
         ensure_table_bucket_entry(store, bucket, table_bucket_enabled).await?;
         validate_external_catalog_metadata_location(namespace, table, &request.metadata_location)?;
         let mut bridge_entry = external_catalog_bridge_entry_from_sync_request(bucket, namespace, table, &request, None)?;
-        let (action, table_response, external_table_uuid, replayed_commit) = if let Some(current) = store
+        let (action, table_response, external_table_uuid, replayed_commit, head_moved_past_commit) = if let Some(current) = store
             .load_table(bucket, &namespace.public_name(), table)
             .await
             .map_err(catalog_store_error)?
@@ -2439,99 +2466,108 @@ where
                 writer: Some(EXTERNAL_CATALOG_SYNC_WRITER.to_string()),
             };
             let sync_fp = external_catalog_sync_request_fingerprint(&commit_request, &request)?;
-            let (result, metadata, external_table_uuid, replayed_commit) =
-                if prepare_explicit_commit_retry(&current, existing_commit.as_ref(), &mut commit_request, sync_fp)? {
-                    if let Some(request_table_uuid) = request.external_table_uuid.as_deref()
-                        && request_table_uuid != current.table_uuid
-                    {
-                        return Err(s3_error!(InvalidRequest, "external table uuid does not match table metadata table-uuid"));
+            let (result, metadata, external_table_uuid, replayed_commit) = if prepare_explicit_commit_retry(
+                store,
+                &current,
+                existing_commit.as_ref(),
+                &mut commit_request,
+                sync_fp,
+            )
+            .await?
+            {
+                if let Some(request_table_uuid) = request.external_table_uuid.as_deref()
+                    && request_table_uuid != current.table_uuid
+                {
+                    return Err(s3_error!(InvalidRequest, "external table uuid does not match table metadata table-uuid"));
+                }
+                let result = publish_table_commit(store, metadata_backend, false, commit_request, None).await?;
+                let metadata = read_persisted_table_metadata_for_entry(
+                    metadata_backend,
+                    &result.table,
+                    &result.table.metadata_location,
+                    true,
+                )
+                .await?;
+                (result, metadata, Some(current.table_uuid.clone()), true)
+            } else {
+                let target_metadata = read_table_metadata_json(metadata_backend, bucket, &request.metadata_location).await?;
+                validate_metadata_table_location_in_bucket(bucket, &target_metadata)?;
+                let external_table_uuid =
+                    validate_external_catalog_metadata_uuid(request.external_table_uuid.as_deref(), &target_metadata)?;
+                if let Some(commit) = &existing_commit {
+                    commit_request.requirements = replay_commit_requirements(commit, &[], &target_metadata)?;
+                    if !crate::table_catalog::commit_log_matches_request(commit, &commit_request, &current.table_id) {
+                        return Err(iceberg_rest_error(
+                            ICEBERG_ERROR_COMMIT_FAILED,
+                            StatusCode::CONFLICT,
+                            "commit retry does not match the original request",
+                        ));
                     }
-                    let result = publish_table_commit(store, metadata_backend, false, commit_request, None).await?;
-                    let metadata = read_persisted_table_metadata_for_entry(
+                }
+                let previous_metadata = read_persisted_table_metadata_for_entry(
+                    metadata_backend,
+                    &current,
+                    existing_commit
+                        .as_ref()
+                        .map_or(&current.metadata_location, |commit| &commit.previous_metadata_location),
+                    existing_commit.is_none(),
+                )
+                .await?;
+                validate_metadata_matches_current_metadata(&previous_metadata, &target_metadata)?;
+                let will_publish = existing_commit
+                    .as_ref()
+                    .is_none_or(|commit| crate::table_catalog::table_matches_staged_base(&current, commit))
+                    && current.version_token == commit_request.expected_version_token
+                    && current.metadata_location == commit_request.expected_metadata_location;
+                if will_publish {
+                    observe_target_metadata_history(
+                        metadata_backend,
+                        &current,
+                        Some((&previous_metadata, &commit_request.expected_metadata_location)),
+                        &request.metadata_location,
+                        &target_metadata,
+                    )
+                    .await?;
+                }
+                let graph = if will_publish || existing_commit.is_none() {
+                    Some(
+                        validate_table_metadata_snapshot_graph_proof(
+                            metadata_backend,
+                            bucket,
+                            &current,
+                            Some(&previous_metadata),
+                            &target_metadata,
+                        )
+                        .await
+                        .map_err(catalog_store_error)?,
+                    )
+                } else {
+                    None
+                };
+                let table_bucket_fence_required =
+                    (will_publish || existing_commit.is_none()) && table_warehouse_location_changes(&current, &target_metadata)?;
+                let result =
+                    publish_table_commit(store, metadata_backend, table_bucket_fence_required, commit_request, graph).await?;
+                let metadata = if result.table.metadata_location == request.metadata_location {
+                    target_metadata
+                } else {
+                    read_persisted_table_metadata_for_entry(
                         metadata_backend,
                         &result.table,
                         &result.table.metadata_location,
                         true,
                     )
-                    .await?;
-                    (result, metadata, Some(current.table_uuid.clone()), true)
-                } else {
-                    let target_metadata = read_table_metadata_json(metadata_backend, bucket, &request.metadata_location).await?;
-                    validate_metadata_table_location_in_bucket(bucket, &target_metadata)?;
-                    let external_table_uuid =
-                        validate_external_catalog_metadata_uuid(request.external_table_uuid.as_deref(), &target_metadata)?;
-                    if let Some(commit) = &existing_commit {
-                        commit_request.requirements = replay_commit_requirements(commit, &[], &target_metadata)?;
-                        if !crate::table_catalog::commit_log_matches_request(commit, &commit_request, &current.table_id) {
-                            return Err(iceberg_rest_error(
-                                ICEBERG_ERROR_COMMIT_FAILED,
-                                StatusCode::CONFLICT,
-                                "commit retry does not match the original request",
-                            ));
-                        }
-                    }
-                    let previous_metadata = read_persisted_table_metadata_for_entry(
-                        metadata_backend,
-                        &current,
-                        existing_commit
-                            .as_ref()
-                            .map_or(&current.metadata_location, |commit| &commit.previous_metadata_location),
-                        existing_commit.is_none(),
-                    )
-                    .await?;
-                    validate_metadata_matches_current_metadata(&previous_metadata, &target_metadata)?;
-                    let will_publish = existing_commit
-                        .as_ref()
-                        .is_none_or(|commit| crate::table_catalog::table_matches_staged_base(&current, commit))
-                        && current.version_token == commit_request.expected_version_token
-                        && current.metadata_location == commit_request.expected_metadata_location;
-                    if will_publish {
-                        observe_target_metadata_history(
-                            metadata_backend,
-                            &current,
-                            Some((&previous_metadata, &commit_request.expected_metadata_location)),
-                            &request.metadata_location,
-                            &target_metadata,
-                        )
-                        .await?;
-                    }
-                    let graph = if will_publish || existing_commit.is_none() {
-                        Some(
-                            validate_table_metadata_snapshot_graph_proof(
-                                metadata_backend,
-                                bucket,
-                                &current,
-                                Some(&previous_metadata),
-                                &target_metadata,
-                            )
-                            .await
-                            .map_err(catalog_store_error)?,
-                        )
-                    } else {
-                        None
-                    };
-                    let table_bucket_fence_required = (will_publish || existing_commit.is_none())
-                        && table_warehouse_location_changes(&current, &target_metadata)?;
-                    let result =
-                        publish_table_commit(store, metadata_backend, table_bucket_fence_required, commit_request, graph).await?;
-                    let metadata = if result.table.metadata_location == request.metadata_location {
-                        target_metadata
-                    } else {
-                        read_persisted_table_metadata_for_entry(
-                            metadata_backend,
-                            &result.table,
-                            &result.table.metadata_location,
-                            true,
-                        )
-                        .await?
-                    };
-                    (result, metadata, external_table_uuid, existing_commit.is_some() && !will_publish)
+                    .await?
                 };
+                (result, metadata, external_table_uuid, existing_commit.is_some() && !will_publish)
+            };
+            let head_moved_past_commit = result.table.version_token != result.commit_log.new_version_token;
             (
                 EXTERNAL_CATALOG_ACTION_COMMITTED.to_string(),
                 load_table_response_from_entry(result.table, metadata),
                 external_table_uuid,
                 replayed_commit,
+                head_moved_past_commit,
             )
         } else {
             let target_metadata = read_table_metadata_json(metadata_backend, bucket, &request.metadata_location).await?;
@@ -2568,21 +2604,28 @@ where
                 load_table_response_from_entry(entry, target_metadata),
                 external_table_uuid,
                 false,
+                false,
             )
         };
 
-        if (replayed_commit
-            || table_response.metadata_location != table_metadata_location_for_client(bucket, &request.metadata_location))
+        if (replayed_commit || head_moved_past_commit)
             && let Some(existing_bridge) = store
                 .get_external_catalog_bridge(bucket, &namespace.public_name(), table)
                 .await
                 .map_err(catalog_store_error)?
         {
-            return Ok(ExternalCatalogBridgeSyncResponse {
-                action,
-                table: table_response,
-                bridge: external_catalog_bridge_response_from_entry(bucket, namespace, table, Some(existing_bridge)),
-            });
+            let bridge_is_stale_prior_sync = existing_bridge
+                .last_synced_metadata_location
+                .as_deref()
+                .is_some_and(|location| location != request.metadata_location)
+                && existing_bridge.metadata_location.as_deref() != Some(request.metadata_location.as_str());
+            if head_moved_past_commit || !bridge_is_stale_prior_sync {
+                return Ok(ExternalCatalogBridgeSyncResponse {
+                    action,
+                    table: table_response,
+                    bridge: external_catalog_bridge_response_from_entry(bucket, namespace, table, Some(existing_bridge)),
+                });
+            }
         }
         bridge_entry.external_table_uuid = external_table_uuid;
         let bridge_entry = store
@@ -2756,7 +2799,7 @@ where
                 writer: Some("rustfs-catalog-rollback-api".to_string()),
             };
             let explicit_fp = explicit_commit_request_fingerprint(&commit_request)?;
-            if prepare_explicit_commit_retry(&current, existing_commit.as_ref(), &mut commit_request, explicit_fp)? {
+            if prepare_explicit_commit_retry(store, &current, existing_commit.as_ref(), &mut commit_request, explicit_fp).await? {
                 let result = publish_table_commit(store, metadata_backend, false, commit_request, None).await?;
                 let metadata = read_persisted_table_metadata_for_entry(
                     metadata_backend,

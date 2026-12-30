@@ -1945,9 +1945,10 @@ async fn explicit_native_and_sync_commits_skip_inherited_history_and_reject_new_
             .expect("table exists");
         let ok_key = crate::table_catalog::table_metadata_file_path_for_entry(&entry, "mixed-ok.metadata.json")
             .expect("ok candidate path");
+        let old_dir_uri = format!("s3://{BUCKET}/{old_dir_file}");
         let mut ok_metadata = table.initial.metadata.clone();
         ok_metadata["metadata-log"] = json!([
-            {"timestamp-ms": 1, "metadata-file": old_dir_file},
+            {"timestamp-ms": 1, "metadata-file": old_dir_uri},
             {"timestamp-ms": 2, "metadata-file": valid_h},
             {"timestamp-ms": 3, "metadata-file": head}
         ]);
@@ -2083,4 +2084,266 @@ async fn explicit_native_and_sync_commits_skip_inherited_history_and_reject_new_
         .await
         .expect_err("catalog rollback must reject out-of-directory metadata-log entries");
     assert_eq!(err.status_code(), Some(StatusCode::CONFLICT));
+}
+
+#[tokio::test]
+async fn concurrent_retry_replays_after_base_deletion_despite_stale_pre_read_current() {
+    for explicit in [false, true] {
+        for unfinalized_staged in [false, true] {
+            let table = TestTable::new().await;
+            let (entry, request) = if explicit {
+                let (entry, mut request) = seed_named_explicit_commit_target(&table, "toctou-a.metadata.json").await;
+                request["commit-id"] = json!("toctou-race");
+                (entry, request)
+            } else {
+                let entry = table
+                    .store
+                    .load_table(BUCKET, "analytics", "events")
+                    .await
+                    .expect("read table")
+                    .expect("table exists");
+                (entry, update_properties("toctou-race", retention_properties("1")))
+            };
+            let commit_id = "toctou-race";
+            let log_path = table.store.paths.commit_log_entry_path(BUCKET, &entry.table_id, commit_id);
+            let pause = table
+                .backend
+                .pause_before_next_read(table.store.catalog_bucket(), &log_path)
+                .await;
+            let loser_backend = trusted_table_commit_backend(&table.backend);
+            let (retried, head_b) = tokio::time::timeout(StdDuration::from_secs(10), async {
+                tokio::join!(retry_result_with(&table, &loser_backend, request.clone()), async {
+                    pause.wait_started().await;
+                    if unfinalized_staged {
+                        // Fail the post-CAS log finalization so the committed winner remains Staged.
+                        table
+                            .backend
+                            .fail_put_attempt(table.store.catalog_bucket(), &log_path, 2)
+                            .await;
+                    }
+                    table.commit(request.clone()).await;
+                    let b = table.commit(update_properties("toctou-b", json!({"owner": "b"}))).await;
+                    assert!(!table.exists(&entry.metadata_location).await, "base metadata should be deleted");
+                    pause.release();
+                    b
+                })
+            })
+            .await
+            .expect("concurrent retry and advancing commits should complete");
+            let replayed = retried.expect("concurrent retry must replay live head despite stale pre-read current");
+            assert_eq!(replayed.commit_id, commit_id);
+            assert_eq!(replayed.generation, head_b.generation);
+            assert_eq!(replayed.metadata_location, head_b.metadata_location);
+            assert_eq!(replayed.metadata, head_b.metadata);
+        }
+    }
+}
+
+#[tokio::test]
+async fn external_catalog_sync_retry_persists_new_bridge_after_transient_bridge_put_failure() {
+    let table = TestTable::new().await;
+    let (entry0, req0) = seed_named_explicit_commit_target(&table, "sync-v1.metadata.json").await;
+    let v1_key = req0["new-metadata-location"].as_str().expect("v1 path").to_string();
+    let run_sync = |request: ExternalCatalogBridgeSyncRequest| {
+        let table_ref = &table;
+        async move {
+            let backend = trusted_table_commit_backend(&table_ref.backend);
+            let result = sync_external_catalog_bridge_response(
+                &table_ref.store,
+                &backend,
+                BUCKET,
+                &table_ref.namespace,
+                "events",
+                request,
+                true,
+            )
+            .await;
+            backend.finish(result).await
+        }
+    };
+    let sync0 = ExternalCatalogBridgeSyncRequest {
+        catalog: "glue".to_string(),
+        external_catalog_id: Some("glue-prod".to_string()),
+        external_namespace: "analytics".to_string(),
+        external_table: "events".to_string(),
+        external_table_uuid: Some(entry0.table_uuid.clone()),
+        metadata_location: v1_key.clone(),
+        external_version_token: Some("glue-v1".to_string()),
+        expected_version_token: Some(entry0.version_token),
+        expected_metadata_location: Some(entry0.metadata_location),
+        commit_id: Some("sync-0".to_string()),
+        idempotency_key: None,
+        policy_mode: Some("rustfs-authoritative".to_string()),
+        credential_mode: Some("rustfs-table-credentials".to_string()),
+        rollback_strategy: Some("retain-current-pointer".to_string()),
+        properties: BTreeMap::new(),
+    };
+    let res0 = run_sync(sync0.clone()).await.expect("initial sync-0 should persist glue-v1");
+    assert_eq!(res0.bridge.bridge.expect("bridge v1").external_version_token.as_deref(), Some("glue-v1"));
+
+    let entry1 = table
+        .store
+        .load_table(BUCKET, "analytics", "events")
+        .await
+        .expect("load table v1")
+        .expect("table exists");
+    let v2_key = crate::table_catalog::table_metadata_file_path_for_entry(&entry1, "sync-v2.metadata.json").expect("v2 path");
+    let mut v2_meta = table.initial.metadata.clone();
+    v2_meta["properties"] = retention_properties("1");
+    v2_meta["metadata-log"] = json!([{
+        "metadata-file": v1_key,
+        "timestamp-ms": table.initial.metadata["last-updated-ms"]
+    }]);
+    table.backend.put_json(BUCKET, &v2_key, v2_meta).await;
+
+    let sync1 = ExternalCatalogBridgeSyncRequest {
+        catalog: "glue".to_string(),
+        external_catalog_id: Some("glue-prod".to_string()),
+        external_namespace: "analytics".to_string(),
+        external_table: "events".to_string(),
+        external_table_uuid: Some(entry1.table_uuid.clone()),
+        metadata_location: v2_key.clone(),
+        external_version_token: Some("glue-v2".to_string()),
+        expected_version_token: Some(entry1.version_token),
+        expected_metadata_location: Some(entry1.metadata_location),
+        commit_id: Some("sync-1".to_string()),
+        idempotency_key: None,
+        policy_mode: Some("rustfs-authoritative".to_string()),
+        credential_mode: Some("rustfs-table-credentials".to_string()),
+        rollback_strategy: Some("retain-current-pointer".to_string()),
+        properties: BTreeMap::new(),
+    };
+    let bridge_path = table.store.paths.external_catalog_bridge_path(
+        BUCKET,
+        &table.namespace,
+        &IdentifierSegment::parse("events").expect("table name"),
+    );
+    table.backend.fail_next_put(table.store.catalog_bucket(), &bridge_path).await;
+    run_sync(sync1.clone())
+        .await
+        .expect_err("transient bridge PUT failure should surface an error");
+    assert_eq!(
+        table
+            .store
+            .load_table(BUCKET, "analytics", "events")
+            .await
+            .expect("load table v2")
+            .expect("table exists")
+            .metadata_location,
+        v2_key,
+        "table commit succeeded before transient bridge PUT failure"
+    );
+    assert_eq!(
+        table
+            .store
+            .get_external_catalog_bridge(BUCKET, "analytics", "events")
+            .await
+            .expect("read stale bridge")
+            .expect("bridge exists")
+            .external_version_token
+            .as_deref(),
+        Some("glue-v1")
+    );
+
+    let retried = run_sync(sync1.clone())
+        .await
+        .expect("retrying sync-1 must persist glue-v2 instead of returning stale glue-v1");
+    assert_eq!(object_key(&retried.table.metadata_location), v2_key);
+    assert_eq!(
+        retried
+            .bridge
+            .bridge
+            .expect("updated bridge")
+            .external_version_token
+            .as_deref(),
+        Some("glue-v2")
+    );
+    let stored = table
+        .store
+        .get_external_catalog_bridge(BUCKET, "analytics", "events")
+        .await
+        .expect("read persisted bridge")
+        .expect("bridge exists");
+    assert_eq!(stored.external_version_token.as_deref(), Some("glue-v2"));
+    assert_eq!(stored.metadata_location.as_deref(), Some(v2_key.as_str()));
+
+    // A manual PUT /bridge omitting metadata_location on the same head must survive replaying sync-1.
+    let manual = put_external_catalog_bridge_response(
+        &table.store,
+        BUCKET,
+        &table.namespace,
+        "events",
+        ExternalCatalogBridgeRequest {
+            catalog: "glue".to_string(),
+            external_catalog_id: Some("glue-prod".to_string()),
+            external_namespace: "analytics".to_string(),
+            external_table: "events".to_string(),
+            external_table_uuid: Some(entry1.table_uuid.clone()),
+            metadata_location: None,
+            external_version_token: Some("manual-v2".to_string()),
+            policy_mode: Some("rustfs-authoritative".to_string()),
+            credential_mode: Some("rustfs-table-credentials".to_string()),
+            sync_mode: Some("manual".to_string()),
+            properties: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("manual bridge PUT without metadata_location should succeed");
+    assert_eq!(
+        manual
+            .bridge
+            .as_ref()
+            .expect("manual bridge")
+            .external_version_token
+            .as_deref(),
+        Some("manual-v2")
+    );
+    let replayed_after_manual = run_sync(sync1)
+        .await
+        .expect("replaying sync-1 must preserve manual PUT bridge");
+    let preserved_manual = replayed_after_manual.bridge.bridge.expect("preserved manual bridge");
+    assert_eq!(preserved_manual.external_version_token.as_deref(), Some("manual-v2"));
+    assert_eq!(preserved_manual.metadata_location, None);
+
+    // Rolling back from V2 to V1 mints a new version_token, so replaying sync-0 must not rewind
+    // a bridge synced at V2 even though the rolled-back head path matches sync-0's target V1.
+    table
+        .store
+        .put_external_catalog_bridge(stored.clone())
+        .await
+        .expect("restore glue-v2 synced bridge before rollback");
+    let head_v2 = table
+        .store
+        .load_table(BUCKET, "analytics", "events")
+        .await
+        .expect("load head v2")
+        .expect("table exists");
+    let rolled_back = rollback(&table, &v1_key, head_v2.version_token)
+        .await
+        .expect("rollback from V2 to V1 should succeed");
+    assert_eq!(object_key(&rolled_back.metadata_location), v1_key);
+    let replayed_sync0 = run_sync(sync0)
+        .await
+        .expect("replaying sync-0 after rollback to V1 should succeed without rewinding bridge");
+    assert_eq!(object_key(&replayed_sync0.table.metadata_location), v1_key);
+    assert_eq!(
+        replayed_sync0
+            .bridge
+            .bridge
+            .expect("bridge preserved after rollback")
+            .external_version_token
+            .as_deref(),
+        Some("glue-v2")
+    );
+    assert_eq!(
+        table
+            .store
+            .get_external_catalog_bridge(BUCKET, "analytics", "events")
+            .await
+            .expect("read bridge after rollback replay")
+            .expect("bridge exists")
+            .external_version_token
+            .as_deref(),
+        Some("glue-v2")
+    );
 }

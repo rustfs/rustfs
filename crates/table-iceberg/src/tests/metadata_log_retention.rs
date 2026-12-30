@@ -523,6 +523,52 @@ async fn commit_table_skips_inherited_history_even_when_operation_is_rollback() 
 }
 
 #[tokio::test]
+async fn metadata_history_revalidation_matches_inherited_out_of_dir_s3_uri_and_relative_forms() {
+    let table = CleanupTable::new().await;
+    let relative = "tables/imported-old/metadata/00001.metadata.json";
+    let uri = format!("s3://{CLEANUP_BUCKET}/{relative}");
+    let mut base_relative = table.metadata.clone();
+    base_relative["metadata-log"] = json!([{"timestamp-ms": 1, "metadata-file": relative}]);
+    let mut candidate_uri = table.metadata.clone();
+    candidate_uri["metadata-log"] = json!([{"timestamp-ms": 1, "metadata-file": uri}]);
+    let candidate_key = table.key("candidate-uri.metadata.json");
+    assert!(
+        metadata_history_locations_to_revalidate(
+            &candidate_uri,
+            &table.entry,
+            Some((&base_relative, &table.entry, &table.entry.metadata_location)),
+            &candidate_key,
+        )
+        .expect("inherited relative entry matched by equivalent s3 URI")
+        .is_empty()
+    );
+    assert!(
+        metadata_history_locations_to_revalidate(
+            &base_relative,
+            &table.entry,
+            Some((&candidate_uri, &table.entry, &table.entry.metadata_location)),
+            &candidate_key,
+        )
+        .expect("inherited s3 URI matched by equivalent relative key")
+        .is_empty()
+    );
+
+    let mut candidate_new_out_of_dir = table.metadata.clone();
+    candidate_new_out_of_dir["metadata-log"] = json!([
+        {"timestamp-ms": 1, "metadata-file": uri},
+        {"timestamp-ms": 2, "metadata-file": format!("s3://{CLEANUP_BUCKET}/tables/other/metadata/00002.metadata.json")}
+    ]);
+    let err = metadata_history_locations_to_revalidate(
+        &candidate_new_out_of_dir,
+        &table.entry,
+        Some((&base_relative, &table.entry, &table.entry.metadata_location)),
+        &candidate_key,
+    )
+    .expect_err("newly introduced out-of-directory URI must still be rejected");
+    assert_matches!(err, TableCatalogStoreError::Invalid(_));
+}
+
+#[tokio::test]
 async fn inline_cleanup_bounds_batch_without_sidecars_and_periodic_gc_reclaims_remainder() {
     let table = CleanupTable::new().await;
     let keys = table.seed_candidates(24).await;
