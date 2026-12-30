@@ -1160,6 +1160,15 @@ impl HealStorageAPI for MockStorage {
                 .lock()
                 .expect("manager recovery object call lock should not poison") += 1;
         }
+        if bucket == "heal-quorum-cooldown-object" {
+            return Ok((
+                HealResultItem {
+                    read_quorum_failure_scope: rustfs_madmin::heal_commands::ReadQuorumFailureScope::Object,
+                    ..Default::default()
+                },
+                Some(Error::Storage(EcstoreError::ErasureReadQuorum)),
+            ));
+        }
         if bucket == "heal-quorum-cooldown-regression" {
             return Ok((HealResultItem::default(), Some(Error::Storage(EcstoreError::ErasureReadQuorum))));
         }
@@ -1904,6 +1913,228 @@ async fn scheduler_bulkhead_starts_other_sets_and_retains_same_set_tail() {
         .lock()
         .await
         .retain(|bucket, _| !bucket.starts_with("scheduler-bulkhead-"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn heal_quorum_cooldown_excludes_online_subquorum_objects() {
+    assert_same_set_mrf_recovery(4, 1, 3).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn heal_quorum_cooldown_recovers_ec_12_4_alongside_four_shard_residue() {
+    assert_same_set_mrf_recovery(16, 4, 12).await;
+}
+
+async fn assert_same_set_mrf_recovery(width: usize, residue: usize, repairable: usize) {
+    use crate::heal::storage::ECStoreHealStorage;
+
+    let dir = TempDir::new().expect("isolated heal disks");
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .base_dir(dir.path())
+        .disk_count(width)
+        .build()
+        .await;
+    let data_blocks = width - env.ecstore.pools[0].default_parity_count;
+    assert!(residue < data_blocks && data_blocks <= repairable);
+    if width == 16 {
+        assert_eq!(data_blocks, 12);
+    }
+    let bucket = "heal-quorum-residue";
+    env.make_bucket(bucket, false).await;
+    let storage = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
+    let incarnation = storage
+        .mrf_bucket_incarnation_id(bucket)
+        .await
+        .expect("bucket lookup")
+        .expect("live bucket");
+    let manager = HealManager::new_without_root_recovery_for_test(
+        storage,
+        Some(HealConfig {
+            max_concurrent_heals: 2,
+            set_bulkhead_enable: false,
+            mainline_throttle_enable: false,
+            ..Default::default()
+        }),
+    );
+    let mut ids = Vec::new();
+    for (object, source) in [
+        ("first", HealRequestSource::Scanner),
+        ("second", HealRequestSource::ReadRepair),
+        ("repair", HealRequestSource::Mrf),
+    ] {
+        env.put_object_bytes(bucket, object, vec![42; 256]).await;
+        let metadata = |disk: &std::path::Path| disk.join(bucket).join(object).join("xl.meta");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !env.disk_paths.iter().all(|disk| metadata(disk).exists()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all inline copies committed");
+        let remaining = if source == HealRequestSource::Mrf {
+            repairable
+        } else {
+            residue
+        };
+        for disk in &env.disk_paths[remaining..] {
+            tokio::fs::remove_file(metadata(disk))
+                .await
+                .expect("remove a committed fixture copy");
+        }
+        if source == HealRequestSource::Mrf {
+            continue;
+        }
+        let mut request = scoped_object_request(bucket, object, 0, 0);
+        request.source = source;
+        request.priority = HealPriority::Low;
+        request.options.remove_corrupted = false;
+        ids.push(request.id.clone());
+        assert_eq!(manager.heal_queue.lock().await.push(request), QueuePushOutcome::Accepted);
+    }
+    process_manager_queue_once(&manager).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !manager.active_heals.lock().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both object failures fit the same quorum window");
+    for id in &ids {
+        let status = manager.get_task_status(id).await.expect("failed object retained");
+        assert!(
+            matches!(&status, HealTaskStatus::Retrying { error, .. } if error.contains("erasure read quorum")),
+            "{status:?}"
+        );
+    }
+    assert!(
+        manager.read_quorum_cooling_sets(manager.runtime().now_instant()).is_empty(),
+        "two object-local failures must not block same-set MRF"
+    );
+    for id in ids {
+        manager.cancel_task(&id).await.expect("cancel pending retry");
+    }
+    let mut repair = scoped_object_request(bucket, "repair", 0, 0);
+    repair.source = HealRequestSource::Mrf;
+    repair.expected_mrf_bucket_incarnation_id = Some(incarnation);
+    assert_eq!(
+        manager.submit_heal_request(repair).await.expect("admit repair"),
+        HealAdmissionResult::Accepted
+    );
+    process_manager_queue_once(&manager).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !manager.active_heals.lock().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("same-set MRF completes");
+    for (index, disk) in env.disk_paths.iter().enumerate() {
+        assert!(disk.join(bucket).join("repair/xl.meta").is_file(), "missing repaired shard {index}");
+        for object in ["first", "second"] {
+            assert_eq!(disk.join(bucket).join(object).join("xl.meta").is_file(), index < residue);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn heal_quorum_cooldown_reserves_last_normal_slot_for_healthy_set() {
+    for queue_size in [1, 4] {
+        let manager = HealManager::new_without_root_recovery_for_test(
+            Arc::new(MockStorage),
+            Some(HealConfig {
+                queue_size,
+                ..Default::default()
+            }),
+        );
+        manager.cool_set_for_test((0, 0));
+        for (set, expected) in [(0, HealAdmissionResult::Full), (1, HealAdmissionResult::Accepted)] {
+            let mut repair = scoped_object_request("heal-quorum-cooldown-healthy", "repair", 0, set);
+            repair.source = HealRequestSource::Mrf;
+            repair.expected_mrf_bucket_incarnation_id = Some(Uuid::from_u128(42));
+            assert_eq!(manager.submit_heal_request(repair).await.expect("admission"), expected);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn heal_quorum_cooldown_limits_delayed_mrf_retries() {
+    let manager = HealManager::new_without_root_recovery_for_test(
+        Arc::new(MockStorage),
+        Some(HealConfig {
+            max_concurrent_heals: 2,
+            set_bulkhead_enable: false,
+            mainline_throttle_enable: false,
+            ..Default::default()
+        }),
+    );
+    for key in ["first", "second"] {
+        let mut mrf = scoped_object_request("heal-quorum-cooldown-object", key, 0, 0);
+        mrf.source = HealRequestSource::Mrf;
+        mrf.expected_mrf_bucket_incarnation_id = Some(Uuid::from_u128(42));
+        assert_eq!(manager.heal_queue.lock().await.push(mrf), QueuePushOutcome::Accepted);
+    }
+    process_manager_queue_once(&manager).await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while manager.retrying_heals.lock().await.len() != 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("both attempts scheduled for retry");
+    assert!(manager.read_quorum_cooling_sets(manager.runtime().now_instant()).is_empty());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    manager.cool_set_for_test((0, 0));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(manager.get_queue_length().await, 1);
+    assert_eq!(manager.retrying_heals.lock().await.len(), 1);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(manager.get_queue_length().await, 2, "the deferred retry keeps ownership");
+}
+
+#[tokio::test(start_paused = true)]
+async fn heal_quorum_cooldown_hands_first_slot_to_waiting_mrf() {
+    let manager = HealManager::new_without_root_recovery_for_test(
+        Arc::new(MockStorage),
+        Some(HealConfig {
+            max_concurrent_heals: 1,
+            mainline_throttle_enable: false,
+            ..Default::default()
+        }),
+    );
+    let mut mrf = scoped_object_request("heal-quorum-cooldown-healthy", "repair", 0, 0);
+    mrf.source = HealRequestSource::Mrf;
+    mrf.expected_mrf_bucket_incarnation_id = Some(Uuid::from_u128(42));
+    let mut scan = scoped_object_request("heal-quorum-cooldown-regression", "residue", 0, 0);
+    scan.source = HealRequestSource::Scanner;
+    scan.priority = HealPriority::Low;
+    manager.cool_set_for_test((0, 0));
+    {
+        let mut queue = manager.heal_queue.lock().await;
+        queue.mrf_normal_dispatches_since_best_effort = 4;
+        assert_eq!(queue.push(scan.clone()), QueuePushOutcome::Accepted);
+        assert_eq!(queue.push(mrf), QueuePushOutcome::Accepted);
+    }
+    process_manager_queue_once(&manager).await;
+    assert_eq!(manager.get_queue_length().await, 2);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(manager.read_quorum_cooling_sets(manager.runtime().now_instant()).is_empty());
+    scheduler::record_read_quorum_failure(&manager.quorum_cooldowns, (0, 0), ("bucket", "late"), manager.runtime().now_instant());
+    process_manager_queue_once(&manager).await;
+    let queue = manager.heal_queue.lock().await;
+    assert_eq!(queue.len(), 1);
+    assert!(
+        queue.requests().any(|request| request.id == scan.id),
+        "a fairness turn cannot re-arm cooldown ahead of durable work"
+    );
+    scheduler::record_read_quorum_failure(&manager.quorum_cooldowns, (0, 0), ("bucket", "next"), manager.runtime().now_instant());
+    assert!(
+        manager
+            .read_quorum_cooling_sets(manager.runtime().now_instant())
+            .contains(&(0, 0)),
+        "retain the late failure as the next witness"
+    );
 }
 
 #[tokio::test(start_paused = true)]

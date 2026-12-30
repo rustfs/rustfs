@@ -97,6 +97,67 @@ fn check_durable_receipts(input: &[u8], disposition: MrfVerifiedRepairDispositio
     }
 }
 
+// #11068: compare the real replay selector with a healthy-first, one-standby-per-set oracle.
+#[cfg(feature = "heal")]
+fn check_partial_write_replay(input: &[u8]) {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    let [budget, cooled, occupied, keys @ ..] = input else { return };
+    let limit = usize::from(budget % 17);
+    let known = occupied & 0x80 == 0;
+    let mut cooling = HashSet::new();
+    let mut owners = HashSet::new();
+    let mut intents = Vec::new();
+    let mut healthy = Vec::new();
+    let mut waiting = Vec::new();
+    let mut reserved = *occupied;
+    for (index, byte) in keys.iter().take(32).enumerate() {
+        let slot = byte & 3;
+        let bit = 1_u8 << slot;
+        let scope = MrfScope {
+            pool_index: u32::from(slot / 2),
+            set_index: u32::from(slot % 2),
+        };
+        let object: Arc<str> = format!("key-{index}").into();
+        let intent = MrfIntent {
+            bucket: "replay".into(),
+            object: object.clone(),
+            version_id: None,
+            kind: MrfKind::PartialWrite,
+            scope: Some(scope),
+            delete_marker_purge: None,
+            lease: None,
+            enqueued_at_ms: 0,
+            attempts: 0,
+        };
+        if occupied & bit != 0 {
+            let mut owner = intent.clone();
+            owner.object = format!("running-{slot}").into();
+            assert_eq!(try_rearm_mrf_replay_intent(&mut owner), MrfIngressResult::Enqueued);
+            owners.insert(MrfDurableRepairAnchor::from_intent(&owner, Uuid::from_u128(1)).expect("active repair"));
+        }
+        if cooled & bit == 0 {
+            healthy.push(object);
+        } else {
+            cooling.insert((usize::from(slot / 2), usize::from(slot % 2)));
+            if known && reserved & bit == 0 {
+                waiting.push(object);
+                reserved |= bit;
+            }
+        }
+        intents.push(intent);
+    }
+    let depth = intents.len();
+    let (selected, retained) =
+        rustfs_heal::heal::mrf_queue::probe_partial_write_replay(intents, limit, &cooling, known.then_some(&owners))
+            .expect("bounded valid intents");
+    healthy.extend(waiting);
+    healthy.truncate(limit);
+    assert_eq!(selected, healthy);
+    assert_eq!(retained, depth, "selection cannot discharge a responsibility");
+}
+
 fn check_read_quorum_window(input: &[u8]) {
     let mut now = Instant::now();
     let mut windows: [Option<ReadQuorumWindow>; 2] = [None, None];
@@ -218,6 +279,8 @@ fn check_replacement_rearm(input: &[u8]) {
 }
 
 fuzz_target!(|input: &[u8]| {
+    #[cfg(feature = "heal")]
+    check_partial_write_replay(input);
     #[cfg(feature = "core")]
     {
         check_replacement_rearm(input);

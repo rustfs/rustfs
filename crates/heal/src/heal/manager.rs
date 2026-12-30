@@ -3113,7 +3113,19 @@ impl HealManager {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .contains_key(&request.id);
-        let admission_decision = Self::admit_request_to_queue(&mut queue, request, &config, "submit", recovered_replacement);
+        let admission_decision = if Self::mrf_standby_full(
+            &self.quorum_cooldowns,
+            &self.runtime,
+            &request,
+            &active_heals,
+            &queue,
+            config.queue_size,
+        ) {
+            Self::record_admission_metric(source, HealAdmissionResult::Full, "quorum_cooldown");
+            HealAdmissionDecision::new(HealAdmissionResult::Full)
+        } else {
+            Self::admit_request_to_queue(&mut queue, request, &config, "submit", recovered_replacement)
+        };
         let admission = admission_decision.result;
         if durable_handoff_required && !admission.is_admitted() {
             self.root_recovery

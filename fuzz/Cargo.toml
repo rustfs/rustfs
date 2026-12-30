@@ -15,6 +15,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["core", "s3-select"]
+heal = ["dep:rustfs-heal"]
 core = [
     "dep:flatbuffers",
     "dep:ipnetwork",
@@ -32,7 +33,7 @@ core = [
     "dep:rustfs-ecstore",
     "dep:rustfs-filemeta",
     "dep:rustfs-gateway-sig",
-    "dep:rustfs-heal",
+    "heal",
     "dep:rustfs-iam",
     "dep:rustfs-keystone",
     "dep:rustfs-kms",
