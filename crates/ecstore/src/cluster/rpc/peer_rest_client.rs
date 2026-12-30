@@ -150,6 +150,22 @@ fn peer_failure_without_details(op: &str, bucket: Option<&str>) -> Error {
     }
 }
 
+fn decode_peer_info<T: serde::de::DeserializeOwned>(
+    operation: &'static str,
+    success: bool,
+    error_info: Option<String>,
+    payload: Bytes,
+) -> Result<T> {
+    if !success {
+        return Err(match error_info {
+            Some(message) => Error::other(message),
+            None => peer_failure_without_details(operation, None),
+        });
+    }
+    let mut buf = Deserializer::new(Cursor::new(payload));
+    Ok(T::deserialize(&mut buf)?)
+}
+
 fn heal_control_status_error(status: tonic::Status) -> Error {
     if status.code() == tonic::Code::InvalidArgument {
         return Error::InvalidArgument("heal".to_string(), "control".to_string(), status.message().to_owned());
@@ -1419,8 +1435,22 @@ impl PeerRestClient {
 }
 
 impl PeerRestClient {
+    fn read_peer_info<'a, T, F>(&'a self, read: impl FnOnce(AuthenticatedNodeClient) -> F + Send + 'a) -> BoxFuture<'a, Result<T>>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'a,
+    {
+        Box::pin(async move {
+            let result = match self.get_client().await {
+                Ok(client) => read(client).await,
+                Err(error) => Err(error),
+            };
+            self.finalize_result(result).await
+        })
+    }
+
     pub fn local_storage_info(&self) -> BoxFuture<'_, Result<rustfs_madmin::StorageInfo>> {
-        Box::pin(async move { self.local_storage_info_with_metrics(true).await })
+        self.local_storage_info_with_metrics(true)
     }
 
     /// Collect fresh local inventory from this peer, optionally including disk metrics.
@@ -1428,15 +1458,7 @@ impl PeerRestClient {
     /// # Errors
     /// Returns the existing transport, control-plane or inventory decoding error.
     pub fn local_storage_info_with_metrics(&self, include_metrics: bool) -> BoxFuture<'_, Result<rustfs_madmin::StorageInfo>> {
-        Box::pin(async move {
-            self.finalize_result(self.local_storage_info_inner(include_metrics).await)
-                .await
-        })
-    }
-
-    fn local_storage_info_inner(&self, include_metrics: bool) -> BoxFuture<'_, Result<rustfs_madmin::StorageInfo>> {
-        Box::pin(async move {
-            let mut client = self.get_client().await?;
+        self.read_peer_info(move |mut client| async move {
             let request = Request::new(LocalStorageInfoRequest {
                 metrics: include_metrics,
             });
@@ -1450,40 +1472,20 @@ impl PeerRestClient {
                     response.error_info,
                 ));
             }
-            let data = response.storage_info;
-
-            let mut buf = Deserializer::new(Cursor::new(data));
-            let storage_info: rustfs_madmin::StorageInfo = Deserialize::deserialize(&mut buf)?;
-
-            Ok(storage_info)
+            let mut buf = Deserializer::new(Cursor::new(response.storage_info));
+            Ok(Deserialize::deserialize(&mut buf)?)
         })
     }
 
     pub fn server_info(&self) -> BoxFuture<'_, Result<ServerProperties>> {
-        Box::pin(async move { self.finalize_result(self.server_info_inner().await).await })
-    }
-
-    fn server_info_inner(&self) -> BoxFuture<'_, Result<ServerProperties>> {
-        Box::pin(async move {
-            let mut client = self.get_client().await?;
+        self.read_peer_info(|mut client| async move {
             let request = Request::new(ServerInfoRequest {
                 metrics: true,
                 ..Default::default()
             });
 
             let response = client.server_info(request).await?.into_inner();
-            if !response.success {
-                if let Some(msg) = response.error_info {
-                    return Err(Error::other(msg));
-                }
-                return Err(peer_failure_without_details("server_info", None));
-            }
-            let data = response.server_properties;
-
-            let mut buf = Deserializer::new(Cursor::new(data));
-            let storage_properties: ServerProperties = Deserialize::deserialize(&mut buf)?;
-
-            Ok(storage_properties)
+            decode_peer_info("server_info", response.success, response.error_info, response.server_properties)
         })
     }
 
@@ -1498,27 +1500,11 @@ impl PeerRestClient {
     }
 
     pub fn get_cpus(&self) -> BoxFuture<'_, Result<Cpus>> {
-        Box::pin(async move { self.finalize_result(self.get_cpus_inner().await).await })
-    }
-
-    fn get_cpus_inner(&self) -> BoxFuture<'_, Result<Cpus>> {
-        Box::pin(async move {
-            let mut client = self.get_client().await?;
+        self.read_peer_info(|mut client| async move {
             let request = Request::new(GetCpusRequest {});
 
             let response = client.get_cpus(request).await?.into_inner();
-            if !response.success {
-                if let Some(msg) = response.error_info {
-                    return Err(Error::other(msg));
-                }
-                return Err(peer_failure_without_details("get_cpus", None));
-            }
-            let data = response.cpus;
-
-            let mut buf = Deserializer::new(Cursor::new(data));
-            let cpus: Cpus = Deserialize::deserialize(&mut buf)?;
-
-            Ok(cpus)
+            decode_peer_info("get_cpus", response.success, response.error_info, response.cpus)
         })
     }
 
@@ -1529,24 +1515,12 @@ impl PeerRestClient {
     /// answer makes the node non-reporting instead of silently shifting a
     /// cluster total.
     pub fn tier_daily_stats(&self) -> BoxFuture<'_, Result<DailyAllTierStats>> {
-        Box::pin(async move { self.finalize_result(self.tier_daily_stats_inner().await).await })
-    }
-
-    fn tier_daily_stats_inner(&self) -> BoxFuture<'_, Result<DailyAllTierStats>> {
-        Box::pin(async move {
-            let mut client = self.get_client().await?;
+        self.read_peer_info(|mut client| async move {
             let request = Request::new(TierDailyStatsRequest {});
 
             let response = client.tier_daily_stats(request).await?.into_inner();
-            if !response.success {
-                if let Some(msg) = response.error_info {
-                    return Err(Error::other(msg));
-                }
-                return Err(peer_failure_without_details("tier_daily_stats", None));
-            }
-
-            let mut buf = Deserializer::new(Cursor::new(response.tier_daily_stats));
-            let wire: HashMap<String, TierDailyStatsWire> = Deserialize::deserialize(&mut buf)?;
+            let wire: HashMap<String, TierDailyStatsWire> =
+                decode_peer_info("tier_daily_stats", response.success, response.error_info, response.tier_daily_stats)?;
 
             wire.into_iter()
                 .map(|(tier, stats)| {
@@ -1559,219 +1533,81 @@ impl PeerRestClient {
     }
 
     pub fn get_net_info(&self) -> BoxFuture<'_, Result<NetInfo>> {
-        Box::pin(async move { self.finalize_result(self.get_net_info_inner().await).await })
-    }
-
-    fn get_net_info_inner(&self) -> BoxFuture<'_, Result<NetInfo>> {
-        Box::pin(async move {
-            let mut client = self.get_client().await?;
+        self.read_peer_info(|mut client| async move {
             let request = Request::new(GetNetInfoRequest {});
 
             let response = client.get_net_info(request).await?.into_inner();
-            if !response.success {
-                if let Some(msg) = response.error_info {
-                    return Err(Error::other(msg));
-                }
-                return Err(peer_failure_without_details("get_net_info", None));
-            }
-            let data = response.net_info;
-
-            let mut buf = Deserializer::new(Cursor::new(data));
-            let net_info: NetInfo = Deserialize::deserialize(&mut buf)?;
-
-            Ok(net_info)
+            decode_peer_info("get_net_info", response.success, response.error_info, response.net_info)
         })
     }
 
     pub fn get_partitions(&self) -> BoxFuture<'_, Result<Partitions>> {
-        Box::pin(async move { self.finalize_result(self.get_partitions_inner().await).await })
-    }
-
-    fn get_partitions_inner(&self) -> BoxFuture<'_, Result<Partitions>> {
-        Box::pin(async move {
-            let mut client = self.get_client().await?;
+        self.read_peer_info(|mut client| async move {
             let request = Request::new(GetPartitionsRequest {});
 
             let response = client.get_partitions(request).await?.into_inner();
-            if !response.success {
-                if let Some(msg) = response.error_info {
-                    return Err(Error::other(msg));
-                }
-                return Err(peer_failure_without_details("get_partitions", None));
-            }
-            let data = response.partitions;
-
-            let mut buf = Deserializer::new(Cursor::new(data));
-            let partitions: Partitions = Deserialize::deserialize(&mut buf)?;
-
-            Ok(partitions)
+            decode_peer_info("get_partitions", response.success, response.error_info, response.partitions)
         })
     }
 
     pub fn get_os_info(&self) -> BoxFuture<'_, Result<OsInfo>> {
-        Box::pin(async move { self.finalize_result(self.get_os_info_inner().await).await })
-    }
-
-    fn get_os_info_inner(&self) -> BoxFuture<'_, Result<OsInfo>> {
-        Box::pin(async move {
-            let mut client = self.get_client().await?;
+        self.read_peer_info(|mut client| async move {
             let request = Request::new(GetOsInfoRequest {});
 
             let response = client.get_os_info(request).await?.into_inner();
-            if !response.success {
-                if let Some(msg) = response.error_info {
-                    return Err(Error::other(msg));
-                }
-                return Err(peer_failure_without_details("get_os_info", None));
-            }
-            let data = response.os_info;
-
-            let mut buf = Deserializer::new(Cursor::new(data));
-            let os_info: OsInfo = Deserialize::deserialize(&mut buf)?;
-
-            Ok(os_info)
+            decode_peer_info("get_os_info", response.success, response.error_info, response.os_info)
         })
     }
 
     pub fn get_se_linux_info(&self) -> BoxFuture<'_, Result<SysServices>> {
-        Box::pin(async move {
-            self.finalize_result(
-                async {
-                    let mut client = self.get_client().await?;
-                    let request = Request::new(GetSeLinuxInfoRequest {});
+        self.read_peer_info(|mut client| async move {
+            let request = Request::new(GetSeLinuxInfoRequest {});
 
-                    let response = client.get_se_linux_info(request).await?.into_inner();
-                    if !response.success {
-                        if let Some(msg) = response.error_info {
-                            return Err(Error::other(msg));
-                        }
-                        return Err(peer_failure_without_details("get_se_linux_info", None));
-                    }
-                    let data = response.sys_services;
-
-                    let mut buf = Deserializer::new(Cursor::new(data));
-                    let sys_services: SysServices = Deserialize::deserialize(&mut buf)?;
-
-                    Ok(sys_services)
-                }
-                .await,
-            )
-            .await
+            let response = client.get_se_linux_info(request).await?.into_inner();
+            decode_peer_info("get_se_linux_info", response.success, response.error_info, response.sys_services)
         })
     }
 
     pub fn get_sys_config(&self) -> BoxFuture<'_, Result<SysConfig>> {
-        Box::pin(async move {
-            self.finalize_result(
-                async {
-                    let mut client = self.get_client().await?;
-                    let request = Request::new(GetSysConfigRequest {});
+        self.read_peer_info(|mut client| async move {
+            let request = Request::new(GetSysConfigRequest {});
 
-                    let response = client.get_sys_config(request).await?.into_inner();
-                    if !response.success {
-                        if let Some(msg) = response.error_info {
-                            return Err(Error::other(msg));
-                        }
-                        return Err(peer_failure_without_details("get_sys_config", None));
-                    }
-                    let data = response.sys_config;
-
-                    let mut buf = Deserializer::new(Cursor::new(data));
-                    let sys_config: SysConfig = Deserialize::deserialize(&mut buf)?;
-
-                    Ok(sys_config)
-                }
-                .await,
-            )
-            .await
+            let response = client.get_sys_config(request).await?.into_inner();
+            decode_peer_info("get_sys_config", response.success, response.error_info, response.sys_config)
         })
     }
 
     pub fn get_sys_errors(&self) -> BoxFuture<'_, Result<SysErrors>> {
-        Box::pin(async move {
-            self.finalize_result(
-                async {
-                    let mut client = self.get_client().await?;
-                    let request = Request::new(GetSysErrorsRequest {});
+        self.read_peer_info(|mut client| async move {
+            let request = Request::new(GetSysErrorsRequest {});
 
-                    let response = client.get_sys_errors(request).await?.into_inner();
-                    if !response.success {
-                        if let Some(msg) = response.error_info {
-                            return Err(Error::other(msg));
-                        }
-                        return Err(peer_failure_without_details("get_sys_errors", None));
-                    }
-                    let data = response.sys_errors;
-
-                    let mut buf = Deserializer::new(Cursor::new(data));
-                    let sys_errors: SysErrors = Deserialize::deserialize(&mut buf)?;
-
-                    Ok(sys_errors)
-                }
-                .await,
-            )
-            .await
+            let response = client.get_sys_errors(request).await?.into_inner();
+            decode_peer_info("get_sys_errors", response.success, response.error_info, response.sys_errors)
         })
     }
 
     pub fn get_mem_info(&self) -> BoxFuture<'_, Result<MemInfo>> {
-        Box::pin(async move {
-            self.finalize_result(
-                async {
-                    let mut client = self.get_client().await?;
-                    let request = Request::new(GetMemInfoRequest {});
+        self.read_peer_info(|mut client| async move {
+            let request = Request::new(GetMemInfoRequest {});
 
-                    let response = client.get_mem_info(request).await?.into_inner();
-                    if !response.success {
-                        if let Some(msg) = response.error_info {
-                            return Err(Error::other(msg));
-                        }
-                        return Err(peer_failure_without_details("get_mem_info", None));
-                    }
-                    let data = response.mem_info;
-
-                    let mut buf = Deserializer::new(Cursor::new(data));
-                    let mem_info: MemInfo = Deserialize::deserialize(&mut buf)?;
-
-                    Ok(mem_info)
-                }
-                .await,
-            )
-            .await
+            let response = client.get_mem_info(request).await?.into_inner();
+            decode_peer_info("get_mem_info", response.success, response.error_info, response.mem_info)
         })
     }
 
     pub fn get_metrics<'a>(&'a self, t: MetricType, opts: &'a CollectMetricsOpts) -> BoxFuture<'a, Result<RealtimeMetrics>> {
-        Box::pin(async move {
-            self.finalize_result(
-                async {
-                    let mut client = self.get_client().await?;
-                    let mut buf_t = Vec::new();
-                    t.serialize(&mut Serializer::new(&mut buf_t))?;
-                    let mut buf_o = Vec::new();
-                    opts.serialize(&mut Serializer::new(&mut buf_o))?;
-                    let request = Request::new(GetMetricsRequest {
-                        metric_type: buf_t.into(),
-                        opts: buf_o.into(),
-                    });
+        self.read_peer_info(move |mut client| async move {
+            let mut buf_t = Vec::new();
+            t.serialize(&mut Serializer::new(&mut buf_t))?;
+            let mut buf_o = Vec::new();
+            opts.serialize(&mut Serializer::new(&mut buf_o))?;
+            let request = Request::new(GetMetricsRequest {
+                metric_type: buf_t.into(),
+                opts: buf_o.into(),
+            });
 
-                    let response = client.get_metrics(request).await?.into_inner();
-                    if !response.success {
-                        if let Some(msg) = response.error_info {
-                            return Err(Error::other(msg));
-                        }
-                        return Err(peer_failure_without_details("get_metrics", None));
-                    }
-                    let data = response.realtime_metrics;
-
-                    let mut buf = Deserializer::new(Cursor::new(data));
-                    let realtime_metrics: RealtimeMetrics = Deserialize::deserialize(&mut buf)?;
-
-                    Ok(realtime_metrics)
-                }
-                .await,
-            )
-            .await
+            let response = client.get_metrics(request).await?.into_inner();
+            decode_peer_info("get_metrics", response.success, response.error_info, response.realtime_metrics)
         })
     }
 
@@ -1825,29 +1661,11 @@ impl PeerRestClient {
     }
 
     pub fn get_proc_info(&self) -> BoxFuture<'_, Result<ProcInfo>> {
-        Box::pin(async move {
-            self.finalize_result(
-                async {
-                    let mut client = self.get_client().await?;
-                    let request = Request::new(GetProcInfoRequest {});
+        self.read_peer_info(|mut client| async move {
+            let request = Request::new(GetProcInfoRequest {});
 
-                    let response = client.get_proc_info(request).await?.into_inner();
-                    if !response.success {
-                        if let Some(msg) = response.error_info {
-                            return Err(Error::other(msg));
-                        }
-                        return Err(peer_failure_without_details("get_proc_info", None));
-                    }
-                    let data = response.proc_info;
-
-                    let mut buf = Deserializer::new(Cursor::new(data));
-                    let proc_info: ProcInfo = Deserialize::deserialize(&mut buf)?;
-
-                    Ok(proc_info)
-                }
-                .await,
-            )
-            .await
+            let response = client.get_proc_info(request).await?.into_inner();
+            decode_peer_info("get_proc_info", response.success, response.error_info, response.proc_info)
         })
     }
 
