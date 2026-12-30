@@ -30,7 +30,7 @@ async fn discover_retirements(
     let budget = VectorMaintenanceDiscoveryBudget::new(
         tokio_util::sync::CancellationToken::new(),
         tokio::time::Instant::now() + std::time::Duration::from_secs(60),
-        NonZeroUsize::new(4).unwrap(),
+        NonZeroUsize::new(3).expect("the last discovery call reaches the lifecycle writer"),
     );
     let result = store
         .list_vector_retirement_authorities(
@@ -45,9 +45,8 @@ async fn discover_retirements(
     let error = result
         .err()
         .expect("the lifecycle writer or missing bucket must prevent the read");
-    let result = ObjectTableCatalogStore::confirm_retired_vector_discovery(&store.backend, resource, &budget, error).await;
     assert_eq!(budget.remaining_calls(), 0);
-    result
+    ObjectTableCatalogStore::confirm_retired_vector_discovery(&store.backend, resource, error).await
 }
 
 #[test]
@@ -78,26 +77,18 @@ fn catalog_retirement_stops_maintenance_reads_only_after_authority_publication()
             .unwrap();
         // A waiter may only resume after physical deletion. Its original identity still has proof.
         discover_retirements(&store, &resource).await.unwrap();
-        let budget = VectorMaintenanceDiscoveryBudget::new(
-            tokio_util::sync::CancellationToken::new(),
-            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
-            NonZeroUsize::new(1).unwrap(),
-        );
         let metadata = ObjectTableCatalogStore::confirm_retired_vector_discovery(
             &store.backend,
             &resource,
-            &budget,
             lock_timeout("bucket-targets/transaction.lock"),
         )
         .await;
         assert!(matches!(metadata, Err(TableCatalogStoreError::LockUnavailable { .. })));
-        assert_eq!(budget.remaining_calls(), 1);
         let mut other = resource.clone();
         other.bucket.bucket_incarnation = Uuid::new_v4();
         let missing = ObjectTableCatalogStore::confirm_retired_vector_discovery(
             &store.backend,
             &other,
-            &budget,
             TableCatalogStoreError::NotFound("different incarnation".into()),
         )
         .await;

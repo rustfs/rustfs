@@ -152,18 +152,21 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Ok(())
     }
 
-    /// Confirm that a queued discovery lost its bucket to retirement, or retain its original error.
+    /// Complete one failed read against the captured bucket, even when the call
+    /// exhausted discovery or shutdown stopped admission while it was in flight.
     pub(crate) async fn confirm_retired_vector_discovery(
         backend: &B,
         resource: &VectorMaintenanceResourceV1,
-        budget: &VectorMaintenanceDiscoveryBudget,
         error: TableCatalogStoreError,
     ) -> TableCatalogStoreResult<()> {
         use crate::storage_api::table::managed::BUCKET_LIFECYCLE_LOCK_OBJECT;
 
-        let bucket = resource.bucket().to_handle()?;
+        let Ok(bucket) = resource.bucket().to_handle() else {
+            return Err(error);
+        };
         match &error {
-            TableCatalogStoreError::NotFound(_) => {}
+            TableCatalogStoreError::NotFound(_) | TableCatalogStoreError::Conflict(_) => {}
+            TableCatalogStoreError::Unavailable(message) if message == DISCOVERED_JOB_DISAPPEARED => {}
             TableCatalogStoreError::LockUnavailable { source, .. } => {
                 let rustfs_lock::LockError::Timeout { resource, .. } = source.as_ref() else {
                     return Err(error);
@@ -175,15 +178,17 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             }
             _ => return Err(error),
         }
-        if !budget.try_start_call() {
-            return Err(error);
-        }
-        // The physical bucket may already be gone. Read only the retained system record,
-        // which validates the full captured handle, including the original incarnation.
+        // The physical bucket may be gone. Allow one size- and time-bounded read
+        // of its retained system record without admitting any more discovery.
         let catalog = Self::for_vector_handle_unchecked(backend.clone(), TableCatalogObjectPaths::for_vector(), bucket.clone());
-        let authority = catalog
-            .read_bucket_retirement_authority(&bucket, &TableCatalogObjectMutationFence::default())
-            .await;
+        let Ok(authority) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            catalog.read_bucket_retirement_authority(&bucket, &TableCatalogObjectMutationFence::default()),
+        )
+        .await
+        else {
+            return Err(error);
+        };
         retirement_discovery_result(error, authority)
     }
 

@@ -108,6 +108,61 @@ async fn retirement_fixture() -> Fixture {
     unretired_bucket_fixture().await.into_locked().await
 }
 
+impl TestCatalogObjectBackend {
+    pub(crate) async fn with_retired_vector_bucket() -> (Self, VectorBucketBindingV1) {
+        let fixture = retirement_fixture().await;
+        let original = prepare(&fixture).await.record.bucket;
+        let mut replacement = original.clone();
+        replacement.bucket_incarnation = Uuid::new_v4();
+        fixture
+            .backend
+            .state
+            .lock()
+            .await
+            .bucket_handles
+            .insert(original.storage_bucket_id.clone(), replacement.to_handle().expect("replacement bucket"));
+        fixture.backend.reset_call_counts().await;
+        (fixture.backend, original)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retired_vector_confirmation_bounds_the_final_read_and_preserves_unrelated_failures() {
+    let fixture = retirement_fixture().await;
+    let resource = VectorMaintenanceResourceV1 {
+        bucket: prepare(&fixture).await.record.bucket,
+        namespace: "indexes".into(),
+        name: "old-index".into(),
+        table_id: Uuid::new_v4().to_string(),
+    };
+    let key = fixture
+        .store
+        .paths
+        .vector_bucket_retirement_authority_path(&fixture.bucket)
+        .expect("authority key");
+    let backend = &fixture.backend;
+    let confirm = |error| ObjectTableCatalogStore::confirm_retired_vector_discovery(backend, &resource, error);
+    backend.reset_call_counts().await;
+    let unrelated = TableCatalogStoreError::Unavailable("lost batch lock".into());
+    assert!(
+        matches!(confirm(unrelated).await, Err(TableCatalogStoreError::Unavailable(message)) if message == "lost batch lock")
+    );
+    assert_eq!(backend.read_call_count().await, 0);
+    confirm(TableCatalogStoreError::Unavailable(DISCOVERED_JOB_DISAPPEARED.into()))
+        .await
+        .expect("a listed job removed by retirement is obsolete");
+    assert_eq!(backend.read_call_count().await, 1);
+    let _held = backend.pause_before_next_read(RUSTFS_META_BUCKET, &key).await;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        confirm(TableCatalogStoreError::NotFound("old bucket".into())),
+    )
+    .await
+    .expect("confirmation must finish even if the authority read stalls");
+    assert!(matches!(result, Err(TableCatalogStoreError::NotFound(message)) if message == "old bucket"));
+    assert_eq!(backend.read_call_count().await, 2);
+}
+
 async fn delete_count(fixture: &Fixture, key: &str) -> usize {
     fixture
         .backend

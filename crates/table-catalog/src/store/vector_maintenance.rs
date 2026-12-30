@@ -18,6 +18,8 @@ use futures::future::BoxFuture;
 use rustfs_lock::{NamespaceLockGuard, distributed_lock::LockLostSignal};
 use std::num::NonZeroU16;
 
+const DISCOVERED_JOB_DISAPPEARED: &str = "discovered maintenance job disappeared";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VectorMaintenanceJobSnapshot {
     job: VectorMaintenanceJobV1,
@@ -3102,7 +3104,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     .backend
                     .read_object_limited(self.catalog_bucket(), &object.key, VECTOR_MAINTENANCE_JOB_MAX_BYTES)
                     .await?
-                    .ok_or_else(|| TableCatalogStoreError::Unavailable("discovered maintenance job disappeared".into()))?;
+                    .ok_or_else(|| TableCatalogStoreError::Unavailable(DISCOVERED_JOB_DISAPPEARED.into()))?;
                 let job = decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&stored.data)?;
                 if job.resource.identity()? != *resource
                     || object.key != self.paths.vector_maintenance_job_path(resource, job.job_id)?
