@@ -31,7 +31,7 @@ async fn four_node_bucket_tags_opa_refreshes_warm_peer_caches() -> TestResult {
 
     init_logging();
     let mut opa = OpaMock::start().await?;
-    let dist = DistCluster::start_with_env(
+    let dist = DistCluster::start_with_management(
         DistLayout::FourNodeFourDisk,
         &[
             ("RUSTFS_POLICY_PLUGIN_URL", opa.url.as_str()),
