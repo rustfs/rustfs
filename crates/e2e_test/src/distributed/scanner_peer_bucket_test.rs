@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::harness::{TestResult, wait_until};
-use super::scanner_peer_bucket_fixture::{CYCLE_TIMEOUT, PeerBucketRun};
+use super::scanner_peer_bucket_fixture::{CYCLE_TIMEOUT, PeerBucketRun, PeerRead};
 use crate::common::init_logging;
 use crate::rpc_fault_proxy::ScopedAckFault;
 use rustfs_data_usage::DataUsageInfo;
@@ -1540,10 +1540,10 @@ fn worker_cycle_rejects_cold_zero_progress_and_incomplete_sets() {
     let valid = |set_count: usize| {
         let mut requests = serde_json::Map::new();
         let mut events = Vec::new();
-        for set in 0..set_count {
+        for (set, disk) in disk_ids[1][..set_count].iter().enumerate() {
             let id = uuid::Uuid::new_v4().to_string();
             let context = json!({"epoch":1,"cycle":2,"request_id":id,"bucket":"hot","pool":0,"set":set,
-                "bucket_incarnation":incarnation,"worker_path":format!("/node-1/set-{set}"),"disk_uuid":disk_ids[1][set],
+                "bucket_incarnation":incarnation,"worker_path":format!("/node-1/set-{set}"),"disk_uuid":disk,
                 "disk_index":1,"worker_endpoint":"http://127.0.0.1:29001","server_epoch":uuid::Uuid::new_v4(),
                 "wire_session_id":uuid::Uuid::new_v4(),"wire_session_sequence":set,
                 "reuse_plan_sha256":"c".repeat(64),"coverage_plan_sha256":"d".repeat(64)});
@@ -2131,24 +2131,34 @@ async fn hot_window_with_old_followers(
     wait_until(
         CYCLE_TIMEOUT,
         || async {
-            let usage: DataUsageInfo = serde_json::from_value(run.admin_json(leader, "/rustfs/admin/v3/datausageinfo").await?)?;
+            let usage: DataUsageInfo = serde_json::from_value(run.admin_json(leader, PeerRead::Usage).await?)?;
             Ok(usage.scanner_epoch == Some(cycle.0) && usage.scanner_cycle == Some(cycle.1))
         },
         "admin read-back of the exact complete-pending root",
     )
     .await?;
-    let usage: DataUsageInfo = serde_json::from_value(run.admin_json(leader, "/rustfs/admin/v3/datausageinfo").await?)?;
-    // Admin may project a hot observation without certifying it in the durable root.
-    let expected_view = if let Some(observation) = persisted.usage_snapshot_bucket_observations.get(&hot) {
-        usage.usage_snapshot_admin_projection
-            && usage.usage_snapshot_observational
-            && usage.usage_snapshot_partial
-            && !usage.usage_snapshot_complete
-            && usage.buckets_usage.get(&hot) == Some(&observation.usage)
-    } else {
-        usage.is_complete_bucket_usage_snapshot() && !usage.usage_snapshot_observational && !usage.usage_snapshot_partial
-    };
-    if !expected_view
+    let snapshot = run.admin_json(leader, PeerRead::Usage).await?;
+    // V5 keeps the certified root intact. A later hot traversal is a separate
+    // observation and must not replace the certified row or change the totals.
+    if let Some(observation) = persisted.usage_snapshot_bucket_observations.get(&hot) {
+        let observed = &snapshot["observed_buckets"][&hot];
+        if observed["objects"] != observation.usage.objects_count
+            || observed["size"] != observation.usage.size
+            || observed["completed_at"] != json!(observation.completed_at)
+        {
+            return Err(format!("admin hot observation disagreed with the persisted traversal: {observed}").into());
+        }
+    }
+    if snapshot["snapshot_view"] != true {
+        return Err("admin read omitted the strict usage snapshot".into());
+    }
+    let usage: DataUsageInfo = serde_json::from_value(snapshot)?;
+    if !usage.is_complete_bucket_usage_snapshot()
+        || usage.usage_snapshot_observational
+        || usage.usage_snapshot_partial
+        || usage.buckets_usage != persisted.buckets_usage
+        || usage.objects_total_count != persisted.objects_total_count
+        || usage.objects_total_size != persisted.objects_total_size
         || usage.usage_snapshot_converged != Some(false)
         || usage.usage_snapshot_bootstrap_pending
         || usage.usage_snapshot_pending_buckets != vec![hot.clone()]

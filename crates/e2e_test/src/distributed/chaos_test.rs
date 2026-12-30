@@ -57,7 +57,7 @@ async fn ec4_partial_node_return_restores_read_write_quorum() -> TestResult {
         ],
     )
     .await?;
-    let storage = cluster_admin_ok(&dist.cluster, http::Method::GET, "/rustfs/admin/v3/storageinfo", None).await?;
+    let storage = cluster_admin_ok(&dist.cluster, http::Method::GET, "/rustfs/admin/v5/storage?view=DETAIL", None).await?;
     let storage: serde_json::Value = serde_json::from_str(&storage)?;
     let storage: rustfs_madmin::StorageInfo = serde_json::from_value(storage["info"].clone())?;
     assert_eq!(storage.disks.len(), 16);
