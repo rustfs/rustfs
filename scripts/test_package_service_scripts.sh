@@ -366,13 +366,10 @@ diff -u "${test_tmp}/expected-dropin" "$dropin_file"
 cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
 RUSTFS_VOLUMES="/mnt/disk{0a...0f} /mnt/pad{1...04} \
 /mnt/zpad{01...04} /mnt/upper{0A...0F} /srv/continued"
-RUSTFS_VOLUMES="/srv/word-a" "/srv/word-b"
-RUSTFS_VOLUMES=/mnt/escaped\{1...2\}
 RUSTFS_TARGET_STORE_DIR="/srv/My State"
 RUSTFS_TLS_PUBLISH_DIR=/srv/tls-publish
 RUSTFS_KMS_BACKUP_DIR=/srv/kms-backup
 RUSTFS_RUNTIME_DIAL9_OUTPUT_DIR=/srv/dial9
-MINIO_VOLUMES=/srv/minio-vol
 MINIO_AUDIT_WEBHOOK_QUEUE_DIR=/srv/minio-audit
 MINIO_NOTIFY_WEBHOOK_QUEUE_DIR=/srv/minio-webhook
 MINIO_NOTIFY_MQTT_QUEUE_DIR=/srv/minio-mqtt
@@ -387,8 +384,6 @@ ReadWritePaths=-/mnt/disk0c
 ReadWritePaths=-/mnt/disk0d
 ReadWritePaths=-/mnt/disk0e
 ReadWritePaths=-/mnt/disk0f
-ReadWritePaths=-/mnt/escaped1
-ReadWritePaths=-/mnt/escaped2
 ReadWritePaths=-/mnt/pad1
 ReadWritePaths=-/mnt/pad2
 ReadWritePaths=-/mnt/pad3
@@ -409,13 +404,25 @@ ReadWritePaths=-/srv/dial9
 ReadWritePaths=-/srv/kms-backup
 ReadWritePaths=-/srv/minio-audit
 ReadWritePaths=-/srv/minio-mqtt
-ReadWritePaths=-/srv/minio-vol
 ReadWritePaths=-/srv/minio-webhook
 ReadWritePaths=-/srv/tls-publish
-ReadWritePaths=-/srv/word-a
-ReadWritePaths=-/srv/word-b
 DROPIN
 diff -u "${test_tmp}/expected-dropin" "$dropin_file"
+
+# Adjacent quoted volume tokens and escaped range braces remain valid on upgrade.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES="/srv/word-a" "/srv/word-b"
+ENVEOF
+run_script after-install configure 1.0.1
+grep -Fxq 'ReadWritePaths=-/srv/word-a' "$dropin_file"
+grep -Fxq 'ReadWritePaths=-/srv/word-b' "$dropin_file"
+printf '%s\n' 'RUSTFS_VOLUMES=/mnt/escaped\{1...2\}' > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+grep -Fxq 'ReadWritePaths=-/mnt/escaped1' "$dropin_file"
+grep -Fxq 'ReadWritePaths=-/mnt/escaped2' "$dropin_file"
+printf '%s\n' 'MINIO_VOLUMES=/srv/minio-vol' > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+grep -Fxq 'ReadWritePaths=-/srv/minio-vol' "$dropin_file"
 
 # Hex range padding follows RustFS: leading-zero starts keep the end width,
 # unprefixed starts do not gain a leading zero, and letter case follows the range.
@@ -541,8 +548,7 @@ fi
 # Overlapping ranges are deduplicated before consuming budget, so the final
 # unique paths still fit even when the token expands past the remaining budget.
 cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
-RUSTFS_VOLUMES="/srv/a{1...9995}"
-RUSTFS_VOLUMES="/srv/a{9991...10000}"
+RUSTFS_VOLUMES="/srv/a{1...9995} /srv/a{9991...10000}"
 ENVEOF
 run_script after-install configure 1.0.1
 grep -Fxq -- 'ReadWritePaths=-/srv/a9996' "$dropin_file"
@@ -924,6 +930,46 @@ ENVEOF
 run_script refresh-paths
 [[ ! -e $dropin_file ]]
 
+# A later package upgrade must keep the last-assignment drop-in written by refresh.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+MINIO_VOLUMES=/srv/legacy-volume
+RUSTFS_VOLUMES=/srv/new-volume
+ENVEOF
+run_script refresh-paths
+grep -Fxq 'ReadWritePaths=-/srv/new-volume' "$dropin_file"
+if grep -Fq '/srv/legacy-volume' "$dropin_file"; then
+  echo "FAIL: refresh retained the overridden MINIO_VOLUMES alias" >&2
+  exit 1
+fi
+run_script after-install configure 1.0.1
+grep -Fxq 'ReadWritePaths=-/srv/new-volume' "$dropin_file"
+if grep -Fq '/srv/legacy-volume' "$dropin_file"; then
+  echo "FAIL: package upgrade restored a revoked MINIO_VOLUMES path" >&2
+  exit 1
+fi
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+RUSTFS_VOLUMES=/srv/old-volume
+RUSTFS_VOLUMES=/srv/new-volume
+ENVEOF
+run_script refresh-paths
+grep -Fxq 'ReadWritePaths=-/srv/new-volume' "$dropin_file"
+if grep -Fq '/srv/old-volume' "$dropin_file"; then
+  echo "FAIL: refresh retained a superseded assignment" >&2
+  exit 1
+fi
+run_script after-install configure 1.0.1
+grep -Fxq 'ReadWritePaths=-/srv/new-volume' "$dropin_file"
+if grep -Fq '/srv/old-volume' "$dropin_file"; then
+  echo "FAIL: package upgrade restored a superseded assignment" >&2
+  exit 1
+fi
+cp "$dropin_file" "${test_tmp}/refresh-before"
+printf '%s\n' 'RUSTFS_VOLUMES="/srv/unfinished' > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+cmp "${test_tmp}/refresh-before" "$dropin_file"
+printf '%s\n' 'RUSTFS_VOLUMES=/srv/new-volume' > "${test_tmp}/etc/default/rustfs"
+run_script after-install configure 1.0.1
+
 # Relative volumes resolve under the unit's writable working directory.
 printf '%s\n' 'RUSTFS_VOLUMES=/srv/previous-volume' > "${test_tmp}/etc/default/rustfs"
 run_script refresh-paths
@@ -1084,6 +1130,7 @@ sha256sum "$unit" > "$unit_state"
 run_script after-install configure 1.0.1
 cmp "${test_tmp}/unmanaged-before" "$dropin_file"
 for arg in remove purge 0; do
+  sha256sum "$unit" > "$unit_state"
   : > "$PACKAGE_SCRIPT_LOG"
   run_script after-remove "$arg"
   cmp "${test_tmp}/unmanaged-before" "$dropin_file"

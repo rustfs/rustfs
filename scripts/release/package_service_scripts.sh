@@ -292,6 +292,7 @@ BEGIN {
     word_total = 0
     expansion_total = 0
     parse_fatal = 0
+    saved_count = 0
 }
 function normalize_path(path) {
     gsub(/\/+/, "/", path)
@@ -673,12 +674,9 @@ function process_line(logical,    eq, key) {
     key = substr(logical, 1, eq - 1)
     sub(/[ \t]+$/, "", key)
     if (key !~ /^(RUSTFS_CONFIG_FILE|RUSTFS_VOLUMES|MINIO_VOLUMES|RUSTFS_TARGET_STORE_DIR|RUSTFS_OBS_LOG_DIRECTORY|RUSTFS_KMS_KEY_DIR|RUSTFS_TLS_PUBLISH_DIR|RUSTFS_KMS_BACKUP_DIR|RUSTFS_RUNTIME_DIAL9_OUTPUT_DIR|(RUSTFS|MINIO)_[A-Z0-9_]*_QUEUE_DIR(_[A-Z0-9_]+)?)$/) return
-    if (strict_refresh) {
-        if (!(key in saved_values)) saved_keys[++saved_count] = key
-        saved_values[key] = substr(logical, eq + 1)
-    } else {
-        process_assignment(key, substr(logical, eq + 1))
-    }
+    # Environment files and the runtime parser keep the last assignment of each key.
+    if (!(key in saved_values)) saved_keys[++saved_count] = key
+    saved_values[key] = substr(logical, eq + 1)
 }
 {
     if (index($0, "\037") > 0 || length($0) > MAX_LINE_LEN) {
@@ -757,13 +755,11 @@ END {
         process_line(pending)
         if (parse_fatal) exit 2
     }
-    if (strict_refresh) {
-        for (saved_i = 1; saved_i <= saved_count; saved_i++) {
-            key = saved_keys[saved_i]
-            if (key == "MINIO_VOLUMES" && ("RUSTFS_VOLUMES" in saved_values)) continue
-            process_assignment(key, saved_values[key])
-            if (parse_fatal) exit 2
-        }
+    for (saved_i = 1; saved_i <= saved_count; saved_i++) {
+        key = saved_keys[saved_i]
+        if (key == "MINIO_VOLUMES" && ("RUSTFS_VOLUMES" in saved_values)) continue
+        process_assignment(key, saved_values[key])
+        if (parse_fatal) exit 2
     }
 }
 ' < "$input_snapshot/text") || parse_failed=1
