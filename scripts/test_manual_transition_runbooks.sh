@@ -123,6 +123,16 @@ fi
   --out-dir "$TMP_DIR/stress-runbook" \
   --dry-run >"$TMP_DIR/stress-runbook.out"
 
+"$STRESS_RUNBOOK" \
+  --endpoint http://127.0.0.1:9001 \
+  --access-key hotadmin \
+  --secret-key hotsecret \
+  --window-spec quick:1:1:1:balanced,quick:1:2:2:balanced \
+  --soak-ratios balanced:70:30 \
+  --workload-sizes 4KiB \
+  --out-dir "$TMP_DIR/stress-runbook-multi" \
+  --dry-run >"$TMP_DIR/stress-runbook-multi.out"
+
 test -x "$TMP_DIR/stress-runbook/run_nightly_stress_plan.sh"
 rg -q "failure-snapshots" "$TMP_DIR/stress-runbook/run_nightly_stress_plan.sh"
 rg -q "run-results" "$TMP_DIR/stress-runbook/run_nightly_stress_plan.sh"
@@ -377,6 +387,32 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as data, ThreadingHTTPServe
     replay = subprocess.run(["bash", str(runner)], env=env, capture_output=True, timeout=10)
     assert replay.returncode != 0 and len(calls) == 2
 
+    # Distinct matrix rows sharing a window, size and mix must keep separate
+    # request-ID and receipt files instead of colliding under noclobber.
+    multi_runner = work / "stress-runbook-multi/run_nightly_stress_plan.sh"
+    multi_runner.write_text(multi_runner.read_text().replace("http://127.0.0.1:9001", env["DECOM_ADMIN_ENDPOINT"]))
+    job_a, job_b = str(uuid4()), str(uuid4())
+    admin.responses = [
+        (200, dict(name="transitionJobs/" + job_a)),
+        (200, dict(job_id=job_a, status="completed")),
+        (200, dict(name="transitionJobs/" + job_b)),
+        (200, dict(job_id=job_b, status="completed")),
+    ]
+    calls.clear()
+    bodies.clear()
+    multi = subprocess.run(["bash", str(multi_runner)], env=env, capture_output=True, timeout=10)
+    assert multi.returncode == 0, (multi.stderr, calls)
+    assert len(calls) == 4
+    req_ids = [parse_qs(urlsplit(calls[i][2]).query)["requestId"][0] for i in (0, 2)]
+    assert len(set(req_ids)) == 2 and all(UUID(rid).version == 4 for rid in req_ids)
+    multi_results = work / "stress-runbook-multi/run-results"
+    assert (multi_results / "request-id-quick-4KiB-70r30w-1c-1rpm-1.txt").is_file()
+    assert (multi_results / "request-id-quick-4KiB-70r30w-2c-2rpm-2.txt").is_file()
+    assert (multi_results / "quick-4KiB-70r30w-1c-1rpm-1-run.json").is_file()
+    assert (multi_results / "quick-4KiB-70r30w-2c-2rpm-2-run.json").is_file()
+    multi_replay = subprocess.run(["bash", str(multi_runner)], env=env, capture_output=True, timeout=10)
+    assert multi_replay.returncode != 0 and len(calls) == 4
+
     # Lifecycle and probe I/O use S3. Only admission and job polling use management.
     mixed = work / "mixed-runbook/run_mixed_rollout_plan.sh"
     mixed.write_text(mixed.read_text().replace("http://127.0.0.1:9001", env["DECOM_ADMIN_ENDPOINT"]))
@@ -409,6 +445,22 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as data, ThreadingHTTPServe
     assert result.returncode == 0, (result.stderr, calls)
     assert calls == [(admin.server_port, "GET", f"/rustfs/admin/v5/transitionJobs/{job}?view=DETAIL", True),
                      (admin.server_port, "GET", "/rustfs/admin/media/v5/realtime?types=1&n=1", True)]
+
+    # Missing log globs must keep rg debug notices on stderr, never stdout.
+    calls.clear()
+    admin.responses = [
+        (200, dict(job_id=job, status="completed", mode="ASYNC", report={}, queue_snapshot={})),
+        (200, dict(aggregated={"scanner": {"lifecycle_transition": {}}})),
+    ]
+    debug_script = Path(harness).with_name("manual_transition_debug.sh")
+    debug_res = subprocess.run(
+        ["bash", str(debug_script), "--endpoint", env["DECOM_ADMIN_ENDPOINT"], "--job-id", job,
+         "--log-glob", str(work / "missing-*.log")],
+        env=dict(env, RUSTFS_ACCESS_KEY="fixture", RUSTFS_SECRET_KEY="fixturesample"),
+        capture_output=True, text=True, timeout=8,
+    )
+    assert debug_res.returncode == 0, (debug_res.stderr, calls)
+    assert "DEBUG:" not in debug_res.stdout and "DEBUG:" in debug_res.stderr
 
     # Missing direct credentials must fail before any anonymous request is sent.
     calls.clear()
