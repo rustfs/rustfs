@@ -21,6 +21,28 @@ class ConsoleAssetsTest(unittest.TestCase):
         (self.chunks / "client.js").write_text('"/rustfs/admin/v5/apiCapabilities";"/rustfs/admin/v5/account:checkPermissions"')
         (self.chunks / "login.js").write_text('"/rustfs/admin/auth/v5/oidc"')
 
+    def test_failed_replacement_keeps_previous_export(self):
+        destination = self.root / "static"
+        destination.mkdir()
+        previous = destination / "index.html"
+        previous.write_text("previous")
+        pin = {"url": "test", "sha256": "a" * 64}
+        with patch.object(console_assets, "install_release") as install:
+            with self.assertRaisesRegex(ValueError, "forced update"):
+                console_assets.prepare(destination, pin)
+            install.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "missing index"):
+                console_assets.prepare(destination, pin, replace=True)
+            self.assertEqual(previous.read_text(), "previous")
+            self.assertEqual(list(self.root.glob("console-backup-*")), [])
+
+    def test_explicit_tag_cannot_select_a_different_release(self):
+        with patch.object(console_assets.candidate, "command", return_value="{}"), \
+                patch.object(console_assets.candidate, "console_asset", return_value={"tag": "v1.0.1"}):
+            with self.assertRaisesRegex(ValueError, "differs from"):
+                console_assets.published("1.0.0")
+            self.assertEqual(console_assets.published("1.0.1"), {"tag": "v1.0.1"})
+
     def test_split_v5_export(self):
         console_assets.check_assets(self.root)
 

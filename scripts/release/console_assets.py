@@ -94,8 +94,52 @@ def build(destination, *, commit, e2e_port=None):
         print(f"Installed Console {commit}")
 
 
+def prepare(destination, pin, *, replace=False):
+    """Stage and check the entire export before moving an existing one."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
+        raise ValueError("Console destination must be a directory")
+    occupied = destination.exists() and any(p.name != ".gitkeep" for p in destination.iterdir())
+    if occupied and not replace:
+        raise ValueError("Move existing Console assets aside or request a forced update")
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        staged = Path(tmp) / "static"
+        if "commit" in pin:
+            build(staged, commit=pin["commit"])
+        else:
+            install_release(staged, pin["url"], pin["sha256"])
+            check_assets(staged)
+        if destination.exists() and not occupied:
+            shutil.copytree(staged, destination, dirs_exist_ok=True)
+            return
+        if not occupied:
+            staged.rename(destination)
+            return
+        backup = Path(tempfile.mkdtemp(prefix="console-backup-", dir=destination.parent)) / "static"
+        destination.rename(backup)
+        try:
+            staged.rename(destination)
+        except OSError:
+            backup.rename(destination)
+            raise
+        print(f"Previous Console preserved in {backup}")
+
+
+def published(tag):
+    if tag != "latest" and not candidate.CONSOLE_TAG.fullmatch(tag):
+        raise ValueError("invalid Console version")
+    selected = "latest" if tag == "latest" else "tags/" + (tag if tag.startswith("v") else "v" + tag)
+    release = candidate.command(["gh", "api", "--hostname", "github.com", f"repos/rustfs/console/releases/{selected}"])
+    asset = candidate.console_asset(candidate.decode_json(release))
+    if selected != "latest" and selected != "tags/" + asset["tag"]:
+        raise ValueError("Console release differs from the requested tag")
+    return asset
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release-tag", help="Select a published ZIP for an explicit local build")
+    parser.add_argument("--replace", action="store_true", help="Preserve the old export before replacing it")
     parser.add_argument("--reuse", action="store_true", help="Verify an existing local export before reuse")
     parser.add_argument("--check", action="store_true", help="Verify the extracted, digest-checked release")
     parser.add_argument("--source-sha", help="Use the Console compatible with this checked-out server source")
@@ -107,6 +151,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.e2e_port is not None and args.destination.resolve() == STATIC.resolve():
         parser.error("E2E endpoint overrides require a separate output directory")
+    if (args.release_tag or args.replace) and (args.source_sha or args.check or args.reuse or args.verify_endpoint
+                                               or args.e2e_port is not None):
+        parser.error("Local Console selection cannot override a source or verification mode")
     destination = args.destination
     v5 = not args.source_sha or supports_v5(args.source_sha)
     if args.verify_endpoint:
@@ -130,10 +177,10 @@ if __name__ == "__main__":
         if args.e2e_port is not None:
             build(destination, commit=CONSOLE, e2e_port=args.e2e_port)
         else:
-            pin = (candidate.pinned_console(args.source_sha, Path.cwd()) if args.source_sha else
-                   candidate.console_from_lock(candidate.read_json(ROOT / candidate.CONSOLE_LOCK)))
-            if "commit" in pin:
-                build(destination, commit=pin["commit"])
+            if args.release_tag:
+                pin = published(args.release_tag)
+            elif args.source_sha:
+                pin = candidate.pinned_console(args.source_sha, Path.cwd())
             else:
-                install_release(destination, pin["url"], pin["sha256"])
-                check_assets(destination)
+                pin = candidate.console_from_lock(candidate.read_json(ROOT / candidate.CONSOLE_LOCK))
+            prepare(destination, pin, replace=args.replace)
