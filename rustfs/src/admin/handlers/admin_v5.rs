@@ -2524,6 +2524,10 @@ fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
                 || !disabled.iter().any(|method| method == "ListNotificationTargets")
         })
         .filter(|name| !matches!(*name, "CreateTier" | "UpdateTier") || !disabled.iter().any(|method| method == "ListTiers"))
+        .filter(|name| {
+            !matches!(*name, "CreateTransitionJob" | "CancelTransitionJob")
+                || !disabled.iter().any(|method| method == "GetTransitionJob")
+        })
         .filter(|name| !configuration::dependency_disabled(name, disabled))
         .filter(|name| {
             !matches!(*name, "UpdateConfigSection" | "ResetConfigSection")
@@ -2634,6 +2638,9 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "ListTiers"
                     | "CreateTier"
                     | "UpdateTier"
+                    | "GetTransitionJob"
+                    | "CreateTransitionJob"
+                    | "CancelTransitionJob"
                     | "CheckPoolConfig"
                     | "EnterPoolMaintenance"
                     | "ExitPoolMaintenance"
@@ -2797,6 +2804,8 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                     *method,
                     "UpdateStorageUnits"
                         | "ImportServerLicense"
+                        | "CreateTransitionJob"
+                        | "CancelTransitionJob"
                         | "GetConfiguration"
                         | "UpdateConfiguration"
                         | "UpdateConfigurationDirectives"
@@ -2865,6 +2874,8 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                         | "ClearDecommission"
                         | "CreateTier"
                         | "UpdateTier"
+                        | "CreateTransitionJob"
+                        | "CancelTransitionJob"
                         | "ReloadKms"
                         | "ImportServerLicense"
                 )
@@ -4087,6 +4098,27 @@ mod tests {
         assert!(common.contains(&show));
         assert!(!common.contains(&import));
         assert!(!local_methods(&[show.to_owned()]).contains(&show));
+    }
+
+    #[test]
+    fn cluster_transition_jobs_require_status_read_on_every_peer() {
+        let all = cluster_methods(&[]);
+        let peer = peer_capabilities(&all);
+        let available = intersect_peer_methods(all.clone(), &[peer]);
+        let no_read = peer_capabilities(&cluster_methods(&["GetTransitionJob".to_owned()]));
+        let limited = intersect_peer_methods(all.clone(), &[no_read]);
+        for method in ["GetTransitionJob", "CreateTransitionJob", "CancelTransitionJob"] {
+            assert!(available.contains(&method), "{method}");
+            assert!(!limited.contains(&method), "{method}");
+        }
+        assert!(!local_methods(&["GetTransitionJob".to_owned()]).contains(&"CreateTransitionJob"));
+        assert!(!local_methods(&["GetTransitionJob".to_owned()]).contains(&"CancelTransitionJob"));
+        for disabled in ["CreateTransitionJob", "CancelTransitionJob"] {
+            let partial = peer_capabilities(&cluster_methods(&[disabled.to_owned()]));
+            let common = intersect_peer_methods(all.clone(), &[partial]);
+            assert!(common.contains(&"GetTransitionJob"));
+            assert!(!common.contains(&disabled));
+        }
     }
 
     #[test]
