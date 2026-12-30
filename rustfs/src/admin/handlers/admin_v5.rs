@@ -198,6 +198,7 @@ use crate::admin::runtime_sources::{
 };
 use crate::admin::storage_api::runtime::ECStore;
 pub(super) use crate::admin::storage_api::runtime::supports_revisioned_writes;
+use crate::server::ADMIN_PREFIX;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use matchit::Params;
@@ -211,355 +212,950 @@ static PEER_CONTRACT_REVISION: LazyLock<String> =
     LazyLock::new(|| faster_hex::hex_string(&Sha256::digest(include_bytes!("../openapi.v5.json"))));
 
 pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
-    // Expand in declaration order so a failed insert stops registration immediately.
-    macro_rules! routes {
-        ($($method:ident $path:literal => $operation:expr;)+) => {
-            $(router.insert(Method::$method, concat!("/rustfs/admin", $path), $operation)?;)+
-        };
-    }
-
-    routes! {
-        GET "/v5/apiCapabilities" => AdminOperation(&GetApiCapabilitiesHandler);
-        GET "/v5/operations/{operation}" => AdminOperation(&GetOperationV5Handler);
-        GET "/v5/operations" => AdminOperation(&ListOperationsV5Handler);
-        DELETE "/v5/buckets/{bucket}" => AdminOperation(&DeleteBucketV5Handler);
-        POST "/v5/buckets/{bucket}/objects:modifyTags" => AdminOperation(&ModifyObjectTagsV5Handler);
-        POST "/v5/objectZipDownloads" => AdminOperation(&CreateObjectZipDownloadV5Handler);
-        POST "/v5/buckets/{bucket}/objectDeletions" => AdminOperation(&CreateObjectDeletionV5Handler);
-        POST "/v5/objectTransfers" => AdminOperation(&CreateObjectTransferV5Handler);
-        PATCH "/v5/buckets/{bucket}/migration" => AdminOperation(&UpdateBucketMigrationV5Handler);
-        POST "/v5/buckets/{bucket}/migration:reset" => AdminOperation(&ResetBucketMigrationV5Handler);
-        POST "/v5/buckets/{bucket}/backfill:start" => AdminOperation(&StartBucketBackfillV5Handler);
-        GET "/v5/buckets/{bucket}/durability" => AdminOperation(&GetBucketDurabilityV5Handler);
-        PATCH "/v5/buckets/{bucket}/durability" => AdminOperation(&UpdateBucketDurabilityV5Handler);
-        POST "/v5/buckets/{bucket}/durability:reset" => AdminOperation(&ResetBucketDurabilityV5Handler);
-        GET "/v5/buckets/{bucket}/etagConfig" => AdminOperation(&GetBucketEtagConfigV5Handler);
-        PATCH "/v5/buckets/{bucket}/etagConfig" => AdminOperation(&UpdateBucketEtagConfigV5Handler);
-        POST "/v5/buckets/{bucket}/etagConfig:reset" => AdminOperation(&ResetBucketEtagConfigV5Handler);
-        GET "/v5/buckets/{bucket}/hourlyLifecycle" => AdminOperation(&GetHourlyLifecycleV5Handler);
-        PATCH "/v5/buckets/{bucket}/hourlyLifecycle" => AdminOperation(&UpdateHourlyLifecycleV5Handler);
-        GET "/v5/buckets/{bucket}/usage" => AdminOperation(&GetBucketUsageV5Handler);
-        GET "/v5/integrityReadiness" => AdminOperation(&GetIntegrityReadinessV5Handler);
-        GET "/v5/buckets/{bucket}/integrityInventory" => AdminOperation(&GetBucketIntegrityInventoryV5Handler);
-        GET "/v5/buckets/{bucket}/integrityJobs/{job}" => AdminOperation(&GetIntegrityJobV5Handler);
-        GET "/v5/siteReplication/adminEndpoint" => AdminOperation(&GetSiteAdminEndpointHandler);
-        PUT "/v5/siteReplication/adminEndpoint" => AdminOperation(&SiteAdminEndpointHandler);
-        GET "/v5/siteReplication/metadata" => AdminOperation(&GetSiteReplicationMetadataV5Handler);
-        GET "/v5/siteReplication/repairStatus" => AdminOperation(&GetSiteRepairStatusV5Handler);
-        GET "/v5/siteReplication/removalCapabilities" => AdminOperation(&GetSiteRemovalCapabilitiesV5Handler);
-        POST "/v5/buckets/{bucket}/quota:check" => AdminOperation(&CheckBucketQuotaV5Handler);
-        POST "/v5/buckets:migrateQuotaProtocol" => AdminOperation(&MigrateQuotaProtocolV5Handler);
-        POST "/v5/buckets/{bucket}/integrityJobs:createFromManifest" => AdminOperation(&CreateIntegrityJobFromManifestV5Handler);
-        POST "/v5/buckets/{bucket}/integrityJobs" => AdminOperation(&CreateIntegrityJobV5Handler);
-        POST "/v5/buckets/{bucket}/integrityJobs/{job}:pause" => AdminOperation(&PauseIntegrityJobV5Handler);
-        POST "/v5/buckets/{bucket}/integrityJobs/{job}:resume" => AdminOperation(&ResumeIntegrityJobV5Handler);
-        POST "/v5/buckets/{bucket}/integrityJobs/{job}:cancel" => AdminOperation(&CancelIntegrityJobV5Handler);
-        GET "/v5/tierStats" => AdminOperation(&GetTierStatsV5Handler);
-        POST "/v5/tiers/{tier}:verify" => AdminOperation(&VerifyTierV5Handler);
-        GET "/v5/tiers/{tier}/latestMutation" => AdminOperation(&GetLatestTierMutationV5Handler);
-        GET "/v5/tiers/{tier}/mutations/{mutation}" => AdminOperation(&GetTierMutationV5Handler);
-        GET "/v5/batchJobs" => AdminOperation(&ListBatchJobsV5Handler);
-        GET "/v5/batchJobs/{job}" => AdminOperation(&GetBatchJobV5Handler);
-        GET "/v5/batchJobs/{job}/status" => AdminOperation(&GetBatchJobStatusV5Handler);
-        POST "/v5/batchJobs" => AdminOperation(&CreateBatchJobV5Handler);
-        POST "/v5/batchJobs/{job}:cancel" => AdminOperation(&CancelBatchJobV5Handler);
-        GET "/v5/transitionJobs/{job}" => AdminOperation(&GetTransitionJobV5Handler);
-        GET "/v5/transitionTransactions/{transaction}" => AdminOperation(&GetTransitionTransactionV5Handler);
-        GET "/v5/transitionState" => AdminOperation(&GetTransitionStateV5Handler);
-        GET "/v5/recoveryRecords" => AdminOperation(&ListRecoveryRecordsV5Handler);
-        GET "/v5/recoveryRecords/{record}" => AdminOperation(&GetRecoveryRecordV5Handler);
-        GET "/v5/replicationMetrics" => AdminOperation(&GetReplicationMetricsV5Handler);
-        GET "/v5/replicationFailures" => AdminOperation(&ListReplicationFailuresV5Handler);
-        GET "/v5/legacyReplicaMetadata" => AdminOperation(&GetLegacyReplicaMetadataV5Handler);
-        POST "/v5/siteReplication:testNetwork" => AdminOperation(&TestSiteNetworkV5Handler);
-        POST "/v5/buckets/{bucket}:recover" => AdminOperation(&RecoverOrphanedBucketV5Handler);
-        POST "/v5/bucketMetadataExports" => AdminOperation(&CreateBucketMetadataExportV5Handler);
-        POST "/v5/bucketMetadataImports" => AdminOperation(&CreateBucketMetadataImportV5Handler);
-        POST "/v5/replicationDiffs" => AdminOperation(&CreateReplicationDiffV5Handler);
-        POST "/v5/buckets/{bucket}:repairReplicaMetadata" => AdminOperation(&RepairReplicaMetadataV5Handler);
-        POST "/v5/buckets/{bucket}:repairReplicaTags" => AdminOperation(&RepairReplicaTagsV5Handler);
-        POST "/v5/legacyReplicaMetadata:repair" => AdminOperation(&RepairLegacyReplicaMetadataV5Handler);
-        POST "/v5/siteResyncs" => AdminOperation(&CreateSiteResyncV5Handler);
-        POST "/v5/siteResyncs/{resync}:cancel" => AdminOperation(&CancelSiteResyncV5Handler);
-        PATCH "/v5/siteReplication" => AdminOperation(&UpdateSiteReplicationV5Handler);
-        POST "/v5/siteReplication:editState" => AdminOperation(&EditSiteReplicationStateV5Handler);
-        POST "/v5/buckets/{bucket}/replicationTargets" => AdminOperation(&CreateReplicationTargetV5Handler);
-        PATCH "/v5/buckets/{bucket}/replicationTargets/{target}" => AdminOperation(&UpdateReplicationTargetV5Handler);
-        POST "/v5/siteReplication:rotateServiceAccount" => AdminOperation(&RotateSiteServiceAccountV5Handler);
-        PATCH "/v5/replicationSites/{site}" => AdminOperation(&UpdateReplicationSiteV5Handler);
-        POST "/v5/tiers" => AdminOperation(&CreateTierV5Handler);
-        PATCH "/v5/tiers/{tier}" => AdminOperation(&UpdateTierV5Handler);
-        DELETE "/v5/tiers/{tier}" => AdminOperation(&DeleteTierV5Handler);
-        POST "/v5/tiers:clear" => AdminOperation(&ClearTiersV5Handler);
-        POST "/v5/tiers/{tier}:retryCleanup" => AdminOperation(&RetryTierCleanupV5Handler);
-        POST "/v5/tiers/{tier}/mutations/{mutation}:cancel" => AdminOperation(&CancelTierMutationV5Handler);
-        POST "/v5/recoveryRecords/{record}:export" => AdminOperation(&ExportRecoveryRecordV5Handler);
-        POST "/v5/transitionJobs" => AdminOperation(&CreateTransitionJobV5Handler);
-        POST "/v5/transitionJobs/{job}:cancel" => AdminOperation(&CancelTransitionJobV5Handler);
-        POST "/v5/transitionTransactions/{transaction}:reconcile" => AdminOperation(&ReconcileTransitionTransactionV5Handler);
-        POST "/v5/transitionState:reconcile" => AdminOperation(&ReconcileTransitionStateV5Handler);
-        POST "/v5/recoveryRecords/{record}:abandonRemoteCleanup" => AdminOperation(&AbandonRemoteCleanupV5Handler);
-        POST "/v5/recoveryRecords/{record}:retryTransition" => AdminOperation(&RetryTransitionRecoveryV5Handler);
-        POST "/v5/siteReplication:addSites" => AdminOperation(&AddReplicationSitesV5Handler);
-        POST "/v5/siteReplication:removeSites" => AdminOperation(&RemoveReplicationSitesV5Handler);
-        POST "/v5/siteReplication:repair" => AdminOperation(&RepairSiteReplicationV5Handler);
-        POST "/v5/buckets:provision" => AdminOperation(&ProvisionBucketV5Handler);
-        POST "/v5/bucketSetups/{setup}:resume" => AdminOperation(&ResumeBucketProvisioningV5Handler);
-        POST "/v5/iamImports" => AdminOperation(&CreateIamImportV5Handler);
-        POST "/v5/uploads" => AdminOperation(&CreateUpload);
-        GET "/v5/uploads/{upload}" => AdminOperation(&GetUpload);
-        DELETE "/v5/uploads/{upload}" => AdminOperation(&DeleteUpload);
-        PUT "/media/v5/uploads/{upload}" => AdminOperation(&WriteUpload);
-        POST "/v5/iamExports" => AdminOperation(&CreateIamExport);
-        GET "/v5/artifacts/{artifact}" => AdminOperation(&GetArtifact);
-        GET "/media/v5/artifacts/{artifact}" => AdminOperation(&DownloadArtifact);
-        POST "/v5/operations/{operation}:cancel" => AdminOperation(&CancelOperationV5Handler);
-        GET "/v5/operations/{operation}/results" => AdminOperation(&ListOperationResultsV5Handler);
-        GET "/v5/buckets/{bucket}/quota" => AdminOperation(&GetBucketQuotaV5Handler);
-        PATCH "/v5/buckets/{bucket}/quota" => AdminOperation(&UpdateBucketQuotaV5Handler);
-        POST "/v5/buckets/{bucket}/quota:clear" => AdminOperation(&ClearBucketQuotaV5Handler);
-        GET "/v5/account" => AdminOperation(&GetAccountV5Handler);
-        GET "/v5/account/usage" => AdminOperation(&GetAccountUsageV5Handler);
-        GET "/v5/account/adminStatus" => AdminOperation(&GetAccountAdminStatusV5Handler);
-        GET "/v5/account/mfa" => AdminOperation(&GetAccountMfaV5Handler);
-        POST "/v5/account:changePassword" => AdminOperation(&ChangeOwnPasswordHandler::V5);
-        POST "/v5/account/mfa:enroll" => AdminOperation(&AccountMfaEnrollHandler::V5);
-        POST "/v5/account/mfa:activate" => AdminOperation(&AccountMfaActivateHandler::V5);
-        POST "/v5/account/mfa:disable" => AdminOperation(&AccountMfaDisableHandler::V5);
-        POST "/v5/account/mfa:regenerateRecoveryCodes" => AdminOperation(&AccountMfaRecoveryCodesHandler::V5);
-        POST "/v5/account:beginMfaChallenge" => AdminOperation(&BeginMfaChallengeV5Handler);
-        POST "/v5/account:checkPermissions" => AdminOperation(&CheckAccountPermissionsV5Handler);
-        GET "/v5/users" => AdminOperation(&ListUsersV5Handler);
-        POST "/v5/users/{user}:setAccess" => AdminOperation(&SetUserAccessV5Handler);
-        POST "/v5/users" => AdminOperation(&UserCredentialV5Handler::Create);
-        POST "/v5/users/{user}:resetSecret" => AdminOperation(&UserCredentialV5Handler::Reset);
-        GET "/v5/users/{user}" => AdminOperation(&GetUserV5Handler);
-        DELETE "/v5/users/{user}" => AdminOperation(&UserMutationV5Handler::Delete);
-        POST "/v5/users/{user}:enable" => AdminOperation(&UserMutationV5Handler::Enable);
-        POST "/v5/users/{user}:disable" => AdminOperation(&UserMutationV5Handler::Disable);
-        GET "/v5/users/{user}/mfa" => AdminOperation(&GetUserMfaV5Handler);
-        POST "/v5/users/{user}:resetMfa" => AdminOperation(&ResetUserMfaV5Handler);
-        GET "/v5/serviceAccounts" => AdminOperation(&ListServiceAccountsV5Handler);
-        GET "/v5/serviceAccounts/{service_account}" => AdminOperation(&GetServiceAccountV5Handler);
-        POST "/v5/serviceAccounts" => AdminOperation(&ServiceAccountWriteV5Handler::Create);
-        POST "/v5/serviceAccounts:issue" => AdminOperation(&ServiceAccountWriteV5Handler::Issue);
-        PATCH "/v5/serviceAccounts/{service_account}" => AdminOperation(&ServiceAccountWriteV5Handler::Update);
-        POST "/v5/serviceAccounts/{service_account}:rotateSecret" => AdminOperation(&ServiceAccountWriteV5Handler::RotateSecret);
-        DELETE "/v5/serviceAccounts/{service_account}" => AdminOperation(&ServiceAccountWriteV5Handler::Delete);
-        GET "/v5/accessKeys" => AdminOperation(&ListAccessKeysV5Handler);
-        GET "/v5/accessKeys/{key}" => AdminOperation(&GetAccessKeyV5Handler);
-        POST "/v5/accessKeys:search" => AdminOperation(&SearchAccessKeysV5Handler);
-        GET "/v5/temporaryAccounts/{temporary_account}" => AdminOperation(&GetTemporaryAccountV5Handler);
-        GET "/v5/oidcRuntime" => AdminOperation(&super::oidc::GetOidcRuntimeV5Handler {});
-        GET "/v5/identityProviders" => AdminOperation(&ListIdentityProvidersV5Handler);
-        GET "/v5/identityProviders/{provider}" => AdminOperation(&GetIdentityProviderV5Handler);
-        POST "/v5/identityProviders" => AdminOperation(&IdentityProviderWriteV5Handler::Create);
-        PATCH "/v5/identityProviders/{provider}" => AdminOperation(&IdentityProviderWriteV5Handler::Update);
-        DELETE "/v5/identityProviders/{provider}" => AdminOperation(&IdentityProviderWriteV5Handler::Delete);
-        POST "/v5/identityProviders:validate" => AdminOperation(&IdentityProviderWriteV5Handler::Validate);
-        POST "/v5/identityProviders/{provider}:revokeTokens" => AdminOperation(&IdentityProviderWriteV5Handler::RevokeTokens);
-        POST "/v5/policyBindings:batchReplace" => AdminOperation(&PrincipalBatchV5Handler::ReplaceBindings);
-        POST "/v5/users:batchDelete" => AdminOperation(&PrincipalBatchV5Handler::DeleteUsers);
-        POST "/v5/serviceAccounts:batchDelete" => AdminOperation(&PrincipalBatchV5Handler::DeleteServiceAccounts);
-        GET "/v5/groups" => AdminOperation(&ListGroupsV5Handler);
-        POST "/v5/groups" => AdminOperation(&CreateGroupV5Handler);
-        POST "/v5/groups:batchModifyMembers" => AdminOperation(&BatchModifyGroupMembersV5Handler);
-        GET "/v5/groups/{group}" => AdminOperation(&GetGroupV5Handler);
-        DELETE "/v5/groups/{group}" => AdminOperation(&DeleteGroupV5Handler);
-        POST "/v5/groups/{group}:addMembers" => AdminOperation(&GroupMutationV5Handler::AddMembers);
-        POST "/v5/groups/{group}:removeMembers" => AdminOperation(&GroupMutationV5Handler::RemoveMembers);
-        POST "/v5/groups/{group}:enable" => AdminOperation(&GroupMutationV5Handler::Enable);
-        POST "/v5/groups/{group}:disable" => AdminOperation(&GroupMutationV5Handler::Disable);
-        GET "/v5/policies" => AdminOperation(&ListPoliciesV5Handler);
-        POST "/v5/policies" => AdminOperation(&CreatePolicyV5Handler);
-        GET "/v5/policies/{policy}" => AdminOperation(&GetPolicyV5Handler);
-        PATCH "/v5/policies/{policy}" => AdminOperation(&UpdatePolicyV5Handler);
-        DELETE "/v5/policies/{policy}" => AdminOperation(&DeletePolicyV5Handler);
-        POST "/v5/policyBindings:search" => AdminOperation(&SearchPolicyBindingsV5Handler);
-        POST "/v5/policyBindings:attach" => AdminOperation(&AttachPoliciesV5Handler);
-        POST "/v5/policyBindings:detach" => AdminOperation(&DetachPoliciesV5Handler);
-        POST "/v5/policyBindings:replace" => AdminOperation(&ReplacePolicyBindingsV5Handler);
-        GET "/v5/configuration/directives" => AdminOperation(&GetConfigurationDirectivesHandler);
-        PUT "/v5/configuration/directives" => AdminOperation(&UpdateConfigurationDirectivesHandler);
-        GET "/v5/deleteResidueInspection" => AdminOperation(&InspectDeleteResidueV5Handler);
-        GET "/v5/configuration" => AdminOperation(&GetConfigurationV5Handler);
-        PATCH "/v5/configuration" => AdminOperation(&UpdateConfigurationV5Handler);
-        POST "/v5/configRevisions/{revision}:restore" => AdminOperation(&RestoreConfigRevisionV5Handler);
-        POST "/v5/configRevisions:purge" => AdminOperation(&PurgeConfigRevisionsV5Handler);
-        GET "/v5/configSections/{section}" => AdminOperation(&GetConfigSectionV5Handler);
-        PATCH "/v5/configSections/{section}" => AdminOperation(&UpdateConfigSectionV5Handler);
-        POST "/v5/configSections/{section}:reset" => AdminOperation(&ResetConfigSectionV5Handler);
-        GET "/v5/configSchemas/{schema}" => AdminOperation(&GetConfigSchemaV5Handler);
-        GET "/v5/configRevisions" => AdminOperation(&ListConfigRevisionsV5Handler);
-        GET "/v5/storageUnits" => AdminOperation(&GetStorageUnitsV5Handler);
-        PATCH "/v5/storageUnits" => AdminOperation(&UpdateStorageUnitsV5Handler);
-        GET "/v5/moduleSwitches" => AdminOperation(&GetModuleSwitchesV5Handler);
-        PATCH "/v5/moduleSwitches" => AdminOperation(&UpdateModuleSwitchesV5Handler);
-        GET "/v5/extensions" => AdminOperation(&ListExtensionsV5Handler);
-        GET "/v5/extensionInstances" => AdminOperation(&ListExtensionInstancesV5Handler);
-        GET "/v5/plugins" => AdminOperation(&ListPluginsV5Handler);
-        GET "/v5/pluginInstances" => AdminOperation(&ListPluginInstancesV5Handler);
-        GET "/v5/pluginInstances/{instance}" => AdminOperation(&GetPluginInstanceV5Handler);
-        POST "/v5/pluginInstances" => AdminOperation(&CreatePluginInstanceV5Handler);
-        PATCH "/v5/pluginInstances/{instance}" => AdminOperation(&UpdatePluginInstanceV5Handler);
-        DELETE "/v5/pluginInstances/{instance}" => AdminOperation(&DeletePluginInstanceV5Handler);
-        GET "/v5/auditTargets" => AdminOperation(&ListAuditTargetsV5Handler);
-        GET "/v5/notificationTargets" => AdminOperation(&ListNotificationTargetsV5Handler);
-        POST "/v5/auditTargets" => AdminOperation(&CreateAuditTargetV5Handler);
-        PATCH "/v5/auditTargets/{target}" => AdminOperation(&UpdateAuditTargetV5Handler);
-        DELETE "/v5/auditTargets/{target}" => AdminOperation(&DeleteAuditTargetV5Handler);
-        POST "/v5/notificationTargets" => AdminOperation(&CreateNotificationTargetV5Handler);
-        PATCH "/v5/notificationTargets/{target}" => AdminOperation(&UpdateNotificationTargetV5Handler);
-        DELETE "/v5/notificationTargets/{target}" => AdminOperation(&DeleteNotificationTargetV5Handler);
-        GET "/v5/notificationTargets/{target}/subscriptions" => AdminOperation(&ListTargetSubscriptionsV5Handler);
-        GET "/v5/buckets/{bucket}/kvOverview" => AdminOperation(&GetKvOverviewV5Handler);
-        POST "/v5/buckets/{bucket}/kvEntries:verifyRead" => AdminOperation(&VerifyKvEntryReadV5Handler);
-        GET "/v5/buckets/{bucket}/quotaStats" => AdminOperation(&GetBucketQuotaStatsV5Handler);
-        GET "/v5/runtimeCapabilities" => AdminOperation(&GetRuntimeCapabilitiesV5Handler);
-        GET "/v5/releaseInfo" => AdminOperation(&GetReleaseInfoV5Handler);
-        GET "/v5/cluster" => AdminOperation(&GetClusterV5Handler);
-        GET "/v5/pools" => AdminOperation(&PoolRead::ListPools);
-        GET "/v5/pools/{pool}" => AdminOperation(&PoolRead::GetPool);
-        GET "/v5/poolMaintenance" => AdminOperation(&PoolRead::GetPoolMaintenance);
-        GET "/v5/decommissions" => AdminOperation(&PoolRead::ListDecommissions);
-        POST "/v5/pools:checkConfig" => AdminOperation(&CheckPoolConfigV5Handler);
-        POST "/v5/pools:enterMaintenance" => AdminOperation(&EnterPoolMaintenanceV5Handler);
-        POST "/v5/pools:exitMaintenance" => AdminOperation(&ExitPoolMaintenanceV5Handler);
-        POST "/v5/pools:preflightReload" => AdminOperation(&PreflightPoolReloadV5Handler);
-        POST "/v5/pools:reload" => AdminOperation(&ReloadPoolsV5Handler);
-        POST "/v5/nodes/{node}:restart" => AdminOperation(&RestartNodeV5Handler);
-        POST "/v5/nodes/{node}:stop" => AdminOperation(&StopNodeV5Handler);
-        POST "/v5/nodes/{node}:freeze" => AdminOperation(&FreezeNodeV5Handler);
-        POST "/v5/nodes/{node}:unfreeze" => AdminOperation(&UnfreezeNodeV5Handler);
-        POST "/v5/objectDataCache:flush" => AdminOperation(&FlushObjectDataCacheV5Handler);
-        POST "/v5/scanner:resetCycle" => AdminOperation(&ResetScannerCycleV5Handler);
-        POST "/v5/scanner:resetUsage" => AdminOperation(&ResetScannerUsageV5Handler);
-        POST "/v5/decommissions" => AdminOperation(&CreateDecommissionV5Handler);
-        POST "/v5/decommissions/{decommission}:cancel" => AdminOperation(&CancelDecommissionV5Handler);
-        POST "/v5/decommissions/{decommission}:clear" => AdminOperation(&ClearDecommissionV5Handler);
-        POST "/v5/cluster:startRebalance" => AdminOperation(&StartRebalanceV5Handler);
-        POST "/v5/speedTests" => AdminOperation(&CreateSpeedTestV5Handler);
-        POST "/v5/diagnosticReports" => AdminOperation(&CreateDiagnosticReportV5Handler);
-        POST "/v5/healJobs" => AdminOperation(&CreateHealJobV5Handler);
-        GET "/v5/healJobs/{job}" => AdminOperation(&GetHealJobV5Handler);
-        POST "/v5/healJobs/{job}:cancel" => AdminOperation(&CancelHealJobV5Handler);
-        GET "/v5/healResponsibilities" => AdminOperation(&ListHealResponsibilitiesV5Handler);
-        GET "/v5/nodes/{node}/healResponsibilities" => AdminOperation(&ListNodeHealResponsibilitiesV5Handler);
-        GET "/v5/nodes/{node}/healResponsibilities/{responsibility}" => AdminOperation(&GetNodeHealResponsibilityV5Handler);
-        POST "/v5/healResponsibilities/{responsibility}:refresh" => AdminOperation(&RefreshHealResponsibilityV5Handler);
-        POST "/v5/healResponsibilities/{responsibility}:recheck" => AdminOperation(&RecheckHealResponsibilityV5Handler);
-        POST "/v5/healResponsibilities/{responsibility}:acceptUnverifiedRisk" => AdminOperation(&AcceptHealUnverifiedRiskV5Handler);
-        POST "/v5/nodes/{node}/healResponsibilities/{responsibility}:refresh" => AdminOperation(&RefreshNodeHealResponsibilityV5Handler);
-        POST "/v5/nodes/{node}/healResponsibilities/{responsibility}:recheck" => AdminOperation(&RecheckNodeHealResponsibilityV5Handler);
-        POST "/v5/nodes/{node}/healResponsibilities/{responsibility}:acceptUnverifiedRisk" => AdminOperation(&AcceptNodeHealUnverifiedRiskV5Handler);
-        GET "/v5/topLocks" => AdminOperation(&GetTopLocksV5Handler);
-        GET "/v5/locks" => AdminOperation(&ListLocksV5Handler {});
-        POST "/v5/locks/{lock}:forceUnlock" => AdminOperation(&ForceUnlockV5Handler {});
-        GET "/v5/deleteResidues" => AdminOperation(&ListDeleteResiduesV5Handler);
-        GET "/v5/deleteResidues/{residue}" => AdminOperation(&GetDeleteResidueV5Handler);
-        POST "/v5/deleteResidues/{residue}:discard" => AdminOperation(&DiscardDeleteResidueV5Handler);
-        GET "/v5/logEntries" => AdminOperation(&ListObservationsV5Handler::LogEntries);
-        GET "/v5/traceEntries" => AdminOperation(&ListObservationsV5Handler::TraceEntries);
-        GET "/v5/metricSamples" => AdminOperation(&ListObservationsV5Handler::MetricSamples);
-        GET "/v5/rebalance" => AdminOperation(&PoolRead::GetRebalance);
-        GET "/v5/kms" => AdminOperation(&GetKmsV5Handler);
-        POST "/v5/kms:configure" => AdminOperation(&KmsConfigurationV5Handler::Configure);
-        POST "/v5/kms:reconfigure" => AdminOperation(&KmsConfigurationV5Handler::Reconfigure);
-        POST "/v5/kms:start" => AdminOperation(&KmsServiceV5Handler::Start);
-        POST "/v5/kms:stop" => AdminOperation(&KmsServiceV5Handler::Stop);
-        POST "/v5/kms:reload" => AdminOperation(&KmsServiceV5Handler::Reload);
-        POST "/v5/kms:clearCache" => AdminOperation(&KmsServiceV5Handler::ClearCache);
-        GET "/v5/kms/status" => AdminOperation(&GetKmsStatusV5Handler);
-        GET "/v5/kms/config" => AdminOperation(&GetKmsConfigV5Handler);
-        PATCH "/v5/kms/config" => AdminOperation(&UpdateKmsConfigV5Handler);
-        GET "/v5/kmsKeys" => AdminOperation(&ListKmsKeysV5Handler);
-        GET "/v5/kmsKeys/{key}" => AdminOperation(&GetKmsKeyV5Handler);
-        POST "/v5/kmsKeys" => AdminOperation(&CreateKmsKeyV5Handler);
-        PATCH "/v5/kmsKeys/{key}" => AdminOperation(&KmsMetadataV5Handler::Update);
-        POST "/v5/kmsKeys/{key}:addTags" => AdminOperation(&KmsMetadataV5Handler::AddTags);
-        POST "/v5/kmsKeys/{key}:removeTags" => AdminOperation(&KmsMetadataV5Handler::RemoveTags);
-        POST "/v5/kmsKeys/{key}:enable" => AdminOperation(&KeyLifecycleV5Handler::Enable);
-        POST "/v5/kmsKeys/{key}:disable" => AdminOperation(&KeyLifecycleV5Handler::Disable);
-        POST "/v5/kmsKeys/{key}:scheduleDeletion" => AdminOperation(&KeyLifecycleV5Handler::ScheduleDeletion);
-        POST "/v5/kmsKeys/{key}:cancelDeletion" => AdminOperation(&KeyLifecycleV5Handler::CancelDeletion);
-        POST "/v5/kmsKeys/{key}:rotate" => AdminOperation(&RotateKmsKeyV5Handler);
-        POST "/v5/kmsKeys/{key}:destroy" => AdminOperation(&OneShotKmsV5Handler::Destroy);
-        POST "/v5/kmsKeys/{key}:generateDataKey" => AdminOperation(&OneShotKmsV5Handler::GenerateDataKey);
-        GET "/v5/kms/backupStatus" => AdminOperation(&GetKmsBackupStatusV5Handler);
-        POST "/v5/pluginDelegations" => AdminOperation(&PluginDelegationV5Handler::Create);
-        GET "/v5/pluginDelegations/{delegation}" => AdminOperation(&PluginDelegationV5Handler::Get);
-        POST "/v5/pluginDelegations/{delegation}:revoke" => AdminOperation(&PluginDelegationV5Handler::Revoke);
-        POST "/v5/pluginDelegations/{delegation}:issueAttempt" => AdminOperation(&Issue::V5);
-        POST "/v5/pluginDelegations/{delegation}/runs" => AdminOperation(&PluginRunV5Handler::Create);
-        GET "/v5/pluginDelegations/{delegation}/runs/{run}" => AdminOperation(&PluginRunV5Handler::Get);
-        GET "/v5/pluginDelegations/{delegation}/runs" => AdminOperation(&PluginRunV5Handler::List);
-        GET "/v5/pluginDelegations/{delegation}/runs/{run}/events" => AdminOperation(&PluginRunV5Handler::Events);
-        POST "/v5/pluginDelegations/{delegation}/runs/{run}:cancel" => AdminOperation(&PluginRunV5Handler::Cancel);
-        POST "/v5/pluginDelegations/{delegation}/runs/{run}:replay" => AdminOperation(&PluginRunV5Handler::Replay);
-        GET "/v5/gatewayKeyInventory" => AdminOperation(&GetGatewayKeyInventoryV5Handler);
-        POST "/v5/inspectionArchives" => AdminOperation(&CreateInspectionArchiveV5Handler);
-        GET "/v5/tlsCertificate" => AdminOperation(&GetTlsCertificateV5Handler);
-        POST "/v5/tlsCertificate:publish" => AdminOperation(&PublishTlsCertificateV5Handler);
-        GET "/v5/kms/rekeyStatus" => AdminOperation(&GetKmsRekeyStatusV5Handler);
-        GET "/v5/kms/localBackupStatus" => AdminOperation(&GetKmsLocalBackupStatusV5Handler);
-        POST "/v5/kmsLocalBackups" => AdminOperation(&KmsBackupV5Handler::LocalBackup);
-        POST "/v5/kmsLocalRestores:validate" => AdminOperation(&KmsBackupV5Handler::LocalValidate);
-        POST "/v5/kmsLocalRestores" => AdminOperation(&KmsBackupV5Handler::LocalRestore);
-        POST "/v5/kmsLocalRestores:abort" => AdminOperation(&KmsBackupV5Handler::LocalAbort);
-        POST "/v5/kmsBackups" => AdminOperation(&KmsBackupV5Handler::Backup);
-        POST "/v5/kmsRestores:validate" => AdminOperation(&KmsBackupV5Handler::Validate);
-        POST "/v5/kmsRestores" => AdminOperation(&KmsBackupV5Handler::Restore);
-        POST "/v5/kmsRestores/{restore}:abort" => AdminOperation(&KmsBackupV5Handler::Abort);
-        POST "/v5/kms:rekey" => AdminOperation(&RekeyKmsV5Handler);
-        GET "/v5/storage" => AdminOperation(&GetStorageV5Handler);
-        GET "/v5/clusterSnapshot" => AdminOperation(&GetClusterSnapshotV5Handler);
-        GET "/v5/dataUsage" => AdminOperation(&GetDataUsageV5Handler);
-        GET "/v5/healthReport" => AdminOperation(&GetHealthReportV5Handler);
-        GET "/v5/backgroundHeal" => AdminOperation(&GetBackgroundHealV5Handler);
-        GET "/v5/healSummary" => AdminOperation(&GetHealSummaryV5Handler);
-        GET "/v5/replacementRecovery" => AdminOperation(&GetReplacementRecoveryV5Handler);
-        GET "/v5/objectDataCache" => AdminOperation(&GetObjectDataCacheV5Handler);
-        GET "/v5/profilingStatus" => AdminOperation(&GetProfilingStatusV5Handler);
-        POST "/v5/profiles" => AdminOperation(&CreateProfileV5Handler);
-        POST "/v5/profiles/{profile}:stop" => AdminOperation(&StopProfileV5Handler);
-        GET "/v5/tlsDiagnostics" => AdminOperation(&GetTlsDiagnosticsV5Handler);
-        GET "/v5/scanner" => AdminOperation(&GetScannerV5Handler);
-        GET "/v5/scanner/progress" => AdminOperation(&GetScannerProgressV5Handler);
-        GET "/v5/scanner/config" => AdminOperation(&GetScannerConfigV5Handler);
-        PUT "/v5/scanner/config" => AdminOperation(&UpdateScannerConfigV5Handler);
-        GET "/v5/expiryStatus" => AdminOperation(&GetExpiryStatusV5Handler);
-        GET "/v5/usageRecoveryIntents/{intent}" => AdminOperation(&GetUsageRecoveryIntentV5Handler);
-        GET "/v5/siteReplication" => AdminOperation(&GetSiteReplicationV5Handler);
-        GET "/v5/siteReplication/status" => AdminOperation(&GetSiteReplicationStatusV5Handler);
-        GET "/v5/siteResyncs/{resync}" => AdminOperation(&GetSiteResyncV5Handler);
-        GET "/v5/bucketSummaries" => AdminOperation(&ListBucketSummariesV5Handler);
-        GET "/v5/buckets/{bucket}/objectEntries" => AdminOperation(&ListObjectEntriesV5Handler);
-        GET "/v5/buckets/{bucket}/settings" => AdminOperation(&GetBucketSettingsV5Handler);
-        PATCH "/v5/buckets/{bucket}/settings" => AdminOperation(&UpdateBucketSettingsV5Handler);
-        POST "/v5/buckets/{bucket}/settings:clear" => AdminOperation(&ClearBucketSettingV5Handler);
-        GET "/v5/buckets/{bucket}/notifications" => AdminOperation(&GetBucketNotificationsV5Handler);
-        POST "/v5/buckets/{bucket}/notifications:saveRule" => AdminOperation(&SaveBucketNotificationRuleV5Handler);
-        POST "/v5/buckets/{bucket}/notifications:removeRule" => AdminOperation(&RemoveBucketNotificationRuleV5Handler);
-        GET "/v5/buckets/{bucket}/lifecycle" => AdminOperation(&GetBucketLifecycleV5Handler);
-        POST "/v5/buckets/{bucket}/lifecycle:saveRule" => AdminOperation(&SaveBucketLifecycleRuleV5Handler);
-        POST "/v5/buckets/{bucket}/lifecycle:removeRule" => AdminOperation(&RemoveBucketLifecycleRuleV5Handler);
-        GET "/v5/buckets/{bucket}/replication" => AdminOperation(&GetBucketReplicationV5Handler);
-        GET "/v5/buckets/{bucket}/replicationTargets" => AdminOperation(&ListReplicationTargetsV5Handler);
-        DELETE "/v5/buckets/{bucket}/replicationTargets/{target}" => AdminOperation(&DeleteReplicationTargetV5Handler);
-        POST "/v5/buckets/{bucket}/replication:removeRule" => AdminOperation(&RemoveBucketReplicationRuleV5Handler);
-        POST "/v5/buckets/{bucket}/replication:saveRule" => AdminOperation(&SaveBucketReplicationRuleV5Handler);
-        GET "/v5/buckets/{bucket}/migration" => AdminOperation(&BucketMigrationRead::Config);
-        GET "/v5/buckets/{bucket}/migrationStatus" => AdminOperation(&BucketMigrationRead::Status);
-        GET "/v5/buckets/{bucket}/backfill" => AdminOperation(&BucketMigrationRead::Backfill);
-        POST "/v5/buckets/{bucket}/backfill:cancel" => AdminOperation(&CancelBucketBackfillV5Handler);
-        GET "/v5/tiers" => AdminOperation(&ListTiersV5Handler);
-        GET "/v5/tiers/{tier}/deletionCheck" => AdminOperation(&GetTierDeletionCheckV5Handler);
-        POST "/v5/buckets/{bucket}/objectVersions:search" => AdminOperation(&SearchObjectVersionsV5Handler);
-        POST "/v5/buckets/{bucket}/objects:inspect" => AdminOperation(&InspectObjectV5Handler);
-        POST "/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:checkKeys" => AdminOperation(&CheckVectorKeysV5Handler);
-        POST "/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:queryByKey" => AdminOperation(&QueryVectorsByKeyV5Handler);
-        GET "/v5/serverLicense" => AdminOperation(&GetServerLicenseV5Handler);
-        POST "/v5/serverLicense:import" => AdminOperation(&ImportServerLicenseV5Handler);
+    for (method, path, operation) in [
+        (Method::GET, "/v5/apiCapabilities", AdminOperation(&GetApiCapabilitiesHandler)),
+        (Method::GET, "/v5/operations/{operation}", AdminOperation(&GetOperationV5Handler)),
+        (Method::GET, "/v5/operations", AdminOperation(&ListOperationsV5Handler)),
+        (Method::DELETE, "/v5/buckets/{bucket}", AdminOperation(&DeleteBucketV5Handler)),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/objects:modifyTags",
+            AdminOperation(&ModifyObjectTagsV5Handler),
+        ),
+        (Method::POST, "/v5/objectZipDownloads", AdminOperation(&CreateObjectZipDownloadV5Handler)),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/objectDeletions",
+            AdminOperation(&CreateObjectDeletionV5Handler),
+        ),
+        (Method::POST, "/v5/objectTransfers", AdminOperation(&CreateObjectTransferV5Handler)),
+        (
+            Method::PATCH,
+            "/v5/buckets/{bucket}/migration",
+            AdminOperation(&UpdateBucketMigrationV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/migration:reset",
+            AdminOperation(&ResetBucketMigrationV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/backfill:start",
+            AdminOperation(&StartBucketBackfillV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/buckets/{bucket}/durability",
+            AdminOperation(&GetBucketDurabilityV5Handler),
+        ),
+        (
+            Method::PATCH,
+            "/v5/buckets/{bucket}/durability",
+            AdminOperation(&UpdateBucketDurabilityV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/durability:reset",
+            AdminOperation(&ResetBucketDurabilityV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/buckets/{bucket}/etagConfig",
+            AdminOperation(&GetBucketEtagConfigV5Handler),
+        ),
+        (
+            Method::PATCH,
+            "/v5/buckets/{bucket}/etagConfig",
+            AdminOperation(&UpdateBucketEtagConfigV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/etagConfig:reset",
+            AdminOperation(&ResetBucketEtagConfigV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/buckets/{bucket}/hourlyLifecycle",
+            AdminOperation(&GetHourlyLifecycleV5Handler),
+        ),
+        (
+            Method::PATCH,
+            "/v5/buckets/{bucket}/hourlyLifecycle",
+            AdminOperation(&UpdateHourlyLifecycleV5Handler),
+        ),
+        (Method::GET, "/v5/buckets/{bucket}/usage", AdminOperation(&GetBucketUsageV5Handler)),
+        (Method::GET, "/v5/integrityReadiness", AdminOperation(&GetIntegrityReadinessV5Handler)),
+        (
+            Method::GET,
+            "/v5/buckets/{bucket}/integrityInventory",
+            AdminOperation(&GetBucketIntegrityInventoryV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/buckets/{bucket}/integrityJobs/{job}",
+            AdminOperation(&GetIntegrityJobV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/siteReplication/adminEndpoint",
+            AdminOperation(&GetSiteAdminEndpointHandler),
+        ),
+        (
+            Method::PUT,
+            "/v5/siteReplication/adminEndpoint",
+            AdminOperation(&SiteAdminEndpointHandler),
+        ),
+        (
+            Method::GET,
+            "/v5/siteReplication/metadata",
+            AdminOperation(&GetSiteReplicationMetadataV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/siteReplication/repairStatus",
+            AdminOperation(&GetSiteRepairStatusV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/siteReplication/removalCapabilities",
+            AdminOperation(&GetSiteRemovalCapabilitiesV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/quota:check",
+            AdminOperation(&CheckBucketQuotaV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets:migrateQuotaProtocol",
+            AdminOperation(&MigrateQuotaProtocolV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/integrityJobs:createFromManifest",
+            AdminOperation(&CreateIntegrityJobFromManifestV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/integrityJobs",
+            AdminOperation(&CreateIntegrityJobV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/integrityJobs/{job}:pause",
+            AdminOperation(&PauseIntegrityJobV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/integrityJobs/{job}:resume",
+            AdminOperation(&ResumeIntegrityJobV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/integrityJobs/{job}:cancel",
+            AdminOperation(&CancelIntegrityJobV5Handler),
+        ),
+        (Method::GET, "/v5/tierStats", AdminOperation(&GetTierStatsV5Handler)),
+        (Method::POST, "/v5/tiers/{tier}:verify", AdminOperation(&VerifyTierV5Handler)),
+        (
+            Method::GET,
+            "/v5/tiers/{tier}/latestMutation",
+            AdminOperation(&GetLatestTierMutationV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/tiers/{tier}/mutations/{mutation}",
+            AdminOperation(&GetTierMutationV5Handler),
+        ),
+        (Method::GET, "/v5/batchJobs", AdminOperation(&ListBatchJobsV5Handler)),
+        (Method::GET, "/v5/batchJobs/{job}", AdminOperation(&GetBatchJobV5Handler)),
+        (Method::GET, "/v5/batchJobs/{job}/status", AdminOperation(&GetBatchJobStatusV5Handler)),
+        (Method::POST, "/v5/batchJobs", AdminOperation(&CreateBatchJobV5Handler)),
+        (Method::POST, "/v5/batchJobs/{job}:cancel", AdminOperation(&CancelBatchJobV5Handler)),
+        (Method::GET, "/v5/transitionJobs/{job}", AdminOperation(&GetTransitionJobV5Handler)),
+        (
+            Method::GET,
+            "/v5/transitionTransactions/{transaction}",
+            AdminOperation(&GetTransitionTransactionV5Handler),
+        ),
+        (Method::GET, "/v5/transitionState", AdminOperation(&GetTransitionStateV5Handler)),
+        (Method::GET, "/v5/recoveryRecords", AdminOperation(&ListRecoveryRecordsV5Handler)),
+        (Method::GET, "/v5/recoveryRecords/{record}", AdminOperation(&GetRecoveryRecordV5Handler)),
+        (Method::GET, "/v5/replicationMetrics", AdminOperation(&GetReplicationMetricsV5Handler)),
+        (Method::GET, "/v5/replicationFailures", AdminOperation(&ListReplicationFailuresV5Handler)),
+        (
+            Method::GET,
+            "/v5/legacyReplicaMetadata",
+            AdminOperation(&GetLegacyReplicaMetadataV5Handler),
+        ),
+        (Method::POST, "/v5/siteReplication:testNetwork", AdminOperation(&TestSiteNetworkV5Handler)),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}:recover",
+            AdminOperation(&RecoverOrphanedBucketV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/bucketMetadataExports",
+            AdminOperation(&CreateBucketMetadataExportV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/bucketMetadataImports",
+            AdminOperation(&CreateBucketMetadataImportV5Handler),
+        ),
+        (Method::POST, "/v5/replicationDiffs", AdminOperation(&CreateReplicationDiffV5Handler)),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}:repairReplicaMetadata",
+            AdminOperation(&RepairReplicaMetadataV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}:repairReplicaTags",
+            AdminOperation(&RepairReplicaTagsV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/legacyReplicaMetadata:repair",
+            AdminOperation(&RepairLegacyReplicaMetadataV5Handler),
+        ),
+        (Method::POST, "/v5/siteResyncs", AdminOperation(&CreateSiteResyncV5Handler)),
+        (
+            Method::POST,
+            "/v5/siteResyncs/{resync}:cancel",
+            AdminOperation(&CancelSiteResyncV5Handler),
+        ),
+        (Method::PATCH, "/v5/siteReplication", AdminOperation(&UpdateSiteReplicationV5Handler)),
+        (
+            Method::POST,
+            "/v5/siteReplication:editState",
+            AdminOperation(&EditSiteReplicationStateV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/replicationTargets",
+            AdminOperation(&CreateReplicationTargetV5Handler),
+        ),
+        (
+            Method::PATCH,
+            "/v5/buckets/{bucket}/replicationTargets/{target}",
+            AdminOperation(&UpdateReplicationTargetV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/siteReplication:rotateServiceAccount",
+            AdminOperation(&RotateSiteServiceAccountV5Handler),
+        ),
+        (
+            Method::PATCH,
+            "/v5/replicationSites/{site}",
+            AdminOperation(&UpdateReplicationSiteV5Handler),
+        ),
+        (Method::POST, "/v5/tiers", AdminOperation(&CreateTierV5Handler)),
+        (Method::PATCH, "/v5/tiers/{tier}", AdminOperation(&UpdateTierV5Handler)),
+        (Method::DELETE, "/v5/tiers/{tier}", AdminOperation(&DeleteTierV5Handler)),
+        (Method::POST, "/v5/tiers:clear", AdminOperation(&ClearTiersV5Handler)),
+        (Method::POST, "/v5/tiers/{tier}:retryCleanup", AdminOperation(&RetryTierCleanupV5Handler)),
+        (
+            Method::POST,
+            "/v5/tiers/{tier}/mutations/{mutation}:cancel",
+            AdminOperation(&CancelTierMutationV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/recoveryRecords/{record}:export",
+            AdminOperation(&ExportRecoveryRecordV5Handler),
+        ),
+        (Method::POST, "/v5/transitionJobs", AdminOperation(&CreateTransitionJobV5Handler)),
+        (
+            Method::POST,
+            "/v5/transitionJobs/{job}:cancel",
+            AdminOperation(&CancelTransitionJobV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/transitionTransactions/{transaction}:reconcile",
+            AdminOperation(&ReconcileTransitionTransactionV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/transitionState:reconcile",
+            AdminOperation(&ReconcileTransitionStateV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/recoveryRecords/{record}:abandonRemoteCleanup",
+            AdminOperation(&AbandonRemoteCleanupV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/recoveryRecords/{record}:retryTransition",
+            AdminOperation(&RetryTransitionRecoveryV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/siteReplication:addSites",
+            AdminOperation(&AddReplicationSitesV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/siteReplication:removeSites",
+            AdminOperation(&RemoveReplicationSitesV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/siteReplication:repair",
+            AdminOperation(&RepairSiteReplicationV5Handler),
+        ),
+        (Method::POST, "/v5/buckets:provision", AdminOperation(&ProvisionBucketV5Handler)),
+        (
+            Method::POST,
+            "/v5/bucketSetups/{setup}:resume",
+            AdminOperation(&ResumeBucketProvisioningV5Handler),
+        ),
+        (Method::POST, "/v5/iamImports", AdminOperation(&CreateIamImportV5Handler)),
+        (Method::POST, "/v5/uploads", AdminOperation(&CreateUpload)),
+        (Method::GET, "/v5/uploads/{upload}", AdminOperation(&GetUpload)),
+        (Method::DELETE, "/v5/uploads/{upload}", AdminOperation(&DeleteUpload)),
+        (Method::PUT, "/media/v5/uploads/{upload}", AdminOperation(&WriteUpload)),
+        (Method::POST, "/v5/iamExports", AdminOperation(&CreateIamExport)),
+        (Method::GET, "/v5/artifacts/{artifact}", AdminOperation(&GetArtifact)),
+        (Method::GET, "/media/v5/artifacts/{artifact}", AdminOperation(&DownloadArtifact)),
+        (
+            Method::POST,
+            "/v5/operations/{operation}:cancel",
+            AdminOperation(&CancelOperationV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/operations/{operation}/results",
+            AdminOperation(&ListOperationResultsV5Handler),
+        ),
+        (Method::GET, "/v5/buckets/{bucket}/quota", AdminOperation(&GetBucketQuotaV5Handler)),
+        (Method::PATCH, "/v5/buckets/{bucket}/quota", AdminOperation(&UpdateBucketQuotaV5Handler)),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/quota:clear",
+            AdminOperation(&ClearBucketQuotaV5Handler),
+        ),
+        (Method::GET, "/v5/account", AdminOperation(&GetAccountV5Handler)),
+        (Method::GET, "/v5/account/usage", AdminOperation(&GetAccountUsageV5Handler)),
+        (Method::GET, "/v5/account/adminStatus", AdminOperation(&GetAccountAdminStatusV5Handler)),
+        (Method::GET, "/v5/account/mfa", AdminOperation(&GetAccountMfaV5Handler)),
+        (Method::POST, "/v5/account:changePassword", AdminOperation(&ChangeOwnPasswordHandler::V5)),
+        (Method::POST, "/v5/account/mfa:enroll", AdminOperation(&AccountMfaEnrollHandler::V5)),
+        (Method::POST, "/v5/account/mfa:activate", AdminOperation(&AccountMfaActivateHandler::V5)),
+        (Method::POST, "/v5/account/mfa:disable", AdminOperation(&AccountMfaDisableHandler::V5)),
+        (
+            Method::POST,
+            "/v5/account/mfa:regenerateRecoveryCodes",
+            AdminOperation(&AccountMfaRecoveryCodesHandler::V5),
+        ),
+        (Method::POST, "/v5/account:beginMfaChallenge", AdminOperation(&BeginMfaChallengeV5Handler)),
+        (
+            Method::POST,
+            "/v5/account:checkPermissions",
+            AdminOperation(&CheckAccountPermissionsV5Handler),
+        ),
+        (Method::GET, "/v5/users", AdminOperation(&ListUsersV5Handler)),
+        (Method::POST, "/v5/users/{user}:setAccess", AdminOperation(&SetUserAccessV5Handler)),
+        (Method::POST, "/v5/users", AdminOperation(&UserCredentialV5Handler::Create)),
+        (
+            Method::POST,
+            "/v5/users/{user}:resetSecret",
+            AdminOperation(&UserCredentialV5Handler::Reset),
+        ),
+        (Method::GET, "/v5/users/{user}", AdminOperation(&GetUserV5Handler)),
+        (Method::DELETE, "/v5/users/{user}", AdminOperation(&UserMutationV5Handler::Delete)),
+        (Method::POST, "/v5/users/{user}:enable", AdminOperation(&UserMutationV5Handler::Enable)),
+        (Method::POST, "/v5/users/{user}:disable", AdminOperation(&UserMutationV5Handler::Disable)),
+        (Method::GET, "/v5/users/{user}/mfa", AdminOperation(&GetUserMfaV5Handler)),
+        (Method::POST, "/v5/users/{user}:resetMfa", AdminOperation(&ResetUserMfaV5Handler)),
+        (Method::GET, "/v5/serviceAccounts", AdminOperation(&ListServiceAccountsV5Handler)),
+        (
+            Method::GET,
+            "/v5/serviceAccounts/{service_account}",
+            AdminOperation(&GetServiceAccountV5Handler),
+        ),
+        (Method::POST, "/v5/serviceAccounts", AdminOperation(&ServiceAccountWriteV5Handler::Create)),
+        (
+            Method::POST,
+            "/v5/serviceAccounts:issue",
+            AdminOperation(&ServiceAccountWriteV5Handler::Issue),
+        ),
+        (
+            Method::PATCH,
+            "/v5/serviceAccounts/{service_account}",
+            AdminOperation(&ServiceAccountWriteV5Handler::Update),
+        ),
+        (
+            Method::POST,
+            "/v5/serviceAccounts/{service_account}:rotateSecret",
+            AdminOperation(&ServiceAccountWriteV5Handler::RotateSecret),
+        ),
+        (
+            Method::DELETE,
+            "/v5/serviceAccounts/{service_account}",
+            AdminOperation(&ServiceAccountWriteV5Handler::Delete),
+        ),
+        (Method::GET, "/v5/accessKeys", AdminOperation(&ListAccessKeysV5Handler)),
+        (Method::GET, "/v5/accessKeys/{key}", AdminOperation(&GetAccessKeyV5Handler)),
+        (Method::POST, "/v5/accessKeys:search", AdminOperation(&SearchAccessKeysV5Handler)),
+        (
+            Method::GET,
+            "/v5/temporaryAccounts/{temporary_account}",
+            AdminOperation(&GetTemporaryAccountV5Handler),
+        ),
+        (Method::GET, "/v5/oidcRuntime", AdminOperation(&super::oidc::GetOidcRuntimeV5Handler {})),
+        (Method::GET, "/v5/identityProviders", AdminOperation(&ListIdentityProvidersV5Handler)),
+        (
+            Method::GET,
+            "/v5/identityProviders/{provider}",
+            AdminOperation(&GetIdentityProviderV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/identityProviders",
+            AdminOperation(&IdentityProviderWriteV5Handler::Create),
+        ),
+        (
+            Method::PATCH,
+            "/v5/identityProviders/{provider}",
+            AdminOperation(&IdentityProviderWriteV5Handler::Update),
+        ),
+        (
+            Method::DELETE,
+            "/v5/identityProviders/{provider}",
+            AdminOperation(&IdentityProviderWriteV5Handler::Delete),
+        ),
+        (
+            Method::POST,
+            "/v5/identityProviders:validate",
+            AdminOperation(&IdentityProviderWriteV5Handler::Validate),
+        ),
+        (
+            Method::POST,
+            "/v5/identityProviders/{provider}:revokeTokens",
+            AdminOperation(&IdentityProviderWriteV5Handler::RevokeTokens),
+        ),
+        (
+            Method::POST,
+            "/v5/policyBindings:batchReplace",
+            AdminOperation(&PrincipalBatchV5Handler::ReplaceBindings),
+        ),
+        (
+            Method::POST,
+            "/v5/users:batchDelete",
+            AdminOperation(&PrincipalBatchV5Handler::DeleteUsers),
+        ),
+        (
+            Method::POST,
+            "/v5/serviceAccounts:batchDelete",
+            AdminOperation(&PrincipalBatchV5Handler::DeleteServiceAccounts),
+        ),
+        (Method::GET, "/v5/groups", AdminOperation(&ListGroupsV5Handler)),
+        (Method::POST, "/v5/groups", AdminOperation(&CreateGroupV5Handler)),
+        (
+            Method::POST,
+            "/v5/groups:batchModifyMembers",
+            AdminOperation(&BatchModifyGroupMembersV5Handler),
+        ),
+        (Method::GET, "/v5/groups/{group}", AdminOperation(&GetGroupV5Handler)),
+        (Method::DELETE, "/v5/groups/{group}", AdminOperation(&DeleteGroupV5Handler)),
+        (
+            Method::POST,
+            "/v5/groups/{group}:addMembers",
+            AdminOperation(&GroupMutationV5Handler::AddMembers),
+        ),
+        (
+            Method::POST,
+            "/v5/groups/{group}:removeMembers",
+            AdminOperation(&GroupMutationV5Handler::RemoveMembers),
+        ),
+        (Method::POST, "/v5/groups/{group}:enable", AdminOperation(&GroupMutationV5Handler::Enable)),
+        (
+            Method::POST,
+            "/v5/groups/{group}:disable",
+            AdminOperation(&GroupMutationV5Handler::Disable),
+        ),
+        (Method::GET, "/v5/policies", AdminOperation(&ListPoliciesV5Handler)),
+        (Method::POST, "/v5/policies", AdminOperation(&CreatePolicyV5Handler)),
+        (Method::GET, "/v5/policies/{policy}", AdminOperation(&GetPolicyV5Handler)),
+        (Method::PATCH, "/v5/policies/{policy}", AdminOperation(&UpdatePolicyV5Handler)),
+        (Method::DELETE, "/v5/policies/{policy}", AdminOperation(&DeletePolicyV5Handler)),
+        (Method::POST, "/v5/policyBindings:search", AdminOperation(&SearchPolicyBindingsV5Handler)),
+        (Method::POST, "/v5/policyBindings:attach", AdminOperation(&AttachPoliciesV5Handler)),
+        (Method::POST, "/v5/policyBindings:detach", AdminOperation(&DetachPoliciesV5Handler)),
+        (
+            Method::POST,
+            "/v5/policyBindings:replace",
+            AdminOperation(&ReplacePolicyBindingsV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/configuration/directives",
+            AdminOperation(&GetConfigurationDirectivesHandler),
+        ),
+        (
+            Method::PUT,
+            "/v5/configuration/directives",
+            AdminOperation(&UpdateConfigurationDirectivesHandler),
+        ),
+        (Method::GET, "/v5/deleteResidueInspection", AdminOperation(&InspectDeleteResidueV5Handler)),
+        (Method::GET, "/v5/configuration", AdminOperation(&GetConfigurationV5Handler)),
+        (Method::PATCH, "/v5/configuration", AdminOperation(&UpdateConfigurationV5Handler)),
+        (
+            Method::POST,
+            "/v5/configRevisions/{revision}:restore",
+            AdminOperation(&RestoreConfigRevisionV5Handler),
+        ),
+        (Method::POST, "/v5/configRevisions:purge", AdminOperation(&PurgeConfigRevisionsV5Handler)),
+        (Method::GET, "/v5/configSections/{section}", AdminOperation(&GetConfigSectionV5Handler)),
+        (
+            Method::PATCH,
+            "/v5/configSections/{section}",
+            AdminOperation(&UpdateConfigSectionV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/configSections/{section}:reset",
+            AdminOperation(&ResetConfigSectionV5Handler),
+        ),
+        (Method::GET, "/v5/configSchemas/{schema}", AdminOperation(&GetConfigSchemaV5Handler)),
+        (Method::GET, "/v5/configRevisions", AdminOperation(&ListConfigRevisionsV5Handler)),
+        (Method::GET, "/v5/storageUnits", AdminOperation(&GetStorageUnitsV5Handler)),
+        (Method::PATCH, "/v5/storageUnits", AdminOperation(&UpdateStorageUnitsV5Handler)),
+        (Method::GET, "/v5/moduleSwitches", AdminOperation(&GetModuleSwitchesV5Handler)),
+        (Method::PATCH, "/v5/moduleSwitches", AdminOperation(&UpdateModuleSwitchesV5Handler)),
+        (Method::GET, "/v5/extensions", AdminOperation(&ListExtensionsV5Handler)),
+        (Method::GET, "/v5/extensionInstances", AdminOperation(&ListExtensionInstancesV5Handler)),
+        (Method::GET, "/v5/plugins", AdminOperation(&ListPluginsV5Handler)),
+        (Method::GET, "/v5/pluginInstances", AdminOperation(&ListPluginInstancesV5Handler)),
+        (Method::GET, "/v5/pluginInstances/{instance}", AdminOperation(&GetPluginInstanceV5Handler)),
+        (Method::POST, "/v5/pluginInstances", AdminOperation(&CreatePluginInstanceV5Handler)),
+        (
+            Method::PATCH,
+            "/v5/pluginInstances/{instance}",
+            AdminOperation(&UpdatePluginInstanceV5Handler),
+        ),
+        (
+            Method::DELETE,
+            "/v5/pluginInstances/{instance}",
+            AdminOperation(&DeletePluginInstanceV5Handler),
+        ),
+        (Method::GET, "/v5/auditTargets", AdminOperation(&ListAuditTargetsV5Handler)),
+        (Method::GET, "/v5/notificationTargets", AdminOperation(&ListNotificationTargetsV5Handler)),
+        (Method::POST, "/v5/auditTargets", AdminOperation(&CreateAuditTargetV5Handler)),
+        (Method::PATCH, "/v5/auditTargets/{target}", AdminOperation(&UpdateAuditTargetV5Handler)),
+        (Method::DELETE, "/v5/auditTargets/{target}", AdminOperation(&DeleteAuditTargetV5Handler)),
+        (
+            Method::POST,
+            "/v5/notificationTargets",
+            AdminOperation(&CreateNotificationTargetV5Handler),
+        ),
+        (
+            Method::PATCH,
+            "/v5/notificationTargets/{target}",
+            AdminOperation(&UpdateNotificationTargetV5Handler),
+        ),
+        (
+            Method::DELETE,
+            "/v5/notificationTargets/{target}",
+            AdminOperation(&DeleteNotificationTargetV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/notificationTargets/{target}/subscriptions",
+            AdminOperation(&ListTargetSubscriptionsV5Handler),
+        ),
+        (Method::GET, "/v5/buckets/{bucket}/kvOverview", AdminOperation(&GetKvOverviewV5Handler)),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/kvEntries:verifyRead",
+            AdminOperation(&VerifyKvEntryReadV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/buckets/{bucket}/quotaStats",
+            AdminOperation(&GetBucketQuotaStatsV5Handler),
+        ),
+        (Method::GET, "/v5/runtimeCapabilities", AdminOperation(&GetRuntimeCapabilitiesV5Handler)),
+        (Method::GET, "/v5/releaseInfo", AdminOperation(&GetReleaseInfoV5Handler)),
+        (Method::GET, "/v5/cluster", AdminOperation(&GetClusterV5Handler)),
+        (Method::GET, "/v5/pools", AdminOperation(&PoolRead::ListPools)),
+        (Method::GET, "/v5/pools/{pool}", AdminOperation(&PoolRead::GetPool)),
+        (Method::GET, "/v5/poolMaintenance", AdminOperation(&PoolRead::GetPoolMaintenance)),
+        (Method::GET, "/v5/decommissions", AdminOperation(&PoolRead::ListDecommissions)),
+        (Method::POST, "/v5/pools:checkConfig", AdminOperation(&CheckPoolConfigV5Handler)),
+        (Method::POST, "/v5/pools:enterMaintenance", AdminOperation(&EnterPoolMaintenanceV5Handler)),
+        (Method::POST, "/v5/pools:exitMaintenance", AdminOperation(&ExitPoolMaintenanceV5Handler)),
+        (Method::POST, "/v5/pools:preflightReload", AdminOperation(&PreflightPoolReloadV5Handler)),
+        (Method::POST, "/v5/pools:reload", AdminOperation(&ReloadPoolsV5Handler)),
+        (Method::POST, "/v5/nodes/{node}:restart", AdminOperation(&RestartNodeV5Handler)),
+        (Method::POST, "/v5/nodes/{node}:stop", AdminOperation(&StopNodeV5Handler)),
+        (Method::POST, "/v5/nodes/{node}:freeze", AdminOperation(&FreezeNodeV5Handler)),
+        (Method::POST, "/v5/nodes/{node}:unfreeze", AdminOperation(&UnfreezeNodeV5Handler)),
+        (Method::POST, "/v5/objectDataCache:flush", AdminOperation(&FlushObjectDataCacheV5Handler)),
+        (Method::POST, "/v5/scanner:resetCycle", AdminOperation(&ResetScannerCycleV5Handler)),
+        (Method::POST, "/v5/scanner:resetUsage", AdminOperation(&ResetScannerUsageV5Handler)),
+        (Method::POST, "/v5/decommissions", AdminOperation(&CreateDecommissionV5Handler)),
+        (
+            Method::POST,
+            "/v5/decommissions/{decommission}:cancel",
+            AdminOperation(&CancelDecommissionV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/decommissions/{decommission}:clear",
+            AdminOperation(&ClearDecommissionV5Handler),
+        ),
+        (Method::POST, "/v5/cluster:startRebalance", AdminOperation(&StartRebalanceV5Handler)),
+        (Method::POST, "/v5/speedTests", AdminOperation(&CreateSpeedTestV5Handler)),
+        (Method::POST, "/v5/diagnosticReports", AdminOperation(&CreateDiagnosticReportV5Handler)),
+        (Method::POST, "/v5/healJobs", AdminOperation(&CreateHealJobV5Handler)),
+        (Method::GET, "/v5/healJobs/{job}", AdminOperation(&GetHealJobV5Handler)),
+        (Method::POST, "/v5/healJobs/{job}:cancel", AdminOperation(&CancelHealJobV5Handler)),
+        (
+            Method::GET,
+            "/v5/healResponsibilities",
+            AdminOperation(&ListHealResponsibilitiesV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/nodes/{node}/healResponsibilities",
+            AdminOperation(&ListNodeHealResponsibilitiesV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/nodes/{node}/healResponsibilities/{responsibility}",
+            AdminOperation(&GetNodeHealResponsibilityV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/healResponsibilities/{responsibility}:refresh",
+            AdminOperation(&RefreshHealResponsibilityV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/healResponsibilities/{responsibility}:recheck",
+            AdminOperation(&RecheckHealResponsibilityV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/healResponsibilities/{responsibility}:acceptUnverifiedRisk",
+            AdminOperation(&AcceptHealUnverifiedRiskV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/nodes/{node}/healResponsibilities/{responsibility}:refresh",
+            AdminOperation(&RefreshNodeHealResponsibilityV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/nodes/{node}/healResponsibilities/{responsibility}:recheck",
+            AdminOperation(&RecheckNodeHealResponsibilityV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/nodes/{node}/healResponsibilities/{responsibility}:acceptUnverifiedRisk",
+            AdminOperation(&AcceptNodeHealUnverifiedRiskV5Handler),
+        ),
+        (Method::GET, "/v5/topLocks", AdminOperation(&GetTopLocksV5Handler)),
+        (Method::GET, "/v5/locks", AdminOperation(&ListLocksV5Handler {})),
+        (Method::POST, "/v5/locks/{lock}:forceUnlock", AdminOperation(&ForceUnlockV5Handler {})),
+        (Method::GET, "/v5/deleteResidues", AdminOperation(&ListDeleteResiduesV5Handler)),
+        (Method::GET, "/v5/deleteResidues/{residue}", AdminOperation(&GetDeleteResidueV5Handler)),
+        (
+            Method::POST,
+            "/v5/deleteResidues/{residue}:discard",
+            AdminOperation(&DiscardDeleteResidueV5Handler),
+        ),
+        (Method::GET, "/v5/logEntries", AdminOperation(&ListObservationsV5Handler::LogEntries)),
+        (Method::GET, "/v5/traceEntries", AdminOperation(&ListObservationsV5Handler::TraceEntries)),
+        (
+            Method::GET,
+            "/v5/metricSamples",
+            AdminOperation(&ListObservationsV5Handler::MetricSamples),
+        ),
+        (Method::GET, "/v5/rebalance", AdminOperation(&PoolRead::GetRebalance)),
+        (Method::GET, "/v5/kms", AdminOperation(&GetKmsV5Handler)),
+        (Method::POST, "/v5/kms:configure", AdminOperation(&KmsConfigurationV5Handler::Configure)),
+        (
+            Method::POST,
+            "/v5/kms:reconfigure",
+            AdminOperation(&KmsConfigurationV5Handler::Reconfigure),
+        ),
+        (Method::POST, "/v5/kms:start", AdminOperation(&KmsServiceV5Handler::Start)),
+        (Method::POST, "/v5/kms:stop", AdminOperation(&KmsServiceV5Handler::Stop)),
+        (Method::POST, "/v5/kms:reload", AdminOperation(&KmsServiceV5Handler::Reload)),
+        (Method::POST, "/v5/kms:clearCache", AdminOperation(&KmsServiceV5Handler::ClearCache)),
+        (Method::GET, "/v5/kms/status", AdminOperation(&GetKmsStatusV5Handler)),
+        (Method::GET, "/v5/kms/config", AdminOperation(&GetKmsConfigV5Handler)),
+        (Method::PATCH, "/v5/kms/config", AdminOperation(&UpdateKmsConfigV5Handler)),
+        (Method::GET, "/v5/kmsKeys", AdminOperation(&ListKmsKeysV5Handler)),
+        (Method::GET, "/v5/kmsKeys/{key}", AdminOperation(&GetKmsKeyV5Handler)),
+        (Method::POST, "/v5/kmsKeys", AdminOperation(&CreateKmsKeyV5Handler)),
+        (Method::PATCH, "/v5/kmsKeys/{key}", AdminOperation(&KmsMetadataV5Handler::Update)),
+        (Method::POST, "/v5/kmsKeys/{key}:addTags", AdminOperation(&KmsMetadataV5Handler::AddTags)),
+        (
+            Method::POST,
+            "/v5/kmsKeys/{key}:removeTags",
+            AdminOperation(&KmsMetadataV5Handler::RemoveTags),
+        ),
+        (Method::POST, "/v5/kmsKeys/{key}:enable", AdminOperation(&KeyLifecycleV5Handler::Enable)),
+        (Method::POST, "/v5/kmsKeys/{key}:disable", AdminOperation(&KeyLifecycleV5Handler::Disable)),
+        (
+            Method::POST,
+            "/v5/kmsKeys/{key}:scheduleDeletion",
+            AdminOperation(&KeyLifecycleV5Handler::ScheduleDeletion),
+        ),
+        (
+            Method::POST,
+            "/v5/kmsKeys/{key}:cancelDeletion",
+            AdminOperation(&KeyLifecycleV5Handler::CancelDeletion),
+        ),
+        (Method::POST, "/v5/kmsKeys/{key}:rotate", AdminOperation(&RotateKmsKeyV5Handler)),
+        (Method::POST, "/v5/kmsKeys/{key}:destroy", AdminOperation(&OneShotKmsV5Handler::Destroy)),
+        (
+            Method::POST,
+            "/v5/kmsKeys/{key}:generateDataKey",
+            AdminOperation(&OneShotKmsV5Handler::GenerateDataKey),
+        ),
+        (Method::GET, "/v5/kms/backupStatus", AdminOperation(&GetKmsBackupStatusV5Handler)),
+        (Method::POST, "/v5/pluginDelegations", AdminOperation(&PluginDelegationV5Handler::Create)),
+        (
+            Method::GET,
+            "/v5/pluginDelegations/{delegation}",
+            AdminOperation(&PluginDelegationV5Handler::Get),
+        ),
+        (
+            Method::POST,
+            "/v5/pluginDelegations/{delegation}:revoke",
+            AdminOperation(&PluginDelegationV5Handler::Revoke),
+        ),
+        (
+            Method::POST,
+            "/v5/pluginDelegations/{delegation}:issueAttempt",
+            AdminOperation(&Issue::V5),
+        ),
+        (
+            Method::POST,
+            "/v5/pluginDelegations/{delegation}/runs",
+            AdminOperation(&PluginRunV5Handler::Create),
+        ),
+        (
+            Method::GET,
+            "/v5/pluginDelegations/{delegation}/runs/{run}",
+            AdminOperation(&PluginRunV5Handler::Get),
+        ),
+        (
+            Method::GET,
+            "/v5/pluginDelegations/{delegation}/runs",
+            AdminOperation(&PluginRunV5Handler::List),
+        ),
+        (
+            Method::GET,
+            "/v5/pluginDelegations/{delegation}/runs/{run}/events",
+            AdminOperation(&PluginRunV5Handler::Events),
+        ),
+        (
+            Method::POST,
+            "/v5/pluginDelegations/{delegation}/runs/{run}:cancel",
+            AdminOperation(&PluginRunV5Handler::Cancel),
+        ),
+        (
+            Method::POST,
+            "/v5/pluginDelegations/{delegation}/runs/{run}:replay",
+            AdminOperation(&PluginRunV5Handler::Replay),
+        ),
+        (Method::GET, "/v5/gatewayKeyInventory", AdminOperation(&GetGatewayKeyInventoryV5Handler)),
+        (Method::POST, "/v5/inspectionArchives", AdminOperation(&CreateInspectionArchiveV5Handler)),
+        (Method::GET, "/v5/tlsCertificate", AdminOperation(&GetTlsCertificateV5Handler)),
+        (
+            Method::POST,
+            "/v5/tlsCertificate:publish",
+            AdminOperation(&PublishTlsCertificateV5Handler),
+        ),
+        (Method::GET, "/v5/kms/rekeyStatus", AdminOperation(&GetKmsRekeyStatusV5Handler)),
+        (
+            Method::GET,
+            "/v5/kms/localBackupStatus",
+            AdminOperation(&GetKmsLocalBackupStatusV5Handler),
+        ),
+        (Method::POST, "/v5/kmsLocalBackups", AdminOperation(&KmsBackupV5Handler::LocalBackup)),
+        (
+            Method::POST,
+            "/v5/kmsLocalRestores:validate",
+            AdminOperation(&KmsBackupV5Handler::LocalValidate),
+        ),
+        (Method::POST, "/v5/kmsLocalRestores", AdminOperation(&KmsBackupV5Handler::LocalRestore)),
+        (
+            Method::POST,
+            "/v5/kmsLocalRestores:abort",
+            AdminOperation(&KmsBackupV5Handler::LocalAbort),
+        ),
+        (Method::POST, "/v5/kmsBackups", AdminOperation(&KmsBackupV5Handler::Backup)),
+        (Method::POST, "/v5/kmsRestores:validate", AdminOperation(&KmsBackupV5Handler::Validate)),
+        (Method::POST, "/v5/kmsRestores", AdminOperation(&KmsBackupV5Handler::Restore)),
+        (
+            Method::POST,
+            "/v5/kmsRestores/{restore}:abort",
+            AdminOperation(&KmsBackupV5Handler::Abort),
+        ),
+        (Method::POST, "/v5/kms:rekey", AdminOperation(&RekeyKmsV5Handler)),
+        (Method::GET, "/v5/storage", AdminOperation(&GetStorageV5Handler)),
+        (Method::GET, "/v5/clusterSnapshot", AdminOperation(&GetClusterSnapshotV5Handler)),
+        (Method::GET, "/v5/dataUsage", AdminOperation(&GetDataUsageV5Handler)),
+        (Method::GET, "/v5/healthReport", AdminOperation(&GetHealthReportV5Handler)),
+        (Method::GET, "/v5/backgroundHeal", AdminOperation(&GetBackgroundHealV5Handler)),
+        (Method::GET, "/v5/healSummary", AdminOperation(&GetHealSummaryV5Handler)),
+        (Method::GET, "/v5/replacementRecovery", AdminOperation(&GetReplacementRecoveryV5Handler)),
+        (Method::GET, "/v5/objectDataCache", AdminOperation(&GetObjectDataCacheV5Handler)),
+        (Method::GET, "/v5/profilingStatus", AdminOperation(&GetProfilingStatusV5Handler)),
+        (Method::POST, "/v5/profiles", AdminOperation(&CreateProfileV5Handler)),
+        (Method::POST, "/v5/profiles/{profile}:stop", AdminOperation(&StopProfileV5Handler)),
+        (Method::GET, "/v5/tlsDiagnostics", AdminOperation(&GetTlsDiagnosticsV5Handler)),
+        (Method::GET, "/v5/scanner", AdminOperation(&GetScannerV5Handler)),
+        (Method::GET, "/v5/scanner/progress", AdminOperation(&GetScannerProgressV5Handler)),
+        (Method::GET, "/v5/scanner/config", AdminOperation(&GetScannerConfigV5Handler)),
+        (Method::PUT, "/v5/scanner/config", AdminOperation(&UpdateScannerConfigV5Handler)),
+        (Method::GET, "/v5/expiryStatus", AdminOperation(&GetExpiryStatusV5Handler)),
+        (
+            Method::GET,
+            "/v5/usageRecoveryIntents/{intent}",
+            AdminOperation(&GetUsageRecoveryIntentV5Handler),
+        ),
+        (Method::GET, "/v5/siteReplication", AdminOperation(&GetSiteReplicationV5Handler)),
+        (
+            Method::GET,
+            "/v5/siteReplication/status",
+            AdminOperation(&GetSiteReplicationStatusV5Handler),
+        ),
+        (Method::GET, "/v5/siteResyncs/{resync}", AdminOperation(&GetSiteResyncV5Handler)),
+        (Method::GET, "/v5/bucketSummaries", AdminOperation(&ListBucketSummariesV5Handler)),
+        (
+            Method::GET,
+            "/v5/buckets/{bucket}/objectEntries",
+            AdminOperation(&ListObjectEntriesV5Handler),
+        ),
+        (Method::GET, "/v5/buckets/{bucket}/settings", AdminOperation(&GetBucketSettingsV5Handler)),
+        (
+            Method::PATCH,
+            "/v5/buckets/{bucket}/settings",
+            AdminOperation(&UpdateBucketSettingsV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/settings:clear",
+            AdminOperation(&ClearBucketSettingV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/buckets/{bucket}/notifications",
+            AdminOperation(&GetBucketNotificationsV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/notifications:saveRule",
+            AdminOperation(&SaveBucketNotificationRuleV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/notifications:removeRule",
+            AdminOperation(&RemoveBucketNotificationRuleV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/buckets/{bucket}/lifecycle",
+            AdminOperation(&GetBucketLifecycleV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/lifecycle:saveRule",
+            AdminOperation(&SaveBucketLifecycleRuleV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/lifecycle:removeRule",
+            AdminOperation(&RemoveBucketLifecycleRuleV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/buckets/{bucket}/replication",
+            AdminOperation(&GetBucketReplicationV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/buckets/{bucket}/replicationTargets",
+            AdminOperation(&ListReplicationTargetsV5Handler),
+        ),
+        (
+            Method::DELETE,
+            "/v5/buckets/{bucket}/replicationTargets/{target}",
+            AdminOperation(&DeleteReplicationTargetV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/replication:removeRule",
+            AdminOperation(&RemoveBucketReplicationRuleV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/replication:saveRule",
+            AdminOperation(&SaveBucketReplicationRuleV5Handler),
+        ),
+        (
+            Method::GET,
+            "/v5/buckets/{bucket}/migration",
+            AdminOperation(&BucketMigrationRead::Config),
+        ),
+        (
+            Method::GET,
+            "/v5/buckets/{bucket}/migrationStatus",
+            AdminOperation(&BucketMigrationRead::Status),
+        ),
+        (
+            Method::GET,
+            "/v5/buckets/{bucket}/backfill",
+            AdminOperation(&BucketMigrationRead::Backfill),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/backfill:cancel",
+            AdminOperation(&CancelBucketBackfillV5Handler),
+        ),
+        (Method::GET, "/v5/tiers", AdminOperation(&ListTiersV5Handler)),
+        (
+            Method::GET,
+            "/v5/tiers/{tier}/deletionCheck",
+            AdminOperation(&GetTierDeletionCheckV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/objectVersions:search",
+            AdminOperation(&SearchObjectVersionsV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/buckets/{bucket}/objects:inspect",
+            AdminOperation(&InspectObjectV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:checkKeys",
+            AdminOperation(&CheckVectorKeysV5Handler),
+        ),
+        (
+            Method::POST,
+            "/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:queryByKey",
+            AdminOperation(&QueryVectorsByKeyV5Handler),
+        ),
+        (Method::GET, "/v5/serverLicense", AdminOperation(&GetServerLicenseV5Handler)),
+        (Method::POST, "/v5/serverLicense:import", AdminOperation(&ImportServerLicenseV5Handler)),
+    ] {
+        router.insert(method, &format!("{ADMIN_PREFIX}{path}"), operation)?;
     }
     Ok(())
 }
