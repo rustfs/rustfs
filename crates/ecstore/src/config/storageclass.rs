@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::kv;
 use crate::error::{Error, Result};
-use rustfs_config::server_config::{KV, KVS};
+use rustfs_config::server_config::KVS;
 use serde::{Deserialize, Serialize};
 use std::env::{self, VarError};
 use std::sync::LazyLock;
@@ -181,26 +182,10 @@ pub static DEFAULT_INLINE_BLOCK: usize = 128 * 1024;
 
 pub static DEFAULT_KVS: LazyLock<KVS> = LazyLock::new(|| {
     let kvs = vec![
-        KV {
-            key: CLASS_STANDARD.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: CLASS_RRS.to_owned(),
-            value: DEFAULT_RRS_STORAGE_CLASS.to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: OPTIMIZE.to_owned(),
-            value: "availability".to_owned(),
-            hidden_if_empty: false,
-        },
-        KV {
-            key: INLINE_BLOCK.to_owned(),
-            value: "".to_owned(),
-            hidden_if_empty: true,
-        },
+        kv(CLASS_STANDARD, "", false),
+        kv(CLASS_RRS, DEFAULT_RRS_STORAGE_CLASS, false),
+        kv(OPTIMIZE, "availability", false),
+        kv(INLINE_BLOCK, "", true),
     ];
 
     KVS(kvs)
