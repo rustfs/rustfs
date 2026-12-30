@@ -567,6 +567,7 @@ impl HealObjectLockKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DanglingDeleteSafety {
     UnsafeToDelete,
+    Inconclusive,
     NoRecoverableCandidate,
 }
 
@@ -2310,11 +2311,19 @@ impl SetDisks {
                                 Self::read_metadata(&disks, "", bucket, object, version_id, true, true, false)
                                     .await?
                                     .into_legacy();
-                            if self
+                            let safety = self
                                 .dangling_delete_safety(bucket, object, &delete_guard_metadata, &delete_guard_errs, &disks)
-                                .await?
-                                == DanglingDeleteSafety::UnsafeToDelete
-                            {
+                                .await?;
+                            if safety != DanglingDeleteSafety::NoRecoverableCandidate {
+                                if safety == DanglingDeleteSafety::UnsafeToDelete
+                                    && cannot_heal_err == DiskError::ErasureReadQuorum
+                                {
+                                    result.read_quorum_failure_scope = read_quorum_failure_scope(
+                                        self.set_drive_count,
+                                        &errs,
+                                        data_errs_by_part.values().map(Vec::as_slice),
+                                    );
+                                }
                                 return Ok((result, Some(cannot_heal_err)));
                             }
 
@@ -3321,16 +3330,21 @@ impl SetDisks {
                     return Ok((result, Some(err)));
                 }
 
-                if self
+                let safety = self
                     .dangling_delete_safety(bucket, object, &parts_metadata, &errs, &disks)
-                    .await?
-                    == DanglingDeleteSafety::UnsafeToDelete
-                {
-                    return Ok((
-                        self.default_heal_result(FileInfo::default(), &errs, bucket, object, version_id)
-                            .await,
-                        Some(err),
-                    ));
+                    .await?;
+                if safety != DanglingDeleteSafety::NoRecoverableCandidate {
+                    let mut item = self
+                        .default_heal_result(FileInfo::default(), &errs, bucket, object, version_id)
+                        .await;
+                    if safety == DanglingDeleteSafety::UnsafeToDelete
+                        && regeneration != VersionRegeneration::Inconclusive
+                        && err == DiskError::ErasureReadQuorum
+                    {
+                        item.read_quorum_failure_scope =
+                            read_quorum_failure_scope(self.set_drive_count, &errs, std::iter::empty());
+                    }
+                    return Ok((item, Some(err)));
                 }
 
                 let data_errs_by_part = HashMap::new();
@@ -4167,7 +4181,7 @@ impl SetDisks {
                 )
             })
         {
-            return Ok(DanglingDeleteSafety::UnsafeToDelete);
+            return Ok(DanglingDeleteSafety::Inconclusive);
         }
 
         let mut candidates = Vec::<RecoverableMetaCandidate>::with_capacity(parts_metadata.len());
@@ -4212,7 +4226,7 @@ impl SetDisks {
                 #[cfg(not(test))]
                 let _ = disk_index;
                 let Some(disk) = disk else {
-                    return Ok(DanglingDeleteSafety::UnsafeToDelete);
+                    return Ok(DanglingDeleteSafety::Inconclusive);
                 };
                 #[cfg(test)]
                 let check_result = match injected_dangling_check_parts_error(bucket, object, disk_index) {
@@ -4223,17 +4237,20 @@ impl SetDisks {
                 let check_result = disk.check_parts(bucket, object, &candidate.file_info).await;
 
                 match check_result {
+                    Ok(resp)
+                        if resp.results.len() != candidate.file_info.parts.len()
+                            || resp.results.iter().any(|code| {
+                                !matches!(*code, CHECK_PART_SUCCESS | CHECK_PART_FILE_NOT_FOUND | CHECK_PART_FILE_CORRUPT)
+                            }) =>
+                    {
+                        return Ok(DanglingDeleteSafety::Inconclusive);
+                    }
                     Ok(resp) if !resp.results.is_empty() && resp.results.iter().all(|result| *result == CHECK_PART_SUCCESS) => {
                         candidate.data_count += 1;
                     }
                     Ok(_) => {}
-                    Err(
-                        DiskError::FileNotFound
-                        | DiskError::FileVersionNotFound
-                        | DiskError::PathNotFound
-                        | DiskError::VolumeNotFound,
-                    ) => {}
-                    Err(_) => return Ok(DanglingDeleteSafety::UnsafeToDelete),
+                    Err(DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::PathNotFound) => {}
+                    Err(_) => return Ok(DanglingDeleteSafety::Inconclusive),
                 }
             }
         }
@@ -6012,6 +6029,17 @@ mod heal_result_report_tests {
 
     #[test]
     fn read_quorum_failure_scope_requires_complete_object_evidence() {
+        use std::io::ErrorKind;
+        for kind in [ErrorKind::TimedOut, ErrorKind::ConnectionReset, ErrorKind::Other] {
+            let status = crate::io_support::shard_integrity::deep_read_status(&kind.into());
+            assert_eq!(status, Err(DiskError::ErasureReadQuorum));
+        }
+        for kind in [ErrorKind::InvalidData, ErrorKind::UnexpectedEof] {
+            assert_eq!(
+                crate::io_support::shard_integrity::deep_read_status(&kind.into()),
+                Ok(crate::disk::CHECK_PART_FILE_CORRUPT)
+            );
+        }
         use crate::disk::{CHECK_PART_DISK_NOT_FOUND, CHECK_PART_UNKNOWN};
         let mut errors = vec![None; 16];
         for error in &mut errors[4..] {
@@ -9962,7 +9990,7 @@ mod heal_result_report_tests {
             DanglingDeleteSafety::UnsafeToDelete
         );
 
-        let (_, err) = set
+        let (item, err) = set
             .heal_object(
                 bucket,
                 object,
@@ -9975,6 +10003,7 @@ mod heal_result_report_tests {
             )
             .await
             .expect("unsafe dangling state should be reported without deletion");
+        assert_eq!(item.read_quorum_failure_scope, ReadQuorumFailureScope::Object);
         assert_eq!(err, Some(DiskError::ErasureReadQuorum));
         let surviving = disks[0]
             .as_ref()
@@ -10839,7 +10868,7 @@ mod heal_result_report_tests {
                 set.dangling_delete_safety(bucket, object, &metadata, &errs, &disks)
                     .await
                     .expect("metadata read uncertainty should be classified"),
-                DanglingDeleteSafety::UnsafeToDelete
+                DanglingDeleteSafety::Inconclusive
             );
         }
     }

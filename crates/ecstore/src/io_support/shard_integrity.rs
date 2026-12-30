@@ -30,6 +30,14 @@ use tokio::sync::Mutex;
 const MEMORY_LIMIT: usize = 1024 * 1024;
 const COPY_CHUNK_SIZE: usize = 64 * 1024;
 
+pub(crate) fn deep_read_status(error: &io::Error) -> crate::disk::error::Result<usize> {
+    if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) {
+        Ok(crate::disk::CHECK_PART_FILE_CORRUPT)
+    } else {
+        Err(crate::disk::error::DiskError::ErasureReadQuorum)
+    }
+}
+
 fn corrupt() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "shard integrity verification failed")
 }
@@ -803,13 +811,19 @@ impl PartProofReader {
             .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?
         };
         if let [_] = self.sources.as_slice() {
-            return read(preferred, window).await.map_err(|_| corrupt());
+            return read(preferred, window).await;
         }
         let primary = read(preferred, window);
         tokio::pin!(primary);
+        let mut unavailable = None;
         let mut primary_pending = match tokio::time::timeout(std::time::Duration::from_millis(50), primary.as_mut()).await {
             Ok(Ok(record)) => return Ok(record),
-            Ok(_) => false,
+            Ok(Err(error)) => {
+                if deep_read_status(&error).is_err() {
+                    unavailable = Some(error);
+                }
+                false
+            }
             Err(_) => true,
         };
         let mut replicas: FuturesUnordered<_> = (0..self.sources.len())
@@ -824,11 +838,13 @@ impl PartProofReader {
                 }
                 Some(result) = replicas.next() => result,
             };
-            if let Ok(record) = result {
-                return Ok(record);
+            match result {
+                Ok(record) => return Ok(record),
+                Err(error) if deep_read_status(&error).is_err() => unavailable = Some(error),
+                Err(_) => {}
             }
         }
-        Err(corrupt())
+        Err(unavailable.unwrap_or_else(corrupt))
     }
 
     pub(crate) async fn verify(&self, stripe: u32, index: usize, payload: &[u8]) -> io::Result<()> {
@@ -1021,8 +1037,8 @@ pub(crate) async fn verify_deep_parts(
             }))
             .await;
             for (index, result) in results.into_iter().enumerate() {
-                if result.is_err() {
-                    part_status[index] = CHECK_PART_FILE_CORRUPT;
+                if let Err(error) = result {
+                    part_status[index] = deep_read_status(&error)?;
                     readers[index] = None;
                 }
             }
