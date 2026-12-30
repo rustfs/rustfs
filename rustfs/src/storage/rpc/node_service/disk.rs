@@ -2871,7 +2871,7 @@ impl NodeService {
                     .await
                     .map(DeleteRecoveryRpcReply::Inspected),
                 DeleteRecoveryRpcOperation::SettleBounded(operation) => disk
-                    .settle_delete_transaction_bounded(&request.volume, operation)
+                    .settle_delete_transaction_bounded(&request.volume, operation, None)
                     .await
                     .map(DeleteRecoveryRpcReply::SettledBounded),
                 DeleteRecoveryRpcOperation::Settle {
