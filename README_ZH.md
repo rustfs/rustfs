@@ -8,7 +8,13 @@
   <a href="https://www.bestpractices.dev/projects/17421"><img alt="OpenSSF Best Practices" src="https://www.bestpractices.dev/projects/17421/badge" /></a>
   <img alt="GitHub 提交活跃度" src="https://img.shields.io/github/commit-activity/m/rustfs/rustfs"/>
   <img alt="Github 最新提交" src="https://img.shields.io/github/last-commit/rustfs/rustfs"/>
+  <a href="https://discord.gg/NcKBCEJp6P"><img alt="Discord" src="https://img.shields.io/badge/Discord-Join%20Chat-5865F2?logo=discord&logoColor=white" /></a>
+  <a href="https://join.slack.com/t/rustfs-community/shared_invite/zt-4m8x639ra-Kwby7yhTHnKI9XDqVkokdA"><img alt="Slack" src="https://img.shields.io/badge/Slack-Join%20Chat-4A154B?logo=slack&logoColor=white" /></a>
   <a href="https://hellogithub.com/repository/rustfs/rustfs" target="_blank"><img src="https://abroad.hellogithub.com/v1/widgets/recommend.svg?rid=b95bcb72bdc340b68f16fdf6790b7d5b&claim_uid=MsbvjYeLDKAH457&theme=small" alt="Featured｜HelloGitHub" /></a>
+</p>
+
+<p align="center">
+  Discord 将在一个月后关闭，转向 Slack Channel。
 </p>
 
 
@@ -273,6 +279,8 @@ rustfs --help
 - [官方文档](https://docs.rustfs.com) - 必读手册
 - [更新日志](https://github.com/rustfs/rustfs/releases) - 版本变更记录
 - [社区讨论](https://github.com/rustfs/rustfs/discussions) - 社区交流地
+- [Discord](https://discord.gg/NcKBCEJp6P) - 与 RustFS 社区交流。Discord 将在一个月后关闭，转向 Slack Channel。
+- [Slack](https://join.slack.com/t/rustfs-community/shared_invite/zt-4m8x639ra-Kwby7yhTHnKI9XDqVkokdA) - 与 RustFS 社区交流
 
 ## 联系方式
 
