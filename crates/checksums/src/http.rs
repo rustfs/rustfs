@@ -15,11 +15,7 @@
 use crate::base64;
 use http::header::{HeaderMap, HeaderValue};
 
-use crate::Crc64Nvme;
-use crate::{
-    CRC_32_C_NAME, CRC_32_NAME, CRC_64_NVME_NAME, Checksum, Crc32, Crc32c, Md5, SHA_1_NAME, SHA_256_NAME, Sha1, Sha256, Sha512,
-    Xxhash3, Xxhash64, Xxhash128,
-};
+use crate::{CRC_32_C_NAME, CRC_32_NAME, CRC_64_NVME_NAME, Checksum, Md5, SHA_1_NAME, SHA_256_NAME};
 
 // DELIBERATE DUPLICATION of the x-amz-checksum-* names that also exist as
 // AMZ_CHECKSUM_* in rustfs-utils' headers module (crates/utils/src/http/
@@ -71,60 +67,6 @@ pub trait HttpChecksum: Checksum + Send + Sync {
         let size = trailer_name_size_in_bytes + ":".len() + base64_encoded_checksum_size_in_bytes;
 
         size as u64
-    }
-}
-
-impl HttpChecksum for Crc32 {
-    fn header_name(&self) -> &'static str {
-        CRC_32_HEADER_NAME
-    }
-}
-
-impl HttpChecksum for Crc32c {
-    fn header_name(&self) -> &'static str {
-        CRC_32_C_HEADER_NAME
-    }
-}
-
-impl HttpChecksum for Crc64Nvme {
-    fn header_name(&self) -> &'static str {
-        CRC_64_NVME_HEADER_NAME
-    }
-}
-
-impl HttpChecksum for Sha1 {
-    fn header_name(&self) -> &'static str {
-        SHA_1_HEADER_NAME
-    }
-}
-
-impl HttpChecksum for Sha256 {
-    fn header_name(&self) -> &'static str {
-        SHA_256_HEADER_NAME
-    }
-}
-
-impl HttpChecksum for Sha512 {
-    fn header_name(&self) -> &'static str {
-        SHA_512_HEADER_NAME
-    }
-}
-
-impl HttpChecksum for Xxhash3 {
-    fn header_name(&self) -> &'static str {
-        XXHASH_3_HEADER_NAME
-    }
-}
-
-impl HttpChecksum for Xxhash64 {
-    fn header_name(&self) -> &'static str {
-        XXHASH_64_HEADER_NAME
-    }
-}
-
-impl HttpChecksum for Xxhash128 {
-    fn header_name(&self) -> &'static str {
-        XXHASH_128_HEADER_NAME
     }
 }
 
