@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io::{Cursor, Write as _};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Cursor, Write as _};
+use std::path::Path;
 
 use base64_simd::URL_SAFE_NO_PAD;
 use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
 use p256::pkcs8::DecodePrivateKey as _;
 use serde::Serialize;
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use crate::DeviceIdentity;
@@ -109,3 +112,97 @@ pub(super) fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Resul
         .map(|cursor| cursor.into_inner())
         .map_err(|_| ArtifactError::Encoding)
 }
+
+#[derive(Debug)]
+pub(super) enum PublishError {
+    InvalidRequest,
+    AlreadyExists,
+    Cancelled,
+    Io(io::Error),
+    DurabilityAfterCommit(io::Error),
+}
+
+// Only creation and the no-clobber link report a name collision.
+fn create_error(error: io::Error) -> PublishError {
+    if error.kind() == io::ErrorKind::AlreadyExists {
+        PublishError::AlreadyExists
+    } else {
+        PublishError::Io(error)
+    }
+}
+
+pub(super) fn publish<T, E: From<PublishError>>(
+    output: &Path,
+    artifact_uid: &str,
+    bytes: &[u8],
+    cancel: &CancellationToken,
+    receipt: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let filename = output.file_name().ok_or(PublishError::InvalidRequest)?.to_string_lossy();
+    let temporary = parent.join(format!(".{filename}.{artifact_uid}.partial"));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(OUTPUT_MODE);
+    }
+    let mut file = options.open(&temporary).map_err(create_error)?;
+    let saved = (|| {
+        file.write_all(bytes).map_err(PublishError::Io)?;
+        if cancel.is_cancelled() {
+            return Err(PublishError::Cancelled.into());
+        }
+        file.sync_all().map_err(PublishError::Io)?;
+        if cancel.is_cancelled() {
+            return Err(PublishError::Cancelled.into());
+        }
+        // The hard link commits the output. Only the temporary name may be removed after this point.
+        fs::hard_link(&temporary, output).map_err(create_error)?;
+        fs::remove_file(&temporary).map_err(PublishError::DurabilityAfterCommit)?;
+        #[cfg(unix)]
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(PublishError::DurabilityAfterCommit)?;
+        receipt()
+    })();
+    if saved.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    saved
+}
+
+// These producers expose distinct public errors with identical archive and publication variants.
+macro_rules! impl_export_errors {
+    ($error:ident) => {
+        impl From<$crate::diagnostics::artifact::ArtifactError> for $error {
+            fn from(error: $crate::diagnostics::artifact::ArtifactError) -> Self {
+                use $crate::diagnostics::artifact::ArtifactError;
+                match error {
+                    ArtifactError::Signing => Self::Signing,
+                    ArtifactError::Encoding => Self::Encoding,
+                    ArtifactError::Io(error) => Self::Io(error),
+                }
+            }
+        }
+
+        impl From<$crate::diagnostics::artifact::PublishError> for $error {
+            fn from(error: $crate::diagnostics::artifact::PublishError) -> Self {
+                use $crate::diagnostics::artifact::PublishError;
+                match error {
+                    PublishError::InvalidRequest => Self::InvalidRequest,
+                    PublishError::AlreadyExists => Self::AlreadyExists,
+                    PublishError::Cancelled => Self::Cancelled,
+                    PublishError::Io(error) => Self::Io(error),
+                    PublishError::DurabilityAfterCommit(error) => Self::DurabilityAfterCommit(error),
+                }
+            }
+        }
+    };
+}
+
+pub(super) use impl_export_errors;
