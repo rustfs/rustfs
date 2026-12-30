@@ -824,8 +824,11 @@ pub(crate) mod bucket {
     pub(crate) mod metadata_sys {
         pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
             BucketSettingsSnapshot, get_accelerate_config, get_logging_config, get_request_payment_config, get_website_config,
+            update_s3_tagging_config,
         };
-        pub(crate) use crate::storage::storage_api::update_versioned_bucket_replication;
+        pub(crate) use crate::storage::storage_api::{
+            delete_bucket_metadata_config as delete, update_bucket_metadata_config as update, update_versioned_bucket_replication,
+        };
         #[cfg(test)]
         use std::sync::Arc;
 
@@ -852,26 +855,16 @@ pub(crate) mod bucket {
             })
         }
 
-        pub(crate) fn delete<'a>(
-            bucket: &'a str,
-            config_file: &'a str,
-        ) -> super::super::BoxFuture<'a, Result<OffsetDateTime, crate::storage::storage_api::StorageError>> {
-            Box::pin(async move { crate::storage::storage_api::delete_bucket_metadata_config(bucket, config_file).await })
-        }
-
         pub(crate) fn delete_if_incarnation<'a>(
             bucket: &'a str,
             config_file: &'a str,
             expected_incarnation_id: uuid::Uuid,
         ) -> super::super::BoxFuture<'a, Result<OffsetDateTime, crate::storage::storage_api::StorageError>> {
-            Box::pin(async move {
-                crate::storage::storage_api::delete_bucket_metadata_config_if_incarnation(
-                    bucket,
-                    config_file,
-                    Some(expected_incarnation_id),
-                )
-                .await
-            })
+            crate::storage::storage_api::delete_bucket_metadata_config_if_incarnation(
+                bucket,
+                config_file,
+                Some(expected_incarnation_id),
+            )
         }
 
         pub(crate) fn get_bucket_policy<'a>(
@@ -984,44 +977,18 @@ pub(crate) mod bucket {
             )
         }
 
-        pub(crate) fn update_s3_tagging_config<'a>(
-            bucket: &'a str,
-            tagging: Option<PersistedTagging>,
-            expected_incarnation_id: Option<uuid::Uuid>,
-        ) -> super::super::BoxFuture<'a, Result<OffsetDateTime, crate::storage::storage_api::StorageError>> {
-            Box::pin(async move {
-                crate::storage::storage_api::ecstore_bucket::metadata_sys::update_s3_tagging_config(
-                    bucket,
-                    tagging,
-                    expected_incarnation_id,
-                )
-                .await
-            })
-        }
-
-        pub(crate) fn update<'a>(
-            bucket: &'a str,
-            config_file: &'a str,
-            data: Vec<u8>,
-        ) -> super::super::BoxFuture<'a, Result<OffsetDateTime, crate::storage::storage_api::StorageError>> {
-            Box::pin(async move { crate::storage::storage_api::update_bucket_metadata_config(bucket, config_file, data).await })
-        }
-
         pub(crate) fn update_if_incarnation<'a>(
             bucket: &'a str,
             config_file: &'a str,
             data: Vec<u8>,
             expected_incarnation_id: uuid::Uuid,
         ) -> super::super::BoxFuture<'a, Result<OffsetDateTime, crate::storage::storage_api::StorageError>> {
-            Box::pin(async move {
-                crate::storage::storage_api::update_bucket_metadata_config_if_incarnation(
-                    bucket,
-                    config_file,
-                    data,
-                    Some(expected_incarnation_id),
-                )
-                .await
-            })
+            crate::storage::storage_api::update_bucket_metadata_config_if_incarnation(
+                bucket,
+                config_file,
+                data,
+                Some(expected_incarnation_id),
+            )
         }
     }
 

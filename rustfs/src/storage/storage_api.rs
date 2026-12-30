@@ -1492,12 +1492,6 @@ pub(crate) fn get_bucket_notification_config<'a>(
     Box::pin(async move { ecstore_bucket::metadata_sys::get_notification_config(bucket).await })
 }
 
-pub(crate) fn init_bucket_metadata_sys(api: Arc<ECStore>, buckets: Vec<String>) -> BoxFuture<'static, ()> {
-    Box::pin(async move {
-        ecstore_bucket::metadata_sys::init_bucket_metadata_sys(api, buckets).await;
-    })
-}
-
 pub(crate) fn bucket_metadata_runtime_initialized() -> bool {
     ecstore_bucket::metadata_sys::get_global_bucket_metadata_sys().is_some()
 }
@@ -1511,6 +1505,11 @@ pub(crate) fn disk_endpoint(disk: &DiskStore) -> String {
 }
 
 pub(crate) use ecstore_bucket::lifecycle::bucket_lifecycle_ops::{get_global_expiry_state, get_global_transition_state};
+pub(crate) use ecstore_bucket::metadata_sys::{
+    acquire_bucket_metadata_transaction_lock, acquire_scanner_bucket_incarnation_fence,
+    acquire_scanner_bucket_incarnation_read_fence, init_bucket_metadata_sys, reload_bucket_metadata,
+    remove_bucket_metadata_if_absent, update_bucket_targets_under_transaction_lock,
+};
 pub(crate) use ecstore_global::set_object_store_resolver;
 pub(crate) use ecstore_notification::get_global_notification_sys;
 pub(crate) use ecstore_runtime::{
@@ -2619,14 +2618,6 @@ pub(crate) fn set_bucket_metadata(bucket: String, bm: BucketMetadata) -> BoxFutu
     Box::pin(async move { ecstore_bucket::metadata_sys::set_bucket_metadata(bucket, bm).await })
 }
 
-pub(crate) fn reload_bucket_metadata<'a>(api: Arc<ECStore>, bucket: &'a str) -> BoxFuture<'a, Result<()>> {
-    Box::pin(async move { ecstore_bucket::metadata_sys::reload_bucket_metadata(api, bucket).await })
-}
-
-pub(crate) fn remove_bucket_metadata_if_absent<'a>(api: Arc<ECStore>, bucket: &'a str) -> BoxFuture<'a, Result<bool>> {
-    Box::pin(async move { ecstore_bucket::metadata_sys::remove_bucket_metadata_if_absent(api, bucket).await })
-}
-
 pub(crate) fn update_bucket_metadata_config<'a>(
     bucket: &'a str,
     config_file: &'a str,
@@ -2661,40 +2652,6 @@ pub(crate) async fn update_versioned_bucket_replication(
     let updated = ecstore_bucket::metadata_sys::update_versioned_bucket_replication(bucket, data, expected_incarnation).await?;
     record_scanner_maintenance_config_change(bucket, ecstore_bucket::metadata::BUCKET_REPLICATION_CONFIG);
     Ok(updated)
-}
-
-pub(crate) fn acquire_bucket_metadata_transaction_lock<'a>(
-    bucket: &'a str,
-) -> BoxFuture<'a, Result<ecstore_bucket::metadata_sys::BucketMetadataMutationGuard>> {
-    Box::pin(async move { ecstore_bucket::metadata_sys::acquire_bucket_metadata_transaction_lock(bucket).await })
-}
-
-pub(crate) fn acquire_scanner_bucket_incarnation_fence<'a>(
-    bucket: &'a str,
-    incarnation: uuid::Uuid,
-    owner_id: uuid::Uuid,
-) -> BoxFuture<'a, Result<ecstore_bucket::metadata_sys::BucketMetadataMutationGuard>> {
-    Box::pin(async move {
-        ecstore_bucket::metadata_sys::acquire_scanner_bucket_incarnation_fence(bucket, incarnation, owner_id).await
-    })
-}
-
-pub(crate) fn acquire_scanner_bucket_incarnation_read_fence<'a>(
-    bucket: &'a str,
-    incarnation: uuid::Uuid,
-    owner_id: uuid::Uuid,
-) -> BoxFuture<'a, Result<ecstore_bucket::metadata_sys::ScannerBucketIncarnationReadGuard>> {
-    Box::pin(async move {
-        ecstore_bucket::metadata_sys::acquire_scanner_bucket_incarnation_read_fence(bucket, incarnation, owner_id).await
-    })
-}
-
-pub(crate) fn update_bucket_targets_under_transaction_lock<'a>(
-    guard: &'a ecstore_bucket::metadata_sys::BucketMetadataMutationGuard,
-    bucket: &'a str,
-    data: Vec<u8>,
-) -> BoxFuture<'a, Result<time::OffsetDateTime>> {
-    Box::pin(async move { ecstore_bucket::metadata_sys::update_bucket_targets_under_transaction_lock(guard, bucket, data).await })
 }
 
 fn record_scanner_maintenance_config_change(bucket: &str, config_file: &str) {
