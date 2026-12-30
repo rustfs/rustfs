@@ -32,6 +32,8 @@ use rustfs_config::{
     ENV_RUSTFS_BUFFER_DEFAULT_SIZE, ENV_RUSTFS_BUFFER_MAX_SIZE, ENV_RUSTFS_BUFFER_MIN_SIZE, ENV_UPDATE_CHECK, RUSTFS_REGION,
 };
 use rustfs_notify::NotificationError;
+#[cfg(feature = "ftps")]
+use rustfs_protocols::{FtpsConfig, FtpsServer, constants::defaults::DEFAULT_FTPS_PASSIVE_PORTS, ftps::config::FtpsInitError};
 use rustfs_s3_types::{EventName, s3_error};
 use rustfs_targets::arn::{ARN, TargetID, TargetIDError};
 use rustfs_utils::get_env_usize;
@@ -957,108 +959,44 @@ pub(crate) fn protocol_storage_client_for_server(server_ctx: Arc<ServerContextSl
 pub async fn init_ftp_system(
     server_ctx: Arc<ServerContextSlot>,
 ) -> Result<Option<ShutdownHandle>, Box<dyn std::error::Error + Send + Sync>> {
-    {
-        use rustfs_config::{DEFAULT_FTP_ADDRESS, ENV_FTP_ADDRESS, ENV_FTP_ENABLE, ENV_FTP_EXTERNAL_IP, ENV_FTP_PASSIVE_PORTS};
-        use rustfs_protocols::constants::defaults::DEFAULT_FTPS_PASSIVE_PORTS;
-        use rustfs_protocols::{FtpsConfig, FtpsServer};
-        // Check if FTP is enabled
-        let ftp_enable = rustfs_utils::get_env_bool(ENV_FTP_ENABLE, false);
-        if !ftp_enable {
-            debug!(
-                target: "rustfs::init",
-                event = EVENT_PROTOCOL_RUNTIME_STATE,
-                component = LOG_COMPONENT_INIT,
-                subsystem = LOG_SUBSYSTEM_PROTOCOL,
-                protocol = "ftp",
-                state = "disabled",
-                "Protocol runtime disabled"
-            );
-            return Ok(None);
-        }
+    use rustfs_config::{DEFAULT_FTP_ADDRESS, ENV_FTP_ADDRESS, ENV_FTP_ENABLE, ENV_FTP_EXTERNAL_IP, ENV_FTP_PASSIVE_PORTS};
 
-        // Parse FTP address - force IPv4 for libunftp compatibility
-        let ftp_address_str = rustfs_utils::get_env_str(ENV_FTP_ADDRESS, DEFAULT_FTP_ADDRESS);
-        let addr = parse_and_normalize_server_address(&ftp_address_str).await?;
-
-        // Get FTP configuration from environment variables
-        let passive_ports =
-            rustfs_utils::get_env_opt_str(ENV_FTP_PASSIVE_PORTS).or_else(|| Some(DEFAULT_FTPS_PASSIVE_PORTS.to_string())); // Default passive ports range
-        let external_ip = rustfs_utils::get_env_opt_str(ENV_FTP_EXTERNAL_IP);
-
-        // Create FTP configuration (TLS disabled, FTPS not required)
-        let config = FtpsConfig {
-            bind_addr: addr,
-            passive_ports,
-            external_ip,
-            ftps_required: false,
-            tls_enabled: false,
-            cert_dir: None,
-            ca_file: None,
-        };
-
-        // Validate FTP configuration
-        config.validate().await?;
-
-        // Create FTP server with protocol storage client
-        let storage_client = protocol_storage_client_for_server(server_ctx);
-        let server: FtpsServer<ProtocolStorageClient> = FtpsServer::new(config, storage_client).await?;
-        let bind_addr = server.config().bind_addr;
-        let passive_ports = server.config().passive_ports.clone();
-
-        // Log server configuration
+    // Check if FTP is enabled
+    let ftp_enable = rustfs_utils::get_env_bool(ENV_FTP_ENABLE, false);
+    if !ftp_enable {
         debug!(
             target: "rustfs::init",
             event = EVENT_PROTOCOL_RUNTIME_STATE,
             component = LOG_COMPONENT_INIT,
             subsystem = LOG_SUBSYSTEM_PROTOCOL,
             protocol = "ftp",
-            state = "configured",
-            bind_addr = %bind_addr,
-            passive_ports = ?passive_ports,
-            tls_enabled = false,
-            "Protocol runtime configured"
+            state = "disabled",
+            "Protocol runtime disabled"
         );
-
-        // Start FTP server in background task with proper shutdown support
-        let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
-
-        let task_handle = tokio::spawn(async move {
-            if let Err(e) = server.start(shutdown_rx).await {
-                error!(
-                    target: "rustfs::init",
-                    event = EVENT_PROTOCOL_SERVER_STATE,
-                    component = LOG_COMPONENT_INIT,
-                    subsystem = LOG_SUBSYSTEM_PROTOCOL,
-                    protocol = "ftp",
-                    state = "runtime_failed",
-                    error = %e,
-                    "Protocol server failed"
-                );
-            }
-            info!(
-                target: "rustfs::init",
-                event = EVENT_PROTOCOL_SERVER_STATE,
-                component = LOG_COMPONENT_INIT,
-                subsystem = LOG_SUBSYSTEM_PROTOCOL,
-                protocol = "ftp",
-                state = "stopped",
-                "Protocol server stopped"
-            );
-        });
-
-        info!(
-            target: "rustfs::init",
-            event = EVENT_PROTOCOL_RUNTIME_STATE,
-            component = LOG_COMPONENT_INIT,
-            subsystem = LOG_SUBSYSTEM_PROTOCOL,
-            protocol = "ftp",
-            state = "started",
-            bind_addr = %bind_addr,
-            tls_enabled = false,
-            "Protocol runtime started"
-        );
-        Ok(Some(ShutdownHandle::new(shutdown_tx, task_handle)))
+        return Ok(None);
     }
+
+    // Parse FTP address - force IPv4 for libunftp compatibility
+    let ftp_address_str = rustfs_utils::get_env_str(ENV_FTP_ADDRESS, DEFAULT_FTP_ADDRESS);
+    let addr = parse_and_normalize_server_address(&ftp_address_str).await?;
+
+    // Get FTP configuration from environment variables
+    let passive_ports =
+        rustfs_utils::get_env_opt_str(ENV_FTP_PASSIVE_PORTS).or_else(|| Some(DEFAULT_FTPS_PASSIVE_PORTS.to_string())); // Default passive ports range
+    let external_ip = rustfs_utils::get_env_opt_str(ENV_FTP_EXTERNAL_IP);
+
+    // Create FTP configuration (TLS disabled, FTPS not required)
+    let config = FtpsConfig {
+        bind_addr: addr,
+        passive_ports,
+        external_ip,
+        ftps_required: false,
+        tls_enabled: false,
+        cert_dir: None,
+        ca_file: None,
+    };
+
+    Ok(Some(start_ftp_server(server_ctx, config).await?))
 }
 
 /// Initialize the FTPS system
@@ -1071,115 +1009,115 @@ pub async fn init_ftp_system(
 pub async fn init_ftps_system(
     server_ctx: Arc<ServerContextSlot>,
 ) -> Result<Option<ShutdownHandle>, Box<dyn std::error::Error + Send + Sync>> {
-    {
-        use rustfs_config::{
-            DEFAULT_FTPS_ADDRESS, ENV_FTPS_ADDRESS, ENV_FTPS_CA_FILE, ENV_FTPS_CERTS_DIR, ENV_FTPS_ENABLE, ENV_FTPS_EXTERNAL_IP,
-            ENV_FTPS_PASSIVE_PORTS, ENV_FTPS_TLS_ENABLED,
-        };
-        use rustfs_protocols::constants::defaults::DEFAULT_FTPS_PASSIVE_PORTS;
-        use rustfs_protocols::{FtpsConfig, FtpsServer};
-        // Check if FTPS is enabled
-        let ftps_enable = rustfs_utils::get_env_bool(ENV_FTPS_ENABLE, false);
-        if !ftps_enable {
-            debug!(
-                target: "rustfs::init",
-                event = EVENT_PROTOCOL_RUNTIME_STATE,
-                component = LOG_COMPONENT_INIT,
-                subsystem = LOG_SUBSYSTEM_PROTOCOL,
-                protocol = "ftps",
-                state = "disabled",
-                "Protocol runtime disabled"
-            );
-            return Ok(None);
-        }
+    use rustfs_config::{
+        DEFAULT_FTPS_ADDRESS, ENV_FTPS_ADDRESS, ENV_FTPS_CA_FILE, ENV_FTPS_CERTS_DIR, ENV_FTPS_ENABLE, ENV_FTPS_EXTERNAL_IP,
+        ENV_FTPS_PASSIVE_PORTS, ENV_FTPS_TLS_ENABLED,
+    };
 
-        // Parse FTPS address - force IPv4 for libunftp compatibility
-        let ftps_address_str = rustfs_utils::get_env_str(ENV_FTPS_ADDRESS, DEFAULT_FTPS_ADDRESS);
-        let addr = parse_and_normalize_server_address(&ftps_address_str).await?;
-
-        // Get FTPS configuration from environment variables
-        let tls_enabled = rustfs_utils::get_env_bool(ENV_FTPS_TLS_ENABLED, true);
-        let cert_dir = rustfs_utils::get_env_opt_str(ENV_FTPS_CERTS_DIR);
-        let ca_file = rustfs_utils::get_env_opt_str(ENV_FTPS_CA_FILE);
-        let passive_ports =
-            rustfs_utils::get_env_opt_str(ENV_FTPS_PASSIVE_PORTS).or_else(|| Some(DEFAULT_FTPS_PASSIVE_PORTS.to_string())); // Default passive ports range
-        let external_ip = rustfs_utils::get_env_opt_str(ENV_FTPS_EXTERNAL_IP);
-
-        // Create FTPS configuration
-        let config = FtpsConfig {
-            bind_addr: addr,
-            passive_ports,
-            external_ip,
-            ftps_required: true,
-            tls_enabled,
-            cert_dir,
-            ca_file,
-        };
-
-        // Validate FTPS configuration
-        config.validate().await?;
-
-        // Create FTPS server with protocol storage client
-        let storage_client = protocol_storage_client_for_server(server_ctx);
-        let server: FtpsServer<ProtocolStorageClient> = FtpsServer::new(config, storage_client).await?;
-        let bind_addr = server.config().bind_addr;
-        let passive_ports = server.config().passive_ports.clone();
-        let tls_enabled = server.config().tls_enabled;
-
-        // Log server configuration
+    // Check if FTPS is enabled
+    let ftps_enable = rustfs_utils::get_env_bool(ENV_FTPS_ENABLE, false);
+    if !ftps_enable {
         debug!(
             target: "rustfs::init",
             event = EVENT_PROTOCOL_RUNTIME_STATE,
             component = LOG_COMPONENT_INIT,
             subsystem = LOG_SUBSYSTEM_PROTOCOL,
             protocol = "ftps",
-            state = "configured",
-            bind_addr = %bind_addr,
-            passive_ports = ?passive_ports,
-            tls_enabled,
-            "Protocol runtime configured"
+            state = "disabled",
+            "Protocol runtime disabled"
         );
+        return Ok(None);
+    }
 
-        // Start FTPS server in background task with proper shutdown support
-        let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    // Parse FTPS address - force IPv4 for libunftp compatibility
+    let ftps_address_str = rustfs_utils::get_env_str(ENV_FTPS_ADDRESS, DEFAULT_FTPS_ADDRESS);
+    let addr = parse_and_normalize_server_address(&ftps_address_str).await?;
 
-        let task_handle = tokio::spawn(async move {
-            if let Err(e) = server.start(shutdown_rx).await {
-                error!(
-                    target: "rustfs::init",
-                    event = EVENT_PROTOCOL_SERVER_STATE,
-                    component = LOG_COMPONENT_INIT,
-                    subsystem = LOG_SUBSYSTEM_PROTOCOL,
-                    protocol = "ftps",
-                    state = "runtime_failed",
-                    error = %e,
-                    "Protocol server failed"
-                );
-            }
-            info!(
+    // Get FTPS configuration from environment variables
+    let tls_enabled = rustfs_utils::get_env_bool(ENV_FTPS_TLS_ENABLED, true);
+    let cert_dir = rustfs_utils::get_env_opt_str(ENV_FTPS_CERTS_DIR);
+    let ca_file = rustfs_utils::get_env_opt_str(ENV_FTPS_CA_FILE);
+    let passive_ports =
+        rustfs_utils::get_env_opt_str(ENV_FTPS_PASSIVE_PORTS).or_else(|| Some(DEFAULT_FTPS_PASSIVE_PORTS.to_string())); // Default passive ports range
+    let external_ip = rustfs_utils::get_env_opt_str(ENV_FTPS_EXTERNAL_IP);
+
+    // Create FTPS configuration
+    let config = FtpsConfig {
+        bind_addr: addr,
+        passive_ports,
+        external_ip,
+        ftps_required: true,
+        tls_enabled,
+        cert_dir,
+        ca_file,
+    };
+
+    Ok(Some(start_ftp_server(server_ctx, config).await?))
+}
+
+#[cfg(feature = "ftps")]
+async fn start_ftp_server(server_ctx: Arc<ServerContextSlot>, config: FtpsConfig) -> Result<ShutdownHandle, FtpsInitError> {
+    config.validate().await?;
+
+    let storage_client = protocol_storage_client_for_server(server_ctx);
+    let server = FtpsServer::new(config, storage_client).await?;
+    let protocol = if server.config().ftps_required { "ftps" } else { "ftp" };
+    let bind_addr = server.config().bind_addr;
+    let passive_ports = server.config().passive_ports.clone();
+    let tls_enabled = server.config().tls_enabled;
+
+    // Log server configuration
+    debug!(
+        target: "rustfs::init",
+        event = EVENT_PROTOCOL_RUNTIME_STATE,
+        component = LOG_COMPONENT_INIT,
+        subsystem = LOG_SUBSYSTEM_PROTOCOL,
+        protocol,
+        state = "configured",
+        bind_addr = %bind_addr,
+        passive_ports = ?passive_ports,
+        tls_enabled,
+        "Protocol runtime configured"
+    );
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+
+    let task_handle = tokio::spawn(async move {
+        if let Err(e) = server.start(shutdown_rx).await {
+            error!(
                 target: "rustfs::init",
                 event = EVENT_PROTOCOL_SERVER_STATE,
                 component = LOG_COMPONENT_INIT,
                 subsystem = LOG_SUBSYSTEM_PROTOCOL,
-                protocol = "ftps",
-                state = "stopped",
-                "Protocol server stopped"
+                protocol,
+                state = "runtime_failed",
+                error = %e,
+                "Protocol server failed"
             );
-        });
-
+        }
         info!(
             target: "rustfs::init",
-            event = EVENT_PROTOCOL_RUNTIME_STATE,
+            event = EVENT_PROTOCOL_SERVER_STATE,
             component = LOG_COMPONENT_INIT,
             subsystem = LOG_SUBSYSTEM_PROTOCOL,
-            protocol = "ftps",
-            state = "started",
-            bind_addr = %bind_addr,
-            tls_enabled,
-            "Protocol runtime started"
+            protocol,
+            state = "stopped",
+            "Protocol server stopped"
         );
-        Ok(Some(ShutdownHandle::new(shutdown_tx, task_handle)))
-    }
+    });
+
+    info!(
+        target: "rustfs::init",
+        event = EVENT_PROTOCOL_RUNTIME_STATE,
+        component = LOG_COMPONENT_INIT,
+        subsystem = LOG_SUBSYSTEM_PROTOCOL,
+        protocol,
+        state = "started",
+        bind_addr = %bind_addr,
+        tls_enabled,
+        "Protocol runtime started"
+    );
+    Ok(ShutdownHandle::new(shutdown_tx, task_handle))
 }
 
 /// Initialize the WebDAV system
