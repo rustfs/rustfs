@@ -25715,6 +25715,150 @@ mod tests {
         }
     }
 
+    async fn seed_identical_system_record(store: &Arc<ECStore>, key: &str, pool: usize) {
+        use crate::object_api::PutObjReader;
+
+        let read = async |idx: usize| {
+            store.pools[idx]
+                .get_object_info(RUSTFS_META_BUCKET, key, &ObjectOptions::default())
+                .await
+                .expect("read independent record")
+        };
+        let source = read(0).await;
+        Box::pin(store.pools[pool].put_object(
+            RUSTFS_META_BUCKET,
+            key,
+            &mut PutObjReader::from_vec(b"source".to_vec()),
+            &ObjectOptions {
+                mod_time: source.mod_time,
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("publish an identical native record");
+        let target = read(pool).await;
+        assert!(data_movement::is_equivalent_data_movement_object_identity(&source, &target, true, true));
+        assert!(!data_movement::is_owned_data_movement_target(&source));
+        assert!(!data_movement::is_owned_data_movement_target(&target));
+    }
+
+    async fn assert_unowned_system_record_order(other_first: bool) {
+        use crate::config::com::read_config;
+        use crate::object_api::PutObjReader;
+
+        let key = "config/iam/format.json";
+        let other = "config/other.json";
+        let body = b"unrelated";
+        let (_dirs, store, _peer) = Box::pin(system_record_decommission_fixture(key, 1, Duration::ZERO, &[0])).await;
+        Box::pin(seed_identical_system_record(&store, key, 1)).await;
+        Box::pin(store.pools[0].put_object(
+            RUSTFS_META_BUCKET,
+            other,
+            &mut PutObjReader::from_vec(body.to_vec()),
+            &ObjectOptions::default(),
+        ))
+        .await
+        .expect("seed a larger unrelated object");
+
+        let order = if other_first { [other, key] } else { [key, other] };
+        let mut charged = 0;
+        for entry in order {
+            run_system_record_decommission_entry(&store, entry)
+                .await
+                .expect("the unowned duplicate should fail only its own entry");
+            if entry == other {
+                charged = body.len();
+                assert_eq!(read_config(store.pools[1].clone(), other).await.expect("unrelated copy"), body);
+            }
+            for idx in [0, 1] {
+                assert_eq!(read_config(store.pools[idx].clone(), key).await.expect("retain both copies"), b"source");
+            }
+            let mut persisted = PoolMeta::default();
+            Box::pin(persisted.load_no_lock_from_replicas(store.pools.clone()))
+                .await
+                .expect("reload the capacity ledger");
+            let live = leftover_intent_test_target(&store, 1).await;
+            let durable = persisted.pools[0]
+                .decommission
+                .as_ref()
+                .and_then(|info| info.capacity_reservation.as_ref())
+                .expect("active reservation");
+            assert_eq!(live, durable.targets[0]);
+            assert_eq!(live.consumed_physical_bytes, charged);
+            assert_eq!(durable.committed_data_bytes, charged);
+            assert_eq!(live.pending_mutation_id, None);
+            assert_eq!((live.pending_physical_bytes, live.inflight_physical_bytes), (0, 0));
+            assert!(live.temporary_mutations.is_empty());
+        }
+        let meta = store.pool_meta.read().await;
+        let info = meta.pools[0].decommission.as_ref().expect("entry counters");
+        assert_eq!((info.items_decommissioned, info.items_decommission_failed), (1, 1));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11024_unowned_system_record_before_unrelated_copy() {
+        Box::pin(assert_unowned_system_record_order(false)).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11024_unowned_system_record_after_unrelated_copy() {
+        Box::pin(assert_unowned_system_record_order(true)).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11024_unowned_system_record_cannot_replace_cleanup_proof() {
+        use crate::config::com::read_config;
+
+        let key = "config/iam/format.json";
+        let (_dirs, store, _peer) = Box::pin(system_record_decommission_fixture(key, 1, Duration::SECOND, &[0])).await;
+        let replaced = Arc::new(AtomicBool::new(false));
+        let _hook = DecommissionCleanupMutationGuard::install(Arc::new({
+            let replaced = Arc::clone(&replaced);
+            let store = Arc::clone(&store);
+            move |bucket, object, _attempt| {
+                let matches = bucket == RUSTFS_META_BUCKET && object == key;
+                let replaced = Arc::clone(&replaced);
+                let store = Arc::clone(&store);
+                Box::pin(async move {
+                    if matches && !replaced.swap(true, Ordering::SeqCst) {
+                        Box::pin(seed_identical_system_record(&store, key, 1)).await;
+                    }
+                })
+            }
+        }));
+
+        let result = run_system_record_decommission_entry(&store, key).await;
+        assert!(replaced.load(Ordering::SeqCst), "the newer record should reach cleanup");
+        assert!(matches!(result, Err(Error::PreconditionFailed)), "{result:?}");
+        assert_eq!(read_config(store.pools[0].clone(), key).await.expect("retain the source"), b"source");
+        assert_no_system_record_capacity_charge(&store, key).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn issue_11024_unowned_system_record_after_target_selection() {
+        let key = "config/iam/format.json";
+        for idx in [1, 2] {
+            let (_dirs, store, _peer) = Box::pin(system_record_decommission_fixture(key, idx, Duration::SECOND, &[0])).await;
+            let source = store.pools[0]
+                .get_object_info(RUSTFS_META_BUCKET, key, &ObjectOptions::default())
+                .await
+                .expect("source before target selection");
+            let owner = leftover_intent_test_owner(&store, uuid::Uuid::new_v4()).await;
+            let reconcile =
+                || data_movement::reconcile_existing_decommission_copy(&store, idx, RUSTFS_META_BUCKET, &source, owner);
+            // A native writer can win after preflight on either a reserved
+            // pool or a pool outside the plan. Neither result admits a PUT.
+            assert!(matches!(reconcile().await, Err(Error::PreconditionFailed)));
+            Box::pin(seed_identical_system_record(&store, key, idx)).await;
+            assert!(matches!(reconcile().await, Err(Error::PreconditionFailed)));
+            assert_no_system_record_capacity_charge(&store, key).await;
+        }
+    }
+
     async fn assert_system_record_conflict(key: &str, pool: usize, offset: Duration) {
         use crate::config::com::read_config;
 

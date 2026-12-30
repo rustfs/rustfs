@@ -2243,6 +2243,43 @@ fn matches_data_movement_copy(source: &ObjectInfo, target: &ObjectInfo, compare_
         || is_data_movement_upload_takeover_target(source, target, compare_part_checksums)
 }
 
+fn is_live_system_record(bucket: &str, source: &ObjectInfo) -> bool {
+    is_unversioned_data_movement_object(source)
+        && !source.delete_marker
+        && decommission_system_record_kind(bucket, &source.name).is_some()
+}
+
+/// The caller verified identity and write quorum. Neither a capacity reservation
+/// nor bytes charged for other keys prove that this particular copy was moved.
+/// Recheck the record itself even during cleanup, when there is no capacity owner.
+async fn reconcile_system_record_copy(
+    store: &ECStore,
+    owner: Option<DecommissionCapacityOwner>,
+    idx: usize,
+    source: &ObjectInfo,
+    target: &ObjectInfo,
+    copy: DataMovementCopy,
+) -> Result<()> {
+    if copy == DataMovementCopy::Committed
+        && !is_owned_data_movement_target(target)
+        && !is_owned_data_movement_target(source)
+        && !is_data_movement_upload_takeover_target(source, target, data_movement_part_checksum_writer_enabled())
+    {
+        return Err(Error::PreconditionFailed);
+    }
+    if let Some(owner) = owner
+        && store.check_decommission_system_record_capacity(owner, idx).await?
+    {
+        // A verified copy or a newer native overwrite costs no new bytes. Settle
+        // only this mutation on its original pool, always at the source size.
+        let bytes = usize::try_from(source.size).map_err(|_| Error::other("system record has unknown source size"))?;
+        store
+            .reconcile_decommission_capacity_after_overwrite_resume(owner, idx, bytes, true)
+            .await?;
+    }
+    Ok(())
+}
+
 /// A capacity plan only selects destinations for new bytes. It cannot hide
 /// existing system records from reads or make a different pool authoritative.
 /// Run under the fixed object fence both before admission and before cleanup.
@@ -2294,30 +2331,7 @@ async fn inspect_system_record_targets(
     if !data_movement_target_has_write_quorum(store, idx, bucket, &target).await? {
         return Err(Error::ErasureWriteQuorum);
     }
-    if let Some(owner) = owner {
-        let reserved = store.check_decommission_system_record_capacity(owner, idx).await?;
-        match copy {
-            DataMovementCopy::Superseded if reserved => {
-                // A later native overwrite can hide the result of an earlier
-                // attempt. Settle only this mutation on its original pool, using
-                // the size of the source and never that of the native update.
-                let bytes =
-                    usize::try_from(source.size).map_err(|_| Error::other("superseded system record has unknown source size"))?;
-                store
-                    .reconcile_decommission_capacity_after_overwrite_resume(owner, idx, bytes, true)
-                    .await?;
-            }
-            DataMovementCopy::Committed if reserved => {
-                store
-                    .reconcile_decommission_capacity_for_preexisting_target(owner, idx, source, &target)
-                    .await?;
-            }
-            DataMovementCopy::Committed if !is_owned_data_movement_target(&target) && !is_owned_data_movement_target(source) => {
-                return Err(Error::PreconditionFailed);
-            }
-            _ => {}
-        }
-    }
+    reconcile_system_record_copy(store, owner, idx, source, &target, copy).await?;
     Ok(Some(copy))
 }
 
@@ -2371,16 +2385,28 @@ pub(crate) async fn reconcile_existing_decommission_copy(
     let Some(target) = find_data_movement_target_info(store, target_pool_idx, bucket, source).await? else {
         return Ok(None);
     };
-    if !is_equivalent_data_movement_object_identity(source, &target, true, data_movement_part_checksum_writer_enabled()) {
+    let system_record = is_live_system_record(bucket, source);
+    if system_record {
         check_decommission_system_record(bucket, source, &target, owner.source_pool_index, target_pool_idx)?;
+    }
+    if !is_equivalent_data_movement_object_identity(source, &target, true, data_movement_part_checksum_writer_enabled()) {
+        // A new winner appeared after the all-pool probe. Retry that probe
+        // instead of reserving space for a conditional write that cannot win.
+        if system_record && is_superseding_unversioned_data_movement_object(source, &target) {
+            return Err(Error::PreconditionFailed);
+        }
         return Ok(None);
     }
     if !data_movement_target_has_write_quorum(store, target_pool_idx, bucket, &target).await? {
         return Err(Error::ErasureWriteQuorum);
     }
-    store
-        .reconcile_decommission_capacity_for_preexisting_target(owner, target_pool_idx, source, &target)
-        .await?;
+    if system_record {
+        reconcile_system_record_copy(store, Some(owner), target_pool_idx, source, &target, DataMovementCopy::Committed).await?;
+    } else {
+        store
+            .reconcile_decommission_capacity_for_preexisting_target(owner, target_pool_idx, source, &target)
+            .await?;
+    }
     Ok(Some(target))
 }
 
@@ -2515,6 +2541,10 @@ async fn should_treat_data_movement_overwrite_as_complete(
         return Err(Error::ErasureWriteQuorum);
     }
     if let Some(owner) = capacity.owner {
+        if is_live_system_record(bucket, object_info) {
+            reconcile_system_record_copy(store, Some(owner), target_pool_idx, object_info, &target, copy).await?;
+            return Ok(Some(copy));
+        }
         let expected_data_bytes = capacity
             .expected_data_bytes
             .ok_or_else(|| Error::other("equivalent data-movement target cannot reconcile unknown committed data size"))?;
@@ -2702,9 +2732,7 @@ async fn migrate_object_inner(
             owner.with_mutation_id(mutation_id)
         });
         if mutation_fence.is_some()
-            && is_unversioned_data_movement_object(&object_info)
-            && !object_info.delete_marker
-            && decommission_system_record_kind(&bucket, &object_info.name).is_some()
+            && is_live_system_record(&bucket, &object_info)
             && let Some(copy) = inspect_system_record_targets(&store, pool_idx, &bucket, &object_info, capacity_owner).await?
         {
             return Ok(copy);
@@ -3324,6 +3352,72 @@ mod tests {
         assert_eq!(adjudicate().await, Err(Error::ErasureWriteQuorum));
         set.disks.write().await[1] = disks[1].clone();
         assert_eq!(adjudicate().await, Ok(Some(DataMovementCopy::Committed)));
+    }
+
+    #[tokio::test]
+    async fn issue_11024_unowned_system_record_after_conditional_put_rejection() {
+        use crate::core::pools::{
+            DecommissionErasureLayout, DecommissionPoolCapacityInfo, set_decommission_capacity_info_overrides_for_test,
+        };
+        use crate::storage_api_contracts::object::ObjectIO as _;
+
+        let (_dirs, store, _peer) =
+            Box::pin(crate::services::rebalance::test_two_pool_stores_with_isolated_node_contexts(None)).await;
+        let bucket = crate::disk::RUSTFS_META_BUCKET;
+        let key = "config/iam/format.json";
+        let layout = DecommissionErasureLayout { data: 1, parity: 0 };
+        set_decommission_capacity_info_overrides_for_test(
+            store.id,
+            vec![vec![
+                DecommissionPoolCapacityInfo::for_test(0, layout, 0, 64 << 20, 64 << 20),
+                DecommissionPoolCapacityInfo::for_test(1, layout, 1 << 30, 1 << 30, 0),
+            ]],
+        );
+        Box::pin(store.save_current_pool_meta_for_decommission_start(&[0], Vec::new()))
+            .await
+            .expect("activate a reservation");
+        let reservation = store.pool_meta.read().await.pools[0]
+            .decommission
+            .as_ref()
+            .and_then(|info| info.capacity_reservation.clone())
+            .expect("active reservation");
+        let owner = DecommissionCapacityOwner {
+            source_pool_index: 0,
+            operation_id: reservation.operation_id,
+            generation: reservation.generation,
+            owner_nonce: reservation.owner_nonce,
+            mutation_id: Some(uuid::Uuid::new_v4()),
+        };
+        Box::pin(store.pools[1].put_object(
+            bucket,
+            key,
+            &mut PutObjReader::from_vec(b"native".to_vec()),
+            &ObjectOptions::default(),
+        ))
+        .await
+        .expect("a native writer wins the conditional race");
+        let source = store.pools[1]
+            .get_object_info(bucket, key, &ObjectOptions::default())
+            .await
+            .expect("identical source fields");
+        assert!(!is_owned_data_movement_target(&source));
+
+        // A rejected create has released its own new intent. Neither a
+        // capacity error nor a successful overwrite is a safe outcome.
+        let result = should_treat_data_movement_overwrite_as_complete(
+            &store,
+            (0, 1),
+            bucket,
+            &source,
+            &Error::PreconditionFailed,
+            true,
+            DataMovementOverwriteCapacity {
+                owner: Some(owner),
+                expected_data_bytes: Some(6),
+            },
+        )
+        .await;
+        assert_eq!(result, Err(Error::PreconditionFailed));
     }
 
     #[tokio::test]
