@@ -884,7 +884,9 @@ pub mod set_disk {
         pub use crate::bucket::quota::reservation::{
             fail_next_quota_ledger_save_for_test, initialize_quota_ledger_for_test, retry_quota_reconciliation_for_test,
         };
+        pub use crate::disk::OverwriteRollbackProof;
         pub use crate::set_disk::ConditionalReadBenchmarkMetadataGuard;
+        pub use crate::set_disk::HEAL_READ_TIMEOUT;
         pub use crate::set_disk::{MultipartCommitBarrier, MultipartCommitPause, PutObjectCommitBarrier, PutObjectCommitPause};
 
         /// Keep a namespace commit pending until the returned owner is dropped.

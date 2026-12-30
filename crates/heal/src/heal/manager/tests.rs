@@ -93,7 +93,7 @@ impl WorkloadAdmissionSnapshotProvider for FixedWorkloadProvider {
     }
 }
 
-async fn process_manager_queue_once(manager: &HealManager) {
+pub(in crate::heal) async fn process_manager_queue_once(manager: &HealManager) {
     manager
         .process_heal_queue(HealQueueContext {
             heal_queue: &manager.heal_queue,
@@ -1913,6 +1913,137 @@ async fn scheduler_bulkhead_starts_other_sets_and_retains_same_set_tail() {
         .lock()
         .await
         .retain(|bucket, _| !bucket.starts_with("scheduler-bulkhead-"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn heal_quorum_cooldown_excludes_responsive_stale_overwrite_members() {
+    use crate::heal::storage::ECStoreHealStorage;
+    let root = TempDir::new().expect("isolated set");
+    let env = rustfs_test_utils::TestECStoreEnv::builder()
+        .base_dir(root.path())
+        .build()
+        .await;
+    let bucket = "overwrite-observation";
+    env.make_bucket(bucket, false).await;
+    let storage = Arc::new(ECStoreHealStorage::new(env.ecstore.clone()));
+    let incarnation = storage
+        .mrf_bucket_incarnation_id(bucket)
+        .await
+        .expect("lookup")
+        .expect("live bucket");
+    let manager = HealManager::new_without_root_recovery_for_test(
+        storage.clone(),
+        Some(HealConfig {
+            max_concurrent_heals: 2,
+            set_bulkhead_enable: false,
+            mainline_throttle_enable: false,
+            ..Default::default()
+        }),
+    );
+    let mut retained = Vec::new();
+    let mut ids = Vec::new();
+    for key in ["stale-a", "stale-b"] {
+        let mut generations = Vec::new();
+        for value in [1, 2, 3] {
+            use crate::heal::storage::{HealObjectOptions, HealPutObjReader};
+            use crate::heal::storage_api::{WriteCompletion, owner::ObjectIO as _};
+            env.ecstore
+                .put_object(
+                    bucket,
+                    key,
+                    &mut HealPutObjReader::from_vec(vec![value; 128]),
+                    &HealObjectOptions {
+                        mod_time: Some((SystemTime::UNIX_EPOCH + Duration::from_secs(1700000000 + u64::from(value))).into()),
+                        write_completion: WriteCompletion::TailDrained,
+                        metadata_cache_safe: false,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("stage generation");
+            let mut files = Vec::new();
+            for disk in &env.disk_paths {
+                files.push(
+                    tokio::fs::read(disk.join(bucket).join(key).join("xl.meta"))
+                        .await
+                        .expect("committed generation"),
+                );
+            }
+            generations.push(files);
+        }
+        for (slot, disk) in env.disk_paths.iter().enumerate() {
+            let dir = disk.join(bucket).join(key);
+            let generation = [2, 2, 1, 0][slot];
+            let path = dir.join("xl.meta");
+            tokio::fs::write(&path, &generations[generation][slot])
+                .await
+                .expect("install split");
+            retained.push((path, generations[generation][slot].clone()));
+            if slot == 0 {
+                let backup = dir.join(Uuid::new_v4().to_string());
+                tokio::fs::create_dir(&backup).await.expect("backup dir");
+                let proof =
+                    crate::heal::storage_api::OverwriteRollbackProof::from_metadata(&generations[2][slot], &generations[1][slot]);
+                tokio::fs::write(backup.join("xl.meta.overwrite-aborted"), proof.receipt())
+                    .await
+                    .expect("receipt");
+                let path = backup.join("xl.meta.bkp");
+                tokio::fs::write(&path, &generations[1][slot])
+                    .await
+                    .expect("unwitnessed backup");
+                retained.push((path, generations[1][slot].clone()));
+            }
+        }
+        let (item, error) = storage
+            .heal_object(
+                bucket,
+                key,
+                None,
+                &HealOpts {
+                    pool: Some(0),
+                    set: Some(0),
+                    dry_run: true,
+                    remove: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("normal scan");
+        assert!(matches!(error, Some(Error::Storage(EcstoreError::ErasureReadQuorum))), "{error:?}");
+        assert_eq!(
+            item.read_quorum_failure_scope,
+            rustfs_madmin::heal_commands::ReadQuorumFailureScope::Object
+        );
+        // Scanner can defer at its unlocked existence probe. Durable replay
+        // always reaches the locked storage operation for this split.
+        let mut scan = scoped_object_request(bucket, key, 0, 0);
+        scan.source = HealRequestSource::Mrf;
+        scan.expected_mrf_bucket_incarnation_id = Some(incarnation);
+        scan.options.remove_corrupted = false;
+        ids.push(scan.id.clone());
+        assert_eq!(manager.heal_queue.lock().await.push(scan), QueuePushOutcome::Accepted);
+    }
+    process_manager_queue_once(&manager).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !manager.active_heals.lock().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both durable attempts finished");
+    for id in ids {
+        let status = manager.get_task_status(&id).await.expect("failed scan");
+        assert!(
+            matches!(&status,HealTaskStatus::Retrying{error,..} if error.contains("erasure read quorum")),
+            "{status:?}"
+        );
+        manager.cancel_task(&id).await.expect("stop retry");
+    }
+    assert!(manager.read_quorum_cooling_sets(manager.runtime().now_instant()).is_empty());
+    for (path, bytes) in retained {
+        assert_eq!(tokio::fs::read(path).await.expect("preserved"), bytes);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1191,13 +1191,21 @@ impl SetDisks {
         object: &str,
         disk_object: &str,
         live_fi: &FileInfo,
+        complete: &mut bool,
     ) -> SubWriteQuorumOverwriteEvidence {
         let entries = match disk.list_dir("", bucket, disk_object, -1).await {
             Ok(entries) => entries,
-            Err(
-                DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound,
-            ) => return SubWriteQuorumOverwriteEvidence::None,
-            Err(_) => return SubWriteQuorumOverwriteEvidence::UnwitnessedBackup,
+            Err(DiskError::VolumeNotFound) => {
+                *complete = false;
+                return SubWriteQuorumOverwriteEvidence::None;
+            }
+            Err(DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::PathNotFound) => {
+                return SubWriteQuorumOverwriteEvidence::None;
+            }
+            Err(_) => {
+                *complete = false;
+                return SubWriteQuorumOverwriteEvidence::UnwitnessedBackup;
+            }
         };
 
         let mut saw_backup = false;
@@ -1213,13 +1221,15 @@ impl SetDisks {
             let sub_path = format!("{disk_object}{SLASH_SEPARATOR}{candidate_dir}");
             let sub_entries = match disk.list_dir("", bucket, &sub_path, -1).await {
                 Ok(sub_entries) => sub_entries,
-                Err(
-                    DiskError::FileNotFound
-                    | DiskError::FileVersionNotFound
-                    | DiskError::PathNotFound
-                    | DiskError::VolumeNotFound,
-                ) => continue,
-                Err(_) => return SubWriteQuorumOverwriteEvidence::UnwitnessedBackup,
+                Err(DiskError::VolumeNotFound) => {
+                    *complete = false;
+                    continue;
+                }
+                Err(DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::PathNotFound) => continue,
+                Err(_) => {
+                    *complete = false;
+                    return SubWriteQuorumOverwriteEvidence::UnwitnessedBackup;
+                }
             };
             if Self::is_delete_recovery_subdir(&sub_entries) {
                 continue;
@@ -1246,7 +1256,11 @@ impl SetDisks {
         }
         match Self::load_overwrite_rollback_backup_on_disk(disk, bucket, object, disk_object, live_fi, false, false).await {
             Some(Some(_)) => SubWriteQuorumOverwriteEvidence::Witnessed,
-            Some(None) | None => SubWriteQuorumOverwriteEvidence::UnwitnessedBackup,
+            Some(None) => SubWriteQuorumOverwriteEvidence::UnwitnessedBackup,
+            None => {
+                *complete = false;
+                SubWriteQuorumOverwriteEvidence::UnwitnessedBackup
+            }
         }
     }
 
@@ -1267,7 +1281,7 @@ impl SetDisks {
         parts_metadata: &[FileInfo],
         errs: &[Option<DiskError>],
         selected: &FileInfo,
-    ) -> SubWriteQuorumOverwriteEvidence {
+    ) -> (SubWriteQuorumOverwriteEvidence, bool) {
         if crate::bucket::utils::is_meta_bucketname(bucket)
             || !Self::is_null_version_request(version_id)
             || disks.len() != self.set_drive_count
@@ -1279,7 +1293,7 @@ impl SetDisks {
             || selected.num_versions > 1
             || selected.deleted
         {
-            return SubWriteQuorumOverwriteEvidence::None;
+            return (SubWriteQuorumOverwriteEvidence::None, false);
         }
         let default_write_quorum = self.default_write_quorum();
         let mut selected_wq = selected.write_quorum(default_write_quorum);
@@ -1287,12 +1301,13 @@ impl SetDisks {
             selected_wq = selected_wq.min(parts_metadata.len() / 2 + 1);
         }
         if Self::fileinfo_copy_count(parts_metadata, errs, selected) >= selected_wq {
-            return SubWriteQuorumOverwriteEvidence::None;
+            return (SubWriteQuorumOverwriteEvidence::None, false);
         }
 
         let full_set_provably_below_wq = self.may_have_incomplete_null_overwrite(bucket, version_id, disks, parts_metadata, errs);
         let disk_object = rustfs_utils::path::encode_dir_object(object);
         let selected_key = Self::file_info_quorum_key(selected);
+        let mut complete = true;
         let mut has_witnessed = false;
         let mut has_unwitnessed = false;
 
@@ -1312,23 +1327,25 @@ impl SetDisks {
                 continue;
             }
             let Some(disk) = disks.get(slot_index).and_then(Option::as_ref) else {
+                complete = false;
                 has_unwitnessed = true;
                 continue;
             };
-            match Self::inspect_slot_overwrite_evidence(disk, bucket, object, &disk_object, fi).await {
+            match Self::inspect_slot_overwrite_evidence(disk, bucket, object, &disk_object, fi, &mut complete).await {
                 SubWriteQuorumOverwriteEvidence::None => {}
                 SubWriteQuorumOverwriteEvidence::Witnessed => has_witnessed = true,
                 SubWriteQuorumOverwriteEvidence::UnwitnessedBackup => has_unwitnessed = true,
             }
         }
 
-        if has_witnessed {
+        let evidence = if has_witnessed {
             SubWriteQuorumOverwriteEvidence::Witnessed
         } else if has_unwitnessed && full_set_provably_below_wq {
             SubWriteQuorumOverwriteEvidence::UnwitnessedBackup
         } else {
             SubWriteQuorumOverwriteEvidence::None
-        }
+        };
+        (evidence, complete)
     }
 
     /// Resolve a split null-version set left behind when an unversioned
@@ -1466,9 +1483,7 @@ impl SetDisks {
     ) -> Option<Option<(Uuid, FileInfo, disk::OverwriteRollbackProof)>> {
         let entries = match disk.list_dir("", bucket, disk_object, -1).await {
             Ok(entries) => entries,
-            Err(
-                DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::PathNotFound | DiskError::VolumeNotFound,
-            ) => return Some(None),
+            Err(DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::PathNotFound) => return Some(None),
             Err(_) => return None,
         };
 
@@ -1486,12 +1501,7 @@ impl SetDisks {
             let sub_path = format!("{disk_object}{SLASH_SEPARATOR}{candidate_dir}");
             let sub_entries = match disk.list_dir("", bucket, &sub_path, -1).await {
                 Ok(sub_entries) => sub_entries,
-                Err(
-                    DiskError::FileNotFound
-                    | DiskError::FileVersionNotFound
-                    | DiskError::PathNotFound
-                    | DiskError::VolumeNotFound,
-                ) => continue,
+                Err(DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::PathNotFound) => continue,
                 Err(_) => return None,
             };
 
@@ -1507,12 +1517,7 @@ impl SetDisks {
             let bkp_path = format!("{sub_path}{SLASH_SEPARATOR}{}", crate::disk::STORAGE_FORMAT_FILE_BACKUP);
             let bkp_bytes = match disk.read_all(bucket, &bkp_path).await {
                 Ok(bytes) => bytes,
-                Err(
-                    DiskError::FileNotFound
-                    | DiskError::FileVersionNotFound
-                    | DiskError::PathNotFound
-                    | DiskError::VolumeNotFound,
-                ) => continue,
+                Err(DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::PathNotFound) => continue,
                 Err(_) => return None,
             };
 
@@ -1606,15 +1611,21 @@ impl SetDisks {
             if !bkp_fi.deleted && !bkp_fi.is_remote() && !bkp_fi.inline_data() && bkp_fi.size > 0 {
                 match disk.check_parts(bucket, object, &bkp_fi).await {
                     Ok(resp)
+                        if resp.results.is_empty()
+                            || resp.results.len() != bkp_fi.parts.len()
+                            || resp.results.iter().any(|status| {
+                                !matches!(
+                                    *status,
+                                    disk::CHECK_PART_SUCCESS | disk::CHECK_PART_FILE_NOT_FOUND | disk::CHECK_PART_FILE_CORRUPT
+                                )
+                            }) =>
+                    {
+                        return None;
+                    }
+                    Ok(resp)
                         if !resp.results.is_empty() && resp.results.iter().all(|res| *res == crate::disk::CHECK_PART_SUCCESS) => {
                     }
-                    Ok(_)
-                    | Err(
-                        DiskError::FileNotFound
-                        | DiskError::FileVersionNotFound
-                        | DiskError::PathNotFound
-                        | DiskError::VolumeNotFound,
-                    ) => continue,
+                    Ok(_) | Err(DiskError::FileNotFound | DiskError::FileVersionNotFound | DiskError::PathNotFound) => continue,
                     Err(_) => return None,
                 }
             }
@@ -3796,7 +3807,8 @@ mod tests {
         assert_eq!(SetDisks::fileinfo_copy_count(&p6b_metas, &errs, &p6b_metas[0]), 2);
         assert_eq!(
             set.inspect_sub_write_quorum_overwrite_evidence(&disks, bucket, object, "", &p6b_metas, &errs, &p6b_metas[0])
-                .await,
+                .await
+                .0,
             SubWriteQuorumOverwriteEvidence::None
         );
 
@@ -3807,7 +3819,8 @@ mod tests {
         std::fs::write(dr_dir.join("delete-prepared"), b"dr-prep").expect("dr prep");
         assert_eq!(
             set.inspect_sub_write_quorum_overwrite_evidence(&disks, bucket, object, "", &p6b_metas, &errs, &p6b_metas[0])
-                .await,
+                .await
+                .0,
             SubWriteQuorumOverwriteEvidence::None
         );
         std::fs::remove_dir_all(&dr_dir).expect("remove dr dir");
@@ -3819,7 +3832,8 @@ mod tests {
         std::fs::write(orphan_dir.join(disk::OVERWRITE_ABORT_RECEIPT), [0x5Au8; 64]).expect("orphan receipt");
         assert_eq!(
             set.inspect_sub_write_quorum_overwrite_evidence(&disks, bucket, object, "", &p6b_metas, &errs, &p6b_metas[0])
-                .await,
+                .await
+                .0,
             SubWriteQuorumOverwriteEvidence::None
         );
         let mut degraded_p6b_disks = disks.clone();
@@ -3836,7 +3850,8 @@ mod tests {
                 &degraded_p6b_errs,
                 &p6b_metas[0],
             )
-            .await,
+            .await
+            .0,
             SubWriteQuorumOverwriteEvidence::None
         );
         std::fs::remove_dir_all(&orphan_dir).expect("remove orphan receipt dir");
@@ -3878,7 +3893,8 @@ mod tests {
         // Unwitnessed backup (no receipt) -> UnwitnessedBackup when full set proves < W.
         assert_eq!(
             set.inspect_sub_write_quorum_overwrite_evidence(&disks, bucket, object, "", &p1_metas, &errs, &p1_metas[0])
-                .await,
+                .await
+                .0,
             SubWriteQuorumOverwriteEvidence::UnwitnessedBackup
         );
 
@@ -3898,7 +3914,8 @@ mod tests {
                 &degraded_errs,
                 &p1_metas[0],
             )
-            .await,
+            .await
+            .0,
             SubWriteQuorumOverwriteEvidence::None
         );
         // Fast zero-I/O gates: versioned request and system bucket must return None.
@@ -3912,7 +3929,8 @@ mod tests {
                 &errs,
                 &p1_metas[0],
             )
-            .await,
+            .await
+            .0,
             SubWriteQuorumOverwriteEvidence::None
         );
         assert_eq!(
@@ -3925,7 +3943,8 @@ mod tests {
                 &errs,
                 &p1_metas[0],
             )
-            .await,
+            .await
+            .0,
             SubWriteQuorumOverwriteEvidence::None
         );
 
@@ -3946,7 +3965,7 @@ mod tests {
                 &errs,
                 &healthy_metas[0],
             )
-            .await,
+            .await.0,
             SubWriteQuorumOverwriteEvidence::None
         );
 
@@ -3957,7 +3976,7 @@ mod tests {
         assert_eq!(
             set.inspect_sub_write_quorum_overwrite_evidence(&disks, bucket, object, "", &p1_metas, &errs, &p1_metas[0])
                 .await,
-            SubWriteQuorumOverwriteEvidence::UnwitnessedBackup
+            (SubWriteQuorumOverwriteEvidence::UnwitnessedBackup, true)
         );
 
         // Valid 64-byte abort receipts -> Witnessed on full set, AND STILL Witnessed when
@@ -3968,8 +3987,21 @@ mod tests {
         assert_eq!(
             set.inspect_sub_write_quorum_overwrite_evidence(&disks, bucket, object, "", &p1_metas, &errs, &p1_metas[0])
                 .await,
-            SubWriteQuorumOverwriteEvidence::Witnessed
+            (SubWriteQuorumOverwriteEvidence::Witnessed, true)
         );
+        let current = tempdirs[0]
+            .path()
+            .join(bucket)
+            .join(object)
+            .join(crate::disk::STORAGE_FORMAT_FILE);
+        let saved = std::fs::read(&current).expect("current metadata");
+        std::fs::remove_file(&current).expect("interrupt receipt verification");
+        assert_eq!(
+            set.inspect_sub_write_quorum_overwrite_evidence(&disks, bucket, object, "", &p1_metas, &errs, &p1_metas[0])
+                .await,
+            (SubWriteQuorumOverwriteEvidence::Witnessed, false)
+        );
+        std::fs::write(current, saved).expect("restore live metadata");
         assert_eq!(
             set.inspect_sub_write_quorum_overwrite_evidence(
                 &degraded_disks,
@@ -3980,14 +4012,16 @@ mod tests {
                 &degraded_errs,
                 &p1_metas[0],
             )
-            .await,
+            .await
+            .0,
             SubWriteQuorumOverwriteEvidence::Witnessed
         );
         let mut replaced_errs = errs.clone();
         replaced_errs[3] = Some(DiskError::FileNotFound);
         assert_eq!(
             set.inspect_sub_write_quorum_overwrite_evidence(&disks, bucket, object, "", &p1_metas, &replaced_errs, &p1_metas[0],)
-                .await,
+                .await
+                .0,
             SubWriteQuorumOverwriteEvidence::Witnessed
         );
     }

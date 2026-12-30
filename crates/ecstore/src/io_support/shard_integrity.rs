@@ -1052,6 +1052,12 @@ pub(crate) async fn verify_deep_parts(
             }))
             .await;
             for (index, result) in results.into_iter().enumerate() {
+                #[cfg(feature = "test-util")]
+                let result = if readers[index].is_some() && crate::set_disk::force_shard_timeout(volume, index) {
+                    Err(io::ErrorKind::TimedOut.into())
+                } else {
+                    result
+                };
                 if let Err(error) = result {
                     part_status[index] = deep_read_status(&error);
                     readers[index] = None;

@@ -1829,6 +1829,7 @@ impl SetDisks {
             match self
                 .inspect_sub_write_quorum_overwrite_evidence(&disks, bucket, object, vid, &parts_metadata, &errs, &fi)
                 .await
+                .0
             {
                 super::metadata::SubWriteQuorumOverwriteEvidence::None => {}
                 super::metadata::SubWriteQuorumOverwriteEvidence::Witnessed => {

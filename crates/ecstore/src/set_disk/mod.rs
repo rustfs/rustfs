@@ -8924,6 +8924,18 @@ fn parse_plain_part_md5_hex(etag: &str) -> Option<[u8; 16]> {
     decoded.try_into().ok()
 }
 
+#[cfg(feature = "test-util")]
+pub static HEAL_READ_TIMEOUT: std::sync::Mutex<Option<(String, usize)>> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "test-util")]
+pub(crate) fn force_shard_timeout(bucket: &str, slot: usize) -> bool {
+    HEAL_READ_TIMEOUT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|(target, count)| target == bucket && slot < *count)
+}
+
 async fn verify_deep_unsealed_erasure_parts(
     parts_metadata: &[FileInfo],
     online_disks: &[Option<DiskStore>],
@@ -9066,6 +9078,13 @@ async fn verify_deep_unsealed_erasure_parts(
 
             let mut stripe_shards: Vec<Option<Vec<u8>>> = vec![None; total_shards];
             for (coding_idx, res) in read_results.into_iter().enumerate() {
+                #[cfg(feature = "test-util")]
+                let res =
+                    if matches!(res, Ok(Some(_))) && coding_to_disk[coding_idx].is_some_and(|i| force_shard_timeout(bucket, i)) {
+                        Err(std::io::ErrorKind::TimedOut.into())
+                    } else {
+                        res
+                    };
                 match res {
                     Ok(Some(buf)) => {
                         stripe_shards[coding_idx] = Some(buf);

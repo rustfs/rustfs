@@ -1897,7 +1897,7 @@ impl SetDisks {
                 let filter_by_etag = quorum_etag.is_some();
                 match Self::pick_valid_fileinfo(&parts_metadata, quorum_mod_time, quorum_etag, read_quorum as usize) {
                     Ok(mut latest_meta) => {
-                        match self
+                        let (evidence, complete) = self
                             .inspect_sub_write_quorum_overwrite_evidence(
                                 &disks,
                                 bucket,
@@ -1907,44 +1907,39 @@ impl SetDisks {
                                 &errs,
                                 &latest_meta,
                             )
-                            .await
-                        {
-                            super::super::metadata::SubWriteQuorumOverwriteEvidence::None => {}
-                            super::super::metadata::SubWriteQuorumOverwriteEvidence::Witnessed => {
-                                if !opts.dry_run
-                                    && allow_incomplete_overwrite_rollback
-                                    && let Some(healed) = pin_object_heal_future(|| {
-                                        self.heal_incomplete_overwrite(
-                                            bucket,
-                                            object,
-                                            version_id,
-                                            run,
-                                            absence,
-                                            &disks,
-                                            &parts_metadata,
-                                            &errs,
-                                            _read_repair_read_lock_guard.take(),
-                                            _write_lock_guard.as_ref(),
-                                            None,
-                                        )
-                                    })
-                                    .await?
-                                {
-                                    return Ok(healed);
-                                }
-                                return Ok((
-                                    self.default_heal_result(FileInfo::default(), &errs, bucket, object, version_id)
-                                        .await,
-                                    Some(DiskError::ErasureReadQuorum),
-                                ));
+                            .await;
+                        use super::super::metadata::SubWriteQuorumOverwriteEvidence;
+                        if evidence != SubWriteQuorumOverwriteEvidence::None {
+                            if evidence == SubWriteQuorumOverwriteEvidence::Witnessed
+                                && !opts.dry_run
+                                && allow_incomplete_overwrite_rollback
+                                && let Some(healed) = pin_object_heal_future(|| {
+                                    self.heal_incomplete_overwrite(
+                                        bucket,
+                                        object,
+                                        version_id,
+                                        run,
+                                        absence,
+                                        &disks,
+                                        &parts_metadata,
+                                        &errs,
+                                        _read_repair_read_lock_guard.take(),
+                                        _write_lock_guard.as_ref(),
+                                        None,
+                                    )
+                                })
+                                .await?
+                            {
+                                return Ok(healed);
                             }
-                            super::super::metadata::SubWriteQuorumOverwriteEvidence::UnwitnessedBackup => {
-                                return Ok((
-                                    self.default_heal_result(FileInfo::default(), &errs, bucket, object, version_id)
-                                        .await,
-                                    Some(DiskError::ErasureReadQuorum),
-                                ));
+                            let mut item = self
+                                .default_heal_result(FileInfo::default(), &errs, bucket, object, version_id)
+                                .await;
+                            if complete {
+                                item.read_quorum_failure_scope =
+                                    read_quorum_failure_scope(self.set_drive_count, &errs, std::iter::empty());
                             }
+                            return Ok((item, Some(DiskError::ErasureReadQuorum)));
                         }
                         Self::hydrate_selected_fileinfo_part_checksums(&mut latest_meta)?;
                         let protected =
@@ -15469,7 +15464,7 @@ mod shard_identity_tests {
                 matches!(get_p1b, Err(StorageError::ErasureReadQuorum | StorageError::InsufficientReadQuorum(..))),
                 "{label} P1b: GET must fail closed"
             );
-            let (_, heal_p1b_err) = set
+            let (item, heal_p1b_err) = set
                 .heal_object(
                     &bucket,
                     object,
@@ -15482,6 +15477,10 @@ mod shard_identity_tests {
                 )
                 .await
                 .expect("P1b heal result");
+            assert_eq!(
+                item.read_quorum_failure_scope,
+                rustfs_madmin::heal_commands::ReadQuorumFailureScope::Object
+            );
             assert_eq!(heal_p1b_err, Some(DiskError::ErasureReadQuorum), "{label} P1b: heal must fail closed");
             let (_, rr_p1b_err) = set
                 .heal_object_with_retirement(
@@ -15591,7 +15590,7 @@ mod shard_identity_tests {
             assert_eq!(got_p1a, v2, "{label} P1a: GET before heal must serve V2, not uncommitted V3");
 
             // Dry-run heal must fail closed without healing V3 forward or touching disk.
-            let (_, dry_err) = set
+            let (dry_item, dry_err) = set
                 .heal_object(
                     &bucket,
                     object,
@@ -15604,6 +15603,10 @@ mod shard_identity_tests {
                 )
                 .await
                 .expect("P1a dry-run heal result");
+            assert_eq!(
+                dry_item.read_quorum_failure_scope,
+                rustfs_madmin::heal_commands::ReadQuorumFailureScope::Object
+            );
             assert_eq!(dry_err, Some(DiskError::ErasureReadQuorum), "{label} P1a: dry-run must fail closed");
             for bkp in &p1a_bkps {
                 assert!(bkp.exists(), "{label} P1a: dry-run must keep backup");

@@ -3958,6 +3958,8 @@ use unclean_shutdown::*;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(in crate::heal) use tests::process_manager_queue_once;
 
 #[cfg(test)]
 mod coalescing_rescan_tests {
