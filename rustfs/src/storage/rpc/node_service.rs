@@ -101,6 +101,36 @@ const TIER_MUTATION_FAILURE_CLASS_UNSPECIFIED_WIRE: i32 = 0;
 const TIER_MUTATION_FAILURE_CLASS_PRE_DISPATCH_REJECTED_WIRE: i32 = 1;
 const TIER_MUTATION_FAILURE_CLASS_AMBIGUOUS_WIRE: i32 = 2;
 
+// These notifications have distinct protobuf types with the same three fields.
+// Only a missing runtime sets the control-plane code, even if an operation
+// returns the same error text.
+macro_rules! notification_reply {
+    ($response:ident, not_initialized) => {
+        Response::new($response {
+            success: false,
+            error_info: Some("errServerNotInitialized".to_string()),
+            error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
+        })
+    };
+    ($response:ident, error = $error:expr) => {
+        Response::new($response {
+            success: false,
+            error_info: Some(($error).to_string()),
+            error_code: None,
+        })
+    };
+    ($response:ident, result = $result:expr) => {
+        match $result {
+            Ok(()) => Response::new($response {
+                success: true,
+                error_info: None,
+                error_code: None,
+            }),
+            Err(err) => notification_reply!($response, error = err),
+        }
+    };
+}
+
 fn signal_service_response(success: bool, error_info: Option<String>) -> Response<SignalServiceResponse> {
     Response::new(SignalServiceResponse {
         success,
@@ -2549,34 +2579,15 @@ impl Node for NodeService {
         let request = request.into_inner();
         let policy = request.policy_name;
         if policy.is_empty() {
-            return Ok(Response::new(DeletePolicyResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("policy name is missing".to_string()),
-            }));
+            return Ok(notification_reply!(DeletePolicyResponse, error = "policy name is missing"));
         }
 
         let Some(iam_sys) = runtime_sources::current_iam_handle() else {
-            return Ok(Response::new(DeletePolicyResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(DeletePolicyResponse, not_initialized));
         };
 
         let resp = iam_sys.delete_policy(&policy, false).await;
-        if let Err(err) = resp {
-            return Ok(Response::new(DeletePolicyResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            }));
-        }
-        Ok(Response::new(DeletePolicyResponse {
-            error_code: None,
-            success: true,
-            error_info: None,
-        }))
+        Ok(notification_reply!(DeletePolicyResponse, result = resp))
     }
 
     async fn load_policy(&self, request: Request<LoadPolicyRequest>) -> Result<Response<LoadPolicyResponse>, Status> {
@@ -2589,34 +2600,15 @@ impl Node for NodeService {
         let request = request.into_inner();
         let policy = request.policy_name;
         if policy.is_empty() {
-            return Ok(Response::new(LoadPolicyResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("policy name is missing".to_string()),
-            }));
+            return Ok(notification_reply!(LoadPolicyResponse, error = "policy name is missing"));
         }
         let Some(iam_sys) = runtime_sources::current_iam_handle() else {
-            return Ok(Response::new(LoadPolicyResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(LoadPolicyResponse, not_initialized));
         };
 
         let resp = iam_sys.load_policy(&policy).instrument(span.clone()).await;
         debug!(target: "rustfs_diag_iam_policy", parent: &span, ok = resp.is_ok(), "LoadPolicy handler finished");
-        if let Err(err) = resp {
-            return Ok(Response::new(LoadPolicyResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            }));
-        }
-        Ok(Response::new(LoadPolicyResponse {
-            error_code: None,
-            success: true,
-            error_info: None,
-        }))
+        Ok(notification_reply!(LoadPolicyResponse, result = resp))
     }
 
     async fn load_policy_mapping(
@@ -2627,40 +2619,17 @@ impl Node for NodeService {
         let request = request.into_inner();
         let user_or_group = request.user_or_group;
         if user_or_group.is_empty() {
-            return Ok(Response::new(LoadPolicyMappingResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("user_or_group name is missing".to_string()),
-            }));
+            return Ok(notification_reply!(LoadPolicyMappingResponse, error = "user_or_group name is missing"));
         }
         let Some(user_type) = UserType::from_u64(request.user_type) else {
-            return Ok(Response::new(LoadPolicyMappingResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("invalid user type".to_string()),
-            }));
+            return Ok(notification_reply!(LoadPolicyMappingResponse, error = "invalid user type"));
         };
         let is_group = request.is_group;
         let Some(iam_sys) = runtime_sources::current_iam_handle() else {
-            return Ok(Response::new(LoadPolicyMappingResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(LoadPolicyMappingResponse, not_initialized));
         };
         let resp = iam_sys.load_policy_mapping(&user_or_group, user_type, is_group).await;
-        if let Err(err) = resp {
-            return Ok(Response::new(LoadPolicyMappingResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            }));
-        }
-        Ok(Response::new(LoadPolicyMappingResponse {
-            error_code: None,
-            success: true,
-            error_info: None,
-        }))
+        Ok(notification_reply!(LoadPolicyMappingResponse, result = resp))
     }
 
     async fn delete_user(&self, request: Request<DeleteUserRequest>) -> Result<Response<DeleteUserResponse>, Status> {
@@ -2668,35 +2637,16 @@ impl Node for NodeService {
         let request = request.into_inner();
         let access_key = request.access_key;
         if access_key.is_empty() {
-            return Ok(Response::new(DeleteUserResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("access_key name is missing".to_string()),
-            }));
+            return Ok(notification_reply!(DeleteUserResponse, error = "access_key name is missing"));
         }
         let Some(iam_sys) = runtime_sources::current_iam_handle() else {
-            return Ok(Response::new(DeleteUserResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(DeleteUserResponse, not_initialized));
         };
 
         // The sender already committed the deletion. A delayed notification
         // must never delete an account recreated under the same name.
         let resp = iam_sys.refresh_user_revision(&access_key, None).await;
-        if let Err(err) = resp {
-            return Ok(Response::new(DeleteUserResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            }));
-        }
-        Ok(Response::new(DeleteUserResponse {
-            error_code: None,
-            success: true,
-            error_info: None,
-        }))
+        Ok(notification_reply!(DeleteUserResponse, result = resp))
     }
 
     async fn delete_service_account(
@@ -2707,11 +2657,7 @@ impl Node for NodeService {
         let request = request.into_inner();
         let access_key = request.access_key;
         if access_key.is_empty() {
-            return Ok(Response::new(DeleteServiceAccountResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("access_key name is missing".to_string()),
-            }));
+            return Ok(notification_reply!(DeleteServiceAccountResponse, error = "access_key name is missing"));
         }
         let Some(iam_sys) = self
             .context
@@ -2719,27 +2665,12 @@ impl Node for NodeService {
             .map(|context| context.iam().handle())
             .or_else(runtime_sources::current_iam_handle)
         else {
-            return Ok(Response::new(DeleteServiceAccountResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(DeleteServiceAccountResponse, not_initialized));
         };
         // This legacy RPC is a cache notification. Reloading shared state keeps a
         // delayed delete notification from removing a recreated service account.
         let resp = iam_sys.load_service_account(&access_key).await;
-        if let Err(err) = resp {
-            return Ok(Response::new(DeleteServiceAccountResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            }));
-        }
-        Ok(Response::new(DeleteServiceAccountResponse {
-            error_code: None,
-            success: true,
-            error_info: None,
-        }))
+        Ok(notification_reply!(DeleteServiceAccountResponse, result = resp))
     }
 
     async fn load_user(&self, request: Request<LoadUserRequest>) -> Result<Response<LoadUserResponse>, Status> {
@@ -2748,37 +2679,17 @@ impl Node for NodeService {
         let access_key = request.access_key;
         let temp = request.temp;
         if access_key.is_empty() {
-            return Ok(Response::new(LoadUserResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("access_key name is missing".to_string()),
-            }));
+            return Ok(notification_reply!(LoadUserResponse, error = "access_key name is missing"));
         }
 
         let Some(iam_sys) = runtime_sources::current_iam_handle() else {
-            return Ok(Response::new(LoadUserResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(LoadUserResponse, not_initialized));
         };
 
         let user_type = if temp { UserType::Sts } else { UserType::Reg };
 
         let resp = iam_sys.load_user(&access_key, user_type).await;
-        if let Err(err) = resp {
-            return Ok(Response::new(LoadUserResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            }));
-        }
-
-        Ok(Response::new(LoadUserResponse {
-            error_code: None,
-            success: true,
-            error_info: None,
-        }))
+        Ok(notification_reply!(LoadUserResponse, result = resp))
     }
 
     async fn load_service_account(
@@ -2789,35 +2700,15 @@ impl Node for NodeService {
         let request = request.into_inner();
         let access_key = request.access_key;
         if access_key.is_empty() {
-            return Ok(Response::new(LoadServiceAccountResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("access_key name is missing".to_string()),
-            }));
+            return Ok(notification_reply!(LoadServiceAccountResponse, error = "access_key name is missing"));
         }
 
         let Some(iam_sys) = runtime_sources::current_iam_handle() else {
-            return Ok(Response::new(LoadServiceAccountResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(LoadServiceAccountResponse, not_initialized));
         };
 
         let resp = iam_sys.load_service_account(&access_key).await;
-        if let Err(err) = resp {
-            return Ok(Response::new(LoadServiceAccountResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            }));
-        }
-
-        Ok(Response::new(LoadServiceAccountResponse {
-            error_code: None,
-            success: true,
-            error_info: None,
-        }))
+        Ok(notification_reply!(LoadServiceAccountResponse, result = resp))
     }
 
     async fn load_group(&self, request: Request<LoadGroupRequest>) -> Result<Response<LoadGroupResponse>, Status> {
@@ -2825,34 +2716,15 @@ impl Node for NodeService {
         let request = request.into_inner();
         let group = request.group;
         if group.is_empty() {
-            return Ok(Response::new(LoadGroupResponse {
-                error_code: None,
-                success: false,
-                error_info: Some("group name is missing".to_string()),
-            }));
+            return Ok(notification_reply!(LoadGroupResponse, error = "group name is missing"));
         }
 
         let Some(iam_sys) = runtime_sources::current_iam_handle() else {
-            return Ok(Response::new(LoadGroupResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(LoadGroupResponse, not_initialized));
         };
 
         let resp = iam_sys.load_group(&group).await;
-        if let Err(err) = resp {
-            return Ok(Response::new(LoadGroupResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            }));
-        }
-        Ok(Response::new(LoadGroupResponse {
-            error_code: None,
-            success: true,
-            error_info: None,
-        }))
+        Ok(notification_reply!(LoadGroupResponse, result = resp))
     }
 
     async fn reload_site_replication_config(
@@ -2861,24 +2733,10 @@ impl Node for NodeService {
     ) -> Result<Response<ReloadSiteReplicationConfigResponse>, Status> {
         verify_node_mutation_body(&request, "reload site replication config")?;
         let Some(_store) = self.resolve_object_store() else {
-            return Ok(Response::new(ReloadSiteReplicationConfigResponse {
-                success: false,
-                error_info: Some("errServerNotInitialized".to_string()),
-                error_code: Some(ControlPlaneErrorCode::ControlPlaneErrorNotInitialized as i32),
-            }));
+            return Ok(notification_reply!(ReloadSiteReplicationConfigResponse, not_initialized));
         };
-        match reload_site_replication_runtime_state().await {
-            Ok(()) => Ok(Response::new(ReloadSiteReplicationConfigResponse {
-                error_code: None,
-                success: true,
-                error_info: None,
-            })),
-            Err(err) => Ok(Response::new(ReloadSiteReplicationConfigResponse {
-                error_code: None,
-                success: false,
-                error_info: Some(err.to_string()),
-            })),
-        }
+        let resp = reload_site_replication_runtime_state().await;
+        Ok(notification_reply!(ReloadSiteReplicationConfigResponse, result = resp))
     }
 
     async fn signal_service(&self, request: Request<SignalServiceRequest>) -> Result<Response<SignalServiceResponse>, Status> {
