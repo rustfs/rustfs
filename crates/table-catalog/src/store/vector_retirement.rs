@@ -1200,8 +1200,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 return Err(TableCatalogStoreError::Conflict("resource cannot prepare GC in its current state".into()));
             }
             let lifecycle = self
-                .backend
-                .acquire_bucket_lifecycle_read(self.maintenance_bucket(&expected.resource)?)
+                .acquire_maintenance_lifecycle(self.maintenance_bucket(&expected.resource)?)
                 .await?;
             let guard = self
                 .retain_vector_resource_guard(
