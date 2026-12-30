@@ -138,28 +138,6 @@ impl Default for PutObjectOptions {
 }
 
 impl PutObjectOptions {
-    #[allow(dead_code, reason = "optional If-Match condition for uploads (backlog#1823)")]
-    fn set_match_etag(&mut self, etag: &str) {
-        if etag == "*" {
-            self.custom_header.insert("If-Match", HeaderValue::from_static("*"));
-        } else {
-            if let Ok(etag_value) = HeaderValue::from_str(&format!("\"{}\"", etag)) {
-                self.custom_header.insert("If-Match", etag_value);
-            }
-        }
-    }
-
-    #[allow(dead_code, reason = "optional If-None-Match condition for uploads (backlog#1823)")]
-    fn set_match_etag_except(&mut self, etag: &str) {
-        if etag == "*" {
-            self.custom_header.insert("If-None-Match", HeaderValue::from_static("*"));
-        } else {
-            if let Ok(etag_value) = HeaderValue::from_str(&format!("\"{etag}\"")) {
-                self.custom_header.insert("If-None-Match", etag_value);
-            }
-        }
-    }
-
     pub fn header(&self) -> HeaderMap {
         let mut header = HeaderMap::new();
 
@@ -258,20 +236,6 @@ impl PutObjectOptions {
         }
 
         header
-    }
-
-    #[allow(dead_code, reason = "reserved upload validation hook (backlog#1823)")]
-    fn validate(&self, c: TransitionClient) -> Result<(), std::io::Error> {
-        //if self.checksum.is_set() {
-        /*if !self.trailing_header_support {
-            return Err(Error::from(err_invalid_argument("Checksum requires Client with TrailingHeaders enabled")));
-        }*/
-        /*else if self.override_signer_type == SignatureType::SignatureV2 {
-            return Err(Error::from(err_invalid_argument("Checksum cannot be used with v2 signatures")));
-        }*/
-        //}
-
-        Ok(())
     }
 }
 

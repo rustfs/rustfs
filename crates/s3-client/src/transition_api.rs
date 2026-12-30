@@ -33,7 +33,7 @@ use crate::{
     constants::{UNSIGNED_PAYLOAD, UNSIGNED_PAYLOAD_TRAILER},
     credentials::{CredContext, Credentials, SignatureType, Static},
     provider_versions::{BucketVersioningState, ProviderVersionCapabilities, RemoteVersion},
-    signer_error,
+    signer_error::{invalid_utf8_header_error, signer_error_to_io_error},
 };
 use futures::{Future, StreamExt};
 use http::{HeaderMap, HeaderName};
@@ -259,15 +259,6 @@ pub(crate) fn response_body_reader(body: Incoming, limit: Option<usize>, idle_ti
 
 const C_UNKNOWN: i32 = -1;
 const C_OFFLINE: i32 = 0;
-#[allow(
-    dead_code,
-    reason = "reachable only from the unused transition client methods below (backlog#1823)"
-)]
-const C_ONLINE: i32 = 1;
-
-fn invalid_utf8_header_error(scope: &str, header_name: &str) -> std::io::Error {
-    signer_error::invalid_utf8_header_error(scope, header_name)
-}
 
 fn validate_header_values(headers: &HeaderMap, scope: &str, signer_type: &SignatureType) -> Result<(), std::io::Error> {
     for (name, value) in headers {
@@ -283,10 +274,6 @@ fn validate_header_values(headers: &HeaderMap, scope: &str, signer_type: &Signat
         }
     }
     Ok(())
-}
-
-fn signer_error_to_io_error(scope: &str, error: rustfs_signer::SignV4Error) -> std::io::Error {
-    signer_error::signer_error_to_io_error(scope, error)
 }
 
 /// Streaming object body shared by the client and storage engine. The concrete
@@ -609,11 +596,6 @@ where
 }
 
 impl<C: TransitionConnector> TransitionClient<C> {
-    #[allow(dead_code, reason = "endpoint accessor for the transition client (backlog#1823)")]
-    fn endpoint_url(&self) -> Url {
-        self.endpoint_url.clone()
-    }
-
     pub fn provider_version_capabilities(&self) -> ProviderVersionCapabilities {
         ProviderVersionCapabilities::for_tier_type(&self.tier_type)
     }
@@ -636,37 +618,6 @@ impl<C: TransitionConnector> TransitionClient<C> {
             .exact_id()
             .unwrap_or_default()
             .to_string())
-    }
-
-    #[allow(dead_code, reason = "optional error-only trace control (backlog#1823)")]
-    fn trace_errors_only_off(&self) {
-        if let Ok(mut trace_errors_only) = self.trace_errors_only.lock() {
-            *trace_errors_only = false;
-        }
-    }
-
-    #[allow(dead_code, reason = "optional HTTP trace control (backlog#1823)")]
-    fn trace_off(&self) {
-        if let Ok(mut is_trace_enabled) = self.is_trace_enabled.lock() {
-            *is_trace_enabled = false;
-        }
-        if let Ok(mut trace_errors_only) = self.trace_errors_only.lock() {
-            *trace_errors_only = false;
-        }
-    }
-
-    #[allow(dead_code, reason = "optional transfer acceleration setting (backlog#1823)")]
-    fn set_s3_transfer_accelerate(&self, accelerate_endpoint: &str) {
-        if let Ok(mut endpoint) = self.s3_accelerate_endpoint.lock() {
-            *endpoint = accelerate_endpoint.to_string();
-        }
-    }
-
-    #[allow(dead_code, reason = "optional dual-stack endpoint setting (backlog#1823)")]
-    fn set_s3_enable_dual_stack(&self, enabled: bool) {
-        if let Ok(mut dual_stack) = self.s3_dual_stack_enabled.lock() {
-            *dual_stack = enabled;
-        }
     }
 
     pub fn hash_materials(
@@ -692,34 +643,8 @@ impl<C: TransitionConnector> TransitionClient<C> {
         (hash_algos, hash_sums)
     }
 
-    #[allow(dead_code, reason = "transition client health state accessor (backlog#1823)")]
-    fn is_online(&self) -> bool {
-        !self.is_offline()
-    }
-
-    #[allow(dead_code, reason = "transition client health state update (backlog#1823)")]
-    fn mark_offline(&self) {
-        self.health_status
-            .compare_exchange(C_ONLINE, C_OFFLINE, Ordering::SeqCst, Ordering::SeqCst);
-    }
-
     fn is_offline(&self) -> bool {
         self.health_status.load(Ordering::SeqCst) == C_OFFLINE
-    }
-
-    #[allow(dead_code, reason = "reserved health-check hook (backlog#1823)")]
-    fn health_check(hc_duration: Duration) {
-        let _ = hc_duration;
-    }
-
-    #[allow(dead_code, reason = "HTTP trace formatting helper (backlog#1823)")]
-    fn dump_http(&self, req: &Request<rustfs_s3_types::Body>, resp: &Response<Incoming>) -> Result<(), std::io::Error> {
-        let mut resp_trace: Vec<u8>;
-
-        //info!("{}{}", self.trace_output, "---------BEGIN-HTTP---------");
-        //info!("{}{}", self.trace_output, "---------END-HTTP---------");
-
-        Ok(())
     }
 
     pub async fn doit(&self, req: Request<rustfs_s3_types::Body>) -> Result<Response<Incoming>, std::io::Error> {

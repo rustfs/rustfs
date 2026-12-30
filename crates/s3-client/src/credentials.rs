@@ -67,11 +67,6 @@ impl<P: Provider + Default> Credentials<P> {
         Ok(self.creds.clone())
     }
 
-    #[allow(dead_code, reason = "manual credential refresh trigger (backlog#1823)")]
-    fn expire(&mut self) {
-        self.force_refresh = true;
-    }
-
     pub fn is_expired(&self) -> bool {
         self.force_refresh || self.provider.is_expired()
     }
