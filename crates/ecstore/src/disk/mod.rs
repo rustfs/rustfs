@@ -3494,6 +3494,21 @@ pub struct DeleteTransactionId {
     pub transaction: Uuid,
 }
 
+/// Compare a recovery storage key with a logical S3 prefix without changing
+/// the key used for transaction inspection and settlement.
+pub(crate) fn delete_recovery_key_matches_prefix(object: &str, prefix: &str) -> bool {
+    // Strip exactly one marker suffix from a nonempty final component.
+    // A literal __XLDIR__ component and repeated suffixes must be preserved.
+    if let Some(base) = object.strip_suffix(rustfs_utils::path::GLOBAL_DIR_SUFFIX)
+        && !base.is_empty()
+        && !base.ends_with('/')
+    {
+        base.starts_with(prefix) || prefix.strip_suffix('/') == Some(base)
+    } else {
+        object.starts_with(prefix)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteRecoveryCursor {

@@ -7533,10 +7533,11 @@ impl DiskAPI for RemoteDisk {
         {
             Ok(DeleteRecoveryRpcReply::Discovered(page)) => {
                 if page.transactions.len() > usize::try_from(limit).map_err(|_| Error::FileCorrupt)?
-                    || page
-                        .transactions
-                        .iter()
-                        .any(|id| id.transaction.is_nil() || id.object.is_empty() || !id.object.starts_with(prefix))
+                    || page.transactions.iter().any(|id| {
+                        id.transaction.is_nil()
+                            || id.object.is_empty()
+                            || !crate::disk::delete_recovery_key_matches_prefix(&id.object, prefix)
+                    })
                 {
                     return Err(Error::FileCorrupt);
                 }
@@ -8468,7 +8469,13 @@ mod tests {
         );
         disk.make_volume("bucket").await.expect("bucket");
         let expected: std::collections::BTreeSet<_> = (0..300).map(|index| format!("target/key-{index}")).collect();
-        for key in expected.iter().map(String::as_str).chain(["target/other"]) {
+        for key in expected.iter().map(String::as_str).chain([
+            "target/other",
+            "dir__XLDIR__",
+            "a/b__XLDIR__",
+            "literal/__XLDIR__",
+            "repeat__XLDIR____XLDIR__",
+        ]) {
             let proof = directory.path().join("bucket").join(key).join(Uuid::new_v4().to_string());
             std::fs::create_dir_all(&proof).expect("transaction directory");
             std::fs::write(proof.join("xl.meta.bkp"), b"legacy backup").expect("discoverable evidence");
@@ -8492,6 +8499,23 @@ mod tests {
                 .map(|id| id.object)
                 .collect();
             assert_eq!(keys, expected);
+            for (prefix, matching) in [
+                ("dir/", Some("dir__XLDIR__")),
+                ("dir_", None),
+                ("a/b/", Some("a/b__XLDIR__")),
+                ("a/b_", None),
+                ("literal/__XLDIR__", Some("literal/__XLDIR__")),
+                ("repeat__XLDIR__/", Some("repeat__XLDIR____XLDIR__")),
+            ] {
+                let ids = crate::set_disk::discover_scoped(&remote, "bucket", None, prefix)
+                    .await
+                    .expect("directory marker discovery");
+                assert_eq!(
+                    ids.iter().map(|id| id.object.as_str()).collect::<Vec<_>>(),
+                    matching.into_iter().collect::<Vec<_>>(),
+                    "prefix {prefix}"
+                );
+            }
         }
         peer.stop().await;
     }

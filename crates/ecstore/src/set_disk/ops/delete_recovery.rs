@@ -960,7 +960,7 @@ pub(crate) async fn discover_scoped(
         for id in page.transactions {
             if id.transaction.is_nil()
                 || object.is_some_and(|object| object != id.object)
-                || (scoped && !id.object.starts_with(prefix))
+                || (scoped && !crate::disk::delete_recovery_key_matches_prefix(&id.object, prefix))
             {
                 return Err(DiskError::FileCorrupt);
             }
@@ -976,7 +976,7 @@ pub(crate) async fn discover_scoped(
     }
     Ok(ids
         .into_iter()
-        .filter(|(object, _)| object.starts_with(prefix))
+        .filter(|(object, _)| crate::disk::delete_recovery_key_matches_prefix(object, prefix))
         .map(|(object, transaction)| DeleteTransactionId { object, transaction })
         .collect())
 }
@@ -5917,6 +5917,63 @@ mod tests {
             .expect("report matching transaction");
         assert!(matching.detail.contains("rolled_back=1"));
         assert_eq!(body(&store, bucket, None).await, original);
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_admin_prefix_matches_logical_directory_objects() {
+        let bucket = "recover-directory-prefix";
+        let (dirs, store, disks) = fixture(bucket).await;
+        let incarnation = store.bucket_incarnation_id_from_disk(bucket).await.expect("bucket identity");
+        for (logical, outside) in [("dir/", "dir_"), ("a/b/", "a/b_")] {
+            put_at(&store, bucket, logical, Vec::new(), false).await;
+            let physical = rustfs_utils::path::encode_dir_object(logical);
+            let transaction = Uuid::new_v4();
+            disks[0]
+                .delete_version_recoverable(
+                    bucket,
+                    &physical,
+                    FileInfo {
+                        name: physical.clone(),
+                        ..Default::default()
+                    },
+                    false,
+                    DeleteOptions {
+                        old_data_dir: Some(transaction),
+                        delete_recovery_bucket_incarnation: Some(incarnation),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("prepare directory delete without publishing a set decision");
+            let proof = dirs[0]
+                .path()
+                .join(bucket)
+                .join(&physical)
+                .join(transaction.to_string())
+                .join("xl.meta.bkp");
+            assert!(proof.exists(), "directory delete must have recoverable evidence");
+            assert!(
+                store
+                    .recover_delete_prefix_at_incarnation(bucket, outside, None, &HealOpts::default())
+                    .await
+                    .expect("unrelated prefix")
+                    .is_none()
+            );
+            assert!(proof.exists(), "unrelated prefix must leave the transaction pending");
+            let matching = store
+                .recover_delete_prefix_at_incarnation(bucket, logical, None, &HealOpts::default())
+                .await
+                .expect("matching directory prefix")
+                .expect("directory transaction report");
+            assert!(matching.detail.contains("rolled_back=1"), "{}", matching.detail);
+            assert!(!proof.exists(), "matching prefix must settle the transaction");
+            assert!(
+                store
+                    .get_object_info(bucket, logical, &ObjectOptions::default())
+                    .await
+                    .is_ok()
+            );
+        }
     }
 
     #[tokio::test]

@@ -166,6 +166,22 @@ fn may_be_delete_evidence(name: &str) -> bool {
         .any(|prefix| delete_transaction_marker_id(name, prefix).is_some())
 }
 
+/// A child can contain a matching key if it is an ancestor of the prefix
+/// or its path already matches the prefix.
+fn discovery_child_matches_prefix(parent: &str, name: &str, prefix: &str) -> bool {
+    if parent.starts_with(prefix) {
+        return true;
+    }
+    let remaining = if parent.is_empty() {
+        Some(prefix)
+    } else {
+        prefix.strip_prefix(parent).and_then(|suffix| suffix.strip_prefix('/'))
+    };
+    remaining.is_some_and(|remaining| {
+        name.starts_with(remaining) || remaining.strip_prefix(name).is_some_and(|suffix| suffix.starts_with('/'))
+    })
+}
+
 impl DiscoverySession {
     /// Consume one bounded step, returning ownership only when traversal remains.
     fn advance(self, limit: u32) -> std::io::Result<(Vec<DeleteTransactionId>, Option<Self>)> {
@@ -226,6 +242,13 @@ impl DiscoverySession {
         let mut seen_candidates = HashSet::new();
         let mut visited = 0u32;
         let mut skipped_by_name = 0u32;
+        let prefix = self.scope.prefix();
+        // A prefix ending in slash also selects the directory object stored
+        // beside that directory. Keep its exact encoded subtree for evidence.
+        let marker_prefix = prefix
+            .strip_suffix('/')
+            .filter(|base| !base.is_empty() && !base.ends_with('/'))
+            .map(|base| format!("{base}{}/", rustfs_utils::path::GLOBAL_DIR_SUFFIX));
         while !self.frames.is_empty() && transactions.len() < limit && visited < max_entries && !should_stop() {
             // A valid 1024-byte key can exceed 256 one-byte components.
             let can_descend = self.frames.len() < 1024;
@@ -278,20 +301,13 @@ impl DiscoverySession {
             // A logical key binds to its physical directory (allowing a trailing
             // slash). Keep only ancestors and descendants of matching paths.
             // Windows normalizes backslashes, so retain the full walk there.
-            let prefix = self.scope.prefix();
-            if !cfg!(windows) && !parent.starts_with(prefix) {
-                let Some(remaining) = (if parent.is_empty() {
-                    Some(prefix)
-                } else {
-                    prefix
-                        .strip_prefix(parent.as_str())
-                        .and_then(|suffix| suffix.strip_prefix('/'))
-                }) else {
-                    continue;
-                };
-                if !name.starts_with(remaining) && !remaining.strip_prefix(name).is_some_and(|suffix| suffix.starts_with('/')) {
-                    continue;
-                }
+            if !cfg!(windows)
+                && !discovery_child_matches_prefix(parent, name, prefix)
+                && !marker_prefix
+                    .as_deref()
+                    .is_some_and(|marker| discovery_child_matches_prefix(parent, name, marker))
+            {
+                continue;
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let is_dir = {
@@ -528,7 +544,7 @@ impl DiscoverySession {
                                     && build_local_disk_object_path(&self.root, "", &journal.object).1 == physical
                             })
                             .map_or_else(|| object.to_owned(), |journal| journal.object);
-                        if logical.starts_with(prefix) {
+                        if crate::disk::delete_recovery_key_matches_prefix(&logical, prefix) {
                             transactions.insert((logical, transaction));
                         }
                     }
@@ -570,7 +586,7 @@ impl DiscoverySession {
                                     }
                             })
                             .map_or_else(|| object.to_owned(), |journal| journal.object);
-                        if logical.starts_with(prefix) {
+                        if crate::disk::delete_recovery_key_matches_prefix(&logical, prefix) {
                             transactions.insert((logical, transaction));
                         }
                     }
