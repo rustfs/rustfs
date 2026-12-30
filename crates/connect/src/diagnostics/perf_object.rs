@@ -160,77 +160,7 @@ pub struct ObjectTargetUnits {
     pub operation_count: &'static str,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectProvenance {
-    repository: &'static str,
-    source_commit: String,
-    executable_sha256: String,
-    rustfs_version: String,
-    os_family: ObjectOsFamily,
-    architecture: ObjectArchitecture,
-    build_features: Vec<String>,
-}
-
-impl ObjectProvenance {
-    pub fn new(
-        source_commit: impl Into<String>,
-        executable_sha256: impl Into<String>,
-        rustfs_version: impl Into<String>,
-        build_features: Vec<String>,
-    ) -> Self {
-        Self {
-            repository: "rustfs/rustfs",
-            source_commit: source_commit.into(),
-            executable_sha256: executable_sha256.into(),
-            rustfs_version: rustfs_version.into(),
-            os_family: ObjectOsFamily::current(),
-            architecture: ObjectArchitecture::current(),
-            build_features,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum ObjectOsFamily {
-    Linux,
-    Darwin,
-    Windows,
-    Freebsd,
-    Other,
-}
-
-impl ObjectOsFamily {
-    fn current() -> Self {
-        match std::env::consts::OS {
-            "linux" => Self::Linux,
-            "macos" => Self::Darwin,
-            "windows" => Self::Windows,
-            "freebsd" => Self::Freebsd,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum ObjectArchitecture {
-    #[serde(rename = "x86_64")]
-    X86_64,
-    Aarch64,
-    Other,
-}
-
-impl ObjectArchitecture {
-    fn current() -> Self {
-        match std::env::consts::ARCH {
-            "x86_64" => Self::X86_64,
-            "aarch64" => Self::Aarch64,
-            _ => Self::Other,
-        }
-    }
-}
+super::provenance::define_provenance!(ObjectProvenance, ObjectOsFamily, ObjectArchitecture);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalObjectConsent {

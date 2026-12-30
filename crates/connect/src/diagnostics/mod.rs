@@ -25,6 +25,7 @@ mod perf_site_replication;
 mod profile_cpu;
 mod profile_memory;
 mod profile_threads;
+mod provenance;
 mod receipt_delivery;
 mod schedule;
 mod top_api;
