@@ -740,6 +740,28 @@ where
     Ok(crate::table_catalog::table_matches_staged_base(&fresh, commit))
 }
 
+async fn commit_will_publish<S>(
+    store: &S,
+    current: &crate::table_catalog::TableEntry,
+    commit: &crate::table_catalog::CommitLogEntry,
+) -> S3Result<bool>
+where
+    S: crate::table_catalog::TableCatalogStore + ?Sized,
+{
+    Ok(matches!(commit.status, crate::table_catalog::CommitLogStatus::Staged)
+        && table_still_matches_staged_base(store, current, commit).await?)
+}
+
+fn external_catalog_bridge_matches_target(
+    existing: &crate::table_catalog::ExternalCatalogBridgeEntry,
+    target: &crate::table_catalog::ExternalCatalogBridgeEntry,
+) -> bool {
+    let mut normalized_existing = existing.clone();
+    normalized_existing.created_at = target.created_at.clone();
+    normalized_existing.updated_at = target.updated_at.clone();
+    normalized_existing == *target
+}
+
 async fn prepare_explicit_commit_retry<S>(
     store: &S,
     current: &crate::table_catalog::TableEntry,
@@ -794,9 +816,7 @@ where
     {
         return Ok(false);
     }
-    Ok(matches!(commit.status, crate::table_catalog::CommitLogStatus::Committed)
-        || (matches!(commit.status, crate::table_catalog::CommitLogStatus::Staged)
-            && !table_still_matches_staged_base(store, current, commit).await?))
+    Ok(!commit_will_publish(store, current, commit).await?)
 }
 
 pub(crate) fn update_table_metadata_location_response<'a, S>(
@@ -878,9 +898,10 @@ where
         validate_metadata_table_location_in_bucket(bucket, &target_metadata)?;
         let table_bucket_fence_required = table_warehouse_location_changes(&current, &target_metadata)?;
         validate_metadata_matches_current_metadata(&previous_metadata, &target_metadata)?;
-        let will_publish = existing_commit
-            .as_ref()
-            .is_none_or(|commit| crate::table_catalog::table_matches_staged_base(&current, commit));
+        let will_publish = match existing_commit.as_ref() {
+            Some(commit) => commit_will_publish(store, &current, commit).await?,
+            None => true,
+        };
         let graph = if will_publish {
             observe_target_metadata_history(
                 metadata_backend,
@@ -985,7 +1006,7 @@ where
             .await?;
             validate_table_commit_requirements(&previous_metadata, &client_requirements)?;
             validate_metadata_matches_current_metadata(&previous_metadata, &target_metadata)?;
-            let will_publish = crate::table_catalog::table_matches_staged_base(&current, &existing_commit);
+            let will_publish = commit_will_publish(store, &current, &existing_commit).await?;
             let graph = if will_publish {
                 observe_target_metadata_history(
                     metadata_backend,
@@ -1520,10 +1541,7 @@ where
                     "commit retry does not match the original request",
                 ));
             }
-            if matches!(commit.status, crate::table_catalog::CommitLogStatus::Committed)
-                || (matches!(commit.status, crate::table_catalog::CommitLogStatus::Staged)
-                    && !table_still_matches_staged_base(store, current, &commit).await?)
-            {
+            if !commit_will_publish(store, current, &commit).await? {
                 let result = publish_table_commit(
                     store,
                     metadata_backend,
@@ -1590,7 +1608,7 @@ where
                 "commit retry operation does not match the original commit",
             ));
         }
-        let graph = if crate::table_catalog::table_matches_staged_base(current, &commit) {
+        let graph = if commit_will_publish(store, current, &commit).await? {
             let graph = validate_table_metadata_snapshot_graph_proof(
                 metadata_backend,
                 bucket,
@@ -2514,11 +2532,13 @@ where
                 )
                 .await?;
                 validate_metadata_matches_current_metadata(&previous_metadata, &target_metadata)?;
-                let will_publish = existing_commit
-                    .as_ref()
-                    .is_none_or(|commit| crate::table_catalog::table_matches_staged_base(&current, commit))
-                    && current.version_token == commit_request.expected_version_token
-                    && current.metadata_location == commit_request.expected_metadata_location;
+                let will_publish = match existing_commit.as_ref() {
+                    Some(commit) => commit_will_publish(store, &current, commit).await?,
+                    None => {
+                        current.version_token == commit_request.expected_version_token
+                            && current.metadata_location == commit_request.expected_metadata_location
+                    }
+                };
                 if will_publish {
                     observe_target_metadata_history(
                         metadata_backend,
@@ -2608,18 +2628,21 @@ where
             )
         };
 
+        bridge_entry.external_table_uuid = external_table_uuid;
         if (replayed_commit || head_moved_past_commit)
             && let Some(existing_bridge) = store
                 .get_external_catalog_bridge(bucket, &namespace.public_name(), table)
                 .await
                 .map_err(catalog_store_error)?
         {
-            let bridge_is_stale_prior_sync = existing_bridge
-                .last_synced_metadata_location
-                .as_deref()
-                .is_some_and(|location| location != request.metadata_location)
-                && existing_bridge.metadata_location.as_deref() != Some(request.metadata_location.as_str());
-            if head_moved_past_commit || !bridge_is_stale_prior_sync {
+            let bridge_is_stale_prior_state = if existing_bridge.last_synced_metadata_location.is_some() {
+                !external_catalog_bridge_matches_target(&existing_bridge, &bridge_entry)
+            } else {
+                request.expected_metadata_location.as_deref().is_some_and(|expected| {
+                    expected != request.metadata_location && existing_bridge.metadata_location.as_deref() == Some(expected)
+                })
+            };
+            if head_moved_past_commit || !bridge_is_stale_prior_state {
                 return Ok(ExternalCatalogBridgeSyncResponse {
                     action,
                     table: table_response,
@@ -2627,7 +2650,6 @@ where
                 });
             }
         }
-        bridge_entry.external_table_uuid = external_table_uuid;
         let bridge_entry = store
             .put_external_catalog_bridge(bridge_entry)
             .await
@@ -2810,9 +2832,10 @@ where
                 .await?;
                 return Ok(commit_table_response_from_result(result, metadata));
             }
-            let will_publish = existing_commit
-                .as_ref()
-                .is_none_or(|commit| crate::table_catalog::table_matches_staged_base(&current, commit));
+            let will_publish = match existing_commit.as_ref() {
+                Some(commit) => commit_will_publish(store, &current, commit).await?,
+                None => true,
+            };
             let previous_metadata = read_persisted_table_metadata_for_entry(
                 metadata_backend,
                 &current,
