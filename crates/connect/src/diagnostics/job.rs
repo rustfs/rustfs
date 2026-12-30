@@ -581,6 +581,43 @@ impl DiagnosticJobEnvelope {
     }
 }
 
+impl DiagnosticJobExecution {
+    pub(super) fn without_artifact(job_id: String, outcome: &str, reason: &str) -> Self {
+        Self {
+            job_id,
+            outcome: outcome.to_owned(),
+            reason: reason.to_owned(),
+            artifact_uid: None,
+            artifact_sha256: None,
+            artifact_bytes: None,
+        }
+    }
+
+    fn source_unavailable(job_id: String) -> Self {
+        Self::without_artifact(job_id, "FAILED", "SOURCE_UNAVAILABLE")
+    }
+}
+
+// The signed export types have different metadata but carry the same archive
+// fields. Check the job limit before moving those three fields together.
+macro_rules! signed_execution {
+    ($job:ident, $export:ident, $outcome:expr, $reason:expr $(,)?) => {{
+        let limit = usize::try_from($job.limits.max_output_bytes).unwrap_or(usize::MAX);
+        if $export.archive_bytes.len() > limit {
+            Err(DiagnosticJobError::LimitExceeded)
+        } else {
+            Ok(DiagnosticJobExecution {
+                job_id: $job.job_id,
+                outcome: ($outcome).to_owned(),
+                reason: ($reason).to_owned(),
+                artifact_uid: Some($export.artifact_uid),
+                artifact_sha256: Some($export.archive_sha256),
+                artifact_bytes: Some($export.archive_bytes),
+            })
+        }
+    }};
+}
+
 pub fn execute_diagnostic_job<'a>(
     job: VerifiedDiagnosticJob,
     identity: &'a DeviceIdentity,
@@ -600,10 +637,10 @@ pub fn execute_diagnostic_job<'a>(
             DiagnosticJobKind::ProfileMemory => execute_profile_memory_job(envelope, nonce, identity, provenance, cancel).await,
             DiagnosticJobKind::PerformanceDrive => {
                 let Some(scratch_root) = runtime_drive_scratch_root() else {
-                    return Ok(failed_drive_execution(&envelope.job_id, "SOURCE_UNAVAILABLE"));
+                    return Ok(DiagnosticJobExecution::source_unavailable(envelope.job_id));
                 };
                 if !ensure_drive_scratch_root(&scratch_root) {
-                    return Ok(failed_drive_execution(&envelope.job_id, "SOURCE_UNAVAILABLE"));
+                    return Ok(DiagnosticJobExecution::source_unavailable(envelope.job_id));
                 }
                 execute_performance_drive_job(envelope, nonce, identity, provenance, &scratch_root, cancel).await
             }
@@ -664,14 +701,7 @@ fn execute_health_job<'a>(
         let export = match collected {
             Ok(Ok(export)) => export,
             Ok(Err(HealthError::SourceUnavailable)) => {
-                return Ok(DiagnosticJobExecution {
-                    job_id: envelope.job_id,
-                    outcome: "FAILED".to_owned(),
-                    reason: "SOURCE_UNAVAILABLE".to_owned(),
-                    artifact_uid: None,
-                    artifact_sha256: None,
-                    artifact_bytes: None,
-                });
+                return Ok(DiagnosticJobExecution::source_unavailable(envelope.job_id));
             }
             Ok(Err(error)) => return Err(health_failure(error)),
             Err(_) => {
@@ -679,17 +709,7 @@ fn execute_health_job<'a>(
                 return Err(DiagnosticJobError::LimitExceeded);
             }
         };
-        if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
-            return Err(DiagnosticJobError::LimitExceeded);
-        }
-        Ok(DiagnosticJobExecution {
-            job_id: envelope.job_id,
-            outcome: export.outcome.as_str().to_owned(),
-            reason: export.reason_code.as_str().to_owned(),
-            artifact_uid: Some(export.artifact_uid),
-            artifact_sha256: Some(export.archive_sha256),
-            artifact_bytes: Some(export.archive_bytes),
-        })
+        signed_execution!(envelope, export, export.outcome.as_str(), export.reason_code.as_str())
     })
 }
 
@@ -740,17 +760,6 @@ fn ensure_drive_scratch_root(path: &Path) -> bool {
     true
 }
 
-fn failed_drive_execution(job_id: &str, reason: &str) -> DiagnosticJobExecution {
-    DiagnosticJobExecution {
-        job_id: job_id.to_owned(),
-        outcome: "FAILED".to_owned(),
-        reason: reason.to_owned(),
-        artifact_uid: None,
-        artifact_sha256: None,
-        artifact_bytes: None,
-    }
-}
-
 fn execute_performance_drive_job<'a>(
     envelope: DiagnosticJobEnvelope,
     nonce: [u8; 32],
@@ -795,27 +804,14 @@ fn execute_performance_drive_job<'a>(
         let outcome = measurement.result.outcome();
         let reason = measurement.result.reason_code();
         if outcome != DriveOutcome::Succeeded {
-            return Ok(DiagnosticJobExecution {
-                job_id: envelope.job_id,
-                outcome: outcome.as_str().to_owned(),
-                reason: reason.as_str().to_owned(),
-                artifact_uid: None,
-                artifact_sha256: None,
-                artifact_bytes: None,
-            });
+            return Ok(DiagnosticJobExecution::without_artifact(
+                envelope.job_id,
+                outcome.as_str(),
+                reason.as_str(),
+            ));
         }
         let export = sign_drive_export(&request, &measurement, identity, cancel).map_err(drive_export_failure)?;
-        if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
-            return Err(DiagnosticJobError::LimitExceeded);
-        }
-        Ok(DiagnosticJobExecution {
-            job_id: envelope.job_id,
-            outcome: outcome.as_str().to_owned(),
-            reason: reason.as_str().to_owned(),
-            artifact_uid: Some(export.artifact_uid),
-            artifact_sha256: Some(export.archive_sha256),
-            artifact_bytes: Some(export.archive_bytes),
-        })
+        signed_execution!(envelope, export, outcome.as_str(), reason.as_str())
     })
 }
 
@@ -828,14 +824,7 @@ fn execute_performance_network_job<'a>(
 ) -> futures::future::BoxFuture<'a, Result<DiagnosticJobExecution, DiagnosticJobError>> {
     Box::pin(async move {
         let Some(peer_aliases) = runtime_network_peer_aliases() else {
-            return Ok(DiagnosticJobExecution {
-                job_id: envelope.job_id,
-                outcome: "FAILED".to_owned(),
-                reason: "SOURCE_UNAVAILABLE".to_owned(),
-                artifact_uid: None,
-                artifact_sha256: None,
-                artifact_bytes: None,
-            });
+            return Ok(DiagnosticJobExecution::source_unavailable(envelope.job_id));
         };
         let traffic_bytes = envelope.parameters.traffic_bytes.ok_or(DiagnosticJobError::LimitExceeded)?;
         let peer_count = u64::try_from(peer_aliases.len()).map_err(|_| DiagnosticJobError::LimitExceeded)?;
@@ -875,37 +864,18 @@ fn execute_performance_network_job<'a>(
         let measurement = measure_network(&request, cancel).await.map_err(network_capture_failure)?;
         let measured_outcome = measurement.result.outcome();
         let measured_reason = measurement.result.reason_code();
-        let outcome = measured_outcome.as_str().to_owned();
-        let reason = measured_reason.as_str().to_owned();
+        let outcome = measured_outcome.as_str();
+        let reason = measured_reason.as_str();
         if !matches!(measured_outcome, NetworkOutcome::Succeeded | NetworkOutcome::Partial) {
             let (outcome, reason) = match (measured_outcome, measured_reason) {
-                (NetworkOutcome::Unsupported, NetworkReasonCode::SourceUnavailable) => {
-                    ("FAILED".to_owned(), "SOURCE_UNAVAILABLE".to_owned())
-                }
-                (NetworkOutcome::Unsupported, _) => ("FAILED".to_owned(), "COLLECTION_FAILED".to_owned()),
+                (NetworkOutcome::Unsupported, NetworkReasonCode::SourceUnavailable) => ("FAILED", "SOURCE_UNAVAILABLE"),
+                (NetworkOutcome::Unsupported, _) => ("FAILED", "COLLECTION_FAILED"),
                 _ => (outcome, reason),
             };
-            return Ok(DiagnosticJobExecution {
-                job_id: envelope.job_id,
-                outcome,
-                reason,
-                artifact_uid: None,
-                artifact_sha256: None,
-                artifact_bytes: None,
-            });
+            return Ok(DiagnosticJobExecution::without_artifact(envelope.job_id, outcome, reason));
         }
         let export = sign_network_export(&request, &measurement, identity, cancel).map_err(network_export_failure)?;
-        if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
-            return Err(DiagnosticJobError::LimitExceeded);
-        }
-        Ok(DiagnosticJobExecution {
-            job_id: envelope.job_id,
-            outcome,
-            reason,
-            artifact_uid: Some(export.artifact_uid),
-            artifact_sha256: Some(export.archive_sha256),
-            artifact_bytes: Some(export.archive_bytes),
-        })
+        signed_execution!(envelope, export, outcome, reason)
     })
 }
 
@@ -945,17 +915,7 @@ fn execute_profile_memory_job<'a>(
         let export = super::export_memory_profile(&request, identity, cancel)
             .await
             .map_err(capture_failure)?;
-        if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
-            return Err(DiagnosticJobError::LimitExceeded);
-        }
-        Ok(DiagnosticJobExecution {
-            job_id: envelope.job_id,
-            outcome: "SUCCEEDED".to_owned(),
-            reason: "COMPLETE".to_owned(),
-            artifact_uid: Some(export.artifact_uid),
-            artifact_sha256: Some(export.archive_sha256),
-            artifact_bytes: Some(export.archive_bytes),
-        })
+        signed_execution!(envelope, export, "SUCCEEDED", "COMPLETE")
     })
 }
 
@@ -1005,27 +965,14 @@ fn execute_profile_threads_job<'a>(
         .map_err(|_| DiagnosticJobError::CollectionFailed)?
         .map_err(capture_failure)?;
         if result.outcome() == ProfileOutcome::Unsupported {
-            return Ok(DiagnosticJobExecution {
-                job_id: envelope.job_id,
-                outcome: result.outcome().as_str().to_owned(),
-                reason: result.reason_code().as_str().to_owned(),
-                artifact_uid: None,
-                artifact_sha256: None,
-                artifact_bytes: None,
-            });
+            return Ok(DiagnosticJobExecution::without_artifact(
+                envelope.job_id,
+                result.outcome().as_str(),
+                result.reason_code().as_str(),
+            ));
         }
         let export = encode_signed_profile_export(&request, &result, identity, cancel).map_err(export_failure)?;
-        if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
-            return Err(DiagnosticJobError::LimitExceeded);
-        }
-        Ok(DiagnosticJobExecution {
-            job_id: envelope.job_id,
-            outcome: result.outcome().as_str().to_owned(),
-            reason: result.reason_code().as_str().to_owned(),
-            artifact_uid: Some(export.artifact_uid),
-            artifact_sha256: Some(export.archive_sha256),
-            artifact_bytes: Some(export.archive_bytes),
-        })
+        signed_execution!(envelope, export, result.outcome().as_str(), result.reason_code().as_str())
     })
 }
 
@@ -1062,19 +1009,7 @@ fn execute_profile_cpu_job<'a>(
         };
         let result = capture_cpu_profile(&request, cancel).await.map_err(capture_failure)?;
         let export = encode_signed_profile_export(&request, &result, identity, cancel).map_err(export_failure)?;
-        if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
-            return Err(DiagnosticJobError::LimitExceeded);
-        }
-        let outcome = result.outcome().as_str();
-        let reason = result.reason_code().as_str();
-        Ok(DiagnosticJobExecution {
-            job_id: envelope.job_id,
-            outcome: outcome.to_owned(),
-            reason: reason.to_owned(),
-            artifact_uid: Some(export.artifact_uid),
-            artifact_sha256: Some(export.archive_sha256),
-            artifact_bytes: Some(export.archive_bytes),
-        })
+        signed_execution!(envelope, export, result.outcome().as_str(), result.reason_code().as_str())
     })
 }
 
@@ -1126,30 +1061,13 @@ fn execute_top_job<'a, T: Serialize>(
             export_validity: MAX_TOP_EXPORT_VALIDITY,
         };
         let result = capture(&request, cancel).await.map_err(top_capture_failure)?;
-        let outcome = result.outcome.as_str().to_owned();
-        let reason = result.reason_code.as_str().to_owned();
+        let outcome = result.outcome.as_str();
+        let reason = result.reason_code.as_str();
         if !matches!(result.outcome, TopOutcome::Succeeded | TopOutcome::Partial) {
-            return Ok(DiagnosticJobExecution {
-                job_id: envelope.job_id,
-                outcome,
-                reason,
-                artifact_uid: None,
-                artifact_sha256: None,
-                artifact_bytes: None,
-            });
+            return Ok(DiagnosticJobExecution::without_artifact(envelope.job_id, outcome, reason));
         }
         let export = sign_top_export_with_nonce(&request, &result, identity, cancel, nonce).map_err(top_export_failure)?;
-        if export.archive_bytes.len() > usize::try_from(envelope.limits.max_output_bytes).unwrap_or(usize::MAX) {
-            return Err(DiagnosticJobError::LimitExceeded);
-        }
-        Ok(DiagnosticJobExecution {
-            job_id: envelope.job_id,
-            outcome,
-            reason,
-            artifact_uid: Some(export.artifact_uid),
-            artifact_sha256: Some(export.archive_sha256),
-            artifact_bytes: Some(export.archive_bytes),
-        })
+        signed_execution!(envelope, export, outcome, reason)
     })
 }
 
