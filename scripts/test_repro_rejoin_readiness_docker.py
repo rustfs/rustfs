@@ -93,7 +93,7 @@ def experiment(directory, commands):
     (value.out / "private").mkdir(mode=0o700)
     value.access, value.secret = "test-access-private", "test-secret-private"
     value.commands.redactions = [value.secret, value.access]
-    value.nodes = {n: {"id": str(n) * 64, "name": f"{value.project}-storage{n:02}", "port": 19000 + n,
+    value.nodes = {n: {"id": str(n) * 64, "name": f"{value.project}-storage{n:02}", "port": 19000 + n, "admin_port": 19100 + n,
                        "generation": {"container_id": str(n) * 64, "started_at": "generation-one"}}
                    for n in range(1, 6)}
     return value
@@ -447,6 +447,8 @@ class RequestsAndOracles(unittest.TestCase):
             self.assertIn('noproxy = "*"', commands.configs[0])
             self.assertIn("retry = 0", commands.configs[0])
             self.assertIn("storage02:19002:127.0.0.1", commands.configs[0])
+            value.request(2, "GET", "/rustfs/admin/v5/topLocks?count=1000")
+            self.assertIn("storage02:19102:127.0.0.1", commands.configs[1])
             self.assertEqual(record["generation"]["started_at"], "generation-one")
 
     def test_responses_redact_credentials_and_classify_startup_or_lock_failures(self):
@@ -842,6 +844,7 @@ raise SystemExit(result)
 
             def request(node, method, path, **kwargs):
                 order.append((kwargs["phase"], node))
+                self.assertEqual((method, path), ("GET", "/rustfs/admin/v5/topLocks?count=1000"))
                 self.assertEqual(commands.mutations, [], "lock evidence must precede recovery mutation")
                 return {"id": node, "http": 404, "curl_exit": 0}
 

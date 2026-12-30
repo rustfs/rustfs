@@ -400,7 +400,7 @@ async fn deliver_to_source(
     let policy = bucket
         .policy_json
         .as_deref()
-        .and_then(|raw| serde_json::from_str::<BucketPolicy>(raw).ok())
+        .and_then(|raw| BucketPolicy::from_stored_json(raw.as_bytes()).ok())
         .ok_or_else(|| ExpressError::AccessDenied("Directory inventory requires a destination policy".into()))?;
     authorize_files(policy, &bucket.arn, &bucket.arn, &bucket.account_id, sse_s3, &files).await?;
     let (alg, kms, bucket_key) = resolve_and_validate_write_encryption(

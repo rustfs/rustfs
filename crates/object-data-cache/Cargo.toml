@@ -35,6 +35,7 @@ cache = [
     "dep:bytes",
     "dep:metrics",
     "dep:moka",
+    "dep:rustfs-cgroup-resources",
     "dep:starshard",
     "dep:thiserror",
     "dep:tokio",
@@ -49,6 +50,7 @@ hotpath-cpu = ["hotpath"]
 bytes = { workspace = true, optional = true, features = ["serde"] }
 metrics = { workspace = true, optional = true }
 moka = { workspace = true, optional = true, features = ["future"] }
+rustfs-cgroup-resources = { workspace = true, optional = true }
 starshard = { workspace = true, optional = true, features = ["rayon", "async", "serde"] }
 sysinfo = { workspace = true, optional = true, features = ["system"] }
 thiserror = { workspace = true, optional = true }

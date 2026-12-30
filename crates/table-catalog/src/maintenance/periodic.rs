@@ -1374,8 +1374,8 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                     let mut deferred_resource_terminal = false;
                     let mut allow_resource_continuation = true;
                     let result = async {
+                        control.check_admission()?;
                         if let VectorMaintenanceQueuedAction::AdvanceResource(stage) = target.action {
-                            control.check_admission()?;
                             let budget = VectorMaintenanceDiscoveryBudget::new(
                                 control.stop_new_work.clone(),
                                 control.admission_deadline.min(Instant::now() + pass_admission_budget),
@@ -2219,6 +2219,33 @@ mod vector_queue_tests {
         let result = interrupted_on_shutdown(Err(stopped()), &shutdown, deadline);
         assert!(record_vector_completion(&mut report, result).is_none());
         assert_eq!((report.retry_pending, report.failed, report.completed), (1, 0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vector_scheduler_checks_shutdown_before_opening_the_worker_catalog() {
+        let backend = crate::test_support::TestCatalogObjectBackend::default();
+        let mut scheduler = VectorMaintenanceScheduler::new(
+            enabled_config(),
+            backend.clone(),
+            Arc::new(ControlledSource),
+            Arc::new(NoExecution),
+            execution_identity(),
+            None,
+        )
+        .expect("create scheduler");
+        let target = job(1, VectorMaintenanceKind::DeleteRecovery);
+        assert!(scheduler.queue.push(target).expect("queue recovery"));
+        let shutdown = CancellationToken::new();
+        // Opening the catalog would block on the first bucket identity read.
+        let _blocked = backend.state.lock().await;
+        assert_eq!(scheduler.start_ready(&shutdown).await.expect("dispatch recovery"), 1);
+        // The current-thread runtime cannot poll the spawned worker until this task yields.
+        shutdown.cancel();
+        let report = tokio::time::timeout(StdDuration::from_secs(1), scheduler.drain())
+            .await
+            .expect("cancelled worker must drain without reading bucket identity");
+        assert_eq!((report.failed, report.retry_pending), (0, 1));
+        assert!(!scheduler.has_failure());
     }
 
     #[tokio::test]

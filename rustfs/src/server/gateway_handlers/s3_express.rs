@@ -778,7 +778,7 @@ fn extract_directory_bucket_policy(
 ) -> S3Result<Option<(String, BucketPolicy)>> {
     match res {
         Ok((arn, Some(policy_json))) => {
-            let policy = serde_json::from_str::<BucketPolicy>(&policy_json).map_err(|err| {
+            let policy = BucketPolicy::from_stored_json(policy_json.as_bytes()).map_err(|err| {
                 s3_error!(AccessDenied, "Stored directory bucket policy could not be parsed (failing closed): {err}")
             })?;
             Ok(Some((arn, policy)))
@@ -858,7 +858,7 @@ pub(super) async fn authorize_express_iam(
     let ap_policy_doc = if let Some(ap) = ap_record
         && let Some(ref ap_policy_json) = ap.policy_json
     {
-        let ap_policy = serde_json::from_str::<BucketPolicy>(ap_policy_json)
+        let ap_policy = BucketPolicy::from_stored_json(ap_policy_json.as_bytes())
             .map_err(|err| s3_error!(AccessDenied, "Stored access point policy could not be parsed (failing closed): {err}"))?;
         Some((ap.arn.as_str(), ap_policy))
     } else {
@@ -4473,6 +4473,27 @@ mod projected_read_tests {
         entry.logical_size = 384;
         let empty = select_read_window(&entry, None, Some(65), 64).expect("empty part");
         assert_eq!((empty.content_length, empty.range, empty.parts_count), (0, None, Some(65)));
+    }
+
+    #[test]
+    fn legacy_null_if_exists_is_readable_only_for_stored_directory_policies() {
+        let arn = "arn:aws:s3express:us-east-1:123456789012:bucket/demo--use1-az1--x-s3";
+        let raw = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Deny",
+                "Principal": {"AWS": ["alice"]},
+                "Action": ["s3express:CreateSession"],
+                "Resource": [arn],
+                "Condition": {"NullIfExists": {"s3express:SessionMode": "false"}}
+            }]
+        })
+        .to_string();
+        let (_, policy) = extract_directory_bucket_policy(Ok((arn.to_owned(), Some(raw.clone()))))
+            .unwrap()
+            .unwrap();
+        policy.is_valid().expect("previously accepted policy");
+        assert!(validate_directory_policy_document(&raw).is_err());
     }
 
     #[tokio::test]

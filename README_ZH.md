@@ -8,6 +8,7 @@
   <a href="https://www.bestpractices.dev/projects/17421"><img alt="OpenSSF Best Practices" src="https://www.bestpractices.dev/projects/17421/badge" /></a>
   <img alt="GitHub 提交活跃度" src="https://img.shields.io/github/commit-activity/m/rustfs/rustfs"/>
   <img alt="Github 最新提交" src="https://img.shields.io/github/last-commit/rustfs/rustfs"/>
+  <a href="https://join.slack.com/t/rustfs-community/shared_invite/zt-4m8x639ra-Kwby7yhTHnKI9XDqVkokdA"><img alt="Slack" src="https://img.shields.io/badge/Slack-Join%20Chat-4A154B?logo=slack&logoColor=white" /></a>
   <a href="https://hellogithub.com/repository/rustfs/rustfs" target="_blank"><img src="https://abroad.hellogithub.com/v1/widgets/recommend.svg?rid=b95bcb72bdc340b68f16fdf6790b7d5b&claim_uid=MsbvjYeLDKAH457&theme=small" alt="Featured｜HelloGitHub" /></a>
 </p>
 
@@ -47,32 +48,35 @@ RustFS 是一个基于 Rust 构建的高性能分布式对象存储系统。Rust
 - **完全开源**：采用 Apache 2.0 许可证，鼓励社区贡献和商业使用。
 - **简单易用**：设计简洁，易于部署和管理。
 
-状态说明：✅ 可用 —— 已发布并有 CI 门禁覆盖；🧪 预览 —— 已发布但需显式开关，或兼容性承诺有边界。
+状态说明：✅ 可用 —— 已发布并有 CI 门禁覆盖；🧪 预览 —— 已发布但需显式开关，或兼容性承诺有边界；🧬 Alpha —— 早期功能，接口或行为仍可能变化。
 
-| 功能                        | 状态    | 功能                     | 状态    |
-| :-------------------------- | :------ | :----------------------- | :------ |
-| **S3 核心功能**             | ✅ 可用 | **分布式模式**           | ✅ 可用 |
-| **上传 / 下载**             | ✅ 可用 | **单机模式**             | ✅ 可用 |
-| **版本控制**                | ✅ 可用 | **Bitrot (防数据腐烂)**  | ✅ 可用 |
-| **对象锁定 (WORM)**         | ✅ 可用 | **修复与扫描器**         | ✅ 可用 |
-| **服务端加密 (SSE)**        | ✅ 可用 | **存储池扩容 / 下线**    | ✅ 可用 |
-| **RustFS KMS**              | ✅ 可用 | **存储桶复制**           | ✅ 可用 |
-| **生命周期管理 (ILM)**      | ✅ 可用 | **站点复制**             | ✅ 可用 |
-| **ILM 分层 (远端 S3)**      | ✅ 可用 | **存储桶配额**           | ✅ 可用 |
-| **S3 Select**               | ✅ 可用 | **事件通知**             | ✅ 可用 |
-| **S3 Tables (Iceberg REST)**| 🧪 预览 | **审计日志**             | ✅ 可用 |
-| **IAM / 策略**              | ✅ 可用 | **日志与可观测性**       | ✅ 可用 |
-| **OIDC / SSO**              | ✅ 可用 | **Web 控制台**           | ✅ 可用 |
-| **Keystone 认证**           | ✅ 可用 | **K8s Helm Chart**       | ✅ 可用 |
-| **Swift API**               | ✅ 可用 | **FTPS / WebDAV**        | ✅ 可用 |
-| **多租户**                  | ✅ 可用 | **SFTP**                 | ✅ 可用 |
-| **MinIO 磁盘格式兼容**      | 🧪 预览 |                          |         |
+| 功能                         | 状态     | 功能                           | 状态     |
+| :--------------------------- | :------- | :----------------------------- | :------- |
+| **S3 核心功能**              | ✅ 可用  | **分布式模式**                 | ✅ 可用  |
+| **上传 / 下载**              | ✅ 可用  | **单机模式**                   | ✅ 可用  |
+| **版本控制**                 | ✅ 可用  | **Bitrot (防数据腐烂)**        | ✅ 可用  |
+| **对象锁定 (WORM)**          | ✅ 可用  | **修复与扫描器**               | ✅ 可用  |
+| **服务端加密 (SSE)**         | ✅ 可用  | **存储池扩容 / 下线**          | ✅ 可用  |
+| **RustFS KMS**               | ✅ 可用  | **存储桶复制**                 | ✅ 可用  |
+| **生命周期管理 (ILM)**       | ✅ 可用  | **站点复制**                   | ✅ 可用  |
+| **ILM 分层 (远端 S3)**       | ✅ 可用  | **存储桶配额**                 | ✅ 可用  |
+| **S3 Select**                | ✅ 可用  | **事件通知**                   | ✅ 可用  |
+| **S3 Tables (Iceberg REST)** | ✅ 可用  | **审计日志**                   | ✅ 可用  |
+| **IAM / 策略**               | ✅ 可用  | **日志与可观测性**             | ✅ 可用  |
+| **OIDC / SSO**               | ✅ 可用  | **Web 控制台**                 | ✅ 可用  |
+| **Keystone 认证**            | ✅ 可用  | **K8s Helm Chart**             | ✅ 可用  |
+| **Swift API**                | ✅ 可用  | **FTPS / WebDAV**              | ✅ 可用  |
+| **多租户**                   | ✅ 可用  | **SFTP**                       | ✅ 可用  |
+| **MinIO 迁移**               | ✅ 可用  | **Zero Downtime expansion**    | ✅ 可用  |
+| **S3 Over RDMA**             | 🧬 Alpha | **KV Bucket**                  | 🧬 Alpha |
+| **S3 Vector**                | 🧬 Alpha | **Erasure Code**               | ✅ 可用  |
+| **Native CLI(rc)**           | ✅ 可用  |                                |          |
 
 说明：
 
 - **服务端加密**：支持 SSE-C、SSE-S3 与 SSE-KMS。SSE-KMS 必须先配置 KMS 服务；未配置 KMS 时请求 `aws:kms` 会被拒绝，不会降级到本地主密钥。
 - **RustFS KMS**：生产环境支持 Vault（KV2 / Transit）与 AWS KMS 后端；`Local` 与 `Static` 后端仅供开发与测试使用，详见 [KMS 后端安全属性](docs/operations/kms-backend-security.md)。
-- **MinIO 磁盘格式兼容**：默认构建支持直接读取未加密的 MinIO `xl.meta`（meta_ver 1–3），并将 `.minio.sys` 下的存储桶元数据与明文或根凭据加密的 IAM 记录单向导入 `.rustfs.sys`，遇到 MinIO 加密对象则按 fail-closed 拒绝读取；启用 `--features m-compatible` 的源码构建（不包含在 `default`、`full` 及预编译发布二进制/镜像中）可额外读取基于共享主密钥的 MinIO 内置静态 KMS（`SSE-S3` / `SSE-KMS`）对象、`SSE-C` 对象与静态 KMS IAM 记录，外部 KES / MinKMS 加密对象在所有构建中均不支持，详见 [MinIO 磁盘格式互操作性说明](docs/architecture/minio-file-format-compat.md)。
+- **MinIO 迁移**：默认构建支持直接读取未加密的 MinIO `xl.meta`（meta_ver 1–3），并将 `.minio.sys` 下的存储桶元数据与明文或根凭据加密的 IAM 记录单向导入 `.rustfs.sys`，遇到 MinIO 加密对象则按 fail-closed 拒绝读取；启用 `--features m-compatible` 的源码构建（不包含在 `default`、`full` 及预编译发布二进制/镜像中）可额外读取基于共享主密钥的 MinIO 内置静态 KMS（`SSE-S3` / `SSE-KMS`）对象、`SSE-C` 对象与静态 KMS IAM 记录，外部 KES / MinKMS 加密对象在所有构建中均不支持，详见 [MinIO 磁盘格式互操作性说明](docs/architecture/minio-file-format-compat.md)。
 
 ## RustFS vs MinIO 性能对比
 
@@ -272,14 +276,14 @@ rustfs --help
 
 - [官方文档](https://docs.rustfs.com) - 必读手册
 - [更新日志](https://github.com/rustfs/rustfs/releases) - 版本变更记录
-- [社区讨论](https://github.com/rustfs/rustfs/discussions) - 社区交流地
+- [Slack](https://join.slack.com/t/rustfs-community/shared_invite/zt-4m8x639ra-Kwby7yhTHnKI9XDqVkokdA) - 与 RustFS 社区交流
 
 ## 联系方式
 
 - **Bug 反馈**: [GitHub Issues](https://github.com/rustfs/rustfs/issues)
 - **商务合作**: [hello@rustfs.com](mailto:hello@rustfs.com)
 - **工作机会**: [jobs@rustfs.com](mailto:jobs@rustfs.com)
-- **一般讨论**: [GitHub Discussions](https://github.com/rustfs/rustfs/discussions)
+- **Slack 频道**: [Slack](https://join.slack.com/t/rustfs-community/shared_invite/zt-4m8x639ra-Kwby7yhTHnKI9XDqVkokdA)
 - **贡献指南**: [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## 贡献者

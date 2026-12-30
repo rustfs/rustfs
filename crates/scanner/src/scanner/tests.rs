@@ -1113,6 +1113,7 @@ struct MemoryConfigStore {
     #[cfg(feature = "diagnostic-read-version-caller")]
     pending_diagnostic_write: AtomicBool,
     objects: Mutex<HashMap<String, Vec<u8>>>,
+    read_options: Mutex<Vec<(String, bool, bool)>>,
     bucket_list_calls: AtomicUsize,
     revisions: Mutex<HashMap<String, u64>>,
     insert_after_gets: Mutex<HashMap<String, Vec<u8>>>,
@@ -1171,13 +1172,17 @@ impl crate::storage_api::scanner_io::ObjectIO for MemoryConfigStore {
         object: &str,
         _range: Option<crate::storage_api::scanner_io::HTTPRangeSpec>,
         _h: http::HeaderMap,
-        _opts: &ObjectOptions,
+        opts: &ObjectOptions,
     ) -> EcstoreResult<GetObjectReader> {
         #[cfg(feature = "diagnostic-read-version-caller")]
         self.entry_sources
             .lock()
             .await
             .push(crate::storage_api::ecstore_diagnostic::current_read_version_entry_source());
+        self.read_options
+            .lock()
+            .await
+            .push((object.to_string(), opts.no_lock, opts.suppress_read_repair));
         let key = memory_config_key(bucket, object);
         *self.get_counts.lock().await.entry(key.clone()).or_default() += 1;
         let _serial_page_read = if object.contains(".pages/") {
@@ -3796,7 +3801,10 @@ async fn scanner_usage_floor_rejects_noncanonical_non_empty_incomplete_fences() 
         let err = persisted_usage_floor_for_startup(store.clone(), true)
             .await
             .expect_err("noncanonical incomplete usage must remain fail-closed");
-        assert!(err.to_string().contains("usage-state/reset"), "unexpected error for {case}: {err}");
+        assert!(
+            err.to_string().contains("POST /rustfs/admin/v5/scanner:resetUsage"),
+            "unexpected error for {case}: {err}"
+        );
         assert_eq!(
             read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
                 .await
@@ -3860,11 +3868,31 @@ async fn scanner_usage_floor_rejects_duplicate_legacy_fields() {
         ("top-level field", duplicate_top_level.into_bytes(), "duplicate field"),
         ("bucket field", duplicate_bucket.into_bytes(), "duplicate field"),
         ("replication target field", duplicate_target_field.into_bytes(), "duplicate field"),
-        ("bucket map key", duplicate_bucket_key.into_bytes(), "usage-state/reset"),
-        ("bucket size map key", duplicate_bucket_size_key.into_bytes(), "usage-state/reset"),
-        ("histogram map key", duplicate_histogram_key.into_bytes(), "usage-state/reset"),
-        ("replication target map key", duplicate_target_key.into_bytes(), "usage-state/reset"),
-        ("tier map key", duplicate_tier_key.into_bytes(), "usage-state/reset"),
+        (
+            "bucket map key",
+            duplicate_bucket_key.into_bytes(),
+            "POST /rustfs/admin/v5/scanner:resetUsage",
+        ),
+        (
+            "bucket size map key",
+            duplicate_bucket_size_key.into_bytes(),
+            "POST /rustfs/admin/v5/scanner:resetUsage",
+        ),
+        (
+            "histogram map key",
+            duplicate_histogram_key.into_bytes(),
+            "POST /rustfs/admin/v5/scanner:resetUsage",
+        ),
+        (
+            "replication target map key",
+            duplicate_target_key.into_bytes(),
+            "POST /rustfs/admin/v5/scanner:resetUsage",
+        ),
+        (
+            "tier map key",
+            duplicate_tier_key.into_bytes(),
+            "POST /rustfs/admin/v5/scanner:resetUsage",
+        ),
     ] {
         let store = Arc::new(MemoryConfigStore::default());
         let primary_key = memory_config_key(RUSTFS_META_BUCKET, DATA_USAGE_OBJ_NAME_PATH.as_str());
@@ -3914,7 +3942,10 @@ async fn scanner_usage_floor_rejects_current_schema_incomplete_snapshot() {
     let err = persisted_usage_floor_for_startup(store.clone(), true)
         .await
         .expect_err("current schema incomplete usage must remain fail-closed");
-    assert!(err.to_string().contains("usage-state/reset"), "unexpected error: {err}");
+    assert!(
+        err.to_string().contains("POST /rustfs/admin/v5/scanner:resetUsage"),
+        "unexpected error: {err}"
+    );
     assert_eq!(
         read_config(store.clone(), DATA_USAGE_OBJ_NAME_PATH.as_str())
             .await
@@ -10450,6 +10481,72 @@ fn usage_bootstrap_rebuild_bypasses_clean_idle_until_authoritative_cycle() {
         ),
         Duration::from_secs(60)
     );
+}
+
+#[test]
+fn failed_cycle_backoff_keeps_bootstrap_retries_above_the_clamp() {
+    for outcome in [
+        ScannerCycleOutcome::Deferred(ScannerCycleDeferReason::ActivityBaselineUnavailable),
+        ScannerCycleOutcome::StatePersistenceFailed,
+    ] {
+        assert!(scanner_cycle_outcome_retries_with_deferred_backoff(outcome), "{outcome:?}");
+        assert!(!scanner_cycle_outcome_retries_with_failed_backoff(outcome), "{outcome:?}");
+    }
+    for outcome in [
+        ScannerCycleOutcome::Completed,
+        ScannerCycleOutcome::CompletedWithPendingMaintenance,
+        ScannerCycleOutcome::Partial,
+        ScannerCycleOutcome::Superseded,
+    ] {
+        assert!(!scanner_cycle_outcome_retries_with_deferred_backoff(outcome), "{outcome:?}");
+        assert!(!scanner_cycle_outcome_retries_with_failed_backoff(outcome), "{outcome:?}");
+    }
+    assert!(!scanner_cycle_outcome_retries_with_deferred_backoff(ScannerCycleOutcome::Failed));
+    assert!(scanner_cycle_outcome_retries_with_failed_backoff(ScannerCycleOutcome::Failed));
+
+    let config = ScannerRuntimeConfig {
+        cycle_interval: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let mut failed = ScannerRetryBackoff::default();
+    for (outcome, expected_secs) in [
+        (ScannerCycleOutcome::Failed, Some(5)),
+        (ScannerCycleOutcome::Failed, Some(10)),
+        (ScannerCycleOutcome::Failed, Some(20)),
+        (ScannerCycleOutcome::Failed, Some(40)),
+        (ScannerCycleOutcome::Failed, Some(60)),
+        (ScannerCycleOutcome::Failed, Some(60)),
+        (ScannerCycleOutcome::Completed, None),
+    ] {
+        failed.record_retryable_cycle(scanner_cycle_outcome_retries_with_failed_backoff(outcome));
+        assert_eq!(
+            scanner_failed_cycle_retry_interval(failed, &config),
+            expected_secs.map(Duration::from_secs)
+        );
+    }
+
+    failed.record_retryable_cycle(scanner_cycle_outcome_retries_with_failed_backoff(ScannerCycleOutcome::Failed));
+    let interval = scanner_failed_cycle_retry_interval(failed, &config).expect("failed-cycle retry interval");
+    assert_eq!(interval, Duration::from_secs(5));
+    let rebuild = ScannerUsageBootstrapRebuild::from_startup(PersistedUsageFloorStartup::BootstrapPending);
+    let mut plan = scanner_cycle_wait_plan(&config, ScannerCleanIdleBackoff::default(), false, std::convert::identity);
+    plan.delay = interval;
+    assert_eq!(rebuild.wait_plan(plan, Some(interval)).delay, interval);
+
+    for _ in 0..20 {
+        failed.record_retryable_cycle(true);
+    }
+    assert_eq!(
+        scanner_failed_cycle_retry_interval(failed, &config),
+        Some(config.cycle_interval),
+        "failed-cycle retries must not disable dirty-usage wakes longer than the cycle cadence"
+    );
+    let explicit = ScannerRuntimeConfig {
+        cycle_interval: Duration::from_secs(120),
+        cycle_interval_source: ScannerRuntimeConfigSource::Env,
+        ..Default::default()
+    };
+    assert_eq!(scanner_failed_cycle_retry_interval(failed, &explicit), Some(explicit.cycle_interval));
 }
 
 #[test]

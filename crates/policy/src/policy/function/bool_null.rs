@@ -70,6 +70,17 @@ impl BoolFunc {
         true
     }
 
+    // Historical NullIfExists skipped the entire block only if no key was
+    // supplied. A supplied empty list counted for this guard, but not for Null.
+    pub(super) fn evaluate_stored_null_if_exists(&self, values: &HashMap<String, Vec<String>>) -> bool {
+        let supplied = self.0.iter().any(|inner| {
+            values
+                .get(&inner.key.name())
+                .is_some_and(|present| !key_empty_string_is_absent(&inner.key) || present.iter().any(|value| !value.is_empty()))
+        });
+        !supplied || self.evaluate_null(values)
+    }
+
     /// `Null` explicitly tests key presence/absence in the request context rather
     /// than quantifying over element values: `ForAllValues:Null` with `"false"` must
     /// not vacuously pass when the key is missing, and `ForAnyValue:Null` with `"true"`

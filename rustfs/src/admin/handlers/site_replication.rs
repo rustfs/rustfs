@@ -7038,6 +7038,15 @@ impl ReplicatedServiceAccountPolicy {
     }
 }
 
+fn decode_replicated_session_policy(raw: &str) -> S3Result<Policy> {
+    let policy = Policy::from_stored_json(raw.as_bytes())
+        .map_err(|err| s3_error!(InvalidRequest, "invalid replicated service account session policy: {}", err))?;
+    policy
+        .validate()
+        .map_err(|err| s3_error!(InvalidRequest, "invalid replicated service account session policy: {}", err))?;
+    Ok(policy)
+}
+
 fn decode_service_account_replication_policy(
     create: &SRSvcAccCreate,
     envelope: Option<&rustfs_madmin::SRSvcAccReplicationEnvelope>,
@@ -7049,8 +7058,13 @@ fn decode_service_account_replication_policy(
     }
 
     let Some(envelope) = envelope else {
+        let policy = create
+            .session_policy
+            .as_str()
+            .map(decode_replicated_session_policy)
+            .transpose()?;
         return Ok(Some(ReplicatedServiceAccountPolicy {
-            policy: create.session_policy.as_str().and_then(|raw| serde_json::from_str(raw).ok()),
+            policy,
             is_envelope: false,
         }));
     };
@@ -7061,13 +7075,12 @@ fn decode_service_account_replication_policy(
     if incoming_updated_at.is_none() {
         return Err(s3_error!(InvalidRequest, "service account replication envelope has no revision"));
     }
-    let policy: Policy = serde_json::from_str(
+    let policy = decode_replicated_session_policy(
         create
             .session_policy
             .as_str()
             .ok_or_else(|| s3_error!(InvalidRequest, "service account replication envelope has no session policy"))?,
-    )
-    .map_err(|err| s3_error!(InvalidRequest, "invalid replicated service account session policy: {}", err))?;
+    )?;
     if policy.statements.is_empty() && (!policy.id.is_empty() || !policy.version.is_empty())
         || policy.version.is_empty() && !policy.statements.is_empty()
     {
@@ -7183,8 +7196,13 @@ fn apply_iam_policy_item<'a>(
             return Ok(IamItemVerdict::SkipStale);
         }
         if let Some(policy) = policy {
-            let policy: Policy =
-                serde_json::from_value(policy).map_err(|e| s3_error!(InvalidRequest, "invalid policy body: {}", e))?;
+            let policy_bytes =
+                serde_json::to_vec(&policy).map_err(|e| s3_error!(InvalidRequest, "invalid policy body: {}", e))?;
+            let policy =
+                Policy::from_stored_json(&policy_bytes).map_err(|e| s3_error!(InvalidRequest, "invalid policy body: {}", e))?;
+            policy
+                .validate()
+                .map_err(|e| s3_error!(InvalidRequest, "invalid policy body: {}", e))?;
             iam_sys
                 .set_policy_at(name, policy, replicated_write_stamp(incoming_updated_at))
                 .await
@@ -7538,7 +7556,11 @@ fn apply_iam_service_account_item<'a>(
             let session_policy = if allow_site_replicator_account {
                 Some(site_replicator_service_account_policy()?)
             } else {
-                update.session_policy.as_str().and_then(|raw| serde_json::from_str(raw).ok())
+                update
+                    .session_policy
+                    .as_str()
+                    .map(decode_replicated_session_policy)
+                    .transpose()?
             };
             iam_sys
                 .replicate_service_account_at(

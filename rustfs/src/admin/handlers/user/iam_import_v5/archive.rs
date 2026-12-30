@@ -191,6 +191,7 @@ fn prepare_service(
         .map(|text| Policy::parse_config(text.as_bytes()))
         .transpose()
         .ok()?;
+    rustfs_iam::sys::validate_strict_policy_claims(&request.claims).ok()?;
     let mut claims = request.claims.clone();
     if !owner {
         rustfs_iam::sys::remove_verified_federated_policy(&mut claims);
@@ -500,5 +501,135 @@ mod tests {
         };
         assert!(catalog.check(&mut custom, &iam, &caller.access_key, &caller, true).await);
         assert!(custom.apply(&iam, &caller).await == (Outcome::Applied, true));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn iam_import_v5_rejects_null_if_exists_in_service_account_claims() {
+        use rustfs_credentials::{EMBEDDED_POLICY_TYPE, IAM_POLICY_CLAIM_NAME_SA};
+        use rustfs_iam::sys::{FEDERATED_POLICY_BOUNDARY_CLAIM, SESSION_POLICY_NAME, SESSION_POLICY_NAME_EXTRACTED};
+        use rustfs_madmin::SRSessionPolicy;
+        use serde_json::Value;
+        use std::collections::HashMap;
+
+        let (_dir, iam, root_caller) = import_fixture().await;
+        // The store reads back the saved account using the process credentials, even when the request has a scoped root.
+        let _ = rustfs_credentials::init_global_action_credentials(
+            Some(root_caller.access_key.clone()),
+            Some(root_caller.secret_key.clone()),
+        );
+        let parent = "v5-claims-parent";
+        iam.create_user(
+            parent,
+            &AddOrUpdateUserReq {
+                secret_key: "v5-claims-parent-secret".to_owned(),
+                policy: None,
+                status: rustfs_madmin::AccountStatus::Enabled,
+            },
+        )
+        .await
+        .unwrap();
+        let non_owner_caller = Credentials {
+            access_key: parent.to_owned(),
+            secret_key: "v5-claims-parent-secret".to_owned(),
+            ..Default::default()
+        };
+
+        let legacy_raw = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"],"Condition":{"NullIfExists":{"aws:UserAgent":"false"}}}]}"#;
+        let legacy_b64 = base64_simd::URL_SAFE_NO_PAD.encode_to_string(legacy_raw.as_bytes());
+        let valid_raw = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::bucket/*"],"Condition":{"Null":{"aws:UserAgent":"false"}}}]}"#;
+        let valid_b64 = base64_simd::URL_SAFE_NO_PAD.encode_to_string(valid_raw.as_bytes());
+
+        let make_req = |access_key: &str, claims: HashMap<String, Value>, session_policy: SRSessionPolicy| SRSvcAccCreate {
+            parent: parent.to_owned(),
+            access_key: access_key.to_owned(),
+            secret_key: "v5ImportSvcSecret123".to_owned(),
+            groups: Vec::new(),
+            claims,
+            session_policy,
+            status: "on".to_owned(),
+            name: "svc".to_owned(),
+            description: "svc".to_owned(),
+            expiration: None,
+            api_version: None,
+        };
+
+        for (label, bad_claims) in [
+            (
+                "sessionPolicy",
+                HashMap::from([(SESSION_POLICY_NAME.to_owned(), Value::String(legacy_b64.clone()))]),
+            ),
+            (
+                "sessionPolicy-extracted",
+                HashMap::from([(SESSION_POLICY_NAME_EXTRACTED.to_owned(), Value::String(legacy_raw.to_owned()))]),
+            ),
+            (
+                "federated-boundary",
+                HashMap::from([(FEDERATED_POLICY_BOUNDARY_CLAIM.to_owned(), Value::String(legacy_b64.clone()))]),
+            ),
+        ] {
+            for (owner, caller) in [(true, &root_caller), (false, &non_owner_caller)] {
+                let mut catalog = Catalog::default();
+                let mut change = Change {
+                    category: Category::ServiceAccounts,
+                    name: format!("v5-bad-{label}-{owner}"),
+                    asset: Asset::Service(Box::new(make_req(
+                        &format!("v5-bad-{label}-{owner}"),
+                        bad_claims.clone(),
+                        SRSessionPolicy::default(),
+                    ))),
+                };
+                assert!(
+                    !catalog.check(&mut change, &iam, &root_caller.access_key, caller, owner).await,
+                    "v5 preview must reject NullIfExists in {label} (owner={owner})"
+                );
+            }
+
+            // Direct defense-in-depth check on ImportedServiceAccount::prepare.
+            let direct = ImportedServiceAccount::prepare(
+                parent,
+                None,
+                NewServiceAccountOpts {
+                    access_key: format!("v5-direct-{label}"),
+                    secret_key: "v5DirectSecret123".to_owned(),
+                    claims: Some(bad_claims),
+                    ..Default::default()
+                },
+            );
+            assert!(direct.is_err(), "ImportedServiceAccount::prepare must reject NullIfExists in {label}");
+        }
+
+        // Valid non-NullIfExists policy claims pass preview and preserve embedded restriction on commit.
+        let mut catalog = Catalog::default();
+        let valid_ak = "v5-valid-claim-sa";
+        let mut valid_change = Change {
+            category: Category::ServiceAccounts,
+            name: valid_ak.to_owned(),
+            asset: Asset::Service(Box::new(make_req(
+                valid_ak,
+                HashMap::from([
+                    (SESSION_POLICY_NAME.to_owned(), Value::String(valid_b64.clone())),
+                    (FEDERATED_POLICY_BOUNDARY_CLAIM.to_owned(), Value::String(valid_b64)),
+                ]),
+                SRSessionPolicy::default(),
+            ))),
+        };
+        assert!(
+            catalog
+                .check(&mut valid_change, &iam, &root_caller.access_key, &root_caller, true)
+                .await
+        );
+        assert!(
+            rustfs_iam::sys::with_scoped_root_credentials(Some(root_caller.clone()), valid_change.apply(&iam, &root_caller))
+                .await
+                == (Outcome::Applied, true)
+        );
+        let (_, imported_policy) = iam.get_service_account(valid_ak).await.expect("v5 service account stored");
+        assert!(imported_policy.is_some());
+        let stored_claims = iam.get_claims_for_svc_acc(valid_ak).await.expect("v5 service account claims");
+        assert_eq!(
+            stored_claims.get(IAM_POLICY_CLAIM_NAME_SA).and_then(Value::as_str),
+            Some(EMBEDDED_POLICY_TYPE)
+        );
     }
 }

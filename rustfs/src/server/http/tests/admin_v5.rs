@@ -1288,6 +1288,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetPolicy",
             "SearchPolicyBindings",
             "GetStorageUnits",
+            "GetServerLicense",
             "GetModuleSwitches",
             "GetConfigSection",
             "GetConfigSchema",
@@ -1369,6 +1370,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetDataUsage",
             "GetHealthReport",
             "GetBackgroundHeal",
+            "GetTopLocks",
             "GetHealSummary",
             "GetReplacementRecovery",
             "GetObjectDataCache",
@@ -1518,6 +1520,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "ReloadKms",
             "ClearKmsCache",
             "UpdateStorageUnits",
+            "ImportServerLicense",
             "GetConfiguration",
             "UpdateConfiguration",
             "UpdateConfigurationDirectives",
@@ -1606,6 +1609,12 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
         );
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "GetSiteReplication", "views": ["BASIC", "HEALTH"]
+        })));
+        assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
+            "method": "GetAccountUsage", "views": ["SNAPSHOT", "snapshot", "DETAIL"]
+        })));
+        assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
+            "method": "GetBucketUsage", "views": ["BASIC", "DETAIL"]
         })));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG", "ENGINE"]

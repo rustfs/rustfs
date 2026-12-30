@@ -103,10 +103,12 @@ impl Observation {
 struct Snapshot {
     offset: usize,
     items: Vec<Observation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dry_run_discovered: Option<usize>,
 }
 
 impl Snapshot {
-    fn capture(payload: &HealTaskStatusPayload) -> S3Result<Self> {
+    fn capture(payload: &HealTaskStatusPayload, path: &str) -> S3Result<Self> {
         if payload.items.len() > MAX_ITEMS {
             return Err(unavailable());
         }
@@ -116,7 +118,27 @@ impl Snapshot {
             .map(Observation::from_item)
             .chain(payload.truncated.then_some(Observation::Truncated))
             .collect();
-        Ok(Self { offset: 0, items })
+        // A traversal count belongs only to the exact bucket and prefix authorized
+        // for this generation. Never infer counts from legacy diagnostic strings.
+        let (bucket, prefix) = path.split_once('/').unwrap_or((path, ""));
+        let dry_run_discovered = payload.delete_recovery_dry_run.and_then(|(index, count)| {
+            let item = payload.items.get(index)?;
+            (!payload.truncated
+                && payload
+                    .heal_settings
+                    .as_ref()
+                    .is_some_and(|settings| settings.dry_run && settings.recursive)
+                && !bucket.is_empty()
+                && item.bucket == bucket
+                && item.object == prefix
+                && item.delete_recovery.is_some())
+            .then_some(count)
+        });
+        Ok(Self {
+            offset: 0,
+            items,
+            dry_run_discovered,
+        })
     }
 
     fn take(&mut self, size: usize) -> S3Result<Vec<Value>> {
@@ -155,9 +177,12 @@ impl Window {
         if let Some(size) = self.size {
             let mut snapshot = match self.snapshot {
                 Some(snapshot) => snapshot,
-                None => Snapshot::capture(payload)?,
+                None => Snapshot::capture(payload, &job.path())?,
             };
             view["items"] = Value::Array(snapshot.take(size)?);
+            if let Some(count) = snapshot.dry_run_discovered {
+                view["deleteRecoveryDryRunDiscovered"] = json!(count.to_string());
+            }
             if snapshot.offset < snapshot.items.len() {
                 view["nextPageToken"] = json!(scope.encode(&snapshot)?);
             }
@@ -182,7 +207,7 @@ mod tests {
             truncated: true,
             ..Default::default()
         };
-        let mut cursor = Snapshot::capture(&report).expect("bounded projection");
+        let mut cursor = Snapshot::capture(&report, "bucket").expect("bounded projection");
         let mut result = cursor.take(2).expect("first two");
         report.items.clear();
         let bytes = serde_json::to_vec(&cursor).expect("checkpoint");
@@ -199,6 +224,65 @@ mod tests {
         assert!(!serde_json::to_string(&result).expect("findings").contains("private-"));
         restored.offset = usize::MAX;
         assert!(restored.take(1).is_err());
+    }
+
+    #[test]
+    fn dry_run_discovery_requires_the_authorized_scope_and_complete_typed_evidence() {
+        let mut report = HealTaskStatusPayload {
+            heal_settings: Some(
+                HealOpts {
+                    dry_run: true,
+                    recursive: true,
+                    ..Default::default()
+                }
+                .into(),
+            ),
+            items: vec![HealResultItem {
+                bucket: "photos".into(),
+                object: "selected/".into(),
+                detail: "private-endpoint discovered=99".into(),
+                delete_recovery: Some(Default::default()),
+                ..Default::default()
+            }],
+            delete_recovery_dry_run: Some((0, 2)),
+            ..Default::default()
+        };
+        let path = "photos/selected/";
+        let snapshot = Snapshot::capture(&report, path).expect("scope");
+        let bytes = serde_json::to_string(&snapshot).expect("checkpoint");
+        assert!(!bytes.contains("private-"));
+        assert_eq!(serde_json::from_str::<Snapshot>(&bytes).expect("resume").dry_run_discovered, Some(2));
+        for different in ["", "photos", "photos/selected", "other/selected/"] {
+            assert!(
+                Snapshot::capture(&report, different)
+                    .expect("different scope")
+                    .dry_run_discovered
+                    .is_none()
+            );
+        }
+        report.truncated = true;
+        assert!(
+            Snapshot::capture(&report, path)
+                .expect("truncated")
+                .dry_run_discovered
+                .is_none()
+        );
+        report.truncated = false;
+        report.delete_recovery_dry_run = None;
+        assert!(
+            Snapshot::capture(&report, path)
+                .expect("old coordinator")
+                .dry_run_discovered
+                .is_none()
+        );
+        report.delete_recovery_dry_run = Some((0, 2));
+        report.heal_settings = Some(HealOpts::default().into());
+        assert!(
+            Snapshot::capture(&report, path)
+                .expect("not a dry run")
+                .dry_run_discovered
+                .is_none()
+        );
     }
 
     #[test]

@@ -36,7 +36,7 @@ Required:
   --endpoint         Admin API base
 
 Optional:
-  --admin-token      Bearer token for admin calls
+  --admin-token      Bearer token for a SigV4-signing proxy only. Direct V5 calls require SigV4.
   --window-spec      CSV of <name:duration_min:concurrency:ops_per_minute:mix_name>
   --workload-sizes   Comma-separated object size set
   --soak-ratios      Comma-separated mix spec: label:read_pct:write_pct
@@ -155,7 +155,7 @@ resolve_mix() {
 run_checks() {
   local tag="$1"
   local job_id="$2"
-  local token_hdr=""
+  local token_hdr='--aws-sigv4 aws:amz:us-east-1:s3 --user "${RUSTFS_ACCESS_KEY:?}:${RUSTFS_SECRET_KEY:?}" '
   if [[ -z "$job_id" ]]; then
     job_id="<JOB_ID_${tag}>"
   fi
@@ -166,13 +166,13 @@ run_checks() {
     return
   fi
   echo "# admin checks for ${tag}"
-  echo "curl -sS ${token_hdr}-X GET \"${ENDPOINT%/}/rustfs/admin/v3/ilm/transition/jobs/${job_id}\" | jq '.status, .report, .queue_snapshot, .failure_reason'"
-  echo "curl -sS ${token_hdr}-X GET \"${ENDPOINT%/}/rustfs/admin/v3/metrics?types=1&n=1\" | jq '.aggregated.scanner.lifecycle_transition'"
+  echo "curl --disable -fsS ${token_hdr}-X GET \"${ENDPOINT%/}/rustfs/admin/v5/transitionJobs/${job_id}?view=DETAIL\" | jq '.status, .report, .queue_snapshot, .failure_reason'"
+  echo "curl --disable -fsS ${token_hdr}-X GET \"${ENDPOINT%/}/rustfs/admin/media/v5/realtime?types=1&n=1\" | jq '.aggregated.scanner.lifecycle_transition'"
   printf './scripts/manual_transition_journal_audit.sh --endpoint %s --job-id "%s"' "$ENDPOINT" "$job_id"
   if [[ -n "$ADMIN_TOKEN" ]]; then
     printf " --admin-token \"\${ADMIN_TOKEN}\""
   fi
-  printf '\n'
+  printf ' --mc-alias "$MC_ALIAS"\n'
 }
 
 write_matrix_files() {

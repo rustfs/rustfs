@@ -9,6 +9,7 @@ echo "Building DEB: ${DEB_FILE}"
 
 mkdir -p "${PKG_DIR}/DEBIAN"
 mkdir -p "${PKG_DIR}/usr/bin"
+mkdir -p "${PKG_DIR}/usr/lib/rustfs"
 mkdir -p "${PKG_DIR}/etc/default"
 mkdir -p "${PKG_DIR}/lib/systemd/system"
 mkdir -p "${PKG_DIR}/usr/share/doc/rustfs"
@@ -17,6 +18,8 @@ cp ./bin/rustfs "${PKG_DIR}/usr/bin/"
 chmod 755 "${PKG_DIR}/usr/bin/rustfs"
 
 cp deploy/build/rustfs.service "${PKG_DIR}/lib/systemd/system/"
+./scripts/release/package_service_scripts.sh refresh-paths > "${PKG_DIR}/usr/lib/rustfs/refresh-systemd-paths"
+chmod 755 "${PKG_DIR}/usr/lib/rustfs/refresh-systemd-paths"
 
 cat > "${PKG_DIR}/etc/default/rustfs" << 'ENVEOF'
 # RustFS Environment Configuration
@@ -41,9 +44,7 @@ EOF
 
 # gnu binaries dynamically link glibc and must declare it; musl
 # binaries are statically linked and need no libc dependency.
-if [[ -n "$DEB_DEPENDS" ]]; then
-  echo "Depends: ${DEB_DEPENDS}" >> "${PKG_DIR}/DEBIAN/control"
-fi
+echo "Depends: ${DEB_DEPENDS:+${DEB_DEPENDS}, }util-linux" >> "${PKG_DIR}/DEBIAN/control"
 
 cat >> "${PKG_DIR}/DEBIAN/control" << EOF
 Maintainer: RustFS Team <support@rustfs.com>
@@ -80,6 +81,7 @@ fakeroot dpkg-deb --build "${PKG_DIR}" "$DEB_FILE"
 [[ $(dpkg-deb -f "$DEB_FILE" Version) == "$DEB_VERSION" ]]
 [[ $(dpkg-deb -f "$DEB_FILE" Architecture) == "$DEB_ARCH" ]]
 dpkg-deb --fsys-tarfile "$DEB_FILE" | tar -tf - | grep -Fx './usr/bin/rustfs' >/dev/null
+dpkg-deb --fsys-tarfile "$DEB_FILE" | tar -tf - | grep -Fx './usr/lib/rustfs/refresh-systemd-paths' >/dev/null
 stat --printf='%n %s bytes\n' "$DEB_FILE"
 echo "deb_file=$DEB_FILE" >> "$GITHUB_OUTPUT"
 echo "✅ DEB built: $DEB_FILE"

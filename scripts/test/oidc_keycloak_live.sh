@@ -241,9 +241,9 @@ _, clients = http_json(
 assert len(clients) == 1, f"expected one rustfs-ci client, got {len(clients)}"
 client = clients[0]
 client["standardFlowEnabled"] = True
-client["redirectUris"] = [f"{site1.admin_endpoint}/rustfs/admin/v3/oidc/callback/default"]
+client["redirectUris"] = [f"{site1.admin_endpoint}/rustfs/admin/auth/v5/oidc/callback/default"]
 attrs = client.setdefault("attributes", {})
-attrs["backchannel.logout.url"] = f"{backchannel_origin}/rustfs/admin/v3/oidc/backchannel-logout/default"
+attrs["backchannel.logout.url"] = f"{backchannel_origin}/rustfs/admin/auth/v5/oidc/backchannel-logout/default"
 attrs["backchannel.logout.session.required"] = "true"
 attrs["backchannel.logout.revoke.offline.tokens"] = "false"
 status, _ = http_json(
@@ -256,17 +256,17 @@ assert status == 204, f"unexpected Keycloak client update status: {status}"
 
 add_pair(site1, site2)
 
-deadline = time.time() + 30
+deadline = time.monotonic() + 30
 while True:
     ready = True
     for site in (site1, site2):
         info = pair_state(site)
         sites = (info or {}).get("sites") or []
-        if not ((info or {}).get("enabled") and len(sites) == 2 and all(s.get("sync") == "enable" for s in sites)):
+        if not ((info or {}).get("enabled") and len(sites) == 2 and all(s.get("state") == "ENABLED" for s in sites)):
             ready = False
     if ready:
         break
-    if time.time() >= deadline:
+    if time.monotonic() >= deadline:
         raise AssertionError("timed out waiting for two-site replication to become enabled")
     time.sleep(0.5)
 PY
@@ -520,7 +520,7 @@ def list_alice_session_ids():
 # created Keycloak session regardless of clock granularity or cookie encoding.
 before_session_ids = list_alice_session_ids()
 
-resp = request_with_cookies("GET", f"{site1_origin}/rustfs/admin/v3/oidc/authorize/default")
+resp = request_with_cookies("GET", f"{site1_origin}/rustfs/admin/auth/v5/oidc/authorize/default")
 assert resp.status in (302, 303), f"expected redirect from OIDC authorize, got {resp.status}"
 auth_url = resp.headers["Location"]
 site1_netloc = urllib.parse.urlsplit(site1_origin).netloc
@@ -544,7 +544,7 @@ assert login_resp.status in (302, 303), (
     f"{login_resp.read().decode('utf-8', errors='replace')[:300]}"
 )
 callback_url = login_resp.headers["Location"]
-assert "/rustfs/admin/v3/oidc/callback/default" in callback_url, f"unexpected callback redirect: {callback_url}"
+assert callback_url.split("?", 1)[0] == f"{site1_origin}/rustfs/admin/auth/v5/oidc/callback/default", "unexpected callback redirect"
 
 cb_resp = request_with_cookies("GET", callback_url)
 assert cb_resp.status in (302, 303), f"expected redirect from RustFS OIDC callback, got {cb_resp.status}"

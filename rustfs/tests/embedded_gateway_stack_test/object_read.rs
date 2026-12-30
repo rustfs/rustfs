@@ -294,6 +294,39 @@ fn gateway_head_preserves_stored_headers_and_refusal_order() {
 
 #[test]
 #[serial_test::serial]
+fn gateway_get_and_head_preserve_stored_utf8_content_disposition() {
+    super::with_stack(super::GATEWAY, |server| async move {
+        const BUCKET: &str = "utf8-disposition";
+        super::create_bucket_in_the_store(BUCKET).await;
+        let endpoint = server.endpoint();
+        let wire = super::object_write::WireClient {
+            endpoint: &endpoint,
+            access_key: server.access_key(),
+            secret_key: server.secret_key(),
+        };
+        let path = format!("/{BUCKET}/object");
+        let stored = "attachment; filename=\"café.txt\"";
+        let put = wire
+            .request("PUT", &path, b"payload", &[("content-disposition", stored)], Some(7))
+            .await;
+        assert_eq!(put.status, 200, "{}", put.body);
+
+        for method in ["GET", "HEAD"] {
+            for (query, expected) in [("", stored), ("?response-content-disposition=inline", "inline")] {
+                let response = wire.request(method, &format!("{path}{query}"), b"", &[], Some(0)).await;
+                assert_eq!(response.status, 200, "{method}{query}");
+                assert_eq!(
+                    response.headers.get("content-disposition").map(String::as_str),
+                    Some(expected),
+                    "{method}{query}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn gateway_get_if_range_drops_the_range_for_a_stale_validator() {
     super::with_stack(super::GATEWAY, |server| async move {
         const BUCKET: &str = "if-range-parity";

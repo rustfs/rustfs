@@ -1626,6 +1626,35 @@ service TierMutationControlService {
   rpc AbortTierMutation(TierMutationAbortRequest) returns (TierMutationControlResponse) {};
 }
 
+// One authenticated session carries independent ordinary rename batches.
+service RenameStreamService {
+  rpc RenameDataStream(stream RenameStreamRequest) returns (stream RenameStreamResponse); // auth-policy: streaming
+}
+
+message RenameStreamRequest {
+  uint64 request_id = 1;
+  reserved 2; // v1 used the sender's absolute wall clock.
+  RenameDataBatchRequest batch = 3;
+  string timestamp = 4;
+  string nonce = 5;
+  string signature = 6;
+  string replay_nonce = 7;
+  string replay_signature = 8;
+  uint32 timeout_ms = 9; // Signed admission budget from receipt, including queue time.
+}
+
+message RenameStreamResponse {
+  uint64 request_id = 1;
+  oneof result {
+    bytes ready_session_v1 = 2; // Fresh server-issued session UUID on ID zero.
+    RenameDataBatchResult item = 3;
+    bytes ready_session_v2 = 4; // Relative admission budget and correlated rejection.
+    int32 rejected_code = 5; // gRPC code before any disk dispatch for this ID.
+    bytes ready_session_v3 = 6; // Adds an explicit retirement boundary.
+    uint64 retired_after_request_id = 7; // ID zero only. Higher IDs were never admitted.
+  }
+}
+
 // Separate codec limits keep metadata streams independent of bulk unary messages.
 service ReadVersionService {
   rpc ReadVersionStream(stream ReadVersionStreamRequest) returns (stream ReadVersionStreamResponse); // auth-policy: streaming

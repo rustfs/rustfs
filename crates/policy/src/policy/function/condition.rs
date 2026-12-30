@@ -131,7 +131,7 @@ impl Condition {
             _ if key.ends_with("IfExists") => {
                 let base = key.strip_suffix("IfExists").unwrap_or(key);
                 // AWS IAM forbids appending `IfExists` to the `Null` condition operator.
-                if base.trim_end_matches("IfExists") == "Null" {
+                if base.trim_end_matches("IfExists") == "Null" && !crate::policy::doc::reading_stored_policy() {
                     return Err(Error::custom(format!("unknown key: {key}")));
                 }
                 let inner = Self::from_deserializer(base, d)?;
@@ -300,6 +300,7 @@ impl Condition {
             BinaryEquals(s) => s.evaluate_with_quantifier(quantifier, if_exists, values),
             IpAddress(s) => s.evaluate_for_effect(quantifier, if_exists, false, deny, values),
             NotIpAddress(s) => s.evaluate_for_effect(quantifier, if_exists, true, deny, values),
+            Null(s) if if_exists => s.evaluate_stored_null_if_exists(values),
             Null(s) => s.evaluate_null(values),
             Bool(s) => s.evaluate_bool_with_quantifier(quantifier, if_exists, values),
             NumericEquals(s) => s.evaluate_with_quantifier(quantifier, i64::eq, if_exists, false, values),

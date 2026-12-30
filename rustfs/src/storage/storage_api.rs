@@ -308,6 +308,10 @@ pub(crate) mod helper_consumer {
     pub(crate) type StorageObjectInfo = super::StorageObjectInfo;
 }
 
+pub(crate) mod scanner_journal_consumer {
+    pub(crate) use super::super::scanner_dirty_journal::flush_durable_dirty_usage_journal_on_shutdown;
+}
+
 pub(crate) mod options_consumer {
     #[cfg(test)]
     pub(crate) use super::super::options::{VERSIONING_CONFIG_LOOKUPS, filter_object_metadata};
@@ -431,7 +435,7 @@ pub(crate) mod rpc_consumer {
             SERVICE_SIGNAL_RELOAD_DYNAMIC, StorageDiskRpcExt, StoragePeerS3ClientExt, TierDailyStatsWire, UpdateMetadataOpts,
             all_local_disk_path, collect_local_metrics, find_local_disk_by_ref_for_rpc, get_global_transition_state,
             get_local_server_property, reload_bucket_metadata, reload_transition_tier_config, remove_bucket_metadata_if_absent,
-            validate_batch_read_version_item_count, with_remote_background_io,
+            supports_revisioned_writes, validate_batch_read_version_item_count, with_remote_background_io,
         };
         pub(crate) type StorageResult<T> = super::super::Result<T>;
 
@@ -528,6 +532,7 @@ pub(crate) mod timeout_wrapper_consumer {
 }
 
 pub(crate) mod tonic_service_consumer {
+    pub(crate) use super::super::rpc::node_service::RenameStreamPeer;
     #[cfg(test)]
     pub(crate) use super::super::tonic_service::make_scanner_control_server;
     #[cfg(test)]
@@ -798,9 +803,10 @@ pub(crate) mod ecstore_rpc {
         sign_ns_scanner_tier_registry_preflight_capability, sign_ns_scanner_usage_watch_capability, sign_put_file_capability,
         sign_tonic_rpc_response_proof, tonic_boot_epoch_challenge,
         tonic_boot_epoch_response_headers_with_local_fleet_capabilities, tonic_msgpack_manifest_capability_requested,
-        tonic_rpc_auth_failure_reason, verify_put_file_auth_trailer, verify_rpc_signature, verify_tonic_canonical_body_digest,
-        verify_tonic_canonical_body_sha256, verify_tonic_mutation_body_digest, verify_tonic_mutation_body_digest_reject_unsigned,
-        verify_tonic_mutation_body_sha256, verify_tonic_rpc_response_proof, verify_tonic_rpc_signature_with_bootstrap_and_peer,
+        tonic_rpc_auth_failure_reason, verify_put_file_auth_trailer, verify_rename_stream_frame, verify_rpc_signature,
+        verify_tonic_canonical_body_digest, verify_tonic_canonical_body_sha256, verify_tonic_mutation_body_digest,
+        verify_tonic_mutation_body_digest_reject_unsigned, verify_tonic_mutation_body_sha256, verify_tonic_rpc_response_proof,
+        verify_tonic_rpc_signature_with_bootstrap_and_peer,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::rpc::{
@@ -1689,6 +1695,16 @@ pub(crate) fn save_config_no_lock<'a>(
 
 pub(crate) fn delete_config_no_lock<'a>(api: Arc<ECStore>, file: &'a str) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move { ecstore_config::com::delete_config_no_lock(api, file).await })
+}
+
+/// A no-op namespace lock cannot serialize read-modify-write operations.
+pub(crate) fn supports_revisioned_writes(store: &ECStore) -> bool {
+    !store.id.is_nil()
+        && store.instance_endpoint_snapshot().is_some()
+        && store
+            .weak_instance_ctx()
+            .upgrade()
+            .is_some_and(|ctx| !ctx.lock_manager().is_disabled())
 }
 
 pub(crate) fn with_config_object_write_lock<F, Fut, T>(

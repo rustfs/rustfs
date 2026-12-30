@@ -66,7 +66,7 @@ jobs:
       source_ref: ${{ steps.source.outputs.ref }}
     steps:
       - name: Checkout selected source
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ env.NIGHTLY_BUILD_REF }}
@@ -90,7 +90,7 @@ jobs:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ needs.resolve-source.outputs.source_sha }}
@@ -393,6 +393,7 @@ jobs:
 
           mkdir -p "${PKG_DIR}/DEBIAN"
           mkdir -p "${PKG_DIR}/usr/bin"
+          mkdir -p "${PKG_DIR}/usr/lib/rustfs"
           mkdir -p "${PKG_DIR}/etc/default"
           mkdir -p "${PKG_DIR}/lib/systemd/system"
           mkdir -p "${PKG_DIR}/usr/share/doc/rustfs"
@@ -400,6 +401,20 @@ jobs:
           cp "${BIN}" "${PKG_DIR}/usr/bin/rustfs"
           chmod 755 "${PKG_DIR}/usr/bin/rustfs"
           cp deploy/build/rustfs.service "${PKG_DIR}/lib/systemd/system/"
+          helper="${PKG_DIR}/usr/lib/rustfs/refresh-systemd-paths"
+          helper_error="$(mktemp)"
+          if ./scripts/release/package_service_scripts.sh refresh-paths > "$helper" 2> "$helper_error"; then
+            chmod 755 "$helper"
+          else
+            status=$?
+            cat "$helper_error" >&2
+            rm -f "$helper"
+            if [[ "$status" -ne 2 ]] || ! grep -q '^usage: .*{before-install|after-install|before-remove|' "$helper_error"; then
+              exit "$status"
+            fi
+            echo "Selected source predates the refresh helper; omitting it."
+          fi
+          rm -f "$helper_error"
 
           cat > "${PKG_DIR}/etc/default/rustfs" << 'ENVEOF'
           # RustFS Environment Configuration
@@ -426,7 +441,7 @@ jobs:
           Section: utils
           Priority: optional
           Architecture: amd64
-          Depends: libc6 (>= ${GLIBC_MIN})
+          Depends: libc6 (>= ${GLIBC_MIN}), util-linux
           Maintainer: RustFS Team <support@rustfs.com>
           Description: High-performance distributed object storage (RDMA/NIXL nightly)
            RustFS is a high-performance distributed object storage software
@@ -465,6 +480,9 @@ jobs:
           test -s "${PKG_DIR}/usr/share/doc/rustfs/README.md"
 
           fakeroot dpkg-deb --build "${PKG_DIR}"
+          if [[ -f "$helper" ]]; then
+            dpkg-deb --fsys-tarfile "${DEB_FILE}" | tar -tf - | grep -Fx './usr/lib/rustfs/refresh-systemd-paths' >/dev/null
+          fi
           test "$(dpkg-deb -f "${DEB_FILE}" Package)" = "rustfs"
           test "$(dpkg-deb -f "${DEB_FILE}" Version)" = "${DEB_VERSION}"
           cp -a "${DEB_FILE}" "${LATEST_FILE}"
@@ -474,7 +492,7 @@ jobs:
           echo "deb_file=${DEB_FILE}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload DEB artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustfs-nightly-rdma-latest.deb
           path: rustfs-nightly-rdma-latest.deb
@@ -617,7 +635,7 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Open or update failure-tracking issue

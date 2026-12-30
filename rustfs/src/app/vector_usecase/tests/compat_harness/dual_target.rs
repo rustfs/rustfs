@@ -164,30 +164,17 @@ impl CompatTarget {
         }
     }
 
-    /// Best-effort cleanup of a bucket whose indexes were just deleted:
-    /// - On `AwsLive` (and post-PR-03 RustFS), `DeleteVectorBucket` returns `200 OK`.
-    /// - On `main@f72154c32` `RustFsLocal` prior to PR 03, physical Catalog deletion history
-    ///   returns `409 ConflictException` until background GC runs (`sdk_acceptance.rs:687`).
-    pub(crate) async fn cleanup_retired_index_bucket(&self, bucket_name: &str) {
+    pub(super) async fn delete_empty_bucket(&self, bucket_name: &str) {
         let out = self
             .wire
             .call("DeleteVectorBucket", json!({ "vectorBucketName": bucket_name }))
             .await;
-        if self.kind.is_rustfs() {
-            assert!(
-                matches!(out.status, http::StatusCode::OK | http::StatusCode::CONFLICT),
-                "unexpected status cleaning up local bucket {bucket_name}: {} {:?}",
-                out.status,
-                out.json
-            );
-        } else {
-            assert_eq!(
-                out.status,
-                http::StatusCode::OK,
-                "live AWS bucket {bucket_name} cleanup failed: {:?}",
-                out.json
-            );
-        }
+        assert_eq!(
+            out.status,
+            http::StatusCode::OK,
+            "DeleteVectorBucket failed for {bucket_name}: {:?}",
+            out.json
+        );
     }
 
     pub(crate) fn live_query_only_wire(&self) -> Option<SigV4WireClient> {

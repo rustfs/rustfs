@@ -6976,7 +6976,12 @@ fn should_inline_put(
     if size > erasure.block_size && (stored_size < 0 || protected || !inline_body_fits_buffer(size, erasure.block_size)) {
         return false;
     }
-    storage_class.should_inline(erasure.shard_file_size(admission_size), erasure.data_shards, versioned)
+    storage_class.should_inline_write(
+        erasure.shard_file_size(admission_size),
+        erasure.data_shards,
+        erasure.parity_shards,
+        versioned,
+    )
 }
 
 fn inline_body_buffering_miss_reason(fi: &FileInfo) -> Option<&'static str> {

@@ -30,7 +30,7 @@ use futures::future::BoxFuture;
 use rustfs_gateway::{Req, Resp, dto};
 use rustfs_s3_ops::S3Operation;
 use rustfs_s3_types::{S3ErrorCode, S3Result, s3_error};
-use rustfs_utils::http::{AMZ_EXPIRATION, SUFFIX_SOURCE_REPLICATION_CHECK, get_header};
+use rustfs_utils::http::{AMZ_EXPIRATION, AMZ_WEBSITE_REDIRECT_LOCATION, SUFFIX_SOURCE_REPLICATION_CHECK, get_header};
 use std::sync::Arc;
 
 pub(super) const ROWS: &[OpRow] = &[
@@ -38,6 +38,33 @@ pub(super) const ROWS: &[OpRow] = &[
     row::<dto::HeadObject>(),
     row::<dto::GetObjectAttributes>(),
 ];
+
+// GET and HEAD have distinct DTOs with the same stored headers. Capture only the
+// override flags before the use case consumes the input. The gateway rejects
+// extra headers that collide with a response-* override.
+macro_rules! preserve_read_headers {
+    ($input:expr, $facts:ty) => {{
+        let input = $input;
+        let cache_control = input.response_cache_control.is_none();
+        let disposition = input.response_content_disposition.is_none();
+        let encoding = input.response_content_encoding.is_none();
+        let language = input.response_content_language.is_none();
+        let content_type = input.response_content_type.is_none();
+        move |mut answered: Answered<$facts>| {
+            use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_TYPE};
+
+            let dto = &answered.output.dto;
+            let headers = &mut answered.headers;
+            preserve_opaque_header(headers, CACHE_CONTROL, dto.cache_control.as_deref().filter(|_| cache_control));
+            preserve_opaque_header(headers, CONTENT_DISPOSITION, dto.content_disposition.as_deref().filter(|_| disposition));
+            preserve_opaque_header(headers, CONTENT_ENCODING, dto.content_encoding.as_deref().filter(|_| encoding));
+            preserve_opaque_header(headers, CONTENT_LANGUAGE, dto.content_language.as_deref().filter(|_| language));
+            preserve_opaque_header(headers, CONTENT_TYPE, dto.content_type.as_deref().filter(|_| content_type));
+            preserve_opaque_header(headers, AMZ_WEBSITE_REDIRECT_LOCATION, dto.website_redirect_location.as_deref());
+            answered
+        }
+    }};
+}
 
 impl Served for dto::HeadObject {
     const METRIC: S3Operation = S3Operation::HeadObject;
@@ -79,18 +106,11 @@ impl Served for dto::HeadObject {
             if let Some(bound) = bound_bucket(request.input().bucket.as_str())? {
                 return bucket_engine::head_object(&bound, &envelope, request.into_input()).await;
             }
-            let preserve_content_type = request.input().response_content_type.is_none();
+            let preserve_headers = preserve_read_headers!(request.input(), HeadObjectOutputFacts);
             let result = DefaultObjectUsecase::with_context(context)
                 .execute_head_object(envelope, request.into_input())
                 .await
-                .map(|mut answered| {
-                    preserve_opaque_header(
-                        &mut answered.headers,
-                        http::header::CONTENT_TYPE,
-                        answered.output.dto.content_type.as_deref().filter(|_| preserve_content_type),
-                    );
-                    answered
-                });
+                .map(preserve_headers);
             head_result(result)
         })
     }
@@ -143,19 +163,12 @@ impl Served for dto::GetObject {
                 return bucket_engine::get_object(&bound, &envelope, request.into_input()).await;
             }
             let log_error = super::error::object_error_logger("GetObject", request.context().transport_extensions().clone());
-            let preserve_content_type = request.input().response_content_type.is_none();
+            let preserve_headers = preserve_read_headers!(request.input(), GetObjectOutputFacts);
             let result = get_result(
                 DefaultObjectUsecase::with_context(context)
                     .execute_gateway_get_object(envelope, request.into_input())
                     .await
-                    .map(|mut answered| {
-                        preserve_opaque_header(
-                            &mut answered.headers,
-                            http::header::CONTENT_TYPE,
-                            answered.output.dto.content_type.as_deref().filter(|_| preserve_content_type),
-                        );
-                        answered
-                    }),
+                    .map(preserve_headers),
             );
             result.inspect_err(log_error)
         })

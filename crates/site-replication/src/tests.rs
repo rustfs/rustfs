@@ -5325,3 +5325,23 @@ async fn parse_site_replication_state_normalizes_legacy_v3_retry_paths_and_prese
         .expect("second migration call should be a no-op");
     assert_eq!(probe.writes.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn test_encode_service_account_replication_policy_preserves_stored_null_if_exists() {
+    let legacy_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::bucket/*"],"Condition":{"NullIfExists":{"aws:SourceIp":"false"}}}]}"#;
+    let oidc_claims = HashMap::from([(OIDC_VIRTUAL_PARENT_CLAIM.to_owned(), Value::String("openid=legacy-parent".to_owned()))]);
+
+    let (wire_policy, envelope) = encode_service_account_replication_policy(&oidc_claims, Some(legacy_policy))
+        .expect("stored OIDC service account with NullIfExists must encode for replication");
+    assert_eq!(envelope.map(|env| env.version), Some(SERVICE_ACCOUNT_ENVELOPE_VERSION));
+    let raw = wire_policy.as_str().expect("encoded session policy JSON");
+    let decoded = Policy::from_stored_json(raw.as_bytes()).expect("re-decode encoded stored policy");
+    assert_eq!(
+        serde_json::to_value(decoded).expect("serialize decoded policy"),
+        serde_json::from_str::<Value>(legacy_policy).expect("parse expected policy")
+    );
+
+    let malformed_err = encode_service_account_replication_policy(&oidc_claims, Some(r#"{"Version":"bad","Statement":[]}"#))
+        .expect_err("malformed OIDC service account policy must fail closed");
+    assert_eq!(*malformed_err.code(), S3ErrorCode::InvalidArgument);
+}

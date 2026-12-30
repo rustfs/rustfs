@@ -428,16 +428,7 @@ impl DataUsageCache {
             // First try: RUSTFS_META_BUCKET + BUCKET_META_PREFIX/name
             let path = path_join_buf(&[BUCKET_META_PREFIX, load_name]);
             match store
-                .get_object_reader(
-                    RUSTFS_META_BUCKET,
-                    &path,
-                    None,
-                    HeaderMap::new(),
-                    &ObjectOptions {
-                        no_lock: true,
-                        ..Default::default()
-                    },
-                )
+                .get_object_reader(RUSTFS_META_BUCKET, &path, None, HeaderMap::new(), &crate::scanner_internal_read_options())
                 .await
             {
                 Ok(mut reader) => {
@@ -497,10 +488,7 @@ impl DataUsageCache {
                                     load_name,
                                     None,
                                     HeaderMap::new(),
-                                    &ObjectOptions {
-                                        no_lock: true,
-                                        ..Default::default()
-                                    },
+                                    &crate::scanner_internal_read_options(),
                                 )
                                 .await
                             {
@@ -774,16 +762,7 @@ impl DataUsageCache {
         for attempt in 0..=max_retries {
             let reconcile = timeout(timeout_duration, async {
                 let mut reader = store
-                    .get_object_reader(
-                        RUSTFS_META_BUCKET,
-                        &path,
-                        None,
-                        HeaderMap::new(),
-                        &ObjectOptions {
-                            no_lock: true,
-                            ..Default::default()
-                        },
-                    )
+                    .get_object_reader(RUSTFS_META_BUCKET, &path, None, HeaderMap::new(), &crate::scanner_internal_read_options())
                     .await?;
                 let matches = cache_body_matches(&mut reader, buf).await?;
                 Ok::<_, StorageError>((matches, DataUsageCacheRevision::from_etag(reader.object_info.etag)))

@@ -4245,6 +4245,22 @@
           }
         }
       },
+      "/topLocks": {
+        "get": {
+          "operationId": "GetTopLocks",
+          "description": "Requires admin:TopLocksInfo. Read a bounded snapshot of namespace holders and lease timing on the responding node, including distributed deployments. Entries do not grant a generation or etag for ForceUnlock.",
+          "parameters": [
+            {"name": "count", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 1, "maximum": 10000, "default": 1000}}
+          ],
+          "responses": {
+            "200": {
+              "description": "Owner cohorts and physical holder counts before truncation. A disabled lock manager reports a capability note.",
+              "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TopLocks"}}}
+            },
+            "default": {"$ref": "#/components/responses/Error"}
+          }
+        }
+      },
       "/locks": {
         "get": {
           "operationId": "ListLocks",
@@ -7729,12 +7745,12 @@
     "/account/usage": {
       "get": {
         "operationId": "GetAccountUsage",
-        "description": "Read the caller's authorized bucket inventory with completed usage measurements only. Accept the legacy snapshot spelling. ListBucket, GetBucketLocation or PutObject on a bucket supplies the same visibility as accountinfo.",
-        "parameters": [{"name": "view", "in": "query", "schema": {"type": "string", "enum": ["SNAPSHOT", "snapshot"], "default": "SNAPSHOT"}}],
+        "description": "Read authorized bucket measurements. SNAPSHOT only returns certified values. DETAIL separates progress and complete observations from measured usage. ListBucket, GetBucketLocation or PutObject on a bucket supplies the same visibility as accountinfo.",
+        "parameters": [{"name": "view", "in": "query", "schema": {"type": "string", "enum": ["SNAPSHOT", "snapshot", "DETAIL"], "default": "SNAPSHOT"}}],
         "responses": {
           "200": {
-            "description": "No global totals or progress. Omit usage fields and sample time for incomplete measurements.",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AccountUsage"}}}
+            "description": "Only authorized buckets. Unknown counts are absent. Detail timestamps use Unix milliseconds.",
+            "content": {"application/json": {"schema": {"oneOf": [{"$ref": "#/components/schemas/AccountUsage"}, {"$ref": "#/components/schemas/AccountUsageDetail"}]}}}
           },
           "default": {"$ref": "#/components/responses/Error"}
         }
@@ -7873,6 +7889,36 @@
           "200": {
             "description": "Release information cached on the serving node",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReleaseInfo" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/serverLicense": {
+      "get": {
+        "operationId": "GetServerLicense",
+        "description": "Read the deployment ID, trusted key ID and locally verified support period with admin:ServerInfo. No signed token or customer identifier is returned. Service status never authorizes data access, features or capacity.",
+        "responses": {
+          "200": {
+            "description": "The deployment's support credential status",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ServerLicense" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/serverLicense:import": {
+      "post": {
+        "operationId": "ImportServerLicense",
+        "description": "Store a signed support credential for display with admin:ConfigUpdate. Repeating the same current credential is idempotent. Each write checks the installed term under the cluster lock. Earlier expiry and conflicting ownership are rejected. The client must download any signed URL itself.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ImportServerLicenseRequest" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "The installed support period without its signed token",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ServerLicense" } } }
           },
           "default": { "$ref": "#/components/responses/Error" }
         }
@@ -8679,6 +8725,7 @@
         "operationId": "GetBucketUsage",
         "description": "Requires admin:DataUsageInfo or s3:ListBucket for this bucket. Read the scanner snapshot, with leading and trailing slashes trimmed as for prefix usage. The optional maxEntries bound includes the selected prefix total.",
         "parameters": [
+          {"name": "view", "in": "query", "schema": {"type": "string", "enum": ["BASIC", "DETAIL"]}},
           {
             "name": "bucket",
             "in": "path",
@@ -12551,6 +12598,29 @@
             }
           }
         ]
+      },
+      "ImportServerLicenseRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["license"],
+        "properties": {
+          "license": { "type": "string", "minLength": 1, "maxLength": 65536, "writeOnly": true, "description": "The compact support JWT, at most 64 KiB. The JSON request may be at most 65 KiB." }
+        }
+      },
+      "ServerLicense": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "deploymentId", "status", "keyId", "licenseId", "planCode", "startsAt", "expiresAt"],
+        "properties": {
+          "name": { "type": "string", "const": "serverLicense" },
+          "deploymentId": { "type": "string", "format": "uuid" },
+          "status": { "type": "string", "enum": ["UNCONFIGURED", "MISSING", "NOT_YET_VALID", "ACTIVE", "EXPIRED"] },
+          "keyId": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+          "licenseId": { "type": ["string", "null"], "format": "uuid" },
+          "planCode": { "type": ["string", "null"], "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$", "description": "The purchased support plan, for display only." },
+          "startsAt": { "type": ["string", "null"], "format": "date-time" },
+          "expiresAt": { "type": ["string", "null"], "format": "date-time" }
+        }
       },
       "UpdateStorageUnitsRequest": {
         "type": "object",
@@ -16762,6 +16832,11 @@
             "progress": {
               "$ref": "#/components/schemas/HealJobProgress"
             },
+            "deleteRecoveryDryRunDiscovered": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$",
+              "description": "Delete transactions discovered in the exact bucket or prefix of a recursive dry run. Returned only on a detailed result window with one unambiguous, retained observation. Absence does not mean zero."
+            },
             "etag": {
               "type": "string",
               "pattern": "^\"[0-9a-fA-F]{64}\"$"
@@ -17992,12 +18067,26 @@
             "sampleTime": {"type": "string", "format": "date-time"}
           }
         },
+        "ScannerUsageResetResult": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "mode", "usage_state", "leader_epoch", "next_cycle", "reset_paths"],
+          "properties": {
+            "status": {"type": "string", "const": "reset"},
+            "mode": {"type": "string", "const": "full-rebuild"},
+            "usage_state": {"type": "string", "const": "bootstrap-pending"},
+            "leader_epoch": {"type": "integer", "minimum": 0},
+            "next_cycle": {"type": "integer", "minimum": 0},
+            "reset_paths": {"type": "array", "minItems": 1, "maxItems": 5, "uniqueItems": true, "items": {"type": "string"}}
+          }
+        },
         "RecoveryIntent": {
           "type": "object",
           "additionalProperties": false,
           "required": ["name", "state"],
           "properties": {
             "name": {"type": "string", "pattern": "^usageRecoveryIntents/[0-9a-f]{64}$"},
+            "reset": {"$ref": "#/components/schemas/ScannerUsageResetResult", "description": "Actual rebuild fence and changed slots for new successful resets. Older receipts omit this evidence."},
             "state": {"type": "string", "enum": ["ACCEPTED", "RUNNING", "COMPLETED", "FAILED"]},
             "reason": {"type": "string"},
             "updateTime": {"type": "string", "format": "date-time"}
@@ -18889,6 +18978,38 @@
             }
           }
         },
+        "TopLocks": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["total", "truncated", "locks"],
+          "properties": {
+            "total": {"type": "integer", "minimum": 0},
+            "truncated": {"type": "boolean"},
+            "capability_note": {"type": "string"},
+            "locks": {
+              "type": "array",
+              "maxItems": 10000,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["resource", "bucket", "object", "type", "owner", "holder_count", "priority", "elapsed_secs", "ttl_secs"],
+                "properties": {
+                  "resource": {"type": "string"},
+                  "bucket": {"type": "string"},
+                  "object": {"type": "string"},
+                  "version": {"type": "string"},
+                  "type": {"type": "string", "enum": ["READ", "WRITE"]},
+                  "owner": {"type": "string"},
+                  "holder_count": {"type": "integer", "minimum": 1},
+                  "priority": {"type": "string", "enum": ["LOW", "NORMAL", "HIGH", "CRITICAL"]},
+                  "since": {"type": "string", "format": "date-time"},
+                  "elapsed_secs": {"type": "integer", "minimum": 0},
+                  "ttl_secs": {"type": "integer", "minimum": 0}
+                }
+              }
+            }
+          }
+        },
         "ListLocksResponse": {
           "type": "object",
           "additionalProperties": false,
@@ -19771,6 +19892,55 @@
             "additionalProperties": false
           }
         ]
+      },
+      "AccountUsageDetail": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["buckets"],
+        "properties": {
+          "buckets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "initial_scan"],
+              "properties": {
+                "name": {"type": "string"},
+                "initial_scan": {"type": "boolean"},
+                "size": {"type": "integer", "minimum": 0},
+                "objects": {"type": "integer", "minimum": 0},
+                "usage_updated_at": {"type": "integer", "minimum": 0},
+                "usage_value_state": {"type": "string"},
+                "observed_usage": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["objects", "size", "completed_at"],
+                  "properties": {
+                    "objects": {"type": "integer", "minimum": 0},
+                    "size": {"type": "integer", "minimum": 0},
+                    "completed_at": {"type": "integer", "minimum": 0}
+                  }
+                },
+                "scan_progress": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["stage", "updated_at", "sources_observed", "sources_total"],
+                  "properties": {
+                    "stage": {"type": "string"},
+                    "updated_at": {"type": "integer", "minimum": 0},
+                    "objects": {"type": ["integer", "null"], "minimum": 0},
+                    "size": {"type": ["integer", "null"], "minimum": 0},
+                    "sources_observed": {"type": "integer", "minimum": 0},
+                    "sources_total": {"type": "integer", "minimum": 0},
+                    "partial": {"type": "boolean"},
+                    "converged": {"type": "boolean"},
+                    "blocker": {"type": "string"}
+                  }
+                }
+              }
+            }
+          }
+        }
       },
       "AccountUsage": {
         "type": "object",
@@ -21312,6 +21482,29 @@
             "type": "string",
             "format": "date-time",
             "description": "Most recent reporting scanner timestamp, in UTC, when available."
+          },
+          "detail": {
+            "type": "object",
+            "description": "Set coverage for the selected prefix. Totals are present only if every set reported.",
+            "additionalProperties": false,
+            "required": ["bucket", "prefix", "setsReporting", "setsTotal"],
+            "properties": {
+              "bucket": {"type": "string"},
+              "prefix": {"type": "string"},
+              "setsReporting": {"type": "integer", "minimum": 0},
+              "setsTotal": {"type": "integer", "minimum": 0},
+              "usage": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["size", "objects", "versions", "deleteMarkers"],
+                "properties": {
+                  "size": {"type": "integer", "minimum": 0},
+                  "objects": {"type": "integer", "minimum": 0},
+                  "versions": {"type": "integer", "minimum": 0},
+                  "deleteMarkers": {"type": "integer", "minimum": 0}
+                }
+              }
+            }
           },
           "entries": {
             "type": "array",

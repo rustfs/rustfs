@@ -11698,6 +11698,125 @@ mod old_current_size_backfill {
         assert!(source.is_none());
     }
 
+    // Read both requests before emitting either receipt so a failure of the
+    // first response also exercises a sibling already in flight.
+    #[tokio::test]
+    async fn rename_stream_large_transitioned_null_overwrite_keeps_sibling_receipt() {
+        use rustfs_protos::proto_gen::node_service::{
+            RenameDataBatchItem, RenameDataBatchRequest, RenameDataBatchResult, RenameStreamRequest, RenameStreamResponse,
+            rename_stream_response::Result as Outcome,
+            rename_stream_service_client::RenameStreamServiceClient,
+            rename_stream_service_server::{RenameStreamService, RenameStreamServiceServer},
+        };
+        struct Peer;
+        #[tonic::async_trait]
+        impl RenameStreamService for Peer {
+            type RenameDataStreamStream =
+                tokio_stream::Iter<std::vec::IntoIter<std::result::Result<RenameStreamResponse, tonic::Status>>>;
+            async fn rename_data_stream(
+                &self,
+                request: tonic::Request<tonic::Streaming<RenameStreamRequest>>,
+            ) -> std::result::Result<tonic::Response<Self::RenameDataStreamStream>, tonic::Status> {
+                let mut input = request.into_inner();
+                let dir = tempdir().expect("disk root");
+                let disk = test_disk(&dir).await;
+                let mut replies = Vec::new();
+                for id in 1..=2 {
+                    let frame = input.message().await?.expect("batch");
+                    assert_eq!(frame.request_id, id);
+                    assert!(frame.fits_stream_limit());
+                    let batch = frame.batch.expect("request");
+                    let mut metadata = FileMeta::new();
+                    if id == 1 {
+                        let mut old = live_file_info(&batch.dst_path, Uuid::nil(), 4096, OffsetDateTime::now_utc());
+                        old.version_id = None;
+                        old.transition_status = rustfs_filemeta::TRANSITION_COMPLETE.to_string();
+                        old.transition_tier = "WARM".into();
+                        old.transitioned_objname = "old-source".into();
+                        old.parts = (1..=4096)
+                            .map(|number| ObjectPartInfo {
+                                number,
+                                size: 1,
+                                actual_size: 1,
+                                etag: format!("{number:032x}"),
+                                ..Default::default()
+                            })
+                            .collect();
+                        metadata.add_version(old).expect("transitioned null version");
+                        let dst = dir.path().join(&batch.dst_volume).join(&batch.dst_path);
+                        fs::create_dir_all(&dst).await.expect("destination");
+                        fs::write(dst.join(STORAGE_FORMAT_FILE), metadata.marshal_msg().expect("old metadata"))
+                            .await
+                            .expect("seed");
+                    }
+                    let fi: FileInfo = rmp_serde::from_slice(&batch.items[0].file_info_msgpack).expect("small inline PUT");
+                    let receipt = disk
+                        .rename_data(&batch.src_volume, &batch.src_path, fi, &batch.dst_volume, &batch.dst_path)
+                        .await
+                        .expect("commit");
+                    let bytes = rmp_serde::to_vec_named(&receipt).expect("receipt");
+                    if id == 1 {
+                        assert!(bytes.len() > rustfs_protos::RENAME_STREAM_LIMIT);
+                    }
+                    replies.push(Ok(RenameStreamResponse {
+                        request_id: id,
+                        result: Some(Outcome::Item(RenameDataBatchResult {
+                            success: true,
+                            rename_data_resp_msgpack: bytes.into(),
+                            ..Default::default()
+                        })),
+                    }));
+                }
+                Ok(tonic::Response::new(tokio_stream::iter(replies)))
+            }
+        }
+        let service = RenameStreamServiceServer::new(Peer).with_rename_limits();
+        let mut client = RenameStreamServiceClient::new(service).with_rename_limits();
+        let frames = (1..=2).map(|request_id| RenameStreamRequest {
+            request_id,
+            batch: Some(RenameDataBatchRequest {
+                dst_volume: "bucket".into(),
+                dst_path: format!("key-{request_id}"),
+                src_volume: RUSTFS_META_TMP_BUCKET.into(),
+                src_path: format!("tmp-{request_id}"),
+                items: vec![RenameDataBatchItem {
+                    file_info_msgpack: rmp_serde::to_vec_named(&test_file_info(
+                        &format!("key-{request_id}"),
+                        Uuid::nil(),
+                        None,
+                        Some(Bytes::from_static(b"new")),
+                    ))
+                    .expect("new metadata")
+                    .into(),
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        });
+        let mut output = client
+            .rename_data_stream(tokio_stream::iter(frames))
+            .await
+            .expect("stream")
+            .into_inner();
+        for id in 1..=2 {
+            let frame = output.message().await.expect("receipt must fit").expect("response");
+            assert_eq!(frame.request_id, id);
+            let Some(Outcome::Item(item)) = frame.result else { panic!("item") };
+            assert!(item.success);
+            let receipt: crate::disk::RenameDataResp =
+                rmp_serde::from_slice(&item.rename_data_resp_msgpack).expect("decode receipt");
+            assert!(receipt.old_current_source_checked);
+            if id == 1 {
+                let old = receipt.old_current_source.expect("cleanup source");
+                assert_eq!(old.parts.len(), 4096);
+                assert_eq!(old.transitioned_objname, "old-source");
+            } else {
+                assert!(receipt.old_current_source.is_none());
+            }
+        }
+        assert!(output.message().await.expect("clean end").is_none());
+    }
+
     #[test]
     fn observe_returns_only_the_matching_transitioned_old_current_source() {
         let version_id = Uuid::new_v4();
@@ -27929,11 +28048,260 @@ fn resident_pages(path: &std::path::Path) -> usize {
     vec.iter().filter(|b| *b & 1 == 1).count()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial]
+fn memory_target_reclaims_small_synced_files_and_preserves_reads() {
+    let dir = tempfile::tempdir().expect("temporary volume");
+    let path = dir.path().join("xl.meta");
+    let bytes = vec![23; 32 * 1024];
+    std::fs::write(&path, &bytes).expect("write inline metadata");
+    os::sync_file(&path).expect("control sync");
+    assert!(resident_pages(&path) > 0, "control must observe cache residency");
+
+    MemoryPressure::Cold.publish();
+    let sync = os::sync_file(&path);
+    let after_write = resident_pages(&path);
+    MemoryPressure::High.publish();
+    let read = read_all_data_std(std::fs::File::open(&path));
+    MemoryPressure::Normal.publish();
+    sync.expect("sync succeeded under pressure");
+    assert_eq!(after_write, 0);
+    assert_eq!(read.ok().expect("read under pressure").0, bytes);
+    assert_eq!(resident_pages(&path), 0);
+    assert_eq!(std::fs::read(&path).expect("reread durable data"), bytes);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial]
+async fn memory_target_reclaims_unaligned_subpage_reads_across_backends() {
+    let dir = tempfile::tempdir().expect("disk");
+    let path = dir.path().join("bucket/part.1");
+    std::fs::create_dir(dir.path().join("bucket")).expect("bucket");
+    let page = usize::try_from(mmap_page_size().expect("page size")).expect("page fits usize");
+    let data: Vec<_> = (0..page).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &data).expect("shard");
+    os::sync_file(&path).expect("clean the page");
+    assert_eq!(resident_pages(&path), 1);
+    let backend = StdBackend::new(dir.path().to_owned());
+    let (offset, length) = (32, 64);
+    let expected = &data[offset..offset + length];
+    MemoryPressure::High.publish();
+    let positioned = backend
+        .pread_bytes("bucket", "part.1", offset, length, None)
+        .await
+        .expect("pread");
+    let after_positioned = resident_pages(&path);
+    let batch = batch_shard_pread(vec![(path.clone(), offset, length)]).await;
+    let after_batch = resident_pages(&path);
+    let mut stream = backend
+        .open_read_stream("bucket", "part.1", offset, length)
+        .await
+        .expect("stream");
+    let mut streamed = [0; 64];
+    stream.read_exact(&mut streamed).await.expect("stream read");
+    drop(stream);
+    let after_stream = resident_pages(&path);
+    let (resources, _gates) = crate::disk::io_admission::test_resource_units(1);
+    let mut background = backend
+        .open_resource_reader(path.clone(), Some((offset, length)), resources)
+        .await
+        .expect("background");
+    let mut resource_bytes = [0; 64];
+    background.read_exact(&mut resource_bytes).await.expect("background read");
+    drop(background);
+    MemoryPressure::Normal.publish();
+    assert_eq!(positioned.as_ref(), expected);
+    assert_eq!(batch[0].as_ref().expect("batch read").as_ref(), expected);
+    assert_eq!(streamed, expected);
+    assert_eq!(resource_bytes, expected);
+    assert_eq!([after_positioned, after_batch, after_stream, resident_pages(&path)], [0; 4]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial]
+fn memory_target_skips_new_prefetch_and_reclaims_an_unread_window() {
+    let file = tempfile::NamedTempFile::new().expect("shard");
+    let len = 128 * 1024;
+    std::fs::write(file.path(), vec![9; len]).expect("seed pages");
+    file.as_file().sync_data().expect("clean pages");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("read-ahead runtime");
+    let open = || FileCacheReclaimReader::new(File::from_std(file.reopen().expect("read fd")), 0, len, false, len);
+    let (normal, high) = runtime.block_on(async {
+        let normal = open();
+        MemoryPressure::High.publish();
+        (normal, open())
+    });
+    drop(runtime); // Drain queued advice before observing the early drop.
+    let high_end = high.advised_until;
+    let normal_end = normal.advised_until;
+    let before = resident_pages(file.path());
+    drop(normal);
+    let after = resident_pages(file.path());
+    drop(high);
+    MemoryPressure::Normal.publish();
+    assert_eq!(normal_end, len as u64);
+    assert!(before > 0);
+    assert_eq!((high_end, after), (0, 0), "no new prefetch and no retained prefix after cancellation");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial]
+fn memory_target_queued_prefetch_cannot_rewarm_a_cancelled_stream() {
+    use std::sync::mpsc;
+
+    let file = tempfile::NamedTempFile::new().expect("shard");
+    let len = 128 * 1024;
+    std::fs::write(file.path(), vec![7; len]).expect("seed pages");
+    file.as_file().sync_data().expect("clean pages");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .expect("single worker runtime");
+    let (entered, ready) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let worker = runtime.spawn_blocking(move || {
+        entered.send(()).expect("signal worker occupied");
+        blocked.recv_timeout(Duration::from_secs(10)).expect("release worker");
+    });
+    ready.recv_timeout(Duration::from_secs(10)).expect("worker running");
+    let reader = runtime
+        .block_on(async { FileCacheReclaimReader::new(File::from_std(file.reopen().expect("stream fd")), 0, len, false, len) });
+    assert_eq!(reader.advised_until, len as u64);
+    MemoryPressure::High.publish();
+    drop(reader);
+    MemoryPressure::Normal.publish();
+    assert_eq!(resident_pages(file.path()), 0, "drop reclaimed the pending window");
+    release.send(()).expect("resume prefetch queue");
+    runtime.block_on(worker).expect("worker completed");
+    drop(runtime);
+    assert_eq!(resident_pages(file.path()), 0, "late WILLNEED repopulated the cancelled stream");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial]
+fn memory_target_advises_the_read_page_not_just_the_inline_envelope() {
+    let page = usize::try_from(mmap_page_size().expect("page size")).expect("page fits usize");
+    let inline_len = 32768.max(2 * page);
+    let mut info = FileInfo::new("inline", 1, 1);
+    info.size = i64::try_from(inline_len).expect("inline length fits i64");
+    info.data_dir = Some(Uuid::new_v4());
+    info.mod_time = Some(OffsetDateTime::now_utc());
+    info.data = Some(Bytes::from(vec![7; inline_len]));
+    info.set_inline_data();
+    let mut meta = FileMeta::default();
+    meta.add_version(info).expect("inline version");
+    let full = meta.marshal_msg().expect("inline metadata");
+    let expected = read_xl_meta_no_data_sync(&mut std::io::Cursor::new(&full), full.len()).expect("envelope");
+    assert!(expected.len() < LISTING_META_INITIAL_READ_BYTES);
+    let file = tempfile::NamedTempFile::new().expect("metadata file");
+    std::fs::write(file.path(), full).expect("write metadata");
+    file.as_file().sync_data().expect("clean inline pages");
+    let evict = || {
+        rustix::fs::fadvise(file.as_file(), 0, None, rustix::fs::Advice::DontNeed).expect("evict metadata");
+        assert_eq!(resident_pages(file.path()), 0, "start with cold inline metadata");
+    };
+    evict();
+    let recorder = crate::test_metrics::CapturingRecorder::default();
+    let previous = rustfs_io_metrics::metrics_enabled();
+    rustfs_io_metrics::set_metrics_enabled(true);
+    MemoryPressure::High.publish();
+    let (read, after_read, listing) = metrics::with_local_recorder(&recorder, || {
+        let read = read_metadata_only_std(file.reopen());
+        let after_read = resident_pages(file.path());
+        evict();
+        (read, after_read, read_listing_metadata_bytes_std(file.reopen()))
+    });
+    MemoryPressure::Normal.publish();
+    rustfs_io_metrics::set_metrics_enabled(previous);
+    assert_eq!(read.expect("metadata").0, expected);
+    assert_eq!(listing.ok().expect("listing").0, expected);
+    assert_eq!((after_read, resident_pages(file.path())), (0, 0), "inline tail must stay cold");
+    assert_eq!(
+        recorder.counter_value("rustfs_page_cache_reclaim_bytes_total", &[("kind", "read")]),
+        2 * LISTING_META_INITIAL_READ_BYTES.next_multiple_of(page) as u64
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial]
+async fn memory_target_full_verification_read_does_not_repopulate_synced_shards() {
+    let dir = tempfile::tempdir().expect("volume");
+    let path = dir.path().join("bucket/part.1");
+    std::fs::create_dir(dir.path().join("bucket")).expect("bucket");
+    let payload = vec![31; 32768];
+    std::fs::write(&path, &payload).expect("staged shard");
+    let backend = StdBackend::new(dir.path().to_owned());
+    MemoryPressure::High.publish();
+    os::sync_file(&path).expect("sync staged shard");
+    let mut reader = backend
+        .open_full_read("bucket", "part.1")
+        .await
+        .expect("open for verification");
+    let mut actual = Vec::new();
+    reader.read_to_end(&mut actual).await.expect("read back shard");
+    drop(reader);
+    MemoryPressure::Normal.publish();
+    assert_eq!(actual, payload);
+    assert_eq!(resident_pages(&path), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial]
+async fn memory_target_background_subpage_reads_release_completed_pages() {
+    let file = tempfile::NamedTempFile::new().expect("background file");
+    let len = usize::try_from(mmap_page_size().expect("page size")).expect("representable page") * 4;
+    std::fs::write(file.path(), vec![13; len]).expect("write pages");
+    file.as_file().sync_data().expect("clean pages");
+    assert_eq!(resident_pages(file.path()), 4);
+    let (resources, _gates) = crate::disk::io_admission::test_resource_units(1);
+    let mut reader = ResourceFileReader::new(file.reopen().expect("read file"), resources, None);
+    let mut output = vec![0; len];
+    MemoryPressure::Cold.publish();
+    for chunk in output.chunks_mut(len / 8) {
+        reader.read_exact(chunk).await.expect("read half a page");
+    }
+    drop(reader);
+    MemoryPressure::Normal.publish();
+    assert_eq!(output, vec![13; len]);
+    assert_eq!(resident_pages(file.path()), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial]
+fn memory_target_rejected_advice_is_counted_without_a_read_error() {
+    let (reader, _writer) = std::io::pipe().expect("pipe");
+    let file = std::fs::File::from(std::os::fd::OwnedFd::from(reader));
+    let recorder = crate::test_metrics::CapturingRecorder::default();
+    let previous = rustfs_io_metrics::metrics_enabled();
+    rustfs_io_metrics::set_metrics_enabled(true);
+    metrics::with_local_recorder(&recorder, || {
+        reclaim_read_range(&file, 0, 0);
+        reclaim_read_range(&file, 1, 8192);
+        reclaim_read_range(&file, u64::MAX, 1);
+        reclaim_read_range(&file, u64::MAX - 1, 1);
+    });
+    rustfs_io_metrics::set_metrics_enabled(previous);
+    assert_eq!(
+        recorder.counter_value("rustfs_page_cache_reclaim_requests_total", &[("kind", "read"), ("result", "err")]),
+        3
+    );
+}
+
 /// Enabling io_uring must not silently disable the page-cache reclaim policy
 /// (backlog#1145).
 ///
 /// `StdBackend::pread_bytes` calls `fadvise(DONTNEED)` after a read at or
-/// above `RUSTFS_OBJECT_FILE_CACHE_RECLAIM_THRESHOLD` (4 MiB, on by default):
+/// above `RUSTFS_OBJECT_FILE_CACHE_RECLAIM_THRESHOLD` (4 MiB, opt-in):
 /// large object reads are usually cold, and leaving them resident evicts
 /// everything else. That is a deliberate policy, not a side effect of how
 /// StdBackend reads — so the io_uring path owes the same behavior.
@@ -27988,7 +28356,7 @@ async fn io_uring_reclaims_page_cache_exactly_like_std() {
         .into_iter()
         .flatten()
     {
-        // Policy ON (the default): the range must not stay resident.
+        // Explicit opt-in must evict the range.
         let resident = temp_env::async_with_vars(
             [(rustfs_config::ENV_OBJECT_FILE_CACHE_RECLAIM_READ_ENABLE, Some("true"))],
             residency_after(backend, &file_path, volume, object),

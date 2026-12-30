@@ -60,6 +60,9 @@ impl ImportedServiceAccount {
         if opts.allow_site_replicator_account || opts.access_key.is_empty() || opts.secret_key.is_empty() {
             return Err(Error::InvalidArgument);
         }
+        if let Some(claims) = opts.claims.as_ref() {
+            super::validate_strict_policy_claims(claims)?;
+        }
         let credentials = IamSys::<ObjectStore>::service_account_credentials(parent, groups, opts)?;
         Ok(Self(UserIdentity::new(credentials)))
     }

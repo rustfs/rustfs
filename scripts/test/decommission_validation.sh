@@ -13,9 +13,8 @@ Usage:
 
 Environment:
   DECOM_STATE_DIR       Directory for generated state files. Default: .tmp/decommission-validation
-  DECOM_ADMIN_API       Admin API mode: auto, mc, rustfs. Default: auto
-  DECOM_ADMIN_ENDPOINT  RustFS management URL. In auto mode, setting it selects RustFS.
-                        Without it, auto uses the mc admin protocol.
+  DECOM_ADMIN_API       rustfs (default) or mc (explicit MinIO compatibility)
+  DECOM_ADMIN_ENDPOINT  Required RustFS management URL, e.g. http://127.0.0.1:9101
 
 Examples:
   ./scripts/test/decommission_validation.sh prepare rustfs
@@ -75,26 +74,15 @@ mc_alias_field() {
     printf '%s\n' "$alias_json" | sed -n "s/.*\"${field}\":\"\\([^\"]*\\)\".*/\\1/p"
 }
 
-urlencode() {
-    local raw="$1"
-    if command -v jq >/dev/null 2>&1; then
-        jq -rn --arg v "$raw" '$v|@uri'
-        return
-    fi
-
-    python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$raw"
-}
-
 rustfs_admin_request() {
     local alias_name="$1"
     local method="$2"
     local path="$3"
     local access_key secret_key
 
+    local args=(--request "$method")
     if [[ $# -eq 4 ]]; then
-        local encoded_pool
-        encoded_pool="$(urlencode "$4")" || return
-        path+="?pool=${encoded_pool}"
+        args+=(-H 'Content-Type: application/json' --data-binary "$4")
     fi
 
     access_key="$(mc_alias_field "$alias_name" "accessKey")"
@@ -105,13 +93,12 @@ rustfs_admin_request() {
         exit 1
     fi
 
-    # awscurl 0.44 escapes '%' a second time when signing a pre-encoded pool.
     # Sign the URL as sent, and never follow a redirect or retry a mutation.
     local response
     response="$(curl --disable --globoff --silent --show-error --connect-timeout 5 --max-time 30 \
         --aws-sigv4 'aws:amz:us-east-1:s3' --user "${access_key}:${secret_key}" \
-        --request "$method" --write-out '%{http_code}' \
-        "${DECOM_ADMIN_ENDPOINT%/}/rustfs/admin/v3${path}")" || return
+        "${args[@]}" --write-out '%{http_code}' \
+        "${DECOM_ADMIN_ENDPOINT%/}/rustfs/admin/v5${path}")" || return
     if [[ "${response: -3}" != 2[0-9][0-9] ]]; then
         echo "RustFS admin request failed with HTTP ${response: -3}" >&2
         return 22
@@ -119,15 +106,77 @@ rustfs_admin_request() {
     printf '%s\n' "${response%???}"
 }
 
-select_admin_api() {
-    local mode="${DECOM_ADMIN_API:-auto}"
-    if [[ "$mode" == auto ]]; then
-        mode=mc
-        if [[ -n "${DECOM_ADMIN_ENDPOINT:-}" ]]; then
-            mode=rustfs
-        fi
+# Resolve by the exact configured endpoint set. Pool ordinals can change.
+rustfs_pool() {
+    local alias_name="$1" cmdline="$2" hash page match="" etag="" token="" url revision row
+    if [[ -z "$cmdline" ]]; then
+        echo "RustFS requires a pool cmdline" >&2
+        return 1
     fi
+    hash="$(python3 -c 'import hashlib, sys; print("sha256:" + hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$cmdline")" || return
+    while true; do
+        url="/pools?view=OPERATIONS&pageSize=500"
+        if [[ -n "$token" ]]; then
+            url+="&pageToken=$token"
+        fi
+        page="$(rustfs_admin_request "$alias_name" GET "$url")" || return
+        revision="$(jq -er 'select(.decommissionStatus.state == "AVAILABLE") |
+            .snapshotEtag | strings | select(test("^\"[a-f0-9]{64}\"$"))' <<<"$page")" || {
+            echo "decommission inventory unavailable" >&2
+            return 1
+        }
+        if [[ -n "$etag" && "$etag" != "$revision" ]]; then
+            echo "pool inventory changed during lookup" >&2
+            return 1
+        fi
+        etag="$revision"
+        row="$(jq -c --arg hash "$hash" '
+            if (.pools | type) != "array" then error("missing pool inventory") else
+              [.pools[] | select(.endpointSetHash == $hash)] |
+              if length > 1 then error("ambiguous pool") else .[] end
+            end' <<<"$page")" || return 1
+        if [[ -n "$row" ]]; then
+            [[ -z "$match" ]] || { echo "ambiguous pool" >&2; return 1; }
+            match="$row"
+        fi
+        token="$(jq -er '(.nextPageToken // "") | strings | @uri' <<<"$page")" || return
+        [[ -n "$token" ]] || break
+    done
+    if [[ -z "$match" ]]; then
+        echo "no pool matches the supplied cmdline" >&2
+        return 1
+    fi
+    jq -ce --arg etag "$etag" 'select(.name | strings | test("^pools/[a-f0-9]{64}$")) |
+        . + {snapshotEtag:$etag}' <<<"$match"
+}
 
+rustfs_change() {
+    local action="$1" alias_name="$2" cmdline="$3" pool request_id path body record
+    pool="$(rustfs_pool "$alias_name" "$cmdline")" || return
+    request_id="$(python3 -c 'import uuid; print(uuid.uuid4())')" || return
+    if [[ "$action" == start ]]; then
+        path="/decommissions?requestId=$request_id"
+        body="$(jq -ce '{pools:[.name], etag:.snapshotEtag}' <<<"$pool")" || return
+    else
+        record="$(jq -ce 'select(.decommission.pools == [.name]) | .decommission |
+            select(.name | strings | test("^decommissions/[a-f0-9]{64}$")) |
+            select(.etag | strings | test("^\"[a-f0-9]{64}\"$"))' <<<"$pool")" || {
+            echo "no matching revisioned decommission to cancel" >&2
+            return 1
+        }
+        path="/$(jq -r .name <<<"$record"):cancel"
+        body="$(jq -ce --arg id "$request_id" '{requestId:$id, etag}' <<<"$record")" || return
+    fi
+    echo "decommission $action requestId=$request_id" >&2
+    local response
+    response="$(rustfs_admin_request "$alias_name" POST "$path" "$body")" || return
+    jq -e --argjson pool "$pool" --arg action "$action" '
+        select(.pools == [$pool.name] and (.name | strings | test("^decommissions/[a-f0-9]{64}$"))
+               and ($action == "start" or .name == $pool.decommission.name))' <<<"$response"
+}
+
+select_admin_api() {
+    local mode="${DECOM_ADMIN_API:-rustfs}"
     case "$mode" in
         mc)
             require_bin mc
@@ -139,6 +188,8 @@ select_admin_api() {
             fi
             require_bin mc
             require_bin curl
+            require_bin jq
+            require_bin python3
             ;;
         *)
             echo "unsupported DECOM_ADMIN_API mode: ${mode}" >&2
@@ -222,7 +273,7 @@ start_decommission() {
 
     case "$mode" in
         rustfs)
-            rustfs_admin_request "$alias_name" POST "/pools/decommission" "$pool_cmdline"
+            rustfs_change start "$alias_name" "$pool_cmdline"
             ;;
         mc)
             mc admin decommission start "$(admin_alias "$alias_name")" "$pool_cmdline"
@@ -238,7 +289,7 @@ status_decommission() {
 
     case "$mode" in
         rustfs)
-            rustfs_admin_request "$alias_name" GET "/pools/status" "$pool_cmdline"
+            rustfs_pool "$alias_name" "$pool_cmdline"
             ;;
         mc)
             mc admin decommission status "$(admin_alias "$alias_name")" "$pool_cmdline"
@@ -270,7 +321,7 @@ wait_decommission() {
         local json_output
         case "$mode" in
             rustfs)
-                json_output="$(rustfs_admin_request "$alias_name" GET "/pools/status" "$pool_cmdline")" || return
+                json_output="$(rustfs_pool "$alias_name" "$pool_cmdline")" || return
                 ;;
             mc)
                 json_output="$(mc admin decommission status --json "$(admin_alias "$alias_name")" "$pool_cmdline" 2>/dev/null || true)"
@@ -283,22 +334,30 @@ wait_decommission() {
             status_decommission "$alias_name" "$pool_cmdline" || true
         fi
 
-        local complete failed canceled
-        complete="$(parse_status_field "$json_output" "complete")"
-        failed="$(parse_status_field "$json_output" "failed")"
-        canceled="$(parse_status_field "$json_output" "canceled")"
-
-        if [[ "$failed" == "true" ]]; then
-            echo "decommission finished with failed=true" >&2
-            exit 1
-        fi
-        if [[ "$canceled" == "true" ]]; then
-            echo "decommission finished with canceled=true" >&2
-            exit 1
-        fi
-        if [[ "$complete" == "true" ]]; then
-            echo "decommission completed successfully"
-            return
+        if [[ "$mode" == rustfs ]]; then
+            local state
+            state="$(jq -er 'select(.decommission.pools == [.name]) | .decommission.progress.state' <<<"$json_output")" || {
+                echo "no matching decommission progress" >&2
+                return 1
+            }
+            case "$state" in
+                COMPLETE) echo "decommission completed successfully"; return 0 ;;
+                QUEUED|RUNNING) ;;
+                *) echo "decommission state: $state" >&2; return 1 ;;
+            esac
+        else
+            local complete failed canceled
+            complete="$(parse_status_field "$json_output" "complete")"
+            failed="$(parse_status_field "$json_output" "failed")"
+            canceled="$(parse_status_field "$json_output" "canceled")"
+            if [[ "$failed" == "true" || "$canceled" == "true" ]]; then
+                echo "decommission failed or was canceled" >&2
+                return 1
+            fi
+            if [[ "$complete" == "true" ]]; then
+                echo "decommission completed successfully"
+                return 0
+            fi
         fi
 
         sleep "$interval"
@@ -334,7 +393,7 @@ basic verification passed:
 
 manual follow-up:
   - confirm delete-marker history still exists in 'mc ls --versions ${alias_name}/${BASIC_BUCKET}'
-  - confirm 'decommission_validation.sh status ${alias_name} ${POOL_CMDLINE:-<pool-cmdline>}' shows complete=true and failed=false
+  - confirm 'decommission_validation.sh status ${alias_name} ${POOL_CMDLINE:-<pool-cmdline>}' shows decommission.progress.state=COMPLETE for RustFS
 EOF
 }
 
@@ -346,11 +405,7 @@ cancel_decommission() {
 
     case "$mode" in
         rustfs)
-            if [[ -n "$pool_cmdline" ]]; then
-                rustfs_admin_request "$alias_name" POST "/pools/cancel" "$pool_cmdline"
-            else
-                rustfs_admin_request "$alias_name" POST "/pools/cancel"
-            fi
+            rustfs_change cancel "$alias_name" "$pool_cmdline"
             ;;
         mc)
             if [[ -n "$pool_cmdline" ]]; then
