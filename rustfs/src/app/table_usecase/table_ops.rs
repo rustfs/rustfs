@@ -855,8 +855,14 @@ where
             .as_ref()
             .is_none_or(|commit| crate::table_catalog::table_matches_staged_base(&current, commit));
         let graph = if will_publish {
-            observe_target_metadata_history(metadata_backend, &current, &commit_request.new_metadata_location, &target_metadata)
-                .await?;
+            observe_target_metadata_history(
+                metadata_backend,
+                &current,
+                Some((&previous_metadata, &commit_request.expected_metadata_location)),
+                &commit_request.new_metadata_location,
+                &target_metadata,
+            )
+            .await?;
             Some(
                 validate_table_metadata_snapshot_graph_proof(
                     metadata_backend,
@@ -953,8 +959,14 @@ where
             validate_metadata_matches_current_metadata(&previous_metadata, &target_metadata)?;
             let will_publish = crate::table_catalog::table_matches_staged_base(&current, &existing_commit);
             let graph = if will_publish {
-                observe_target_metadata_history(metadata_backend, &current, &request.new_metadata_location, &target_metadata)
-                    .await?;
+                observe_target_metadata_history(
+                    metadata_backend,
+                    &current,
+                    Some((&previous_metadata, &existing_commit.previous_metadata_location)),
+                    &request.new_metadata_location,
+                    &target_metadata,
+                )
+                .await?;
                 Some(
                     validate_table_metadata_snapshot_graph_proof(
                         metadata_backend,
@@ -977,7 +989,14 @@ where
                 .await;
         }
         validate_metadata_matches_current_metadata(&current_metadata, &target_metadata)?;
-        observe_target_metadata_history(metadata_backend, &current, &request.new_metadata_location, &target_metadata).await?;
+        observe_target_metadata_history(
+            metadata_backend,
+            &current,
+            Some((&current_metadata, &current.metadata_location)),
+            &request.new_metadata_location,
+            &target_metadata,
+        )
+        .await?;
         validate_table_commit_requirements(&current_metadata, &client_requirements)?;
         let graph = validate_table_metadata_snapshot_graph_proof(
             metadata_backend,
@@ -1134,9 +1153,6 @@ where
             }
         }
         let operation = request.operation.unwrap_or_else(|| table_commit_operation(&next_metadata));
-        if operation == "rollback" {
-            observe_target_metadata_history(metadata_backend, &current, &next_metadata_location, &next_metadata).await?;
-        }
         let table_bucket_fence_required = table_warehouse_location_changes(&current, &next_metadata)?;
 
         let commit_request = crate::table_catalog::TableCommitRequest {
@@ -1548,10 +1564,6 @@ where
             ));
         }
         let graph = if crate::table_catalog::table_matches_staged_base(current, &commit) {
-            if operation == "rollback" {
-                observe_target_metadata_history(metadata_backend, current, &commit.new_metadata_location, &target_metadata)
-                    .await?;
-            }
             let graph = validate_table_metadata_snapshot_graph_proof(
                 metadata_backend,
                 bucket,
@@ -2474,8 +2486,14 @@ where
                         && current.version_token == commit_request.expected_version_token
                         && current.metadata_location == commit_request.expected_metadata_location;
                     if will_publish {
-                        observe_target_metadata_history(metadata_backend, &current, &request.metadata_location, &target_metadata)
-                            .await?;
+                        observe_target_metadata_history(
+                            metadata_backend,
+                            &current,
+                            Some((&previous_metadata, &commit_request.expected_metadata_location)),
+                            &request.metadata_location,
+                            &target_metadata,
+                        )
+                        .await?;
                     }
                     let graph = if will_publish || existing_commit.is_none() {
                         Some(
@@ -2636,6 +2654,7 @@ where
 async fn observe_target_metadata_history(
     metadata_backend: &impl crate::table_catalog::TableCatalogObjectBackend,
     current: &crate::table_catalog::TableEntry,
+    base: Option<(&serde_json::Value, &str)>,
     metadata_location: &str,
     target_metadata: &serde_json::Value,
 ) -> S3Result<()> {
@@ -2650,12 +2669,14 @@ async fn observe_target_metadata_history(
     };
     crate::table_catalog::validate_backup_reference_table_metadata(&target_entry, metadata_location, target_metadata, true)
         .map_err(history_conflict)?;
-    let direct_history = crate::table_catalog::backup_reference_metadata_log_locations(target_metadata, &target_entry)
-        .map_err(history_conflict)?;
+    let direct_history = crate::table_catalog::metadata_history_locations_to_revalidate(
+        target_metadata,
+        &target_entry,
+        base.map(|(base_meta, expected_location)| (base_meta, current, expected_location)),
+        metadata_location,
+    )
+    .map_err(history_conflict)?;
     for history_object in direct_history {
-        if history_object == metadata_location {
-            continue;
-        }
         let historical = metadata_backend
             .read_object_limited(&current.table_bucket, &history_object, crate::table_catalog::TABLE_METADATA_JSON_MAX_SIZE)
             .await
@@ -2770,7 +2791,7 @@ where
             validate_metadata_table_location_in_bucket(bucket, &target_metadata)?;
             validate_metadata_matches_current_metadata(&previous_metadata, &target_metadata)?;
             let graph = if will_publish {
-                observe_target_metadata_history(metadata_backend, &current, &metadata_location, &target_metadata).await?;
+                observe_target_metadata_history(metadata_backend, &current, None, &metadata_location, &target_metadata).await?;
                 Some(
                     validate_table_metadata_snapshot_graph_proof(metadata_backend, bucket, &current, None, &target_metadata)
                         .await

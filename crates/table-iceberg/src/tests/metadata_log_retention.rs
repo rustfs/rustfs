@@ -462,6 +462,67 @@ async fn metadata_commit_revalidates_direct_history_during_publication() {
 }
 
 #[tokio::test]
+async fn commit_table_skips_inherited_history_even_when_operation_is_rollback() {
+    let table = CleanupTable::new().await;
+    let valid_h = table.key("valid-h.metadata.json");
+    let old_dir_file = "tables/imported-old/metadata/00001.metadata.json";
+    table.backend.put_json(CLEANUP_BUCKET, &valid_h, table.metadata.clone()).await;
+    let mut head_metadata = table.metadata.clone();
+    head_metadata["metadata-log"] = json!([
+        {"timestamp-ms": 1, "metadata-file": old_dir_file},
+        {"timestamp-ms": 2, "metadata-file": valid_h}
+    ]);
+    table
+        .backend
+        .put_json(CLEANUP_BUCKET, &table.entry.metadata_location, head_metadata)
+        .await;
+
+    let target = table.key("forward-after-rollback-snapshot.metadata.json");
+    let mut candidate = table.metadata.clone();
+    candidate["metadata-log"] = json!([
+        {"timestamp-ms": 1, "metadata-file": old_dir_file},
+        {"timestamp-ms": 2, "metadata-file": valid_h},
+        {"timestamp-ms": 3, "metadata-file": table.entry.metadata_location}
+    ]);
+    table.backend.put_json(CLEANUP_BUCKET, &target, candidate).await;
+    table.backend.state.lock().await.read_attempts.clear();
+
+    let committed = table
+        .store
+        .commit_table(TableCommitRequest {
+            table_bucket: CLEANUP_BUCKET.to_string(),
+            namespace: table.entry.namespace.clone(),
+            table: table.entry.table.clone(),
+            commit_id: "rollback-summary-forward".to_string(),
+            idempotency_key: None,
+            operation: "rollback".to_string(),
+            expected_version_token: table.entry.version_token.clone(),
+            expected_metadata_location: table.entry.metadata_location.clone(),
+            new_metadata_location: target.clone(),
+            requirements: vec![],
+            writer: None,
+            request_fingerprint: None,
+        })
+        .await
+        .expect("inherited mixed history must stay writable when operation is rollback");
+    assert_eq!(committed.table.metadata_location, target);
+    {
+        let state = table.backend.state.lock().await;
+        for untouched in [valid_h.as_str(), old_dir_file] {
+            assert_eq!(
+                state
+                    .read_attempts
+                    .get(&(CLEANUP_BUCKET.to_string(), untouched.to_string()))
+                    .copied()
+                    .unwrap_or(0),
+                0,
+                "untouched inherited history {untouched} must not be read"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn inline_cleanup_bounds_batch_without_sidecars_and_periodic_gc_reclaims_remainder() {
     let table = CleanupTable::new().await;
     let keys = table.seed_candidates(24).await;

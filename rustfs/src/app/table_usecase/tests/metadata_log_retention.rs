@@ -350,35 +350,72 @@ async fn snapshot_expiration_commit_trims_and_deletes_dropped_metadata() {
 }
 
 #[tokio::test]
-async fn standard_commit_observes_history_for_inferred_rollback_operation() {
-    let table = TestTable::new().await;
-    let warehouse = table.initial.metadata["location"].as_str().expect("table location");
-    let head = object_key(&table.initial.metadata_location);
-    let (metadata_dir, _) = head.rsplit_once('/').expect("head metadata directory");
-    let v0 = format!("{metadata_dir}/00000-initial.metadata.json");
-    let manifest = format!("{warehouse}/metadata/snap-10.avro");
-    let data = format!("{warehouse}/data/part-10.parquet");
-    seed_test_snapshot_manifest(&table.backend, BUCKET, &manifest, 10, 1, &[(&data, 0, 1, 10, 1)]).await;
-    table.backend.put_json(BUCKET, &v0, table.initial.metadata.clone()).await;
-    let mut head_metadata = table.initial.metadata.clone();
-    head_metadata["last-sequence-number"] = json!(1);
-    head_metadata["current-snapshot-id"] = json!(10);
-    head_metadata["snapshots"] = json!([{
-        "snapshot-id": 10,
-        "sequence-number": 1,
-        "timestamp-ms": 1000,
-        "manifest-list": manifest,
-        "summary": {"operation": "rollback"}
-    }]);
-    head_metadata["refs"] = json!({"main": {"type": "branch", "snapshot-id": 10}});
-    head_metadata["metadata-log"] = json!([{"timestamp-ms": 1, "metadata-file": v0}]);
-    table.backend.put_json(BUCKET, &head, head_metadata).await;
+async fn standard_commit_ignores_inferred_rollback_operation_on_mixed_history() {
+    for retention_enabled in [false, true] {
+        let table = TestTable::new().await;
+        let warehouse = table.initial.metadata["location"].as_str().expect("table location");
+        let head = object_key(&table.initial.metadata_location);
+        let (metadata_dir, _) = head.rsplit_once('/').expect("head metadata directory");
+        let v0 = format!("{metadata_dir}/00000-initial.metadata.json");
+        let old_dir_file = "tables/imported-old/metadata/00001.metadata.json";
+        let manifest = format!("{warehouse}/metadata/snap-10.avro");
+        let data = format!("{warehouse}/data/part-10.parquet");
+        seed_test_snapshot_manifest(&table.backend, BUCKET, &manifest, 10, 1, &[(&data, 0, 1, 10, 1)]).await;
+        table.backend.put_json(BUCKET, &v0, table.initial.metadata.clone()).await;
+        let mut head_metadata = table.initial.metadata.clone();
+        head_metadata["last-sequence-number"] = json!(1);
+        head_metadata["current-snapshot-id"] = json!(10);
+        head_metadata["snapshots"] = json!([{
+            "snapshot-id": 10,
+            "sequence-number": 1,
+            "timestamp-ms": 1000,
+            "manifest-list": manifest,
+            "summary": {"operation": "rollback"}
+        }]);
+        head_metadata["refs"] = json!({"main": {"type": "branch", "snapshot-id": 10}});
+        head_metadata["metadata-log"] = json!([
+            {"timestamp-ms": 1, "metadata-file": old_dir_file},
+            {"timestamp-ms": 2, "metadata-file": v0}
+        ]);
+        table.backend.put_json(BUCKET, &head, head_metadata).await;
 
-    let b = table
-        .commit(update_properties("after-rollback-snapshot", json!({"owner": "b"})))
-        .await;
-    assert_eq!(b.metadata["properties"]["owner"], "b");
-    assert_eq!(metadata_log_keys(&b.metadata), vec![v0, head]);
+        let backend = || {
+            if retention_enabled {
+                trusted_table_commit_backend(&table.backend)
+            } else {
+                TableCommitObjectBackend::rolling_upgrade(table.backend.clone())
+            }
+        };
+        let entry_path = table.store.paths.table_entry_path(
+            BUCKET,
+            &table.namespace,
+            &IdentifierSegment::parse("events").expect("table name"),
+        );
+        let request = update_properties("after-rollback-snapshot", json!({"owner": "b"}));
+        table.backend.state.lock().await.read_attempts.clear();
+
+        // Fail the table pointer write once so both standard_commit and staged replay are exercised.
+        table.backend.fail_next_put(table.store.catalog_bucket(), &entry_path).await;
+        retry_result_with(&table, &backend(), request.clone())
+            .await
+            .expect_err("pointer write should fail after staging");
+
+        let b = table.commit_with(&backend(), request).await;
+        assert_eq!(b.metadata["properties"]["owner"], "b");
+        assert_eq!(metadata_log_keys(&b.metadata), vec![old_dir_file.to_string(), v0.clone(), head]);
+        let state = table.backend.state.lock().await;
+        for untouched in [old_dir_file, v0.as_str()] {
+            assert_eq!(
+                state
+                    .read_attempts
+                    .get(&(BUCKET.to_string(), untouched.to_string()))
+                    .copied()
+                    .unwrap_or(0),
+                0,
+                "inferred rollback standard commit must not read untouched history {untouched}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1882,4 +1919,168 @@ async fn standard_commit_succeeds_on_mixed_out_of_directory_and_valid_history() 
             assert_eq!(keys, vec![old_dir_file.to_string(), valid_history, head]);
         }
     }
+}
+
+#[tokio::test]
+async fn explicit_native_and_sync_commits_skip_inherited_history_and_reject_new_missing_entries() {
+    for route in ["update-metadata-location", "commit", "external-catalog-sync"] {
+        let table = TestTable::new().await;
+        let head = object_key(&table.initial.metadata_location);
+        let (metadata_dir, _) = head.rsplit_once('/').expect("head metadata directory");
+        let valid_h = format!("{metadata_dir}/valid-h.metadata.json");
+        let old_dir_file = "tables/imported-old/metadata/00001.metadata.json";
+        table.backend.put_json(BUCKET, &valid_h, table.initial.metadata.clone()).await;
+        let mut head_metadata = table.initial.metadata.clone();
+        head_metadata["metadata-log"] = json!([
+            {"timestamp-ms": 1, "metadata-file": old_dir_file},
+            {"timestamp-ms": 2, "metadata-file": valid_h}
+        ]);
+        table.backend.put_json(BUCKET, &head, head_metadata).await;
+
+        let entry = table
+            .store
+            .load_table(BUCKET, "analytics", "events")
+            .await
+            .expect("load table")
+            .expect("table exists");
+        let ok_key = crate::table_catalog::table_metadata_file_path_for_entry(&entry, "mixed-ok.metadata.json")
+            .expect("ok candidate path");
+        let mut ok_metadata = table.initial.metadata.clone();
+        ok_metadata["metadata-log"] = json!([
+            {"timestamp-ms": 1, "metadata-file": old_dir_file},
+            {"timestamp-ms": 2, "metadata-file": valid_h},
+            {"timestamp-ms": 3, "metadata-file": head}
+        ]);
+        table.backend.put_json(BUCKET, &ok_key, ok_metadata).await;
+
+        let run_route = |entry: crate::table_catalog::TableEntry, target_key: String, commit_id: String| {
+            let table_ref = &table;
+            async move {
+                let backend = trusted_table_commit_backend(&table_ref.backend);
+                match route {
+                    "update-metadata-location" => update_metadata_location(
+                        table_ref,
+                        &backend,
+                        UpdateTableMetadataLocationRequest {
+                            metadata_location: target_key,
+                            version_token: entry.version_token,
+                            commit_id: Some(commit_id),
+                            idempotency_key: None,
+                        },
+                    )
+                    .await
+                    .map(|response| response.metadata_location),
+                    "commit" => retry_result_with(
+                        table_ref,
+                        &backend,
+                        json!({
+                            "commit-id": commit_id,
+                            "expected-version-token": entry.version_token,
+                            "expected-metadata-location": entry.metadata_location,
+                            "new-metadata-location": target_key,
+                        }),
+                    )
+                    .await
+                    .map(|response| response.metadata_location),
+                    _ => {
+                        let result = sync_external_catalog_bridge_response(
+                            &table_ref.store,
+                            &backend,
+                            BUCKET,
+                            &table_ref.namespace,
+                            "events",
+                            ExternalCatalogBridgeSyncRequest {
+                                catalog: "glue".to_string(),
+                                external_catalog_id: Some("glue-prod".to_string()),
+                                external_namespace: "analytics".to_string(),
+                                external_table: "events".to_string(),
+                                external_table_uuid: Some(entry.table_uuid),
+                                metadata_location: target_key,
+                                external_version_token: Some("glue-v2".to_string()),
+                                expected_version_token: Some(entry.version_token),
+                                expected_metadata_location: Some(entry.metadata_location),
+                                commit_id: Some(commit_id),
+                                idempotency_key: None,
+                                policy_mode: Some("rustfs-authoritative".to_string()),
+                                credential_mode: Some("rustfs-table-credentials".to_string()),
+                                rollback_strategy: Some("retain-current-pointer".to_string()),
+                                properties: BTreeMap::new(),
+                            },
+                            true,
+                        )
+                        .await;
+                        backend.finish(result).await.map(|response| response.table.metadata_location)
+                    }
+                }
+            }
+        };
+
+        table.backend.state.lock().await.read_attempts.clear();
+        let committed = run_route(entry, ok_key.clone(), format!("mixed-ok-{route}"))
+            .await
+            .expect("route should accept inherited mixed history");
+        assert_eq!(object_key(&committed), ok_key);
+        {
+            let state = table.backend.state.lock().await;
+            for untouched in [old_dir_file, valid_h.as_str()] {
+                assert_eq!(
+                    state
+                        .read_attempts
+                        .get(&(BUCKET.to_string(), untouched.to_string()))
+                        .copied()
+                        .unwrap_or(0),
+                    0,
+                    "{route} must not read untouched inherited history {untouched}"
+                );
+            }
+        }
+
+        let live = table
+            .store
+            .load_table(BUCKET, "analytics", "events")
+            .await
+            .expect("load updated table")
+            .expect("table exists");
+        let missing_key = format!("{metadata_dir}/newly-missing.metadata.json");
+        let bad_key = crate::table_catalog::table_metadata_file_path_for_entry(&live, "mixed-bad.metadata.json")
+            .expect("bad candidate path");
+        let mut bad_metadata = table.initial.metadata.clone();
+        bad_metadata["metadata-log"] = json!([
+            {"timestamp-ms": 1, "metadata-file": old_dir_file},
+            {"timestamp-ms": 2, "metadata-file": valid_h},
+            {"timestamp-ms": 3, "metadata-file": missing_key}
+        ]);
+        table.backend.put_json(BUCKET, &bad_key, bad_metadata).await;
+        let err = run_route(live, bad_key, format!("mixed-bad-{route}"))
+            .await
+            .expect_err("introducing a missing history entry must fail");
+        assert_eq!(err.status_code(), Some(StatusCode::CONFLICT));
+    }
+
+    // Explicit catalog rollback continues to enforce full backup-reference history validation.
+    let table = TestTable::new().await;
+    let head = object_key(&table.initial.metadata_location);
+    let (metadata_dir, _) = head.rsplit_once('/').expect("head metadata directory");
+    let valid_h = format!("{metadata_dir}/valid-h.metadata.json");
+    let old_dir_file = "tables/imported-old/metadata/00001.metadata.json";
+    table.backend.put_json(BUCKET, &valid_h, table.initial.metadata.clone()).await;
+    let mut head_metadata = table.initial.metadata.clone();
+    head_metadata["metadata-log"] = json!([
+        {"timestamp-ms": 1, "metadata-file": old_dir_file},
+        {"timestamp-ms": 2, "metadata-file": valid_h}
+    ]);
+    table.backend.put_json(BUCKET, &head, head_metadata.clone()).await;
+    let entry = table
+        .store
+        .load_table(BUCKET, "analytics", "events")
+        .await
+        .expect("load table")
+        .expect("table exists");
+    let target_key = crate::table_catalog::table_metadata_file_path_for_entry(&entry, "rollback-mixed.metadata.json")
+        .expect("rollback target path");
+    table.backend.put_json(BUCKET, &target_key, head_metadata).await;
+    let err = rollback(&table, &target_key, entry.version_token)
+        .await
+        .expect_err("catalog rollback must reject out-of-directory metadata-log entries");
+    assert_eq!(err.status_code(), Some(StatusCode::CONFLICT));
 }

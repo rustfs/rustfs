@@ -91,15 +91,19 @@ pub fn table_catalog_recovery_summary(
     (metadata_status.unwrap_or(TableCatalogRecoveryStatus::Healthy), actions)
 }
 
-fn metadata_history_locations_to_revalidate(
+/// Returns metadata-log object keys that must be revalidated before publishing `candidate`.
+///
+/// When `base` is provided, inherited entries already present in the base metadata log and the
+/// base metadata object itself are skipped so mixed or imported histories remain writable without
+/// re-reading untouched files. When `base` is `None`, all direct metadata-log entries are
+/// returned for full backup-reference validation.
+pub fn metadata_history_locations_to_revalidate(
     candidate: &serde_json::Value,
     target: &TableEntry,
-    base: Option<(&serde_json::Value, &TableEntry)>,
+    base: Option<(&serde_json::Value, &TableEntry, &str)>,
     new_metadata_location: &str,
-    expected_metadata_location: &str,
-    full_history_check: bool,
 ) -> TableCatalogStoreResult<BTreeSet<String>> {
-    let Some((base_meta, current)) = base.filter(|_| !full_history_check) else {
+    let Some((base_meta, current, expected_metadata_location)) = base else {
         let mut locations = backup_reference_metadata_log_locations(candidate, target)?;
         locations.remove(new_metadata_location);
         return Ok(locations);
@@ -259,15 +263,13 @@ fn prepare_iceberg_commit<'a, B: TableCatalogObjectBackend>(
         if let Some(version) = state.format_version {
             target.format_version = version;
         }
-        let full_history_check = request.operation == "rollback" || base.is_none();
         // Inherited history and the already-read base need no additional prepared reader observations.
         for history_object in metadata_history_locations_to_revalidate(
             &candidate,
             &target,
-            base.as_ref().map(|base_meta| (base_meta, current)),
+            base.as_ref()
+                .map(|base_meta| (base_meta, current, request.expected_metadata_location.as_str())),
             &request.new_metadata_location,
-            &request.expected_metadata_location,
-            full_history_check,
         )
         .map_err(metadata_history_conflict)?
         {
