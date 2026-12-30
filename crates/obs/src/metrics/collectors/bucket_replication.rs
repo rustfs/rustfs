@@ -15,6 +15,7 @@
 //! Bucket replication metrics collector.
 
 use crate::metrics::report::PrometheusMetric;
+use crate::metrics::schema::MetricDescriptor;
 use crate::metrics::schema::bucket_replication::{
     BUCKET_L, BUCKET_REPL_BANDWIDTH_CURRENT_MD, BUCKET_REPL_BANDWIDTH_LIMIT_MD, BUCKET_REPL_CURRENT_BACKLOG_BYTES_MD,
     BUCKET_REPL_CURRENT_BACKLOG_COUNT_MD, BUCKET_REPL_CURRENT_TARGET_BACKLOG_BYTES_MD,
@@ -38,7 +39,6 @@ use crate::metrics::schema::bucket_replication::{
     BUCKET_REPL_TARGET_TOTAL_FAILED_BYTES_MD, BUCKET_REPL_TARGET_TOTAL_FAILED_COUNT_MD, BUCKET_REPL_TOTAL_FAILED_BYTES_MD,
     BUCKET_REPL_TOTAL_FAILED_COUNT_MD, OPERATION_L, RANGE_L, RESULT_L, TARGET_ARN_L,
 };
-use std::borrow::Cow;
 
 const BASE_BUCKET_REPLICATION_METRICS_PER_BUCKET: usize = 37;
 const BUCKET_REPLICATION_RUNTIME_FLOW_METRICS_PER_TARGET: usize = 8;
@@ -137,331 +137,187 @@ pub(crate) struct BucketReplicationTargetBacklogStats {
     pub(crate) durable_mrf_backlog_bytes: u64,
 }
 
-pub fn collect_bucket_replication_bandwidth_metrics(stats: &[BucketReplicationBandwidthStats]) -> Vec<PrometheusMetric> {
-    if stats.is_empty() {
-        return Vec::new();
+fn push_bucket_samples(
+    metrics: &mut Vec<PrometheusMetric>,
+    bucket: &str,
+    target_arn: Option<&str>,
+    samples: &[(&MetricDescriptor, f64)],
+) {
+    for &(descriptor, value) in samples {
+        let mut metric = PrometheusMetric::from_descriptor(descriptor, value).with_label_owned(BUCKET_L, bucket.to_owned());
+        if let Some(arn) = target_arn {
+            metric = metric.with_label_owned(TARGET_ARN_L, arn.to_owned());
+        }
+        metrics.push(metric);
     }
+}
 
+pub fn collect_bucket_replication_bandwidth_metrics(stats: &[BucketReplicationBandwidthStats]) -> Vec<PrometheusMetric> {
     let mut metrics = Vec::with_capacity(stats.len() * 2);
     for stat in stats {
-        let bucket_label: Cow<'static, str> = Cow::Owned(stat.bucket.clone());
-        let target_arn_label: Cow<'static, str> = Cow::Owned(stat.target_arn.clone());
-
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_BANDWIDTH_LIMIT_MD, stat.limit_bytes_per_sec as f64)
-                .with_label(BUCKET_L, bucket_label.clone())
-                .with_label(TARGET_ARN_L, target_arn_label.clone()),
-        );
-
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_BANDWIDTH_CURRENT_MD, stat.current_bandwidth_bytes_per_sec)
-                .with_label(BUCKET_L, bucket_label)
-                .with_label(TARGET_ARN_L, target_arn_label),
+        push_bucket_samples(
+            &mut metrics,
+            &stat.bucket,
+            Some(&stat.target_arn),
+            &[
+                (&BUCKET_REPL_BANDWIDTH_LIMIT_MD, stat.limit_bytes_per_sec as f64),
+                (&BUCKET_REPL_BANDWIDTH_CURRENT_MD, stat.current_bandwidth_bytes_per_sec),
+            ],
         );
     }
-
     metrics
 }
 
-fn push_proxy_request_result_metrics(
-    metrics: &mut Vec<PrometheusMetric>,
-    bucket_label: Cow<'static, str>,
-    operation: &'static str,
-    total: u64,
-    failures: u64,
-) {
-    let failure_count = failures.min(total);
-    let success_count = total.saturating_sub(failure_count);
-    for (result, value) in [("success", success_count), ("failure", failure_count)] {
+fn push_snapshot(metrics: &mut Vec<PrometheusMetric>, stat: &BucketReplicationMetricsSnapshot) {
+    push_bucket_samples(
+        metrics,
+        &stat.bucket,
+        None,
+        &[
+            (&BUCKET_REPL_TOTAL_FAILED_BYTES_MD, stat.total_failed_bytes as f64),
+            (&BUCKET_REPL_TOTAL_FAILED_COUNT_MD, stat.total_failed_count as f64),
+            (&BUCKET_REPL_LAST_MIN_FAILED_BYTES_MD, stat.last_min_failed_bytes as f64),
+            (&BUCKET_REPL_LAST_MIN_FAILED_COUNT_MD, stat.last_min_failed_count as f64),
+            (&BUCKET_REPL_LAST_HR_FAILED_BYTES_MD, stat.last_hour_failed_bytes as f64),
+            (&BUCKET_REPL_LAST_HR_FAILED_COUNT_MD, stat.last_hour_failed_count as f64),
+            (&BUCKET_REPL_SENT_BYTES_MD, stat.sent_bytes as f64),
+            (&BUCKET_REPL_SENT_COUNT_MD, stat.sent_count as f64),
+        ],
+    );
+
+    // Emit the legacy counters for every operation before the result-labelled series.
+    let requests = [
+        (
+            "get",
+            &BUCKET_REPL_PROXIED_GET_REQUESTS_TOTAL_MD,
+            &BUCKET_REPL_PROXIED_GET_REQUESTS_FAILURES_MD,
+            stat.proxied_get_requests_total,
+            stat.proxied_get_requests_failures,
+        ),
+        (
+            "head",
+            &BUCKET_REPL_PROXIED_HEAD_REQUESTS_TOTAL_MD,
+            &BUCKET_REPL_PROXIED_HEAD_REQUESTS_FAILURES_MD,
+            stat.proxied_head_requests_total,
+            stat.proxied_head_requests_failures,
+        ),
+        (
+            "put",
+            &BUCKET_REPL_PROXIED_PUT_REQUESTS_TOTAL_MD,
+            &BUCKET_REPL_PROXIED_PUT_REQUESTS_FAILURES_MD,
+            stat.proxied_put_requests_total,
+            stat.proxied_put_requests_failures,
+        ),
+        (
+            "put_tagging",
+            &BUCKET_REPL_PROXIED_PUT_TAGGING_REQUESTS_TOTAL_MD,
+            &BUCKET_REPL_PROXIED_PUT_TAGGING_REQUESTS_FAILURES_MD,
+            stat.proxied_put_tagging_requests_total,
+            stat.proxied_put_tagging_requests_failures,
+        ),
+        (
+            "get_tagging",
+            &BUCKET_REPL_PROXIED_GET_TAGGING_REQUESTS_TOTAL_MD,
+            &BUCKET_REPL_PROXIED_GET_TAGGING_REQUESTS_FAILURES_MD,
+            stat.proxied_get_tagging_requests_total,
+            stat.proxied_get_tagging_requests_failures,
+        ),
+        (
+            "delete_tagging",
+            &BUCKET_REPL_PROXIED_DELETE_TAGGING_REQUESTS_TOTAL_MD,
+            &BUCKET_REPL_PROXIED_DELETE_TAGGING_REQUESTS_FAILURES_MD,
+            stat.proxied_delete_tagging_requests_total,
+            stat.proxied_delete_tagging_requests_failures,
+        ),
+    ];
+    for (_, total_desc, failed_desc, total, failures) in requests {
+        push_bucket_samples(metrics, &stat.bucket, None, &[(total_desc, total as f64), (failed_desc, failures as f64)]);
+    }
+    for (operation, _, _, total, failures) in requests {
+        let failure_count = failures.min(total);
+        let success_count = total.saturating_sub(failure_count);
+        for (result, value) in [("success", success_count), ("failure", failure_count)] {
+            metrics.push(
+                PrometheusMetric::from_descriptor(&BUCKET_REPL_PROXY_REQUESTS_TOTAL_MD, value as f64)
+                    .with_label_owned(BUCKET_L, stat.bucket.clone())
+                    .with_label(OPERATION_L, operation)
+                    .with_label(RESULT_L, result),
+            );
+        }
+    }
+
+    push_bucket_samples(
+        metrics,
+        &stat.bucket,
+        None,
+        &[
+            (&BUCKET_REPL_RESYNC_STARTED_TOTAL_MD, stat.resync_started_count as f64),
+            (&BUCKET_REPL_RESYNC_COMPLETED_TOTAL_MD, stat.resync_completed_count as f64),
+            (&BUCKET_REPL_RESYNC_FAILED_TOTAL_MD, stat.resync_failed_count as f64),
+            (&BUCKET_REPL_RESYNC_CANCELED_TOTAL_MD, stat.resync_canceled_count as f64),
+            (&BUCKET_REPL_RESYNC_DURATION_MS_TOTAL_MD, stat.resync_duration_ms as f64),
+        ],
+    );
+    for target in &stat.targets {
         metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_PROXY_REQUESTS_TOTAL_MD, value as f64)
-                .with_label(BUCKET_L, bucket_label.clone())
-                .with_label(OPERATION_L, operation)
-                .with_label(RESULT_L, result),
+            PrometheusMetric::from_descriptor(&BUCKET_REPL_LATENCY_MS_MD, target.latency_ms)
+                .with_label_owned(BUCKET_L, stat.bucket.clone())
+                .with_label(OPERATION_L, "object_replication")
+                .with_label(RANGE_L, "all")
+                .with_label_owned(TARGET_ARN_L, target.target_arn.clone()),
         );
     }
 }
 
 pub fn collect_bucket_replication_metrics(stats: &[BucketReplicationMetricsSnapshot]) -> Vec<PrometheusMetric> {
-    if stats.is_empty() {
-        return Vec::new();
-    }
-
     let metric_count = stats
         .iter()
         .map(|stat| BASE_BUCKET_REPLICATION_METRICS_PER_BUCKET + stat.targets.len())
         .sum();
     let mut metrics = Vec::with_capacity(metric_count);
     for stat in stats {
-        let bucket_label: Cow<'static, str> = Cow::Owned(stat.bucket.clone());
-
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_TOTAL_FAILED_BYTES_MD, stat.total_failed_bytes as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_TOTAL_FAILED_COUNT_MD, stat.total_failed_count as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_LAST_MIN_FAILED_BYTES_MD, stat.last_min_failed_bytes as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_LAST_MIN_FAILED_COUNT_MD, stat.last_min_failed_count as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_LAST_HR_FAILED_BYTES_MD, stat.last_hour_failed_bytes as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_LAST_HR_FAILED_COUNT_MD, stat.last_hour_failed_count as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_SENT_BYTES_MD, stat.sent_bytes as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_SENT_COUNT_MD, stat.sent_count as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_PROXIED_GET_REQUESTS_TOTAL_MD, stat.proxied_get_requests_total as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(
-                &BUCKET_REPL_PROXIED_GET_REQUESTS_FAILURES_MD,
-                stat.proxied_get_requests_failures as f64,
-            )
-            .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(
-                &BUCKET_REPL_PROXIED_HEAD_REQUESTS_TOTAL_MD,
-                stat.proxied_head_requests_total as f64,
-            )
-            .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(
-                &BUCKET_REPL_PROXIED_HEAD_REQUESTS_FAILURES_MD,
-                stat.proxied_head_requests_failures as f64,
-            )
-            .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_PROXIED_PUT_REQUESTS_TOTAL_MD, stat.proxied_put_requests_total as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(
-                &BUCKET_REPL_PROXIED_PUT_REQUESTS_FAILURES_MD,
-                stat.proxied_put_requests_failures as f64,
-            )
-            .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(
-                &BUCKET_REPL_PROXIED_PUT_TAGGING_REQUESTS_TOTAL_MD,
-                stat.proxied_put_tagging_requests_total as f64,
-            )
-            .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(
-                &BUCKET_REPL_PROXIED_PUT_TAGGING_REQUESTS_FAILURES_MD,
-                stat.proxied_put_tagging_requests_failures as f64,
-            )
-            .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(
-                &BUCKET_REPL_PROXIED_GET_TAGGING_REQUESTS_TOTAL_MD,
-                stat.proxied_get_tagging_requests_total as f64,
-            )
-            .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(
-                &BUCKET_REPL_PROXIED_GET_TAGGING_REQUESTS_FAILURES_MD,
-                stat.proxied_get_tagging_requests_failures as f64,
-            )
-            .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(
-                &BUCKET_REPL_PROXIED_DELETE_TAGGING_REQUESTS_TOTAL_MD,
-                stat.proxied_delete_tagging_requests_total as f64,
-            )
-            .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(
-                &BUCKET_REPL_PROXIED_DELETE_TAGGING_REQUESTS_FAILURES_MD,
-                stat.proxied_delete_tagging_requests_failures as f64,
-            )
-            .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        push_proxy_request_result_metrics(
-            &mut metrics,
-            bucket_label.clone(),
-            "get",
-            stat.proxied_get_requests_total,
-            stat.proxied_get_requests_failures,
-        );
-        push_proxy_request_result_metrics(
-            &mut metrics,
-            bucket_label.clone(),
-            "head",
-            stat.proxied_head_requests_total,
-            stat.proxied_head_requests_failures,
-        );
-        push_proxy_request_result_metrics(
-            &mut metrics,
-            bucket_label.clone(),
-            "put",
-            stat.proxied_put_requests_total,
-            stat.proxied_put_requests_failures,
-        );
-        push_proxy_request_result_metrics(
-            &mut metrics,
-            bucket_label.clone(),
-            "put_tagging",
-            stat.proxied_put_tagging_requests_total,
-            stat.proxied_put_tagging_requests_failures,
-        );
-        push_proxy_request_result_metrics(
-            &mut metrics,
-            bucket_label.clone(),
-            "get_tagging",
-            stat.proxied_get_tagging_requests_total,
-            stat.proxied_get_tagging_requests_failures,
-        );
-        push_proxy_request_result_metrics(
-            &mut metrics,
-            bucket_label.clone(),
-            "delete_tagging",
-            stat.proxied_delete_tagging_requests_total,
-            stat.proxied_delete_tagging_requests_failures,
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_RESYNC_STARTED_TOTAL_MD, stat.resync_started_count as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_RESYNC_COMPLETED_TOTAL_MD, stat.resync_completed_count as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_RESYNC_FAILED_TOTAL_MD, stat.resync_failed_count as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_RESYNC_CANCELED_TOTAL_MD, stat.resync_canceled_count as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_RESYNC_DURATION_MS_TOTAL_MD, stat.resync_duration_ms as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        for target in &stat.targets {
-            let target_label: Cow<'static, str> = Cow::Owned(target.target_arn.clone());
-            metrics.push(
-                PrometheusMetric::from_descriptor(&BUCKET_REPL_LATENCY_MS_MD, target.latency_ms)
-                    .with_label(BUCKET_L, bucket_label.clone())
-                    .with_label(OPERATION_L, Cow::Borrowed("object_replication"))
-                    .with_label(RANGE_L, Cow::Borrowed("all"))
-                    .with_label(TARGET_ARN_L, target_label),
-            );
-        }
+        push_snapshot(&mut metrics, stat);
     }
-
     metrics
 }
 
 pub(crate) fn collect_bucket_replication_runtime_metrics(stats: &[BucketReplicationRuntimeStats]) -> Vec<PrometheusMetric> {
-    if stats.is_empty() {
-        return Vec::new();
-    }
-
-    let legacy_stats = stats.iter().map(|stat| stat.stats.clone()).collect::<Vec<_>>();
-    let mut metrics = collect_bucket_replication_metrics(&legacy_stats);
-    let flow_count = stats
+    let metric_count = stats
         .iter()
-        .map(|stat| stat.target_flows.len() * BUCKET_REPLICATION_RUNTIME_FLOW_METRICS_PER_TARGET)
+        .map(|stat| {
+            BASE_BUCKET_REPLICATION_METRICS_PER_BUCKET
+                + stat.stats.targets.len()
+                + stat.target_flows.len() * BUCKET_REPLICATION_RUNTIME_FLOW_METRICS_PER_TARGET
+        })
         .sum();
-    metrics.reserve(flow_count);
-
+    let mut metrics = Vec::with_capacity(metric_count);
+    // All buckets precede the per-target flows in the runtime report.
     for stat in stats {
-        let bucket_label: Cow<'static, str> = Cow::Owned(stat.stats.bucket.clone());
+        push_snapshot(&mut metrics, &stat.stats);
+    }
+    for stat in stats {
         for target in &stat.target_flows {
-            let target_label: Cow<'static, str> = Cow::Owned(target.target_arn.clone());
-            metrics.push(
-                PrometheusMetric::from_descriptor(&BUCKET_REPL_TARGET_SENT_BYTES_MD, target.sent_bytes as f64)
-                    .with_label(BUCKET_L, bucket_label.clone())
-                    .with_label(TARGET_ARN_L, target_label.clone()),
-            );
-            metrics.push(
-                PrometheusMetric::from_descriptor(&BUCKET_REPL_TARGET_SENT_COUNT_MD, target.sent_count as f64)
-                    .with_label(BUCKET_L, bucket_label.clone())
-                    .with_label(TARGET_ARN_L, target_label.clone()),
-            );
-            metrics.push(
-                PrometheusMetric::from_descriptor(&BUCKET_REPL_TARGET_TOTAL_FAILED_BYTES_MD, target.total_failed_bytes as f64)
-                    .with_label(BUCKET_L, bucket_label.clone())
-                    .with_label(TARGET_ARN_L, target_label.clone()),
-            );
-            metrics.push(
-                PrometheusMetric::from_descriptor(&BUCKET_REPL_TARGET_TOTAL_FAILED_COUNT_MD, target.total_failed_count as f64)
-                    .with_label(BUCKET_L, bucket_label.clone())
-                    .with_label(TARGET_ARN_L, target_label.clone()),
-            );
-            metrics.push(
-                PrometheusMetric::from_descriptor(
-                    &BUCKET_REPL_TARGET_LAST_MIN_FAILED_BYTES_MD,
-                    target.last_min_failed_bytes as f64,
-                )
-                .with_label(BUCKET_L, bucket_label.clone())
-                .with_label(TARGET_ARN_L, target_label.clone()),
-            );
-            metrics.push(
-                PrometheusMetric::from_descriptor(
-                    &BUCKET_REPL_TARGET_LAST_MIN_FAILED_COUNT_MD,
-                    target.last_min_failed_count as f64,
-                )
-                .with_label(BUCKET_L, bucket_label.clone())
-                .with_label(TARGET_ARN_L, target_label.clone()),
-            );
-            metrics.push(
-                PrometheusMetric::from_descriptor(
-                    &BUCKET_REPL_TARGET_LAST_HOUR_FAILED_BYTES_MD,
-                    target.last_hour_failed_bytes as f64,
-                )
-                .with_label(BUCKET_L, bucket_label.clone())
-                .with_label(TARGET_ARN_L, target_label.clone()),
-            );
-            metrics.push(
-                PrometheusMetric::from_descriptor(
-                    &BUCKET_REPL_TARGET_LAST_HOUR_FAILED_COUNT_MD,
-                    target.last_hour_failed_count as f64,
-                )
-                .with_label(BUCKET_L, bucket_label.clone())
-                .with_label(TARGET_ARN_L, target_label.clone()),
+            push_bucket_samples(
+                &mut metrics,
+                &stat.stats.bucket,
+                Some(&target.target_arn),
+                &[
+                    (&BUCKET_REPL_TARGET_SENT_BYTES_MD, target.sent_bytes as f64),
+                    (&BUCKET_REPL_TARGET_SENT_COUNT_MD, target.sent_count as f64),
+                    (&BUCKET_REPL_TARGET_TOTAL_FAILED_BYTES_MD, target.total_failed_bytes as f64),
+                    (&BUCKET_REPL_TARGET_TOTAL_FAILED_COUNT_MD, target.total_failed_count as f64),
+                    (&BUCKET_REPL_TARGET_LAST_MIN_FAILED_BYTES_MD, target.last_min_failed_bytes as f64),
+                    (&BUCKET_REPL_TARGET_LAST_MIN_FAILED_COUNT_MD, target.last_min_failed_count as f64),
+                    (&BUCKET_REPL_TARGET_LAST_HOUR_FAILED_BYTES_MD, target.last_hour_failed_bytes as f64),
+                    (&BUCKET_REPL_TARGET_LAST_HOUR_FAILED_COUNT_MD, target.last_hour_failed_count as f64),
+                ],
             );
         }
     }
-
     metrics
 }
 
 pub(crate) fn collect_bucket_replication_backlog_metrics(stats: &[BucketReplicationBacklogStats]) -> Vec<PrometheusMetric> {
-    if stats.is_empty() {
-        return Vec::new();
-    }
-
     let metric_count = stats
         .iter()
         .map(|stat| {
@@ -471,97 +327,38 @@ pub(crate) fn collect_bucket_replication_backlog_metrics(stats: &[BucketReplicat
         .sum();
     let mut metrics = Vec::with_capacity(metric_count);
     for stat in stats {
-        let bucket_label: Cow<'static, str> = Cow::Owned(stat.bucket.clone());
-
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_CURRENT_BACKLOG_COUNT_MD, stat.current_backlog_count as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_CURRENT_BACKLOG_BYTES_MD, stat.current_backlog_bytes as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(
-                &BUCKET_REPL_DURABLE_MRF_AVAILABLE_MD,
-                if stat.durable_mrf_available { 1.0 } else { 0.0 },
-            )
-            .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_DURABLE_MRF_BACKLOG_COUNT_MD, stat.durable_mrf_backlog_count as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_DURABLE_MRF_BACKLOG_BYTES_MD, stat.durable_mrf_backlog_bytes as f64)
-                .with_label(BUCKET_L, bucket_label),
-        );
-        let bucket_label: Cow<'static, str> = Cow::Owned(stat.bucket.clone());
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_MRF_PENDING_COUNT_MD, stat.mrf_pending_count as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_MRF_PENDING_BYTES_MD, stat.mrf_pending_bytes as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_MRF_DROPPED_COUNT_MD, stat.mrf_dropped_count as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_MRF_MISSED_COUNT_MD, stat.mrf_missed_count as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_MRF_FLUSH_FAILURES_MD, stat.mrf_flush_failures as f64)
-                .with_label(BUCKET_L, bucket_label.clone()),
-        );
-        metrics.push(
-            PrometheusMetric::from_descriptor(
-                &BUCKET_REPL_MRF_LAST_FLUSH_DURATION_MILLIS_MD,
-                stat.mrf_last_flush_duration_millis as f64,
-            )
-            .with_label(BUCKET_L, bucket_label),
+        push_bucket_samples(
+            &mut metrics,
+            &stat.bucket,
+            None,
+            &[
+                (&BUCKET_REPL_CURRENT_BACKLOG_COUNT_MD, stat.current_backlog_count as f64),
+                (&BUCKET_REPL_CURRENT_BACKLOG_BYTES_MD, stat.current_backlog_bytes as f64),
+                (&BUCKET_REPL_DURABLE_MRF_AVAILABLE_MD, if stat.durable_mrf_available { 1.0 } else { 0.0 }),
+                (&BUCKET_REPL_DURABLE_MRF_BACKLOG_COUNT_MD, stat.durable_mrf_backlog_count as f64),
+                (&BUCKET_REPL_DURABLE_MRF_BACKLOG_BYTES_MD, stat.durable_mrf_backlog_bytes as f64),
+                (&BUCKET_REPL_MRF_PENDING_COUNT_MD, stat.mrf_pending_count as f64),
+                (&BUCKET_REPL_MRF_PENDING_BYTES_MD, stat.mrf_pending_bytes as f64),
+                (&BUCKET_REPL_MRF_DROPPED_COUNT_MD, stat.mrf_dropped_count as f64),
+                (&BUCKET_REPL_MRF_MISSED_COUNT_MD, stat.mrf_missed_count as f64),
+                (&BUCKET_REPL_MRF_FLUSH_FAILURES_MD, stat.mrf_flush_failures as f64),
+                (&BUCKET_REPL_MRF_LAST_FLUSH_DURATION_MILLIS_MD, stat.mrf_last_flush_duration_millis as f64),
+            ],
         );
         for target in &stat.target_backlogs {
-            let bucket_label: Cow<'static, str> = Cow::Owned(stat.bucket.clone());
-            let target_label: Cow<'static, str> = Cow::Owned(target.target_arn.clone());
-            metrics.push(
-                PrometheusMetric::from_descriptor(
-                    &BUCKET_REPL_CURRENT_TARGET_BACKLOG_COUNT_MD,
-                    target.current_backlog_count as f64,
-                )
-                .with_label(BUCKET_L, bucket_label.clone())
-                .with_label(TARGET_ARN_L, target_label.clone()),
-            );
-            metrics.push(
-                PrometheusMetric::from_descriptor(
-                    &BUCKET_REPL_CURRENT_TARGET_BACKLOG_BYTES_MD,
-                    target.current_backlog_bytes as f64,
-                )
-                .with_label(BUCKET_L, bucket_label.clone())
-                .with_label(TARGET_ARN_L, target_label.clone()),
-            );
-            metrics.push(
-                PrometheusMetric::from_descriptor(
-                    &BUCKET_REPL_DURABLE_MRF_TARGET_BACKLOG_COUNT_MD,
-                    target.durable_mrf_backlog_count as f64,
-                )
-                .with_label(BUCKET_L, bucket_label.clone())
-                .with_label(TARGET_ARN_L, target_label.clone()),
-            );
-            metrics.push(
-                PrometheusMetric::from_descriptor(
-                    &BUCKET_REPL_DURABLE_MRF_TARGET_BACKLOG_BYTES_MD,
-                    target.durable_mrf_backlog_bytes as f64,
-                )
-                .with_label(BUCKET_L, bucket_label)
-                .with_label(TARGET_ARN_L, target_label),
+            push_bucket_samples(
+                &mut metrics,
+                &stat.bucket,
+                Some(&target.target_arn),
+                &[
+                    (&BUCKET_REPL_CURRENT_TARGET_BACKLOG_COUNT_MD, target.current_backlog_count as f64),
+                    (&BUCKET_REPL_CURRENT_TARGET_BACKLOG_BYTES_MD, target.current_backlog_bytes as f64),
+                    (&BUCKET_REPL_DURABLE_MRF_TARGET_BACKLOG_COUNT_MD, target.durable_mrf_backlog_count as f64),
+                    (&BUCKET_REPL_DURABLE_MRF_TARGET_BACKLOG_BYTES_MD, target.durable_mrf_backlog_bytes as f64),
+                ],
             );
         }
     }
-
     metrics
 }
 
