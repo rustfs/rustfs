@@ -928,8 +928,7 @@ impl CodecPartPrefixReplay {
         )
         .with_deferred_parity_handles(deferred_stripe_handles)
         .with_deferred_parity_reopeners(deferred_reopeners);
-        let engine = build_get_codec_streaming_decode_engine(self.erasure.clone())
-            .map_err(|err| std::io::Error::other(format!("prefix replay decode engine: {err}")))?;
+        let engine = build_get_codec_streaming_decode_engine(self.erasure.clone())?;
         let shard_len = engine.block_size().div_ceil(engine.data_shards());
         let mut workspace = engine.prepare_workspace(shard_len)?;
         let mut remaining = prefix_len;
