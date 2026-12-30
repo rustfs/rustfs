@@ -122,11 +122,11 @@ fn website_redirect_encodes_path_and_preserves_query() {
 
 #[test]
 fn website_redirect_encodes_utf8_without_rewriting_existing_escapes() {
-    let location = "/café au lait/a%20b?tag=été#résumé";
+    let location = "/été à Paris/a%20b?tag=été#résumé";
     let redirect = website_location(location.to_owned(), StatusCode::MOVED_PERMANENTLY).expect("UTF-8 redirect");
     assert_eq!(
         redirect.headers()["location"],
-        "/caf%C3%A9%20au%20lait/a%20b?tag=%C3%A9t%C3%A9#r%C3%A9sum%C3%A9"
+        "/%C3%A9t%C3%A9%20%C3%A0%20Paris/a%20b?tag=%C3%A9t%C3%A9#r%C3%A9sum%C3%A9"
     );
 
     for invalid in ["café\rtest", "café\ntest", "café\0test"] {
