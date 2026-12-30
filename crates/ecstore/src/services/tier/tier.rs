@@ -52,8 +52,8 @@ use crate::services::tier::{
     tier_config::{TIER_CREDENTIAL_REDACTED, TierConfig, TierType, TierWasabi},
     tier_handlers::{ERR_TIER_ALREADY_EXISTS, ERR_TIER_NAME_NOT_UPPERCASE, ERR_TIER_NOT_FOUND, ERR_TIER_RESERVED_NAME},
     warm_backend::{
-        TransitionCandidateProbe, WARM_BACKEND_PROBE_TIMEOUT, WarmBackend, check_warm_backend, check_warm_backend_until,
-        new_warm_backend,
+        TransitionCandidateProbe, ValidationProbe, WARM_BACKEND_PROBE_TIMEOUT, WarmBackend, check_warm_backend,
+        check_warm_backend_until, new_warm_backend,
     },
 };
 use crate::storage_api_contracts::{
@@ -120,8 +120,8 @@ const TIER_MUTATION_BLOCK_MESSAGE: &str = "Remote tier configuration is being re
 const TIER_MUTATION_REFRESH_RETRY_BASE: Duration = Duration::from_secs(1);
 const TIER_MUTATION_REFRESH_RETRY_CAP: Duration = Duration::from_secs(30);
 const EVENT_TIER_CONFIG_REFRESH: &str = "tier_config_refresh";
-const LOG_COMPONENT_ECSTORE: &str = "ecstore";
-const LOG_SUBSYSTEM_TIER: &str = "tier";
+pub(super) const LOG_COMPONENT_ECSTORE: &str = "ecstore";
+pub(super) const LOG_SUBSYSTEM_TIER: &str = "tier";
 
 /// Advisory local evidence only; DELETE always reruns its authoritative proof.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -3074,6 +3074,10 @@ struct TierDriverGeneration {
 
 struct SharedWarmBackendProxy(SharedWarmBackend);
 
+pub(super) fn shared_backend_proxy(driver: SharedWarmBackend) -> WarmBackendImpl {
+    Box::new(SharedWarmBackendProxy(driver))
+}
+
 #[async_trait::async_trait]
 impl WarmBackend for SharedWarmBackendProxy {
     async fn probe_legacy_metadata(
@@ -3090,6 +3094,26 @@ impl WarmBackend for SharedWarmBackendProxy {
 
     fn validate_remote_version_id(&self, remote_version_id: &str) -> io::Result<()> {
         self.0.validate_remote_version_id(remote_version_id)
+    }
+
+    fn has_guarded_validation_probe(&self) -> bool {
+        self.0.has_guarded_validation_probe()
+    }
+
+    async fn recover_probe_target(&self, object: &str) -> std::io::Result<TransitionCandidateProbe> {
+        self.0.recover_probe_target(object).await
+    }
+
+    async fn put_validation_probe(&self, object: &str, nonce: uuid::Uuid) -> io::Result<ValidationProbe> {
+        self.0.put_validation_probe(object, nonce).await
+    }
+
+    async fn remove_discovered_probe(&self, object: &str, version: &str, nonce: uuid::Uuid) -> io::Result<()> {
+        self.0.remove_discovered_probe(object, version, nonce).await
+    }
+
+    async fn remove_probe_if_match(&self, object: &str, version: &str, etag: &str) -> io::Result<()> {
+        self.0.remove_probe_if_match(object, version, etag).await
     }
 
     async fn put(&self, object: &str, r: rustfs_s3_client::transition_api::ReaderImpl, length: i64) -> io::Result<String> {
@@ -5025,7 +5049,7 @@ impl TierConfigMgr {
             runtime.next_generation = generation;
             manager
                 .driver_cache
-                .insert(prepared.tier_name, Box::new(SharedWarmBackendProxy(prepared.driver)));
+                .insert(prepared.tier_name, shared_backend_proxy(prepared.driver));
         }
         drop(runtime);
         transition.published = true;
@@ -7384,7 +7408,7 @@ impl TierConfigMgr {
             .await
             .map_err(io::Error::other)?;
         tokio::spawn(async move {
-            let driver: WarmBackendImpl = Box::new(SharedWarmBackendProxy(lease.inner.driver.clone()));
+            let driver: WarmBackendImpl = shared_backend_proxy(lease.inner.driver.clone());
             let result = check_warm_backend(Some(&driver)).await.map_err(io::Error::other);
             drop(lease);
             result
@@ -7503,8 +7527,7 @@ impl TierConfigMgr {
         }
         runtime_guard.next_generation = generation;
         drop(runtime_guard);
-        self.driver_cache
-            .insert(tier_name.to_string(), Box::new(SharedWarmBackendProxy(driver)));
+        self.driver_cache.insert(tier_name.to_string(), shared_backend_proxy(driver));
         Ok(())
     }
 

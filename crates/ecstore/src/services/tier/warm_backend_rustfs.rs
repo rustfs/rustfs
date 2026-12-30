@@ -21,14 +21,17 @@ use std::collections::HashMap;
 use crate::services::tier::{
     tier_config::TierRustFS,
     warm_backend::{
-        S3CompatibleWarmBackendParams, TierEndpointPolicy, TransitionCandidateProbe, WarmBackend, WarmBackendGetOpts,
-        build_transition_put_options, new_s3_compatible_warm_backend, optimal_part_size,
+        ProbeDeleteGuard, S3CompatibleWarmBackendParams, TierEndpointPolicy, TransitionCandidateProbe, ValidationProbe,
+        WarmBackend, WarmBackendGetOpts, build_transition_put_options, new_s3_compatible_warm_backend, optimal_part_size,
     },
-    warm_backend_s3::WarmBackendS3,
+    warm_backend_s3::{RemoteBucketVersioning, WarmBackendS3},
 };
-use rustfs_s3_client::transition_api::{BucketLookupType, ReadCloser, ReaderImpl};
+use bytes::Bytes;
+use rustfs_s3_client::api_list::ListObjectsOptions;
+use rustfs_s3_client::transition_api::{BucketLookupType, ReadCloser, ReaderImpl, UploadInfo};
 #[cfg(test)]
 use rustfs_utils::egress::{OutboundPolicy, OutboundPolicyError};
+use tokio::io::AsyncReadExt;
 
 const _MAX_PART_SIZE: i64 = 1024 * 1024 * 1024 * 5;
 const MIN_PART_SIZE: i64 = 1024 * 1024 * 128;
@@ -91,10 +94,132 @@ impl WarmBackendRustFS {
             .await?,
         ))
     }
+
+    // A copied probe can retain the nonce while acquiring a different version.
+    // Only a lost PUT response needs this additional proof. A second entry or
+    // incomplete history is enough to stop, so there is no unbounded scan.
+    async fn require_unique_probe_version(&self, object: &str, version: &str) -> std::io::Result<()> {
+        let key = self.0.get_dest(object);
+        let mut opts = ListObjectsOptions::default();
+        opts.set("prefix", &key);
+        opts.set("max-keys", "2");
+        let page = self
+            .0
+            .client
+            .list_object_versions_query(&self.0.bucket, &opts, "", "", "")
+            .await?;
+        let mut versions = page.versions.iter().filter(|item| item.key == key);
+        let unique =
+            matches!(versions.next(), Some(item) if item.is_latest && item.version_id == version) && versions.next().is_none();
+        if page.is_truncated || page.delete_markers.iter().any(|marker| marker.key == key) || !unique {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    async fn upload(
+        &self,
+        object: &str,
+        r: ReaderImpl,
+        length: i64,
+        meta: HashMap<String, String>,
+    ) -> std::io::Result<UploadInfo> {
+        let part_size = optimal_part_size(length, MIN_PART_SIZE)?;
+        let client = self.0.client.clone();
+        client
+            .put_object(&self.0.bucket, &self.0.get_dest(object), r, length, &{
+                let mut opts = build_transition_put_options(self.0.storage_class.clone(), meta);
+                opts.part_size = part_size as u64;
+                opts.disable_content_sha256 = true;
+                opts
+            })
+            .await
+    }
 }
 
 #[async_trait::async_trait]
 impl WarmBackend for WarmBackendRustFS {
+    fn has_guarded_validation_probe(&self) -> bool {
+        true
+    }
+
+    async fn recover_probe_target(&self, object: &str) -> std::io::Result<TransitionCandidateProbe> {
+        // A suspended bucket may omit the PUT version header. A bare DELETE
+        // there creates a marker even when the ETag matches.
+        match self.probe_transition_candidate(object).await {
+            Ok(candidate) => Ok(candidate),
+            Err(err) => match self.0.remote_bucket_versioning().await? {
+                RemoteBucketVersioning::Disabled => Ok(TransitionCandidateProbe::UnversionedPresent),
+                RemoteBucketVersioning::Suspended => Ok(TransitionCandidateProbe::VersionedPresent("null".to_owned())),
+                RemoteBucketVersioning::Enabled => Err(err),
+            },
+        }
+    }
+
+    async fn put_validation_probe(&self, object: &str, nonce: uuid::Uuid) -> std::io::Result<ValidationProbe> {
+        // Make the ETag specific to this write, including on unversioned destinations.
+        let payload = Bytes::copy_from_slice(nonce.as_bytes());
+        let response = self
+            .upload(object, ReaderImpl::Body(payload.clone()), 16, HashMap::new())
+            .await?;
+        let guard = match response.version_id.as_str() {
+            // A suspended bucket can replace its null version without changing the ID.
+            "" | "null" if response.etag.is_empty() => return Err(std::io::ErrorKind::InvalidData.into()),
+            "" | "null" => ProbeDeleteGuard::IfMatch(response.etag),
+            _ => ProbeDeleteGuard::ExactVersion,
+        };
+        Ok(ValidationProbe {
+            version_id: response.version_id,
+            payload,
+            guard,
+        })
+    }
+
+    async fn remove_discovered_probe(&self, object: &str, version: &str, nonce: uuid::Uuid) -> std::io::Result<()> {
+        // The object name alone cannot prove that we still own the current value.
+        let (headers, reader) = self
+            .0
+            .get_with_headers(
+                object,
+                version,
+                WarmBackendGetOpts {
+                    start_offset: 0,
+                    length: 17,
+                },
+            )
+            .await?;
+        let mut body = Vec::new();
+        reader.take(17).read_to_end(&mut body).await?;
+        if body.as_slice() != nonce.as_bytes() || self.0.client.raw_version_id(&headers)?.unwrap_or_default() != version {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        if !version.is_empty() {
+            self.require_unique_probe_version(object, version).await?;
+        }
+        if matches!(version, "" | "null") {
+            let etag = headers
+                .get(http::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .ok_or(std::io::ErrorKind::InvalidData)?;
+            self.remove_probe_if_match(object, version, &rustfs_utils::path::trim_etag(etag))
+                .await
+        } else {
+            self.remove_exact(object, version).await
+        }
+    }
+
+    async fn remove_probe_if_match(&self, object: &str, version: &str, etag: &str) -> std::io::Result<()> {
+        let removed = self
+            .0
+            .client
+            .remove_object_if_match(&self.0.bucket, &self.0.get_dest(object), version, etag)
+            .await?;
+        if removed.delete_marker {
+            return Err(std::io::Error::other("conditional probe cleanup created a delete marker"));
+        }
+        Ok(())
+    }
+
     async fn put_with_meta(
         &self,
         object: &str,
@@ -102,18 +227,7 @@ impl WarmBackend for WarmBackendRustFS {
         length: i64,
         meta: HashMap<String, String>,
     ) -> Result<String, std::io::Error> {
-        let part_size = optimal_part_size(length, MIN_PART_SIZE)?;
-        let client = self.0.client.clone();
-        let res = client
-            .put_object(&self.0.bucket, &self.0.get_dest(object), r, length, &{
-                let mut opts = build_transition_put_options(self.0.storage_class.clone(), meta);
-                opts.part_size = part_size as u64;
-                opts.disable_content_sha256 = true;
-                opts
-            })
-            .await?;
-        //self.ToObjectError(err, object)
-        Ok(res.version_id)
+        Ok(self.upload(object, r, length, meta).await?.version_id)
     }
 
     async fn put(&self, object: &str, r: ReaderImpl, length: i64) -> Result<String, std::io::Error> {
@@ -178,6 +292,139 @@ mod tests {
             secret_key: "secret".to_string(),
             bucket: "bucket".to_string(),
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_rustfs_probe_requires_the_nonce_and_a_conditional_delete_for_mutable_values() {
+        use crate::services::tier::{tier::shared_backend_proxy, warm_backend_s3::tests::scripted_probe_fixture_for_tier};
+        let nonce = uuid::Uuid::from_bytes(*b"unique-probe-123");
+        for version in ["", "null"] {
+            let header = if version.is_empty() {
+                ""
+            } else {
+                "x-amz-version-id: null\r\n"
+            };
+            let reply = |body: &str| {
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\n{header}ETag: \"id-1\"\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{body}"
+                )
+            };
+            let mut responses = vec![reply("replaced-content"), reply("unique-probe-123")];
+            if version == "null" {
+                responses.push(version_listing("null", ""));
+            }
+            responses.push("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_owned());
+            let (inner, requests) = scripted_probe_fixture_for_tier(responses, "rustfs")
+                .await
+                .expect("bind validation fixture");
+            let backend = shared_backend_proxy(std::sync::Arc::new(WarmBackendRustFS(inner)));
+            let err = backend
+                .remove_discovered_probe("probe", version, nonce)
+                .await
+                .expect_err("replacement must survive");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            backend
+                .remove_discovered_probe("probe", version, nonce)
+                .await
+                .expect("verified nonce and ETag");
+            let requests = requests.await.expect("capture requests");
+            assert!(requests[0].starts_with("GET "));
+            assert!(requests[1].starts_with("GET "));
+            let delete = requests.last().expect("final conditional DELETE");
+            assert!(delete.starts_with("DELETE "));
+            assert_eq!(delete.contains("?versionId=null"), version == "null");
+            assert!(delete.to_ascii_lowercase().contains("if-match: \"id-1\""));
+        }
+    }
+
+    fn xml_reply(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn version_listing(version: &str, extra: &str) -> String {
+        xml_reply(&format!(
+            "<ListVersionsResult><Version><Key>probe</Key><VersionId>{version}</VersionId><IsLatest>true</IsLatest></Version>{extra}</ListVersionsResult>"
+        ))
+    }
+
+    const DENIED: &str = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn lost_probe_put_requires_a_unique_version_even_when_the_nonce_matches() {
+        use crate::services::tier::warm_backend_s3::tests::scripted_probe_fixture_for_tier;
+        let nonce = uuid::Uuid::from_bytes(*b"unique-probe-123");
+        let read = "HTTP/1.1 206 Partial Content\r\nx-amz-version-id: v2\r\nContent-Length: 16\r\nConnection: close\r\n\r\nunique-probe-123";
+        for (listing, unique) in [
+            (
+                version_listing("v2", "<Version><Key>probe</Key><VersionId>v1</VersionId></Version>"),
+                false,
+            ),
+            (
+                version_listing("v2", "<DeleteMarker><Key>probe</Key><VersionId>v1</VersionId></DeleteMarker>"),
+                false,
+            ),
+            (
+                version_listing("v2", "<IsTruncated>true</IsTruncated><NextKeyMarker>probe</NextKeyMarker>"),
+                false,
+            ),
+            (version_listing("v1", ""), false),
+            (DENIED.to_owned(), false),
+            (version_listing("v2", ""), true),
+        ] {
+            // Keep a live listener for negative cases so an unexpected DELETE
+            // cannot be mistaken for a correct rejection due to connection loss.
+            let last = if unique {
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+            } else {
+                read
+            };
+            let responses = vec![read.to_owned(), listing, last.to_owned()];
+            let (inner, requests) = scripted_probe_fixture_for_tier(responses, "rustfs")
+                .await
+                .expect("bind version fixture");
+            let backend = WarmBackendRustFS(inner);
+            let result = backend.remove_discovered_probe("probe", "v2", nonce).await;
+            assert_eq!(result.is_ok(), unique, "unexpected removal result {result:?}");
+            if !unique {
+                backend
+                    .probe_transition_candidate("probe")
+                    .await
+                    .expect("final read after rejection");
+            }
+            let requests = requests.await.expect("capture probe requests");
+            assert!(requests[1].starts_with("GET ") && requests[1].contains("versions=") && requests[1].contains("prefix=probe"));
+            if unique {
+                assert!(requests[2].starts_with("DELETE /bucket/probe?versionId=v2 "));
+            } else {
+                assert!(requests[2].starts_with("GET /bucket/probe "));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_probe_read_only_recovers_a_known_mutable_slot() {
+        use crate::services::tier::warm_backend_s3::tests::scripted_probe_fixture_for_tier;
+        for (status, expected) in [
+            ("", Some(TransitionCandidateProbe::UnversionedPresent)),
+            (
+                "<Status>Suspended</Status>",
+                Some(TransitionCandidateProbe::VersionedPresent("null".to_owned())),
+            ),
+            ("<Status>Enabled</Status>", None),
+        ] {
+            let versioning = xml_reply(&format!("<VersioningConfiguration>{status}</VersioningConfiguration>"));
+            let (inner, requests) = scripted_probe_fixture_for_tier(vec![DENIED.to_owned(), versioning], "rustfs")
+                .await
+                .expect("bind versioning fixture");
+            let backend = WarmBackendRustFS(inner);
+            assert_eq!(backend.recover_probe_target("probe").await.ok(), expected);
+            let requests = requests.await.expect("capture recovery requests");
+            assert!(requests[0].starts_with("GET /bucket/probe "));
+            assert!(requests[1].contains("versioning"));
         }
     }
 

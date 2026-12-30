@@ -196,6 +196,19 @@ rc admin ilm transition run local/mybucket --prefix logs/ --tier cold --dry-run 
 rc admin ilm transition run local/mybucket --prefix logs/ --tier cold --max-objects 1000 --max-duration-seconds 30
 ```
 
+## Troubleshooting remote validation
+
+A successful probe PUT only proves write access. Validation also reads the probe, deletes it, checks that it is gone and, for a normal Add, checks the destination prefix for existing data. If the admin response reports incomplete cleanup, find the `tier_probe_cleanup` event on the source and check its `stage`, `status` and `error_kind` against the destination and proxy logs. A failed final GET can leave the cleanup outcome unknown even when DELETE succeeded.
+
+- For HTTP 403, check the credentials, object read and delete permissions, version-specific permissions and any retention rules at the destination. A missing key response can also depend on bucket listing permission.
+- For HTTP 409 during Add or Edit, the v3 API can report a validation timeout as a backend already in use. Check request duration, the target prefix and its version history before retrying. A timeout can occur even after successful cleanup.
+- For HTTP 412 or a changed probe identity, retain the object and compare its current value and versions with the original operation. Never delete by name pattern.
+- For timeouts or HTTP 5xx, check each hop for delayed responses and interrupted connections. Validation has a 30-second deadline. For RustFS targets, cleanup can continue for up to 30 additional seconds. Completing cleanup does not turn a timed-out validation into a successful one.
+
+For a RustFS destination, a transient probe DELETE failure can trigger one more attempt after a fresh read. The retry requires an exact immutable version or the original ETag in `If-Match` for a mutable value. A missing object after a lost DELETE response does not establish delete permission. This retry applies only to validation probes. Existing objects in the prefix still block a normal Add.
+
+If a RustFS PUT response is lost, cleanup checks the probe payload against a per-request random value. For a discovered version, it also needs permission to list versions to exclude a same-content copy. If the PUT omitted a version and repeated reads fail, cleanup may query the bucket versioning state to distinguish a suspended bucket from an unversioned one. Missing evidence leaves the probe in place and validation fails.
+
 ## Validation probe crash recovery status
 
 Tier Add, Edit, and Verify currently validate a destination with a unique `rustfs-tier-probe-<uuid>` object and perform bounded compensation while the process remains alive. The `rustfs-tier-probe-intent-v1` decoder, canonical durable namespace, conditional storage primitives, state machine, and crate-level inspection type are present only as a dormant foundation. No validation path writes this record, no startup or periodic recovery scans it, and no admin HTTP route exposes it. V1 requires the owner to remain exactly equal to the immutable creator; takeover would require a new schema with explicit proof. Both durable writing and destructive recovery remain disabled until the fleet capability, operation-generation revalidation, provider timeout, retention, and operator contracts are approved.

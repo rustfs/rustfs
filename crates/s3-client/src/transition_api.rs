@@ -152,7 +152,8 @@ pub type TierConnector = HttpsConnector<HttpConnector<OutboundHyperDnsResolver>>
 pub trait TransitionConnector: hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static {}
 impl<C: hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static> TransitionConnector for C {}
 
-fn is_retryable_transport_error(error: &std::io::Error) -> bool {
+/// Classify transport failures. The caller must establish that replay is safe for the operation.
+pub fn is_retryable_transport_error(error: &std::io::Error) -> bool {
     // Hyper wraps connection and body errors; the outer io::Error is often Other.
     let mut current: Option<&(dyn StdError + 'static)> = Some(error);
     while let Some(error) = current {
