@@ -163,7 +163,7 @@ run_json_stream() {
   fi
 
   if [[ -s "$log_errors" ]]; then
-    sed 's/^/DEBUG: /' "$log_errors"
+    sed 's/^/DEBUG: /' "$log_errors" >&2
   fi
 
   jq -R "$filter" <"$log_lines"
