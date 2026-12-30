@@ -41,7 +41,6 @@ pub const ADMIN_WITNESS_RETENTION: Duration = Duration::days(35);
 const RELEASE_HORIZON_SKEW_MARGIN: Duration = Duration::hours(1);
 const WITNESS_GC_SCAN_BUDGET: usize = 512;
 const WITNESS_GC_DELETE_BUDGET: usize = 64;
-const WITNESS_SHARD_LIST_LIMIT: i32 = 1024;
 
 // Deliberately omit user metadata, tags, keys, retention and credential
 // material. A receipt is useful only for the attempt that named this scope.
@@ -647,8 +646,17 @@ impl ECStore {
     ) -> Result<Option<String>> {
         const CATEGORIES: [&str; 3] = [RECORDS_PREFIX, RELEASES_PREFIX, INSTALLATIONS_PREFIX];
 
-        let (start_pool, start_set, start_cat, start_shard) =
-            cursor.as_deref().and_then(parse_witness_gc_cursor).unwrap_or((0, 0, 0, 0));
+        let start = cursor
+            .as_deref()
+            .and_then(parse_witness_gc_cursor)
+            .unwrap_or(WitnessGcCursor {
+                pool_idx: 0,
+                set_idx: 0,
+                cat_idx: 0,
+                shard: 0,
+                disk_idx: 0,
+                after_entry: None,
+            });
         let retention_cutoff = (now - ADMIN_WITNESS_RETENTION).unix_timestamp();
         let release_delete_cutoff = (now - ADMIN_WITNESS_RETENTION - RELEASE_HORIZON_SKEW_MARGIN).unix_timestamp();
 
@@ -656,31 +664,27 @@ impl ECStore {
         let mut deleted = 0usize;
 
         for (pool_idx, pool) in self.pools.iter().enumerate() {
-            if pool_idx < start_pool {
+            if pool_idx < start.pool_idx {
                 continue;
             }
             for (set_idx, set) in pool.disk_set.iter().enumerate() {
-                if pool_idx == start_pool && set_idx < start_set {
+                if pool_idx == start.pool_idx && set_idx < start.set_idx {
                     continue;
                 }
                 let disks = set.disk_inventory().await;
-                let online_disks: Vec<DiskStore> = disks.into_iter().flatten().collect();
-                if online_disks.is_empty() {
+                if disks.iter().all(Option::is_none) {
                     continue;
                 }
                 for (cat_idx, prefix) in CATEGORIES.iter().enumerate() {
-                    if pool_idx == start_pool && set_idx == start_set && cat_idx < start_cat {
+                    if pool_idx == start.pool_idx && set_idx == start.set_idx && cat_idx < start.cat_idx {
                         continue;
                     }
-                    let min_shard = if pool_idx == start_pool && set_idx == start_set && cat_idx == start_cat {
-                        start_shard
-                    } else {
-                        0
-                    };
+                    let at_start_cat = pool_idx == start.pool_idx && set_idx == start.set_idx && cat_idx == start.cat_idx;
+                    let min_shard = if at_start_cat { start.shard } else { 0 };
                     let mut shards = BTreeSet::new();
                     let dir = prefix.trim_end_matches('/');
-                    for disk in &online_disks {
-                        let Ok(entries) = disk.list_dir("", RUSTFS_META_BUCKET, dir, 512).await else {
+                    for disk in disks.iter().flatten() {
+                        let Ok(entries) = disk.list_dir("", RUSTFS_META_BUCKET, dir, -1).await else {
                             continue;
                         };
                         for entry in entries {
@@ -693,31 +697,82 @@ impl ECStore {
                     }
                     for shard in shards {
                         if scanned >= WITNESS_GC_SCAN_BUDGET || deleted >= WITNESS_GC_DELETE_BUDGET {
-                            return Ok(Some(format_witness_gc_cursor(pool_idx, set_idx, cat_idx, shard)));
+                            return Ok(Some(format_witness_gc_cursor(&WitnessGcCursor {
+                                pool_idx,
+                                set_idx,
+                                cat_idx,
+                                shard,
+                                disk_idx: 0,
+                                after_entry: None,
+                            })));
                         }
+                        let at_start_shard = at_start_cat && shard == start.shard;
+                        let min_disk = if at_start_shard { start.disk_idx } else { 0 };
                         let shard_dir = format!("{prefix}{shard:02x}");
-                        for disk in &online_disks {
-                            if scanned >= WITNESS_GC_SCAN_BUDGET || deleted >= WITNESS_GC_DELETE_BUDGET {
-                                break;
-                            }
-                            let Ok(entries) = disk
-                                .list_dir("", RUSTFS_META_BUCKET, &shard_dir, WITNESS_SHARD_LIST_LIMIT)
-                                .await
-                            else {
+                        for (disk_idx, disk) in disks.iter().enumerate() {
+                            if disk_idx < min_disk {
                                 continue;
+                            }
+                            let Some(disk) = disk else {
+                                continue;
+                            };
+                            if scanned >= WITNESS_GC_SCAN_BUDGET || deleted >= WITNESS_GC_DELETE_BUDGET {
+                                return Ok(Some(format_witness_gc_cursor(&WitnessGcCursor {
+                                    pool_idx,
+                                    set_idx,
+                                    cat_idx,
+                                    shard,
+                                    disk_idx,
+                                    after_entry: None,
+                                })));
+                            }
+                            let Ok(mut entries) = disk.list_dir("", RUSTFS_META_BUCKET, &shard_dir, -1).await else {
+                                continue;
+                            };
+                            entries.sort_unstable();
+                            let after_entry = if at_start_shard && disk_idx == start.disk_idx {
+                                start.after_entry.as_deref()
+                            } else {
+                                None
                             };
                             let mut horizon_cache: Option<Option<i64>> = None;
                             let mut horizon_advanced = false;
+                            let mut last_processed: Option<String> = None;
                             for entry in entries {
-                                if scanned >= WITNESS_GC_SCAN_BUDGET || deleted >= WITNESS_GC_DELETE_BUDGET {
-                                    break;
+                                if let Some(after) = after_entry
+                                    && entry.as_str() <= after
+                                {
+                                    continue;
                                 }
-                                let rel_path = format!("{shard_dir}/{entry}");
-                                match cat_idx {
+                                let attempt = match cat_idx {
                                     0 => {
                                         if !is_valid_record_entry(&entry, shard) {
                                             continue;
                                         }
+                                        None
+                                    }
+                                    1 | 2 => {
+                                        let Some(attempt) = parse_uuid_witness_entry(&entry, shard) else {
+                                            continue;
+                                        };
+                                        Some(attempt)
+                                    }
+                                    _ => break,
+                                };
+                                if scanned >= WITNESS_GC_SCAN_BUDGET || deleted >= WITNESS_GC_DELETE_BUDGET {
+                                    return Ok(Some(format_witness_gc_cursor(&WitnessGcCursor {
+                                        pool_idx,
+                                        set_idx,
+                                        cat_idx,
+                                        shard,
+                                        disk_idx,
+                                        after_entry: last_processed.or_else(|| after_entry.map(str::to_owned)),
+                                    })));
+                                }
+                                let rel_path = format!("{shard_dir}/{entry}");
+                                last_processed = Some(entry);
+                                match cat_idx {
+                                    0 => {
                                         scanned += 1;
                                         let Some(raw) = read_control_limited(disk, &rel_path, MAX_BYTES).await else {
                                             continue;
@@ -759,7 +814,7 @@ impl ECStore {
                                         }
                                     }
                                     1 => {
-                                        let Some(attempt) = parse_uuid_witness_entry(&entry, shard) else {
+                                        let Some(attempt) = attempt else {
                                             continue;
                                         };
                                         scanned += 1;
@@ -787,9 +842,6 @@ impl ECStore {
                                         }
                                     }
                                     2 => {
-                                        if parse_uuid_witness_entry(&entry, shard).is_none() {
-                                            continue;
-                                        }
                                         scanned += 1;
                                         let Some(raw) = read_control_limited(disk, &rel_path, MAX_INSTALL_RECORD as u64).await
                                         else {
@@ -844,21 +896,57 @@ impl ECStore {
     }
 }
 
-fn format_witness_gc_cursor(pool_idx: usize, set_idx: usize, cat_idx: usize, shard: u8) -> String {
-    format!("{pool_idx}:{set_idx}:{cat_idx}:{shard:02x}")
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WitnessGcCursor {
+    pool_idx: usize,
+    set_idx: usize,
+    cat_idx: usize,
+    shard: u8,
+    disk_idx: usize,
+    after_entry: Option<String>,
 }
 
-fn parse_witness_gc_cursor(raw: &str) -> Option<(usize, usize, usize, u8)> {
+fn format_witness_gc_cursor(cursor: &WitnessGcCursor) -> String {
+    match &cursor.after_entry {
+        Some(entry) => format!(
+            "{}:{}:{}:{:02x}:{}:{entry}",
+            cursor.pool_idx, cursor.set_idx, cursor.cat_idx, cursor.shard, cursor.disk_idx
+        ),
+        None if cursor.disk_idx > 0 => format!(
+            "{}:{}:{}:{:02x}:{}",
+            cursor.pool_idx, cursor.set_idx, cursor.cat_idx, cursor.shard, cursor.disk_idx
+        ),
+        None => format!("{}:{}:{}:{:02x}", cursor.pool_idx, cursor.set_idx, cursor.cat_idx, cursor.shard),
+    }
+}
+
+fn parse_witness_gc_cursor(raw: &str) -> Option<WitnessGcCursor> {
     let mut parts = raw.split(':');
     let pool_idx = parts.next()?.parse::<usize>().ok()?;
     let set_idx = parts.next()?.parse::<usize>().ok()?;
     let cat_idx = parts.next()?.parse::<usize>().ok()?;
     let shard_str = parts.next()?;
-    if parts.next().is_some() || cat_idx >= 3 || shard_str.len() != 2 {
+    if cat_idx >= 3 || shard_str.len() != 2 {
         return None;
     }
     let shard = u8::from_str_radix(shard_str, 16).ok()?;
-    Some((pool_idx, set_idx, cat_idx, shard))
+    let disk_idx = match parts.next() {
+        None => 0,
+        Some(raw_disk) => raw_disk.parse::<usize>().ok()?,
+    };
+    let after_entry = match parts.next() {
+        None => None,
+        Some(entry) if !entry.is_empty() && parts.next().is_none() => Some(entry.to_owned()),
+        Some(_) => return None,
+    };
+    Some(WitnessGcCursor {
+        pool_idx,
+        set_idx,
+        cat_idx,
+        shard,
+        disk_idx,
+        after_entry,
+    })
 }
 
 fn next_witness_gc_cursor(
@@ -869,17 +957,27 @@ fn next_witness_gc_cursor(
     cat_idx: usize,
     shard: u8,
 ) -> Option<String> {
+    let at = |pool_idx, set_idx, cat_idx, shard| {
+        format_witness_gc_cursor(&WitnessGcCursor {
+            pool_idx,
+            set_idx,
+            cat_idx,
+            shard,
+            disk_idx: 0,
+            after_entry: None,
+        })
+    };
     if let Some(next_shard) = shard.checked_add(1) {
-        return Some(format_witness_gc_cursor(pool_idx, set_idx, cat_idx, next_shard));
+        return Some(at(pool_idx, set_idx, cat_idx, next_shard));
     }
     if cat_idx + 1 < 3 {
-        return Some(format_witness_gc_cursor(pool_idx, set_idx, cat_idx + 1, 0));
+        return Some(at(pool_idx, set_idx, cat_idx + 1, 0));
     }
     if set_idx + 1 < set_count {
-        return Some(format_witness_gc_cursor(pool_idx, set_idx + 1, 0, 0));
+        return Some(at(pool_idx, set_idx + 1, 0, 0));
     }
     if pool_idx + 1 < pool_count {
-        return Some(format_witness_gc_cursor(pool_idx + 1, 0, 0, 0));
+        return Some(at(pool_idx + 1, 0, 0, 0));
     }
     None
 }
@@ -1907,5 +2005,193 @@ mod tests {
             !rustfs_utils::http::contains_key_str(&target_lock_change, PROTECTION),
             "replicated LWW lock update must strip stale PROTECTION"
         );
+    }
+
+    #[test]
+    fn witness_gc_cursor_roundtrips_and_rejects_malformed_inputs() {
+        let shard_cursor = WitnessGcCursor {
+            pool_idx: 1,
+            set_idx: 2,
+            cat_idx: 1,
+            shard: 0x0a,
+            disk_idx: 0,
+            after_entry: None,
+        };
+        let encoded_shard = format_witness_gc_cursor(&shard_cursor);
+        assert_eq!(encoded_shard, "1:2:1:0a");
+        assert_eq!(parse_witness_gc_cursor(&encoded_shard), Some(shard_cursor));
+
+        let disk_cursor = WitnessGcCursor {
+            pool_idx: 0,
+            set_idx: 1,
+            cat_idx: 2,
+            shard: 0xff,
+            disk_idx: 3,
+            after_entry: None,
+        };
+        let encoded_disk = format_witness_gc_cursor(&disk_cursor);
+        assert_eq!(encoded_disk, "0:1:2:ff:3");
+        assert_eq!(parse_witness_gc_cursor(&encoded_disk), Some(disk_cursor));
+
+        let entry_cursor = WitnessGcCursor {
+            pool_idx: 0,
+            set_idx: 0,
+            cat_idx: 1,
+            shard: 0x00,
+            disk_idx: 2,
+            after_entry: Some("v1-00000000-0000-0000-0000-000000000001".to_owned()),
+        };
+        let encoded_entry = format_witness_gc_cursor(&entry_cursor);
+        assert_eq!(encoded_entry, "0:0:1:00:2:v1-00000000-0000-0000-0000-000000000001");
+        assert_eq!(parse_witness_gc_cursor(&encoded_entry), Some(entry_cursor));
+
+        for malformed in [
+            "",
+            "0:0:3:00",
+            "0:0:1:0",
+            "0:0:1:zz",
+            "0:0:1:00:notanumber",
+            "0:0:1:00:1:",
+            "0:0:1:00:1:v1-a:extra",
+        ] {
+            assert_eq!(parse_witness_gc_cursor(malformed), None, "{malformed}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn witness_gc_resumes_mid_shard_across_drives_when_scan_budget_exhausted() {
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        assert_eq!(dirs.len(), 4);
+        let base_now = OffsetDateTime::now_utc();
+        let future_now = base_now + ADMIN_WITNESS_RETENTION + Duration::days(1);
+
+        let shard_uuid = |group: u8, seq: u32| -> Uuid {
+            let mut bytes = [0u8; 16];
+            bytes[0] = 0x00;
+            bytes[1] = group;
+            bytes[12..16].copy_from_slice(&seq.to_be_bytes());
+            Uuid::from_bytes(bytes)
+        };
+
+        // 180 unexpired release tokens in shard 00 on drives 0..3 (540 > WITNESS_GC_SCAN_BUDGET=512).
+        let mut unexpired_paths = Vec::new();
+        for (drive_idx, dir) in dirs[..3].iter().enumerate() {
+            for seq in 1..=180u32 {
+                let attempt = shard_uuid((drive_idx + 1) as u8, seq);
+                let rel = release_path(attempt);
+                let full = dir.path().join(RUSTFS_META_BUCKET).join(&rel);
+                std::fs::create_dir_all(full.parent().expect("shard dir")).expect("mkdir");
+                std::fs::write(&full, encode_release_token(attempt, future_now.unix_timestamp())).expect("write unexpired");
+                unexpired_paths.push((drive_idx, rel));
+            }
+        }
+
+        // 1 expired release token in shard 00 on drive 3.
+        let expired_attempt = shard_uuid(0xfe, 1);
+        let expired_rel = release_path(expired_attempt);
+        let expired_full = dirs[3].path().join(RUSTFS_META_BUCKET).join(&expired_rel);
+        std::fs::create_dir_all(expired_full.parent().expect("shard dir")).expect("mkdir");
+        std::fs::write(&expired_full, encode_release_token(expired_attempt, base_now.unix_timestamp())).expect("write expired");
+
+        let mut cursor = None;
+        let mut cursors_seen = Vec::new();
+        for _ in 0..8 {
+            cursor = store
+                .gc_admin_publication_witnesses_once(cursor, future_now)
+                .await
+                .expect("gc pass");
+            if let Some(next) = &cursor {
+                cursors_seen.push(next.clone());
+            } else {
+                break;
+            }
+        }
+        assert!(cursor.is_none(), "GC must terminate cleanly; last cursor: {cursor:?}");
+        assert!(!cursors_seen.is_empty(), "first pass must pause mid-shard when scan budget is reached");
+        let first_parsed = parse_witness_gc_cursor(&cursors_seen[0]).expect("parse mid-shard cursor");
+        assert_eq!(first_parsed.cat_idx, 1);
+        assert_eq!(first_parsed.shard, 0x00);
+        assert_eq!(first_parsed.disk_idx, 2);
+        assert!(first_parsed.after_entry.is_some());
+
+        assert!(
+            !expired_full.exists(),
+            "expired release token on drive 3 must be deleted after resuming mid-shard"
+        );
+        assert!(
+            dirs[3]
+                .path()
+                .join(RUSTFS_META_BUCKET)
+                .join(RELEASE_GC_HORIZON_PATH)
+                .is_file(),
+            "drive 3 must persist release GC horizon before deleting expired release token"
+        );
+        for (drive_idx, rel) in unexpired_paths {
+            assert!(
+                dirs[drive_idx].path().join(RUSTFS_META_BUCKET).join(&rel).is_file(),
+                "unexpired token on drive {drive_idx} ({rel}) must remain intact"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn witness_gc_resumes_mid_drive_past_scan_and_delete_budgets() {
+        let (dirs, store) = isolated_store_over_temp_disks().await;
+        let base_now = OffsetDateTime::now_utc();
+        let future_now = base_now + ADMIN_WITNESS_RETENTION + Duration::days(1);
+
+        let shard_uuid = |group: u8, seq: u32| -> Uuid {
+            let mut bytes = [0u8; 16];
+            bytes[0] = 0x00;
+            bytes[1] = group;
+            bytes[12..16].copy_from_slice(&seq.to_be_bytes());
+            Uuid::from_bytes(bytes)
+        };
+
+        let meta_root = dirs[0].path().join(RUSTFS_META_BUCKET);
+        // 1100 unexpired entries (> WITNESS_GC_SCAN_BUDGET=512 and > 1024) sorting ahead of trailing expired entries.
+        let mut unexpired_paths = Vec::with_capacity(1100);
+        for seq in 1..=1100u32 {
+            let attempt = shard_uuid(0x01, seq);
+            let rel = release_path(attempt);
+            let full = meta_root.join(&rel);
+            std::fs::create_dir_all(full.parent().expect("shard dir")).expect("mkdir");
+            std::fs::write(&full, encode_release_token(attempt, future_now.unix_timestamp())).expect("write unexpired");
+            unexpired_paths.push(rel);
+        }
+
+        // 70 expired trailing entries (> WITNESS_GC_DELETE_BUDGET=64) sorting after all unexpired entries.
+        let mut expired_paths = Vec::with_capacity(70);
+        for seq in 1..=70u32 {
+            let attempt = shard_uuid(0xff, seq);
+            let rel = release_path(attempt);
+            let full = meta_root.join(&rel);
+            std::fs::create_dir_all(full.parent().expect("shard dir")).expect("mkdir");
+            std::fs::write(&full, encode_release_token(attempt, base_now.unix_timestamp())).expect("write expired");
+            expired_paths.push(rel);
+        }
+
+        let mut cursor = None;
+        let mut passes = 0usize;
+        for _ in 0..20 {
+            passes += 1;
+            cursor = store
+                .gc_admin_publication_witnesses_once(cursor, future_now)
+                .await
+                .expect("gc pass");
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(cursor.is_none(), "GC must terminate cleanly; last cursor: {cursor:?}");
+        assert!(passes >= 4, "expected multiple bounded passes across scan + delete budgets, got {passes}");
+        for rel in expired_paths {
+            assert!(!meta_root.join(&rel).exists(), "trailing expired entry {rel} must be deleted");
+        }
+        for rel in unexpired_paths {
+            assert!(meta_root.join(&rel).is_file(), "unexpired entry {rel} must stay intact");
+        }
     }
 }

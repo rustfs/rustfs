@@ -499,6 +499,14 @@ impl RequestEnvelope {
             region: info.region.clone(),
             ..Default::default()
         });
+        #[cfg(test)]
+        if let Some(hooks) = self
+            .residual_extensions
+            .get::<crate::storage::sse::TestAuthorizationHooks>()
+            .cloned()
+        {
+            item.residual_extensions.insert(hooks);
+        }
         item
     }
 
@@ -641,6 +649,11 @@ impl RequestEnvelope {
     /// migrated; nothing should read it in the meantime.
     pub fn residual_extensions(&self) -> &Extensions {
         &self.residual_extensions
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_test_authorization_hooks(&mut self, hooks: crate::storage::sse::TestAuthorizationHooks) {
+        self.residual_extensions.insert(hooks);
     }
 }
 
