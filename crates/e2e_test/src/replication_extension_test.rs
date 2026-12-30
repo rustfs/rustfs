@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use crate::common::{
-    AdminTransport, RustFSTestEnvironment, admin_add_canned_policy_via, admin_attach_user_policy_via, admin_create_user,
-    awscurl_post_sts_form_urlencoded, build_test_s3_config, init_logging, local_http_client, parse_assume_role_credentials,
-    replication_fast_env, rustfs_binary_path, signed_request, signed_request_with_client, signed_request_with_session_token,
+    RustFSTestEnvironment, admin_ok, awscurl_post_sts_form_urlencoded, build_test_s3_config, init_logging, local_http_client,
+    parse_assume_role_credentials, replication_fast_env, rustfs_binary_path, signed_request, signed_request_with_client,
+    signed_request_with_session_token,
 };
 use crate::fake_s3_target::{
     FAKE_ACCESS_KEY, FAKE_SECRET_KEY, FakeS3Target, FaultAction as FakeTargetFault, Operation as FakeTargetOperation,
@@ -934,36 +934,30 @@ fn create_user_s3_client(env: &RustFSTestEnvironment, access_key: &str, secret_k
     env.create_s3_client_with_credentials(access_key, secret_key)
 }
 
-async fn admin_add_canned_policy(
+// These compatibility cases publish IAM after enabling site replication.
+// V5 explicitly rejects IAM publication on an active site replication group.
+async fn seed_federated_iam(
     env: &RustFSTestEnvironment,
     policy_name: &str,
     policy: &serde_json::Value,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    admin_add_canned_policy_via(
-        AdminTransport::Signed,
-        &env.admin_url(),
-        &env.access_key,
-        &env.secret_key,
-        policy_name,
-        &policy.to_string(),
-    )
-    .await
-}
-
-async fn admin_attach_policy_to_user(
-    env: &RustFSTestEnvironment,
-    policy_name: &str,
     username: &str,
+    secret: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    admin_attach_user_policy_via(
-        AdminTransport::Signed,
-        &env.admin_url(),
-        &env.access_key,
-        &env.secret_key,
-        policy_name,
-        username,
+    admin_ok(
+        env,
+        http::Method::PUT,
+        &format!("/rustfs/admin/v3/add-canned-policy?name={policy_name}"),
+        Some(policy.to_string()),
     )
-    .await
+    .await?;
+    admin_ok(
+        env,
+        http::Method::PUT,
+        &format!("/rustfs/admin/v3/add-user?accessKey={username}"),
+        Some(serde_json::json!({"secretKey":secret,"status":"enabled"}).to_string()),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn admin_update_group_members(
@@ -9106,9 +9100,14 @@ async fn test_site_replication_replicates_policy_backed_user_access_real_dual_no
             }
         ]
     });
-    admin_add_canned_policy(&source_env, policy_name, &policy).await?;
-    admin_create_user(&source_env, username, secret_key).await?;
-    admin_attach_policy_to_user(&source_env, policy_name, username).await?;
+    seed_federated_iam(&source_env, policy_name, &policy, username, secret_key).await?;
+    admin_ok(
+        &source_env,
+        http::Method::PUT,
+        &format!("/rustfs/admin/v3/set-user-or-group-policy?policyName={policy_name}&userOrGroup={username}&isGroup=false"),
+        None,
+    )
+    .await?;
 
     let target_user_client = create_user_s3_client(&target_env, username, secret_key);
     let fetched = wait_for_user_get_object(&target_user_client, bucket, key).await?;
@@ -9176,8 +9175,7 @@ async fn test_site_replication_replicates_group_policy_backed_access_real_dual_n
             }
         ]
     });
-    admin_add_canned_policy(&source_env, policy_name, &policy).await?;
-    admin_create_user(&source_env, username, secret_key).await?;
+    seed_federated_iam(&source_env, policy_name, &policy, username, secret_key).await?;
     admin_update_group_members(&source_env, group_name, &[username]).await?;
     admin_attach_policy_to_group(&source_env, policy_name, group_name).await?;
 
