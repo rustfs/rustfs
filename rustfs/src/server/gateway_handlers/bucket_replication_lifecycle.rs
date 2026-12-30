@@ -48,12 +48,7 @@ pub(super) const ROWS: &[OpRow] = &[
 impl Served for dto::GetBucketLifecycleConfiguration {
     const METRIC: S3Operation = S3Operation::GetBucketLifecycleConfiguration;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketLifecycleAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketLifecycleAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -76,12 +71,7 @@ impl Served for dto::GetBucketLifecycleConfiguration {
 impl Served for dto::GetBucketReplication {
     const METRIC: S3Operation = S3Operation::GetBucketReplication;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetReplicationConfigurationAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetReplicationConfigurationAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -100,12 +90,7 @@ impl Served for dto::GetBucketReplication {
 impl Served for dto::PutBucketReplication {
     const METRIC: S3Operation = S3Operation::PutBucketReplication;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutReplicationConfigurationAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutReplicationConfigurationAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -133,12 +118,7 @@ impl Served for dto::PutBucketReplication {
 impl Served for dto::DeleteBucketReplication {
     const METRIC: S3Operation = S3Operation::DeleteBucketReplication;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutReplicationConfigurationAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutReplicationConfigurationAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -158,12 +138,7 @@ impl Served for dto::DeleteBucketReplication {
 impl Served for dto::PutObjectLockConfiguration {
     const METRIC: S3Operation = S3Operation::PutObjectLockConfiguration;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketObjectLockConfigurationAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketObjectLockConfigurationAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -194,12 +169,7 @@ impl Served for dto::PutObjectLockConfiguration {
 impl Served for dto::GetObjectLockConfiguration {
     const METRIC: S3Operation = S3Operation::GetObjectLockConfiguration;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketObjectLockConfigurationAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketObjectLockConfigurationAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -218,12 +188,7 @@ impl Served for dto::GetObjectLockConfiguration {
 impl Served for dto::PutBucketLifecycleConfiguration {
     const METRIC: S3Operation = S3Operation::PutBucketLifecycleConfiguration;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketLifecycleAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketLifecycleAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -255,12 +220,7 @@ impl Served for dto::PutBucketLifecycleConfiguration {
 impl Served for dto::DeleteBucketLifecycle {
     const METRIC: S3Operation = S3Operation::DeleteBucketLifecycle;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketLifecycleAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketLifecycleAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
