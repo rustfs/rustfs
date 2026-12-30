@@ -50,8 +50,9 @@ macro_rules! preserve_read_headers {
         let encoding = input.response_content_encoding.is_none();
         let language = input.response_content_language.is_none();
         let content_type = input.response_content_type.is_none();
+        let expires = input.response_expires.is_none();
         move |mut answered: Answered<$facts>| {
-            use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_TYPE};
+            use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_TYPE, EXPIRES};
 
             let dto = &answered.output.dto;
             let headers = &mut answered.headers;
@@ -60,6 +61,7 @@ macro_rules! preserve_read_headers {
             preserve_opaque_header(headers, CONTENT_ENCODING, dto.content_encoding.as_deref().filter(|_| encoding));
             preserve_opaque_header(headers, CONTENT_LANGUAGE, dto.content_language.as_deref().filter(|_| language));
             preserve_opaque_header(headers, CONTENT_TYPE, dto.content_type.as_deref().filter(|_| content_type));
+            preserve_opaque_header(headers, EXPIRES, dto.expires.as_ref().map(AsRef::as_ref).filter(|_| expires));
             preserve_opaque_header(headers, AMZ_WEBSITE_REDIRECT_LOCATION, dto.website_redirect_location.as_deref());
             answered
         }
@@ -484,6 +486,102 @@ mod tests {
             };
             assert_eq!(error.code(), &code);
             assert_eq!(error.status_code(), Some(status));
+        }
+    }
+
+    #[test]
+    fn get_and_head_preserve_opaque_utf8_expires_and_honor_response_override() {
+        use rustfs_gateway_core::codec::OperationCodec;
+        use rustfs_gateway_core::{MetaView, TargetKind};
+        use rustfs_gateway_http::{Limits, WireRequest};
+        use rustfs_gateway_types::{NamePolicy, Timestamp};
+
+        fn encode_resp<O: OperationCodec>(method: http::Method, uri: &str, response: Resp<O>) -> http::HeaderMap {
+            let req = http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(http::header::HOST, "s3.example.com")
+                .body(())
+                .expect("valid request");
+            let wire = WireRequest::accept(req, &Limits::default()).expect("wire request");
+            let meta = MetaView::addressed_with(&wire, TargetKind::Object, None, &NamePolicy::default()).expect("meta");
+            let (answer, status, extra_headers, positions) = response.into_encoding_parts();
+            let rustfs_gateway_core::Answer::Settled(output) = answer else {
+                panic!("expected settled response");
+            };
+            let mut encoded = O::encode_with_order(output, &meta, status, positions.as_deref()).expect("encode response");
+            encoded
+                .append_extra_headers(extra_headers)
+                .expect("extra headers must not collide with encoder or response-* overrides");
+            encoded.headers
+        }
+
+        let utf8_expires = "été-2030";
+        let ascii_expires = "Wed, 21 Oct 2037 07:28:00 GMT";
+        let override_query = "/bucket/key?response-expires=Tue%2C%2014%20Nov%202023%2022%3A13%3A20%20GMT";
+        let override_rendered = "Tue, 14 Nov 2023 22:13:20 GMT";
+        let override_ts = Timestamp::from_secs(1_700_000_000);
+
+        // GET: UTF-8 Expires preserved without override, replaced cleanly with override, ASCII without duplicate, controls dropped.
+        for (stored, response_expires, uri, expected) in [
+            (utf8_expires, None, "/bucket/key", Some(utf8_expires.as_bytes())),
+            (utf8_expires, Some(override_ts), override_query, Some(override_rendered.as_bytes())),
+            (ascii_expires, None, "/bucket/key", Some(ascii_expires.as_bytes())),
+            ("été\r\n2030", None, "/bucket/key", None),
+            ("été\0expiry", None, "/bucket/key", None),
+        ] {
+            let input = dto::GetObjectInput {
+                response_expires,
+                ..Default::default()
+            };
+            let preserve = preserve_read_headers!(&input, GetObjectOutputFacts);
+            let answered = preserve(Answered::new(GetObjectOutputFacts {
+                dto: dto::GetObjectOutput {
+                    expires: Some(stored.to_owned().into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }));
+            let headers = encode_resp(http::Method::GET, uri, get_response(answered).expect("get response"));
+            assert_eq!(
+                headers.get(http::header::EXPIRES).map(http::HeaderValue::as_bytes),
+                expected,
+                "GET {stored:?} {uri}"
+            );
+            if expected.is_some() {
+                assert_eq!(headers.get_all(http::header::EXPIRES).iter().count(), 1, "GET {stored:?} {uri}");
+            }
+        }
+
+        // HEAD: UTF-8 Expires preserved without override, replaced cleanly with override, ASCII without duplicate, controls dropped.
+        for (stored, response_expires, uri, expected) in [
+            (utf8_expires, None, "/bucket/key", Some(utf8_expires.as_bytes())),
+            (utf8_expires, Some(override_ts), override_query, Some(override_rendered.as_bytes())),
+            (ascii_expires, None, "/bucket/key", Some(ascii_expires.as_bytes())),
+            ("été\r\n2030", None, "/bucket/key", None),
+            ("été\0expiry", None, "/bucket/key", None),
+        ] {
+            let input = dto::HeadObjectInput {
+                response_expires,
+                ..Default::default()
+            };
+            let preserve = preserve_read_headers!(&input, HeadObjectOutputFacts);
+            let answered = preserve(Answered::new(HeadObjectOutputFacts {
+                dto: dto::HeadObjectOutput {
+                    expires: Some(stored.to_owned().into()),
+                    ..Default::default()
+                },
+                etag: None,
+            }));
+            let headers = encode_resp(http::Method::HEAD, uri, head_response(answered).expect("head response"));
+            assert_eq!(
+                headers.get(http::header::EXPIRES).map(http::HeaderValue::as_bytes),
+                expected,
+                "HEAD {stored:?} {uri}"
+            );
+            if expected.is_some() {
+                assert_eq!(headers.get_all(http::header::EXPIRES).iter().count(), 1, "HEAD {stored:?} {uri}");
+            }
         }
     }
 }
