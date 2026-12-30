@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::admin::handlers::operation_claims_v5::{TERMINAL_RETENTION, list_operation_ids, write_bounded_operation_record};
-use crate::storage::storage_api::{StorageObjectOptions, contract::object::HTTPPreconditions, ecstore_config::com};
+use crate::admin::handlers::operation_claims_v5::{
+    TERMINAL_RETENTION, list_operation_ids, read_bounded_operation_record, record_write_preconditions,
+    write_bounded_operation_record,
+};
 use rustfs_s3_types::s3_error;
 use time::format_description::well_known::Rfc3339;
 
@@ -41,29 +43,19 @@ impl Key {
         if store.id.is_nil() || store.id != self.deployment {
             return Err(unavailable());
         }
-        let (raw, info) = match com::read_config_limited_preserve_empty_with_metadata_opts(
-            store.clone(),
-            &self.path(),
-            &StorageObjectOptions::default(),
-            MAX_RECORD_BYTES,
-        )
+        read_bounded_operation_record(store, &self.path(), MAX_RECORD_BYTES, unavailable, |record: &Record| {
+            if record.version != 1
+                || record.key != self
+                || record
+                    .outcome
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.finished < record.created)
+            {
+                return Err(unavailable());
+            }
+            Ok(())
+        })
         .await
-        {
-            Ok(value) => value,
-            Err(StorageError::ConfigNotFound) => return Ok(None),
-            Err(_) => return Err(unavailable()),
-        };
-        let record: Record = serde_json::from_slice(&raw).map_err(|_| unavailable())?;
-        if record.version != 1
-            || record.key != self
-            || record
-                .outcome
-                .as_ref()
-                .is_some_and(|outcome| outcome.finished < record.created)
-        {
-            return Err(unavailable());
-        }
-        Ok(Some((record, info.etag.filter(|tag| !tag.is_empty()).ok_or_else(unavailable)?)))
     }
 }
 
@@ -139,11 +131,7 @@ impl Record {
     }
 
     async fn save(&self, store: &Arc<ECStore>, previous: Option<String>) -> S3Result<String> {
-        let conditions = HTTPPreconditions {
-            if_none_match: previous.is_none().then(|| "*".to_owned()),
-            if_match: previous,
-            ..Default::default()
-        };
+        let conditions = record_write_preconditions(previous);
         // A lost acknowledgement must not result in a second admission.
         let written = write_bounded_operation_record(store.clone(), &self.key.path(), self, conditions, MAX_RECORD_BYTES).await;
         if written.is_err() && self.outcome.is_none() {

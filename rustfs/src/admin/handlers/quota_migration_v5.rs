@@ -23,8 +23,7 @@ use crate::admin::storage_api::bucket::{
 use crate::admin::utils::owned_json_response;
 use crate::storage::helper::spawn_detached_mutation_owner;
 use crate::storage::storage_api::{
-    ECStore, StorageObjectOptions, ecstore_error::Error as StorageError, ecstore_object::WriteCommitGuard,
-    with_config_object_write_lock,
+    ECStore, ecstore_error::Error as StorageError, ecstore_object::WriteCommitGuard, with_config_object_write_lock,
 };
 use futures::{StreamExt as _, stream};
 use http::StatusCode;
