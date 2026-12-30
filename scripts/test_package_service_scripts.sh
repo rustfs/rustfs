@@ -424,6 +424,25 @@ printf '%s\n' 'MINIO_VOLUMES=/srv/minio-vol' > "${test_tmp}/etc/default/rustfs"
 run_script after-install configure 1.0.1
 grep -Fxq 'ReadWritePaths=-/srv/minio-vol' "$dropin_file"
 
+# Canonical RUSTFS_* keys override the matching MINIO_* aliases, including queue dirs.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+MINIO_VOLUMES=/srv/legacy-vol
+RUSTFS_VOLUMES=/srv/new-vol
+MINIO_NOTIFY_WEBHOOK_QUEUE_DIR=/srv/legacy-queue
+RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR=/srv/new-queue
+MINIO_AUDIT_WEBHOOK_QUEUE_DIR=/srv/legacy-audit
+RUSTFS_AUDIT_WEBHOOK_QUEUE_DIR=""
+MINIO_NOTIFY_MQTT_QUEUE_DIR=/srv/minio-mqtt
+ENVEOF
+run_script after-install configure 1.0.1
+grep -Fxq 'ReadWritePaths=-/srv/new-vol' "$dropin_file"
+grep -Fxq 'ReadWritePaths=-/srv/new-queue' "$dropin_file"
+grep -Fxq 'ReadWritePaths=-/srv/minio-mqtt' "$dropin_file"
+if grep -Eq '/srv/legacy-vol|/srv/legacy-queue|/srv/legacy-audit' "$dropin_file"; then
+  echo "FAIL: after-install retained an overridden MINIO_* alias path" >&2
+  exit 1
+fi
+
 # Hex range padding follows RustFS: leading-zero starts keep the end width,
 # unprefixed starts do not gain a leading zero, and letter case follows the range.
 cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
@@ -929,6 +948,24 @@ RUSTFS_VOLUMES=""
 ENVEOF
 run_script refresh-paths
 [[ ! -e $dropin_file ]]
+
+# An overridden MINIO queue alias must not grant a path or fail refresh.
+cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'
+MINIO_NOTIFY_WEBHOOK_QUEUE_DIR=/var/lib/legacy-queue
+RUSTFS_NOTIFY_WEBHOOK_QUEUE_DIR=/srv/new-queue
+ENVEOF
+run_script refresh-paths
+grep -Fxq 'ReadWritePaths=-/srv/new-queue' "$dropin_file"
+if grep -Fq '/var/lib/legacy-queue' "$dropin_file"; then
+  echo "FAIL: refresh retained an overridden MINIO queue alias" >&2
+  exit 1
+fi
+run_script after-install configure 1.0.1
+grep -Fxq 'ReadWritePaths=-/srv/new-queue' "$dropin_file"
+if grep -Fq '/var/lib/legacy-queue' "$dropin_file"; then
+  echo "FAIL: package upgrade retained an overridden MINIO queue alias" >&2
+  exit 1
+fi
 
 # A later package upgrade must keep the last-assignment drop-in written by refresh.
 cat > "${test_tmp}/etc/default/rustfs" <<'ENVEOF'

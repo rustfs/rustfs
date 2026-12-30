@@ -757,7 +757,7 @@ END {
     }
     for (saved_i = 1; saved_i <= saved_count; saved_i++) {
         key = saved_keys[saved_i]
-        if (key == "MINIO_VOLUMES" && ("RUSTFS_VOLUMES" in saved_values)) continue
+        if (substr(key, 1, 6) == "MINIO_" && (("RUSTFS_" substr(key, 7)) in saved_values)) continue
         process_assignment(key, saved_values[key])
         if (parse_fatal) exit 2
     }
