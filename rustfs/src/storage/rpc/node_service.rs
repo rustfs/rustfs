@@ -48,6 +48,10 @@ use rustfs_config::{HEAL_SUB_SYS, SCANNER_SUB_SYS};
 use rustfs_filemeta::MetacacheReader;
 use rustfs_iam::store::UserType;
 use rustfs_lock::LockClient;
+use rustfs_madmin::health::{
+    get_cpus, get_mem_info, get_os_info, get_partitions, get_proc_info, get_sys_config, get_sys_errors, get_sys_services,
+};
+use rustfs_madmin::net::get_net_info;
 use rustfs_protos::{
     CanonicalMutationBody,
     models::{PingBody, PingBodyBuilder},
@@ -2416,39 +2420,87 @@ impl Node for NodeService {
         self.handle_server_info(_request).await
     }
 
-    async fn get_cpus(&self, _request: Request<GetCpusRequest>) -> Result<Response<GetCpusResponse>, Status> {
-        self.handle_get_cpus(_request).await
+    async fn get_cpus(&self, request: Request<GetCpusRequest>) -> Result<Response<GetCpusResponse>, Status> {
+        drop(request);
+        let (success, cpus, error_info) = health::encode_info(&get_cpus());
+        Ok(Response::new(GetCpusResponse {
+            success,
+            cpus,
+            error_info,
+        }))
     }
 
-    async fn get_net_info(&self, _request: Request<GetNetInfoRequest>) -> Result<Response<GetNetInfoResponse>, Status> {
-        self.handle_get_net_info(_request).await
+    async fn get_net_info(&self, request: Request<GetNetInfoRequest>) -> Result<Response<GetNetInfoResponse>, Status> {
+        drop(request);
+        let (success, net_info, error_info) = health::collect_local_info(|addr| get_net_info(addr, "")).await;
+        Ok(Response::new(GetNetInfoResponse {
+            success,
+            net_info,
+            error_info,
+        }))
     }
 
-    async fn get_partitions(&self, _request: Request<GetPartitionsRequest>) -> Result<Response<GetPartitionsResponse>, Status> {
-        self.handle_get_partitions(_request).await
+    async fn get_partitions(&self, request: Request<GetPartitionsRequest>) -> Result<Response<GetPartitionsResponse>, Status> {
+        drop(request);
+        let (success, partitions, error_info) = health::encode_info(&get_partitions());
+        Ok(Response::new(GetPartitionsResponse {
+            success,
+            partitions,
+            error_info,
+        }))
     }
 
-    async fn get_os_info(&self, _request: Request<GetOsInfoRequest>) -> Result<Response<GetOsInfoResponse>, Status> {
-        self.handle_get_os_info(_request).await
+    async fn get_os_info(&self, request: Request<GetOsInfoRequest>) -> Result<Response<GetOsInfoResponse>, Status> {
+        drop(request);
+        let (success, os_info, error_info) = health::encode_info(&get_os_info());
+        Ok(Response::new(GetOsInfoResponse {
+            success,
+            os_info,
+            error_info,
+        }))
     }
 
     async fn get_se_linux_info(
         &self,
-        _request: Request<GetSeLinuxInfoRequest>,
+        request: Request<GetSeLinuxInfoRequest>,
     ) -> Result<Response<GetSeLinuxInfoResponse>, Status> {
-        self.handle_get_se_linux_info(_request).await
+        drop(request);
+        let (success, sys_services, error_info) = health::collect_local_info(get_sys_services).await;
+        Ok(Response::new(GetSeLinuxInfoResponse {
+            success,
+            sys_services,
+            error_info,
+        }))
     }
 
-    async fn get_sys_config(&self, _request: Request<GetSysConfigRequest>) -> Result<Response<GetSysConfigResponse>, Status> {
-        self.handle_get_sys_config(_request).await
+    async fn get_sys_config(&self, request: Request<GetSysConfigRequest>) -> Result<Response<GetSysConfigResponse>, Status> {
+        drop(request);
+        let (success, sys_config, error_info) = health::collect_local_info(get_sys_config).await;
+        Ok(Response::new(GetSysConfigResponse {
+            success,
+            sys_config,
+            error_info,
+        }))
     }
 
-    async fn get_sys_errors(&self, _request: Request<GetSysErrorsRequest>) -> Result<Response<GetSysErrorsResponse>, Status> {
-        self.handle_get_sys_errors(_request).await
+    async fn get_sys_errors(&self, request: Request<GetSysErrorsRequest>) -> Result<Response<GetSysErrorsResponse>, Status> {
+        drop(request);
+        let (success, sys_errors, error_info) = health::collect_local_info(get_sys_errors).await;
+        Ok(Response::new(GetSysErrorsResponse {
+            success,
+            sys_errors,
+            error_info,
+        }))
     }
 
-    async fn get_mem_info(&self, _request: Request<GetMemInfoRequest>) -> Result<Response<GetMemInfoResponse>, Status> {
-        self.handle_get_mem_info(_request).await
+    async fn get_mem_info(&self, request: Request<GetMemInfoRequest>) -> Result<Response<GetMemInfoResponse>, Status> {
+        drop(request);
+        let (success, mem_info, error_info) = health::collect_local_info(get_mem_info).await;
+        Ok(Response::new(GetMemInfoResponse {
+            success,
+            mem_info,
+            error_info,
+        }))
     }
 
     async fn get_metrics(&self, request: Request<GetMetricsRequest>) -> Result<Response<GetMetricsResponse>, Status> {
@@ -2459,8 +2511,14 @@ impl Node for NodeService {
         self.handle_get_live_events(request).await
     }
 
-    async fn get_proc_info(&self, _request: Request<GetProcInfoRequest>) -> Result<Response<GetProcInfoResponse>, Status> {
-        self.handle_get_proc_info(_request).await
+    async fn get_proc_info(&self, request: Request<GetProcInfoRequest>) -> Result<Response<GetProcInfoResponse>, Status> {
+        drop(request);
+        let (success, proc_info, error_info) = health::collect_local_info(get_proc_info).await;
+        Ok(Response::new(GetProcInfoResponse {
+            success,
+            proc_info,
+            error_info,
+        }))
     }
 
     async fn start_profiling(
