@@ -1082,6 +1082,12 @@ cp "$dropin_file" "${test_tmp}/unmanaged-before"
 : > "${test_tmp}/etc/default/rustfs"
 run_script after-install configure 1.0.1
 cmp "${test_tmp}/unmanaged-before" "$dropin_file"
+for arg in remove purge 0; do
+  : > "$PACKAGE_SCRIPT_LOG"
+  run_script after-remove "$arg"
+  cmp "${test_tmp}/unmanaged-before" "$dropin_file"
+  [[ ! -s $PACKAGE_SCRIPT_LOG ]]
+done
 
 # An unmanaged file created concurrently at an absent destination is not replaced.
 rm "$dropin_file"

@@ -931,9 +931,12 @@ SCRIPT
     cat <<'SCRIPT'
 case ${1:-} in
     0|remove|purge)
-        if [ -f "$dropin_file" ] && [ ! -L "$dropin_file" ] && [ ! -L "$dropin_dir" ] && grep -Fq "$dropin_marker" "$dropin_file"; then
-            mark_unit_changed
-            rm -f "$dropin_file"
+        if [ -f "$dropin_file" ] && [ ! -L "$dropin_file" ] && [ ! -L "$dropin_dir" ]; then
+            IFS= read -r first_line < "$dropin_file" || first_line=
+            if [ "$first_line" = "$dropin_marker" ]; then
+                mark_unit_changed
+                rm -f "$dropin_file"
+            fi
         fi
         ;;
     disappear|deconfigure) ;;
