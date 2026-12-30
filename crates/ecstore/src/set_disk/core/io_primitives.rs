@@ -265,11 +265,18 @@ pub(in crate::set_disk) fn is_confirmed_missing_part_error(err: Option<&str>) ->
 /// Aggregates the optional local content digest across peers that agree on the
 /// base part identity. Older peers omit the extension (`None`); an empty
 /// string is an explicit marker that the public ETag is opaque and has no
-/// resolvable local digest. Conflicting digests fail the part closed.
+/// resolvable local digest.
+///
+/// The winner must carry at least `read_quorum` votes and a strict majority
+/// of the peers that reported a digest, so one stale peer cannot veto
+/// `N - 1` agreeing peers and a single peer cannot disable verification on
+/// its own. Disagreement without a strict-majority quorum fails closed; a
+/// single unreplicated value below quorum is dropped so the reader keeps the
+/// legacy ETag-based verification.
 #[derive(Clone, Default)]
 struct PartContentDigestVote {
-    digest: Option<String>,
-    conflict: bool,
+    votes: HashMap<String, usize>,
+    voters: usize,
 }
 
 impl PartContentDigestVote {
@@ -277,10 +284,38 @@ impl PartContentDigestVote {
         let Some(digest) = digest else {
             return;
         };
-        match self.digest.as_deref() {
-            Some(agreed) => self.conflict |= agreed != digest,
-            None => self.digest = Some(digest.to_owned()),
+        self.voters += 1;
+        *self.votes.entry(digest.to_owned()).or_default() += 1;
+    }
+
+    fn resolve(&self, read_quorum: usize) -> disk::error::Result<Option<String>> {
+        let mut winner: Option<(&str, usize)> = None;
+        let mut tied = false;
+        for (digest, &votes) in &self.votes {
+            match winner {
+                Some((_, best)) if votes > best => {
+                    winner = Some((digest.as_str(), votes));
+                    tied = false;
+                }
+                Some((_, best)) if votes == best => tied = true,
+                None => winner = Some((digest.as_str(), votes)),
+                _ => {}
+            }
         }
+        let Some((digest, votes)) = winner else {
+            return Ok(None);
+        };
+        if !tied && votes >= read_quorum && votes > self.voters - votes {
+            return Ok(Some(digest.to_owned()));
+        }
+        if self.votes.len() == 1 {
+            // A lone value below quorum (for example one upgraded peer
+            // returning an explicit empty marker next to pre-upgrade peers)
+            // must neither disable verification nor fail an otherwise
+            // readable part.
+            return Ok(None);
+        }
+        Err(DiskError::ErasureReadQuorum)
     }
 }
 
@@ -335,12 +370,10 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
             && same > (present - same).max(missing)
             && let Some(first) = first
         {
-            if content_digest.conflict {
-                return Err(DiskError::ErasureReadQuorum);
-            }
+            let content_digest = content_digest.resolve(read_quorum)?;
             let mut part = std::mem::take(first);
             part.encrypted_etag = protected >= read_quorum;
-            part.content_digest = content_digest.digest;
+            part.content_digest = content_digest;
             return Ok(part);
         }
     }
@@ -413,14 +446,12 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
         && count > (present_count - count).max(missing_count)
         && let Some(parts) = &mut responses[disk_idx]
     {
-        if best_content_digest.conflict {
-            return Err(DiskError::ErasureReadQuorum);
-        }
+        let content_digest = best_content_digest.resolve(read_quorum)?;
         let mut part = std::mem::take(&mut parts[part_idx]);
         // Older peers may omit the extension while agreeing on the part itself.
         // Require independent proof quorum without reducing part availability.
         part.encrypted_etag = protected_count >= read_quorum;
-        part.content_digest = best_content_digest.digest;
+        part.content_digest = content_digest;
         return Ok(part);
     }
 
@@ -17522,8 +17553,23 @@ mod tests {
             .expect("2 upgraded + 2 pre-upgrade peers must remain readable");
         assert_eq!(part.content_digest.as_deref(), Some(digest_a.as_str()));
 
-        // A single upgraded peer is unambiguous while all pre-upgrade peers omit
-        // the extension; the agreed digest is still propagated post-quorum.
+        // One stale conflicting digest must not veto the agreeing majority.
+        let stale = ObjectPartInfo {
+            content_digest: Some(digest_b.clone()),
+            ..base.clone()
+        };
+        let mut responses = vec![
+            Some(vec![updated.clone()]),
+            Some(vec![base.clone()]),
+            Some(vec![updated.clone()]),
+            Some(vec![stale]),
+        ];
+        let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
+            .expect("a strict majority of reported digests must win over one stale peer");
+        assert_eq!(part.content_digest.as_deref(), Some(digest_a.as_str()));
+
+        // A single explicit empty marker below quorum must not disable
+        // verification for every reader.
         let mut responses = vec![
             Some(vec![ObjectPartInfo {
                 content_digest: Some(String::new()),
@@ -17533,23 +17579,72 @@ mod tests {
             Some(vec![base.clone()]),
         ];
         let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
-            .expect("an explicit empty marker from one upgraded peer is preserved");
+            .expect("a lone empty marker must not make the part unreadable");
+        assert_eq!(part.content_digest, None);
+
+        // An empty marker reported by a quorum is an explicit agreement to
+        // skip local digest verification.
+        let mut responses = vec![
+            Some(vec![ObjectPartInfo {
+                content_digest: Some(String::new()),
+                ..base.clone()
+            }]),
+            Some(vec![ObjectPartInfo {
+                content_digest: Some(String::new()),
+                ..base.clone()
+            }]),
+            Some(vec![base]),
+        ];
+        let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
+            .expect("a quorum-agreed empty marker stays readable");
         assert_eq!(part.content_digest.as_deref(), Some(""));
 
+        // A 2 vs 2 digest split has no strict-majority quorum winner and must
+        // fail closed.
         let conflicting = ObjectPartInfo {
             content_digest: Some(digest_b),
             ..updated.clone()
         };
         let mut responses = vec![
             Some(vec![updated.clone()]),
-            Some(vec![base.clone()]),
+            Some(vec![conflicting.clone()]),
             Some(vec![updated]),
-            Some(vec![base]),
             Some(vec![conflicting]),
         ];
         let err = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
-            .expect_err("conflicting non-empty digests on the winning part identity must fail closed");
+            .expect_err("a 2 vs 2 digest split must fail closed");
         assert_eq!(err, DiskError::ErasureReadQuorum);
+    }
+
+    #[test]
+    fn resolve_read_part_elects_strict_majority_content_digest_in_slow_path() {
+        let digest_a = "a".repeat(32);
+        let digest_b = "b".repeat(32);
+        let majority = ObjectPartInfo {
+            content_digest: Some(digest_a.clone()),
+            ..read_part_test_part(1, "etag-a")
+        };
+        let stale = ObjectPartInfo {
+            content_digest: Some(digest_b.clone()),
+            ..read_part_test_part(1, "etag-a")
+        };
+        let outsider = ObjectPartInfo {
+            content_digest: Some(digest_b),
+            ..read_part_test_part(1, "etag-b")
+        };
+        // The first present response belongs to a minority base identity, so
+        // the fast path declines and the slow path groups candidates before
+        // electing the digest among the winning identity's voters.
+        let mut responses = vec![
+            Some(vec![outsider]),
+            Some(vec![majority.clone()]),
+            Some(vec![stale]),
+            Some(vec![majority]),
+        ];
+        let part = resolve_read_part_from_responses("bucket", "upload/part.1.meta", 1, 0, 1, &mut responses, 2)
+            .expect("the winning identity's strict digest majority must be elected");
+        assert_eq!(part.etag, "etag-a");
+        assert_eq!(part.content_digest.as_deref(), Some(digest_a.as_str()));
     }
 
     #[test]

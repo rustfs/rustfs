@@ -858,12 +858,20 @@ fn dangling_read_not_found(
 /// A shard snapshot retained while the GET holds the namespace read lock.
 /// In-memory readers already own their Bytes; streaming local readers keep a
 /// separate read-only file descriptor so a later concurrent overwrite/delete
-/// cannot replace the inode being replayed.
+/// cannot replace the inode being replayed. The disk is retained next to the
+/// descriptor so replay seeks and reads stay under that drive's health,
+/// admission and timeout gates.
 #[derive(Clone)]
 enum PrefixReplaySource {
     Memory { bytes: Bytes, base_offset: usize },
-    File(Arc<std::fs::File>),
+    File { file: Arc<std::fs::File>, disk: DiskStore },
 }
+
+/// Upper bound for retaining replay snapshots before the GET returns its
+/// reader. Opening a descriptor on a healthy local drive is fast; a stalled
+/// mount must not delay the first response byte, and a capture that overruns
+/// this budget falls back to the bounded owned-replay path.
+const PREFIX_REPLAY_SNAPSHOT_CAPTURE_BUDGET: Duration = Duration::from_millis(500);
 
 /// Recomputes an already-delivered codec prefix from retained shard snapshots
 /// when a later stripe reaches exact quorum. The healthy codec path retains no
@@ -914,9 +922,12 @@ impl PartReplayVerifier for CodecPartPrefixReplay {
 }
 
 /// Capture one replay source per present shard while the namespace read lock
-/// is still held. Returns None if any present disk cannot be captured, so the
-/// reader falls back to the bounded owned-replay path instead of reopening a
-/// path after the lock is released.
+/// is still held. In-memory readers reuse their owned bytes immediately;
+/// retained local descriptors are opened concurrently through the disk
+/// wrapper's health, admission and timeout gates under a short capture
+/// budget. Returns None if any present shard cannot be captured in time, so
+/// the reader falls back to the bounded owned-replay path instead of stalling
+/// the first byte or reopening a path after the lock is released.
 #[allow(clippy::too_many_arguments)]
 async fn capture_prefix_replay_sources(
     bucket: &str,
@@ -939,7 +950,8 @@ async fn capture_prefix_replay_sources(
         frame_size,
         checksum_algo.clone(),
     );
-    let mut sources = Vec::with_capacity(total);
+    let mut sources: Vec<Option<PrefixReplaySource>> = Vec::with_capacity(total);
+    let mut pending: Vec<(usize, DiskStore, String)> = Vec::new();
     let mut captured = 0usize;
     for idx in 0..total {
         let file = files.get(idx);
@@ -951,40 +963,61 @@ async fn capture_prefix_replay_sources(
         }
         let reader = readers.get(idx).and_then(Option::as_ref);
 
-        let source = if let Some(bytes) = inline {
-            Some(PrefixReplaySource::Memory {
+        if let Some(bytes) = inline {
+            sources.push(Some(PrefixReplaySource::Memory {
                 bytes: bytes.clone(),
                 base_offset: 0,
-            })
-        } else if let Some(reader) = reader
+            }));
+            captured += 1;
+            continue;
+        }
+        if let Some(reader) = reader
             && let crate::io_support::bitrot::ShardReader::InMemory(cursor) = reader.inner_ref()
         {
-            Some(PrefixReplaySource::Memory {
+            sources.push(Some(PrefixReplaySource::Memory {
                 bytes: cursor.get_ref().clone(),
                 base_offset: full_physical_offset,
-            })
-        } else {
-            None
-        };
-        let source = match source {
-            Some(source) => source,
-            None => {
-                // Never bypass the original reader setup: if that disk was
-                // not opened/available then, this shard is not a replay
-                // source either.
-                reader?;
-                let disk = disk?;
-                let file = file?;
-                let path = disk_shard_path(object, file, part_number)?;
-                match disk.open_local_read_snapshot(bucket, &path).await {
-                    Some(Ok(file)) => PrefixReplaySource::File(Arc::new(file)),
-                    _ => return None,
-                }
-            }
-        };
-        captured += 1;
-        sources.push(Some(source));
+            }));
+            captured += 1;
+            continue;
+        }
+
+        // Never bypass the original reader setup: if that disk was not
+        // opened/available then, this shard is not a replay source either.
+        reader?;
+        let disk_store = disks.get(idx).and_then(Option::as_ref)?;
+        let file = file?;
+        let path = disk_shard_path(object, file, part_number)?;
+        sources.push(None);
+        pending.push((idx, Arc::clone(disk_store), path));
     }
+
+    if !pending.is_empty() {
+        let captures = {
+            let opens = pending
+                .iter()
+                .map(|(_, disk, path)| async move { disk.open_local_read_snapshot(bucket, path).await });
+            tokio::time::timeout(PREFIX_REPLAY_SNAPSHOT_CAPTURE_BUDGET, futures::future::join_all(opens))
+                .await
+                .ok()?
+        };
+        for ((idx, disk, _), capture) in pending.into_iter().zip(captures) {
+            match capture {
+                Some(Ok(file)) => {
+                    sources[idx] = Some(PrefixReplaySource::File {
+                        file: Arc::new(file),
+                        disk,
+                    });
+                    captured += 1;
+                }
+                // A present shard that cannot retain a descriptor makes the
+                // snapshot incomplete: fall back to owned replay rather than
+                // risking a replay quorum failure mid-prefix.
+                _ => return None,
+            }
+        }
+    }
+
     (captured > 0).then_some(sources)
 }
 
@@ -1045,30 +1078,25 @@ impl CodecPartPrefixReplay {
                         self.skip_verify_bitrot,
                     )
                 }
-                PrefixReplaySource::File(file) => {
-                    let Ok(clone) = file.try_clone() else {
-                        readers.push(None);
-                        continue;
-                    };
-                    let mut file = tokio::fs::File::from_std(clone);
+                PrefixReplaySource::File { file, disk } => {
                     let Ok(seek) = u64::try_from(physical_offset) else {
                         readers.push(None);
                         continue;
                     };
-                    if tokio::io::AsyncSeekExt::seek(&mut file, std::io::SeekFrom::Start(seek))
-                        .await
-                        .is_err()
-                    {
-                        readers.push(None);
-                        continue;
-                    }
                     let Ok(limit) = u64::try_from(physical_length) else {
                         readers.push(None);
                         continue;
                     };
-                    let reader = tokio::io::AsyncReadExt::take(file, limit);
+                    let Some(reader) = disk.open_local_snapshot_replay_reader(file, seek, limit).await else {
+                        readers.push(None);
+                        continue;
+                    };
+                    let Ok(reader) = reader else {
+                        readers.push(None);
+                        continue;
+                    };
                     coding::BitrotReader::new_with_frame_size(
-                        crate::io_support::bitrot::ShardReader::Stream(Box::new(reader)),
+                        crate::io_support::bitrot::ShardReader::Stream(reader),
                         shard_size,
                         self.frame_size,
                         self.checksum_algo.clone(),
@@ -1089,7 +1117,11 @@ impl CodecPartPrefixReplay {
             self.part_offset,
             self.part_size,
             None,
-        );
+        )
+        // The replay snapshot has no deferred stripe handles to realign a
+        // parity reader first engaged mid-prefix, so every captured reader
+        // advances in lockstep from stripe 0 even under the demand-bound gate.
+        .with_all_shards_engaged();
         let engine = build_get_codec_streaming_decode_engine(self.erasure.clone())?;
         let shard_len = engine.block_size().div_ceil(engine.data_shards());
         let mut workspace = engine.prepare_workspace(shard_len)?;
@@ -14338,6 +14370,73 @@ mod tests {
         assert!(outcome.exact_quorum);
         assert_eq!(writer.finish_digest(), Some(expected_two_stripe));
         assert_eq!(out, two_stripe_payload);
+    }
+
+    /// Replay snapshots are fresh readers without deferred stripe handles. Under
+    /// the data-shards-only gate a parity reader first needed after stripe 0
+    /// must already be aligned, otherwise a data shard that fails mid-prefix
+    /// cannot be reconstructed and verified.
+    #[tokio::test]
+    async fn prefix_replay_reconstructs_late_data_failure_with_aligned_parity_under_demand_bound() {
+        const DATA_SHARDS: usize = 2;
+        const PARITY_SHARDS: usize = 2;
+        const BLOCK_SIZE: usize = 64;
+        let hash_algo = HashAlgorithm::HighwayHash256S;
+        let erasure = coding::Erasure::new(DATA_SHARDS, PARITY_SHARDS, BLOCK_SIZE);
+        let shard_size = erasure.shard_size();
+        let frame_size = shard_size;
+        let data: Vec<u8> = (0..=191u8).collect();
+        let mut shard_bytes = vec![Vec::new(); DATA_SHARDS + PARITY_SHARDS];
+        for block in data.chunks(BLOCK_SIZE) {
+            for (bytes, shard) in shard_bytes
+                .iter_mut()
+                .zip(erasure.encode_data(block).expect("encode replay stripe"))
+            {
+                bytes.extend_from_slice(&shard);
+            }
+        }
+
+        let hash_size = hash_algo.size();
+        let mut sources = Vec::with_capacity(DATA_SHARDS + PARITY_SHARDS);
+        for (index, shard) in shard_bytes.iter().enumerate() {
+            let mut writer = BitrotWriter::new(Cursor::new(Vec::new()), shard_size, hash_algo.clone());
+            for chunk in shard.chunks(shard_size) {
+                writer.write(chunk).await.expect("encode bitrot stripe");
+            }
+            let mut bytes = writer.into_inner().into_inner();
+            if index == 0 {
+                // Fail data shard 0 on stripe 1 while leaving stripe 0 intact.
+                let corrupt_at = shard_size + hash_size + hash_size;
+                bytes[corrupt_at] ^= 0x80;
+            }
+            sources.push(Some(PrefixReplaySource::Memory {
+                bytes: Bytes::from(bytes),
+                base_offset: 0,
+            }));
+        }
+
+        let prefix_len = 2 * BLOCK_SIZE;
+        let replay = CodecPartPrefixReplay {
+            erasure,
+            part_offset: 0,
+            part_size: data.len(),
+            read_offset: 0,
+            frame_size,
+            checksum_algo: hash_algo,
+            skip_verify_bitrot: false,
+            sources,
+            #[cfg(test)]
+            object: "prefix-replay-demand-bound".to_owned(),
+        };
+
+        temp_env::async_with_vars([("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", Some("true"))], async {
+            let digest = replay
+                .compute_prefix_digest(prefix_len)
+                .await
+                .expect("replay must reconstruct the late data failure from aligned parity");
+            assert_eq!(digest.md5.finalize_bytes(), rustfs_utils::hash::FastMd5::digest(&data[..prefix_len]));
+        })
+        .await;
     }
 }
 

@@ -437,6 +437,23 @@ impl Disk {
         }
     }
 
+    /// Build a bounded, admitted stream over a retained local snapshot
+    /// descriptor for prefix replay. Remote/simulated disks cannot provide a
+    /// local descriptor and return `None`.
+    pub(crate) async fn open_local_snapshot_replay_reader(
+        &self,
+        file: &std::fs::File,
+        offset: u64,
+        limit: u64,
+    ) -> Option<Result<Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin>>> {
+        match self {
+            Self::Local(disk) => Some(disk.open_read_snapshot_replay_reader(file, offset, limit).await),
+            Self::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => None,
+        }
+    }
+
     /// Open format metadata through the control transport, including before shard I/O is available.
     pub(crate) async fn read_format_control(&self, volume: &str, path: &str) -> Result<FileReader> {
         match self {
