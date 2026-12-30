@@ -40,7 +40,7 @@ use super::model::{Matcher, Rule, Severity};
 
 /// All built-in rules, grouped by category.
 pub fn seed_rules() -> Vec<Rule> {
-    let groups: [Vec<Rule>; 12] = [
+    let groups = [
         disk::rules(),
         erasure::rules(),
         quorum::rules(),
@@ -54,7 +54,17 @@ pub fn seed_rules() -> Vec<Rule> {
         ops::rules(),
         process::rules(),
     ];
-    groups.into_iter().flatten().collect()
+    let mut rules: Vec<_> = groups.into_iter().flatten().collect();
+    // A single literal matcher supplies its own source anchor. Compound
+    // matchers and rules with a different source spelling keep explicit anchors.
+    for rule in &mut rules {
+        if rule.anchors.is_empty()
+            && let Matcher::MessagePrefix(text) | Matcher::MessageContains(text) = &rule.matcher
+        {
+            rule.anchors = vec![text.clone()];
+        }
+    }
+    rules
 }
 
 // -- shared construction helpers (pub(crate) within the seed tree) --
@@ -86,27 +96,22 @@ pub(crate) fn all<const N: usize>(matchers: [Matcher; N]) -> Matcher {
     Matcher::All(matchers.into())
 }
 
-/// Base rule with empty extras; callers extend via struct update syntax.
-pub(crate) fn base(
-    id: &str,
-    severity: Severity,
-    category: &str,
-    title: &str,
-    matcher: Matcher,
-    diagnosis: &str,
-    suggestion: &str,
-) -> Rule {
-    Rule {
-        id: id.to_string(),
-        severity,
-        category: category.to_string(),
-        title: title.to_string(),
-        matcher,
-        diagnosis: diagnosis.to_string(),
-        suggestion: suggestion.to_string(),
-        evidence_fields: Vec::new(),
-        min_count: 1,
-        implies_root_cause: Vec::new(),
-        anchors: Vec::new(),
+struct Category(&'static str);
+
+impl Category {
+    fn rule(&self, id: &str, severity: Severity, title: &str, matcher: Matcher, diagnosis: &str, suggestion: &str) -> Rule {
+        Rule {
+            id: id.to_string(),
+            severity,
+            category: self.0.to_string(),
+            title: title.to_string(),
+            matcher,
+            diagnosis: diagnosis.to_string(),
+            suggestion: suggestion.to_string(),
+            evidence_fields: Vec::new(),
+            min_count: 1,
+            implies_root_cause: Vec::new(),
+            anchors: Vec::new(),
+        }
     }
 }
