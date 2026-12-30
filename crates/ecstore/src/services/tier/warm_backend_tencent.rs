@@ -18,7 +18,9 @@
 
 use crate::services::tier::{
     tier_config::TierTencent,
-    warm_backend::{S3CompatibleTier, S3CompatibleWarmBackendParams, TierEndpointPolicy, new_s3_compatible_warm_backend},
+    warm_backend::{
+        S3CompatibleWarmBackendParams, TierEndpointPolicy, impl_s3_compatible_warm_backend, new_s3_compatible_warm_backend,
+    },
     warm_backend_s3::WarmBackendS3,
 };
 use rustfs_s3_client::transition_api::BucketLookupType;
@@ -44,11 +46,7 @@ impl WarmBackendTencent {
     }
 }
 
-impl S3CompatibleTier for WarmBackendTencent {
-    fn s3(&self) -> &WarmBackendS3 {
-        &self.0
-    }
-}
+impl_s3_compatible_warm_backend!(WarmBackendTencent);
 
 #[cfg(test)]
 mod tests {

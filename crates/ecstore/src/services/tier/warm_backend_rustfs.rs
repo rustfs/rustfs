@@ -19,7 +19,7 @@
 use crate::services::tier::{
     tier_config::TierRustFS,
     warm_backend::{
-        S3CompatibleTier, S3CompatibleWarmBackendParams, TierEndpointPolicy, TransitionCandidateProbe,
+        S3CompatibleWarmBackendParams, TierEndpointPolicy, TransitionCandidateProbe, impl_s3_compatible_warm_backend,
         new_s3_compatible_warm_backend,
     },
     warm_backend_s3::WarmBackendS3,
@@ -89,11 +89,7 @@ impl WarmBackendRustFS {
     }
 }
 
-impl S3CompatibleTier for WarmBackendRustFS {
-    fn s3(&self) -> &WarmBackendS3 {
-        &self.0
-    }
-}
+impl_s3_compatible_warm_backend!(WarmBackendRustFS);
 
 #[async_trait::async_trait]
 impl crate::services::tier::warm_backend::TransitionCandidateReconciler for WarmBackendRustFS {

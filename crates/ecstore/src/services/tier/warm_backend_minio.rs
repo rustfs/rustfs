@@ -19,7 +19,7 @@
 use crate::services::tier::{
     tier_config::TierMinIO,
     warm_backend::{
-        S3CompatibleTier, S3CompatibleWarmBackendParams, TierEndpointPolicy, TransitionCandidateProbe,
+        S3CompatibleWarmBackendParams, TierEndpointPolicy, TransitionCandidateProbe, impl_s3_compatible_warm_backend,
         new_s3_compatible_warm_backend,
     },
     warm_backend_s3::WarmBackendS3,
@@ -49,11 +49,7 @@ impl WarmBackendMinIO {
     }
 }
 
-impl S3CompatibleTier for WarmBackendMinIO {
-    fn s3(&self) -> &WarmBackendS3 {
-        &self.0
-    }
-}
+impl_s3_compatible_warm_backend!(WarmBackendMinIO);
 
 #[async_trait::async_trait]
 impl crate::services::tier::warm_backend::TransitionCandidateReconciler for WarmBackendMinIO {
