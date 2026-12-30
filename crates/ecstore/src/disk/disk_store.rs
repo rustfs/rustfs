@@ -2026,6 +2026,12 @@ pub struct LocalDiskWrapper {
 }
 
 impl LocalDiskWrapper {
+    /// Open a retained read-only shard descriptor while the GET still holds
+    /// the namespace read lock. Used only for degraded prefix verification.
+    pub(crate) async fn open_read_snapshot_file(&self, volume: &str, path: &str) -> Result<std::fs::File> {
+        self.disk.open_read_snapshot_file(volume, path).await
+    }
+
     /// Create a new LocalDiskWrapper
     pub fn new(disk: Arc<LocalDisk>, health_check: bool) -> Self {
         let admission = DiskIoAdmission::new(disk.endpoint().to_string());

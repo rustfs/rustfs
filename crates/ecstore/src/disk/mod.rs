@@ -425,6 +425,18 @@ impl Disk {
             .await
     }
 
+    /// Open a retained local shard descriptor while the caller still holds
+    /// the namespace read lock. Remote/simulated disks return `None` because
+    /// they cannot provide a local unlink-safe file descriptor.
+    pub(crate) async fn open_local_read_snapshot(&self, volume: &str, path: &str) -> Option<Result<std::fs::File>> {
+        match self {
+            Self::Local(disk) => Some(disk.open_read_snapshot_file(volume, path).await),
+            Self::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => None,
+        }
+    }
+
     /// Open format metadata through the control transport, including before shard I/O is available.
     pub(crate) async fn read_format_control(&self, volume: &str, path: &str) -> Result<FileReader> {
         match self {

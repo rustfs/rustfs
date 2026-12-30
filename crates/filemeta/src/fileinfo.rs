@@ -36,6 +36,17 @@ pub const ERASURE_ALGORITHM: &str = "rs-vandermonde";
 /// hex MD5/XXH3-128, or empty for a preserved ETag without a local digest).
 /// Kept in metadata because xl.meta V2 stores parts as parallel arrays.
 pub const SUFFIX_PART_CONTENT_DIGEST: &str = "part-content-digest-v1";
+
+/// Only an empty marker (preserved ETag without a resolvable local digest) or
+/// a full 128-bit hex digest is valid. Short hex strings would silently
+/// disable verification later.
+fn normalize_part_content_digest(digest: &str) -> Result<String> {
+    if digest.is_empty() || (digest.len() == 32 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+        Ok(digest.to_ascii_lowercase())
+    } else {
+        Err(Error::FileCorrupt)
+    }
+}
 pub const BLOCK_SIZE_V2: usize = 1024 * 1024; // 1M
 
 /// Bucket holding RustFS's own metadata objects; they always use `BLOCK_SIZE_V2`.
@@ -1438,6 +1449,15 @@ impl FileInfo {
     /// malformed or orphaned entry fails closed.
     pub fn hydrate_part_content_digest(&mut self) -> Result<()> {
         if !contains_key_str(&self.metadata, SUFFIX_PART_CONTENT_DIGEST) {
+            // The structured part field can also arrive inside the msgpack
+            // part record. Validate and normalize it even when the metadata
+            // sidecar key is absent so a malformed value cannot survive
+            // hydration only to silently disable verification later.
+            for part in &mut self.parts {
+                if let Some(digest) = part.content_digest.take() {
+                    part.content_digest = Some(normalize_part_content_digest(&digest)?);
+                }
+            }
             return Ok(());
         }
         let raw = get_consistent_str(&self.metadata, SUFFIX_PART_CONTENT_DIGEST).ok_or(Error::FileCorrupt)?;
@@ -1445,19 +1465,15 @@ impl FileInfo {
         for entry in raw.split(';').filter(|entry| !entry.is_empty()) {
             let (number, digest) = entry.split_once('=').ok_or(Error::FileCorrupt)?;
             let number: usize = number.parse().map_err(|_| Error::FileCorrupt)?;
-            // Only an empty marker (preserved ETag without a resolvable local
-            // digest) or a full 128-bit hex digest is valid; short hex strings
-            // would silently disable verification later.
-            if !(digest.is_empty() || (digest.len() == 32 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))) {
-                return Err(Error::FileCorrupt);
-            }
-            if pending.insert(number, digest.to_ascii_lowercase()).is_some() {
+            if pending.insert(number, normalize_part_content_digest(digest)?).is_some() {
                 return Err(Error::FileCorrupt);
             }
         }
         for part in &mut self.parts {
             if let Some(digest) = pending.remove(&part.number) {
                 part.content_digest = Some(digest);
+            } else if let Some(digest) = part.content_digest.take() {
+                part.content_digest = Some(normalize_part_content_digest(&digest)?);
             }
         }
         if !pending.is_empty() {
@@ -1472,10 +1488,8 @@ impl FileInfo {
         let mut entries = Vec::new();
         for part in &self.parts {
             if let Some(digest) = &part.content_digest {
-                if !(digest.is_empty() || (digest.len() == 32 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))) {
-                    return Err(Error::FileCorrupt);
-                }
-                entries.push(format!("{}={}", part.number, digest.to_ascii_lowercase()));
+                let digest = normalize_part_content_digest(digest)?;
+                entries.push(format!("{}={digest}", part.number));
             }
         }
         if entries.is_empty() {
@@ -3521,6 +3535,33 @@ mod tests {
             rustfs_utils::http::get_consistent_str(&fi.metadata, SUFFIX_PART_CONTENT_DIGEST),
             Some("1=")
         );
+
+        // A structured part field that arrives without the metadata sidecar
+        // (for example from msgpack) must still be validated and normalized.
+        let mut no_sidecar = FileInfo {
+            parts: vec![ObjectPartInfo {
+                number: 1,
+                content_digest: Some("abc".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(
+            no_sidecar.hydrate_part_content_digest().is_err(),
+            "invalid structured digest must not survive when the sidecar key is absent"
+        );
+        let mut no_sidecar_valid = FileInfo {
+            parts: vec![ObjectPartInfo {
+                number: 1,
+                content_digest: Some(full_digest.to_ascii_uppercase()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        no_sidecar_valid
+            .hydrate_part_content_digest()
+            .expect("valid structured digest hydrates without the sidecar key");
+        assert_eq!(no_sidecar_valid.parts[0].content_digest.as_deref(), Some(full_digest));
     }
 
     #[test]

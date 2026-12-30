@@ -2538,6 +2538,103 @@ mod prepared_get_object_metadata_tests {
         .await;
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(body_cache_hook)]
+    async fn codec_streaming_prefix_replay_uses_retained_fds_after_concurrent_overwrite() {
+        let (dirs, set) = make_local_set_disks(4, 2).await;
+        let bucket = "codec-prefix-retained-fd";
+        let object = "retained-fd-object";
+        let opts = ObjectOptions {
+            no_lock: true,
+            suppress_read_repair: true,
+            shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
+            write_completion: crate::object_api::WriteCompletion::TailDrained,
+            ..Default::default()
+        };
+        set.make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let old_payload = vec![0x5a; 64 * 1024 * 1024];
+        set.put_object(bucket, object, &mut PutObjReader::from_vec(old_payload.clone()), &opts)
+            .await
+            .expect("write old object");
+        let split = 32 * 1024 * 1024;
+        temp_env::async_with_vars(
+            [
+                (ENV_RUSTFS_GET_CODEC_STREAMING_ROLLOUT, None::<&str>),
+                ("RUSTFS_GET_LOCKSTEP_DATA_SHARDS_ONLY_ENABLE", None),
+            ],
+            async {
+                let replay_calls_before = crate::set_disk::read::test_prefix_replay_count(object);
+                let mut reader = set
+                    .get_object_reader(bucket, object, None, HeaderMap::new(), &opts)
+                    .await
+                    .expect("open codec reader before overwrite");
+                assert_eq!(test_get_object_reader_path_id(), 5, "GET should use codec streaming");
+                let mut first = vec![0u8; split];
+                reader.stream.read_exact(&mut first).await.expect("read healthy prefix");
+                assert_eq!(first, old_payload[..split]);
+
+                let disks = set.get_disks_internal().await;
+                let mut old_data_dirs = Vec::new();
+                let mut parity_paths = Vec::new();
+                for (dir, disk) in dirs.iter().zip(&disks) {
+                    let fi = disk
+                        .as_ref()
+                        .expect("local fixture disk")
+                        .read_version("", bucket, object, "", &ReadOptions::default())
+                        .await
+                        .expect("read old shard metadata");
+                    let data_path = dir
+                        .path()
+                        .join(bucket)
+                        .join(object)
+                        .join(fi.data_dir.expect("old data directory").to_string());
+                    if fi.erasure.index > fi.erasure.data_blocks {
+                        parity_paths.push(data_path.join("part.1"));
+                    }
+                    old_data_dirs.push(data_path);
+                }
+                assert!(!parity_paths.is_empty(), "fixture must have parity shards");
+                for path in &parity_paths {
+                    let mut shard = std::fs::read(path).expect("read old parity shard");
+                    let last = shard.len() - 1;
+                    shard[last] ^= 1;
+                    std::fs::write(path, shard).expect("damage old parity tail in place");
+                }
+
+                // Replace the object while the old codec reader is open. The
+                // active streams must keep reading the old inodes, and the
+                // replay verifier must do the same instead of reopening paths.
+                let new_payload = vec![0x77; old_payload.len()];
+                set.put_object(bucket, object, &mut PutObjReader::from_vec(new_payload), &opts)
+                    .await
+                    .expect("overwrite object while old reader is open");
+                for old_dir in &old_data_dirs {
+                    if old_dir.exists() {
+                        std::fs::remove_dir_all(old_dir).expect("unlink old data directory");
+                    }
+                    assert!(!old_dir.exists(), "old shard paths must no longer exist");
+                }
+
+                let mut rest = Vec::new();
+                reader
+                    .stream
+                    .read_to_end(&mut rest)
+                    .await
+                    .expect("old open reader must finish from retained descriptors");
+                assert_eq!(rest.len(), old_payload.len() - split);
+                assert!(first.iter().chain(rest.iter()).copied().eq(old_payload.iter().copied()));
+                assert!(
+                    crate::set_disk::read::test_prefix_replay_count(object) > replay_calls_before,
+                    "late exact quorum must invoke the retained-descriptor prefix replay"
+                );
+            },
+        )
+        .await;
+    }
+
     #[tokio::test]
     #[serial_test::serial(body_cache_hook)]
     async fn non_inline_two_phase_read_fetches_late_parity_after_two_selected_shards_fail() {

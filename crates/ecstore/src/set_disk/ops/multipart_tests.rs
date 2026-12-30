@@ -1538,6 +1538,59 @@ async fn multipart_preserved_opaque_etag_verifies_with_local_content_digest() {
 }
 
 #[tokio::test]
+#[serial(body_cache_hook)]
+async fn multipart_preserved_matching_etag_persists_content_digest_and_verifies() {
+    let (_dirs, disks, set) = hermetic_set_disks(4).await;
+    let bucket = "multipart-preserved-matching-etag";
+    let object = "part";
+    make_bucket_on_all(&disks, bucket).await;
+    let body = vec![0x4c; 2 * 1024 * 1024];
+    let digest = rustfs_utils::hash::FastMd5::digest(&body);
+    let digest_hex = rustfs_utils::crypto::hex(digest);
+    let opts = ObjectOptions {
+        shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
+        write_completion: crate::object_api::WriteCompletion::TailDrained,
+        preserve_etag: Some(digest_hex.clone()),
+        ..Default::default()
+    };
+    let upload = set.new_multipart_upload(bucket, object, &opts).await.expect("create upload");
+    let part = put_test_part_with_opts(
+        &set,
+        bucket,
+        object,
+        &upload.upload_id,
+        1,
+        (body.as_slice(), i64::try_from(body.len()).expect("part size")),
+        &opts,
+    )
+    .await;
+    assert_eq!(part.etag.as_deref(), Some(digest_hex.as_str()));
+    set.clone()
+        .complete_multipart_upload(bucket, object, &upload.upload_id, vec![part], &opts)
+        .await
+        .expect("complete upload with matching preserved ETag");
+
+    let expected_descriptor = format!("1={digest_hex}");
+    for disk in &disks {
+        let fi = disk
+            .read_version("", bucket, object, "", &ReadOptions::default())
+            .await
+            .expect("read completed multipart metadata");
+        assert_eq!(fi.parts[0].etag, digest_hex);
+        assert_eq!(
+            fi.parts[0].content_digest.as_deref(),
+            Some(digest_hex.as_str()),
+            "a preserved part ETag equal to the local digest must still persist an explicit sidecar"
+        );
+        assert_eq!(
+            get_consistent_str(&fi.metadata, rustfs_filemeta::SUFFIX_PART_CONTENT_DIGEST),
+            Some(expected_descriptor.as_str())
+        );
+        assert_eq!(crate::set_disk::read::full_part_digest(&fi, &fi.parts[0], 0, body.len()), Some(digest));
+    }
+}
+
+#[tokio::test]
 async fn list_object_parts_pagination_preserves_sparse_markers_and_terminates() {
     let (_temp_dirs, disks, set_disks) = hermetic_set_disks(4).await;
     let bucket = "multipart-pagination";

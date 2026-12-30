@@ -6857,8 +6857,11 @@ impl SetDisks {
                 && !fi.is_compressed()
             {
                 match data.stream.try_resolve_etag().filter(|digest| !digest.is_empty()) {
-                    // The preserved ETag already is the content digest.
-                    Some(digest) if digest == etag => None,
+                    // Always persist the resolved local digest on a
+                    // preserve_etag write, even when it equals the preserved
+                    // public ETag. Otherwise a new REPLICA/restored/ODM object
+                    // would look like a pre-upgrade marker and skip exact-
+                    // quorum verification.
                     Some(digest) => Some(digest),
                     // Preserved opaque token but no local digest was resolved:
                     // record the marker so verification skips instead of
@@ -17713,6 +17716,52 @@ mod object_encryption_resolver_wiring_tests {
         assert_eq!(written.etag.as_deref(), Some(etag));
         assert_eq!(stored.etag.as_deref(), Some(etag));
         assert_eq!(stored.size, payload.len() as i64);
+    }
+
+    #[tokio::test]
+    async fn plaintext_replica_preserved_etag_matching_md5_still_persists_content_digest() {
+        use super::hermetic_set_disks_support::hermetic_set_disks_isolated;
+
+        let (_temp_dirs, disks, set_disks) = hermetic_set_disks_isolated(4).await;
+        let bucket = "replica-preserved-etag-equals-md5";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create bucket volume");
+        }
+        let payload = b"replica whose preserved etag equals its md5";
+        let digest = rustfs_utils::hash::FastMd5::digest(payload);
+        let digest_hex = rustfs_utils::crypto::hex(digest);
+        let mut opts = ObjectOptions {
+            preserve_etag: Some(digest_hex.clone()),
+            shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
+            ..Default::default()
+        };
+        opts.set_replica_status(ReplicationStatusType::Replica);
+        set_disks
+            .put_object(bucket, "object", &mut PutObjReader::from_vec(payload.to_vec()), &opts)
+            .await
+            .expect("store inbound replica with matching preserved etag");
+        let physical = set_disks.get_disks_internal().await;
+        let fi = physical[0]
+            .as_ref()
+            .expect("local disk")
+            .read_version("", bucket, "object", "", &ReadOptions::default())
+            .await
+            .expect("read persisted metadata");
+        assert_eq!(fi.parts[0].etag, digest_hex);
+        assert_eq!(
+            fi.parts[0].content_digest.as_deref(),
+            Some(digest_hex.as_str()),
+            "a preserved ETag equal to the local MD5 must still persist an explicit sidecar"
+        );
+        assert_eq!(
+            rustfs_utils::http::get_consistent_str(&fi.metadata, rustfs_filemeta::SUFFIX_PART_CONTENT_DIGEST),
+            Some(format!("1={digest_hex}").as_str())
+        );
+        assert_eq!(
+            crate::set_disk::read::full_part_digest(&fi, &fi.parts[0], 0, payload.len()),
+            Some(digest),
+            "new replica writes must not fall back to the legacy unverifiable marker path"
+        );
     }
 
     #[tokio::test]

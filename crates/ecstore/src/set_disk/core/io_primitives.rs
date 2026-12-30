@@ -1121,7 +1121,7 @@ impl BitrotReaderSetup {
     }
 }
 
-fn disk_shard_path(object: &str, file: &FileInfo, part_number: usize) -> Option<String> {
+pub(in crate::set_disk) fn disk_shard_path(object: &str, file: &FileInfo, part_number: usize) -> Option<String> {
     file.data.is_none().then(|| {
         let data_dir = file.data_dir.unwrap_or_default();
         format!("{object}/{data_dir}/part.{part_number}")

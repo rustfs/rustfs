@@ -12171,6 +12171,18 @@ impl LocalDisk {
         self.local_disk_bucket_and_object_path(self.io_root(), bucket, key)
     }
 
+    /// Open a retained read-only descriptor for a shard before the GET
+    /// namespace read lock is released. Prefix replay uses this descriptor,
+    /// not a later path lookup, so a concurrent overwrite or delete cannot
+    /// replace the inode already being streamed.
+    pub(crate) async fn open_read_snapshot_file(&self, volume: &str, key: &str) -> Result<std::fs::File> {
+        let (_bucket_path, file_path) = self.io_get_checked_read_paths(volume, key)?;
+        let file = super::fs::open_file(&file_path, super::fs::O_RDONLY)
+            .await
+            .map_err(to_file_error)?;
+        Ok(file.into_std().await)
+    }
+
     fn io_get_checked_read_paths(&self, bucket: &str, key: &str) -> Result<(PathBuf, PathBuf)> {
         let (bucket_path, path) = self.io_get_bucket_and_object_path(bucket, key)?;
         #[cfg(test)]

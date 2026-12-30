@@ -5469,13 +5469,14 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                         && !has_encryption_marker
                         && !fi.is_compressed()
                 })
-                .and_then(|_| {
+                .map(|_| {
+                    // Persist the resolved local digest even when it equals
+                    // the preserved public ETag. New REPLICA/restored/ODM
+                    // writes must not be mistaken for pre-upgrade markers.
                     if computed_etag.is_empty() {
-                        Some(String::new())
-                    } else if computed_etag == etag {
-                        None
+                        String::new()
                     } else {
-                        Some(computed_etag.clone())
+                        computed_etag.clone()
                     }
                 });
             if opts.data_movement && etag.is_empty() {
