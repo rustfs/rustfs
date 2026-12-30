@@ -209,6 +209,7 @@ def pin_console(tag, root=ROOT):
     if path.exists():
         previous = console_from_lock(read_json(path))
         require(previous["tag"] != tag or previous == console, "refusing to replace a pinned Console tag with different bytes")
+    path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=path.parent) as temp:
         subprocess.run([sys.executable, str(root / ".github/actions/setup/download_release_asset.py"),
                         "--repository", "rustfs/console", "--tag", tag, "--asset", console["name"],

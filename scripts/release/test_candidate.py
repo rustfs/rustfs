@@ -121,6 +121,9 @@ class TransportTests(unittest.TestCase):
 
 
 class FreezeRepositoryTests(unittest.TestCase):
+    def test_repository_console_pin_is_valid(self):
+        candidate.console_from_lock(candidate.read_json(candidate.ROOT / candidate.CONSOLE_LOCK))
+
     def test_source_pin_rejects_invalid_or_ambiguous_fields(self):
         valid = {"schema": 1, "tag": "v0.1.41", "asset": "rustfs-console-v0.1.41.zip", "sha256": "f" * 64}
         for change in ({"schema": True}, {"schema": 2}, {"tag": "latest"}, {"asset": "../console.zip"},

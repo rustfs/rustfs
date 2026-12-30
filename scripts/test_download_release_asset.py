@@ -91,7 +91,6 @@ else:
         downloader.parent.mkdir(parents=True)
         downloader.write_bytes(SCRIPT.read_bytes())
         lock = self.root / ".config/console.lock.json"
-        lock.parent.mkdir()
         tag, name = "v0.1.53", "rustfs-console-v0.1.53.zip"
         self.asset.update(name=name, browser_download_url=f"https://github.com/rustfs/console/releases/download/{tag}/{name}")
         self.metadata.update(tag_name=tag, draft=False, prerelease=False)
@@ -106,6 +105,7 @@ else:
         for field in ("draft", "prerelease"):
             self.metadata[field] = True
             self.assert_failed_atomically(run(download))
+            self.assert_failed_atomically(run([*download[:3], "RustFS/Console", *download[4:]]))
             self.metadata[field] = False
         self.assert_failed_atomically(run(download[:-2]))
         result = run(pin)
