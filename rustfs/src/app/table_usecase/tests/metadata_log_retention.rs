@@ -350,6 +350,38 @@ async fn snapshot_expiration_commit_trims_and_deletes_dropped_metadata() {
 }
 
 #[tokio::test]
+async fn standard_commit_observes_history_for_inferred_rollback_operation() {
+    let table = TestTable::new().await;
+    let warehouse = table.initial.metadata["location"].as_str().expect("table location");
+    let head = object_key(&table.initial.metadata_location);
+    let (metadata_dir, _) = head.rsplit_once('/').expect("head metadata directory");
+    let v0 = format!("{metadata_dir}/00000-initial.metadata.json");
+    let manifest = format!("{warehouse}/metadata/snap-10.avro");
+    let data = format!("{warehouse}/data/part-10.parquet");
+    seed_test_snapshot_manifest(&table.backend, BUCKET, &manifest, 10, 1, &[(&data, 0, 1, 10, 1)]).await;
+    table.backend.put_json(BUCKET, &v0, table.initial.metadata.clone()).await;
+    let mut head_metadata = table.initial.metadata.clone();
+    head_metadata["last-sequence-number"] = json!(1);
+    head_metadata["current-snapshot-id"] = json!(10);
+    head_metadata["snapshots"] = json!([{
+        "snapshot-id": 10,
+        "sequence-number": 1,
+        "timestamp-ms": 1000,
+        "manifest-list": manifest,
+        "summary": {"operation": "rollback"}
+    }]);
+    head_metadata["refs"] = json!({"main": {"type": "branch", "snapshot-id": 10}});
+    head_metadata["metadata-log"] = json!([{"timestamp-ms": 1, "metadata-file": v0}]);
+    table.backend.put_json(BUCKET, &head, head_metadata).await;
+
+    let b = table
+        .commit(update_properties("after-rollback-snapshot", json!({"owner": "b"})))
+        .await;
+    assert_eq!(b.metadata["properties"]["owner"], "b");
+    assert_eq!(metadata_log_keys(&b.metadata), vec![v0, head]);
+}
+
+#[tokio::test]
 async fn standard_commit_replay_rebuilds_the_same_trimmed_log() {
     let table = TestTable::new().await;
     let history = table.seed_history(2, &[]).await;
@@ -872,14 +904,17 @@ async fn cleanup_retains_metadata_for_a_long_lived_tag() {
 }
 
 async fn seed_explicit_commit_target(table: &TestTable) -> (crate::table_catalog::TableEntry, Value) {
+    seed_named_explicit_commit_target(table, "explicit.metadata.json").await
+}
+
+async fn seed_named_explicit_commit_target(table: &TestTable, filename: &str) -> (crate::table_catalog::TableEntry, Value) {
     let entry = table
         .store
         .load_table(BUCKET, "analytics", "events")
         .await
         .expect("catalog read")
         .expect("table");
-    let candidate = crate::table_catalog::table_metadata_file_path_for_entry(&entry, "explicit.metadata.json")
-        .expect("new metadata location");
+    let candidate = crate::table_catalog::table_metadata_file_path_for_entry(&entry, filename).expect("new metadata location");
     let mut metadata = table.initial.metadata.clone();
     metadata["properties"] = retention_properties("1");
     metadata["metadata-log"] = json!([{
@@ -921,6 +956,245 @@ async fn explicit_metadata_commit_replays_after_its_previous_version_is_deleted(
         .await
         .expect_err("fingerprint must reject a changed request");
     assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+}
+
+#[tokio::test]
+async fn explicit_commit_retry_with_changed_idempotency_key_conflicts_after_retention() {
+    let table = TestTable::new().await;
+    let (_, mut request) = seed_named_explicit_commit_target(&table, "exp-a.metadata.json").await;
+    request["commit-id"] = json!("exp-a");
+    request["idempotency-key"] = json!("original-key");
+    let a = table.commit(request.clone()).await;
+    table.commit(update_properties("exp-b", json!({"owner": "b"}))).await;
+    table.commit(update_properties("exp-c", json!({"owner": "c"}))).await;
+    assert!(!table.exists(&table.initial.metadata_location).await);
+    assert!(!table.exists(&a.metadata_location).await);
+
+    let mut changed = request.clone();
+    changed.as_object_mut().expect("request object").remove("idempotency-key");
+    request["idempotency-key"] = json!("other-key");
+    for changed in [changed, request] {
+        let error = retry_result(&table, changed)
+            .await
+            .expect_err("changed idempotency key must conflict before reading deleted metadata");
+        assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+    }
+}
+
+#[tokio::test]
+async fn external_catalog_sync_replays_live_head_after_retention_without_reverting_bridge() {
+    for retention_enabled in [true, false] {
+        let table = TestTable::new().await;
+        let (entry, explicit_request) = seed_named_explicit_commit_target(&table, "sync-a.metadata.json").await;
+        let a_key = explicit_request["new-metadata-location"]
+            .as_str()
+            .expect("candidate location")
+            .to_string();
+        let request = ExternalCatalogBridgeSyncRequest {
+            catalog: "glue".to_string(),
+            external_catalog_id: Some("glue-prod".to_string()),
+            external_namespace: "analytics".to_string(),
+            external_table: "events".to_string(),
+            external_table_uuid: Some(entry.table_uuid.clone()),
+            metadata_location: a_key.clone(),
+            external_version_token: Some("glue-v2".to_string()),
+            expected_version_token: Some(entry.version_token),
+            expected_metadata_location: Some(entry.metadata_location),
+            commit_id: Some("sync-a".to_string()),
+            idempotency_key: None,
+            policy_mode: Some("rustfs-authoritative".to_string()),
+            credential_mode: Some("rustfs-table-credentials".to_string()),
+            rollback_strategy: Some("retain-current-pointer".to_string()),
+            properties: BTreeMap::new(),
+        };
+        let run_sync = |request: ExternalCatalogBridgeSyncRequest| {
+            let table = &table;
+            async move {
+                let backend = if retention_enabled {
+                    trusted_table_commit_backend(&table.backend)
+                } else {
+                    TableCommitObjectBackend::rolling_upgrade(table.backend.clone())
+                };
+                let result = sync_external_catalog_bridge_response(
+                    &table.store,
+                    &backend,
+                    BUCKET,
+                    &table.namespace,
+                    "events",
+                    request,
+                    true,
+                )
+                .await;
+                backend.finish(result).await
+            }
+        };
+        if retention_enabled {
+            let mut invalid_bridge = request.clone();
+            invalid_bridge.policy_mode = Some("invalid".to_string());
+            let err = run_sync(invalid_bridge)
+                .await
+                .expect_err("invalid bridge parameters must fail before table commit");
+            assert_eq!(err.code(), &S3ErrorCode::InvalidRequest);
+            assert!(
+                table
+                    .store
+                    .get_commit_by_id(BUCKET, &entry.table_id, "sync-a")
+                    .await
+                    .expect("read sync log after invalid bridge")
+                    .is_none(),
+                "invalid bridge request must not persist a commit log or fingerprint"
+            );
+        }
+        let a = run_sync(request.clone()).await.expect("publish sync A");
+        assert_eq!(object_key(&a.table.metadata_location), a_key);
+        let log = table
+            .store
+            .get_commit_by_id(BUCKET, &entry.table_id, "sync-a")
+            .await
+            .expect("read sync log")
+            .expect("sync log exists");
+        assert_eq!(log.request_fingerprint.is_some(), retention_enabled);
+        if !retention_enabled {
+            continue;
+        }
+
+        // Updating the bridge on the same head A must not be overwritten by a replay of sync A.
+        let mut same_head_bridge = table
+            .store
+            .get_external_catalog_bridge(BUCKET, "analytics", "events")
+            .await
+            .expect("read bridge")
+            .expect("bridge exists");
+        same_head_bridge.external_version_token = Some("glue-v2-updated".to_string());
+        table
+            .store
+            .put_external_catalog_bridge(same_head_bridge.clone())
+            .await
+            .expect("update bridge on same head A");
+        let same_head_replay = run_sync(request.clone()).await.expect("replay A on same head");
+        assert_eq!(same_head_replay.table.metadata_location, a.table.metadata_location);
+        assert_eq!(
+            table
+                .store
+                .get_external_catalog_bridge(BUCKET, "analytics", "events")
+                .await
+                .expect("read same-head bridge"),
+            Some(same_head_bridge)
+        );
+
+        let b = table.commit(update_properties("sync-b", json!({"owner": "b"}))).await;
+        assert!(table.exists(&a_key).await);
+        let mut bridge = table
+            .store
+            .get_external_catalog_bridge(BUCKET, "analytics", "events")
+            .await
+            .expect("read bridge")
+            .expect("bridge exists");
+        let b_key = object_key(&b.metadata_location);
+        bridge.metadata_location = Some(b_key.clone());
+        bridge.last_synced_metadata_location = Some(b_key.clone());
+        bridge.external_version_token = Some("glue-v3".to_string());
+        table
+            .store
+            .put_external_catalog_bridge(bridge.clone())
+            .await
+            .expect("publish newer bridge state");
+
+        let replay = run_sync(request.clone()).await.expect("replay A after B");
+        assert_eq!(replay.table.metadata_location, b.metadata_location);
+        assert_eq!(replay.table.metadata, b.metadata);
+        assert_eq!(
+            replay
+                .bridge
+                .bridge
+                .expect("bridge state")
+                .last_synced_metadata_location
+                .as_deref(),
+            Some(b_key.as_str())
+        );
+        assert_eq!(
+            table
+                .store
+                .get_external_catalog_bridge(BUCKET, "analytics", "events")
+                .await
+                .expect("read live bridge"),
+            Some(bridge.clone())
+        );
+
+        let c = table.commit(update_properties("sync-c", json!({"owner": "c"}))).await;
+        assert!(!table.exists(&a_key).await);
+        assert!(!table.exists(&table.initial.metadata_location).await);
+        let replay = run_sync(request.clone()).await.expect("replay A after retention");
+        assert_eq!(replay.table.metadata_location, c.metadata_location);
+        assert_eq!(replay.table.metadata, c.metadata);
+        assert_eq!(
+            table
+                .store
+                .get_external_catalog_bridge(BUCKET, "analytics", "events")
+                .await
+                .expect("read live bridge"),
+            Some(bridge)
+        );
+
+        let mut changed = request;
+        changed.external_version_token = Some("different-version".to_string());
+        let error = run_sync(changed).await.expect_err("changed bridge sync must conflict");
+        assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+    }
+}
+
+#[tokio::test]
+async fn rollback_replays_live_head_after_retention_and_respects_rolling_upgrade_gate() {
+    for retention_enabled in [true, false] {
+        let table = TestTable::new().await;
+        let (entry, explicit_request) = seed_named_explicit_commit_target(&table, "rb-a.metadata.json").await;
+        let request = RollbackTableRequest {
+            metadata_location: explicit_request["new-metadata-location"]
+                .as_str()
+                .expect("candidate location")
+                .to_string(),
+            version_token: entry.version_token,
+            commit_id: Some("rb-a".to_string()),
+            idempotency_key: None,
+        };
+        let run_rollback = |request: RollbackTableRequest| {
+            let table = &table;
+            async move {
+                let backend = if retention_enabled {
+                    trusted_table_commit_backend(&table.backend)
+                } else {
+                    TableCommitObjectBackend::rolling_upgrade(table.backend.clone())
+                };
+                let result = rollback_table_response(&table.store, &backend, BUCKET, &table.namespace, "events", request).await;
+                backend.finish(result).await
+            }
+        };
+        let a = run_rollback(request.clone()).await.expect("publish rollback A");
+        assert_eq!(object_key(&a.metadata_location), request.metadata_location);
+        let log = table
+            .store
+            .get_commit_by_id(BUCKET, &entry.table_id, "rb-a")
+            .await
+            .expect("read rollback log")
+            .expect("rollback log exists");
+        assert_eq!(log.request_fingerprint.is_some(), retention_enabled);
+        if !retention_enabled {
+            continue;
+        }
+
+        table.commit(update_properties("rb-b", json!({"owner": "b"}))).await;
+        let c = table.commit(update_properties("rb-c", json!({"owner": "c"}))).await;
+        assert!(!table.exists(&a.metadata_location).await);
+        assert!(!table.exists(&table.initial.metadata_location).await);
+        let replay = run_rollback(request.clone()).await.expect("replay rollback after retention");
+        assert_eq!(replay.metadata_location, c.metadata_location);
+        assert_eq!(replay.metadata, c.metadata);
+        assert_eq!(replay.version_token, c.version_token);
+        let mut changed = request;
+        changed.version_token = c.version_token;
+        let error = run_rollback(changed).await.expect_err("changed rollback must conflict");
+        assert_eq!(error.status_code(), Some(StatusCode::CONFLICT));
+    }
 }
 
 #[tokio::test]
@@ -1477,7 +1751,7 @@ async fn gate_off_explicit_and_sync_replays_survive_earlier_history_deletion() {
         table.backend.put_json(BUCKET, &a_key, a_metadata).await;
 
         let commit_id = format!("gate-off-{route}");
-        let run_route = |backend: TableCommitObjectBackend<TestTableCatalogObjectBackend>| {
+        let run_route = |backend: TableCommitObjectBackend<TestTableCatalogObjectBackend>, expected_metadata: Option<Value>| {
             let a_key = a_key.clone();
             let entry_p = entry_p.clone();
             let commit_id = commit_id.clone();
@@ -1542,14 +1816,19 @@ async fn gate_off_explicit_and_sync_replays_survive_earlier_history_deletion() {
                             true,
                         )
                         .await;
-                        backend.finish(result).await.map(|response| response.table.metadata_location)
+                        backend.finish(result).await.map(|response| {
+                            if let Some(expected_metadata) = expected_metadata {
+                                assert_eq!(response.table.metadata, expected_metadata);
+                            }
+                            response.table.metadata_location
+                        })
                     }
                 }
             }
         };
 
         let rolling_backend = TableCommitObjectBackend::rolling_upgrade(table.backend.clone());
-        let published = run_route(rolling_backend)
+        let published = run_route(rolling_backend, None)
             .await
             .expect("initial gate-off publish should succeed");
         assert_eq!(object_key(&published), a_key);
@@ -1567,7 +1846,7 @@ async fn gate_off_explicit_and_sync_replays_survive_earlier_history_deletion() {
         assert!(table.exists(&a_key).await, "A should remain retained by B");
 
         let gate_on_backend = trusted_table_commit_backend(&table.backend);
-        let replayed = run_route(gate_on_backend)
+        let replayed = run_route(gate_on_backend, Some(head_b.metadata.clone()))
             .await
             .expect("idempotent replay must survive deletion of earlier history V0");
         assert_eq!(object_key(&replayed), object_key(&head_b.metadata_location));
