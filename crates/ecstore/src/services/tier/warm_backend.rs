@@ -531,6 +531,58 @@ pub(crate) fn optimal_part_size(object_size: i64, min_part_size: i64) -> Result<
     Ok(part_size)
 }
 
+/// Opt in only when both the upload policy and the standard S3 candidate probe match.
+/// Native S3 keeps the client's part size and SHA-256 defaults. Legacy Azure
+/// explicitly checks the raw version header during candidate probes.
+pub(super) trait S3CompatibleTier: Sync {
+    fn s3(&self) -> &WarmBackendS3;
+}
+
+#[async_trait::async_trait]
+impl<T: S3CompatibleTier> WarmBackend for T {
+    async fn put_with_meta(
+        &self,
+        object: &str,
+        r: ReaderImpl,
+        length: i64,
+        meta: HashMap<String, String>,
+    ) -> Result<String, std::io::Error> {
+        const MIN_PART_SIZE: i64 = 1024 * 1024 * 128;
+        let part_size = optimal_part_size(length, MIN_PART_SIZE)?;
+        let s3 = self.s3();
+        let client = s3.client.clone();
+        let res = client
+            .put_object(&s3.bucket, &s3.get_dest(object), r, length, &{
+                let mut opts = build_transition_put_options(s3.storage_class.clone(), meta);
+                opts.part_size = part_size.cast_unsigned();
+                opts.disable_content_sha256 = true;
+                opts
+            })
+            .await?;
+        Ok(res.version_id)
+    }
+
+    async fn put(&self, object: &str, r: ReaderImpl, length: i64) -> Result<String, std::io::Error> {
+        self.put_with_meta(object, r, length, HashMap::new()).await
+    }
+
+    async fn get(&self, object: &str, rv: &str, opts: WarmBackendGetOpts) -> Result<ReadCloser, std::io::Error> {
+        self.s3().get(object, rv, opts).await
+    }
+
+    async fn remove(&self, object: &str, rv: &str) -> Result<(), std::io::Error> {
+        self.s3().remove(object, rv).await
+    }
+
+    async fn probe_transition_candidate(&self, object: &str) -> Result<TransitionCandidateProbe, std::io::Error> {
+        self.s3().probe_transition_candidate(object).await
+    }
+
+    async fn in_use(&self) -> Result<bool, std::io::Error> {
+        self.s3().in_use().await
+    }
+}
+
 /// Counts every remote-tier request exactly once, whatever backend performs it.
 ///
 /// The counters are the only production update path for the `tier` request
