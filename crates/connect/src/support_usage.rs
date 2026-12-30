@@ -44,7 +44,7 @@ struct Request {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct Challenge {
     protocol_version: String,
     request_id: String,
@@ -196,7 +196,11 @@ mod tests {
     fn report_preserves_scan_time_exact_bytes_and_only_the_agreed_fields() {
         let request = request();
         let reply = challenge(&request);
-        let wire = serde_json::to_vec(&reply).unwrap();
+        let mut response = json!(reply);
+        // A newer v1 server can add fields. Never echo them back as measurements.
+        response["expiresAt"] = json!(2_000_100);
+        response["usedBytes"] = json!("0");
+        let wire = serde_json::to_vec(&response).unwrap();
         let now = UNIX_EPOCH + Duration::from_secs(2_000_000);
         let snapshot = sample(now - Duration::from_secs(42));
         let deployment_id = snapshot.deployment_id.to_string();
