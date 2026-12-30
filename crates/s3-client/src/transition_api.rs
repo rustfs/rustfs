@@ -60,6 +60,7 @@ use rustfs_rio::HashReader;
 use rustfs_utils::HashAlgorithm;
 use rustfs_utils::egress::{OutboundDnsResolver, find_outbound_dns_policy_rejection};
 use rustfs_utils::{
+    hash::EMPTY_STRING_SHA256_HASH,
     http::headers::{
         AMZ_CHECKSUM_CRC32, AMZ_CHECKSUM_CRC32C, AMZ_CHECKSUM_CRC64NVME, AMZ_CHECKSUM_MODE, AMZ_CHECKSUM_SHA1,
         AMZ_CHECKSUM_SHA256,
@@ -1172,6 +1173,32 @@ pub struct RequestMetadata {
     pub content_sha256_hex: String,
     pub stream_sha256: bool,
     pub trailer: HeaderMap,
+}
+
+impl RequestMetadata {
+    pub(crate) fn without_body(
+        bucket_name: &str,
+        object_name: &str,
+        query_values: HashMap<String, String>,
+        custom_header: HeaderMap,
+    ) -> Self {
+        Self {
+            bucket_name: bucket_name.to_string(),
+            object_name: object_name.to_string(),
+            query_values,
+            custom_header,
+            content_body: ReaderImpl::Body(Bytes::new()),
+            content_length: 0,
+            content_sha256_hex: EMPTY_STRING_SHA256_HASH.to_string(),
+            content_md5_base64: String::new(),
+            stream_sha256: false,
+            trailer: HeaderMap::new(),
+            pre_sign_url: false,
+            extra_pre_sign_header: None,
+            bucket_location: String::new(),
+            expires: 0,
+        }
+    }
 }
 
 pub struct TransitionCore<C = HttpsConnector<HttpConnector>>(pub Arc<TransitionClient<C>>);

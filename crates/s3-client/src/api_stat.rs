@@ -20,8 +20,6 @@
 
 use http::{HeaderMap, HeaderValue, StatusCode};
 use hyper::body::Body;
-use hyper::body::Bytes;
-use rustfs_utils::EMPTY_STRING_SHA256_HASH;
 use std::{collections::HashMap, str::FromStr};
 use tokio::io::BufReader;
 use tracing::warn;
@@ -33,7 +31,7 @@ use crate::{
     api_error_response::{ErrorResponse, err_invalid_argument, http_resp_to_error_response},
     api_get_options::GetObjectOptions,
     transition_api::{
-        ObjectInfo, ReadCloser, ReaderImpl, RequestMetadata, TransitionClient, collect_response_body, to_object_info_for_provider,
+        ObjectInfo, ReadCloser, RequestMetadata, TransitionClient, collect_response_body, to_object_info_for_provider,
     },
 };
 use rustfs_gateway_types::dto::{MfaDelete, Status, VersioningConfiguration};
@@ -90,22 +88,7 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         let resp = self
             .execute_method(
                 http::Method::HEAD,
-                &mut RequestMetadata {
-                    bucket_name: bucket_name.to_string(),
-                    object_name: "".to_string(),
-                    query_values: HashMap::new(),
-                    custom_header: HeaderMap::new(),
-                    content_sha256_hex: EMPTY_STRING_SHA256_HASH.to_string(),
-                    content_md5_base64: "".to_string(),
-                    content_body: ReaderImpl::Body(Bytes::new()),
-                    content_length: 0,
-                    stream_sha256: false,
-                    trailer: HeaderMap::new(),
-                    pre_sign_url: Default::default(),
-                    extra_pre_sign_header: Default::default(),
-                    bucket_location: Default::default(),
-                    expires: Default::default(),
-                },
+                &mut RequestMetadata::without_body(bucket_name, "", HashMap::new(), HeaderMap::new()),
             )
             .await;
 
@@ -139,22 +122,7 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         let resp = self
             .execute_method(
                 http::Method::GET,
-                &mut RequestMetadata {
-                    bucket_name: bucket_name.to_string(),
-                    object_name: "".to_string(),
-                    query_values,
-                    custom_header: HeaderMap::new(),
-                    content_sha256_hex: EMPTY_STRING_SHA256_HASH.to_string(),
-                    content_md5_base64: "".to_string(),
-                    content_body: ReaderImpl::Body(Bytes::new()),
-                    content_length: 0,
-                    stream_sha256: false,
-                    trailer: HeaderMap::new(),
-                    pre_sign_url: Default::default(),
-                    extra_pre_sign_header: Default::default(),
-                    bucket_location: Default::default(),
-                    expires: Default::default(),
-                },
+                &mut RequestMetadata::without_body(bucket_name, "", query_values, HeaderMap::new()),
             )
             .await;
 
@@ -193,22 +161,7 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         let resp = self
             .execute_method(
                 http::Method::HEAD,
-                &mut RequestMetadata {
-                    bucket_name: bucket_name.to_string(),
-                    object_name: object_name.to_string(),
-                    query_values: opts.to_query_values(),
-                    custom_header: headers,
-                    content_sha256_hex: EMPTY_STRING_SHA256_HASH.to_string(),
-                    content_md5_base64: "".to_string(),
-                    content_body: ReaderImpl::Body(Bytes::new()),
-                    content_length: 0,
-                    stream_sha256: false,
-                    trailer: HeaderMap::new(),
-                    pre_sign_url: Default::default(),
-                    extra_pre_sign_header: Default::default(),
-                    bucket_location: Default::default(),
-                    expires: Default::default(),
-                },
+                &mut RequestMetadata::without_body(bucket_name, object_name, opts.to_query_values(), headers),
             )
             .await;
 
