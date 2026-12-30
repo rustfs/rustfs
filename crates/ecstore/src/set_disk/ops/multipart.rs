@@ -7477,6 +7477,7 @@ impl SetDisks {
         }
         rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_filemeta::shard_integrity::SUFFIX_UPLOAD_INTEGRITY);
         fi.persist_shard_integrity()?;
+        fi.persist_part_content_digest()?;
 
         // The staging directory is removed after commit. Recording the upload id
         // on the object is what lets a retried CompleteMultipartUpload return this

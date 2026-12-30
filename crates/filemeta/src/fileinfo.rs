@@ -32,6 +32,10 @@ use time::{format_description::FormatItem, macros::format_description};
 use uuid::Uuid;
 
 pub const ERASURE_ALGORITHM: &str = "rs-vandermonde";
+/// Internal metadata key carrying each part [content_digest] sidecar (lowercase
+/// hex MD5/XXH3-128, or empty for a preserved ETag without a local digest).
+/// Kept in metadata because xl.meta V2 stores parts as parallel arrays.
+pub const SUFFIX_PART_CONTENT_DIGEST: &str = "part-content-digest-v1";
 pub const BLOCK_SIZE_V2: usize = 1024 * 1024; // 1M
 
 /// Bucket holding RustFS's own metadata objects; they always use `BLOCK_SIZE_V2`.
@@ -930,6 +934,7 @@ impl<'de> Deserialize<'de> for FileInfo {
         let mut file = deserializer.deserialize_struct("FileInfo", FILE_INFO_FIELDS, FileInfoVisitor)?;
         if !file.parts.is_empty() {
             file.hydrate_shard_integrity().map_err(de::Error::custom)?;
+            file.hydrate_part_content_digest().map_err(de::Error::custom)?;
         }
         Ok(file)
     }
@@ -1426,6 +1431,57 @@ impl FileInfo {
         self.parts.push(part);
 
         self.parts.sort_by_key(|a| a.number);
+    }
+
+    /// Restore per-part content-digest sidecars from the internal metadata
+    /// descriptor. Missing key means legacy metadata (no sidecars). Any
+    /// malformed or orphaned entry fails closed.
+    pub fn hydrate_part_content_digest(&mut self) -> Result<()> {
+        if !contains_key_str(&self.metadata, SUFFIX_PART_CONTENT_DIGEST) {
+            return Ok(());
+        }
+        let raw = get_consistent_str(&self.metadata, SUFFIX_PART_CONTENT_DIGEST).ok_or(Error::FileCorrupt)?;
+        let mut pending = HashMap::new();
+        for entry in raw.split(';').filter(|entry| !entry.is_empty()) {
+            let (number, digest) = entry.split_once('=').ok_or(Error::FileCorrupt)?;
+            let number: usize = number.parse().map_err(|_| Error::FileCorrupt)?;
+            if digest.len() > 32 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(Error::FileCorrupt);
+            }
+            if pending.insert(number, digest.to_ascii_lowercase()).is_some() {
+                return Err(Error::FileCorrupt);
+            }
+        }
+        for part in &mut self.parts {
+            if let Some(digest) = pending.remove(&part.number) {
+                part.content_digest = Some(digest);
+            }
+        }
+        if !pending.is_empty() {
+            return Err(Error::FileCorrupt);
+        }
+        Ok(())
+    }
+
+    /// Persist the per-part content-digest sidecars. Parts without a sidecar
+    /// are omitted; when none carry one the internal key is removed.
+    pub fn persist_part_content_digest(&mut self) -> Result<()> {
+        let mut entries = Vec::new();
+        for part in &self.parts {
+            if let Some(digest) = &part.content_digest {
+                if digest.len() > 32 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(Error::FileCorrupt);
+                }
+                entries.push(format!("{}={}", part.number, digest.to_ascii_lowercase()));
+            }
+        }
+        if entries.is_empty() {
+            rustfs_utils::http::remove_str(&mut self.metadata, SUFFIX_PART_CONTENT_DIGEST);
+            return Ok(());
+        }
+        entries.sort();
+        insert_str(&mut self.metadata, SUFFIX_PART_CONTENT_DIGEST, entries.join(";"));
+        self.hydrate_part_content_digest()
     }
 
     // to_part_offset gets the part index where offset is located, returns part index and offset

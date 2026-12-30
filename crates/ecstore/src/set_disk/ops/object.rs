@@ -6870,6 +6870,7 @@ impl SetDisks {
             };
             fi.add_object_part(1, etag, w_size, mod_time, actual_size, index_op, None);
             fi.parts[0].content_digest = content_digest;
+            fi.persist_part_content_digest()?;
             if let Some(source) = &opts.data_movement_part_etags {
                 if !opts.data_movement {
                     return Err(Error::PartMissingOrCorrupt);

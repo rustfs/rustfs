@@ -3523,6 +3523,9 @@ impl MetaObject {
                 }
             }
         }
+        if !file_info.parts.is_empty() {
+            file_info.hydrate_part_content_digest()?;
+        }
         Ok(file_info)
     }
 
