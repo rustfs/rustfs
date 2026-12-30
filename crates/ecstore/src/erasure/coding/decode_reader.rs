@@ -71,12 +71,11 @@ struct FillResult {
 }
 
 /// Bytes of already-emitted healthy stripes kept for deferred whole-part
-/// verification. Matches the legacy duplex reader replay window
-/// (MAX_REPLAY_MD5_BYTES in set_disk/read.rs): a 64 MiB part is verified
-/// without hashing on the healthy surplus path, larger parts hash only the
-/// prefix that falls out of the window, and the replay stays bounded for
-/// long objects.
-const MAX_PART_VERIFICATION_REPLAY_BYTES: usize = 64 * 1024 * 1024;
+/// verification. Large enough to cover the 64-256 MiB parts targeted by the
+/// auto rollout without hashing on the healthy surplus path; larger objects
+/// hash only the prefix that falls out of the window, so the replay stays
+/// bounded (256 MiB per in-flight digest-verified part).
+const MAX_PART_VERIFICATION_REPLAY_BYTES: usize = 256 * 1024 * 1024;
 
 struct PartVerification {
     expected: [u8; 16],
