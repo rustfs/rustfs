@@ -921,17 +921,47 @@ async fn discover_bounded(
 }
 
 async fn discover(disk: &DiskStore, bucket: &str, object: Option<&str>) -> Result<Vec<DeleteTransactionId>> {
+    discover_scoped(disk, bucket, object, "").await
+}
+
+pub(crate) async fn discover_scoped(
+    disk: &DiskStore,
+    bucket: &str,
+    object: Option<&str>,
+    prefix: &str,
+) -> Result<Vec<DeleteTransactionId>> {
     let mut cursor = None;
     let mut ids = BTreeSet::new();
+    let mut scoped = !prefix.is_empty();
     loop {
-        let page = disk
-            .discover_delete_transactions(bucket, object, cursor, DISCOVERY_PAGE_SIZE)
-            .await?;
+        let page = if scoped {
+            let first_page = cursor.is_none();
+            match disk
+                .discover_delete_prefix_transactions(bucket, prefix, cursor, DISCOVERY_PAGE_SIZE)
+                .await
+            {
+                Ok(page) => page,
+                // A legacy peer must start a complete bucket scan. Never mix
+                // a prefix continuation with an unscoped cursor.
+                Err(DiskError::MethodNotAllowed) if first_page => {
+                    scoped = false;
+                    cursor = None;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            disk.discover_delete_transactions(bucket, object, cursor, DISCOVERY_PAGE_SIZE)
+                .await?
+        };
         if page.transactions.len() > usize::try_from(DISCOVERY_PAGE_SIZE).map_err(|_| DiskError::FileCorrupt)? {
             return Err(DiskError::FileCorrupt);
         }
         for id in page.transactions {
-            if id.transaction.is_nil() || object.is_some_and(|object| object != id.object) {
+            if id.transaction.is_nil()
+                || object.is_some_and(|object| object != id.object)
+                || (scoped && !id.object.starts_with(prefix))
+            {
                 return Err(DiskError::FileCorrupt);
             }
             ids.insert((id.object, id.transaction));
@@ -946,6 +976,7 @@ async fn discover(disk: &DiskStore, bucket: &str, object: Option<&str>) -> Resul
     }
     Ok(ids
         .into_iter()
+        .filter(|(object, _)| object.starts_with(prefix))
         .map(|(object, transaction)| DeleteTransactionId { object, transaction })
         .collect())
 }
@@ -954,6 +985,7 @@ fn discover_on_disks<'a>(
     disks: Vec<Option<DiskStore>>,
     bucket: &'a str,
     object: Option<&'a str>,
+    prefix: &'a str,
 ) -> impl futures::Stream<Item = Result<Vec<DeleteTransactionId>>> + Unpin + use<'a> {
     let concurrency = if object.is_none() {
         RAW_DISCOVERY_CONCURRENCY
@@ -964,7 +996,7 @@ fn discover_on_disks<'a>(
         disks
             .into_iter()
             .flatten()
-            .map(move |disk| async move { discover(&disk, bucket, object).await }),
+            .map(move |disk| async move { discover_scoped(&disk, bucket, object, prefix).await }),
     )
     .buffer_unordered(concurrency)
 }
@@ -1913,7 +1945,7 @@ impl SetDisks {
         if disks.len() != self.set_drive_count || disks.iter().any(Option::is_none) {
             return false;
         }
-        discover_on_disks(disks, bucket, object)
+        discover_on_disks(disks, bucket, object, "")
             .any(|result| std::future::ready(matches!(result, Ok(ids) if !ids.is_empty())))
             .await
     }
@@ -1982,16 +2014,12 @@ impl SetDisks {
         }
         let discover_keys = async {
             // Keep only active disk walks and the unique keys already found.
-            let mut results = discover_on_disks(disks, bucket, None);
+            let mut results = discover_on_disks(disks, bucket, None, prefix);
             let mut keys = BTreeSet::new();
             let mut summary = DeleteRecoverySummary::default();
             while let Some(result) = results.next().await {
                 match result {
-                    Ok(ids) => keys.extend(
-                        ids.into_iter()
-                            .map(|id| id.object)
-                            .filter(|object| object.starts_with(prefix)),
-                    ),
+                    Ok(ids) => keys.extend(ids.into_iter().map(|id| id.object)),
                     Err(error) if unavailable(&error) => summary.pending += 1,
                     Err(DiskError::FileCorrupt) => summary.failed += 1,
                     Err(error) => return Err(error),
@@ -5004,6 +5032,15 @@ mod tests {
             .await
             .expect("offline recovery must expose a pending summary even with no discovered transactions");
         let status = result.delete_recovery.expect("offline status is retained");
+        assert_eq!(status.pending, 1);
+        assert_eq!(status.failed, 0);
+        assert!(status.has_unresolved());
+        let prefix = store
+            .recover_delete_prefix_at_incarnation(bucket, "missing/", None, &HealOpts::default())
+            .await
+            .expect("offline prefix recovery must expose a pending summary")
+            .expect("offline prefix result");
+        let status = prefix.delete_recovery.expect("offline prefix status");
         assert_eq!(status.pending, 1);
         assert_eq!(status.failed, 0);
         assert!(status.has_unresolved());

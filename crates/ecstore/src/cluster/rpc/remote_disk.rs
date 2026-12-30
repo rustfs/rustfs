@@ -7513,6 +7513,47 @@ impl DiskAPI for RemoteDisk {
             Err(error) => Err(error),
         }
     }
+    async fn discover_delete_prefix_transactions(
+        &self,
+        volume: &str,
+        prefix: &str,
+        cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> Result<DeleteRecoveryPage> {
+        match self
+            .recover_delete_transaction(
+                volume,
+                DeleteRecoveryRpcOperation::DiscoverPrefix {
+                    prefix: prefix.to_owned(),
+                    cursor,
+                    limit,
+                },
+            )
+            .await
+        {
+            Ok(DeleteRecoveryRpcReply::Discovered(page)) => {
+                if page.transactions.len() > usize::try_from(limit).map_err(|_| Error::FileCorrupt)?
+                    || page
+                        .transactions
+                        .iter()
+                        .any(|id| id.transaction.is_nil() || id.object.is_empty() || !id.object.starts_with(prefix))
+                {
+                    return Err(Error::FileCorrupt);
+                }
+                Ok(page)
+            }
+            // Older peers reject the unknown operation before dispatch.
+            Err(Error::Io(ref source))
+                if crate::cluster::rpc::client::embedded_tonic_status(source).is_some_and(|status| {
+                    status.code() == tonic::Code::InvalidArgument && status.message() == "invalid delete recovery operation"
+                }) =>
+            {
+                Err(Error::MethodNotAllowed)
+            }
+            Ok(_) => Err(Error::FileCorrupt),
+            Err(error) => Err(error),
+        }
+    }
     async fn discover_delete_transactions(
         &self,
         volume: &str,
@@ -8358,6 +8399,7 @@ mod tests {
                 disk: Arc::clone(&disk),
                 response_gate: TestFormatReadGate::default(),
                 residue_disk,
+                prefix_discovery: false,
             });
             fixture.response_gate.release.cancel();
             *peer.peer.bounded_discovery.lock().expect("bounded fixture") = Some(fixture);
@@ -8414,6 +8456,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prefix_delete_discovery_remote_pages_match_legacy_fallback() {
+        runtime_sources::ensure_test_rpc_secret();
+        let peer = TestGrpcPeer::spawn(Bytes::new(), Bytes::new()).await.expect("peer must bind");
+        let directory = tempfile::tempdir().expect("temporary disk");
+        let endpoint = Endpoint::try_from(directory.path().to_str().expect("disk path")).expect("endpoint");
+        let disk = Arc::new(
+            crate::disk::local::LocalDisk::new(&endpoint, false)
+                .await
+                .expect("local disk"),
+        );
+        disk.make_volume("bucket").await.expect("bucket");
+        let expected: std::collections::BTreeSet<_> = (0..300).map(|index| format!("target/key-{index}")).collect();
+        for key in expected.iter().map(String::as_str).chain(["target/other"]) {
+            let proof = directory.path().join("bucket").join(key).join(Uuid::new_v4().to_string());
+            std::fs::create_dir_all(&proof).expect("transaction directory");
+            std::fs::write(proof.join("xl.meta.bkp"), b"legacy backup").expect("discoverable evidence");
+        }
+        let remote = Arc::new(crate::disk::Disk::Remote(Box::new(remote_disk_for_addr(&peer.addr).await)));
+        for prefix_discovery in [true, false] {
+            let fixture = Arc::new(TestBoundedDiscovery {
+                disk: Arc::clone(&disk),
+                response_gate: TestFormatReadGate::default(),
+                residue_disk: None,
+                prefix_discovery,
+            });
+            fixture.response_gate.release.cancel();
+            *peer.peer.bounded_discovery.lock().expect("discovery fixture") = Some(fixture);
+            // The aggregate starts the bucket walk only when the first
+            // scoped request is rejected, never by reusing its cursor.
+            let keys: std::collections::BTreeSet<_> = crate::set_disk::discover_scoped(&remote, "bucket", None, "target/key")
+                .await
+                .expect("complete remote discovery")
+                .into_iter()
+                .map(|id| id.object)
+                .collect();
+            assert_eq!(keys, expected);
+        }
+        peer.stop().await;
+    }
+
+    #[tokio::test]
     async fn bounded_delete_discovery_lost_remote_reply_leaves_no_cursor() {
         runtime_sources::ensure_test_rpc_secret();
         let peer = TestGrpcPeer::spawn(Bytes::new(), Bytes::new())
@@ -8436,6 +8519,7 @@ mod tests {
             disk: Arc::clone(&disk),
             response_gate: TestFormatReadGate::default(),
             residue_disk: None,
+            prefix_discovery: false,
         });
         *peer.peer.bounded_discovery.lock().expect("bounded fixture") = Some(Arc::clone(&fixture));
         let remote = remote_disk_for_addr(&peer.addr).await;
@@ -10441,6 +10525,7 @@ mod tests {
         disk: Arc<crate::disk::local::LocalDisk>,
         response_gate: TestFormatReadGate,
         residue_disk: Option<Uuid>,
+        prefix_discovery: bool,
     }
 
     #[derive(Debug, Default)]
@@ -10884,9 +10969,36 @@ mod tests {
                                 let operation: DeleteRecoveryRpcOperation =
                                     rustfs_protos::decode_delete_recovery_payload(&request.operation)
                                         .map_err(|_| Status::invalid_argument("invalid bounded request"))?;
-                                let (object, max_entries) = match (fixture.residue_disk, operation) {
+                                let reply = match (fixture.residue_disk, operation) {
+                                    (None, DeleteRecoveryRpcOperation::DiscoverPrefix { prefix, cursor, limit }) => {
+                                        if !fixture.prefix_discovery {
+                                            return Err(Status::invalid_argument("invalid delete recovery operation"));
+                                        }
+                                        DeleteRecoveryRpcReply::Discovered(
+                                            fixture
+                                                .disk
+                                                .discover_delete_prefix_transactions(&request.volume, &prefix, cursor, limit)
+                                                .await
+                                                .map_err(|_| Status::internal("prefix discovery failed"))?,
+                                        )
+                                    }
+                                    (None, DeleteRecoveryRpcOperation::Discover { object, cursor, limit }) => {
+                                        DeleteRecoveryRpcReply::Discovered(
+                                            fixture
+                                                .disk
+                                                .discover_delete_transactions(&request.volume, object.as_deref(), cursor, limit)
+                                                .await
+                                                .map_err(|_| Status::internal("legacy discovery failed"))?,
+                                        )
+                                    }
                                     (None, DeleteRecoveryRpcOperation::DiscoverBounded { object, max_entries }) => {
-                                        (object, max_entries)
+                                        DeleteRecoveryRpcReply::DiscoveredBounded(
+                                            fixture
+                                                .disk
+                                                .discover_delete_transactions_bounded(&request.volume, &object, max_entries)
+                                                .await
+                                                .map_err(|_| Status::internal("bounded discovery failed"))?,
+                                        )
                                     }
                                     (
                                         Some(expected),
@@ -10896,19 +11008,20 @@ mod tests {
                                             transaction: None,
                                             max_entries: 4096,
                                         },
-                                    ) if disk_id == expected => (object, 4096),
+                                    ) if disk_id == expected => DeleteRecoveryRpcReply::DiscoveredBounded(
+                                        fixture
+                                            .disk
+                                            .discover_delete_transactions_bounded(&request.volume, &object, 4096)
+                                            .await
+                                            .map_err(|_| Status::internal("bounded discovery failed"))?,
+                                    ),
                                     _ => return Err(Status::invalid_argument("unexpected fallback or budget")),
                                 };
-                                let page = fixture
-                                    .disk
-                                    .discover_delete_transactions_bounded(&request.volume, &object, max_entries)
-                                    .await
-                                    .map_err(|_| Status::internal("bounded discovery failed"))?;
                                 // Lose the response only after the real disk operation has completed.
                                 fixture.response_gate.entered.notify_one();
                                 fixture.response_gate.release.cancelled().await;
-                                let result = rmp_serde::to_vec_named(&DeleteRecoveryRpcReply::DiscoveredBounded(page))
-                                    .map_err(|_| Status::internal("encode bounded reply"))?;
+                                let result =
+                                    rmp_serde::to_vec_named(&reply).map_err(|_| Status::internal("encode discovery reply"))?;
                                 Ok(Response::new(rustfs_protos::proto_gen::node_service::RecoverDeleteTransactionResponse {
                                     success: true,
                                     protocol_version: DELETE_RECOVERY_PROTOCOL_VERSION,

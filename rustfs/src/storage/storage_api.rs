@@ -1889,6 +1889,13 @@ pub(crate) trait StorageDiskRpcExt {
         volume: &str,
         request: BoundedDeleteRecoverySettlement,
     ) -> DiskResult<BoundedDeleteRecoverySettlementReply>;
+    async fn discover_delete_prefix_transactions(
+        &self,
+        volume: &str,
+        prefix: &str,
+        cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> DiskResult<DeleteRecoveryPage>;
     async fn discover_delete_transactions(
         &self,
         volume: &str,
@@ -2150,6 +2157,15 @@ where
         request: BoundedDeleteRecoverySettlement,
     ) -> DiskResult<BoundedDeleteRecoverySettlementReply> {
         ecstore_disk::DiskAPI::settle_delete_transaction_bounded(self, volume, request, None).await
+    }
+    async fn discover_delete_prefix_transactions(
+        &self,
+        volume: &str,
+        prefix: &str,
+        cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> DiskResult<DeleteRecoveryPage> {
+        ecstore_disk::DiskAPI::discover_delete_prefix_transactions(self, volume, prefix, cursor, limit).await
     }
     async fn discover_delete_transactions(
         &self,

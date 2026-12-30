@@ -2392,6 +2392,7 @@ impl LocalDiskWrapper {
     pub(super) async fn discover_raw_delete_transactions_page(
         &self,
         volume: &str,
+        prefix: &str,
         cursor: Option<super::DeleteRecoveryCursor>,
         limit: u32,
         expected: Option<Uuid>,
@@ -2400,7 +2401,7 @@ impl LocalDiskWrapper {
         if expected.is_some() {
             self.probe_delete_residue_disk(expected).await?;
         }
-        let reservation = self.disk.reserve_public_delete_discovery(volume, cursor, limit)?;
+        let reservation = self.disk.reserve_public_delete_discovery(volume, prefix, cursor, limit)?;
         let cancel = current_disk_io_context().map_or_else(CancellationToken::new, |context| context.cancellation.child_token());
         let _cancel_on_drop = cancel.clone().drop_guard();
         let retired = self.retirement_token();
@@ -3838,6 +3839,16 @@ impl DiskAPI for LocalDiskWrapper {
         .await
     }
 
+    async fn discover_delete_prefix_transactions(
+        &self,
+        volume: &str,
+        prefix: &str,
+        cursor: Option<crate::disk::DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> Result<crate::disk::DeleteRecoveryPage> {
+        self.discover_raw_delete_transactions_page(volume, prefix, cursor, limit, None)
+            .await
+    }
     async fn discover_delete_transactions(
         &self,
         volume: &str,
@@ -3846,7 +3857,9 @@ impl DiskAPI for LocalDiskWrapper {
         limit: u32,
     ) -> Result<crate::disk::DeleteRecoveryPage> {
         if object.is_none() {
-            return self.discover_raw_delete_transactions_page(volume, cursor, limit, None).await;
+            return self
+                .discover_raw_delete_transactions_page(volume, "", cursor, limit, None)
+                .await;
         }
         self.track_disk_health_with_op(
             "discover_delete_transactions",
@@ -5181,7 +5194,7 @@ mod tests {
                 .expect("backup");
         }
         let first = wrapper
-            .discover_raw_delete_transactions_page("bucket", None, 1, Some(id))
+            .discover_raw_delete_transactions_page("bucket", "", None, 1, Some(id))
             .await
             .unwrap();
         assert_eq!(first.transactions.len(), 1);
@@ -5198,12 +5211,12 @@ mod tests {
             });
         });
         let rejected = wrapper
-            .discover_raw_delete_transactions_page("bucket", Some(cursor.clone()), 1, Some(id))
+            .discover_raw_delete_transactions_page("bucket", "", Some(cursor.clone()), 1, Some(id))
             .await;
         assert!(matches!(rejected, Err(DiskError::OutdatedXLMeta)));
         tokio::fs::write(&path, original).await.unwrap();
         let replay = wrapper
-            .discover_raw_delete_transactions_page("bucket", Some(cursor), 1, Some(id))
+            .discover_raw_delete_transactions_page("bucket", "", Some(cursor), 1, Some(id))
             .await
             .unwrap();
         assert_eq!(replay.transactions.len(), 1);

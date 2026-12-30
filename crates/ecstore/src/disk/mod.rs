@@ -553,7 +553,7 @@ impl Disk {
         }
         match self {
             Self::Local(disk) => {
-                disk.discover_raw_delete_transactions_page(volume, cursor, limit, Some(expected))
+                disk.discover_raw_delete_transactions_page(volume, "", cursor, limit, Some(expected))
                     .await
             }
             Self::Remote(disk) => disk.list_delete_residue_on_disk(volume, expected, cursor, limit).await,
@@ -1158,6 +1158,20 @@ impl DiskAPI for Disk {
             Self::Remote(disk) => disk.discover_delete_transactions_bounded(volume, object, max_entries).await,
             #[cfg(feature = "dst")]
             Self::Sim(disk) => disk.discover_delete_transactions_bounded(volume, object, max_entries).await,
+        }
+    }
+    async fn discover_delete_prefix_transactions(
+        &self,
+        volume: &str,
+        prefix: &str,
+        cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
+    ) -> Result<DeleteRecoveryPage> {
+        match self {
+            Self::Local(disk) => disk.discover_delete_prefix_transactions(volume, prefix, cursor, limit).await,
+            Self::Remote(disk) => disk.discover_delete_prefix_transactions(volume, prefix, cursor, limit).await,
+            #[cfg(feature = "dst")]
+            Self::Sim(disk) => disk.discover_delete_prefix_transactions(volume, prefix, cursor, limit).await,
         }
     }
     async fn discover_delete_transactions(
@@ -2744,6 +2758,17 @@ pub trait DiskAPI: Debug + Send + Sync + 'static {
     async fn has_delete_transaction_evidence(&self, _volume: &str, _object: &str) -> Result<bool> {
         Err(DiskError::MethodNotAllowed)
     }
+    /// Paginated discovery of logical keys matching a prefix. A caller can
+    /// start legacy bucket discovery if this operation is unsupported.
+    async fn discover_delete_prefix_transactions(
+        &self,
+        _volume: &str,
+        _prefix: &str,
+        _cursor: Option<DeleteRecoveryCursor>,
+        _limit: u32,
+    ) -> Result<DeleteRecoveryPage> {
+        Err(DiskError::MethodNotAllowed)
+    }
     async fn discover_delete_transactions(
         &self,
         _volume: &str,
@@ -4167,6 +4192,11 @@ pub enum DeleteRecoveryRpcOperation {
     },
     InspectOrphanDataDir {
         path: String,
+    },
+    DiscoverPrefix {
+        prefix: String,
+        cursor: Option<DeleteRecoveryCursor>,
+        limit: u32,
     },
     Discover {
         object: Option<String>,
