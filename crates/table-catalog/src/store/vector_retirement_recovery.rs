@@ -124,9 +124,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     ) -> BoxFuture<'a, TableCatalogStoreResult<RetirementInspectionProtection>> {
         Box::pin(async move {
             let resource = snapshot.job.resource.identity()?;
-            let lifecycle = self
-                .acquire_maintenance_lifecycle(self.maintenance_bucket(&resource)?)
-                .await?;
+            let lifecycle = self.admit_maintenance_mutation(self.maintenance_bucket(&resource)?).await?;
             let owner = lifecycle
                 .lifecycle_guard
                 .clone()

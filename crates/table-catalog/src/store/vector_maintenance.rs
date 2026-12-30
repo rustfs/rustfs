@@ -18,6 +18,7 @@ use futures::future::BoxFuture;
 use rustfs_lock::{NamespaceLockGuard, distributed_lock::LockLostSignal};
 use std::num::NonZeroU16;
 
+const DISCOVERED_RESOURCE_DISAPPEARED: &str = "discovered Vector resource disappeared";
 const DISCOVERED_JOB_DISAPPEARED: &str = "discovered maintenance job disappeared";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2806,10 +2807,15 @@ pub fn list_vector_maintenance_buckets<'a, B: TableCatalogObjectBackend>(
                     next: Some(VectorMaintenanceBucketCursor { start_after: after }),
                 });
             }
-            let stored = backend
+            let Some(stored) = backend
                 .read_object_limited(RUSTFS_META_BUCKET, &object.key, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
                 .await?
-                .ok_or_else(|| TableCatalogStoreError::Unavailable("discovered Vector bucket binding disappeared".into()))?;
+            else {
+                // A listing key alone carries no incarnation. Advance past the
+                // absent binding without admitting work or inferring retirement.
+                after = Some(object.key);
+                continue;
+            };
             let entry: TableBucketEntry = serde_json::from_slice(&stored.data).map_err(|e| maintenance_error(&e.to_string()))?;
             paths.validate_bucket_entry(&entry)?;
             if paths.table_bucket_entry_path(&entry.table_bucket) != object.key {
@@ -2829,7 +2835,7 @@ pub fn list_vector_maintenance_buckets<'a, B: TableCatalogObjectBackend>(
             match backend.revalidate_bucket_handle(&bucket).await {
                 Ok(()) => items.push(bucket),
                 Err(TableCatalogStoreError::NotFound(_) | TableCatalogStoreError::Conflict(_)) => {}
-                Err(error) => return Err(error),
+                Err(error) => ObjectTableCatalogStore::confirm_retired_vector_bucket(backend, &bucket, error).await?,
             }
             after = Some(object.key);
         }
@@ -2937,7 +2943,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     .backend
                     .read_object_limited(self.catalog_bucket(), &object.key, VECTOR_MAINTENANCE_RECORD_MAX_BYTES)
                     .await?
-                    .ok_or_else(|| TableCatalogStoreError::Unavailable("discovered Vector resource disappeared".into()))?;
+                    .ok_or_else(|| TableCatalogStoreError::Unavailable(DISCOVERED_RESOURCE_DISAPPEARED.into()))?;
                 let observed_object = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(object.key.clone())?, &stored)?;
                 let snapshot = match phase {
                     VectorMaintenanceResourceDiscoveryPhase::Entries => {
@@ -3093,7 +3099,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                     next: continuation(after),
                 });
             }
-            self.backend.revalidate_bucket_handle(bucket).await?;
+            Self::maintenance_input(&self.backend, bucket, self.backend.revalidate_bucket_handle(bucket).await).await?;
             if !budget.try_start_call() {
                 return Ok(VectorMaintenanceJobPage {
                     items,
@@ -3103,7 +3109,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             let page = self
                 .backend
                 .list_catalog_objects_page(self.catalog_bucket(), &prefix, after.as_deref(), limit)
-                .await?;
+                .await;
+            let page = Self::maintenance_input(&self.backend, bucket, page).await?;
             validate_maintenance_page(&page, &prefix, after.as_deref(), limit.get())?;
             for object in page.objects {
                 if !object.key.ends_with(".json") {
@@ -3122,8 +3129,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 let stored = self
                     .backend
                     .read_object_limited(self.catalog_bucket(), &object.key, VECTOR_MAINTENANCE_JOB_MAX_BYTES)
-                    .await?
-                    .ok_or_else(|| TableCatalogStoreError::Unavailable(DISCOVERED_JOB_DISAPPEARED.into()))?;
+                    .await
+                    .and_then(|stored| {
+                        stored.ok_or_else(|| TableCatalogStoreError::Unavailable(DISCOVERED_JOB_DISAPPEARED.into()))
+                    });
+                let stored = Self::maintenance_input(&self.backend, bucket, stored).await?;
                 let job = decode_vector_maintenance_record::<VectorMaintenanceJobV1>(&stored.data)?;
                 if job.resource.identity()? != *resource
                     || object.key != self.paths.vector_maintenance_job_path(resource, job.job_id)?
@@ -3136,7 +3146,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         next: continuation(after),
                     });
                 }
-                self.backend.revalidate_bucket_handle(bucket).await?;
+                Self::maintenance_input(&self.backend, bucket, self.backend.revalidate_bucket_handle(bucket).await).await?;
                 let observed_object = CatalogMetadataRef::from_read(CatalogObjectKey::try_new(object.key.clone())?, &stored)?;
                 items.push(VectorMaintenanceJobSnapshot {
                     job,

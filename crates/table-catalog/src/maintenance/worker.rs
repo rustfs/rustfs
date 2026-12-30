@@ -457,6 +457,13 @@ fn finish_maintenance_input(
 }
 
 impl VectorMaintenanceExecutionError {
+    fn scheduled_input<B: TableCatalogObjectBackend>(self, store: &ObjectTableCatalogStore<B>) -> Self {
+        match self {
+            Self::Catalog(error) => Self::Catalog(store.scheduled_input_error(error)),
+            other => other,
+        }
+    }
+
     pub(super) fn is_admission_stop(&self) -> bool {
         let mut current: Option<&(dyn std::error::Error + 'static)> = Some(self);
         while let Some(err) = current {
@@ -879,9 +886,9 @@ pub fn execute_vector_text_build<B: TableCatalogObjectBackend>(
             let spec =
                 VectorMaintenanceJobSpec::from_semantic(semantic).map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
             let job = store
-                .create_scheduled_maintenance_job(spec)
+                .create_vector_maintenance_job(spec)
                 .await
-                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
+                .map_err(|e| Err(VectorMaintenanceExecutionError::from(store.scheduled_input_error(e))))?;
             if let Some(due) = text_build_retry_deadline(job.job()).map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?
                 && due > OffsetDateTime::now_utc()
             {
@@ -1055,6 +1062,7 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
             let work = match store
                 .claim_vector_maintenance_job(&resource_identity, job_id, condition, worker, Uuid::new_v4())
                 .await
+                .map_err(|e| store.scheduled_input_error(e))
             {
                 Ok(VectorMaintenanceClaimOutcome::Acquired(work)) => *work,
                 Ok(VectorMaintenanceClaimOutcome::Replay(snapshot)) => {
@@ -1412,6 +1420,7 @@ pub fn execute_vector_maintenance_preparation<B: TableCatalogObjectBackend>(
                             control.clone(),
                         )
                         .await
+                        .map_err(|e| e.scheduled_input(&store))
                     {
                         Ok(()) => {}
                         Err(VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::Conflict(_))) => {
@@ -1438,6 +1447,7 @@ pub fn execute_vector_maintenance_preparation<B: TableCatalogObjectBackend>(
                             control.clone(),
                         )
                         .await
+                        .map_err(|e| e.scheduled_input(&store))
                     {
                         Ok(()) => {}
                         Err(VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::Conflict(_))) => {
@@ -1505,7 +1515,12 @@ pub fn execute_vector_maintenance_action<B: TableCatalogObjectBackend>(
             // revalidates the exact source/head while holding the real Catalog protections.
             #[cfg(any(test, feature = "test-support"))]
             fault_observation::phase(ObservedPhase::Preparation);
-            match executor.prepare(Arc::new(store), action, control).await {
+            let store = Arc::new(store);
+            match executor
+                .prepare(store.clone(), action, control)
+                .await
+                .map_err(|e| e.scheduled_input(&store))
+            {
                 Ok(()) => Ok(VectorMaintenanceWorkerResult::Prepared),
                 Err(VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::Conflict(ref message)))
                     if is_prepare_or_gc

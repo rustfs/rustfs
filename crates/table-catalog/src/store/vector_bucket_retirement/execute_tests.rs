@@ -152,6 +152,10 @@ async fn retired_vector_confirmation_bounds_the_final_read_and_preserves_unrelat
         .await
         .expect("a listed job removed by retirement is obsolete");
     assert_eq!(backend.read_call_count().await, 1);
+    confirm(TableCatalogStoreError::Unavailable(DISCOVERED_RESOURCE_DISAPPEARED.into()))
+        .await
+        .expect("a listed resource removed by retirement is obsolete");
+    assert_eq!(backend.read_call_count().await, 2);
     let _held = backend.pause_before_next_read(RUSTFS_META_BUCKET, &key).await;
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -160,7 +164,38 @@ async fn retired_vector_confirmation_bounds_the_final_read_and_preserves_unrelat
     .await
     .expect("confirmation must finish even if the authority read stalls");
     assert!(matches!(result, Err(TableCatalogStoreError::NotFound(message)) if message == "old bucket"));
-    assert_eq!(backend.read_call_count().await, 2);
+    assert_eq!(backend.read_call_count().await, 3);
+}
+
+#[tokio::test]
+async fn retired_vector_binding_removed_between_listing_and_read_does_not_abort_the_page() {
+    let fixture = retirement_fixture().await;
+    prepare(&fixture).await;
+    let pause = fixture
+        .backend
+        .pause_before_next_read(RUSTFS_META_BUCKET, &fixture.parent)
+        .await;
+    let budget = VectorMaintenanceDiscoveryBudget::new(
+        tokio_util::sync::CancellationToken::new(),
+        tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        NonZeroUsize::new(2).unwrap(),
+    );
+    let listing = list_vector_maintenance_buckets(&fixture.backend, None, NonZeroU16::MIN, &budget);
+    let cleanup = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), pause.wait_started())
+            .await
+            .unwrap();
+        fixture
+            .backend
+            .delete_object(RUSTFS_META_BUCKET, &fixture.parent)
+            .await
+            .unwrap();
+        pause.release();
+    };
+    let (page, ()) = tokio::join!(listing, cleanup);
+    let (buckets, next) = page.expect("resume discovery").into_parts();
+    assert!(buckets.is_empty() && next.is_none());
+    assert_eq!(budget.remaining_calls(), 0);
 }
 
 async fn delete_count(fixture: &Fixture, key: &str) -> usize {

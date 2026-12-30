@@ -179,9 +179,8 @@ fn retired_vector_missing_sidecar_requires_matching_authority() {
             let (store, resource, _fixture) = evidence::tests::completed_native_resource().await;
             let bucket = resource.bucket.to_handle().expect("native bucket");
             if retired {
-                prepare_with_actual_bucket_writer(&store, &bucket)
-                    .await
-                    .expect("publish authority");
+                // Keep the original binding visible to the in-flight directory scan.
+                super::super::tests::seed_catalog_retirement_admission_header(&store, &bucket).await;
             }
             // Physical cleanup can remove the sidecar before the metadata file.
             let key = format!("buckets/{}/.bucket-incarnation", bucket.storage_bucket_id().as_str());
@@ -212,6 +211,12 @@ fn retired_vector_missing_sidecar_requires_matching_authority() {
                 "{error:?}"
             );
             let result = ObjectTableCatalogStore::confirm_retired_vector_bucket(&store.backend, &bucket, error).await;
+            let budget = VectorMaintenanceDiscoveryBudget::new(
+                tokio_util::sync::CancellationToken::new(),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                NonZeroUsize::new(256).unwrap(),
+            );
+            let page = list_vector_maintenance_buckets(&store.backend, None, NonZeroU16::new(64).unwrap(), &budget).await;
             store
                 .backend
                 .put_object(store.catalog_bucket(), &key, original.data, TableCatalogPutPrecondition::IfAbsent)
@@ -219,7 +224,15 @@ fn retired_vector_missing_sidecar_requires_matching_authority() {
                 .expect("restore sidecar for shared directory scans");
             if retired {
                 result.expect("published authority covers the missing sidecar");
+                assert!(!page.expect("skip retired bucket").into_parts().0.contains(&bucket));
             } else {
+                assert!(matches!(
+                    page,
+                    Err(TableCatalogStoreError::Io {
+                        classification: CatalogIoErrorKind::Internal,
+                        ..
+                    })
+                ));
                 assert!(matches!(
                     result,
                     Err(TableCatalogStoreError::Io {

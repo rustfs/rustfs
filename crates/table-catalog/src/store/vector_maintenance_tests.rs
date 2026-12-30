@@ -2512,7 +2512,7 @@ async fn object_maintenance_query_sessions_have_exact_scope_and_expiry_window() 
     assert!(vector_retirement_target_is_old_enough(&target, VectorHistoryRetentionV1::All, now).unwrap());
 }
 
-async fn seed_catalog_retirement_admission_header<B: TableCatalogObjectBackend>(
+pub(super) async fn seed_catalog_retirement_admission_header<B: TableCatalogObjectBackend>(
     store: &ObjectTableCatalogStore<B>,
     bucket: &BucketHandle,
 ) -> String {
@@ -2554,6 +2554,86 @@ async fn seed_catalog_retirement_admission_header<B: TableCatalogObjectBackend>(
         .await
         .unwrap();
     authority_path
+}
+
+impl crate::test_support::TestCatalogObjectBackend {
+    pub(crate) async fn with_retiring_vector_job() -> (ObjectTableCatalogStore<Self>, VectorMaintenanceJobSpec) {
+        let (fixture, spec) = maintenance_fixture().await;
+        fixture.store.create_vector_maintenance_job(spec.clone()).await.unwrap();
+        seed_catalog_retirement_admission_header(&fixture.store, &fixture.bucket).await;
+        (fixture.store, spec)
+    }
+}
+
+#[tokio::test]
+async fn retired_vector_job_disappearing_during_recovery_listing_requires_authority() {
+    for retired in [false, true] {
+        let (fixture, spec) = maintenance_fixture().await;
+        fixture.store.create_vector_maintenance_job(spec.clone()).await.unwrap();
+        let resource = spec.resource.identity().unwrap();
+        let key = fixture
+            .store
+            .paths
+            .vector_maintenance_job_path(&resource, spec.job_id)
+            .unwrap();
+        let pause = fixture.backend.pause_before_next_read(RUSTFS_META_BUCKET, &key).await;
+        let budget = VectorMaintenanceDiscoveryBudget::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            NonZeroUsize::new(3).unwrap(),
+        );
+        let listing = fixture
+            .store
+            .list_vector_maintenance_jobs(&resource, None, NonZeroU16::MIN, &budget);
+        let remove = async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), pause.wait_started())
+                .await
+                .unwrap();
+            if retired {
+                seed_catalog_retirement_admission_header(&fixture.store, &fixture.bucket).await;
+            }
+            fixture.backend.delete_object(RUSTFS_META_BUCKET, &key).await.unwrap();
+            pause.release();
+        };
+        let (result, ()) = tokio::join!(listing, remove);
+        let error = result.err().expect("missing job");
+        if retired {
+            assert_eq!(error.retired_maintenance_bucket(), Some(&fixture.bucket));
+        } else {
+            assert!(matches!(error, TableCatalogStoreError::Unavailable(message) if message == DISCOVERED_JOB_DISAPPEARED));
+        }
+        assert_eq!(budget.remaining_calls(), 0);
+    }
+}
+
+#[tokio::test]
+async fn retired_vector_inspection_rechecks_admission_after_reading_the_job() {
+    let (fixture, spec) = maintenance_fixture().await;
+    let original = fixture.store.create_vector_maintenance_job(spec.clone()).await.unwrap();
+    let resource = spec.resource.identity().unwrap();
+    let key = fixture
+        .store
+        .paths
+        .vector_maintenance_job_path(&resource, spec.job_id)
+        .unwrap();
+    let pause = fixture.backend.pause_next_read(RUSTFS_META_BUCKET, &key).await;
+    let inspection = fixture.store.inspect_vector_retirement_job_recovery(
+        &resource,
+        spec.job_id,
+        *original.job().revision(),
+        &spec.execution_identity,
+    );
+    let retire = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), pause.wait_started())
+            .await
+            .unwrap();
+        seed_catalog_retirement_admission_header(&fixture.store, &fixture.bucket).await;
+        fixture.backend.delete_object(RUSTFS_META_BUCKET, &key).await.unwrap();
+        pause.release();
+    };
+    let (result, ()) = tokio::join!(inspection, retire);
+    let error = fixture.store.scheduled_input_error(result.err().expect("reject inspection"));
+    assert_eq!(error.retired_maintenance_bucket(), Some(&fixture.bucket));
 }
 
 #[tokio::test]
@@ -2610,6 +2690,10 @@ async fn object_maintenance_retirement_admission_rejects_create_claim_and_source
             assert!(matches!(created, Err(TableCatalogStoreError::Conflict(_))));
             assert!(matches!(claimed, Err(TableCatalogStoreError::Conflict(_))));
             assert!(matches!(copied, Err(TableCatalogStoreError::Conflict(_))));
+            for error in [created.err(), claimed.err(), copied.err()] {
+                let error = fixture.store.scheduled_input_error(error.unwrap());
+                assert_eq!(error.retired_maintenance_bucket(), Some(&fixture.bucket));
+            }
         }
         let state = fixture.backend.state.lock().await;
         assert_eq!(state.objects, before.0);

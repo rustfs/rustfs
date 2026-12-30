@@ -1886,7 +1886,11 @@ fn prepare_vector_maintenance_target<'a, B: TableCatalogObjectBackend>(
             if !budget.try_start_call() {
                 return Ok(None);
             }
-            match store.create_scheduled_maintenance_job(spec).await {
+            match store
+                .create_vector_maintenance_job(spec)
+                .await
+                .map_err(|e| store.scheduled_input_error(e))
+            {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     let Some(bucket) = error.retired_maintenance_bucket() else {
@@ -2210,6 +2214,33 @@ mod vector_queue_tests {
         assert!(prepared.is_none());
         assert_eq!(budget.remaining_calls(), 0);
         assert_eq!(scheduler.backend.read_call_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn retired_vector_claim_stops_instead_of_retrying_a_changed_resource() {
+        let (store, spec) = crate::test_support::TestCatalogObjectBackend::with_retiring_vector_job().await;
+        let result = execute_vector_maintenance_job(
+            store,
+            spec.resource().clone(),
+            spec.job_id(),
+            VectorMaintenanceWorker::try_new("retired-claim".into(), Uuid::new_v4(), execution_identity()).unwrap(),
+            VectorMaintenanceExecutionContext {
+                identity: execution_identity(),
+                source: Arc::new(ControlledSource),
+                executor: Arc::new(NoExecution),
+            },
+            VectorMaintenanceControl::new(
+                CancellationToken::new(),
+                Instant::now() + StdDuration::from_secs(30),
+                VectorMaintenanceBudgets::new(&enabled_config(), None).unwrap(),
+            ),
+        )
+        .await
+        .expect("skip retired job");
+        assert!(matches!(
+            result,
+            VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal)
+        ));
     }
 
     #[tokio::test]

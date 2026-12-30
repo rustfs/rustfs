@@ -2470,6 +2470,13 @@ where
                 storage_error_to_catalog("read managed bucket identity", err)
             }
         })?;
+        // A replacement may not yet have a committed name or deployment binding.
+        if expected.kind() == BucketKind::Vector
+            && !metadata.bucket_incarnation_id.is_nil()
+            && metadata.bucket_incarnation_id != expected.incarnation().as_uuid()
+        {
+            return Err(TableCatalogStoreError::Conflict("managed bucket identity changed".into()));
+        }
         let current = metadata
             .bucket_handle(expected.account_namespace_id(), expected.region())
             .map_err(|err| storage_error_to_catalog("validate managed bucket identity", err))?;

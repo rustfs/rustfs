@@ -208,7 +208,8 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             } if source
                 .downcast_ref::<StorageError>()
                 .is_some_and(|err| err.is_missing_incarnation_sidecar(bucket.storage_bucket_id().as_str())) => {}
-            TableCatalogStoreError::Unavailable(message) if message == DISCOVERED_JOB_DISAPPEARED => {}
+            TableCatalogStoreError::Unavailable(message)
+                if matches!(message.as_str(), DISCOVERED_JOB_DISAPPEARED | DISCOVERED_RESOURCE_DISAPPEARED) => {}
             TableCatalogStoreError::LockUnavailable { source, .. } => {
                 let rustfs_lock::LockError::Timeout { resource, .. } = source.as_ref() else {
                     return Err(error);
@@ -266,21 +267,15 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Ok(lifecycle)
     }
 
-    /// Only the scheduler treats a confirmed admission conflict as obsolete work.
-    /// A direct catalog caller still observes the rejected write as a conflict.
-    pub(crate) async fn create_scheduled_maintenance_job(
-        &self,
-        spec: VectorMaintenanceJobSpec,
-    ) -> TableCatalogStoreResult<VectorMaintenanceJobSnapshot> {
-        match self.create_vector_maintenance_job(spec).await {
-            Err(TableCatalogStoreError::Conflict(message)) if message == RETIREMENT_ADMISSION_CONFLICT => {
-                let Some(bucket) = self.vector_bucket.as_ref() else {
-                    return Err(TableCatalogStoreError::Conflict(message));
-                };
-                Err(TableCatalogStoreError::retired_maintenance_input(bucket))
-            }
-            result => result,
+    /// Convert only the conflict produced by a verified authority. Direct
+    /// catalog callers still receive the original admission conflict.
+    pub(crate) fn scheduled_input_error(&self, error: TableCatalogStoreError) -> TableCatalogStoreError {
+        if matches!(&error, TableCatalogStoreError::Conflict(message) if message == RETIREMENT_ADMISSION_CONFLICT)
+            && let Some(bucket) = &self.vector_bucket
+        {
+            return TableCatalogStoreError::retired_maintenance_input(bucket);
         }
+        error
     }
 
     fn read_bucket_retirement_authority<'a>(
