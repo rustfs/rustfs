@@ -5437,14 +5437,30 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 .try_get_index()
                 .map(crate::io_support::rio::compression_index_storage_bytes);
 
-            let mut etag = data.stream.try_resolve_etag().unwrap_or_default();
+            let computed_etag = data.stream.try_resolve_etag().unwrap_or_default();
             let encrypted_etag = data.stream.encrypted_etag
-                && !etag.is_empty()
-                && opts.preserve_etag.as_ref().is_none_or(|preserved| preserved == &etag);
+                && !computed_etag.is_empty()
+                && opts.preserve_etag.as_ref().is_none_or(|preserved| preserved == &computed_etag);
 
+            let mut etag = computed_etag.clone();
             if let Some(ref tag) = opts.preserve_etag {
                 etag = tag.clone();
             }
+            // The client-visible part ETag (validated by
+            // CompleteMultipartUpload) may be a preserved opaque token. Keep
+            // the locally computed content digest in a separate field so
+            // exact-quorum reads and heal still verify the part bytes. An
+            // empty marker records a preserved token whose local digest could
+            // not be resolved.
+            let content_digest = opts.preserve_etag.as_ref().and_then(|_| {
+                if computed_etag.is_empty() {
+                    Some(String::new())
+                } else if computed_etag == etag {
+                    None
+                } else {
+                    Some(computed_etag.clone())
+                }
+            });
             if opts.data_movement && etag.is_empty() {
                 return Err(Error::PartMissingOrCorrupt);
             }
@@ -5480,6 +5496,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 index: index_op,
                 checksums: if checksums.is_empty() { None } else { Some(checksums) },
                 integrity: part_integrity,
+                content_digest,
                 ..Default::default()
             };
 

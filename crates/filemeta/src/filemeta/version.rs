@@ -1370,6 +1370,7 @@ impl<'a> BorrowedMetaObject<'a> {
                             error: None,
                             integrity: None,
                             encrypted_etag: false,
+                            content_digest: None,
                         });
                     }
                 }
@@ -2682,6 +2683,7 @@ impl From<MetaObjectV1Part> for ObjectPartInfo {
             error: value.error,
             integrity: None,
             encrypted_etag: false,
+            content_digest: None,
         }
     }
 }

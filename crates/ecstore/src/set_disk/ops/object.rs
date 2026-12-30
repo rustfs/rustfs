@@ -4403,16 +4403,14 @@ impl crate::storage_api_contracts::object::ObjectIO for SetDisks {
         // produced, erasure-block-aligned ranges (each segment writer knows its
         // offset), so one GET keeps several stripes in flight across cores.
         // Both segment writers and direct shard emission bypass the ordered
-        // part digest, so they are only given up when the part digest is the
-        // remaining proof: a read that comes up with no surplus source shard
-        // beyond the data-shard decode quorum (exact quorum / degraded). When
-        // more drives than data shards are online, parity already cross-checks
-        // any reconstruction and healthy sinks keep the zero-copy emitter and
-        // the segmented fan-out.
-        let online_shards = disks.iter().flatten().count();
-        let has_reconstruction_surplus = online_shards > fi.erasure.data_blocks;
+        // part digest. Metadata-online drives do not prove that surplus shard
+        // readers will survive through EOF, and a part can still degrade to
+        // exact quorum mid-stream (late shard loss), where the whole-part
+        // digest is the only remaining proof. Keep the ordered, digest-checked
+        // sink for every checkable part; segments and the zero-copy emitter
+        // stay available for parts that carry an independent shard-integrity
+        // proof (or are otherwise not whole-part digest checkable).
         let verify_parts = caller_sink.is_some()
-            && !has_reconstruction_surplus
             && crate::set_disk::read::covers_checkable_part(
                 fi,
                 offset,
@@ -6842,29 +6840,36 @@ impl SetDisks {
             // A preserved public ETag (object data movement, S3 replication,
             // lifecycle tier restore, ...) may be an opaque source token that
             // is not the content digest. Keep the locally computed content
-            // digest (MD5 or XXH3-128) in the part record so exact-quorum GET
-            // and heal still verify decoded bytes; the public ETag stays in
-            // `fi.metadata["etag"]`. Encrypted streams keep their attested
-            // ETag, compressed objects are not part-digest checked, and object
-            // data movement restores its own per-part ETags below.
+            // digest (MD5 or XXH3-128) in a separate part-record field so
+            // exact-quorum GET and heal still verify decoded bytes while the
+            // public ETag stays in `fi.metadata["etag"]` and `part.etag`.
+            // Encrypted streams keep their attested ETag, compressed objects
+            // are not part-digest checked, and object data movement restores
+            // its own per-part ETags below.
             let has_encryption_marker = fi
                 .metadata
                 .keys()
                 .any(|key| rustfs_utils::http::is_object_encryption_marker(key));
-            let part_etag = if opts.preserve_etag.is_some()
+            let content_digest = if opts.preserve_etag.is_some()
                 && !opts.data_movement
                 && !data.stream.encrypted_etag
                 && !has_encryption_marker
                 && !fi.is_compressed()
             {
-                data.stream
-                    .try_resolve_etag()
-                    .filter(|digest| !digest.is_empty())
-                    .unwrap_or_else(|| etag.clone())
+                match data.stream.try_resolve_etag().filter(|digest| !digest.is_empty()) {
+                    // The preserved ETag already is the content digest.
+                    Some(digest) if digest == etag => None,
+                    Some(digest) => Some(digest),
+                    // Preserved opaque token but no local digest was resolved:
+                    // record the marker so verification skips instead of
+                    // comparing decoded bytes against the token.
+                    None => Some(String::new()),
+                }
             } else {
-                etag
+                None
             };
-            fi.add_object_part(1, part_etag, w_size, mod_time, actual_size, index_op, None);
+            fi.add_object_part(1, etag, w_size, mod_time, actual_size, index_op, None);
+            fi.parts[0].content_digest = content_digest;
             if let Some(source) = &opts.data_movement_part_etags {
                 if !opts.data_movement {
                     return Err(Error::PartMissingOrCorrupt);

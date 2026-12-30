@@ -76,6 +76,15 @@ pub(super) fn full_part_digest(fi: &FileInfo, part: &ObjectPartInfo, offset: usi
     {
         return None;
     }
+    // A preserved public ETag (S3 replication, lifecycle tier restore,
+    // on-demand migration) may be an opaque token. When the writer recorded
+    // the locally computed content digest next to it, that sidecar is the
+    // verification source; an empty sidecar means the writer could not
+    // resolve a digest and verification is skipped rather than comparing
+    // decoded bytes against an opaque token.
+    if let Some(local_digest) = part.content_digest.as_deref() {
+        return super::parse_plain_part_digest(local_digest);
+    }
     super::parse_plain_part_digest(&part.etag)
 }
 

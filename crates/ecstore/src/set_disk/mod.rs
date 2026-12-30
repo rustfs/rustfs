@@ -2301,12 +2301,16 @@ mod prepared_get_object_metadata_tests {
                     .join("part.1");
                 if fi.erasure.index > 2 {
                     std::fs::remove_file(path).expect("remove parity");
-                } else if fi.erasure.index == 1 && matches!(object, "preserved" | "xxh3") {
-                    let expected = if object == "preserved" {
-                        local_md5
-                    } else {
-                        xxhash_rust::xxh3::xxh3_128(&payload).to_be_bytes()
-                    };
+                } else if fi.erasure.index == 1 && object == "preserved" {
+                    // The public ETag stays the opaque preserved token; the
+                    // locally computed content digest lives in its own field.
+                    assert_eq!(fi.parts[0].etag, opaque);
+                    assert_eq!(
+                        parse_plain_part_digest(fi.parts[0].content_digest.as_deref().unwrap_or_default()),
+                        Some(local_md5)
+                    );
+                } else if fi.erasure.index == 1 && object == "xxh3" {
+                    let expected = xxhash_rust::xxh3::xxh3_128(&payload).to_be_bytes();
                     assert_eq!(parse_plain_part_digest(&fi.parts[0].etag), Some(expected));
                 } else if fi.erasure.index == 1 {
                     if object == "quantum" {
@@ -9504,7 +9508,12 @@ async fn verify_deep_unsealed_erasure_parts(
             }
         }
 
-        let expected_digest = plain_untransformed.then(|| parse_plain_part_digest(&part.etag)).flatten();
+        let expected_digest = plain_untransformed
+            .then(|| match part.content_digest.as_deref() {
+                Some(local_digest) => parse_plain_part_digest(local_digest),
+                None => parse_plain_part_digest(&part.etag),
+            })
+            .flatten();
         let mut part_hasher = expected_digest.map(|_| coding::erasure::LegacyPartDigest::default());
         let mut saw_exact_quorum = false;
         let mut remaining_shard = shard_file_len;
