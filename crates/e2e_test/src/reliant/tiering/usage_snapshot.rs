@@ -13,7 +13,7 @@ const WALK: &str = "bucket_walk";
 const WAIT: StdDuration = StdDuration::from_secs(60);
 
 async fn snapshot(hot: &RustFSTestEnvironment) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-    let body = admin_ok(hot, Method::GET, "/rustfs/admin/v3/datausageinfo?view=snapshot", None).await?;
+    let body = admin_ok(hot, Method::GET, "/rustfs/admin/v5/dataUsage?view=DETAIL", None).await?;
     Ok(serde_json::from_str(&body)?)
 }
 

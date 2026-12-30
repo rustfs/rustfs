@@ -608,11 +608,10 @@ Expected evidence: dirty usage is marked, `life_time_scan_cycle` or `life_time_s
 Single snapshot:
 
 ```bash
-awscurl \
+AWS_ACCESS_KEY_ID="$RUSTFS_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$RUSTFS_SECRET_KEY" \
+awscurl --fail-with-body \
   --service s3 \
   --region us-east-1 \
-  --access_key "$RUSTFS_ACCESS_KEY" \
-  --secret_key "$RUSTFS_SECRET_KEY" \
   --request GET \
   'http://127.0.0.1:9001/rustfs/admin/v5/scanner?view=DETAIL' \
   | jq . > "artifacts/scanner-status.$(date -u +%Y%m%dT%H%M%SZ).json"
@@ -624,11 +623,10 @@ Time series (stop after the planned observation window):
 mkdir -p artifacts/status
 while sleep 60; do
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
-  awscurl \
+  AWS_ACCESS_KEY_ID="$RUSTFS_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$RUSTFS_SECRET_KEY" \
+  awscurl --fail-with-body \
     --service s3 \
     --region us-east-1 \
-    --access_key "$RUSTFS_ACCESS_KEY" \
-    --secret_key "$RUSTFS_SECRET_KEY" \
     --request GET \
     'http://127.0.0.1:9001/rustfs/admin/v5/scanner?view=DETAIL' \
     | jq . > "artifacts/status/scanner-status.${ts}.json"

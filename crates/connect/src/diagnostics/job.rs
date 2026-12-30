@@ -27,9 +27,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
-use uuid::{Uuid, Variant, Version};
+use uuid::Uuid;
 
 use super::profile_memory::MEMORY_PROFILE_SERVICE_CAPABILITY;
+use super::validation::{lower_hex, uuid7};
 use super::{
     CPU_PROFILE_CAPABILITY, DRIVE_CAPABILITY, DRIVE_SCHEMA_VERSION, DriveOutcome, DrivePerformanceError, DrivePerformanceRequest,
     DriveProvenance, LocalDriveConsent, LocalNetworkConsent, LocalProfileConsent, LocalTopConsent, MAX_NETWORK_TRAFFIC_BYTES,
@@ -1406,19 +1407,6 @@ fn parse_time(value: &str) -> Result<DateTime<Utc>, DiagnosticJobError> {
     DateTime::parse_from_rfc3339(value)
         .map(|value| value.with_timezone(&Utc))
         .map_err(|_| DiagnosticJobError::Invalid)
-}
-
-fn uuid7(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok_and(|uid| {
-        uid.get_variant() == Variant::RFC4122 && uid.get_version() == Some(Version::SortRand) && uid.to_string() == value
-    })
-}
-
-fn lower_hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

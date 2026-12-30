@@ -989,6 +989,11 @@ pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
         ))
     }
 
+    /// Check physical retirement when an empty Vector registration left no Catalog authority.
+    async fn physical_bucket_retired(&self, _expected: &BucketHandle) -> TableCatalogStoreResult<bool> {
+        Ok(false)
+    }
+
     async fn set_vector_bucket_retiring_state(&self, _expected: &BucketHandle, _retiring: bool) -> TableCatalogStoreResult<()> {
         Ok(())
     }
@@ -2458,14 +2463,39 @@ where
     }
 
     async fn revalidate_bucket_handle(&self, expected: &BucketHandle) -> TableCatalogStoreResult<()> {
-        let metadata = self
-            .store
-            .get_managed_bucket_metadata(expected.storage_bucket_id().as_str())
+        let bucket = expected.storage_bucket_id().as_str();
+        let metadata = self.store.get_managed_bucket_metadata(bucket).await.map_err(|err| {
+            if err.is_missing_incarnation_sidecar(bucket) {
+                TableCatalogStoreError::Io {
+                    classification: CatalogIoErrorKind::Internal,
+                    context: "read managed bucket identity",
+                    source: Box::new(err),
+                }
+            } else {
+                storage_error_to_catalog("read managed bucket identity", err)
+            }
+        })?;
+        // A replacement may not yet have a committed name or deployment binding.
+        if expected.kind() == BucketKind::Vector
+            && !metadata.bucket_incarnation_id.is_nil()
+            && metadata.bucket_incarnation_id != expected.incarnation().as_uuid()
+        {
+            return Err(TableCatalogStoreError::Conflict("managed bucket identity changed".into()));
+        }
+        let current = metadata
+            .bucket_handle(expected.account_namespace_id(), expected.region())
+            .map_err(|err| storage_error_to_catalog("validate managed bucket identity", err))?;
+        if current != *expected {
+            return Err(TableCatalogStoreError::Conflict("managed bucket identity changed".into()));
+        }
+        Ok(())
+    }
+
+    async fn physical_bucket_retired(&self, expected: &BucketHandle) -> TableCatalogStoreResult<bool> {
+        self.store
+            .managed_bucket_retired(expected.storage_bucket_id().as_str(), expected.incarnation().as_uuid())
             .await
-            .map_err(|err| storage_error_to_catalog("read managed bucket identity", err))?;
-        metadata
-            .validate_bucket_handle(expected)
-            .map_err(|err| storage_error_to_catalog("validate managed bucket identity", err))
+            .map_err(|err| storage_error_to_catalog("read managed bucket retirement", err))
     }
 
     async fn set_vector_bucket_retiring_state(&self, expected: &BucketHandle, retiring: bool) -> TableCatalogStoreResult<()> {
@@ -2490,13 +2520,8 @@ where
                         if io_err
                             .to_string()
                             .contains("bucket incarnation metadata is not authoritative")
-                ) && matches!(
-                    self.store.get_managed_bucket_metadata(bucket_id).await,
-                    Err(StorageError::BucketNotFound(_) | StorageError::ConfigNotFound | StorageError::VolumeNotFound)
                 ) {
-                    return Err(TableCatalogStoreError::NotFound(format!(
-                        "acquire managed bucket lifecycle guard: bucket {bucket_id}"
-                    )));
+                    self.revalidate_bucket_handle(expected).await?;
                 }
                 return Err(storage_error_to_catalog("acquire managed bucket lifecycle guard", err));
             }

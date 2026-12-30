@@ -364,7 +364,6 @@ struct GetObjectReadSetup {
     cache_hook_probed: bool,
     cache_fill_allowed: bool,
     rs: Option<HTTPRangeSpec>,
-    content_type: Option<mime_guess::Mime>,
     last_modified: Option<OffsetDateTime>,
     response_content_length: i64,
     content_range: Option<String>,
@@ -4323,17 +4322,6 @@ impl DefaultObjectUsecase {
             );
         }
 
-        let content_type = if let Some(content_type) = &info.content_type {
-            match content_type.parse::<mime_guess::Mime>() {
-                Ok(res) => Some(res),
-                Err(err) => {
-                    error!(content_type, error = ?err, "GET object content-type parse failed");
-                    None
-                }
-            }
-        } else {
-            None
-        };
         let last_modified = info.mod_time;
 
         let mut empty_part = false;
@@ -4429,7 +4417,6 @@ impl DefaultObjectUsecase {
             cache_hook_probed,
             cache_fill_allowed,
             rs,
-            content_type,
             last_modified,
             response_content_length,
             content_range,
@@ -5092,7 +5079,6 @@ impl DefaultObjectUsecase {
         cache_hook_probed: bool,
         cache_fill_allowed: bool,
         rs: Option<HTTPRangeSpec>,
-        content_type: Option<mime_guess::Mime>,
         last_modified: Option<OffsetDateTime>,
         response_content_length: i64,
         content_range: Option<String>,
@@ -5283,7 +5269,7 @@ impl DefaultObjectUsecase {
                 tag_count,
                 content_length: Some(http_content_length),
                 last_modified: last_modified.map(timestamp),
-                content_type: content_type.map(|value| value.to_string()),
+                content_type: info.content_type,
                 content_encoding: info.content_encoding,
                 content_language,
                 cache_control,
@@ -5399,10 +5385,7 @@ impl DefaultObjectUsecase {
             dto: gateway_dto::GetObjectOutput {
                 content_length: remote.content_length,
                 content_range: remote.content_range,
-                content_type: remote
-                    .content_type
-                    .as_deref()
-                    .and_then(|v| v.parse::<mime_guess::Mime>().ok().map(|value| value.to_string())),
+                content_type: remote.content_type,
                 content_encoding: remote.content_encoding,
                 content_disposition: remote.content_disposition,
                 content_language: remote.content_language,
@@ -5832,7 +5815,6 @@ impl DefaultObjectUsecase {
             cache_hook_probed,
             cache_fill_allowed,
             rs,
-            content_type,
             last_modified,
             response_content_length,
             content_range,
@@ -5867,7 +5849,6 @@ impl DefaultObjectUsecase {
                 cache_hook_probed,
                 cache_fill_allowed,
                 rs,
-                content_type,
                 last_modified,
                 response_content_length,
                 content_range,
@@ -6095,10 +6076,7 @@ fn odm_get_output(
         dto: gateway_dto::GetObjectOutput {
             content_length: Some(content_length),
             content_range,
-            content_type: head
-                .content_type
-                .as_deref()
-                .and_then(|v| v.parse::<mime_guess::Mime>().ok().map(|value| value.to_string())),
+            content_type: head.content_type.clone(),
             content_encoding: head.content_encoding.clone(),
             content_disposition: head.content_disposition.clone(),
             content_language: head.content_language.clone(),
@@ -6613,6 +6591,21 @@ mod on_demand_migration_tests {
             user_metadata: HashMap::from([("owner".to_string(), "alice".to_string())]),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn remote_reads_preserve_utf8_content_type() {
+        let value = "text/plain; title=café";
+        let remote = aws_sdk_s3::operation::get_object::GetObjectOutput::builder()
+            .content_type(value)
+            .build();
+        let proxy = DefaultObjectUsecase::proxy_sdk_get_output(remote);
+        assert_eq!(proxy.dto.content_type.as_deref(), Some(value));
+
+        let mut head = source_head(b"");
+        head.content_type = Some(value.to_owned());
+        let migrated = odm_get_output(&head, 0, None, GetObjectBody::Bytes(Bytes::new()));
+        assert_eq!(migrated.dto.content_type.as_deref(), Some(value));
     }
 
     async fn collect_body(output: &mut GetObjectOutputFacts) -> Bytes {

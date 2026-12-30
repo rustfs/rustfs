@@ -122,8 +122,8 @@ def prepare(version, source, directory):
         ci = source_ci(source, version)
         c.command(["rustup", "update", "stable", "--no-self-update"])
         toolchain = c.command(["rustc", "+stable", "--version"]).split()[1]
-        inputs = c.freeze(version, source, run["head_sha"], toolchain, c.github("repos/rustfs/console/releases/latest"),
-                          run["id"], int(os.environ["GITHUB_RUN_NUMBER"]), c.github("repos/rustfs/cli/releases/latest"),
+        inputs = c.freeze(version, source, run["head_sha"], toolchain, run["id"], int(os.environ["GITHUB_RUN_NUMBER"]),
+                          c.github("repos/rustfs/cli/releases/latest"),
                           c.github("repos/rustfs/rustfs/releases/latest"), ci)
         c.write_json(directory / "inputs.json", inputs)
     output_inputs(inputs)

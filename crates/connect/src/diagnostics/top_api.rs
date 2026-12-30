@@ -34,9 +34,11 @@ use sha2::{Digest as _, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
-use uuid::{Uuid, Variant, Version};
+#[cfg(test)]
+use uuid::Uuid;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::validation::{build_feature, lower_hex, uuid7};
 use crate::identity::DeviceIdentity;
 
 pub const TOP_SCHEMA_VERSION: u8 = 1;
@@ -651,7 +653,7 @@ pub fn save_top_archive(
     if cancel.is_cancelled() {
         return Err(TopCaptureError::Cancelled);
     }
-    if !is_uuid_v7(artifact_uid) {
+    if !uuid7(artifact_uid) {
         return Err(TopCaptureError::Scope);
     }
     if archive_bytes.is_empty()
@@ -884,7 +886,7 @@ fn validate_resource_scope(scope: &TopCaptureScope) -> Result<(), TopCaptureErro
             scope.consent.uid.as_str(),
         ]
         .into_iter()
-        .all(is_uuid_v7)
+        .all(uuid7)
     {
         return Err(TopCaptureError::Scope);
     }
@@ -917,14 +919,7 @@ fn validate_limits(limits: TopCaptureLimits) -> Result<(), TopCaptureError> {
 fn validate_provenance(scope: &TopCaptureScope) -> Result<(), TopCaptureError> {
     if !lower_hex(&scope.executable_sha256, 64)
         || scope.build_features.len() > 64
-        || scope.build_features.iter().any(|feature| {
-            feature.is_empty()
-                || feature.len() > 64
-                || !feature.as_bytes()[0].is_ascii_lowercase()
-                || !feature
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-')
-        })
+        || scope.build_features.iter().any(|feature| !build_feature(feature))
     {
         return Err(TopCaptureError::Provenance);
     }
@@ -999,19 +994,6 @@ fn io_error(error: std::io::Error) -> TopCaptureError {
 
 fn unix_now() -> Result<i64, TopCaptureError> {
     Ok(OffsetDateTime::now_utc().unix_timestamp())
-}
-
-fn is_uuid_v7(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok_and(|uuid| {
-        uuid.get_version() == Some(Version::SortRand) && uuid.get_variant() == Variant::RFC4122 && uuid.to_string() == value
-    })
-}
-
-fn lower_hex(value: &str, len: usize) -> bool {
-    value.len() == len
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

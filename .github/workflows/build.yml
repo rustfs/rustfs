@@ -186,13 +186,11 @@ jobs:
       - name: Resolve one Console and toolchain identity
         id: inputs
         env:
-          GH_TOKEN: ${{ github.token }}
           CANDIDATE_MANIFEST: ${{ inputs.candidate_manifest }}
         shell: bash
         run: |
           set -euo pipefail
           if [[ -z "$CANDIDATE_MANIFEST" ]]; then
-            gh api repos/rustfs/console/releases/latest > console-release.json
             rustup update stable --no-self-update
           fi
           python3 - <<'PYINPUT'
@@ -204,7 +202,7 @@ jobs:
               frozen = candidate.validate_inputs(json.loads(raw))
               console, toolchain = frozen['console'], frozen['toolchain']
           else:
-              console = candidate.console_asset(candidate.read_json('console-release.json'))
+              console = candidate.pinned_console(os.environ['GITHUB_SHA'])
               toolchain = subprocess.check_output(['rustc', '+stable', '--version'], text=True).split()[1]
           candidate.emit_output('console', json.dumps(console, separators=(',', ':')))
           candidate.emit_output('toolchain', toolchain)

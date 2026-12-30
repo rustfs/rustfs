@@ -108,6 +108,96 @@ async fn retirement_fixture() -> Fixture {
     unretired_bucket_fixture().await.into_locked().await
 }
 
+impl TestCatalogObjectBackend {
+    pub(crate) async fn with_retired_vector_bucket() -> (Self, VectorBucketBindingV1) {
+        let fixture = retirement_fixture().await;
+        let original = prepare(&fixture).await.record.bucket;
+        let mut replacement = original.clone();
+        replacement.bucket_incarnation = Uuid::new_v4();
+        fixture
+            .backend
+            .state
+            .lock()
+            .await
+            .bucket_handles
+            .insert(original.storage_bucket_id.clone(), replacement.to_handle().expect("replacement bucket"));
+        fixture.backend.reset_call_counts().await;
+        (fixture.backend, original)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retired_vector_confirmation_bounds_the_final_read_and_preserves_unrelated_failures() {
+    let fixture = retirement_fixture().await;
+    let resource = VectorMaintenanceResourceV1 {
+        bucket: prepare(&fixture).await.record.bucket,
+        namespace: "indexes".into(),
+        name: "old-index".into(),
+        table_id: Uuid::new_v4().to_string(),
+    };
+    let key = fixture
+        .store
+        .paths
+        .vector_bucket_retirement_authority_path(&fixture.bucket)
+        .expect("authority key");
+    let backend = &fixture.backend;
+    let confirm = |error| ObjectTableCatalogStore::confirm_retired_vector_discovery(backend, &resource, error);
+    backend.reset_call_counts().await;
+    let unrelated = TableCatalogStoreError::Unavailable("lost batch lock".into());
+    assert!(
+        matches!(confirm(unrelated).await, Err(TableCatalogStoreError::Unavailable(message)) if message == "lost batch lock")
+    );
+    assert_eq!(backend.read_call_count().await, 0);
+    confirm(TableCatalogStoreError::Unavailable(DISCOVERED_JOB_DISAPPEARED.into()))
+        .await
+        .expect("a listed job removed by retirement is obsolete");
+    assert_eq!(backend.read_call_count().await, 1);
+    confirm(TableCatalogStoreError::Unavailable(DISCOVERED_RESOURCE_DISAPPEARED.into()))
+        .await
+        .expect("a listed resource removed by retirement is obsolete");
+    assert_eq!(backend.read_call_count().await, 2);
+    let _held = backend.pause_before_next_read(RUSTFS_META_BUCKET, &key).await;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        confirm(TableCatalogStoreError::NotFound("old bucket".into())),
+    )
+    .await
+    .expect("confirmation must finish even if the authority read stalls");
+    assert!(matches!(result, Err(TableCatalogStoreError::NotFound(message)) if message == "old bucket"));
+    assert_eq!(backend.read_call_count().await, 3);
+}
+
+#[tokio::test]
+async fn retired_vector_binding_removed_between_listing_and_read_does_not_abort_the_page() {
+    let fixture = retirement_fixture().await;
+    prepare(&fixture).await;
+    let pause = fixture
+        .backend
+        .pause_before_next_read(RUSTFS_META_BUCKET, &fixture.parent)
+        .await;
+    let budget = VectorMaintenanceDiscoveryBudget::new(
+        tokio_util::sync::CancellationToken::new(),
+        tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        NonZeroUsize::new(2).unwrap(),
+    );
+    let listing = list_vector_maintenance_buckets(&fixture.backend, None, NonZeroU16::MIN, &budget);
+    let cleanup = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), pause.wait_started())
+            .await
+            .unwrap();
+        fixture
+            .backend
+            .delete_object(RUSTFS_META_BUCKET, &fixture.parent)
+            .await
+            .unwrap();
+        pause.release();
+    };
+    let (page, ()) = tokio::join!(listing, cleanup);
+    let (buckets, next) = page.expect("resume discovery").into_parts();
+    assert!(buckets.is_empty() && next.is_none());
+    assert_eq!(budget.remaining_calls(), 0);
+}
+
 async fn delete_count(fixture: &Fixture, key: &str) -> usize {
     fixture
         .backend

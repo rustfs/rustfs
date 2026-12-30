@@ -35,9 +35,10 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
-use uuid::{Uuid, Variant, Version};
+use uuid::Uuid;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 use crate::host::InspectBitrotReadError;
 
@@ -1123,7 +1124,7 @@ impl InspectRequest {
         if !uuid7(&self.run_uid)
             || !uuid7(&self.artifact_uid)
             || !uuid7(&self.consent.consent_uid)
-            || !resource_names_match(self)
+            || !resource_names_match(&self.organization_name, &self.cluster_name, &self.device_name)
             || !lower_hex(&self.provenance.source_commit, 40)
             || !lower_hex(&self.provenance.executable_sha256, 64)
             || !version(&self.provenance.rustfs_version)
@@ -1328,58 +1329,6 @@ fn map_publish_error(error: std::io::Error) -> InspectError {
     } else {
         InspectError::Io(error)
     }
-}
-
-fn resource_names_match(request: &InspectRequest) -> bool {
-    let Some(organization_uid) = request.organization_name.strip_prefix("organizations/") else {
-        return false;
-    };
-    let cluster_prefix = format!("{}/clusters/", request.organization_name);
-    let Some(cluster_uid) = request.cluster_name.strip_prefix(&cluster_prefix) else { return false };
-    let device_prefix = format!("{}/clusterDevices/", request.cluster_name);
-    let Some(device_uid) = request.device_name.strip_prefix(&device_prefix) else { return false };
-    uuid7(organization_uid) && uuid7(cluster_uid) && uuid7(device_uid)
-}
-
-fn uuid7(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok_and(|uuid| {
-        uuid.get_version() == Some(Version::SortRand) && uuid.get_variant() == Variant::RFC4122 && uuid.to_string() == value
-    })
-}
-
-fn lower_hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn version(value: &str) -> bool {
-    if value.is_empty()
-        || value.len() > 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
-    {
-        return false;
-    }
-    let (core, suffix) = value
-        .split_once('-')
-        .map_or((value, None), |(core, suffix)| (core, Some(suffix)));
-    if suffix.is_some_and(str::is_empty) {
-        return false;
-    }
-    let mut parts = core.split('.');
-    parts.clone().count() == 3 && parts.all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-}
-
-fn build_feature(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && value.as_bytes()[0].is_ascii_lowercase()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-'))
 }
 
 fn timestamp(unix: i64) -> Result<String, InspectError> {

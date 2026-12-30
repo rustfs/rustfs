@@ -425,6 +425,131 @@ fn vector_maintenance_preparation_uses_real_iam_and_preserves_manifest() {
 
 #[test]
 #[serial_test::serial]
+fn retired_vector_gc_page_is_not_rediscovered_after_another_worker_deletes_the_bucket() {
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
+    run_large_stack_test("retired-vector-gc-page", || async {
+        let (fixture, executor, _catalog, initial, control) = fixture().await;
+        let entry = initial.head();
+        let identity = entry.resource_identity();
+        let bucket = identity.vector_bucket().expect("vector bucket");
+        let name = bucket.public_name().as_str();
+        let source = executor.source.clone();
+        let mut scheduler = VectorMaintenanceScheduler::new(
+            VectorMaintenanceRuntimeConfig {
+                execution_account: source.identity.account().to_owned(),
+                ..Default::default()
+            },
+            source.backend.clone(),
+            source.clone(),
+            Arc::new(executor),
+            source.identity.clone(),
+            None,
+        )
+        .expect("create scheduler");
+        let resource =
+            VectorMaintenanceResourceV1::try_new(identity, entry.namespace(), entry.name()).expect("original resource");
+        let reservation = control.reserve_memory(1024).expect("reserve cursor memory");
+        let retained = Arc::downgrade(&reservation);
+        source.replace_gc_continuation(
+            None,
+            Some(Arc::new(source::GcContinuation {
+                resource,
+                kind: VectorMaintenanceKind::HistoryGc,
+                head: VectorMaintenanceHeadV1::from_entry(&initial).expect("original head"),
+                next_key: format!("{}data/a.lance", identity.dataset_prefix()),
+                _memory: reservation,
+            })),
+        );
+        let token = CancellationToken::new();
+        let budget = VectorMaintenanceDiscoveryBudget::new(
+            token.clone(),
+            tokio::time::Instant::now() + Duration::from_secs(60),
+            NonZeroUsize::new(64).expect("discovery budget"),
+        );
+        let discover = async || {
+            source
+                .next_targets(Some(&VectorMaintenanceDiscoveryCursor::default()), NonZeroUsize::MIN, &budget)
+                .await
+                .expect("scan saved GC pages")
+                .targets
+        };
+        let target = discover().await.pop().expect("saved GC page");
+        let queued = scheduler
+            .prepare_target(target, &budget)
+            .await
+            .expect("prepare GC")
+            .expect("GC work");
+        assert!(scheduler.push_test_target(queued).expect("queue GC before deletion"));
+
+        // A separate maintenance runtime reclaims the bucket while the original page is queued.
+        fixture
+            .execute(Request::DeleteIndex(
+                serde_json::from_value(json!({
+                    "vectorBucketName": name, "indexName": "maintenance.index"
+                }))
+                .expect("index deletion request"),
+            ))
+            .await
+            .expect("delete index");
+        fixture
+            .execute(Request::DeleteVectorBucket(
+                serde_json::from_value(json!({
+                    "vectorBucketName": name
+                }))
+                .expect("bucket deletion request"),
+            ))
+            .await
+            .expect("delete bucket");
+        let shutdown = CancellationToken::new();
+        let mut cleanup = spawn(fixture.service.server.clone(), None, &shutdown);
+        let reclaimed = tokio::time::timeout(Duration::from_secs(30), async {
+            while lookup_pending_vector_bucket_retirement(&source.backend, bucket)
+                .await
+                .expect("retirement status")
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(10), cleanup.join_result())
+            .await
+            .expect("drain cleanup")
+            .expect("cleanup task")
+            .expect("cleanup succeeded");
+        reclaimed.expect("physical bucket reclaimed");
+        assert_eq!(scheduler.start_ready(&token).await.expect("dispatch the old page"), 1);
+        let report = scheduler.drain().await;
+        assert_eq!((report.skipped, report.failed), (1, 0), "{report:?}");
+        assert!(!scheduler.has_failure());
+        assert!(discover().await.is_empty(), "retired GC page must not be emitted again");
+        assert!(source.gc_scan.lock().is_none());
+        assert!(retained.upgrade().is_none(), "cursor reservation must be released");
+        let cursor = VectorMaintenanceDiscoveryCursor {
+            active_buckets: vec![VectorMaintenanceActiveBucketCursor {
+                bucket: bucket.clone(),
+                resources: None,
+                jobs: None,
+                retirements: None,
+                current_resource: None,
+                resource_stage: VectorMaintenanceResourceStage::ExistingJobs,
+                has_succeeded_intent_recovery: false,
+            }],
+            ..Default::default()
+        };
+        let page = source
+            .next_targets(Some(&cursor), NonZeroUsize::MIN, &budget)
+            .await
+            .expect("resume cursor");
+        assert!(page.failures.is_empty() && page.targets.is_empty() && page.next_cursor.is_none());
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn vector_gc_stale_discovery_preserves_newer_progress() {
     use std::num::NonZeroUsize;
 
@@ -512,6 +637,10 @@ fn vector_gc_stale_discovery_preserves_newer_progress() {
         let new = cursor(current_head().await);
         assert_ne!(old.head, new.head);
         executor.source.replace_gc_continuation(Some(&old), Some(new.clone()));
+        let mut retired = resource.bucket().clone();
+        retired.bucket_incarnation = uuid::Uuid::new_v4();
+        executor.source.on_bucket_retired(&retired.to_handle().unwrap());
+        assert!(Arc::ptr_eq(executor.source.gc_scan.lock().as_ref().unwrap(), &new));
         assert!(prepare(old.head.clone()).await.is_err());
         assert!(Arc::ptr_eq(executor.source.gc_scan.lock().as_ref().unwrap(), &new));
         // A previously admitted page must not overwrite the new cursor on completion.

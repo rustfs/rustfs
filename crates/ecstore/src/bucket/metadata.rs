@@ -601,6 +601,19 @@ pub(crate) fn identity_config_error(message: &'static str) -> Error {
     Error::other(BucketIdentityConfigError(message))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("bucket incarnation sidecar is missing for new-format metadata: {0}")]
+struct MissingIncarnationSidecar(String);
+
+impl Error {
+    /// Identifies the strict metadata read that found no sidecar for this bucket.
+    pub fn is_missing_incarnation_sidecar(&self, bucket: &str) -> bool {
+        matches!(self, Self::Io(error) if error.get_ref()
+            .and_then(|source| source.downcast_ref::<MissingIncarnationSidecar>())
+            .is_some_and(|missing| missing.0 == bucket))
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BucketIdentityRecordV1 {
@@ -2333,9 +2346,7 @@ async fn load_bucket_metadata_inner(
                 && (bm.is_uncommitted_creation_intent()
                     || crate::bucket::retirement::is_retired(api, bucket, bm.bucket_incarnation_id).await?);
             if !allow_missing_sidecar {
-                return Err(Error::other(format!(
-                    "bucket incarnation sidecar is missing for new-format metadata: {bucket}"
-                )));
+                return Err(Error::other(MissingIncarnationSidecar(bucket.to_owned())));
             }
             bm.bucket_incarnation_sidecar = false;
         }

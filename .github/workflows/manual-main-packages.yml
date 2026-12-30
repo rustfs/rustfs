@@ -59,7 +59,6 @@ jobs:
       version: ${{ steps.source.outputs.version }}
       packaging: ${{ steps.source.outputs.packaging }}
       tool_sha: ${{ steps.source.outputs.tool_sha }}
-      confirm_from: ${{ steps.source.outputs.confirm_from }}
       toolchain: ${{ steps.inputs.outputs.toolchain }}
       console: ${{ steps.inputs.outputs.console }}
       matrix: ${{ steps.matrix.outputs.matrix }}
@@ -95,17 +94,16 @@ jobs:
         id: inputs
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
         run: |
           set -euo pipefail
           toolchain=$(rustc --version | awk '{print $2}')
           [[ "$toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          gh api repos/rustfs/console/releases/latest > console-release.json
           TOOLCHAIN="$toolchain" python3 - <<'PY'
           import json, os, sys
           sys.path.insert(0, "scripts/release")
           import candidate
-          console = candidate.console_asset(candidate.read_json("console-release.json"))
+          console = candidate.pinned_console(os.environ["SOURCE_SHA"])
           candidate.emit_output("console", json.dumps(console, separators=(",", ":")))
           candidate.emit_output("toolchain", os.environ["TOOLCHAIN"])
           print(f"toolchain={os.environ['TOOLCHAIN']}")
@@ -150,11 +148,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # Tags cut before the manual packaging script still compile from their
-      # own tree. The official zip/deb/rpm recipe, and confirm-source when the
-      # tagged script does not implement it, come from the prepare checkout.
+      # Always use the pinned tooling to verify Console releases. Older source
+      # trees may also need its packaging recipe or confirm-source helper.
       - name: Checkout packaging recipe
-        if: ${{ needs.prepare.outputs.packaging == 'tool' || needs.prepare.outputs.confirm_from == 'tool' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.tool_sha }}
@@ -205,7 +201,7 @@ jobs:
           python3 - <<'PYCONSOLE'
           import json, os, pathlib, subprocess, zipfile
           value = json.loads(os.environ["CONSOLE_IDENTITY"])
-          subprocess.run(["python3", ".github/actions/setup/download_release_asset.py",
+          subprocess.run(["python3", "packaging-tools/.github/actions/setup/download_release_asset.py",
               "--repository", "rustfs/console", "--tag", value["tag"], "--asset", value["name"],
               "--sha256", value["sha256"], "--output", "console.zip"], check=True)
           destination = pathlib.Path("rustfs/static")

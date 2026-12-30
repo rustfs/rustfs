@@ -37,7 +37,7 @@ use crate::{
     api_put_object::PutObjectOptions,
     api_put_object_common::{is_object, optimal_part_info},
     api_put_object_multipart::UploadPartParams,
-    api_s3_datatypes::{CompleteMultipartUpload, CompletePart, ObjectPart},
+    api_s3_datatypes::{CompleteMultipartUpload, ObjectPart},
     constants::ISO8601_DATEFORMAT,
     transition_api::{ReaderImpl, RequestMetadata, TransitionClient, UploadInfo},
 };
@@ -233,26 +233,12 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
             )));
         }
 
-        let mut compl_multipart_upload = CompleteMultipartUpload::default();
-
         // Parts are keyed 1..=total_parts_count during upload; every one — including the last —
         // must be collected. The previous exclusive `1..total_parts_count` bound dropped the final
         // part, silently truncating the completed object (and produced zero parts for a single-part
         // upload).
         let mut all_parts = collect_complete_parts(&parts_info, total_parts_count)?;
-        for part in &all_parts {
-            compl_multipart_upload.parts.push(CompletePart {
-                etag: part.etag.clone(),
-                part_num: part.part_num,
-                checksum_crc32: part.checksum_crc32.clone(),
-                checksum_crc32c: part.checksum_crc32c.clone(),
-                checksum_sha1: part.checksum_sha1.clone(),
-                checksum_sha256: part.checksum_sha256.clone(),
-                checksum_crc64nvme: part.checksum_crc64nvme.clone(),
-            });
-        }
-
-        compl_multipart_upload.parts.sort();
+        let completion = CompleteMultipartUpload::from_parts(&all_parts);
 
         let mut opts = PutObjectOptions {
             //server_side_encryption: opts.server_side_encryption,
@@ -261,7 +247,7 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         };
         apply_auto_checksum(&mut opts, &mut all_parts);
         let mut upload_info = self
-            .complete_multipart_upload(bucket_name, object_name, &upload_id, compl_multipart_upload, &opts)
+            .complete_multipart_upload(bucket_name, object_name, &upload_id, completion, &opts)
             .await?;
 
         upload_info.size = total_uploaded_size;
@@ -425,27 +411,12 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
             else => (),
         }
 
-        let mut compl_multipart_upload = CompleteMultipartUpload::default();
-
         // Same inclusive collection as the serial path: parts are keyed 1..=total_parts_count, so
         // the exclusive `1..total_parts_count` bound dropped the final part (and produced zero
         // parts for a single-part upload), silently truncating the object.
         let parts_snapshot = parts_info.read().unwrap().clone();
         let mut all_parts = collect_complete_parts(&parts_snapshot, total_parts_count)?;
-        for part in &all_parts {
-            compl_multipart_upload.parts.push(CompletePart {
-                etag: part.etag.clone(),
-                part_num: part.part_num,
-                checksum_crc32: part.checksum_crc32.clone(),
-                checksum_crc32c: part.checksum_crc32c.clone(),
-                checksum_sha1: part.checksum_sha1.clone(),
-                checksum_sha256: part.checksum_sha256.clone(),
-                checksum_crc64nvme: part.checksum_crc64nvme.clone(),
-                ..Default::default()
-            });
-        }
-
-        compl_multipart_upload.parts.sort();
+        let completion = CompleteMultipartUpload::from_parts(&all_parts);
 
         let mut opts = PutObjectOptions {
             //server_side_encryption: opts.server_side_encryption,
@@ -455,7 +426,7 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         apply_auto_checksum(&mut opts, &mut all_parts);
 
         let mut upload_info = self
-            .complete_multipart_upload(bucket_name, object_name, &upload_id, compl_multipart_upload, &opts)
+            .complete_multipart_upload(bucket_name, object_name, &upload_id, completion, &opts)
             .await?;
 
         upload_info.size = total_uploaded_size;

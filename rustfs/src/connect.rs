@@ -42,7 +42,7 @@ use crate::storage_api::inspect::{BitrotReader, Erasure, check_valid_bucket_name
 
 pub use rustfs_connect::{
     client, config, credential_store, environment, heartbeat, host, identity, identity_store, inventory, license, license_relay,
-    license_renewal, offline, registration, registration_bootstrap, relay, report_upload,
+    license_renewal, offline, registration, registration_bootstrap, relay, report_upload, support_usage,
 };
 
 pub use rustfs_connect::{

@@ -443,7 +443,27 @@ pub enum VectorMaintenanceExecutionError {
     },
 }
 
+fn finish_maintenance_input(
+    source: &dyn VectorMaintenanceSource,
+    result: Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError>,
+) -> Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError> {
+    if let Err(VectorMaintenanceExecutionError::Catalog(error)) = &result
+        && let Some(bucket) = error.retired_maintenance_bucket()
+    {
+        source.on_bucket_retired(bucket);
+        return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal));
+    }
+    result
+}
+
 impl VectorMaintenanceExecutionError {
+    fn scheduled_input<B: TableCatalogObjectBackend>(self, store: &ObjectTableCatalogStore<B>) -> Self {
+        match self {
+            Self::Catalog(error) => Self::Catalog(store.scheduled_input_error(error)),
+            other => other,
+        }
+    }
+
     pub(super) fn is_admission_stop(&self) -> bool {
         let mut current: Option<&(dyn std::error::Error + 'static)> = Some(self);
         while let Some(err) = current {
@@ -868,7 +888,7 @@ pub fn execute_vector_text_build<B: TableCatalogObjectBackend>(
             let job = store
                 .create_vector_maintenance_job(spec)
                 .await
-                .map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?;
+                .map_err(|e| Err(VectorMaintenanceExecutionError::from(store.scheduled_input_error(e))))?;
             if let Some(due) = text_build_retry_deadline(job.job()).map_err(|e| Err(VectorMaintenanceExecutionError::from(e)))?
                 && due > OffsetDateTime::now_utc()
             {
@@ -880,6 +900,7 @@ pub fn execute_vector_text_build<B: TableCatalogObjectBackend>(
         let (identity, batch, fence, job_id) = match setup {
             Ok(ready) => ready,
             Err(early_result) => {
+                let early_result = finish_maintenance_input(context.source.as_ref(), early_result);
                 let (outcome, failure_code) = match &early_result {
                     Ok(VectorMaintenanceWorkerResult::TextRetry { .. }) => (VectorMaintenanceTaskOutcome::RetryScheduled, None),
                     Ok(_) => (VectorMaintenanceTaskOutcome::Skipped, None),
@@ -979,6 +1000,7 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
         let mut task_lane = lane_from_kind(initial_kind);
         let mut can_retry = initial_kind == Some(VectorMaintenanceKind::TextBuild);
         let mut observed_no_work = false;
+        let mut claimed = false;
         let mut durable_state: Option<VectorMaintenanceJobState> = None;
         let mut durable_failure: Option<VectorMaintenanceFailureCode> = None;
         let mut unknown_reason: Option<VectorMaintenanceFailureCode> = None;
@@ -1004,8 +1026,10 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
                 .map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
             let snapshot = store
                 .read_vector_maintenance_job(&resource_identity, job_id)
-                .await?
-                .ok_or_else(|| TableCatalogStoreError::NotFound("Vector maintenance job".into()))?;
+                .await
+                .and_then(|job| job.ok_or_else(|| TableCatalogStoreError::NotFound("Vector maintenance job".into())));
+            let snapshot =
+                ObjectTableCatalogStore::maintenance_input(store.backend(), &resource.bucket().to_handle()?, snapshot).await?;
             let kind = *snapshot.job().kind();
             executed_kind = Some(kind);
             task_kind = VectorMaintenanceTaskType::from_kind(Some(kind));
@@ -1038,6 +1062,7 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
             let work = match store
                 .claim_vector_maintenance_job(&resource_identity, job_id, condition, worker, Uuid::new_v4())
                 .await
+                .map_err(|e| store.scheduled_input_error(e))
             {
                 Ok(VectorMaintenanceClaimOutcome::Acquired(work)) => *work,
                 Ok(VectorMaintenanceClaimOutcome::Replay(snapshot)) => {
@@ -1075,6 +1100,7 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
                 }
                 Err(error) => return Err(error.into()),
             };
+            claimed = true;
             can_retry = work.snapshot().job().can_retry_after(work.lease().attempt());
             let is_retry = work.snapshot().job().is_retry_attempt();
             if is_retry {
@@ -1277,6 +1303,11 @@ pub(super) fn execute_vector_maintenance_job_deferred_hook<B: TableCatalogObject
         }
         .await;
 
+        let result = if claimed {
+            result
+        } else {
+            finish_maintenance_input(source.as_ref(), result)
+        };
         let (outcome_label, failure_code) = if let Some(state) = durable_state {
             let reason = durable_failure
                 .or(unknown_reason)
@@ -1332,12 +1363,12 @@ pub fn execute_vector_maintenance_preparation<B: TableCatalogObjectBackend>(
         let diag_control = control.clone();
         let diag_resource =
             VectorDiagnosticResourceRef::from_maintenance_resource(diag_control.diagnostics().instance_id(), &resource);
+        let VectorMaintenanceExecutionContext {
+            identity,
+            source,
+            executor,
+        } = context;
         let result: Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError> = async {
-            let VectorMaintenanceExecutionContext {
-                identity,
-                source,
-                executor,
-            } = context;
             let _record_memory = control.reserve_memory((6 * VECTOR_MAINTENANCE_RECORD_MAX_BYTES) as u64)?;
             let store = Arc::new(store);
             control.check_admission()?;
@@ -1360,7 +1391,8 @@ pub fn execute_vector_maintenance_preparation<B: TableCatalogObjectBackend>(
                 super::periodic::VectorMaintenancePreparationKind::Current => {
                     control.check_admission()?;
                     let bucket = resource.bucket().to_handle()?;
-                    let (guard, entry) = store.begin_vector_operation(&bucket, &namespace, &name).await?;
+                    let operation = store.begin_vector_operation(&bucket, &namespace, &name).await;
+                    let (guard, entry) = ObjectTableCatalogStore::maintenance_input(store.backend(), &bucket, operation).await?;
                     let head = VectorMaintenanceHeadV1::from_entry(&entry)?;
                     if entry.head().resource_identity() != &resource_identity || snapshot.head() != Some(&head) {
                         return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
@@ -1388,6 +1420,7 @@ pub fn execute_vector_maintenance_preparation<B: TableCatalogObjectBackend>(
                             control.clone(),
                         )
                         .await
+                        .map_err(|e| e.scheduled_input(&store))
                     {
                         Ok(()) => {}
                         Err(VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::Conflict(_))) => {
@@ -1414,6 +1447,7 @@ pub fn execute_vector_maintenance_preparation<B: TableCatalogObjectBackend>(
                             control.clone(),
                         )
                         .await
+                        .map_err(|e| e.scheduled_input(&store))
                     {
                         Ok(()) => {}
                         Err(VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::Conflict(_))) => {
@@ -1427,6 +1461,7 @@ pub fn execute_vector_maintenance_preparation<B: TableCatalogObjectBackend>(
         }
         .await;
 
+        let result = finish_maintenance_input(source.as_ref(), result);
         let (outcome, failure_code) = match &result {
             Ok(VectorMaintenanceWorkerResult::Prepared | VectorMaintenanceWorkerResult::Finished(_)) => {
                 (VectorMaintenanceTaskOutcome::Completed, None)
@@ -1462,12 +1497,12 @@ pub fn execute_vector_maintenance_action<B: TableCatalogObjectBackend>(
         let started = std::time::Instant::now();
         let diag_control = control.clone();
         let diag_resource = preparation_action_resource_ref(diag_control.diagnostics().instance_id(), &action);
+        let VectorMaintenanceExecutionContext {
+            identity,
+            source,
+            executor,
+        } = context;
         let result: Result<VectorMaintenanceWorkerResult, VectorMaintenanceExecutionError> = async {
-            let VectorMaintenanceExecutionContext {
-                identity,
-                source,
-                executor,
-            } = context;
             control.check_admission()?;
             source.check_admission(&identity).await?;
             control.check_admission()?;
@@ -1480,7 +1515,12 @@ pub fn execute_vector_maintenance_action<B: TableCatalogObjectBackend>(
             // revalidates the exact source/head while holding the real Catalog protections.
             #[cfg(any(test, feature = "test-support"))]
             fault_observation::phase(ObservedPhase::Preparation);
-            match executor.prepare(Arc::new(store), action, control).await {
+            let store = Arc::new(store);
+            match executor
+                .prepare(store.clone(), action, control)
+                .await
+                .map_err(|e| e.scheduled_input(&store))
+            {
                 Ok(()) => Ok(VectorMaintenanceWorkerResult::Prepared),
                 Err(VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::Conflict(ref message)))
                     if is_prepare_or_gc
@@ -1500,6 +1540,7 @@ pub fn execute_vector_maintenance_action<B: TableCatalogObjectBackend>(
         }
         .await;
 
+        let result = finish_maintenance_input(source.as_ref(), result);
         let (outcome, failure_code) = match &result {
             Ok(VectorMaintenanceWorkerResult::Prepared) => (VectorMaintenanceTaskOutcome::Completed, None),
             Ok(_) => (VectorMaintenanceTaskOutcome::Skipped, None),

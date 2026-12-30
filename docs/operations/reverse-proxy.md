@@ -8,6 +8,8 @@ RustFS speaks plain S3 over HTTP/1.1 and HTTP/2. Most proxy problems are not Rus
 
 ## Embedded Console
 
+For a coordinated client and server upgrade, follow the [Admin V5 upgrade and rollback procedure](admin-v5-upgrade.md).
+
 With `RUSTFS_ADMIN_LEGACY_ON_S3=false`, route the Console and Admin V5 to the management listener (default port 9001). Route STS and S3 to the data listener (default port 9000). Sending every request to the management listener makes the Console load but causes login to fail when the browser posts the token exchange to `/`.
 
 For separate public origins, set both `RUSTFS_CONSOLE_S3_ENDPOINT` and `RUSTFS_CONSOLE_STS_ENDPOINT` to their browser-facing URLs. Include the Console origin in `RUSTFS_CORS_ALLOWED_ORIGINS` on the data service. See [Browser endpoints for the embedded Console](../../crates/config/README.md#browser-endpoints-for-the-embedded-console) for an example. An existing same-origin proxy can keep both settings unset if it already routes STS, signed S3 requests and presigned downloads to the data listener. Preserve the signed host and path.

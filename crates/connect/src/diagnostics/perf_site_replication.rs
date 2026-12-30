@@ -39,10 +39,10 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
-use uuid::{Uuid, Variant, Version};
 use zeroize::Zeroizing;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::validation::{lower_hex, uuid7};
 use crate::DeviceIdentity;
 
 pub const SITE_REPLICATION_SCHEMA_VERSION: u16 = 1;
@@ -1442,12 +1442,6 @@ fn resource_names_match(request: &SiteReplicationPerformanceRequest) -> bool {
         && request.device_name.strip_prefix(&device_prefix).is_some_and(uuid7)
 }
 
-fn uuid7(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok_and(|uuid| {
-        uuid.get_version() == Some(Version::SortRand) && uuid.get_variant() == Variant::RFC4122 && uuid.to_string() == value
-    })
-}
-
 fn opaque_alias(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -1472,13 +1466,6 @@ fn scratch_bucket(value: &str) -> bool {
         && value.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && value.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
         && !value.contains("..")
-}
-
-fn lower_hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn build_feature(value: &str) -> bool {
