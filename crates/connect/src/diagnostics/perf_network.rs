@@ -52,7 +52,7 @@ const MAX_BUILD_FEATURES: usize = 64;
 const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
 const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 
-static NETWORK_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(CollectorLease, NETWORK_COLLECTOR_ACTIVE, NetworkPerformanceError);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -638,23 +638,6 @@ impl NetworkPerformanceRequest {
             return Err(NetworkPerformanceError::InvalidRequest);
         }
         Ok(())
-    }
-}
-
-struct CollectorLease;
-
-impl CollectorLease {
-    fn acquire() -> Result<Self, NetworkPerformanceError> {
-        NETWORK_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| NetworkPerformanceError::Busy)
-    }
-}
-
-impl Drop for CollectorLease {
-    fn drop(&mut self) {
-        NETWORK_COLLECTOR_ACTIVE.store(false, Ordering::Release);
     }
 }
 

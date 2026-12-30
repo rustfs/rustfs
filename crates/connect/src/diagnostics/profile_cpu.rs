@@ -48,7 +48,7 @@ pub const MAX_BUILD_FEATURES: usize = 64;
 pub const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
 pub const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 
-static PROFILE_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+define_collector_lease!(pub(super) CollectorLease, PROFILE_COLLECTOR_ACTIVE, ProfileError);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum ProfileTool {
@@ -1150,23 +1150,6 @@ impl ProfileCaptureRequest {
             return Err(ProfileError::InvalidRequest);
         }
         Ok(())
-    }
-}
-
-pub(super) struct CollectorLease;
-
-impl CollectorLease {
-    pub(super) fn acquire() -> Result<Self, ProfileError> {
-        PROFILE_COLLECTOR_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| ProfileError::Busy)
-    }
-}
-
-impl Drop for CollectorLease {
-    fn drop(&mut self) {
-        PROFILE_COLLECTOR_ACTIVE.store(false, Ordering::Release);
     }
 }
 
