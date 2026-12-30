@@ -100,6 +100,9 @@ pub struct DeleteRecoveryStatus {
     pub pending: usize,
     pub blocked: usize,
     pub failed: usize,
+    /// Local observation for the coordinator. Keep the legacy item wire shape unchanged.
+    #[serde(skip)]
+    pub dry_run_discovered: Option<usize>,
 }
 
 impl DeleteRecoveryStatus {

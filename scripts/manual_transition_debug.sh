@@ -17,6 +17,9 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/manual_transition_admin.sh"
+
 ENDPOINT=""
 JOB_ID=""
 ADMIN_TOKEN=""
@@ -33,11 +36,11 @@ Usage:
   scripts/manual_transition_debug.sh --endpoint <admin-api-base> --job-id <job-id> [options]
 
 Required:
-  --endpoint          Admin endpoint base, e.g. http://127.0.0.1:9000
+  --endpoint          Admin endpoint base, e.g. http://127.0.0.1:9001
   --job-id            Manual transition job_id (UUID)
 
 Optional:
-  --admin-token       Bearer token for /admin/v3 endpoints
+  --admin-token       Bearer token for a SigV4-signing proxy only. Direct V5 calls require SigV4.
   --log-glob          Log glob to scan, defaults to /var/log/rustfs/*.log
   --metric-types      Metrics types bitmask, defaults to 1 (SCANNER)
   --metric-samples    Metrics samples, defaults to 1
@@ -62,15 +65,7 @@ require_cmd() {
 }
 
 api_get() {
-  local path="$1"
-  local url="${ENDPOINT%/}${path}"
-
-  if [[ -n "$ADMIN_TOKEN" ]]; then
-    curl -sS -H "Authorization: Bearer ${ADMIN_TOKEN}" "$url"
-    return
-  fi
-
-  curl -sS "$url"
+  ACCESS_KEY="" SECRET_KEY="" curl_admin GET "${ENDPOINT%/}$1"
 }
 
 parse_args() {
@@ -133,6 +128,7 @@ validate() {
     exit 1
   fi
 
+  JOB_ID="$(transition_job_uuid "$JOB_ID")" || return
   if [[ -z "$LOG_GLOB" ]]; then
     echo "ERROR: --log-glob must not be empty" >&2
     exit 1
@@ -140,7 +136,7 @@ validate() {
 }
 
 build_admin_metrics_path() {
-  local path="/rustfs/admin/v3/metrics?types=${METRIC_TYPES}&n=${METRIC_SAMPLES}"
+  local path="/rustfs/admin/media/v5/realtime?types=${METRIC_TYPES}&n=${METRIC_SAMPLES}"
   if [[ -n "$METRIC_INTERVAL" ]]; then
     path="${path}&interval=${METRIC_INTERVAL}"
   fi
@@ -162,7 +158,7 @@ run_json_stream() {
     log_paths=("$LOG_GLOB")
   fi
 
-  if ! rg -n --color=never -- "$query" -- "${log_paths[@]}" >"$log_lines" 2>"$log_errors"; then
+  if ! rg --no-line-number --no-filename --color=never -- "$query" "${log_paths[@]}" >"$log_lines" 2>"$log_errors"; then
     :
   fi
 
@@ -199,7 +195,7 @@ run_worker_logs() {
 
 run_admin_job() {
   echo "## manual transition job status"
-  api_get "/rustfs/admin/v3/ilm/transition/jobs/${JOB_ID}" \
+  api_get "/rustfs/admin/v5/transitionJobs/${JOB_ID}?view=DETAIL" \
     | jq '{status, mode, job_id, failure_reason, report: .report, queue_snapshot: .queue_snapshot}'
 }
 
@@ -227,12 +223,12 @@ run_admin_events() {
 
 run_metrics() {
   echo "## metrics: scanner.lifecycle_transition"
-  local path
-  path="$(build_admin_metrics_path)"
-  api_get "$path" | jq '.aggregated.scanner.lifecycle_transition'
+  local metrics
+  metrics="$(api_get "$(build_admin_metrics_path)")"
+  printf '%s\n' "$metrics" | jq '.aggregated.scanner.lifecycle_transition'
 
   echo "## metrics: scanner lifecycle cycle"
-  api_get "$path" | jq '.aggregated.scanner | {lifecycle_transition: .lifecycle_transition, current_cycle_ilm_actions: .current_cycle_ilm_actions, current_cycle_lifecycle_transition_actions: .current_cycle_lifecycle_transition_actions}'
+  printf '%s\n' "$metrics" | jq '.aggregated.scanner | {lifecycle_transition: .lifecycle_transition, current_cycle_ilm_actions: .current_cycle_ilm_actions, current_cycle_lifecycle_transition_actions: .current_cycle_lifecycle_transition_actions}'
 }
 
 main() {

@@ -38,6 +38,7 @@ class AcceptanceTest(unittest.TestCase):
         data.mkdir()
         run_id = str(uuid.uuid4())
         self.plan = {"run_id": run_id, "created_at": acceptance.utc(), "endpoint": "http://127.0.0.1:19000",
+                     "admin_endpoint": "http://127.0.0.1:19001",
                      "source_sha": "a" * 40, "binary_sha256": "b" * 64, "layout": "wide", "objects": 7,
                      "object_bytes": 51200, "root_prefixes": 3, "memory_bytes": 4 * acceptance.GIB,
                      "data_root": str(data), "data_volume": None, "bucket": "scanner-memory-" + uuid.UUID(run_id).hex}
@@ -94,6 +95,26 @@ class AcceptanceTest(unittest.TestCase):
         with self.assertRaises(acceptance.AcceptanceError):
             self.api(self.entries()).verify(deadline=acceptance.time.monotonic() - 1)
 
+    def test_admin_endpoint_is_bound_without_rewriting_pre_v5_ownership(self):
+        probe = ["probe", str(self.root)]
+        with patch.object(acceptance, "S3") as api, patch.object(sys, "stderr", io.StringIO()) as errors:
+            self.assertEqual(acceptance.main(probe + ["--admin-endpoint", "http://127.0.0.1:19111"]), 1)
+            self.assertIn("admin endpoint differs from manifest", errors.getvalue())
+            legacy = copy.deepcopy(self.manifest)
+            admin = legacy["plan"].pop("admin_endpoint")
+            legacy["plan_sha256"] = acceptance.digest(legacy["plan"])
+            acceptance.atomic_json(self.root / "manifest.json", legacy)
+            self.assertEqual(acceptance.main(probe), 1)
+            self.assertIn("requires --admin-endpoint", errors.getvalue())
+            api.assert_not_called()
+            with patch.object(acceptance, "Runtime"), patch.object(acceptance, "run_probe", return_value={}), \
+                    patch.object(sys, "stdout", io.StringIO()):
+                self.assertEqual(acceptance.main(probe + ["--admin-endpoint", admin]), 0)
+            evidence = api.call_args.args[0]
+            self.assertEqual(evidence.plan, self.plan)
+            self.assertEqual(evidence.manifest, legacy)
+            self.assertEqual(acceptance.read_json(self.root / "manifest.json"), legacy)
+
     def test_manifest_and_resume_marker_fail_closed(self):
         changed = copy.deepcopy(self.manifest)
         changed["plan"]["objects"] = 8
@@ -119,7 +140,8 @@ class AcceptanceTest(unittest.TestCase):
                      "State": {"Running": True, "OOMKilled": False, "StartedAt": "2026-01-01T00:00:00Z"},
                      "HostConfig": {"Memory": self.plan["memory_bytes"]}, "RestartCount": 0,
                      "Mounts": [{"Type": "bind", "Source": self.plan["data_root"], "Destination": "/data", "RW": True}],
-                     "NetworkSettings": {"Ports": {"9000/tcp": [{"HostPort": "19000", "HostIp": "127.0.0.1"}]}}}
+                     "NetworkSettings": {"Ports": {"9000/tcp": [{"HostPort": "19000", "HostIp": "127.0.0.1"}],
+                                                    "9001/tcp": [{"HostPort": "19001", "HostIp": "127.0.0.1"}]}}}
         files = {"stat": "1 (rustfs) " + " ".join(["S"] + ["0"] * 18 + ["1234"]),
                  "status": "VmRSS: 20 kB\nRssAnon: 12 kB", "smaps_rollup": "Anonymous: 12 kB",
                  "cgroup": "0::/", "environ": "RUSTFS_VOLUMES=/data\0RUSTFS_SCANNER_ENABLED=false\0RUSTFS_SECRET_KEY=private-test-value\0",
@@ -162,6 +184,9 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual(sample["configuration"], {"RUSTFS_SCANNER_ENABLED": "false"})
         self.assertNotIn("private-test-value", json.dumps(sample))
         self.assertNotIn("SECRET", json.dumps(sample))
+        del container["NetworkSettings"]["Ports"]["9001/tcp"]
+        with patch.object(acceptance, "command", side_effect=command), self.assertRaisesRegex(acceptance.AcceptanceError, "admin TCP"):
+            runtime.sample()
         container["NetworkSettings"]["Ports"] = {}
         with patch.object(acceptance, "command", side_effect=command), self.assertRaises(acceptance.AcceptanceError):
             runtime.sample()
@@ -174,7 +199,7 @@ class AcceptanceTest(unittest.TestCase):
                 "backend": {"DrivesPerSet": [2], "TotalSets": [1]}}
         api.admin = Mock(return_value={"info": info})
         self.assertEqual(api.storage_paths(), ["/data/one", "/data/two"])
-        api.admin.assert_called_once_with("/rustfs/admin/v3/storageinfo")
+        api.admin.assert_called_once_with("/rustfs/admin/v5/storage?view=DETAIL")
         bad = []
         for field, value in (("observations", []), ("disks", info["disks"][:1]),
                              ("backend", {})):
@@ -454,13 +479,29 @@ sys.exit(1)
         api.session = SimpleNamespace(get_credentials=lambda: Credentials("test-access", "test-secret"))
         observed = []
         def open_request(request, **_):
+            self.assertEqual(request.full_url, self.plan["admin_endpoint"] + "/rustfs/admin/v5/scanner?view=DETAIL")
             observed.append({key.lower(): value for key, value in request.header_items()})
             return io.BytesIO(b"{}")
         opener = SimpleNamespace(open=open_request)
         with patch("urllib.request.build_opener", return_value=opener):
-            self.assertEqual(api.admin("/rustfs/admin/v3/scanner/status"), {})
+            self.assertEqual(api.admin("/rustfs/admin/v5/scanner?view=DETAIL"), {})
         self.assertEqual(observed[0]["x-amz-content-sha256"], acceptance.hashlib.sha256(b"").hexdigest())
         self.assertIn("x-amz-content-sha256", observed[0]["authorization"].lower())
+
+    def test_v5_usage_requires_the_measured_bucket_and_convergence_from_one_snapshot(self):
+        api = self.api([])
+        expected = {"scanner_expected_objects": 7, "scanner_expected_bytes": 81}
+        row = {"objects_count": 7, "size": 81}
+        snapshot = {"buckets_usage": {self.plan["bucket"]: row}, "usage_snapshot_converged": False}
+        api.admin = Mock(return_value=snapshot)
+        self.assertEqual(api.usage(expected), {"objects": 7, "size": 81, "matches_inventory": True, "converged": False})
+        api.admin.assert_called_once_with("/rustfs/admin/v5/dataUsage?view=DETAIL")
+        snapshot["usage_snapshot_converged"] = True
+        row["objects_count"] = 6
+        self.assertFalse(api.usage(expected)["matches_inventory"])
+        snapshot["buckets_usage"].clear()
+        with self.assertRaises(acceptance.AcceptanceError):
+            api.usage(expected)
 
     def test_capacity_guard_is_fail_closed(self):
         with patch.object(acceptance.shutil, "disk_usage", return_value=acceptance.shutil._ntuple_diskusage(10, 9, 1)):

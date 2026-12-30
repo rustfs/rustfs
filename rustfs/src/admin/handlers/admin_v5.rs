@@ -52,6 +52,7 @@ use super::{
     },
     decommission_v5::{CancelDecommissionV5Handler, ClearDecommissionV5Handler, CreateDecommissionV5Handler},
     delete_residue_v5::{DiscardDeleteResidueV5Handler, GetDeleteResidueV5Handler, ListDeleteResiduesV5Handler},
+    diagnostics::GetTopLocksV5Handler,
     diagnostics::locks_v5::{ForceUnlockV5Handler, ListLocksV5Handler},
     diagnostics::speed_v5::CreateSpeedTestV5Handler,
     diagnostics_v5::{GetObjectDataCacheV5Handler, GetProfilingStatusV5Handler, GetTlsDiagnosticsV5Handler},
@@ -1175,6 +1176,7 @@ pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
         "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}:acceptUnverifiedRisk",
         AdminOperation(&AcceptNodeHealUnverifiedRiskV5Handler),
     )?;
+    router.insert(Method::GET, "/rustfs/admin/v5/topLocks", AdminOperation(&GetTopLocksV5Handler))?;
     router.insert(Method::GET, "/rustfs/admin/v5/locks", AdminOperation(&ListLocksV5Handler {}))?;
     router.insert(
         Method::POST,
@@ -2191,6 +2193,7 @@ fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
         "RefreshNodeHealResponsibility",
         "RecheckNodeHealResponsibility",
         "AcceptNodeHealUnverifiedRisk",
+        "GetTopLocks",
         "ListLocks",
         "ForceUnlock",
         "ListDeleteResidues",
@@ -2521,6 +2524,10 @@ fn compute_local_methods(disabled: &[String]) -> Vec<&'static str> {
                 || !disabled.iter().any(|method| method == "ListNotificationTargets")
         })
         .filter(|name| !matches!(*name, "CreateTier" | "UpdateTier") || !disabled.iter().any(|method| method == "ListTiers"))
+        .filter(|name| {
+            !matches!(*name, "CreateTransitionJob" | "CancelTransitionJob")
+                || !disabled.iter().any(|method| method == "GetTransitionJob")
+        })
         .filter(|name| !configuration::dependency_disabled(name, disabled))
         .filter(|name| {
             !matches!(*name, "UpdateConfigSection" | "ResetConfigSection")
@@ -2631,6 +2638,9 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "ListTiers"
                     | "CreateTier"
                     | "UpdateTier"
+                    | "GetTransitionJob"
+                    | "CreateTransitionJob"
+                    | "CancelTransitionJob"
                     | "CheckPoolConfig"
                     | "EnterPoolMaintenance"
                     | "ExitPoolMaintenance"
@@ -2674,6 +2684,7 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "ListTraceEntries"
                     | "ListMetricSamples"
                     | "GetBackgroundHeal"
+                    | "GetTopLocks"
                     | "GetHealSummary"
                     | "GetReplacementRecovery"
                     | "GetConfigSection"
@@ -2793,6 +2804,8 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                     *method,
                     "UpdateStorageUnits"
                         | "ImportServerLicense"
+                        | "CreateTransitionJob"
+                        | "CancelTransitionJob"
                         | "GetConfiguration"
                         | "UpdateConfiguration"
                         | "UpdateConfigurationDirectives"
@@ -2861,6 +2874,8 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
                         | "ClearDecommission"
                         | "CreateTier"
                         | "UpdateTier"
+                        | "CreateTransitionJob"
+                        | "CancelTransitionJob"
                         | "ReloadKms"
                         | "ImportServerLicense"
                 )
@@ -2898,8 +2913,11 @@ fn render_capabilities(enabled: Vec<&str>, single_node: bool, strict_paths: bool
     if enabled.contains(&"ListPools") {
         views.push(json!({"method": "ListPools", "views": ["BASIC", "OPERATIONS"]}));
     }
+    if enabled.contains(&"GetBucketUsage") {
+        views.push(json!({"method": "GetBucketUsage", "views": ["BASIC", "DETAIL"]}));
+    }
     if enabled.contains(&"GetAccountUsage") {
-        views.push(json!({"method": "GetAccountUsage", "views": ["SNAPSHOT", "snapshot"]}));
+        views.push(json!({"method": "GetAccountUsage", "views": ["SNAPSHOT", "snapshot", "DETAIL"]}));
     }
     if enabled.contains(&"GetSiteReplication") {
         views.push(json!({"method": "GetSiteReplication", "views": ["BASIC", "HEALTH"]}));
@@ -4080,6 +4098,27 @@ mod tests {
         assert!(common.contains(&show));
         assert!(!common.contains(&import));
         assert!(!local_methods(&[show.to_owned()]).contains(&show));
+    }
+
+    #[test]
+    fn cluster_transition_jobs_require_status_read_on_every_peer() {
+        let all = cluster_methods(&[]);
+        let peer = peer_capabilities(&all);
+        let available = intersect_peer_methods(all.clone(), &[peer]);
+        let no_read = peer_capabilities(&cluster_methods(&["GetTransitionJob".to_owned()]));
+        let limited = intersect_peer_methods(all.clone(), &[no_read]);
+        for method in ["GetTransitionJob", "CreateTransitionJob", "CancelTransitionJob"] {
+            assert!(available.contains(&method), "{method}");
+            assert!(!limited.contains(&method), "{method}");
+        }
+        assert!(!local_methods(&["GetTransitionJob".to_owned()]).contains(&"CreateTransitionJob"));
+        assert!(!local_methods(&["GetTransitionJob".to_owned()]).contains(&"CancelTransitionJob"));
+        for disabled in ["CreateTransitionJob", "CancelTransitionJob"] {
+            let partial = peer_capabilities(&cluster_methods(&[disabled.to_owned()]));
+            let common = intersect_peer_methods(all.clone(), &[partial]);
+            assert!(common.contains(&"GetTransitionJob"));
+            assert!(!common.contains(&disabled));
+        }
     }
 
     #[test]

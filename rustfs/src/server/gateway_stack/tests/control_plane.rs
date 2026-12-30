@@ -96,8 +96,8 @@ async fn oidc_backchannel_logout_reaches_the_form_handler_without_sigv4() {
         Arc::new(router),
     )
     .unwrap();
-    for prefix in ["/rustfs/admin", "/minio/admin"] {
-        let path = format!("{prefix}/v3/oidc/backchannel-logout/default");
+    for prefix in ["/rustfs/admin/v3", "/minio/admin/v3", "/rustfs/admin/auth/v5"] {
+        let path = format!("{prefix}/oidc/backchannel-logout/default");
         for (mime, payload) in [
             ("application/json", "logout_token=invalid".to_string()),
             (

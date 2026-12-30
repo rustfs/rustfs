@@ -88,13 +88,36 @@ fn scanner_reset_receipt_binds_owner_action_generation_and_input_without_storing
     assert!(Key::derive(Uuid::from_u128(1), [2; 32], Kind::Cycle, id) != usage.key);
     assert!(Key::derive(Uuid::from_u128(1), [3; 32], Kind::Usage, id) != usage.key);
     assert!(Key::derive(Uuid::from_u128(2), [2; 32], Kind::Usage, id) != usage.key);
-    restored.finish(Ok(Value::Null));
+    restored.finish(Ok(Outcome::Usage));
     let result = restored.replay(&usage).unwrap();
     assert_eq!(result["name"], admitted["name"]);
     assert_eq!(result["response"]["state"], "COMPLETED");
     assert_eq!(result["done"], true);
     assert!(result.get("error").is_none());
     assert!(!result.to_string().contains("reset stale usage view"));
+}
+
+#[test]
+fn scanner_usage_receipt_replays_the_actual_fence_and_rejects_unrelated_paths() {
+    let usage = prepare(body(), Kind::Usage).unwrap();
+    let mut row = Receipt::new(&usage);
+    let reset = json!({"status":"reset","mode":"full-rebuild","usage_state":"bootstrap-pending",
+        "leader_epoch":42,"next_cycle":101,"reset_paths":["buckets/.usage.v2.json","buckets/.usage.json.bkp"]});
+    row.finish(Ok(Outcome::UsageReset(serde_json::from_value(reset.clone()).unwrap())));
+    let mut stored = serde_json::to_value(&row).unwrap();
+    assert_eq!(stored["version"], 2);
+    let restored: Receipt = serde_json::from_value(stored.clone()).unwrap();
+    restored.validate(usage.key).unwrap();
+    let result = restored.replay(&usage).unwrap();
+    assert_eq!(result["response"]["reset"], reset);
+    assert_eq!(result["response"]["state"], "COMPLETED");
+    stored["outcome"]["UsageReset"]["reset_paths"][1] = json!("other");
+    assert!(
+        serde_json::from_value::<Receipt>(stored)
+            .unwrap()
+            .validate(usage.key)
+            .is_err()
+    );
 }
 
 #[test]
@@ -119,9 +142,9 @@ fn scanner_cycle_receipt_keeps_only_required_fields_and_sanitizes_failure() {
     payload.as_object_mut().unwrap().remove("validateOnly");
     let cycle = prepare(payload, Kind::Cycle).unwrap();
     let mut row = Receipt::new(&cycle);
-    row.finish(Ok(
+    row.finish(Ok(Outcome::cycle(
         json!({"state":"DISABLED","etag":cycle.etag,"cycleId":"27","sampleTime":"2026-01-01T00:00:00Z"}),
-    ));
+    )));
     let result = row.render().unwrap();
     assert_eq!(result["response"], json!({"name":"scanner","state":"DISABLED","etag":cycle.etag}));
     let mut failure = Receipt::new(&cycle);

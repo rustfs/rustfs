@@ -64,6 +64,7 @@ async fn create_heal_job_signs_the_literal_target_and_never_sends_v3_controls() 
     assert_eq!(result.name, NAME);
     assert_eq!(result.progress.state, "ACCEPTED");
     assert!(result.items.is_none());
+    assert!(result.delete_recovery_dry_run_discovered.is_none());
     let body = signed_json(&server, "healJobs", &format!("requestId={REQUEST}"));
     assert_eq!(
         body,
@@ -112,6 +113,18 @@ async fn get_heal_job_distinguishes_progress_from_a_page_and_preserves_the_curso
             .is_some_and(|value| value.starts_with("AWS4-HMAC-SHA256 "))
     );
     assert!(request.body.is_empty());
+}
+
+#[test]
+fn dry_run_discovery_is_an_optional_decimal_count_independent_of_progress() {
+    let mut page: Value = serde_json::from_str(PAGE).expect("fixture");
+    page["items"] = json!([{"field":"items[0]", "reason":"HEAL_RESULT_RECORDED"}]);
+    page["deleteRecoveryDryRunDiscovered"] = json!("2");
+    let job: HealJob = serde_json::from_value(page.clone()).expect("dry run");
+    assert_eq!(job.delete_recovery_dry_run_discovered, Some(2));
+    assert_eq!(job.progress.completed, Some(u64::MAX));
+    page["deleteRecoveryDryRunDiscovered"] = json!("02");
+    assert!(serde_json::from_value::<HealJob>(page).is_err());
 }
 
 #[tokio::test]

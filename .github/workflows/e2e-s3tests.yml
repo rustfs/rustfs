@@ -221,6 +221,8 @@ jobs:
             -p "${S3_PORT}:9000" \
             -p "127.0.0.1:9001:9001" \
             -e RUSTFS_ADDRESS=0.0.0.0:9000 \
+            -e RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001 \
+            -e RUSTFS_ADMIN_LEGACY_ON_S3=false \
             -e RUSTFS_ACCESS_KEY="${S3_ACCESS_KEY}" \
             -e RUSTFS_SECRET_KEY="${S3_SECRET_KEY}" \
             -e RUSTFS_SSE_S3_MASTER_KEY="${SSE_KEY}" \
@@ -244,6 +246,8 @@ jobs:
             networks: [rustfs-net]
             environment:
               RUSTFS_ADDRESS: "0.0.0.0:9000"
+              RUSTFS_CONSOLE_ADDRESS: "0.0.0.0:9001"
+              RUSTFS_ADMIN_LEGACY_ON_S3: "false"
               RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY}
               RUSTFS_SECRET_KEY: ${S3_SECRET_KEY}
               RUSTFS_SSE_S3_MASTER_KEY: "${SSE_KEY}"

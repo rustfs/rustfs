@@ -9,10 +9,13 @@ import runpy
 import shutil
 import subprocess
 import tempfile
+import uuid
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import provision_alt_user as provision
 
 
 SOURCE = Path(__file__).with_name("run.sh").read_text()
@@ -234,19 +237,18 @@ log_error() { printf '%s\n' "$*" >&2; }
         for nodeid in (prefix + "test_put_object", prefix + "test_post_bucket", "other.py::test_post_object_a"):
             self.assertEqual(scope(nodeid), "default:" + nodeid)
 
-    def test_legacy_server_is_selected_before_provisioning(self) -> None:
-        for mode in ("existing", "binary"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
-                env = {**os.environ, "DEPLOY_MODE": mode, "TMPDIR": root, "S3_HOST": "127.0.0.1",
-                       "S3_PORT": "19000", "S3_ENDPOINT": "http://127.0.0.1:19000"}
-                env.pop("RUSTFS_ADMIN_ENDPOINT", None)
-                env.pop("RUSTFS_ADMIN_LEGACY_ON_S3", None)
-                if mode == "binary":
-                    env["RUSTFS_ADMIN_LEGACY_ON_S3"] = "true"
-                subprocess.run(
-                    ["bash", "-euo", "pipefail", "-c", TLS_SETUP + '[[ "$ADMIN_ENDPOINT" == "$S3_ENDPOINT" ]]'],
-                    env=env, check=True, capture_output=True,
+    def test_only_the_reference_binary_can_select_legacy_provisioning(self) -> None:
+        for kind in ("reference", "candidate"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as root:
+                env = {**os.environ, "DEPLOY_MODE": "binary", "TMPDIR": root, "S3_HOST": "127.0.0.1",
+                       "S3_PORT": "19000", "S3_ADMIN_PORT": "19001", "S3_ENDPOINT": "http://127.0.0.1:19000",
+                       "TARGET_KIND": kind, "RUSTFS_ADMIN_LEGACY_ON_S3": "true"}
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", TLS_SETUP + 'echo "$ADMIN_ENDPOINT"'],
+                    env=env, check=True, capture_output=True, text=True,
                 )
+                port = 19000 if kind == "reference" else 19001
+                self.assertEqual(result.stdout.strip(), f"https://127.0.0.1:{port}")
 
     def test_split_service_requires_an_explicit_management_origin(self) -> None:
         for bad in (None, "", "file:///tmp", "https://me@host", "https://host/path", "http://host:99999",
@@ -255,6 +257,8 @@ log_error() { printf '%s\n' "$*" >&2; }
                 env = {**os.environ, "DEPLOY_MODE": "existing", "S3_HOST": "127.0.0.1",
                        "S3_ENDPOINT": "http://127.0.0.1:9000", "RUSTFS_ADMIN_LEGACY_ON_S3": "false"}
                 env.pop("RUSTFS_ADMIN_ENDPOINT", None)
+                if bad is None:
+                    env.pop("RUSTFS_ADMIN_LEGACY_ON_S3", None)
                 if bad is not None:
                     env["RUSTFS_ADMIN_ENDPOINT"] = bad
                 result = subprocess.run(["bash", "-euo", "pipefail", "-c", TLS_SETUP], env=env,
@@ -262,7 +266,7 @@ log_error() { printf '%s\n' "$*" >&2; }
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("RUSTFS_ADMIN_ENDPOINT", result.stderr)
 
-    def test_alt_user_provisioning_encodes_credentials_and_stops_on_errors(self) -> None:
+    def test_reference_provisioning_encodes_credentials_and_stops_on_errors(self) -> None:
         stubs = r'''
 log_info() { printf 'INFO %s\n' "$*"; }
 log_error() { printf 'ERROR %s\n' "$*" >&2; }
@@ -296,6 +300,7 @@ awscurl() {
             **os.environ,
             "S3_HOST": "127.0.0.1",
             "S3_TLS_DIR": "/fixture",
+            "REFERENCE_PROVISIONING": "true",
             "S3_ENDPOINT": "https://127.0.0.1:9000",
             "ADMIN_ENDPOINT": "https://management.example.test:8443",
             "S3_PORT": "9000",
@@ -349,6 +354,64 @@ awscurl() {
                     self.assertNotIn("private-diagnostic", res.stderr + res.stdout)
                     self.assertEqual(fail_log.read_text().splitlines(), calls[:count])
                     self.assertNotIn("Alt user provisioned successfully", res.stdout)
+
+    def test_v5_provisioning_keeps_secrets_out_of_urls_and_uses_atomic_grants(self):
+        env = {
+            "ADMIN_ENDPOINT": "https://admin.example.test",
+            "S3_ACCESS_KEY": "admin", "S3_SECRET_KEY": "test-admin", "S3_REGION": "us-east-1",
+            "S3_ALT_ACCESS_KEY": "alt+user&x", "S3_ALT_SECRET_KEY": 'alt"secret',
+            "S3_TLS_DIR": "/fixture",
+        }
+        capabilities = {"apiVersion": "v5", "methods": ["CreateUser"], "features": ["CREATE_USER_INITIAL_ACCESS"]}
+        created = {"accessKey": "alt+user&x", "status": "ENABLED", "etag": "user-generation"}
+        replies = [SimpleNamespace(returncode=0, stdout=json.dumps(body).encode() + b"200")
+                   for body in (capabilities, created)]
+        with patch.dict(os.environ, env), patch.object(subprocess, "run", side_effect=replies) as send:
+            provision.provision()
+            read, write = send.call_args_list
+            self.assertEqual(read.args[0][-1], "https://admin.example.test/rustfs/admin/v5/apiCapabilities")
+            self.assertRegex(write.args[0][-1], r"^https://admin.example.test/rustfs/admin/v5/users\?requestId=[0-9a-f-]{36}&userId=alt%2Buser%26x$")
+            for call in (read, write):
+                self.assertIn("aws:amz:us-east-1:s3", call.args[0])
+                self.assertIn("/fixture/rustfs_cert.pem", call.args[0])
+                self.assertNotIn("--location", call.args[0])
+                self.assertNotIn(env["S3_ALT_SECRET_KEY"], str(call.args[0]))
+            self.assertEqual(json.loads(write.kwargs["input"]), {
+                "secretKey": env["S3_ALT_SECRET_KEY"], "initialAccess": {"policies": ["policies/readwrite"]},
+            })
+
+    def test_cluster_grant_checks_generation_and_stops_on_rejection(self):
+        env = {"S3_ACCESS_KEY": "root", "S3_ALT_ACCESS_KEY": "alt", "S3_ALT_SECRET_KEY": "test-secret"}
+        capabilities = (200, {"apiVersion": "v5", "methods": ["CreateUser", "GetUser", "SetUserAccess"]})
+        created = {"accessKey": "alt", "status": "ENABLED", "etag": "user-generation"}
+        current = dict(created, accessEtag="access-before", policies=[])
+        conflict = (409, {"error": {"details": [{"reason": "USER_ALREADY_EXISTS"}]}})
+        assigned = dict(current, policies=["policies/readwrite"])
+        with patch.dict(os.environ, env):
+            responses = [capabilities, (200, created), (200, current), (200, dict(created, accessEtag="access-after"))]
+            with patch.object(provision, "request", side_effect=responses) as send:
+                provision.provision()
+                _, create, read, write = send.call_args_list
+                self.assertNotIn("initialAccess", create.args[2])
+                self.assertEqual(read.args, ("GET", "users/alt?view=DETAIL"))
+                self.assertEqual(write.args[:2], ("POST", "users/alt:setAccess"))
+                self.assertEqual(write.args[2]["etag"], "access-before")
+                self.assertEqual(write.args[2]["policies"], assigned["policies"])
+                self.assertEqual(uuid.UUID(write.args[2]["requestId"]).version, 4)
+            with patch.object(provision, "request", side_effect=[capabilities, conflict, (200, assigned)]) as send:
+                provision.provision()
+                self.assertEqual(send.call_count, 3)
+            for sequence in (
+                [(403, {})], [(200, {"apiVersion": "v5", "methods": ["CreateUser"]})],
+                [capabilities, (409, {})], [capabilities, (503, {})], [capabilities, (307, {})],
+                [capabilities, conflict, (200, current)],
+                [capabilities, (200, created), (200, dict(current, etag="replacement"))],
+                [capabilities, (200, created), (200, current), (403, {})],
+            ):
+                with self.subTest(sequence=sequence), patch.object(provision, "request", side_effect=sequence) as send:
+                    with self.assertRaises(SystemExit):
+                        provision.provision()
+                    self.assertEqual(send.call_count, len(sequence))
 
     def test_ssec_plaintext_default_is_limited_to_plaintext_fixtures(self) -> None:
         setup = SOURCE[

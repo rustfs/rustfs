@@ -46,10 +46,10 @@ Usage:
   scripts/manual_transition_nightly_stress_runbook.sh --endpoint <admin-api> [options]
 
 Required:
-  --endpoint            Admin API base, e.g. https://127.0.0.1:9000
+  --endpoint            Admin API base, e.g. https://127.0.0.1:9001
 
 Optional:
-  --admin-token         Bearer token for admin endpoints
+  --admin-token         Bearer token for a SigV4-signing proxy only. Direct V5 calls require SigV4.
   --access-key          Access key for SigV4-signed admin calls
   --secret-key          Secret key for SigV4-signed admin calls
   --aws-sigv4-scope     curl --aws-sigv4 scope, default aws:amz:us-east-1:s3
@@ -204,14 +204,16 @@ command_template() {
 
 ## Failure snapshot policy
 
-- on startup failure (missing job_id, API error), write a timestamped snapshot under '__OUT_DIR__/failure-snapshots'
+- on startup failure (missing V5 job name, API error), write a timestamped snapshot under '__OUT_DIR__/failure-snapshots'
 - if immediate status shows failure_reason, capture snapshot under '__OUT_DIR__/failure-snapshots'
 - for each failed run, run manual_transition_journal_audit.sh and keep its outputs as evidence
 - for tier-failure attribution gates, run scripts/manual_transition_failure_samples.sh with the failed job ids and keep its summary CSV with the failure snapshot
 
 ## Usage
 
-Use the commands below directly:
+Direct V5 requests require SigV4. Set RUSTFS_ACCESS_KEY and RUSTFS_SECRET_KEY or supply --access-key and --secret-key at generation. Use --admin-token only with a SigV4-signing proxy.
+
+Each row submits one V5 job. A long observation window still permits a maximum scan budget of 3600 seconds. Keep the request ID file to reconcile uncertain admissions before generating a fresh run. Set MC_ALIAS to the S3 alias for journal audits (Bash 4 or newer and mc required).
 
 - chmod +x __COMMAND_FILE__
 - bash __COMMAND_FILE__
@@ -272,23 +274,9 @@ require_cmd() {
   fi
 }
 
-url_encode() {
-  local value="$1"
-  jq -rn --arg v "$value" '$v|@uri'
-}
-
-curl_admin() {
-  local method="$1"
-  local url="$2"
-  shift 2
-  local args=(-sS -X "$method")
-  if [[ -n "$ADMIN_TOKEN" ]]; then
-    args+=(-H "Authorization: Bearer ${ADMIN_TOKEN}")
-  elif [[ -n "$ACCESS_KEY" ]]; then
-    args+=(--aws-sigv4 "$AWS_SIGV4_SCOPE" --user "${ACCESS_KEY}:${SECRET_KEY}")
-  fi
-  curl "${args[@]}" "$url" "$@"
-}
+EOF
+  cat "$SCRIPT_DIR/manual_transition_admin.sh" >>"$COMMAND_FILE"
+  cat >>"$COMMAND_FILE" <<'EOF'
 
 snapshot_failure() {
   local run_tag="$1"
@@ -309,9 +297,12 @@ snapshot_failure() {
   } >"${snapshot_dir}/snapshot.meta"
 
   if [[ -n "$job_id" && "$job_id" != "NA" ]]; then
-    curl_admin GET "${ENDPOINT%/}/rustfs/admin/v3/ilm/transition/jobs/${job_id}" \
+    curl_admin GET "${ENDPOINT%/}/rustfs/admin/v5/transitionJobs/${job_id}?view=DETAIL" \
       >"${snapshot_dir}/job_status.json"
-    ./scripts/manual_transition_journal_audit.sh --endpoint "$ENDPOINT" --job-id "$job_id" ${ADMIN_TOKEN:+--admin-token "$ADMIN_TOKEN"} --out-dir "$snapshot_dir" || true
+    if [[ -n "${MC_ALIAS:-}" ]]; then
+      RUSTFS_ACCESS_KEY="${ACCESS_KEY:-${RUSTFS_ACCESS_KEY:-}}" RUSTFS_SECRET_KEY="${SECRET_KEY:-${RUSTFS_SECRET_KEY:-}}" AWS_SIGV4_SCOPE="$AWS_SIGV4_SCOPE" \
+        ./scripts/manual_transition_journal_audit.sh --endpoint "$ENDPOINT" --job-id "$job_id" --mc-alias "$MC_ALIAS" ${ADMIN_TOKEN:+--admin-token "$ADMIN_TOKEN"} --out-dir "$snapshot_dir"
+    fi
   fi
 
   cp "$SOAK_MATRIX_CSV" "${snapshot_dir}/source_matrix.csv"
@@ -330,7 +321,7 @@ run_entry() {
   local budget_status="${10}"
 
   local prefix
-  local query
+  local request_id body
   local url
   local response
   local job_id
@@ -346,34 +337,30 @@ run_entry() {
 
   prefix="${JOB_PREFIX}/${tag}/${size}/${read_pct}r${write_pct}w"
   result_tag="${tag}-${size}-${read_pct}r${write_pct}w"
-  query="bucket=$(url_encode "$JOB_BUCKET")"
-  query="${query}&prefix=$(url_encode "$prefix")"
-  query="${query}&maxObjects=100000"
-  query="${query}&maxDurationSeconds=$((duration_min * 60))"
-  query="${query}&mode=async&dryRun=false"
-  if [[ -n "$TIER" ]]; then
-    query="${query}&tier=$(url_encode "$TIER")"
-  fi
-
-  url="${ENDPOINT%/}/rustfs/admin/v3/ilm/transition/run?${query}"
+  body="$(transition_job_body "$JOB_BUCKET" "$prefix" "$TIER" 100000 "$((duration_min * 60))")" || return
+  request_id="$(transition_request_id "$RESULT_DIR/request-id-$result_tag.txt")" || return
+  url="${ENDPOINT%/}/rustfs/admin/v5/transitionJobs?requestId=$request_id"
 
   echo "==> run=${tag} size=${size} mix=${mix_name} read_pct=${read_pct} write_pct=${write_pct} duration_min=${duration_min}"
-  if ! response="$(curl_admin POST "$url")"; then
+  if ! response="$(curl_admin POST "$url" -H 'Content-Type: application/json' --data-binary "$body")"; then
     snapshot_failure "$tag" "curl_post_failed" "NA"
     return 1
   fi
   printf '%s' "$response" >"${RESULT_DIR}/${result_tag}-run.json"
-  job_id="$(printf '%s' "$response" | jq -r '.job_id // empty')"
-  if [[ -z "$job_id" || "$job_id" == "null" ]]; then
+  if ! job_id="$(transition_job_id <<<"$response")"; then
     snapshot_failure "$tag" "missing_job_id" "NA"
     return 1
   fi
 
-  if ! status_json="$(curl_admin GET "${ENDPOINT%/}/rustfs/admin/v3/ilm/transition/jobs/${job_id}")"; then
+  if ! status_json="$(curl_admin GET "${ENDPOINT%/}/rustfs/admin/v5/transitionJobs/${job_id}?view=DETAIL")"; then
     snapshot_failure "$tag" "job_status_fetch_failed" "$job_id"
     return 1
   fi
   printf '%s' "$status_json" >"${RESULT_DIR}/${result_tag}-status.json"
+  if ! transition_job_status "$job_id" <<<"$status_json" >/dev/null; then
+    snapshot_failure "$tag" "invalid_job_identity_or_status" "$job_id"
+    return 1
+  fi
   if ! status_info="$(printf '%s' "$status_json" | jq -r '[.status // "", .failure_reason // "__none__", (.report.enqueued // 0), (.report.transition_completed // 0), (.report.transition_failed // 0), (.report.skipped_already_in_flight // 0), (.report.tier_failure_by_reason["unknown"] // 0), (.queue_snapshot.queued // 0), (.queue_snapshot.active // 0), (.queue_snapshot.compensation_pending // 0), (.queue_snapshot.compensation_running // 0), (.queue_snapshot.queue_full // 0), (.queue_snapshot.queue_send_timeout // 0)] | map(tostring) | @tsv')"; then
     snapshot_failure "$tag" "invalid_job_status_json" "$job_id"
     return 1
@@ -451,6 +438,7 @@ is_terminal_status() {
 main() {
   require_cmd bash
   require_cmd curl
+  require_cmd python3
   require_cmd jq
   require_cmd awk
 

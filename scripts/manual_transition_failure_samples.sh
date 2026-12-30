@@ -16,6 +16,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/manual_transition_admin.sh"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 ENDPOINT=""
@@ -43,18 +44,18 @@ Usage:
   scripts/manual_transition_failure_samples.sh --endpoint <admin-api> --sample <label:job-id[:expected_reason]> [options]
 
 Required for real runs:
-  --endpoint              Admin endpoint base, e.g. https://127.0.0.1:9000
+  --endpoint              Admin endpoint base, e.g. https://127.0.0.1:9001
   --sample                Failure sample spec. Repeatable. Example: auth:<job-id>:RemoteAuth
 
 Optional:
-  --admin-token           Bearer token for /admin/v3 endpoints
+  --admin-token           Bearer token for a SigV4-signing proxy only. Direct V5 calls require SigV4.
   --access-key            Access key for SigV4-signed admin/metrics calls
   --secret-key            Secret key for SigV4-signed admin/metrics calls
   --aws-sigv4-scope       curl --aws-sigv4 scope, default aws:amz:us-east-1:s3
   --log-glob              Log glob to scan, default /var/log/rustfs/*.log
-  --metric-types          /admin/v3/metrics type flags, default 1
-  --metric-samples        /admin/v3/metrics sample count, default 1
-  --metric-interval       /admin/v3/metrics interval query param
+  --metric-types          /admin/media/v5/realtime type flags, default 1
+  --metric-samples        /admin/media/v5/realtime sample count, default 1
+  --metric-interval       /admin/media/v5/realtime interval query param
   --bucket                Optional bucket filter for focused log output
   --min-distinct-reasons  Minimum distinct tier failure reasons required, default 2
   --out-dir               Artifact output dir
@@ -69,7 +70,7 @@ Output:
 
 Typical #1509 evidence target:
   scripts/manual_transition_failure_samples.sh \
-    --endpoint https://127.0.0.1:9000 \
+    --endpoint https://127.0.0.1:9001 \
     --access-key "$ACCESS_KEY" \
     --secret-key "$SECRET_KEY" \
     --sample auth:<JOB_ID_AUTH>:RemoteAuth \
@@ -95,22 +96,6 @@ require_cmd() {
     echo "ERROR: required command not found: $cmd" >&2
     exit 1
   fi
-}
-
-normalize_uuid() {
-  local raw="${1//-/}"
-  printf '%s' "$raw" | tr '[:upper:]' '[:lower:]'
-}
-
-validate_uuid() {
-  local raw="$1"
-  local normalized
-  normalized="$(normalize_uuid "$raw")"
-  if ! [[ "$normalized" =~ ^[0-9a-f]{32}$ ]]; then
-    echo "ERROR: invalid uuid in --sample: $raw" >&2
-    exit 1
-  fi
-  printf '%s' "$normalized"
 }
 
 csv_escape() {
@@ -198,7 +183,7 @@ sample_job_id() {
     echo "ERROR: invalid --sample spec: $spec" >&2
     exit 1
   fi
-  validate_uuid "$job_id"
+  transition_job_uuid "$job_id"
 }
 
 sample_expected_reason() {
@@ -213,20 +198,11 @@ sample_expected_reason() {
 }
 
 curl_json() {
-  local path="$1"
-  local out_file="$2"
-  local url="${ENDPOINT%/}${path}"
-  local args=(-fsS)
-  if [[ -n "$ADMIN_TOKEN" ]]; then
-    args+=(-H "Authorization: Bearer ${ADMIN_TOKEN}")
-  elif [[ -n "$ACCESS_KEY" ]]; then
-    args+=(--aws-sigv4 "$AWS_SIGV4_SCOPE" --user "${ACCESS_KEY}:${SECRET_KEY}")
-  fi
-  curl "${args[@]}" "$url" > "$out_file"
+  curl_admin GET "${ENDPOINT%/}$1" >"$2"
 }
 
 metrics_path() {
-  local path="/rustfs/admin/v3/metrics?types=${METRIC_TYPES}&n=${METRIC_SAMPLES}"
+  local path="/rustfs/admin/media/v5/realtime?types=${METRIC_TYPES}&n=${METRIC_SAMPLES}"
   if [[ -n "$METRIC_INTERVAL" ]]; then
     path="${path}&interval=${METRIC_INTERVAL}"
   fi
@@ -338,7 +314,7 @@ $(printf '  --sample %q \\\n' "${SAMPLES[@]}")
 
 # Per-job deep dive
 scripts/manual_transition_debug.sh --endpoint ${ENDPOINT} --job-id <JOB_ID> --log-glob '${LOG_GLOB}'
-scripts/manual_transition_journal_audit.sh --endpoint ${ENDPOINT} --job-id <JOB_ID> --out-dir ${OUT_DIR}/journal-<JOB_ID>
+scripts/manual_transition_journal_audit.sh --endpoint ${ENDPOINT} --job-id <JOB_ID> --mc-alias <S3_ALIAS> --out-dir ${OUT_DIR}/journal-<JOB_ID>
 COMMANDS
 }
 
@@ -356,11 +332,11 @@ collect_sample() {
   logs_file="${sample_dir}/log_events.json"
   mkdir -p "$sample_dir"
 
-  curl_json "/rustfs/admin/v3/ilm/transition/jobs/${job_id}" "$status_file"
+  curl_json "/rustfs/admin/v5/transitionJobs/${job_id}?view=DETAIL" "$status_file"
   curl_json "$(metrics_path)" "$metrics_file"
   collect_logs "$job_id" "$logs_file"
 
-  status="$(jq -r '.status // ""' "$status_file")"
+  status="$(transition_job_status "$job_id" <"$status_file")"
   failure_reason="$(jq -r '.failure_reason // ""' "$status_file")"
   reason_counts="$(jq -c '.report.tier_failure_by_reason // {}' "$status_file")"
   total_failures="$(jq -r '(.report.tier_failure_by_reason // {}) | [.[]] | add // 0' "$status_file")"

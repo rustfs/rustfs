@@ -22,7 +22,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import UUID
 
-ADMIN_PATH = "/rustfs/admin/v3/replication/legacy-metadata"
+ADMIN_PATH = "/rustfs/admin/media/v5/replicaRepair"
 EVIDENCE_DIGEST = "x-rustfs-replication-evidence-sha256"
 EXPECTED_DEPLOYMENT = "x-rustfs-expected-deployment-id"
 SOURCE_DEPLOYMENT = "x-rustfs-source-deployment-id"
@@ -199,7 +199,7 @@ def initialize(db, scope, receipts, source_admin=None):
 
 def requested_admin(args):
     if args.admin_endpoint is None and args.source_deployment_id is None:
-        return None, None
+        return None
     deployment_id = object_version(args.source_deployment_id)
     if args.admin_endpoint is None or not deployment_id:
         raise BatchError("--admin-endpoint and a non-null --source-deployment-id must be supplied together")
@@ -210,7 +210,8 @@ def stored_admin(db):
     if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_admin'").fetchone():
         return None
     row = db.execute("SELECT endpoint,deployment_id FROM source_admin").fetchone()
-    return tuple(row) if row is not None else None
+    # Old shared-listener checkpoints stored an explicit (NULL, NULL) pair.
+    return tuple(row) if row is not None and row["endpoint"] is not None else None
 
 
 def save_admin(db, binding):
@@ -224,7 +225,7 @@ def save_admin(db, binding):
 
 def bind_admin(db, client):
     existing = stored_admin(db)
-    if existing and existing[1] and existing[1] != client.source_deployment_id:
+    if existing and existing[1] != client.source_deployment_id:
         raise BatchError("source deployment differs from the stored binding")
     client.verify_admin()
     with db:
@@ -232,13 +233,16 @@ def bind_admin(db, client):
 
 
 class Client:
-    def __init__(self, scope, profile, rate, timeout, source_admin=(None, None)):
+    def __init__(self, scope, profile, rate, timeout, source_admin):
         import botocore.session
         from botocore.config import Config
 
         self.session = botocore.session.Session(profile=profile)
         self.scope = scope
-        self.admin_endpoint, self.source_deployment_id = source_admin
+        self.admin_endpoint = endpoint_origin(source_admin[0])
+        self.source_deployment_id = object_version(source_admin[1])
+        if not self.source_deployment_id:
+            raise BatchError("source deployment binding is invalid")
         self.interval = 1 / rate
         self.next_request = 0
         self.timeout = timeout
@@ -248,8 +252,7 @@ class Client:
             config=Config(signature_version="s3v4", s3={"addressing_style": "path"},
                           connect_timeout=timeout, read_timeout=timeout, retries={"total_max_attempts": 1}),
         )
-        if self.source_deployment_id:
-            self.s3.meta.events.register("before-sign.s3.ListObjectVersions", self.sign_source_deployment)
+        self.s3.meta.events.register("before-sign.s3.ListObjectVersions", self.sign_source_deployment)
 
     def sign_source_deployment(self, request, **kwargs):
         if authority(request.url) != authority(self.scope["endpoint"]):
@@ -275,10 +278,9 @@ class Client:
             raise BatchError("could not list source versions, HTTP " + str(exc.response["ResponseMetadata"]["HTTPStatusCode"])) from exc
         except BotoCoreError as exc:
             raise BatchError("could not list source versions") from exc
-        if self.source_deployment_id:
-            headers = page.get("ResponseMetadata", {}).get("HTTPHeaders", {})
-            if headers.get(SOURCE_DEPLOYMENT) != self.source_deployment_id:
-                raise BatchError("source S3 listener did not confirm the expected deployment")
+        headers = page.get("ResponseMetadata", {}).get("HTTPHeaders", {})
+        if headers.get(SOURCE_DEPLOYMENT) != self.source_deployment_id:
+            raise BatchError("source S3 listener did not confirm the expected deployment")
         return page
 
     def verify_admin(self):
@@ -298,11 +300,8 @@ class Client:
             raise BatchError("could not verify the source management deployment") from exc
 
     def inspect(self, key, version, evidence=None):
-        query = dict(bucket=self.scope["bucket"], key=key, arn=self.scope["arn"])
-        if self.source_deployment_id:
-            query.update(sourceDeploymentId=self.source_deployment_id, sourceVersionId=version)
-        else:
-            query["versionId"] = version
+        query = dict(bucket=self.scope["bucket"], key=key, arn=self.scope["arn"],
+                     sourceDeploymentId=self.source_deployment_id, sourceVersionId=version)
         request = self.admin_request("GET" if evidence is None else "POST", query, evidence)
         return self._read_report(request, version)
 
@@ -311,8 +310,7 @@ class Client:
         from botocore.awsrequest import AWSRequest
 
         self.pace()
-        origin = self.admin_endpoint or self.scope["endpoint"]
-        url = f'{origin}{ADMIN_PATH}?{urlencode(query, quote_via=quote)}'
+        url = f'{self.admin_endpoint}{ADMIN_PATH}?{urlencode(query, quote_via=quote)}'
         headers = {} if evidence is None else {
             "Content-Type": "application/json",
             EVIDENCE_DIGEST: hashlib.sha256(evidence).hexdigest(),
@@ -331,14 +329,14 @@ class Client:
                 length = response.headers.get("Content-Length")
             if len(data) > MAX_RECEIPT or (length is not None and len(data) != int(length)):
                 raise ValueError("unexpected response length")
-            result = json.loads(data)
+            result = json.loads(data, object_pairs_hook=unique_keys)
             if not isinstance(result, dict) or result.get("source_version_id") != version:
                 raise ValueError("unexpected response")
         except HTTPError as exc:
             with exc:
                 if exc.code in (401, 403):
                     raise BatchError(f"source authorization failed (HTTP {exc.code})") from exc
-                if self.source_deployment_id and (300 <= exc.code < 400 or exc.code in (400, 404, 405, 412, 501)):
+                if 300 <= exc.code < 400 or exc.code in (400, 404, 405, 409, 412, 501):
                     raise BatchError(f"guarded source management request rejected (HTTP {exc.code})") from exc
                 raise RequestError(f"http_{exc.code}", exc.code in {408, 429} or exc.code >= 500) from exc
         except (HTTPException, URLError, OSError, ValueError) as exc:
@@ -419,6 +417,17 @@ def apply_batch(db, client, limit):
         with db:
             db.execute("UPDATE actions SET status='in_progress', detail=NULL WHERE id=?", (action["id"],))
         try:
+            if action["status"] in ("in_progress", "retry"):
+                # Recheck the original source and target versions after a lost
+                # reply. A completed repair must not be issued a second time.
+                current = client.inspect(action["object_key"], action["version_id"])
+                if current.get("version_identity") == "target_unavailable":
+                    raise RequestError("target_unavailable", True)
+                status, detail = action_preview(action, current)
+                if status != "ready":
+                    with db:
+                        db.execute("UPDATE actions SET status=?, detail=? WHERE id=?", (status, detail, action["id"]))
+                    continue
             response = client.inspect(action["object_key"], action["version_id"], action["evidence"])
             outcome = response.get("audited_repair")
             if response.get("version_identity") == "target_unavailable":
@@ -539,11 +548,13 @@ def main():
                 requested = requested_admin(args)
                 if job and saved_admin is None:
                     raise BatchError("bind the existing checkpoint with bind-admin before resuming")
-                if job and requested[0] and requested != saved_admin:
+                if job and requested and requested != saved_admin:
                     raise BatchError("management address or deployment differs from the stored binding; use bind-admin")
                 source_admin = saved_admin if job else requested
+                if source_admin is None:
+                    raise BatchError("new previews require --admin-endpoint and --source-deployment-id")
                 client = Client(scope, args.profile, args.rate, args.timeout, source_admin)
-                if not job and source_admin[0]:
+                if not job:
                     client.verify_admin()
                 initialize(db, scope, args.receipts, source_admin)
                 remaining = args.max_pages

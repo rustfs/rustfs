@@ -23,7 +23,8 @@ Standalone replacement for the "Site Replication: A + B" compound in
 target/debug/rustfs, waits for both to come up, then calls the admin API to
 configure site replication (idempotent: skipped when the pair already exists).
 The default management ports are 9001 and 9021, independent of the S3 ports.
-Pass --legacy-shared on every command for an old single-endpoint deployment.
+Management uses Admin V5. Only the historical diverge fixture exercises the
+legacy partial removal and rejoin protocol.
 
 Usage:
     ./scripts/test/site_replication_smoke.py            # up: start both + pair
@@ -38,7 +39,7 @@ Usage:
 State lives under target/: volumes in target/volume/site-{a,b}/test{1..4},
 logs and pidfiles in target/logs/site-{a,b}. Build the server first with
 `cargo build --bin rustfs`. Requests are SigV4-signed the same way as
-crates/e2e_test (service "s3", region "us-east-1", UNSIGNED-PAYLOAD).
+crates/e2e_test (service "s3", region "us-east-1"). Admin bodies are signed.
 """
 
 from __future__ import annotations
@@ -47,6 +48,7 @@ import argparse
 import datetime
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import shutil
@@ -63,7 +65,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-ADMIN_PREFIX = "/rustfs/admin/v3"
+ADMIN_PREFIX = "/rustfs/admin/v5"
 REGION = "us-east-1"
 SERVICE = "s3"
 UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD"
@@ -77,7 +79,6 @@ class Site:
     console_port: int
     access_key: str
     secret_key: str
-    legacy_shared: bool = False
 
     @property
     def endpoint(self) -> str:
@@ -85,7 +86,7 @@ class Site:
 
     @property
     def admin_endpoint(self) -> str:
-        return self.endpoint if self.legacy_shared else f"http://127.0.0.1:{self.console_port}"
+        return f"http://127.0.0.1:{self.console_port}"
 
     @property
     def volume_dir(self) -> Path:
@@ -151,9 +152,10 @@ def signed_request(
     date_stamp = now.strftime("%Y%m%d")
 
     origin = site.admin_endpoint if management else site.endpoint
+    payload_hash = hashlib.sha256(body or b"").hexdigest() if management else UNSIGNED_PAYLOAD
     headers = {
         "host": urllib.parse.urlsplit(origin).netloc,
-        "x-amz-content-sha256": UNSIGNED_PAYLOAD,
+        "x-amz-content-sha256": payload_hash,
         "x-amz-date": amz_date,
     }
     if content_type:
@@ -168,7 +170,7 @@ def signed_request(
             _canonical_query(query),
             canonical_headers,
             signed_names,
-            UNSIGNED_PAYLOAD,
+            payload_hash,
         ]
     )
 
@@ -187,7 +189,8 @@ def signed_request(
         f"AWS4-HMAC-SHA256 Credential={site.access_key}/{scope}, SignedHeaders={signed_names}, Signature={signature}"
     )
 
-    url = f"{origin}{urllib.parse.quote(path, safe='/-._~')}"
+    # V5 custom verbs use a literal colon on the wire and %3A in the signed URI.
+    url = origin + urllib.parse.quote(path, safe="/-._~:" if management else "/-._~")
     if query:
         url += f"?{query}"
     request = urllib.request.Request(url, data=body, method=method)
@@ -198,7 +201,8 @@ def signed_request(
         with LOCAL_HTTP.open(request, timeout=timeout) as response:
             return response.status, response.read()
     except urllib.error.HTTPError as err:
-        return err.code, err.read()
+        with err:
+            return err.code, err.read()
 
 
 def admin(site: Site, method: str, subpath: str, query: str = "", payload: object | None = None) -> tuple[int, bytes]:
@@ -238,8 +242,7 @@ def start_site(site: Site, binary: Path, console: bool) -> None:
     if (pid := read_pid(site)) is not None:
         print(f"[ok] {site.name} already running (pid {pid}, {site.endpoint})")
         return
-    ports = (site.port,) if site.legacy_shared and not console else (site.port, site.console_port)
-    for port in ports:
+    for port in (site.port, site.console_port):
         if port_in_use(port):
             raise SystemExit(
                 f"[fail] port {port} is in use but not managed by this script; "
@@ -269,8 +272,7 @@ def start_site(site: Site, binary: Path, console: bool) -> None:
         }
     )
 
-    if not site.legacy_shared:
-        env["RUSTFS_ADMIN_LEGACY_ON_S3"] = "false"
+    env["RUSTFS_ADMIN_LEGACY_ON_S3"] = "false"
 
     with site.stdout_log.open("ab") as log:
         process = subprocess.Popen(
@@ -333,16 +335,20 @@ def wait_ready(sites: list[Site], timeout: float) -> None:
 
 
 def pair_state(site: Site) -> dict:
-    status, body = admin(site, "GET", "site-replication/info")
+    status, body = admin(site, "GET", "siteReplication")
     if status != 200:
-        raise SystemExit(f"[fail] site-replication info: HTTP {status} {body.decode(errors='replace')}")
-    return json.loads(body)
+        raise SystemExit(f"[fail] {site.name} siteReplication: HTTP {status}")
+    info = json.loads(body)
+    if info.get("name") != "siteReplication" or not info.get("etag") or not isinstance(info.get("enabled"), bool):
+        raise SystemExit(f"[fail] {site.name} returned invalid site replication state")
+    return info
 
 
 def ensure_pair(site_a: Site, site_b: Site) -> None:
     info = pair_state(site_a)
-    if info.get("enabled") and len(info.get("sites", [])) >= 2:
-        endpoints = ", ".join(peer.get("endpoint", "?") for peer in info["sites"])
+    if info["enabled"]:
+        check_pair(info, site_a, site_b)
+        endpoints = ", ".join(peer["s3Endpoint"] for peer in info["sites"])
         print(f"[ok] site replication already configured ({endpoints})")
         return
 
@@ -350,28 +356,33 @@ def ensure_pair(site_a: Site, site_b: Site) -> None:
 
 
 def register_endpoints(sites: tuple[Site, Site]) -> None:
-    """Register each S3/admin pair on both owners before the legacy add request."""
+    """Register each S3/admin pair on both owners before adding sites."""
     deployments = {}
     for site in sites:
-        status, body = admin(site, "GET", "site-replication/metainfo", "peer-state=true")
+        status, body = admin(site, "GET", "cluster")
         if status != 200:
             raise SystemExit(f"[fail] {site.name} peer state: HTTP {status}")
         try:
-            deployment_id = uuid.UUID(json.loads(body)["deploymentID"])
+            deployment_id = uuid.UUID(json.loads(body)["deploymentId"])
         except (ValueError, KeyError, AttributeError, TypeError):
             raise SystemExit(f"[fail] {site.name} did not provide a deployment ID") from None
         if str(deployment_id) in deployments or not deployment_id.int:
             raise SystemExit("[fail] expected two distinct, non-empty deployment IDs")
         deployments[str(deployment_id)] = site
 
-    path = "site-replication/admin-endpoint"
+    path = "siteReplication/adminEndpoint"
     missing = []
     for owner in sites:
         for deployment_id, peer in deployments.items():
             status, body = admin(owner, "GET", path, f"deploymentId={deployment_id}")
-            if status == 404 and b"<Code>NoSuchKey</Code>" in body:
-                missing.append((owner, deployment_id, peer))
-                continue
+            if status == 404:
+                try:
+                    error = json.loads(body)["error"]
+                    if error["details"][0]["reason"] == "SITE_ADMIN_ENDPOINT_NOT_FOUND":
+                        missing.append((owner, deployment_id, peer))
+                        continue
+                except (ValueError, KeyError, IndexError, TypeError):
+                    pass
             if status != 200:
                 raise SystemExit(f"[fail] {owner.name} lookup for {peer.name}: HTTP {status}")
             binding = json.loads(body)
@@ -398,32 +409,66 @@ def register_endpoints(sites: tuple[Site, Site]) -> None:
             raise SystemExit(f"[fail] {owner.name} registering {peer.name}: HTTP {status}")
 
 
+def check_pair(info: dict, site_a: Site, site_b: Site) -> None:
+    endpoints = {(p["s3Endpoint"], p.get("adminEndpoint")) for p in info["sites"]}
+    if len(info["sites"]) != 2 or endpoints != {(s.endpoint, s.admin_endpoint) for s in (site_a, site_b)}:
+        raise SystemExit("[fail] site topology does not match the two lab sites")
+
+
+def site_change(site: Site, action: str, payload: dict) -> dict:
+    request_id = str(uuid.uuid4())
+    payload = dict(payload, requestId=request_id)
+    prefix = {
+        "addSites": "add-replication-sites",
+        "rotateServiceAccount": "rotate-site-service-account",
+        "removeSites": "validate-remove-replication-sites" if payload.get("validateOnly") else "remove-replication-sites",
+    }[action]
+    operation = f"operations/{prefix}-{request_id}"
+    try:
+        status, body = admin(site, "POST", f"siteReplication:{action}", payload=payload)
+    except (OSError, http.client.HTTPException):
+        status, body = 503, b""
+    # A lost response never authorizes another topology mutation. Only the
+    # original operation can confirm the result. Previews have no saved receipt.
+    if status >= 500 and not payload.get("validateOnly"):
+        print(f"[..] checking {operation} after an uncertain response")
+        status, body = admin(site, "GET", operation)
+    if status != 200:
+        raise SystemExit(f"[fail] {action}: HTTP {status}, request {request_id}")
+    result = json.loads(body)
+    if (result.get("name") != operation or result.get("done") is not True or "error" in result
+            or result.get("metadata", {}).get("state") != "SUCCEEDED" or not isinstance(result.get("response"), dict)):
+        raise SystemExit(f"[fail] {operation} did not return a successful receipt")
+    return result["response"]
+
+
 def add_pair(site_a: Site, site_b: Site) -> None:
-    if not site_a.legacy_shared:
-        register_endpoints((site_a, site_b))
+    register_endpoints((site_a, site_b))
     peers = [
-        {"name": s.name, "endpoints": s.endpoint, "accessKey": s.access_key, "secretKey": s.secret_key}
+        {"displayName": s.name, "s3Endpoint": s.endpoint, "adminEndpoint": s.admin_endpoint,
+         "credentials": {"accessKey": s.access_key, "secretKey": s.secret_key}}
         for s in (site_a, site_b)
     ]
-    status, body = admin(site_a, "PUT", "site-replication/add", "replicateILMExpiry=false", peers)
-    if status != 200:
-        text = body.decode(errors="replace")
-        hint = ""
-        if "non-empty" in text:
-            hint = f"\n  hint: both sites already hold data; run `{sys.argv[0]} clean` for a fresh pair"
-        raise SystemExit(f"[fail] site-replication add: HTTP {status} {text}{hint}")
-    result = json.loads(body)
-    if not result.get("success", False):
-        raise SystemExit(f"[fail] site-replication add rejected: {json.dumps(result, indent=2)}")
-    print(f"[ok] site replication configured: {result.get('status', '')}")
+    result = site_change(site_a, "addSites", {"sites": peers, "etag": pair_state(site_a)["etag"]})
+    if result.get("enabled") is not True:
+        raise SystemExit("[fail] site replication was not enabled")
+    check_pair(result, site_a, site_b)
+    print("[ok] site replication configured")
 
 
-def remove_pair(site: Site) -> dict:
-    status, body = admin(site, "PUT", "site-replication/remove", payload={"all": True})
-    if status != 200:
-        raise SystemExit(f"[fail] site-replication remove: HTTP {status} {body.decode(errors='replace')}")
-    print(f"[ok] site replication removed: {body.decode(errors='replace')}")
-    return json.loads(body)
+def remove_pair(site: Site, peer: Site) -> None:
+    info = pair_state(site)
+    check_pair(info, site, peer)
+    remote = next(p["name"] for p in info["sites"] if p["s3Endpoint"] == peer.endpoint)
+    selection = {"sites": [remote], "etag": info["etag"]}
+    preview = site_change(site, "removeSites", dict(selection, validateOnly=True))
+    if (preview.get("etag") != info["etag"] or preview.get("sites") != info["sites"]
+            or preview.get("removalProtocol") != "DURABLE_ALL_PEERS_V2" or not preview.get("planId")):
+        raise SystemExit("[fail] site removal preview did not match the selected topology")
+    result = site_change(site, "removeSites", dict(selection, planId=preview["planId"], validateOnly=False))
+    if result.get("enabled") is not False or result.get("removalProtocol") != "DURABLE_ALL_PEERS_V2":
+        raise SystemExit("[fail] site replication removal was not confirmed")
+    print("[ok] site replication removed")
 
 
 # ---------------------------------------------------------------------------
@@ -484,6 +529,23 @@ def smoke(site_a: Site, site_b: Site, timeout: float) -> None:
 # ---------------------------------------------------------------------------
 
 
+def rotation_settled(site: Site) -> bool:
+    status, body = admin(site, "GET", "siteReplication", "view=HEALTH")
+    if status != 200:
+        return False
+    peers = json.loads(body).get("health", {}).get("peers", [])
+    if len(peers) != 2 or any(peer["state"] != "REACHABLE" for peer in peers):
+        return False
+    # Reachable peers can still have a pending rotation or endpoint refresh.
+    # The read-only removal preflight reports TOPOLOGY_CHANGED until both clear.
+    path = "siteReplication/removalCapabilities"
+    status, body = admin(site, "GET", path)
+    if status != 200:
+        return False
+    readiness = json.loads(body)
+    return readiness.get("name") == path and readiness.get("supported") is True and not readiness.get("blockers")
+
+
 def rotate(site_a: Site, site_b: Site, timeout: float) -> None:
     """Rotate the site-replicator service account and assert nothing wedges.
 
@@ -495,18 +557,18 @@ def rotate(site_a: Site, site_b: Site, timeout: float) -> None:
     """
     ensure_pair(site_a, site_b)
 
-    status, body = admin(site_a, "POST", "site-replication/rotate-svc-acct")
-    if status != 200:
-        raise SystemExit(f"[fail] rotate-svc-acct: HTTP {status} {body.decode(errors='replace')}")
-    result = json.loads(body)
-    print(f"[ok] rotate accepted: {json.dumps(result)}")
-    if not result.get("success", False):
-        raise SystemExit(f"[fail] rotation did not complete in one call: {json.dumps(result)}")
+    info = pair_state(site_a)
+    check_pair(info, site_a, site_b)
+    result = site_change(site_a, "rotateServiceAccount", {
+        "etag": info["etag"], "sites": [peer["name"] for peer in info["sites"]],
+    })
+    if result.get("state") != "ROTATED":
+        raise SystemExit("[fail] rotation did not complete in one call")
 
     for site in (site_a, site_b):
         wait_for(
-            f"{site.name} still reports a pending operation after the rotation",
-            lambda site=site: not pair_state(site).get("pendingOperation"),
+            f"{site.name} has an unsettled rotation or unreachable peers",
+            lambda site=site: rotation_settled(site),
             timeout,
         )
     print("[ok] rotation settled on both sites")
@@ -553,7 +615,19 @@ def diverge(site_a: Site, site_b: Site, binary: Path, console: bool, timeout: fl
     # 2. Remove from site-b. The local teardown commits either way, but the
     #    response must NOT claim unqualified success (P2-5).
     print("[..] step 2: removing site replication from site-b while site-a is down")
-    status = remove_pair(site_b)
+    # This regression needs the legacy partial teardown. V5 intentionally
+    # refuses an offline participant and cannot construct this historical state.
+    def historical(site, method, action, payload=None, query=""):
+        code, raw = signed_request(
+            site, method, f"/rustfs/admin/v3/site-replication/{action}", query,
+            json.dumps(payload).encode() if payload is not None else None,
+            "application/json" if payload is not None else None, management=True,
+        )
+        if code != 200:
+            raise SystemExit(f"[fail] historical {action}: HTTP {code}")
+        return json.loads(raw)
+
+    status = historical(site_b, "PUT", "remove", {"all": True})
     if not status.get("errorDetail"):
         raise SystemExit(f"[fail] remove hid the unreachable peer; expected errorDetail: {json.dumps(status)}")
     if status.get("status") == "Requested site(s) were removed from cluster replication successfully.":
@@ -561,7 +635,7 @@ def diverge(site_a: Site, site_b: Site, binary: Path, console: bool, timeout: fl
     print(f"[ok] remove reported a partial result: status={status.get('status')!r}")
 
     # 3. The wedged removal must be visible on `info`, not just in status --json (P1-4).
-    info_b = pair_state(site_b)
+    info_b = historical(site_b, "GET", "info")
     pending = info_b.get("pendingOperation")
     if not pending or pending.get("operation") != "remove":
         raise SystemExit(f"[fail] site-b hides the wedged removal in `info`: {json.dumps(info_b, indent=2)}")
@@ -586,7 +660,7 @@ def diverge(site_a: Site, site_b: Site, binary: Path, console: bool, timeout: fl
 
     stats = wait_for(
         "site-a did not surface the failing peer deliveries in `info`",
-        lambda: pair_state(site_a).get("retryStats"),
+        lambda: historical(site_a, "GET", "info").get("retryStats"),
         timeout,
     )
     print(f"[ok] site-a reports failing deliveries: pending={stats.get('pending')} failed={stats.get('failed')} "
@@ -594,11 +668,17 @@ def diverge(site_a: Site, site_b: Site, binary: Path, console: bool, timeout: fl
 
     # 6. Re-add. This is the operator's natural recovery move.
     print("[..] step 6: re-adding the pair from site-a")
-    add_pair(site_a, site_b)
+    # A V5 add requires a new remote deployment, unlike a legacy rejoin.
+    peers = [
+        {"name": s.name, "endpoints": s.endpoint, "accessKey": s.access_key, "secretKey": s.secret_key}
+        for s in (site_a, site_b)
+    ]
+    if historical(site_a, "PUT", "add", peers, "replicateILMExpiry=false").get("success") is not True:
+        raise SystemExit("[fail] historical rejoin did not succeed")
 
     # 7. The join must have cleared site-b's pending_remove (P0-1). Without the
     #    fix this assertion is exactly what fails while everything above passes.
-    info_b = pair_state(site_b)
+    info_b = historical(site_b, "GET", "info")
     if info_b.get("pendingOperation"):
         raise SystemExit(
             "[fail] the join did not clear site-b's wedged removal; peer bucket-ops stay rejected forever: "
@@ -648,7 +728,7 @@ def cmd_status(sites: list[Site]) -> None:
         print(err)
         return
     if info.get("enabled"):
-        print(f"[ok] site replication enabled, peers: {', '.join(p.get('endpoint', '?') for p in info.get('sites', []))}")
+        print(f"[ok] site replication enabled, peers: {', '.join(p['s3Endpoint'] for p in info.get('sites', []))}")
     else:
         print("[--] site replication not configured")
 
@@ -687,7 +767,6 @@ def main() -> None:
     parser.add_argument("--port-b", type=int, default=9020, help="site B S3 port (default: %(default)s)")
     parser.add_argument("--admin-port-a", type=int, default=9001, help="site A management/UI port (default: %(default)s)")
     parser.add_argument("--admin-port-b", type=int, default=9021, help="site B management/UI port (default: %(default)s)")
-    parser.add_argument("--legacy-shared", action="store_true", help="use S3 for admin requests to pre-split servers")
     parser.add_argument("--access-key", default="rustfsadmin")
     parser.add_argument("--secret-key", default="rustfsadmin")
     parser.add_argument("--binary", type=Path, default=REPO_ROOT / "target" / "debug" / "rustfs")
@@ -699,8 +778,8 @@ def main() -> None:
     ports = (args.port_a, args.port_b, args.admin_port_a, args.admin_port_b)
     if any(not 1 <= port <= 65535 for port in ports) or len(set(ports)) != len(ports):
         parser.error("S3 and management/UI ports must be distinct and in the range 1..65535")
-    site_a = Site("site-a", args.port_a, args.admin_port_a, args.access_key, args.secret_key, args.legacy_shared)
-    site_b = Site("site-b", args.port_b, args.admin_port_b, args.access_key, args.secret_key, args.legacy_shared)
+    site_a = Site("site-a", args.port_a, args.admin_port_a, args.access_key, args.secret_key)
+    site_b = Site("site-b", args.port_b, args.admin_port_b, args.access_key, args.secret_key)
     sites = [site_a, site_b]
 
     if args.command == "up":
@@ -725,7 +804,7 @@ def main() -> None:
     elif args.command == "info":
         print(json.dumps(pair_state(site_a), indent=2, ensure_ascii=False))
     elif args.command == "remove":
-        remove_pair(site_a)
+        remove_pair(site_a, site_b)
     elif args.command == "clean":
         cmd_clean(sites)
 
