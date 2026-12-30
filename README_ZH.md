@@ -276,7 +276,6 @@ rustfs --help
 
 - [官方文档](https://docs.rustfs.com) - 必读手册
 - [更新日志](https://github.com/rustfs/rustfs/releases) - 版本变更记录
-- [社区讨论](https://github.com/rustfs/rustfs/discussions) - 社区交流地
 - [Slack](https://join.slack.com/t/rustfs-community/shared_invite/zt-4m8x639ra-Kwby7yhTHnKI9XDqVkokdA) - 与 RustFS 社区交流
 
 ## 联系方式
@@ -284,7 +283,7 @@ rustfs --help
 - **Bug 反馈**: [GitHub Issues](https://github.com/rustfs/rustfs/issues)
 - **商务合作**: [hello@rustfs.com](mailto:hello@rustfs.com)
 - **工作机会**: [jobs@rustfs.com](mailto:jobs@rustfs.com)
-- **一般讨论**: [GitHub Discussions](https://github.com/rustfs/rustfs/discussions)
+- **Slack 频道**: [Slack](https://join.slack.com/t/rustfs-community/shared_invite/zt-4m8x639ra-Kwby7yhTHnKI9XDqVkokdA)
 - **贡献指南**: [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## 贡献者
