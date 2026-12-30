@@ -93,9 +93,9 @@ jobs:
     if: >-
       needs.resolve-candidate.outputs.candidate_url != '' &&
       needs.resolve-candidate.outputs.candidate_sha256 != ''
-    uses: rustfs/Jepsen/.github/workflows/expansion-gate.yml@0343a9166b7569f4505e9c32a2f9aeaaa0bbee07
+    uses: rustfs/Jepsen/.github/workflows/expansion-gate.yml@83ce1795715c06242a3d423d2d0e492d6a73dda9
     with:
-      jepsen_ref: 0343a9166b7569f4505e9c32a2f9aeaaa0bbee07
+      jepsen_ref: 83ce1795715c06242a3d423d2d0e492d6a73dda9
       candidate_url: ${{ needs.resolve-candidate.outputs.candidate_url }}
       candidate_sha256: ${{ needs.resolve-candidate.outputs.candidate_sha256 }}
       candidate_kind: ${{ needs.resolve-candidate.outputs.candidate_kind }}

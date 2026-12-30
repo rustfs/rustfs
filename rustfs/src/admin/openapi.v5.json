@@ -18150,6 +18150,26 @@
             "identityStatus": {
               "$ref": "#/components/schemas/SectionStatus"
             },
+            "consistency": {
+              "description": "HEALTH only, with both identity and queue access. Compare the opaque account revision across sites. Omitted revisions mean no account is configured.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "operationPending",
+                "retryQueueEmpty"
+              ],
+              "properties": {
+                "accountRevision": {
+                  "$ref": "#/components/schemas/Etag"
+                },
+                "operationPending": {
+                  "type": "boolean"
+                },
+                "retryQueueEmpty": {
+                  "type": "boolean"
+                }
+              }
+            },
             "localSite": {
               "type": "string"
             },

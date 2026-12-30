@@ -242,6 +242,24 @@ fn identity(result: &mut Value, local: Option<&str>, access: &Access) {
     }
 }
 
+// A local deployment ID alone cannot prove both members joined the same group.
+// Expose only an equality token and aggregate flags, never credentials or errors.
+fn consistency(result: &mut Value, state: &SiteReplicationState, rights: &Access) -> S3Result<()> {
+    if rights.identity && rights.queue {
+        let pending =
+            state.removal_pending() || state.pending_rotation.is_some() || super::pending_endpoint_refresh(state).is_some();
+        let mut summary = json!({
+            "operationPending":pending,
+            "retryQueueEmpty":state.retry_queue.is_empty(),
+        });
+        if !state.service_account_access_key.is_empty() {
+            summary["accountRevision"] = json!(revision(&("site-account", &state.service_account_access_key))?);
+        }
+        result["consistency"] = summary;
+    }
+    Ok(())
+}
+
 type Inventories = BTreeMap<String, SRInfo>;
 
 async fn inventories(state: &SiteReplicationState, local: &PeerInfo, q: &StatusQuery) -> S3Result<Inventories> {
@@ -474,6 +492,7 @@ async fn read(req: AdminRequest, detail: bool) -> S3Result<AdminResponse> {
         result = status(&req, &state, local.as_deref(), q, &rights, &result["etag"]).await?;
     } else if health {
         identity(&mut result, local.as_deref(), &rights);
+        consistency(&mut result, &state, &rights)?;
         if !state.enabled() {
             result["healthStatus"] = json!({"state":"NOT_CONFIGURED"});
         } else {
@@ -568,6 +587,48 @@ mod tests {
         let disabled = topology(&SiteReplicationState::default(), &BTreeMap::new()).unwrap();
         assert_eq!(disabled["enabled"], false);
         assert!(disabled.get("health").is_none());
+    }
+
+    #[test]
+    fn site_consistency_requires_both_permissions_and_never_returns_credentials_or_errors() {
+        let mut state = state();
+        let mut result = json!({});
+        for (identity, queue) in [(false, false), (true, false), (false, true)] {
+            consistency(
+                &mut result,
+                &state,
+                &Access {
+                    identity,
+                    queue,
+                    resync: false,
+                },
+            )
+            .unwrap();
+            assert!(result.get("consistency").is_none());
+        }
+        let rights = Access {
+            identity: true,
+            queue: true,
+            resync: false,
+        };
+        consistency(&mut result, &SiteReplicationState::default(), &rights).unwrap();
+        assert_eq!(result["consistency"], json!({"operationPending":false,"retryQueueEmpty":true}));
+        consistency(&mut result, &state, &rights).unwrap();
+        let token = result["consistency"]["accountRevision"].as_str().unwrap().to_owned();
+        assert!(!result.to_string().contains("internal-service"));
+        assert!(!result.to_string().contains("private-service"));
+        state.retry_queue.push(SiteReplicationRetryEvent {
+            last_error: "private-error".into(),
+            failed: true,
+            ..Default::default()
+        });
+        consistency(&mut result, &state, &rights).unwrap();
+        assert_eq!(result["consistency"]["accountRevision"], token);
+        assert_eq!(result["consistency"]["retryQueueEmpty"], false);
+        assert!(!result.to_string().contains("private-error"));
+        state.service_account_access_key = "new-identity".into();
+        consistency(&mut result, &state, &rights).unwrap();
+        assert_ne!(result["consistency"]["accountRevision"], token);
     }
 
     #[test]
