@@ -225,6 +225,31 @@ fn control_plane_failure(op: &str, bucket: Option<&str>, error_code: Option<i32>
     }
 }
 
+// Tonic generates a distinct request and response type for each RPC. These
+// mutations share the same acknowledgement fields and peer health policy.
+macro_rules! control_plane_mutation {
+    ($peer:ident, $rpc:ident, $payload:expr $(,)?) => {
+        Box::pin(async move {
+            $peer
+                .finalize_result(
+                    async {
+                        let mut client = $peer.get_client().await?;
+                        let mut request = Request::new($payload);
+                        set_tonic_mutation_body_digest(&mut request)?;
+
+                        let response = client.$rpc(request).await?.into_inner();
+                        if !response.success {
+                            return Err(control_plane_failure(stringify!($rpc), None, response.error_code, response.error_info));
+                        }
+                        Ok(())
+                    }
+                    .await,
+                )
+                .await
+        })
+    };
+}
+
 fn decode_bucket_stats_response(response: GetBucketStatsDataResponse) -> Result<BucketStats> {
     if !response.success {
         return Err(Error::other(
@@ -2406,25 +2431,13 @@ impl PeerRestClient {
     }
 
     pub fn delete_policy<'a>(&'a self, policy: &'a str) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            self.finalize_result(
-                async {
-                    let mut client = self.get_client().await?;
-                    let mut request = Request::new(DeletePolicyRequest {
-                        policy_name: policy.to_string(),
-                    });
-                    set_tonic_mutation_body_digest(&mut request)?;
-
-                    let response = client.delete_policy(request).await?.into_inner();
-                    if !response.success {
-                        return Err(control_plane_failure("delete_policy", None, response.error_code, response.error_info));
-                    }
-                    Ok(())
-                }
-                .await,
-            )
-            .await
-        })
+        control_plane_mutation!(
+            self,
+            delete_policy,
+            DeletePolicyRequest {
+                policy_name: policy.to_string(),
+            }
+        )
     }
 
     pub fn load_policy<'a>(&'a self, policy: &'a str) -> BoxFuture<'a, Result<()>> {
@@ -2472,178 +2485,70 @@ impl PeerRestClient {
         user_type: u64,
         is_group: bool,
     ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            self.finalize_result(
-                async {
-                    let mut client = self.get_client().await?;
-                    let mut request = Request::new(LoadPolicyMappingRequest {
-                        user_or_group: user_or_group.to_string(),
-                        user_type,
-                        is_group,
-                    });
-                    set_tonic_mutation_body_digest(&mut request)?;
-
-                    let response = client.load_policy_mapping(request).await?.into_inner();
-                    if !response.success {
-                        return Err(control_plane_failure(
-                            "load_policy_mapping",
-                            None,
-                            response.error_code,
-                            response.error_info,
-                        ));
-                    }
-                    Ok(())
-                }
-                .await,
-            )
-            .await
-        })
+        control_plane_mutation!(
+            self,
+            load_policy_mapping,
+            LoadPolicyMappingRequest {
+                user_or_group: user_or_group.to_string(),
+                user_type,
+                is_group,
+            }
+        )
     }
 
     pub fn delete_user<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            self.finalize_result(
-                async {
-                    let mut client = self.get_client().await?;
-                    let mut request = Request::new(DeleteUserRequest {
-                        access_key: access_key.to_string(),
-                    });
-                    set_tonic_mutation_body_digest(&mut request)?;
-
-                    let response = client.delete_user(request).await?.into_inner();
-                    if !response.success {
-                        return Err(control_plane_failure("delete_user", None, response.error_code, response.error_info));
-                    }
-                    Ok(())
-                }
-                .await,
-            )
-            .await
-        })
+        control_plane_mutation!(
+            self,
+            delete_user,
+            DeleteUserRequest {
+                access_key: access_key.to_string(),
+            }
+        )
     }
 
     pub fn delete_service_account<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            self.finalize_result(
-                async {
-                    let mut client = self.get_client().await?;
-                    let mut request = Request::new(DeleteServiceAccountRequest {
-                        access_key: access_key.to_string(),
-                    });
-                    set_tonic_mutation_body_digest(&mut request)?;
-
-                    let response = client.delete_service_account(request).await?.into_inner();
-                    if !response.success {
-                        return Err(control_plane_failure(
-                            "delete_service_account",
-                            None,
-                            response.error_code,
-                            response.error_info,
-                        ));
-                    }
-                    Ok(())
-                }
-                .await,
-            )
-            .await
-        })
+        control_plane_mutation!(
+            self,
+            delete_service_account,
+            DeleteServiceAccountRequest {
+                access_key: access_key.to_string(),
+            }
+        )
     }
 
     pub fn load_user<'a>(&'a self, access_key: &'a str, temp: bool) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            self.finalize_result(
-                async {
-                    let mut client = self.get_client().await?;
-                    let mut request = Request::new(LoadUserRequest {
-                        access_key: access_key.to_string(),
-                        temp,
-                    });
-                    set_tonic_mutation_body_digest(&mut request)?;
-
-                    let response = client.load_user(request).await?.into_inner();
-                    if !response.success {
-                        return Err(control_plane_failure("load_user", None, response.error_code, response.error_info));
-                    }
-                    Ok(())
-                }
-                .await,
-            )
-            .await
-        })
+        control_plane_mutation!(
+            self,
+            load_user,
+            LoadUserRequest {
+                access_key: access_key.to_string(),
+                temp,
+            }
+        )
     }
 
     pub fn load_service_account<'a>(&'a self, access_key: &'a str) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            self.finalize_result(
-                async {
-                    let mut client = self.get_client().await?;
-                    let mut request = Request::new(LoadServiceAccountRequest {
-                        access_key: access_key.to_string(),
-                    });
-                    set_tonic_mutation_body_digest(&mut request)?;
-
-                    let response = client.load_service_account(request).await?.into_inner();
-                    if !response.success {
-                        return Err(control_plane_failure(
-                            "load_service_account",
-                            None,
-                            response.error_code,
-                            response.error_info,
-                        ));
-                    }
-                    Ok(())
-                }
-                .await,
-            )
-            .await
-        })
+        control_plane_mutation!(
+            self,
+            load_service_account,
+            LoadServiceAccountRequest {
+                access_key: access_key.to_string(),
+            }
+        )
     }
 
     pub fn load_group<'a>(&'a self, group: &'a str) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            self.finalize_result(
-                async {
-                    let mut client = self.get_client().await?;
-                    let mut request = Request::new(LoadGroupRequest {
-                        group: group.to_string(),
-                    });
-                    set_tonic_mutation_body_digest(&mut request)?;
-
-                    let response = client.load_group(request).await?.into_inner();
-                    if !response.success {
-                        return Err(control_plane_failure("load_group", None, response.error_code, response.error_info));
-                    }
-                    Ok(())
-                }
-                .await,
-            )
-            .await
-        })
+        control_plane_mutation!(
+            self,
+            load_group,
+            LoadGroupRequest {
+                group: group.to_string(),
+            }
+        )
     }
 
     pub fn reload_site_replication_config(&self) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            self.finalize_result(
-                async {
-                    let mut client = self.get_client().await?;
-                    let mut request = Request::new(ReloadSiteReplicationConfigRequest {});
-                    set_tonic_mutation_body_digest(&mut request)?;
-
-                    let response = client.reload_site_replication_config(request).await?.into_inner();
-                    if !response.success {
-                        return Err(control_plane_failure(
-                            "reload_site_replication_config",
-                            None,
-                            response.error_code,
-                            response.error_info,
-                        ));
-                    }
-                    Ok(())
-                }
-                .await,
-            )
-            .await
-        })
+        control_plane_mutation!(self, reload_site_replication_config, ReloadSiteReplicationConfigRequest {})
     }
 
     pub fn signal_service<'a>(
