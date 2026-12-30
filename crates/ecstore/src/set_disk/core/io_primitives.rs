@@ -291,6 +291,7 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
                         && part.actual_size == first.actual_size
                         && part.etag == first.etag
                         && part.integrity == first.integrity
+                        && part.content_digest == first.content_digest
                 }) {
                     same += 1;
                     protected += usize::from(part.encrypted_etag);
@@ -329,7 +330,14 @@ pub(in crate::set_disk) fn resolve_read_part_from_responses(
         if !parts[part_idx].etag.is_empty() && parts[part_idx].error.is_none() {
             present_count += 1;
             let part = &parts[part_idx];
-            let key = (part.etag.as_str(), part.number, part.size, part.actual_size, part.integrity.as_ref());
+            let key = (
+                part.etag.as_str(),
+                part.number,
+                part.size,
+                part.actual_size,
+                part.integrity.as_ref(),
+                part.content_digest.as_deref(),
+            );
             let (count, protected_count, _) = part_quorum.entry(key).or_insert((0, 0, disk_idx));
             *count += 1;
             *protected_count += usize::from(part.encrypted_etag);

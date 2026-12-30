@@ -83,10 +83,15 @@ struct PartVerification {
     exact_quorum: bool,
     /// Emitted stripes not yet hashed while every stripe so far had a
     /// surplus source. Drained in order into the hasher as soon as a stripe
-    /// is decoded from exactly data_shards sources.
-    replay: VecDeque<Vec<u8>>,
+    /// is decoded from exactly data_shards sources. Each entry holds a
+    /// process-wide read-memory permit so deferred replay is bounded by the
+    /// shared in-flight read budget, not only by replay_limit.
+    replay: VecDeque<(Vec<u8>, crate::set_disk::read_budget::ReadMemoryPermit)>,
     replay_bytes: usize,
     replay_limit: usize,
+    /// Set when a replay reserve failed or an oversized stripe forced eager
+    /// hashing; every later stripe must be hashed in order as well.
+    eager_hash: bool,
     #[cfg(test)]
     hashed_bytes: usize,
 }
@@ -104,6 +109,7 @@ impl PartVerification {
             replay: VecDeque::new(),
             replay_bytes: 0,
             replay_limit,
+            eager_hash: false,
             #[cfg(test)]
             hashed_bytes: 0,
         }
@@ -118,11 +124,17 @@ impl PartVerification {
     }
 
     fn flush_replay(&mut self) {
-        while let Some(chunk) = self.replay.pop_front() {
+        while let Some((chunk, _permit)) = self.replay.pop_front() {
             self.replay_bytes -= chunk.len();
             self.hash(&chunk);
         }
         self.replay_bytes = 0;
+    }
+
+    fn hash_eager_from_now_on(&mut self, output: &[u8]) {
+        self.flush_replay();
+        self.hash(output);
+        self.eager_hash = true;
     }
 
     /// Record one decoded stripe. While every stripe is backed by surplus
@@ -131,9 +143,8 @@ impl PartVerification {
     /// drains the retained prefix in order and hashes from then on, so the
     /// final comparison still covers every logical byte of the part.
     fn observe(&mut self, output: &[u8], last: bool) {
-        if self.exact_quorum {
-            self.flush_replay();
-            self.hash(output);
+        if self.exact_quorum || self.eager_hash {
+            self.hash_eager_from_now_on(output);
             return;
         }
         if last {
@@ -143,14 +154,20 @@ impl PartVerification {
             self.replay_bytes = 0;
             return;
         }
-        if self.replay_limit == 0 {
-            self.hash(output);
+        if self.replay_limit == 0 || output.len() > self.replay_limit {
+            self.hash_eager_from_now_on(output);
             return;
         }
-        self.replay.push_back(output.to_vec());
+        // Deferred copies are charged to the shared in-flight read budget.
+        // When the budget is exhausted, verify eagerly instead of growing heap.
+        let Some(permit) = crate::set_disk::read_budget::global_in_flight_read_budget().try_reserve(output.len()) else {
+            self.hash_eager_from_now_on(output);
+            return;
+        };
+        self.replay.push_back((output.to_vec(), permit));
         self.replay_bytes += output.len();
         while self.replay_bytes > self.replay_limit {
-            let Some(oldest) = self.replay.pop_front() else {
+            let Some((oldest, _permit)) = self.replay.pop_front() else {
                 break;
             };
             self.replay_bytes -= oldest.len();

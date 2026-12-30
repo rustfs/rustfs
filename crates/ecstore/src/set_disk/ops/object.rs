@@ -6870,7 +6870,9 @@ impl SetDisks {
             };
             fi.add_object_part(1, etag, w_size, mod_time, actual_size, index_op, None);
             fi.parts[0].content_digest = content_digest;
-            fi.persist_part_content_digest()?;
+            if !opts.data_movement {
+                fi.persist_part_content_digest()?;
+            }
             if let Some(source) = &opts.data_movement_part_etags {
                 if !opts.data_movement {
                     return Err(Error::PartMissingOrCorrupt);
@@ -6880,6 +6882,9 @@ impl SetDisks {
                     fi.metadata.remove("etag");
                 }
             }
+            // Data movement carries the source sidecar through the copied
+            // metadata; hydrate it onto the restored part record here.
+            fi.hydrate_part_content_digest()?;
             fi.parts[0].integrity = part_integrity;
             fi.persist_shard_integrity()?;
             if opts.data_movement {
@@ -13604,6 +13609,7 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         for suffix in [
             rustfs_filemeta::shard_integrity::SUFFIX_SHARD_INTEGRITY,
             rustfs_filemeta::shard_integrity::SUFFIX_INLINE_INTEGRITY,
+            rustfs_filemeta::SUFFIX_PART_CONTENT_DIGEST,
         ] {
             if rustfs_utils::http::contains_key_str(&fi.metadata, suffix) {
                 let value = rustfs_utils::http::get_consistent_str(&fi.metadata, suffix).ok_or(Error::FileCorrupt)?;

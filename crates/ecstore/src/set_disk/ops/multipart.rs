@@ -5451,16 +5451,25 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
             // the locally computed content digest in a separate field so
             // exact-quorum reads and heal still verify the part bytes. An
             // empty marker records a preserved token whose local digest could
-            // not be resolved.
-            let content_digest = opts.preserve_etag.as_ref().and_then(|_| {
-                if computed_etag.is_empty() {
-                    Some(String::new())
-                } else if computed_etag == etag {
-                    None
-                } else {
-                    Some(computed_etag.clone())
-                }
-            });
+            // not be resolved. Encrypted streams and compressed objects are
+            // not part-digest checkable, so they carry no sidecar.
+            let has_encryption_marker = fi
+                .metadata
+                .keys()
+                .any(|key| rustfs_utils::http::is_object_encryption_marker(key));
+            let content_digest = opts
+                .preserve_etag
+                .as_ref()
+                .filter(|_| !data.stream.encrypted_etag && !has_encryption_marker && !fi.is_compressed())
+                .and_then(|_| {
+                    if computed_etag.is_empty() {
+                        Some(String::new())
+                    } else if computed_etag == etag {
+                        None
+                    } else {
+                        Some(computed_etag.clone())
+                    }
+                });
             if opts.data_movement && etag.is_empty() {
                 return Err(Error::PartMissingOrCorrupt);
             }

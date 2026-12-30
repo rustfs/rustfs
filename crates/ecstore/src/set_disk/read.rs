@@ -63,6 +63,15 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub(super) const GET_OBJECT_PATH_MID_SIZE_STREAMING: &str = "mid_size_streaming";
 
+/// Metadata markers of legacy preserved-ETag writes made before the
+/// content_digest sidecar existed. Their part ETag may be an opaque token
+/// rather than a content digest, so exact-quorum verification must not
+/// compare decoded bytes against it.
+pub(super) fn has_legacy_preserved_etag_marker(fi: &FileInfo) -> bool {
+    rustfs_utils::http::contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_ODM_SOURCE_ETAG)
+        || rustfs_utils::http::contains_key_str(&fi.metadata, rustfs_utils::http::SUFFIX_RESTORE_COPYBACK)
+}
+
 pub(super) fn full_part_digest(fi: &FileInfo, part: &ObjectPartInfo, offset: usize, length: usize) -> Option<[u8; 16]> {
     if fi.erasure.parity_blocks == 0
         || part.integrity.is_some()
@@ -84,6 +93,9 @@ pub(super) fn full_part_digest(fi: &FileInfo, part: &ObjectPartInfo, offset: usi
     // decoded bytes against an opaque token.
     if let Some(local_digest) = part.content_digest.as_deref() {
         return super::parse_plain_part_digest(local_digest);
+    }
+    if has_legacy_preserved_etag_marker(fi) {
+        return None;
     }
     super::parse_plain_part_digest(&part.etag)
 }

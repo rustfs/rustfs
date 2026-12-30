@@ -9511,6 +9511,7 @@ async fn verify_deep_unsealed_erasure_parts(
         let expected_digest = plain_untransformed
             .then(|| match part.content_digest.as_deref() {
                 Some(local_digest) => parse_plain_part_digest(local_digest),
+                None if read::has_legacy_preserved_etag_marker(latest_meta) => None,
                 None => parse_plain_part_digest(&part.etag),
             })
             .flatten();
