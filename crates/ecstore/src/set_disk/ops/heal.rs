@@ -2013,14 +2013,26 @@ impl SetDisks {
                         let mut out_dated_disks = vec![None; disk_len];
                         let mut disks_to_heal_count = 0;
                         let mut meta_to_heal_count = 0;
+                        let mut unavailable = false;
 
                         for index in 0..online_disks.len() {
-                            let (yes, is_meta, reason) = should_heal_object_on_disk(
-                                &errs[index],
-                                &data_errs_by_disk[&index],
-                                &parts_metadata[index],
-                                &latest_meta,
-                            );
+                            let (yes, is_meta, reason) = if opts.scan_mode == HealScanMode::Deep
+                                && !latest_meta.deleted
+                                && !latest_meta.is_remote()
+                                && errs[index].is_none()
+                                && data_errs_by_disk[&index].contains(&crate::disk::CHECK_PART_UNKNOWN)
+                            {
+                                unavailable = true;
+                                result.integrity_verified = false;
+                                (false, false, Some(DiskError::Timeout))
+                            } else {
+                                should_heal_object_on_disk(
+                                    &errs[index],
+                                    &data_errs_by_disk[&index],
+                                    &parts_metadata[index],
+                                    &latest_meta,
+                                )
+                            };
 
                             if yes {
                                 out_dated_disks[index] = disks[index].clone();
@@ -2087,6 +2099,17 @@ impl SetDisks {
                                 rustfs_heal_contracts::heal_channel::LEGACY_OBJECT_IDENTITY_UNVERIFIED_DETAIL.to_owned();
                         }
 
+                        if unavailable {
+                            if data_errs_by_part
+                                .values()
+                                .any(|states| count_part_not_success(states) > latest_meta.erasure.parity_blocks)
+                            {
+                                return Ok((result, Some(DiskError::ErasureReadQuorum)));
+                            }
+                            if disks_to_heal_count == 0 {
+                                return Ok((result, Some(DiskError::Timeout)));
+                            }
+                        }
                         if disks_to_heal_count == 0 {
                             if _read_repair_read_lock_guard
                                 .as_ref()
@@ -2292,7 +2315,7 @@ impl SetDisks {
                             let has_corrupt_shard = data_errs_by_part
                                 .values()
                                 .any(|part_errs| part_errs.contains(&CHECK_PART_FILE_CORRUPT));
-                            if uses_shared_lock || preserve_unrepairable || !opts.remove || has_corrupt_shard {
+                            if uses_shared_lock || preserve_unrepairable || !opts.remove || has_corrupt_shard || unavailable {
                                 if cannot_heal_err == DiskError::ErasureReadQuorum {
                                     result.read_quorum_failure_scope = read_quorum_failure_scope(
                                         self.set_drive_count,
@@ -3670,6 +3693,11 @@ impl SetDisks {
             )
             .await?
         {
+            if upgrade
+                && read_quorum_failure_scope(self.set_drive_count, errs, std::iter::empty()) != ReadQuorumFailureScope::Object
+            {
+                return Err(DiskError::ErasureReadQuorum);
+            }
             return Ok(None);
         }
         if !can_commit() {
@@ -3719,7 +3747,7 @@ impl SetDisks {
         }
         let Some(resolution) = self
             .discover_incomplete_overwrite_rollbacks(disks, bucket, object, version_id, parts_metadata, errs, false, false)
-            .await
+            .await?
         else {
             return Ok(false);
         };
@@ -6032,12 +6060,19 @@ mod heal_result_report_tests {
         use std::io::ErrorKind;
         for kind in [ErrorKind::TimedOut, ErrorKind::ConnectionReset, ErrorKind::Other] {
             let status = crate::io_support::shard_integrity::deep_read_status(&kind.into());
-            assert_eq!(status, Err(DiskError::ErasureReadQuorum));
+            assert_eq!(status, crate::disk::CHECK_PART_UNKNOWN);
+            let mut part = [crate::disk::CHECK_PART_SUCCESS; 16];
+            part[0] = status;
+            assert_eq!(super::count_part_not_success(&part), 1);
+            assert_eq!(
+                read_quorum_failure_scope(16, &vec![None; 16], std::iter::once(&part[..])),
+                ReadQuorumFailureScope::Unknown
+            );
         }
         for kind in [ErrorKind::InvalidData, ErrorKind::UnexpectedEof] {
             assert_eq!(
                 crate::io_support::shard_integrity::deep_read_status(&kind.into()),
-                Ok(crate::disk::CHECK_PART_FILE_CORRUPT)
+                crate::disk::CHECK_PART_FILE_CORRUPT
             );
         }
         use crate::disk::{CHECK_PART_DISK_NOT_FOUND, CHECK_PART_UNKNOWN};

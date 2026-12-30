@@ -1348,9 +1348,9 @@ impl SetDisks {
         errs: &[Option<DiskError>],
         read_data: bool,
         include_part_checksums: bool,
-    ) -> Option<IncompleteOverwriteResolution> {
+    ) -> disk::error::Result<Option<IncompleteOverwriteResolution>> {
         if !self.may_have_incomplete_null_overwrite(bucket, version_id, disks, parts_metadata, errs) {
-            return None;
+            return Ok(None);
         }
 
         let disk_object = rustfs_utils::path::encode_dir_object(object);
@@ -1386,7 +1386,10 @@ impl SetDisks {
 
             let mut step_rolled_back = false;
             for slot_index in target_slots {
-                let disk = disks.get(slot_index).and_then(Option::as_ref)?;
+                let disk = disks
+                    .get(slot_index)
+                    .and_then(Option::as_ref)
+                    .ok_or(DiskError::ErasureReadQuorum)?;
                 let live_fi = &candidate_metadata[slot_index];
                 let loaded = Self::load_overwrite_rollback_backup_on_disk(
                     disk,
@@ -1397,7 +1400,8 @@ impl SetDisks {
                     read_data,
                     include_part_checksums,
                 )
-                .await?;
+                .await
+                .ok_or(DiskError::ErasureReadQuorum)?;
                 let Some((rollback_dir, bkp_fi, proof)) = loaded else {
                     continue;
                 };
@@ -1433,22 +1437,22 @@ impl SetDisks {
                         copies += 1;
                     } else if rolled_back_slots[index] {
                         // Never restore a slot to a different predecessor.
-                        return None;
+                        return Ok(None);
                     }
                 }
                 if copies < fi.write_quorum(default_write_quorum) {
                     continue;
                 }
-                return Some(IncompleteOverwriteResolution {
+                return Ok(Some(IncompleteOverwriteResolution {
                     online_disks,
                     fi,
                     parts_metadata: candidate_metadata,
                     rollbacks,
-                });
+                }));
             }
         }
 
-        None
+        Ok(None)
     }
 
     async fn load_overwrite_rollback_backup_on_disk(
@@ -3661,6 +3665,7 @@ mod tests {
         assert!(
             set.discover_incomplete_overwrite_rollbacks(&disks, bucket, object, "", &parts_metadata, &errs, false, false)
                 .await
+                .expect("clean observation")
                 .is_none(),
             "unwitnessed backup without abort receipt must fail closed"
         );
@@ -3671,6 +3676,7 @@ mod tests {
         let resolution = set
             .discover_incomplete_overwrite_rollbacks(&disks, bucket, object, "", &parts_metadata, &errs, false, false)
             .await
+            .expect("clean observation")
             .expect("split with 1 clean FileNotFound and 2 uncommitted V2 must recover V1");
         assert_eq!(resolution.fi.mod_time, Some(t1));
         assert_eq!(resolution.fi.data_dir, Some(v1_dir));
@@ -3681,12 +3687,27 @@ mod tests {
         assert_eq!(resolution.rollbacks[1].slot_index, 4);
         assert_eq!(resolution.rollbacks[1].rollback_dir, v1_dir);
 
+        // Losing a live metadata file after the initial observation makes
+        // rollback inconclusive even if its backup and receipt still exist.
+        let live = tempdirs[3]
+            .path()
+            .join(bucket)
+            .join(object)
+            .join(crate::disk::STORAGE_FORMAT_FILE);
+        std::fs::remove_file(live).expect("remove only the fixture's live metadata");
+        assert!(matches!(
+            set.discover_incomplete_overwrite_rollbacks(&disks, bucket, object, "", &parts_metadata, &errs, false, false)
+                .await,
+            Err(DiskError::ErasureReadQuorum)
+        ));
+
         // Replacing the clean absence with an offline disk error must fail closed.
         let mut offline_errs = errs;
         offline_errs[5] = Some(DiskError::DiskNotFound);
         assert!(
             set.discover_incomplete_overwrite_rollbacks(&disks, bucket, object, "", &parts_metadata, &offline_errs, false, false)
                 .await
+                .expect("offline set skips discovery")
                 .is_none(),
             "offline disk error must prevent incomplete overwrite rollback"
         );

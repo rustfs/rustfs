@@ -2357,7 +2357,8 @@ impl SetDisks {
                 read_data,
                 include_part_checksums,
             )
-            .await?;
+            .await
+            .ok()??;
         if include_part_checksums {
             Self::hydrate_selected_fileinfo_part_checksums(&mut resolution.fi).ok()?;
         } else {

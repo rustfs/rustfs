@@ -30,11 +30,26 @@ use tokio::sync::Mutex;
 const MEMORY_LIMIT: usize = 1024 * 1024;
 const COPY_CHUNK_SIZE: usize = 64 * 1024;
 
-pub(crate) fn deep_read_status(error: &io::Error) -> crate::disk::error::Result<usize> {
-    if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) {
-        Ok(crate::disk::CHECK_PART_FILE_CORRUPT)
+pub(crate) fn deep_read_status(error: &io::Error) -> usize {
+    if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof)
+        || matches!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<crate::disk::error::DiskError>()),
+            Some(crate::disk::error::DiskError::FileNotFound | crate::disk::error::DiskError::FileVersionNotFound)
+        )
+    {
+        crate::disk::CHECK_PART_FILE_CORRUPT
     } else {
-        Err(crate::disk::error::DiskError::ErasureReadQuorum)
+        crate::disk::CHECK_PART_UNKNOWN
+    }
+}
+
+fn proof_read_error(error: crate::disk::error::DiskError) -> io::Error {
+    use crate::disk::error::DiskError;
+    match error {
+        DiskError::FileNotFound | DiskError::FileVersionNotFound => io::Error::new(io::ErrorKind::NotFound, error),
+        other => crate::disk::error::terminal_read_error_to_io(other),
     }
 }
 
@@ -773,7 +788,7 @@ impl PartProofReader {
                     let reader = disk
                         .read_file_stream(&self.volume, path, offset, length)
                         .await
-                        .map_err(crate::disk::error::terminal_read_error_to_io)?;
+                        .map_err(proof_read_error)?;
                     let mut reader = if count > 1 && disk.is_local() {
                         Box::new(tokio::io::BufReader::with_capacity(length, reader)) as FileReader
                     } else {
@@ -819,7 +834,7 @@ impl PartProofReader {
         let mut primary_pending = match tokio::time::timeout(std::time::Duration::from_millis(50), primary.as_mut()).await {
             Ok(Ok(record)) => return Ok(record),
             Ok(Err(error)) => {
-                if deep_read_status(&error).is_err() {
+                if deep_read_status(&error) == crate::disk::CHECK_PART_UNKNOWN {
                     unavailable = Some(error);
                 }
                 false
@@ -840,7 +855,7 @@ impl PartProofReader {
             };
             match result {
                 Ok(record) => return Ok(record),
-                Err(error) if deep_read_status(&error).is_err() => unavailable = Some(error),
+                Err(error) if deep_read_status(&error) == crate::disk::CHECK_PART_UNKNOWN => unavailable = Some(error),
                 Err(_) => {}
             }
         }
@@ -1038,7 +1053,7 @@ pub(crate) async fn verify_deep_parts(
             .await;
             for (index, result) in results.into_iter().enumerate() {
                 if let Err(error) = result {
-                    part_status[index] = deep_read_status(&error)?;
+                    part_status[index] = deep_read_status(&error);
                     readers[index] = None;
                 }
             }
@@ -1050,7 +1065,7 @@ pub(crate) async fn verify_deep_parts(
 
 async fn verify_index_file(disk: &DiskStore, volume: &str, path: &str, part: &PartIntegrity) -> io::Result<()> {
     let size = part.index_size().map_err(|_| corrupt())?;
-    let source = disk.read_file_stream(volume, path, 0, size).await.map_err(io::Error::other)?;
+    let source = disk.read_file_stream(volume, path, 0, size).await.map_err(proof_read_error)?;
     let mut source = tokio::io::BufReader::with_capacity(COPY_CHUNK_SIZE, source);
     let mut header = [0; rustfs_filemeta::shard_integrity::INDEX_HEADER_SIZE];
     source.read_exact(&mut header).await?;
@@ -1150,6 +1165,20 @@ pub(crate) async fn restore_proof_replicas(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proof_read_keeps_missing_sidecars_distinct_from_outages() {
+        use crate::disk::error::DiskError;
+        use crate::disk::{CHECK_PART_FILE_CORRUPT, CHECK_PART_UNKNOWN};
+        assert_eq!(deep_read_status(&proof_read_error(DiskError::FileNotFound)), CHECK_PART_FILE_CORRUPT);
+        for error in [
+            DiskError::DiskNotFound,
+            DiskError::Timeout,
+            DiskError::RemoteClientUnavailable("peer".into()),
+        ] {
+            assert_eq!(deep_read_status(&proof_read_error(error)), CHECK_PART_UNKNOWN);
+        }
+    }
 
     #[tokio::test]
     async fn integrity_index_rejects_donor_payload_record_position_and_generation() {

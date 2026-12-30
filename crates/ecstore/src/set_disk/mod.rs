@@ -8681,13 +8681,11 @@ async fn disks_with_all_parts(
 
         if disk_op.is_none() {
             // A successful metadata read can be excluded by the normal quorum filter.
-            meta_errs[index] = Some(
-                if scan_mode == HealScanMode::Normal && file_info_is_valid_for_metadata(&parts_metadata[index]) {
-                    DiskError::FileCorrupt
-                } else {
-                    DiskError::DiskNotFound
-                },
-            );
+            meta_errs[index] = Some(if scan_mode == HealScanMode::Normal {
+                DiskError::FileCorrupt
+            } else {
+                DiskError::DiskNotFound
+            });
             continue;
         }
 
@@ -9076,7 +9074,7 @@ async fn verify_deep_unsealed_erasure_parts(
                     Err(error) => {
                         readers[coding_idx] = None;
                         if let Some(disk_idx) = coding_to_disk[coding_idx] {
-                            part_status[disk_idx] = crate::io_support::shard_integrity::deep_read_status(&error)?;
+                            part_status[disk_idx] = crate::io_support::shard_integrity::deep_read_status(&error);
                         }
                     }
                 }
