@@ -5937,10 +5937,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for StallTimeoutReader<R> {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "reclaim metrics emitter reached only from the Linux-gated reclaim paths (backlog#1823)"
-)]
+#[cfg(any(target_os = "linux", test))]
 fn record_file_cache_reclaim_success(kind: &'static str, reclaim_len: usize, started: std::time::Instant) {
     // Runs per read-stream page-cache reclaim window; skip the whole emission
     // (three metric-key constructions) when general metrics are disabled.
@@ -5955,6 +5952,7 @@ fn record_file_cache_reclaim_success(kind: &'static str, reclaim_len: usize, sta
     metrics::histogram!("rustfs_page_cache_reclaim_duration_seconds", "kind" => kind).record(started.elapsed().as_secs_f64());
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn record_file_cache_reclaim_error(kind: &'static str) {
     if !rustfs_io_metrics::metrics_enabled() {
         return;
@@ -6815,10 +6813,8 @@ impl AsyncWrite for ResourceFileWriter {
         std::task::ready!(self.poll_complete(cx))?;
         #[cfg(target_os = "linux")]
         if self.reclaim_on_shutdown {
-            if let ResourceWriteState::Idle(Some(inner)) = &self.state
-                && reclaim_stream_file_cache(&inner.file, 0, self.reclaim_len, "write").is_err()
-            {
-                record_file_cache_reclaim_error("write");
+            if let ResourceWriteState::Idle(Some(inner)) = &self.state {
+                advise_cache_drop(&inner.file, 0, self.reclaim_len, "write");
             }
             self.reclaim_on_shutdown = false;
         }
