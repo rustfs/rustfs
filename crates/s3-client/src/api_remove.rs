@@ -20,7 +20,7 @@
 
 use crate::constants::{X_AMZ_BYPASS_GOVERNANCE_RETENTION, X_AMZ_DELETE_MARKER, X_AMZ_VERSION_ID};
 use crate::remote_error_code::RemoteErrorCode;
-use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use hyper::body::Body;
 use hyper::body::Bytes;
 use rustfs_gateway_types::dto::ReplicationStatus;
@@ -42,7 +42,6 @@ use crate::{
     api_s3_datatypes::{DeleteMultiObjects, DeleteObject},
     transition_api::{ReaderImpl, RequestMetadata, TransitionClient},
 };
-use rustfs_utils::hash::EMPTY_STRING_SHA256_HASH;
 
 pub struct RemoveBucketOptions {
     _forced_delete: bool,
@@ -80,59 +79,15 @@ pub struct RemoveObjectOptions {
 }
 
 impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
-    pub async fn remove_bucket_with_options(&self, bucket_name: &str, opts: &RemoveBucketOptions) -> Result<(), std::io::Error> {
-        let headers = HeaderMap::new();
-
-        let resp = self
-            .execute_method(
-                Method::DELETE,
-                &mut RequestMetadata {
-                    bucket_name: bucket_name.to_string(),
-                    content_sha256_hex: EMPTY_STRING_SHA256_HASH.to_string(),
-                    custom_header: headers,
-                    object_name: "".to_string(),
-                    query_values: Default::default(),
-                    content_body: ReaderImpl::Body(Bytes::new()),
-                    content_length: 0,
-                    content_md5_base64: "".to_string(),
-                    stream_sha256: false,
-                    trailer: HeaderMap::new(),
-                    pre_sign_url: Default::default(),
-                    extra_pre_sign_header: Default::default(),
-                    bucket_location: Default::default(),
-                    expires: Default::default(),
-                },
-            )
-            .await?;
-
-        {
-            if let Ok(mut bucket_loc_cache) = self.bucket_loc_cache.lock() {
-                bucket_loc_cache.delete(bucket_name);
-            }
-        }
-        Ok(())
+    pub async fn remove_bucket_with_options(&self, bucket_name: &str, _opts: &RemoveBucketOptions) -> Result<(), std::io::Error> {
+        self.remove_bucket(bucket_name).await
     }
 
     pub async fn remove_bucket(&self, bucket_name: &str) -> Result<(), std::io::Error> {
         let resp = self
             .execute_method(
                 http::Method::DELETE,
-                &mut RequestMetadata {
-                    bucket_name: bucket_name.to_string(),
-                    content_sha256_hex: EMPTY_STRING_SHA256_HASH.to_string(),
-                    custom_header: Default::default(),
-                    object_name: "".to_string(),
-                    query_values: Default::default(),
-                    content_body: ReaderImpl::Body(Bytes::new()),
-                    content_length: 0,
-                    content_md5_base64: "".to_string(),
-                    stream_sha256: false,
-                    trailer: HeaderMap::new(),
-                    pre_sign_url: Default::default(),
-                    extra_pre_sign_header: Default::default(),
-                    bucket_location: Default::default(),
-                    expires: Default::default(),
-                },
+                &mut RequestMetadata::without_body(bucket_name, "", HashMap::new(), HeaderMap::new()),
             )
             .await?;
 
@@ -170,22 +125,7 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         let resp = self
             .execute_method(
                 http::Method::DELETE,
-                &mut RequestMetadata {
-                    bucket_name: bucket_name.to_string(),
-                    object_name: object_name.to_string(),
-                    content_sha256_hex: EMPTY_STRING_SHA256_HASH.to_string(),
-                    query_values: url_values,
-                    custom_header: headers,
-                    content_body: ReaderImpl::Body(Bytes::new()),
-                    content_length: 0,
-                    content_md5_base64: "".to_string(),
-                    stream_sha256: false,
-                    trailer: HeaderMap::new(),
-                    pre_sign_url: Default::default(),
-                    extra_pre_sign_header: Default::default(),
-                    bucket_location: Default::default(),
-                    expires: Default::default(),
-                },
+                &mut RequestMetadata::without_body(bucket_name, object_name, url_values, headers),
             )
             .await?;
 
@@ -385,22 +325,7 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         let resp = self
             .execute_method(
                 http::Method::DELETE,
-                &mut RequestMetadata {
-                    bucket_name: bucket_name.to_string(),
-                    object_name: object_name.to_string(),
-                    query_values: url_values,
-                    content_sha256_hex: EMPTY_STRING_SHA256_HASH.to_string(),
-                    custom_header: HeaderMap::new(),
-                    content_body: ReaderImpl::Body(Bytes::new()),
-                    content_length: 0,
-                    content_md5_base64: "".to_string(),
-                    stream_sha256: false,
-                    trailer: HeaderMap::new(),
-                    pre_sign_url: Default::default(),
-                    extra_pre_sign_header: Default::default(),
-                    bucket_location: Default::default(),
-                    expires: Default::default(),
-                },
+                &mut RequestMetadata::without_body(bucket_name, object_name, url_values, HeaderMap::new()),
             )
             .await?;
 

@@ -30,15 +30,13 @@ use crate::{
     api_error_response::err_invalid_argument,
     api_get_options::GetObjectOptions,
     transition_api::{
-        ObjectInfo, ReadCloser, ReaderImpl, RequestMetadata, TransitionClient, collect_response_body, response_body_reader,
+        ObjectInfo, ReadCloser, RequestMetadata, TransitionClient, collect_response_body, response_body_reader,
         to_object_info_for_provider,
     },
 };
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use hyper::body::Body;
-use hyper::body::Bytes;
-use rustfs_utils::hash::EMPTY_STRING_SHA256_HASH;
 use tokio_util::io::ReaderStream;
 
 fn response_limit_from_range(opts: &GetObjectOptions) -> Result<Option<usize>, std::io::Error> {
@@ -101,22 +99,7 @@ impl<C: crate::transition_api::TransitionConnector> TransitionClient<C> {
         let resp = self
             .execute_method(
                 http::Method::GET,
-                &mut RequestMetadata {
-                    bucket_name: bucket_name.to_string(),
-                    object_name: object_name.to_string(),
-                    query_values: opts.to_query_values(),
-                    custom_header: opts.header(),
-                    content_sha256_hex: EMPTY_STRING_SHA256_HASH.to_string(),
-                    content_body: ReaderImpl::Body(Bytes::new()),
-                    content_length: 0,
-                    content_md5_base64: "".to_string(),
-                    stream_sha256: false,
-                    trailer: HeaderMap::new(),
-                    pre_sign_url: Default::default(),
-                    extra_pre_sign_header: Default::default(),
-                    bucket_location: Default::default(),
-                    expires: Default::default(),
-                },
+                &mut RequestMetadata::without_body(bucket_name, object_name, opts.to_query_values(), opts.header()),
             )
             .await?;
 
