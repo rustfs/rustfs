@@ -1113,10 +1113,12 @@ async fn rebalance_snapshot(cluster: &RustFSTestClusterEnvironment, deadline: In
         sleep(Duration::from_secs(1)).await;
     };
     let mut status: serde_json::Value = serde_json::from_str(&body)?;
-    // Only a live run can be bound to current pools. Terminal snapshots
-    // use historical offsets and must still match the requested operation.
+    // Terminal snapshots always use historical offsets; active runs can also
+    // report historical offsets during stop drain or post-restart recovery
+    // before the local run reattaches.
     match (status["state"].as_str(), status["poolBinding"].as_str()) {
-        (Some("RUNNING" | "STOPPING"), Some("CURRENT")) | (Some("COMPLETED" | "STOPPED" | "FAILED"), Some("HISTORICAL")) => {}
+        (Some("RUNNING" | "STOPPING"), Some("CURRENT" | "HISTORICAL"))
+        | (Some("COMPLETED" | "STOPPED" | "FAILED"), Some("HISTORICAL")) => {}
         _ => return Err("inconsistent rebalance state and pool binding".into()),
     }
     status["id"] = serde_json::json!(rebalance_id(&status["operation"])?);
