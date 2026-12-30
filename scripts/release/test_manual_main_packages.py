@@ -311,7 +311,10 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("packaging-tools/scripts/release/package_manual_artifacts.sh", confirm_run)
         self.assertIn("confirm-source)", confirm_run)
         self.assertIn('bash "$helper" confirm-source', confirm_run)
-        self.assertIn("needs.prepare.outputs.confirm_from == 'tool'", text)
+        tools = next(step for step in document["jobs"]["package"]["steps"] if step["name"] == "Checkout packaging recipe")
+        self.assertNotIn("if", tools)
+        self.assertEqual(tools["with"]["ref"], "${{ needs.prepare.outputs.tool_sha }}")
+        self.assertEqual(tools["with"]["path"], "packaging-tools")
         self.assertIn("package_manual_artifacts.sh matrix", text)
         self.assertIn('bash "$script" package', text)
         self.assertIn('SOURCE_REF: ${{ inputs.ref }}', text)
@@ -348,6 +351,24 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_registry_accepts_the_added_workflow(self):
         self.assertTrue(registry.check_wiring(registry.load_registry()))
+
+    def test_manual_console_download_uses_the_tool_checkout_even_on_legacy_sources(self):
+        steps = workflow_document(WORKFLOW.read_text())["jobs"]["package"]["steps"]
+        download = next(step for step in steps if step["name"] == "Download static console assets")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            helper = root / "packaging-tools/.github/actions/setup/download_release_asset.py"
+            helper.parent.mkdir(parents=True)
+            helper.write_text(
+                "import sys, zipfile\n"
+                "assert sys.argv[sys.argv.index('--sha256') + 1] == 'a' * 64\n"
+                "with zipfile.ZipFile('console.zip', 'w') as archive: archive.writestr('index.html', 'pinned')\n"
+            )
+            pin = {"tag": "v0.1.53", "name": "rustfs-console-v0.1.53.zip", "sha256": "a" * 64}
+            result = subprocess.run(["bash", "-c", download["run"]], cwd=root, capture_output=True, text=True,
+                                    env=dict(os.environ, CONSOLE_IDENTITY=json.dumps(pin)), timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((root / "rustfs/static/index.html").read_text(), "pinned")
 
 
 class SourceResolutionTests(unittest.TestCase):

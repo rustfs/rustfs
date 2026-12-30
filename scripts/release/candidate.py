@@ -23,6 +23,9 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY = "rustfs/rustfs"
 SCHEMA = 1
+CONSOLE_LOCK = ".config/console.lock.json"
+CONSOLE_TAG = re.compile(r"v?[0-9]+\.[0-9]+\.[0-9]+")
+CONSOLE_ZIP = re.compile(r"rustfs-console-[A-Za-z0-9._-]+\.zip")
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:alpha|beta|rc|preview)\.(0|[1-9][0-9]*))?\Z")
@@ -88,13 +91,17 @@ def file_digest(path):
 def read_json(path):
     path = Path(path)
     require(path.is_file() and path.stat().st_size <= 4 * 1024**2, "missing or oversized JSON record")
+    return decode_json(path.read_text(encoding="utf-8"))
+
+
+def decode_json(text):
     def unique(pairs):
         value = {}
         for name, item in pairs:
             require(name not in value, "duplicate JSON field")
             value[name] = item
         return value
-    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    return json.loads(text, object_pairs_hook=unique)
 
 
 def write_json(path, value):
@@ -150,21 +157,66 @@ def recipe_digest(revision, root=ROOT):
     return digest(files)
 
 
+def console_identity(tag, name, checksum):
+    require(isinstance(tag, str) and CONSOLE_TAG.fullmatch(tag), "invalid Console version")
+    require(isinstance(name, str) and CONSOLE_ZIP.fullmatch(name), "invalid Console ZIP name")
+    require(isinstance(checksum, str) and HEX64.fullmatch(checksum), "invalid Console SHA-256")
+    return {"tag": tag, "name": name, "url": f"https://github.com/rustfs/console/releases/download/{tag}/{name}",
+            "sha256": checksum}
+
+
 def console_asset(release):
     require(isinstance(release, dict) and release.get("draft") is False and release.get("prerelease") is False,
             "Console must be a published stable release")
-    tag = release.get("tag_name")
-    require(isinstance(tag, str) and re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+", tag), "invalid Console version")
     assets = [asset for asset in release.get("assets", [])
-              if re.fullmatch(r"rustfs-console-[A-Za-z0-9._-]+\.zip", asset.get("name", ""))]
+              if CONSOLE_ZIP.fullmatch(asset.get("name", ""))]
     require(len(assets) == 1, "Console must have exactly one unambiguous ZIP asset")
     asset = assets[0]
     checksum = asset.get("digest", "")
-    require(isinstance(checksum, str) and checksum.startswith("sha256:") and HEX64.fullmatch(checksum[7:]),
-            "Console asset must have a SHA-256 digest")
-    expected = f"https://github.com/rustfs/console/releases/download/{tag}/{asset['name']}"
-    require(asset.get("browser_download_url") == expected, "Console URL does not match its release identity")
-    return {"tag": tag, "name": asset["name"], "url": expected, "sha256": checksum[7:]}
+    require(isinstance(checksum, str) and checksum.startswith("sha256:"), "Console asset must have a SHA-256 digest")
+    console = console_identity(release.get("tag_name"), asset["name"], checksum[7:])
+    require(asset.get("browser_download_url") == console["url"], "Console URL does not match its release identity")
+    return console
+
+
+def console_from_lock(lock):
+    require(isinstance(lock, dict) and set(lock) == {"schema", "tag", "asset", "sha256"}
+            and type(lock["schema"]) is int and lock["schema"] == 1, f"invalid {CONSOLE_LOCK}")
+    console = console_identity(lock["tag"], lock["asset"], lock["sha256"])
+    require(console["tag"].startswith("v") and console["name"] == f"rustfs-console-{console['tag']}.zip",
+            "expected a versioned Console ZIP named rustfs-console-vX.Y.Z.zip")
+    return console
+
+
+def pinned_console(source_sha, root=ROOT):
+    # The product branch can pin a different Console from the workflow branch.
+    try:
+        data = git_file(source_sha, CONSOLE_LOCK, root)
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"cannot read {CONSOLE_LOCK} at {source_sha}; build a commit with a reviewed Console pin") from error
+    return console_from_lock(decode_json(data.decode("utf-8")))
+
+
+def pin_console(tag, root=ROOT):
+    """Prepare a reviewable lock update only after verifying the published ZIP."""
+    require(CONSOLE_TAG.fullmatch(tag) and tag.startswith("v"), "invalid Console version")
+    release = command(["gh", "api", "--hostname", "github.com", f"repos/rustfs/console/releases/tags/{tag}"])
+    console = console_asset(decode_json(release))
+    require(console["tag"] == tag, "Console release differs from the requested tag")
+    lock = {"schema": 1, "tag": tag, "asset": console["name"], "sha256": console["sha256"]}
+    console_from_lock(lock)
+    path = root / CONSOLE_LOCK
+    if path.exists():
+        previous = console_from_lock(read_json(path))
+        require(previous["tag"] != tag or previous == console, "refusing to replace a pinned Console tag with different bytes")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+        subprocess.run([sys.executable, str(root / ".github/actions/setup/download_release_asset.py"),
+                        "--repository", "rustfs/console", "--tag", tag, "--asset", console["name"],
+                        "--sha256", console["sha256"], "--output", str(Path(temp) / "console.zip")], check=True)
+        updated = Path(temp) / path.name
+        write_json(updated, lock)
+        updated.replace(path)
 
 
 def release_asset(release, repository, name):
@@ -206,9 +258,7 @@ def validate_inputs(value):
             "candidate toolchain must be an exact stable Rust version")
     console = value["console"]
     require(isinstance(console, dict) and set(console) == {"tag", "name", "url", "sha256"}, "invalid Console identity")
-    normalized = console_asset({"draft": False, "prerelease": False, "tag_name": console["tag"],
-                                "assets": [{"name": console["name"], "browser_download_url": console["url"],
-                                            "digest": "sha256:" + str(console["sha256"])}]})
+    normalized = console_identity(console["tag"], console["name"], console["sha256"])
     require(normalized == console, "invalid pinned Console asset")
     require(isinstance(value["cli"], dict) and set(value["cli"]) == set(LINUX), "missing CLI platform")
     for asset in value["cli"].values():
@@ -220,7 +270,7 @@ def validate_inputs(value):
     return value
 
 
-def freeze(version, source_sha, workflow_sha, toolchain, release, run_id, run_number, cli, previous, ci, root=ROOT):
+def freeze(version, source_sha, workflow_sha, toolchain, run_id, run_number, cli, previous, ci, root=ROOT):
     require(VERSION.fullmatch(version) is not None, "invalid release version")
     source = tomllib.loads(git_file(source_sha, "Cargo.toml", root).decode())
     require(source["workspace"]["package"]["version"] == version, "Cargo workspace version differs from the target")
@@ -230,7 +280,7 @@ def freeze(version, source_sha, workflow_sha, toolchain, release, run_id, run_nu
     value = {"schema": SCHEMA, "version": version, "candidate_id": f"{version}-preview.{run_number}",
              "source_sha": source_sha, "workflow_sha": workflow_sha, "recipe_sha256": recipe,
              "lock_sha256": hashlib.sha256(git_file(source_sha, "Cargo.lock", root)).hexdigest(),
-             "plan_sha256": digest(plan), "toolchain": toolchain, "console": console_asset(release),
+             "plan_sha256": digest(plan), "toolchain": toolchain, "console": pinned_console(source_sha, root),
              "origin_run_id": run_id, "origin_run_number": run_number, "ci": ci,
              "cli": {target: release_asset(cli, "rustfs/cli", f"rustfs-cli-linux-{'amd64' if 'x86_64' in target else 'arm64'}{'-gnu' if target.endswith('gnu') else ''}-{cli['tag_name']}.tar.gz") for target in LINUX},
              "previous": release_asset(previous, REPOSITORY, f"rustfs-linux-x86_64-gnu-v{previous['tag_name'].lstrip('v')}.zip")}
@@ -409,8 +459,10 @@ def emit_output(name, value):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("pin-console")
+    p.add_argument("--tag", required=True)
     p = sub.add_parser("freeze")
-    for name in ("version", "source-sha", "workflow-sha", "toolchain", "console", "cli", "previous", "output"):
+    for name in ("version", "source-sha", "workflow-sha", "toolchain", "cli", "previous", "output"):
         p.add_argument("--" + name, required=True)
     p.add_argument("--run-id", type=int, required=True)
     p.add_argument("--run-number", type=int, required=True)
@@ -435,9 +487,11 @@ def main(argv=None):
     p.add_argument("--name", required=True)
     p.add_argument("--destination", required=True)
     args = parser.parse_args(argv)
-    if args.command == "freeze":
+    if args.command == "pin-console":
+        pin_console(args.tag)
+    elif args.command == "freeze":
         write_json(args.output, freeze(args.version, args.source_sha, args.workflow_sha, args.toolchain,
-                                      read_json(args.console), args.run_id, args.run_number, read_json(args.cli), read_json(args.previous),
+                                      args.run_id, args.run_number, read_json(args.cli), read_json(args.previous),
                                       {"run_id": args.ci_run_id, "run_attempt": args.ci_run_attempt}))
     elif args.command == "validate-inputs":
         inputs = validate_inputs(read_json(args.inputs))
@@ -445,6 +499,7 @@ def main(argv=None):
             head = command(["git", "rev-parse", "HEAD"], cwd=ROOT)
             require(head == inputs["source_sha"], "checkout differs from the frozen source")
             require(recipe_digest(head) == inputs["recipe_sha256"], "release recipe differs from frozen inputs")
+            require(pinned_console(head) == inputs["console"], "Console lock differs from frozen inputs")
             require(file_digest(ROOT / "Cargo.lock") == inputs["lock_sha256"], "dependency lock differs from frozen inputs")
         print(digest(inputs))
     elif args.command == "record":
