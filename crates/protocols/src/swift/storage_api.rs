@@ -35,10 +35,8 @@ pub(crate) use rustfs_ecstore::api::object::{
     WriteCompletion as SwiftWriteCompletion, notify_bucket_delete as notify_swift_bucket_delete,
 };
 pub(crate) use rustfs_ecstore::api::rio::{WriteEncryption as SwiftWriteEncryption, WritePlan as SwiftWritePlan};
-pub(crate) use rustfs_ecstore::api::runtime::{
-    notify_scanner_maintenance_change as notify_swift_scanner_maintenance_change,
-    object_store_handle as resolve_swift_object_store_handle,
-};
+pub(crate) use rustfs_ecstore::api::runtime::notify_scanner_maintenance_change as notify_swift_scanner_maintenance_change;
+use rustfs_ecstore::api::runtime::object_store_handle as resolve_swift_object_store_handle;
 use rustfs_ecstore::api::storage::ECStore as SwiftStore;
 use rustfs_gateway_types::cors_tagging::{PersistedTag as Tag, PersistedTagging as Tagging};
 pub(crate) use rustfs_gateway_types::persistence::PersistedBucketEncryptionConfiguration as SwiftBucketEncryptionConfig;
@@ -77,7 +75,7 @@ pub(crate) mod public_api {
         SwiftWriteCommitGuard, SwiftWriteCompletion, SwiftWritePlan, acquire_swift_self_copy_lock,
         get_authoritative_swift_bucket_tagging, get_swift_bucket_metadata, get_swift_bucket_sse_config, get_swift_bucket_usage,
         has_unreadable_swift_bucket_tagging, prepare_swift_get_object_reader, record_swift_bucket_object_delete_memory,
-        record_swift_bucket_object_write_memory, resolve_swift_object_store_handle, update_swift_bucket_tagging,
+        record_swift_bucket_object_write_memory, update_swift_bucket_tagging,
     };
 }
 
@@ -99,6 +97,11 @@ pub type SwiftGetObjectReader = <SwiftStore as storage_contracts::ObjectIO>::Get
 pub type SwiftObjectInfo = <SwiftStore as storage_contracts::ObjectOperations>::ObjectInfo;
 pub type SwiftObjectOptions = <SwiftStore as storage_contracts::ObjectOperations>::ObjectOptions;
 pub type SwiftPutObjReader = <SwiftStore as storage_contracts::ObjectIO>::PutObjectReader;
+
+pub(super) fn require_object_store() -> SwiftResult<Arc<SwiftStore>> {
+    resolve_swift_object_store_handle()
+        .ok_or_else(|| SwiftError::InternalServerError("Storage layer not initialized".to_string()))
+}
 
 pub(crate) async fn get_swift_bucket_metadata(bucket: &str) -> SwiftStorageResult<Arc<SwiftBucketMetadata>> {
     get_swift_bucket_metadata_from_backend(bucket).await

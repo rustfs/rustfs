@@ -58,10 +58,11 @@ use super::storage_api::error::{SwiftStorageError, is_swift_bucket_not_found, is
 use super::storage_api::object::{
     BucketOperations, BucketOptions, HTTPPreconditions, HTTPRangeSpec, ObjectIO as _, ObjectOperations as _,
 };
+use super::storage_api::require_object_store;
 use super::{
     SwiftError, SwiftResult, SwiftWriteCommitGuard, SwiftWriteCompletion, SwiftWritePlan, acquire_swift_self_copy_lock,
     prepare_swift_get_object_reader, record_swift_bucket_object_delete_memory, record_swift_bucket_object_write_memory,
-    resolve_swift_object_store_handle, validate_metadata,
+    validate_metadata,
 };
 use axum::http::HeaderMap;
 use rustfs_credentials::Credentials;
@@ -681,9 +682,7 @@ where
     };
 
     // 12. Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // 13. Verify bucket/container exists
     store.get_bucket_info(&bucket, &BucketOptions::default()).await.map_err(|e| {
@@ -873,9 +872,7 @@ where
     };
 
     // Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // Verify bucket/container exists (skip re-querying bucket info when the caller
     // already verified it and holds a self-copy lock that could share a lock key with `bucket`).
@@ -1007,9 +1004,7 @@ pub async fn get_object(
     let bucket = mapper.swift_to_s3_bucket(container, &project_id);
 
     // 5. Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // 6. Prepare object options
     let opts = SwiftObjectOptions::default();
@@ -1075,9 +1070,7 @@ pub async fn head_object(
     let bucket = mapper.swift_to_s3_bucket(container, &project_id);
 
     // 5. Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // 6. Prepare object options
     let opts = SwiftObjectOptions::default();
@@ -1132,9 +1125,7 @@ pub async fn delete_object(account: &str, container: &str, object: &str, credent
     let bucket = mapper.swift_to_s3_bucket(container, &project_id);
 
     // 5. Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // 6. Prepare object options for deletion
     let opts = SwiftObjectOptions::default();
@@ -1200,9 +1191,7 @@ pub async fn update_object_metadata(
     let bucket = mapper.swift_to_s3_bucket(container, &project_id);
 
     // 5. Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // 6. First, get the existing object info to verify it exists
     let opts = SwiftObjectOptions::default();
@@ -1381,9 +1370,7 @@ async fn copy_object_internal(
     let dst_bucket = mapper.swift_to_s3_bucket(dst_container, &dst_project_id);
 
     // 6. Get storage layer
-    let Some(store) = resolve_swift_object_store_handle() else {
-        return Err(SwiftError::InternalServerError("Storage layer not initialized".to_string()));
-    };
+    let store = require_object_store()?;
 
     // 7. Verify destination container exists BEFORE taking any object lock so
     // same-object copies whose key matches the bucket name cannot collide on lock keys.
