@@ -1544,8 +1544,8 @@ fn object_lambda_conditional_304_preserves_utf8_stored_headers() {
 }
 
 async fn object_lambda_conditional_304_preserves_utf8_stored_headers_case() {
-    use rustfs_ecstore::api::object::{ObjectOptions, PutObjReader};
-    use rustfs_storage_api::ObjectIO as _;
+    use crate::app::storage_api::test::contract::object::ObjectIO as _;
+    use crate::app::storage_api::test::{StorageObjectOptions, StoragePutObjReader};
     use std::collections::HashMap;
 
     let (env, stack_without_console, context) = Box::pin(build_typed_admin_fixture_with_context()).await;
@@ -1555,8 +1555,8 @@ async fn object_lambda_conditional_304_preserves_utf8_stored_headers_case() {
         .put_object(
             TYPED_ADMIN_ALLOWED_BUCKET,
             "utf8-conditional",
-            &mut PutObjReader::from_vec(b"payload".to_vec()),
-            &ObjectOptions {
+            &mut StoragePutObjReader::from_vec(b"payload".to_vec()),
+            &StorageObjectOptions {
                 user_defined: HashMap::from([
                     ("cache-control".to_owned(), cache_control.to_owned()),
                     ("content-location".to_owned(), content_location.to_owned()),
