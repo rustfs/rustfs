@@ -90,7 +90,7 @@ impl InventoryRuntime {
     }
 
     /// Optional billing reports share cancellation, never inventory delivery or its retry queue.
-    pub fn start_support_usage<F, Fut>(&mut self, config: HeartbeatConfig, sample: F)
+    pub fn start_support_usage<F, Fut>(&mut self, config: HeartbeatConfig, deployment: uuid::Uuid, sample: F)
     where
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Option<super::support_usage::UsageSnapshot>> + Send + 'static,
@@ -98,7 +98,9 @@ impl InventoryRuntime {
         if self.usage_task.is_none() && config.transport_enabled() {
             let shutdown = self.shutdown.clone();
             self.usage_task = Some(tokio::spawn(async move {
-                let _ = shutdown.run_until_cancelled(super::support_usage::run(config, sample)).await;
+                let _ = shutdown
+                    .run_until_cancelled(super::support_usage::run(config, deployment, sample))
+                    .await;
             }));
         }
     }

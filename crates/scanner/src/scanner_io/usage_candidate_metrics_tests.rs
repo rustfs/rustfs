@@ -211,6 +211,11 @@ fn usage_candidate_metrics_empty_namespace_does_not_make_missing_sources_authori
     let (candidate, expectation) = candidate.prepare(ScannerCycleStatus::Complete, &ScannerCyclePendingBuckets::new());
     assert_eq!(candidate.objects_total_count, 0);
     assert!(candidate.usage_snapshot_complete);
+    let coverage = candidate
+        .usage_snapshot_scan_coverage
+        .expect("empty namespace still covers one set");
+    assert_eq!((coverage.set_count, coverage.bucket_count), (1, 0));
+    assert_eq!(Some(coverage.measured_at), candidate.last_update);
     assert!(expectation.is_some());
 }
 

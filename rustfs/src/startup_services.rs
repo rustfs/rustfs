@@ -258,9 +258,16 @@ fn start_inventory_runtime(
     let fallback_node_count = node_count.unwrap_or_default();
     let fallback_drive_count = expected_drive_count.unwrap_or_default();
     let dynamic_store = store.dynamic_handle();
+    let usage = if std::env::var(support_usage::ENV_CAPACITY_REPORTING).as_deref() == Ok("true") && config.transport_enabled() {
+        store
+            .weak_instance_ctx()
+            .upgrade()
+            .and_then(|ctx| ctx.deployment_id())
+            .map(|deployment| (config.clone(), dynamic_store.clone(), deployment))
+    } else {
+        None
+    };
     drop(store);
-    let usage = (std::env::var(support_usage::ENV_CAPACITY_REPORTING).as_deref() == Ok("true") && config.transport_enabled())
-        .then(|| (config.clone(), dynamic_store.clone()));
     let mut inventory = spawn_inventory_runtime(Some(config), InventorySchedule::default(), shutdown, move || {
         let live_store = dynamic_store.current();
         async move {
@@ -272,14 +279,18 @@ fn start_inventory_runtime(
         }
     })
     .map_err(std::io::Error::other)?;
-    if let (Some(runtime), Some((config, dynamic_store))) = (&mut inventory, usage) {
-        runtime.start_support_usage(config, move || {
+    if let (Some(runtime), Some((config, dynamic_store, deployment))) = (&mut inventory, usage) {
+        runtime.start_support_usage(config, deployment, move || {
             let store = dynamic_store.current();
             async move {
-                let deployment = store.weak_instance_ctx().upgrade()?.deployment_id()?;
-                let (nodes, _) = store.active_topology_node_and_drive_counts()?;
-                let info = load_data_usage_from_backend(store).await.ok()?;
-                support_usage_snapshot(&info, deployment, nodes)
+                let info = load_data_usage_from_backend(store.clone()).await.ok()?;
+                // Exclude a cutover only while capturing the immutable endpoint snapshot.
+                let endpoints = {
+                    let _pin = store.try_pin_topology()?;
+                    store.instance_endpoint_snapshot()?
+                };
+                let sets = endpoints.0.iter().map(|pool| pool.set_count).collect::<Vec<_>>();
+                support_usage_snapshot(&info, endpoints.get_nodes().len(), &sets)
             }
         });
     }
@@ -288,42 +299,93 @@ fn start_inventory_runtime(
 
 fn support_usage_snapshot(
     info: &rustfs_data_usage::DataUsageInfo,
-    deployment_id: uuid::Uuid,
     nodes: usize,
+    sets_per_pool: &[usize],
 ) -> Option<support_usage::UsageSnapshot> {
     if !info.is_completed_usage_baseline()
         || info.usage_snapshot_converged != Some(true)
-        || info.scanner_epoch.is_none()
-        || info.scanner_cycle.is_none()
+        || sets_per_pool.is_empty()
+        || sets_per_pool.contains(&0)
         || info.usage_snapshot_pending_bucket_count != 0
         || !info.usage_snapshot_pending_buckets.is_empty()
-        || (info.buckets_usage.is_empty()
-            && (!info.usage_snapshot_set_states.is_empty() || info.usage_snapshot_initial_view_version != Some(1)))
     {
         return None;
     }
-    // Namespace changes can advance the root timestamp without measuring the surviving buckets.
-    let mut measured_at = info.last_update?;
+    let cycle = info.scanner_cycle?;
+    let fence = info.scanner_epoch?;
+    // Namespace cleanup can advance the revision by just one tick on a slow node.
+    // Match the original root exactly, independently of bucket certification wall clocks.
+    let coverage = info.usage_snapshot_scan_coverage?;
+    let total_sets = sets_per_pool
+        .iter()
+        .try_fold(0_usize, |total, count| total.checked_add(*count))?;
+    if info.last_update != Some(coverage.measured_at)
+        || info.buckets_count != coverage.bucket_count
+        || total_sets != usize::try_from(coverage.set_count).ok()?
+    {
+        return None;
+    }
+    let measured_at = coverage.measured_at;
+    let node_count = u32::try_from(nodes).ok().filter(|n| *n > 0)?;
+    let states = &info.usage_snapshot_set_states;
+    // The scanner publishes no set rows for a verified empty namespace. Deleting the last bucket leaves rows behind.
+    if info.buckets_usage.is_empty() {
+        return (states.is_empty() && info.usage_snapshot_initial_view_version == Some(1) && info.objects_total_size == 0)
+            .then_some(support_usage::UsageSnapshot {
+                measured_at,
+                used_bytes: 0,
+                node_count,
+            });
+    }
+    // A leader handoff advances only the root fence. All sets and buckets must still prove a single publication.
+    let first = states.first()?;
+    let epoch = first.scanner_epoch?;
+    let plan = first.scan_plan_digest?;
+    if epoch > fence {
+        return None;
+    }
+    // The scanner stores these rows sorted by pool and set. A pre-expansion snapshot cannot cover a new pool.
+    let mut states = states.iter();
+    for (pool, count) in sets_per_pool.iter().enumerate() {
+        for set in 0..*count {
+            let state = states.next()?;
+            if usize::try_from(state.pool_index).ok()? != pool
+                || usize::try_from(state.set_index).ok()? != set
+                || !state.complete
+                || state.tombstone
+                || state.observation_only
+                || state.scanner_epoch != Some(epoch)
+                || state.scanner_cycle != Some(cycle)
+                || state.scan_plan_digest != Some(plan)
+            {
+                return None;
+            }
+        }
+    }
+    if states.next().is_some() {
+        return None;
+    }
     let mut used_bytes = 0_u64;
     for bucket in info.buckets_usage.values() {
         let proof = bucket.usage_certification?;
         if bucket.usage_value_state != Some(rustfs_data_usage::BucketUsageValueState::Certified)
-            || Some(proof.epoch) != info.scanner_epoch
-            || Some(proof.cycle) != info.scanner_cycle
+            || proof.epoch != epoch
+            || proof.cycle != cycle
+            || measured_at
+                .duration_since(proof.certified_at)
+                .is_ok_and(|skew| skew > support_usage::MAX_CLOCK_SKEW)
         {
             return None;
         }
-        measured_at = measured_at.min(proof.certified_at);
         used_bytes = used_bytes.checked_add(bucket.size)?;
     }
     if used_bytes != info.objects_total_size {
         return None;
     }
     Some(support_usage::UsageSnapshot {
-        deployment_id,
         measured_at,
         used_bytes,
-        node_count: u32::try_from(nodes).ok().filter(|n| *n > 0)?,
+        node_count,
     })
 }
 
@@ -508,7 +570,6 @@ mod tests {
 
     #[test]
     fn support_usage_requires_a_complete_consistent_scanner_snapshot() {
-        let deployment = uuid::Uuid::new_v4();
         let measured = std::time::SystemTime::now();
         let mut info = rustfs_data_usage::DataUsageInfo {
             last_update: Some(measured),
@@ -519,13 +580,21 @@ mod tests {
             usage_snapshot_converged: Some(true),
             ..Default::default()
         };
-        let sample = |info: &rustfs_data_usage::DataUsageInfo| support_usage_snapshot(info, deployment, 3);
+        let sample = |info: &rustfs_data_usage::DataUsageInfo| support_usage_snapshot(info, 3, &[1]);
+        assert!(sample(&info).is_none(), "legacy snapshot without topology proof");
+        info.usage_snapshot_scan_coverage = Some(rustfs_data_usage::DataUsageScanCoverage {
+            measured_at: measured,
+            bucket_count: 0,
+            set_count: 1,
+        });
         assert_eq!(sample(&info).unwrap().used_bytes, 0);
+        assert!(support_usage_snapshot(&info, 4, &[1, 1]).is_none());
         // Deleting the last bucket from a non-empty scan leaves its set states behind.
         info.usage_snapshot_set_states.push(Default::default());
         assert!(sample(&info).is_none());
         info.usage_snapshot_set_states.clear();
         info.buckets_count = 1;
+        info.usage_snapshot_scan_coverage.as_mut().unwrap().bucket_count = 1;
         info.objects_total_size = 45;
         assert!(sample(&info).is_none());
         info.buckets_usage.insert(
@@ -542,9 +611,74 @@ mod tests {
             certified_at: measured,
         };
         info.buckets_usage.get_mut("bucket").unwrap().certify(proof);
+        assert!(sample(&info).is_none());
+        info.usage_snapshot_set_states
+            .push(rustfs_data_usage::DataUsageSnapshotSetState {
+                scanner_cycle: Some(4),
+                scanner_epoch: Some(1),
+                scan_plan_digest: Some([1; 32]),
+                complete: true,
+                ..Default::default()
+            });
         let report = sample(&info).unwrap();
         assert_eq!((report.measured_at, report.node_count, report.used_bytes), (measured, 3, 45));
-        assert!(support_usage_snapshot(&info, deployment, 0).is_none());
+        let mut adjusted = info.clone();
+        adjusted
+            .buckets_usage
+            .get_mut("bucket")
+            .unwrap()
+            .certify(rustfs_data_usage::BucketUsageCertification {
+                certified_at: measured - std::time::Duration::from_secs(5),
+                ..proof
+            });
+        assert_eq!(sample(&adjusted).expect("bounded clock adjustment").measured_at, measured);
+        adjusted
+            .buckets_usage
+            .get_mut("bucket")
+            .unwrap()
+            .certify(rustfs_data_usage::BucketUsageCertification {
+                certified_at: measured - std::time::Duration::from_secs(61),
+                ..proof
+            });
+        assert!(sample(&adjusted).is_none());
+        assert!(support_usage_snapshot(&info, 0, &[1]).is_none());
+        assert!(support_usage_snapshot(&info, 3, &[]).is_none());
+        assert!(support_usage_snapshot(&info, 3, &[0]).is_none());
+        // A handoff fences the root without changing the completed scan.
+        info.scanner_epoch = Some(2);
+        assert_eq!(sample(&info).expect("previous complete epoch").measured_at, measured);
+        info.scanner_epoch = Some(0);
+        assert!(sample(&info).is_none());
+        info.scanner_epoch = Some(2);
+        assert!(support_usage_snapshot(&info, 4, &[1, 1]).is_none());
+        assert!(support_usage_snapshot(&info, 4, &[2]).is_none());
+        let mut expanded = info.clone();
+        expanded.usage_snapshot_scan_coverage.as_mut().unwrap().set_count = 2;
+        assert!(support_usage_snapshot(&expanded, 4, &[1, 1]).is_none());
+        expanded
+            .usage_snapshot_set_states
+            .push(rustfs_data_usage::DataUsageSnapshotSetState {
+                pool_index: 1,
+                ..info.usage_snapshot_set_states[0].clone()
+            });
+        let after_expansion = |info: &rustfs_data_usage::DataUsageInfo| support_usage_snapshot(info, 4, &[1, 1]);
+        assert_eq!(after_expansion(&expanded).expect("two complete pools").node_count, 4);
+        assert!(sample(&expanded).is_none());
+        let changes: [fn(&mut rustfs_data_usage::DataUsageSnapshotSetState); 8] = [
+            |s| s.pool_index = 0,
+            |s| s.set_index = 1,
+            |s| s.scanner_epoch = Some(2),
+            |s| s.scanner_cycle = Some(3),
+            |s| s.scan_plan_digest = Some([2; 32]),
+            |s| s.complete = false,
+            |s| s.tombstone = true,
+            |s| s.observation_only = true,
+        ];
+        for change in changes {
+            let mut invalid = expanded.clone();
+            change(&mut invalid.usage_snapshot_set_states[1]);
+            assert!(after_expansion(&invalid).is_none());
+        }
         for invalid in [
             rustfs_data_usage::DataUsageInfo {
                 usage_snapshot_observational: true,
@@ -572,18 +706,32 @@ mod tests {
     }
 
     #[test]
-    fn support_usage_root_rewrite_does_not_refresh_bucket_certification() {
-        use rustfs_data_usage::{BucketUsageCertification, BucketUsageInfo, BucketUsageValueState, DataUsageInfo};
+    fn support_usage_rejects_post_delete_totals_until_recertified() {
+        use rustfs_data_usage::{
+            BucketUsageCertification, BucketUsageInfo, BucketUsageValueState, DataUsageInfo, DataUsageSnapshotSetState,
+        };
         let now = std::time::SystemTime::now();
-        let old = now - std::time::Duration::from_secs(25 * 3600);
+        let old = now - std::time::Duration::from_secs(1);
         let mut info = DataUsageInfo {
-            last_update: Some(now),
+            last_update: Some(old),
             scanner_cycle: Some(4),
-            scanner_epoch: Some(1),
+            scanner_epoch: Some(2),
+            usage_snapshot_scan_coverage: Some(rustfs_data_usage::DataUsageScanCoverage {
+                measured_at: old,
+                bucket_count: 2,
+                set_count: 1,
+            }),
+            usage_snapshot_set_states: vec![DataUsageSnapshotSetState {
+                scanner_epoch: Some(1),
+                scanner_cycle: Some(4),
+                scan_plan_digest: Some([1; 32]),
+                complete: true,
+                ..Default::default()
+            }],
             usage_snapshot_complete: true,
             usage_snapshot_converged: Some(true),
-            buckets_count: 1,
-            objects_total_size: 45,
+            buckets_count: 2,
+            objects_total_size: 90,
             ..Default::default()
         };
         let mut bucket = BucketUsageInfo {
@@ -593,16 +741,46 @@ mod tests {
         bucket.certify(BucketUsageCertification {
             epoch: 1,
             cycle: 4,
-            certified_at: old,
+            certified_at: old + std::time::Duration::from_millis(20),
         });
+        info.buckets_usage.insert("deleted".into(), bucket.clone());
         info.buckets_usage.insert("remaining".into(), bucket);
-        let deployment = uuid::Uuid::new_v4();
-        assert_eq!(support_usage_snapshot(&info, deployment, 1).unwrap().measured_at, old);
+        let sample = |info: &DataUsageInfo| support_usage_snapshot(info, 1, &[1]);
+        assert_eq!(sample(&info).expect("intact original scan").used_bytes, 90);
+        info.buckets_usage
+            .get_mut("deleted")
+            .unwrap()
+            .usage_certification
+            .as_mut()
+            .unwrap()
+            .epoch = 2;
+        assert!(sample(&info).is_none());
+        info.buckets_usage.remove("deleted");
+        info.buckets_count = 1;
+        info.objects_total_size = 45;
+        assert!(sample(&info).is_none());
+        info.last_update = Some(old + std::time::Duration::from_nanos(100));
+        info.usage_snapshot_scan_coverage.as_mut().unwrap().bucket_count = 1;
+        assert!(sample(&info).is_none());
+        info.last_update = Some(now);
+        assert!(sample(&info).is_none());
+        info.usage_snapshot_scan_coverage.as_mut().unwrap().measured_at = now;
+        info.buckets_usage
+            .get_mut("remaining")
+            .unwrap()
+            .certify(BucketUsageCertification {
+                epoch: 2,
+                cycle: 5,
+                certified_at: now,
+            });
+        assert!(sample(&info).is_none());
         info.scanner_cycle = Some(5);
-        assert!(support_usage_snapshot(&info, deployment, 1).is_none());
-        info.scanner_cycle = Some(4);
+        assert!(sample(&info).is_none());
+        info.usage_snapshot_set_states[0].scanner_epoch = Some(2);
+        info.usage_snapshot_set_states[0].scanner_cycle = Some(5);
+        assert_eq!(sample(&info).expect("new complete cycle").used_bytes, 45);
         info.buckets_usage.get_mut("remaining").unwrap().usage_value_state = Some(BucketUsageValueState::Carried);
-        assert!(support_usage_snapshot(&info, deployment, 1).is_none());
+        assert!(sample(&info).is_none());
     }
 
     #[tokio::test]

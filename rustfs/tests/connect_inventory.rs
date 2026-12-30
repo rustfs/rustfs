@@ -215,10 +215,15 @@ impl Drop for TestServer {
 }
 
 async fn server(pki: &TestPki, replies: Vec<Reply>) -> TestServer {
-    test_server(pki, replies, false).await
+    test_server(pki, replies, false, None).await
 }
 
-async fn test_server(pki: &TestPki, replies: Vec<Reply>, usage: bool) -> TestServer {
+async fn test_server(
+    pki: &TestPki,
+    replies: Vec<Reply>,
+    usage: bool,
+    revoke_on_challenge: Option<std::path::PathBuf>,
+) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
     let address = listener.local_addr().expect("server address");
     let acceptor = TlsAcceptor::from(Arc::new(pki.server_config()));
@@ -235,17 +240,29 @@ async fn test_server(pki: &TestPki, replies: Vec<Reply>, usage: bool) -> TestSer
             let acceptor = acceptor.clone();
             let replies = replies.clone();
             let seen = captured.clone();
+            let revoke_on_challenge = revoke_on_challenge.clone();
             tokio::spawn(async move {
                 let Ok(stream) = acceptor.accept(stream).await else { return };
                 let service = service_fn(move |request: Request<hyper::body::Incoming>| {
                     let replies = replies.clone();
                     let seen = seen.clone();
+                    let revoke_on_challenge = revoke_on_challenge.clone();
                     async move {
                         let path = request.uri().path().to_owned();
                         let body = request.into_body().collect().await.expect("request body").to_bytes();
                         let request: Value = serde_json::from_slice(&body).expect("request JSON");
                         if usage && path == format!("/agent/clusters/{CLUSTER_UID}/supportUsage:challenge") {
                             assert_eq!(request.as_object().unwrap().len(), 2);
+                            if let Some(file) = revoke_on_challenge {
+                                fs::remove_file(file).expect("remove the test credential during the challenge");
+                                seen.send_modify(|requests| requests.push(request));
+                                return Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::UNAUTHORIZED)
+                                        .body(Full::new(Bytes::from("{}")))
+                                        .expect("challenge refusal"),
+                                );
+                            }
                             let challenge = json!({
                                 "protocolVersion":"v1", "requestId":request["requestId"], "sequence":7,
                                 "challenge":"1".repeat(64), "periodId":"a".repeat(32)
@@ -521,9 +538,25 @@ async fn connect_inventory_rejects_deserialized_invalid_snapshots_before_state_o
 
 #[tokio::test]
 async fn connect_support_usage_reports_over_mtls_while_inventory_is_pending() {
+    check_usage_revocation(false).await;
+}
+
+#[tokio::test]
+async fn connect_support_usage_stops_on_a_denied_challenge_even_if_credentials_disappear() {
+    check_usage_revocation(true).await;
+}
+
+async fn check_usage_revocation(revoke_on_challenge: bool) {
     let pki = TestPki::new();
-    let peer = test_server(&pki, vec![Reply::error(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE")], true).await;
     let temp = safe_tempdir();
+    let credential = temp.path().join("credential/device.crt.json");
+    let peer = test_server(
+        &pki,
+        vec![Reply::error(StatusCode::FORBIDDEN, "DEVICE_REVOKED")],
+        true,
+        revoke_on_challenge.then(|| credential.clone()),
+    )
+    .await;
     let shutdown = CancellationToken::new();
     let settings = config(&temp, &pki, &peer);
     let mut runtime = spawn_inventory_runtime(Some(settings.clone()), schedule(), &shutdown, std::future::pending)
@@ -531,22 +564,52 @@ async fn connect_support_usage_reports_over_mtls_while_inventory_is_pending() {
         .expect("configured inventory");
     let measured_at = std::time::SystemTime::now() - Duration::from_secs(10);
     let deployment_id = uuid::Uuid::new_v4();
-    runtime.start_support_usage(settings, move || {
+    let samples = Arc::new(AtomicUsize::new(0));
+    let sampled = samples.clone();
+    let (lifetime, stopped) = tokio::sync::oneshot::channel::<()>();
+    let skipped = Arc::new(tokio::sync::Notify::new());
+    let missing = skipped.clone();
+    tokio::time::pause();
+    runtime.start_support_usage(settings, deployment_id, move || {
+        let _keep_alive = &lifetime;
+        if sampled.fetch_add(1, Ordering::Relaxed) == 0 {
+            missing.notify_one();
+            return std::future::ready(None);
+        }
         std::future::ready(Some(rustfs::connect::support_usage::UsageSnapshot {
-            deployment_id,
             measured_at,
             node_count: 2,
             used_bytes: 25_000_000_000_001,
         }))
     });
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(961), skipped.notified())
+        .await
+        .expect("first phased sample");
+    assert!(started.elapsed() >= Duration::from_secs(60));
+    assert!(peer.seen.borrow().is_empty(), "no challenge without a measurement");
+    tokio::time::advance(Duration::from_secs(961)).await;
+    tokio::time::resume();
     let report = peer.first_request().await;
-    assert_eq!(report["deploymentId"], deployment_id.to_string());
-    assert_eq!(report["measuredAt"], measured_at.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
-    assert_eq!(report["usedBytes"], "25000000000001");
-    assert_eq!(report["nodeCount"], 2);
-    assert_eq!(report["sequence"], 7);
-    assert_eq!(report["challenge"], "1".repeat(64));
-    assert_eq!(report["periodId"], "a".repeat(32));
+    if revoke_on_challenge {
+        assert_eq!(report["protocolVersion"], "v1");
+        assert!(report.get("usedBytes").is_none());
+        assert!(!credential.exists());
+    } else {
+        assert_eq!(report["deploymentId"], deployment_id.to_string());
+        assert_eq!(report["measuredAt"], measured_at.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
+        assert_eq!(report["usedBytes"], "25000000000001");
+        assert_eq!(report["nodeCount"], 2);
+        assert_eq!(report["sequence"], 7);
+        assert_eq!(report["challenge"], "1".repeat(64));
+        assert_eq!(report["periodId"], "a".repeat(32));
+    }
+    tokio::time::timeout(INVENTORY_STATUS_WAIT_TIMEOUT, stopped)
+        .await
+        .expect("revoking the reporter must drop its sampler")
+        .expect_err("sampler lifetime ends without sending");
+    assert_eq!(samples.load(Ordering::Relaxed), 2);
+    assert!(!shutdown.is_cancelled());
     tokio::time::timeout(INVENTORY_STATUS_WAIT_TIMEOUT, runtime.shutdown())
         .await
         .expect("independent shutdown");

@@ -22,15 +22,15 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config::HeartbeatConfig;
-use crate::telemetry::{TelemetryDelivery, TelemetryTransport};
+use crate::telemetry::{TelemetryDelivery, TelemetryError, TelemetryTransport};
 
 pub const ENV_CAPACITY_REPORTING: &str = "RUSTFS_CONNECT_CAPACITY_REPORTING";
 const CADENCE: Duration = Duration::from_secs(900);
 const MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+pub const MAX_CLOCK_SKEW: Duration = Duration::from_secs(60);
 
 /// The persisted scanner timestamp must travel with the total, even on retries.
 pub struct UsageSnapshot {
-    pub deployment_id: Uuid,
     pub measured_at: SystemTime,
     pub used_bytes: u64,
     pub node_count: u32,
@@ -81,17 +81,23 @@ struct Report {
 }
 
 impl UsageSnapshot {
-    fn report(self, challenge: Challenge, now: SystemTime) -> Option<Report> {
-        if self.node_count == 0
-            || !matches!(self.deployment_id.get_version_num(), 4 | 7)
-            || self.deployment_id.get_variant() != uuid::Variant::RFC4122
-            || now.duration_since(self.measured_at).ok()? > MAX_AGE
-        {
+    fn ready_in(&self, now: SystemTime) -> Option<Duration> {
+        if self.node_count == 0 || self.measured_at < UNIX_EPOCH {
+            return None;
+        }
+        match now.duration_since(self.measured_at) {
+            Ok(age) => (age <= MAX_AGE).then_some(Duration::ZERO),
+            Err(skew) => (skew.duration() <= MAX_CLOCK_SKEW).then_some(skew.duration()),
+        }
+    }
+
+    fn report(self, deployment: Uuid, challenge: Challenge, now: SystemTime) -> Option<Report> {
+        if !self.ready_in(now)?.is_zero() {
             return None;
         }
         Some(Report {
             challenge,
-            deployment_id: self.deployment_id.to_string(),
+            deployment_id: deployment.to_string(),
             measured_at: self.measured_at.duration_since(UNIX_EPOCH).ok()?.as_secs(),
             used_bytes: self.used_bytes.to_string(),
             node_count: self.node_count,
@@ -99,24 +105,43 @@ impl UsageSnapshot {
     }
 }
 
-async fn send<F, Fut>(transport: &TelemetryTransport, sample: &F) -> Option<Uuid>
+#[derive(Debug, PartialEq, Eq)]
+enum DeliveryFailure {
+    Deferred,
+    AuthenticationStopped,
+}
+
+fn accepted(delivery: Result<TelemetryDelivery, TelemetryError>) -> Result<Vec<u8>, DeliveryFailure> {
+    match delivery {
+        Ok(TelemetryDelivery::Accepted { body, .. }) => Ok(body),
+        Ok(TelemetryDelivery::AuthenticationStopped { .. }) => Err(DeliveryFailure::AuthenticationStopped),
+        _ => Err(DeliveryFailure::Deferred),
+    }
+}
+
+async fn send<F, Fut>(transport: &TelemetryTransport, deployment: Uuid, sample: &F) -> Result<(), DeliveryFailure>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = Option<UsageSnapshot>>,
 {
+    let snapshot = sample().await.ok_or(DeliveryFailure::Deferred)?;
+    let delay = snapshot.ready_in(SystemTime::now()).ok_or(DeliveryFailure::Deferred)?;
+    if !delay.is_zero() {
+        // Wait for a follower's clock to catch up before acquiring a short-lived challenge.
+        // Connect rejects future timestamps. Never rewrite the scanner's measurement time.
+        tokio::time::sleep(delay).await;
+    }
     let request = Request {
         protocol_version: "v1",
         request_id: Uuid::new_v4().to_string(),
     };
-    let TelemetryDelivery::Accepted { body, .. } = transport.post("supportUsage:challenge", &request).await.ok()? else {
-        return None;
-    };
-    let challenge = Challenge::parse(&body, &request)?;
-    let snapshot = sample().await?;
-    let deployment = snapshot.deployment_id;
-    let report = snapshot.report(challenge, SystemTime::now())?;
-    let _ = transport.post("supportUsage:report", &report).await;
-    Some(deployment)
+    let body = accepted(transport.post_once("supportUsage:challenge", &request).await)?;
+    let challenge = Challenge::parse(&body, &request).ok_or(DeliveryFailure::Deferred)?;
+    let report = snapshot
+        .report(deployment, challenge, SystemTime::now())
+        .ok_or(DeliveryFailure::Deferred)?;
+    accepted(transport.post_once("supportUsage:report", &report).await)?;
+    Ok(())
 }
 
 // Nodes in a deployment read the same scan together, even after a rolling restart.
@@ -132,23 +157,28 @@ fn next_interval(deployment: Uuid, now: SystemTime) -> Duration {
     }
 }
 
-pub(crate) async fn run<F, Fut>(config: HeartbeatConfig, sample: F)
+fn valid_deployment(id: Uuid) -> bool {
+    matches!(id.get_version_num(), 4 | 7) && id.get_variant() == uuid::Variant::RFC4122
+}
+
+pub(crate) async fn run<F, Fut>(config: HeartbeatConfig, deployment: Uuid, sample: F)
 where
     F: Fn() -> Fut,
     Fut: Future<Output = Option<UsageSnapshot>>,
 {
+    if !valid_deployment(deployment) {
+        return;
+    }
     let Ok(transport) = TelemetryTransport::new(config) else {
         return;
     };
     loop {
-        // Keep reads and delivery outside startup, heartbeat, inventory and S3 request paths.
-        let delay = tokio::time::timeout(Duration::from_secs(60), send(&transport, &sample))
-            .await
-            .ok()
-            .flatten()
-            .map(|id| next_interval(id, SystemTime::now()))
-            .unwrap_or(CADENCE);
-        tokio::time::sleep(delay).await;
+        // Phase the first read as well as retries. A retry always takes a new sample.
+        tokio::time::sleep(next_interval(deployment, SystemTime::now())).await;
+        let result = tokio::time::timeout(MAX_CLOCK_SKEW + Duration::from_secs(60), send(&transport, deployment, &sample)).await;
+        if matches!(result, Ok(Err(DeliveryFailure::AuthenticationStopped))) {
+            return;
+        }
     }
 }
 
@@ -177,7 +207,6 @@ mod tests {
 
     fn sample(measured_at: SystemTime) -> UsageSnapshot {
         UsageSnapshot {
-            deployment_id: Uuid::new_v4(),
             used_bytes: u64::MAX,
             node_count: 3,
             measured_at,
@@ -203,13 +232,15 @@ mod tests {
         let wire = serde_json::to_vec(&response).unwrap();
         let now = UNIX_EPOCH + Duration::from_secs(2_000_000);
         let snapshot = sample(now - Duration::from_secs(42));
-        let deployment_id = snapshot.deployment_id.to_string();
-        let report = snapshot.report(Challenge::parse(&wire, &request).unwrap(), now).unwrap();
+        let deployment_id = Uuid::new_v4();
+        let report = snapshot
+            .report(deployment_id, Challenge::parse(&wire, &request).unwrap(), now)
+            .unwrap();
         assert_eq!(
             json!(report),
             json!({
                 "protocolVersion":"v1", "requestId":request.request_id, "sequence":1,
-                "challenge":reply.challenge, "periodId":reply.period_id, "deploymentId":deployment_id,
+                "challenge":reply.challenge, "periodId":reply.period_id, "deploymentId":deployment_id.to_string(),
                 "measuredAt":1_999_958, "usedBytes":"18446744073709551615", "nodeCount":3
             })
         );
@@ -218,15 +249,63 @@ mod tests {
     #[test]
     fn suppress_stale_future_or_unidentified_cluster_measurements() {
         let now = SystemTime::now();
+        let id = Uuid::new_v4();
         for at in [now + Duration::from_secs(1), now - MAX_AGE - Duration::from_secs(1)] {
-            assert!(sample(at).report(challenge(&request()), now).is_none());
+            assert!(sample(at).report(id, challenge(&request()), now).is_none());
         }
-        let mut unknown = sample(now);
-        unknown.deployment_id = Uuid::nil();
-        assert!(unknown.report(challenge(&request()), now).is_none());
+        assert!(valid_deployment(id));
+        assert!(!valid_deployment(Uuid::nil()));
+        assert!(!valid_deployment(Uuid::from_u128(4 << 76)));
         let mut none = sample(now);
         none.node_count = 0;
-        assert!(none.report(challenge(&request()), now).is_none());
+        assert!(none.ready_in(now).is_none());
+        assert!(none.report(id, challenge(&request()), now).is_none());
+    }
+
+    #[test]
+    fn a_slow_follower_waits_only_for_bounded_clock_skew_and_preserves_scan_time() {
+        let now = UNIX_EPOCH + Duration::from_secs(2_000_000);
+        assert_eq!(sample(now - MAX_AGE).ready_in(now), Some(Duration::ZERO));
+        assert_eq!(sample(now - MAX_AGE - Duration::from_millis(1)).ready_in(now), None);
+        assert_eq!(sample(now + MAX_CLOCK_SKEW + Duration::from_millis(1)).ready_in(now), None);
+        for skew in [Duration::from_millis(1), MAX_CLOCK_SKEW] {
+            let at = now + skew;
+            let snapshot = sample(at);
+            assert_eq!(snapshot.ready_in(now), Some(skew));
+            let sent = snapshot
+                .report(Uuid::new_v4(), challenge(&request()), at)
+                .expect("clock caught up");
+            assert_eq!(sent.measured_at, at.duration_since(UNIX_EPOCH).expect("valid scan time").as_secs());
+        }
+    }
+
+    #[test]
+    fn only_accepted_responses_advance_delivery_and_revocation_stops_it() {
+        for status in [401, 403] {
+            assert_eq!(
+                accepted(Ok(TelemetryDelivery::AuthenticationStopped { status, reason: None })),
+                Err(DeliveryFailure::AuthenticationStopped)
+            );
+        }
+        assert_eq!(
+            accepted(Ok(TelemetryDelivery::Retry { retry_after: None })),
+            Err(DeliveryFailure::Deferred)
+        );
+        assert_eq!(
+            accepted(Ok(TelemetryDelivery::Rejected {
+                status: 409,
+                reason: None
+            })),
+            Err(DeliveryFailure::Deferred)
+        );
+        assert_eq!(accepted(Err(TelemetryError::Endpoint)), Err(DeliveryFailure::Deferred));
+        assert_eq!(
+            accepted(Ok(TelemetryDelivery::Accepted {
+                cluster_name: String::new(),
+                body: vec![1]
+            })),
+            Ok(vec![1])
+        );
     }
 
     proptest! {
