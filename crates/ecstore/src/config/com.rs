@@ -601,15 +601,7 @@ async fn read_config_with_metadata_inner<S>(
     max_bytes: Option<usize>,
 ) -> Result<(Vec<u8>, ObjectInfo)>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        >,
+    S: EcstoreObjectIO,
 {
     let h = HeaderMap::new();
     let read = api.get_object_reader(RUSTFS_META_BUCKET, file, None, h, opts);
@@ -816,15 +808,7 @@ pub(crate) async fn save_config_with_opts_and_metadata<S>(
     opts: &ObjectOptions,
 ) -> Result<ObjectInfo>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        >,
+    S: EcstoreObjectIO,
 {
     save_config_with_opts_inner(api, file, data, opts, true).await
 }
@@ -837,15 +821,7 @@ async fn save_config_with_opts_inner<S>(
     log_error: bool,
 ) -> Result<ObjectInfo>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        >,
+    S: EcstoreObjectIO,
 {
     let mut put_data = PutObjReader::from_vec(data);
     let write = api.put_object(RUSTFS_META_BUCKET, file, &mut put_data, opts);
@@ -2478,16 +2454,7 @@ async fn read_config_without_migrate_inner<S>(
     write_guard: Option<&crate::object_api::WriteCommitGuard>,
 ) -> Result<Config>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        > + StorageAdminApi
-        + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
+    S: EcstoreObjectIO + StorageAdminApi + NamespaceLocking<Error = Error, NamespaceLock = rustfs_lock::NamespaceLockWrapper>,
 {
     let config_file = server_config_path();
 
@@ -3044,15 +3011,7 @@ async fn save_server_config_snapshot_bytes<S>(
     snapshot: &ServerConfigSnapshot,
 ) -> Result<ServerConfigSaveResult>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        >,
+    S: EcstoreObjectIO,
 {
     snapshot.ensure_lock_held()?;
     let config_file = server_config_path();
@@ -3114,15 +3073,7 @@ where
 
 async fn save_server_config_inner<S>(api: Arc<S>, cfg: &Config, guard: &crate::object_api::WriteCommitGuard) -> Result<()>
 where
-    S: ObjectIO<
-            Error = Error,
-            RangeSpec = HTTPRangeSpec,
-            HeaderMap = HeaderMap,
-            ObjectOptions = ObjectOptions,
-            ObjectInfo = ObjectInfo,
-            GetObjectReader = GetObjectReader,
-            PutObjectReader = PutObjReader,
-        >,
+    S: EcstoreObjectIO,
 {
     let config_file = get_config_file();
     let existing = match read_config_no_lock(api.clone(), &config_file).await {
