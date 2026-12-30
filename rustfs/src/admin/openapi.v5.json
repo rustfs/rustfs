@@ -17655,6 +17655,7 @@
           "properties": {
             "startTime": {"type":"string","format":"date-time"},
             "objectsDecommissioned": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
+            "unresolvedEntryCount": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
             "objectsDecommissionedFailed": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
             "bytesDecommissionedFailed": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
             "state": {
@@ -17727,6 +17728,8 @@
                 "UNKNOWN"
               ]
             },
+            "movedObjects": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
+            "movedVersions": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"},
             "movedBytes": {
               "type": "string",
               "pattern": "^(0|[1-9][0-9]{0,19})$"
