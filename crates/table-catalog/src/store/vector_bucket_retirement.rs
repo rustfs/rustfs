@@ -91,6 +91,21 @@ impl TableCatalogObjectPaths {
     }
 }
 
+// Only pre-mutation reads may produce this signal. A later write failure must
+// remain visible even if the bucket is retired before the worker returns.
+#[derive(Debug, thiserror::Error)]
+#[error("the maintenance bucket was retired")]
+struct RetiredMaintenanceBucket(BucketHandle);
+
+impl TableCatalogStoreError {
+    pub(crate) fn retired_maintenance_bucket(&self) -> Option<&BucketHandle> {
+        match self {
+            Self::Io { source, .. } => source.downcast_ref::<RetiredMaintenanceBucket>().map(|retired| &retired.0),
+            _ => None,
+        }
+    }
+}
+
 struct CatalogBucketRetirementAuthority {
     record: VectorBucketCatalogRetirementV1,
     reference: CatalogMetadataRef,
@@ -159,13 +174,32 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         resource: &VectorMaintenanceResourceV1,
         error: TableCatalogStoreError,
     ) -> TableCatalogStoreResult<()> {
-        use crate::storage_api::table::managed::BUCKET_LIFECYCLE_LOCK_OBJECT;
-
         let Ok(bucket) = resource.bucket().to_handle() else {
             return Err(error);
         };
+        Self::confirm_retired_vector_bucket(backend, &bucket, error).await
+    }
+
+    /// Complete a failed cursor read for a bucket that may no longer have any resources.
+    pub async fn confirm_retired_vector_bucket(
+        backend: &B,
+        bucket: &BucketHandle,
+        error: TableCatalogStoreError,
+    ) -> TableCatalogStoreResult<()> {
+        use crate::storage_api::table::managed::BUCKET_LIFECYCLE_LOCK_OBJECT;
+
+        if error.retired_maintenance_bucket() == Some(bucket) {
+            return Ok(());
+        }
         match &error {
             TableCatalogStoreError::NotFound(_) | TableCatalogStoreError::Conflict(_) => {}
+            TableCatalogStoreError::Io {
+                classification: CatalogIoErrorKind::Internal,
+                source,
+                ..
+            } if source
+                .downcast_ref::<StorageError>()
+                .is_some_and(|err| err.is_missing_incarnation_sidecar(bucket.storage_bucket_id().as_str())) => {}
             TableCatalogStoreError::Unavailable(message) if message == DISCOVERED_JOB_DISAPPEARED => {}
             TableCatalogStoreError::LockUnavailable { source, .. } => {
                 let rustfs_lock::LockError::Timeout { resource, .. } = source.as_ref() else {
@@ -183,13 +217,50 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         let catalog = Self::for_vector_handle_unchecked(backend.clone(), TableCatalogObjectPaths::for_vector(), bucket.clone());
         let Ok(authority) = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            catalog.read_bucket_retirement_authority(&bucket, &TableCatalogObjectMutationFence::default()),
+            catalog.read_bucket_retirement_authority(bucket, &TableCatalogObjectMutationFence::default()),
         )
         .await
         else {
             return Err(error);
         };
         retirement_discovery_result(error, authority)
+    }
+
+    // Only use this at a read or lock acquisition boundary, before a mutation can commit.
+    pub(crate) async fn maintenance_input<T>(
+        backend: &B,
+        bucket: &BucketHandle,
+        result: TableCatalogStoreResult<T>,
+    ) -> TableCatalogStoreResult<T> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                Self::confirm_retired_vector_bucket(backend, bucket, error).await?;
+                Err(TableCatalogStoreError::Io {
+                    classification: CatalogIoErrorKind::Conflict,
+                    context: "read retired Vector maintenance input",
+                    source: Box::new(RetiredMaintenanceBucket(bucket.clone())),
+                })
+            }
+        }
+    }
+
+    pub(in crate::store) async fn acquire_maintenance_lifecycle(
+        &self,
+        bucket: &BucketHandle,
+    ) -> TableCatalogStoreResult<TableCatalogLockGuard> {
+        let guard = self.backend.acquire_bucket_lifecycle_read(bucket).await;
+        Self::maintenance_input(&self.backend, bucket, guard).await
+    }
+
+    pub(in crate::store) async fn admit_maintenance_mutation(
+        &self,
+        bucket: &BucketHandle,
+    ) -> TableCatalogStoreResult<TableCatalogLockGuard> {
+        let lifecycle = self.acquire_maintenance_lifecycle(bucket).await?;
+        let admission = self.require_vector_bucket_catalog_admission(bucket, &lifecycle).await;
+        Self::maintenance_input(&self.backend, bucket, admission).await?;
+        Ok(lifecycle)
     }
 
     fn read_bucket_retirement_authority<'a>(

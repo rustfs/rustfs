@@ -98,6 +98,133 @@ fn catalog_retirement_stops_maintenance_reads_only_after_authority_publication()
 
 #[test]
 #[serial_test::serial]
+fn retired_vector_worker_loses_its_job_while_the_bucket_writer_still_holds_the_identity() {
+    run_native_vector_delete_test("retired-vector-preclaim", || async {
+        let (store, resource, _fixture) = evidence::tests::completed_native_resource().await;
+        let bucket = resource.bucket.to_handle().expect("native bucket");
+        let token = tokio_util::sync::CancellationToken::new();
+        let budget = VectorMaintenanceDiscoveryBudget::new(
+            token.clone(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            NonZeroUsize::new(16).expect("job discovery budget"),
+        );
+        let identity = resource.identity().expect("resource identity");
+        let (jobs, _) = store
+            .list_vector_maintenance_jobs(&identity, None, NonZeroU16::MIN, &budget)
+            .await
+            .expect("discover the original job")
+            .into_parts();
+        let job_id = *jobs.first().expect("native GC job").job().job_id();
+        let mut scheduler = VectorMaintenanceScheduler::with_queued_gc_job(store.backend.clone(), resource, job_id);
+        let physical = store.backend.store.clone();
+        let instance = physical.id;
+        let captured = bucket.clone();
+        physical
+            .delete_managed_bucket_with_preparation(&bucket, move |writer| async move {
+                store
+                    .prepare_vector_bucket_delete(
+                        &captured,
+                        writer,
+                        CatalogCleanupExecution::new(instance).expect("cleanup owner"),
+                    )
+                    .await
+                    .expect("remove the Catalog records");
+                // The physical metadata is still present, so opening the catalog succeeds.
+                store
+                    .backend
+                    .revalidate_bucket_handle(&captured)
+                    .await
+                    .expect("original bucket is still visible");
+                assert!(
+                    store
+                        .read_vector_maintenance_job(&identity, job_id)
+                        .await
+                        .expect("check deleted job")
+                        .is_none()
+                );
+                assert_eq!(scheduler.start_ready(&token).await.expect("dispatch queued job"), 1);
+                let report = scheduler.drain().await;
+                assert_eq!((report.skipped, report.failed, report.completed), (1, 0, 0), "{report:?}");
+                assert!(!scheduler.has_failure());
+                Ok(())
+            })
+            .await
+            .expect("delete the physical bucket");
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn retired_vector_native_identity_mismatch_preserves_the_conflict_without_authority() {
+    run_native_vector_delete_test("retired-vector-identity", || async {
+        let (store, mut resource, _fixture) = evidence::tests::completed_native_resource().await;
+        resource.bucket.bucket_incarnation = Uuid::new_v4();
+        let expected = resource.bucket.to_handle().expect("other incarnation");
+        let error = store
+            .backend
+            .revalidate_bucket_handle(&expected)
+            .await
+            .expect_err("native identity changed");
+        assert!(matches!(error, TableCatalogStoreError::Conflict(_)), "{error:?}");
+        let result = ObjectTableCatalogStore::confirm_retired_vector_discovery(&store.backend, &resource, error).await;
+        assert!(matches!(result, Err(TableCatalogStoreError::Conflict(_))));
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn retired_vector_missing_sidecar_requires_matching_authority() {
+    run_native_vector_delete_test("retired-vector-sidecar", || async {
+        for retired in [false, true] {
+            let (store, resource, _fixture) = evidence::tests::completed_native_resource().await;
+            let bucket = resource.bucket.to_handle().expect("native bucket");
+            if retired {
+                prepare_with_actual_bucket_writer(&store, &bucket)
+                    .await
+                    .expect("publish authority");
+            }
+            // Physical cleanup can remove the sidecar before the metadata file.
+            store
+                .backend
+                .delete_object(
+                    store.catalog_bucket(),
+                    &format!("buckets/{}/.bucket-incarnation", bucket.storage_bucket_id().as_str()),
+                )
+                .await
+                .expect("remove incarnation sidecar");
+            let error = store
+                .backend
+                .revalidate_bucket_handle(&bucket)
+                .await
+                .expect_err("strict metadata requires the sidecar");
+            assert!(
+                matches!(
+                    error,
+                    TableCatalogStoreError::Io {
+                        classification: CatalogIoErrorKind::Internal,
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+            let result = ObjectTableCatalogStore::confirm_retired_vector_bucket(&store.backend, &bucket, error).await;
+            if retired {
+                result.expect("published authority covers the missing sidecar");
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(TableCatalogStoreError::Io {
+                        classification: CatalogIoErrorKind::Internal,
+                        ..
+                    })
+                ));
+            }
+        }
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn catalog_retirement_used_bucket_retries_production_entry_after_catalog_completion() {
     run_native_vector_delete_test("catalog-retirement-production-retry", || async {
         let (store, resource, _fixture) = evidence::tests::completed_native_resource().await;
@@ -134,6 +261,15 @@ fn catalog_retirement_used_bucket_retries_production_entry_after_catalog_complet
             .unwrap();
         assert_eq!(original_authority.record.resource_count, 1);
         assert!(original_authority.record.target_count > 2);
+        // The writer released its lock after deleting the records, before physical deletion.
+        let id = resource.identity().unwrap();
+        let namespace = Namespace::parse(resource.namespace()).unwrap();
+        let name = CatalogName::parse(resource.name()).unwrap();
+        let read = store.read_vector_maintenance_resource(&id, &namespace, &name).await;
+        let auth = store.read_vector_maintenance_authorization(&id, &namespace, &name).await;
+        for error in [read.err(), auth.err()] {
+            assert_eq!(error.expect("retired input").retired_maintenance_bucket(), Some(&bucket));
+        }
         assert!(
             store
                 .next_bucket_catalog_source(&bucket, None, &fence)

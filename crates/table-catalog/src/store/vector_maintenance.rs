@@ -639,7 +639,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
     ) -> BoxFuture<'a, TableCatalogStoreResult<VectorMaintenanceResourceSnapshot>> {
         Box::pin(async move {
             let bucket = self.maintenance_bucket(resource)?;
-            let lifecycle = self.backend.acquire_bucket_lifecycle_read(bucket).await?;
+            let lifecycle = self.acquire_maintenance_lifecycle(bucket).await?;
             let gc = self
                 .backend
                 .acquire_read_lock(
@@ -649,11 +649,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         .vector_gc_lock_path(resource.storage_bucket_id(), resource.table_id().as_str()),
                 )
                 .await?;
-            let result = self.maintenance_resource_under_protection(resource, namespace, name).await?;
+            let result = self.maintenance_resource_under_protection(resource, namespace, name).await;
             if lifecycle.is_lock_lost() || gc.is_lock_lost() {
                 return Err(TableCatalogStoreError::Unavailable("maintenance resource read lost protection".into()));
             }
-            Ok(result)
+            Self::maintenance_input(&self.backend, bucket, result).await
         })
     }
     async fn maintenance_resource_under_protection(
@@ -870,8 +870,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Box::pin(async move {
             let resource = spec.resource.identity()?;
             let bucket = self.maintenance_bucket(&resource)?;
-            let lifecycle = self.backend.acquire_bucket_lifecycle_read(bucket).await?;
-            self.require_vector_bucket_catalog_admission(bucket, &lifecycle).await?;
+            let lifecycle = self.admit_maintenance_mutation(bucket).await?;
             let gc = self
                 .backend
                 .acquire_read_lock(
@@ -1217,8 +1216,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             }
             worker.execution_identity.validate()?;
             let bucket = self.maintenance_bucket(resource)?;
-            let lifecycle = self.backend.acquire_bucket_lifecycle_read(bucket).await?;
-            self.require_vector_bucket_catalog_admission(bucket, &lifecycle).await?;
+            let lifecycle = self.admit_maintenance_mutation(bucket).await?;
             let dispatch = self
                 .backend
                 .acquire_write_lock(self.catalog_bucket(), &self.paths.vector_maintenance_dispatch_path(resource, job_id)?)
@@ -1823,8 +1821,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             }
             let resource = expected.head().resource_identity().clone();
             let bucket = self.maintenance_bucket(&resource)?;
-            let lifecycle = self.backend.acquire_bucket_lifecycle_read(bucket).await?;
-            self.require_vector_bucket_catalog_admission(bucket, &lifecycle).await?;
+            let lifecycle = self.admit_maintenance_mutation(bucket).await?;
             let gc = self
                 .backend
                 .acquire_write_lock(
@@ -2498,10 +2495,37 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         name: &'a CatalogName,
     ) -> BoxFuture<'a, TableCatalogStoreResult<VectorMaintenanceAuthorizationSnapshot>> {
         Box::pin(async move {
-            let lifecycle = self
-                .backend
-                .acquire_bucket_lifecycle_read(self.maintenance_bucket(resource)?)
-                .await?;
+            self.maintenance_authorization_with_lifecycle(resource, namespace, name)
+                .await
+                .map(|(snapshot, _)| snapshot)
+        })
+    }
+
+    /// Keep the same lifecycle guard through IAM evaluation so deletion cannot
+    /// intervene between the authorization snapshot and the bucket metadata read.
+    pub async fn read_vector_maintenance_authorization_for_worker(
+        backend: &B,
+        bucket: &BucketHandle,
+        resource: &CatalogResourceIdentity,
+        namespace: &Namespace,
+        name: &CatalogName,
+    ) -> TableCatalogStoreResult<(VectorMaintenanceAuthorizationSnapshot, TableCatalogLockGuard)> {
+        let catalog = Self::for_vector_scope(backend.clone(), bucket.clone()).await;
+        let catalog = Self::maintenance_input(backend, bucket, catalog).await?;
+        catalog
+            .maintenance_authorization_with_lifecycle(resource, namespace, name)
+            .await
+    }
+
+    fn maintenance_authorization_with_lifecycle<'a>(
+        &'a self,
+        resource: &'a CatalogResourceIdentity,
+        namespace: &'a Namespace,
+        name: &'a CatalogName,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<(VectorMaintenanceAuthorizationSnapshot, TableCatalogLockGuard)>> {
+        Box::pin(async move {
+            let bucket = self.maintenance_bucket(resource)?;
+            let lifecycle = self.acquire_maintenance_lifecycle(bucket).await?;
             let gc = self
                 .backend
                 .acquire_read_lock(
@@ -2513,11 +2537,11 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                 .await?;
             let result = self
                 .maintenance_authorization_under_protection(resource, namespace, name)
-                .await?;
+                .await;
             if lifecycle.is_lock_lost() || gc.is_lock_lost() {
                 return Err(TableCatalogStoreError::Unavailable("authorization protection lost".into()));
             }
-            Ok(result)
+            Ok((Self::maintenance_input(&self.backend, bucket, result).await?, lifecycle))
         })
     }
     fn maintenance_authorization_under_protection<'a>(
@@ -2546,12 +2570,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         exact_source: &'a CatalogMetadataRef,
     ) -> BoxFuture<'a, TableCatalogStoreResult<CatalogMetadataRef>> {
         Box::pin(async move {
-            let lifecycle = self
-                .backend
-                .acquire_bucket_lifecycle_read(self.maintenance_bucket(resource)?)
-                .await?;
-            self.require_vector_bucket_catalog_admission(self.maintenance_bucket(resource)?, &lifecycle)
-                .await?;
+            let lifecycle = self.admit_maintenance_mutation(self.maintenance_bucket(resource)?).await?;
             let fence = TableCatalogObjectMutationFence::from_signals([lifecycle.lock_lost_signal()]);
             self.maintenance_copy_source(resource, exact_source, &fence).await
         })
@@ -3209,8 +3228,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             {
                 return Err(maintenance_error("deleted enrollment input differs from exact intent"));
             }
-            let lifecycle = self.backend.acquire_bucket_lifecycle_read(bucket).await?;
-            self.require_vector_bucket_catalog_admission(bucket, &lifecycle).await?;
+            let lifecycle = self.admit_maintenance_mutation(bucket).await?;
             let gc = self
                 .backend
                 .acquire_write_lock(

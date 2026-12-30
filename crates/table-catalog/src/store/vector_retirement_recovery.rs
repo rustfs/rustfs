@@ -125,8 +125,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Box::pin(async move {
             let resource = snapshot.job.resource.identity()?;
             let lifecycle = self
-                .backend
-                .acquire_bucket_lifecycle_read(self.maintenance_bucket(&resource)?)
+                .acquire_maintenance_lifecycle(self.maintenance_bucket(&resource)?)
                 .await?;
             let owner = lifecycle
                 .lifecycle_guard
@@ -183,8 +182,9 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
         Box::pin(async move {
             let original = self
                 .maintenance_read_job(resource, job_id, false)
-                .await?
-                .ok_or_else(|| TableCatalogStoreError::NotFound("retirement recovery job".into()))?;
+                .await
+                .and_then(|job| job.ok_or_else(|| TableCatalogStoreError::NotFound("retirement recovery job".into())));
+            let original = Self::maintenance_input(&self.backend, self.maintenance_bucket(resource)?, original).await?;
             let mut protection = self.protect_retirement_job_inspection(&original).await?;
             self.retirement_job_inspection_under_protection(resource, job_id, expected_revision, identity, &mut protection)
                 .await

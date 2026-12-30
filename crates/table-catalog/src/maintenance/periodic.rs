@@ -125,6 +125,9 @@ pub enum VectorMaintenanceResourceGcStage {
 
 #[async_trait::async_trait]
 pub trait VectorMaintenanceSource: Send + Sync {
+    /// Release saved discovery state for this exact bucket incarnation.
+    fn on_bucket_retired(&self, _bucket: &BucketHandle) {}
+
     /// Recheck the current descriptor after the worker acquires its batch lock.
     fn text_build_checkpoint(&self, _head: &VectorMaintenanceHeadV1) -> TableCatalogStoreResult<Option<(Uuid, u64)>> {
         Ok(None)
@@ -1384,7 +1387,8 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                             .with_include_optimizations(include_optimizations);
                             context.source.check_admission(&context.identity).await?;
                             let next = context.source.next_resource_target(&target.resource, stage, &budget).await;
-                            let Some((next_target, next_stage)) = finish_discovery_read(&backend, &target.resource, next).await?
+                            let Some((next_target, next_stage)) =
+                                finish_discovery_read(&backend, context.source.as_ref(), &target.resource, next).await?
                             else {
                                 deferred_resource_terminal = true;
                                 return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal));
@@ -1408,7 +1412,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                             });
                         }
                         let store_started = std::time::Instant::now();
-                        let store = match open_maintenance_catalog(backend, &target.resource).await {
+                        let store = match open_maintenance_catalog(backend, context.source.as_ref(), &target.resource).await {
                             Ok(Some(store)) => store,
                             Ok(None) => {
                                 return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal));
@@ -1737,6 +1741,7 @@ fn default_target_continuation(
 // execution keep their own error handling even if retirement follows them.
 async fn finish_discovery_read<B: TableCatalogObjectBackend, T>(
     backend: &B,
+    source: &dyn VectorMaintenanceSource,
     resource: &VectorMaintenanceResourceV1,
     result: TableCatalogStoreResult<Option<T>>,
 ) -> TableCatalogStoreResult<Option<T>> {
@@ -1744,6 +1749,7 @@ async fn finish_discovery_read<B: TableCatalogObjectBackend, T>(
         Ok(value) => Ok(value),
         Err(error) => {
             ObjectTableCatalogStore::confirm_retired_vector_discovery(backend, resource, error).await?;
+            source.on_bucket_retired(&resource.bucket().to_handle()?);
             Ok(None)
         }
     }
@@ -1751,10 +1757,11 @@ async fn finish_discovery_read<B: TableCatalogObjectBackend, T>(
 
 async fn open_maintenance_catalog<B: TableCatalogObjectBackend>(
     backend: B,
+    source: &dyn VectorMaintenanceSource,
     resource: &VectorMaintenanceResourceV1,
 ) -> TableCatalogStoreResult<Option<ObjectTableCatalogStore<B>>> {
     let store = ObjectTableCatalogStore::for_vector_scope(backend.clone(), resource.bucket().to_handle()?).await;
-    finish_discovery_read(&backend, resource, store.map(Some)).await
+    finish_discovery_read(&backend, source, resource, store.map(Some)).await
 }
 
 fn prepare_vector_maintenance_target<'a, B: TableCatalogObjectBackend>(
@@ -1871,7 +1878,7 @@ fn prepare_vector_maintenance_target<'a, B: TableCatalogObjectBackend>(
         if !budget.try_start_call() {
             return Ok(None);
         }
-        let Some(store) = open_maintenance_catalog(backend, &resource).await? else {
+        let Some(store) = open_maintenance_catalog(backend, source, &resource).await? else {
             return Ok(None);
         };
         let snapshot = if let Some(spec) = spec {
@@ -1879,13 +1886,22 @@ fn prepare_vector_maintenance_target<'a, B: TableCatalogObjectBackend>(
             if !budget.try_start_call() {
                 return Ok(None);
             }
-            store.create_vector_maintenance_job(spec).await?
+            match store.create_vector_maintenance_job(spec).await {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    let Some(bucket) = error.retired_maintenance_bucket() else {
+                        return Err(error);
+                    };
+                    source.on_bucket_retired(bucket);
+                    return Ok(None);
+                }
+            }
         } else {
             if !budget.try_start_call() {
                 return Ok(None);
             }
             let job = store.read_vector_maintenance_job(&resource.identity()?, job_id).await;
-            let Some(snapshot) = finish_discovery_read(store.backend(), &resource, job).await? else {
+            let Some(snapshot) = finish_discovery_read(store.backend(), source, &resource, job).await? else {
                 return Ok(None);
             };
             snapshot
@@ -1924,7 +1940,7 @@ fn prepare_vector_maintenance_target<'a, B: TableCatalogObjectBackend>(
                 let head = store
                     .read_vector_maintenance_resource(&resource.identity()?, &namespace, &name)
                     .await;
-                let Some(observed) = finish_discovery_read(store.backend(), &resource, head.map(Some)).await? else {
+                let Some(observed) = finish_discovery_read(store.backend(), source, &resource, head.map(Some)).await? else {
                     return Ok(None);
                 };
                 observed.head() != Some(expected)
@@ -2139,6 +2155,30 @@ mod vector_queue_tests {
         VectorMaintenanceExecutionIdentityV1::try_new("maintenance-test".into(), [7; 16]).unwrap()
     }
 
+    impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
+        pub(crate) fn with_queued_gc_job(backend: B, resource: VectorMaintenanceResourceV1, job_id: Uuid) -> Self {
+            let scheduler = Self::new(
+                enabled_config(),
+                backend,
+                Arc::new(ControlledSource),
+                Arc::new(NoExecution),
+                execution_identity(),
+                None,
+            )
+            .expect("create scheduler");
+            let target = VectorMaintenanceQueuedTarget::new(
+                resource,
+                VectorMaintenanceQueuedAction::Job {
+                    job_id,
+                    kind: VectorMaintenanceKind::HistoryGc,
+                    not_before: None,
+                },
+            );
+            assert!(scheduler.queue.push(target).expect("queue GC job"));
+            scheduler
+        }
+    }
+
     async fn retired_vector_scheduler(
         source: Arc<dyn VectorMaintenanceSource>,
     ) -> (
@@ -2170,6 +2210,27 @@ mod vector_queue_tests {
         assert!(prepared.is_none());
         assert_eq!(budget.remaining_calls(), 0);
         assert_eq!(scheduler.backend.read_call_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn retired_vector_worker_preserves_missing_job_without_retirement_evidence() {
+        let backend = crate::test_support::TestCatalogObjectBackend::default();
+        let target = job(1, VectorMaintenanceKind::HistoryGc);
+        let bucket = target.resource.bucket().to_handle().unwrap();
+        backend
+            .state
+            .lock()
+            .await
+            .bucket_handles
+            .insert(bucket.storage_bucket_id().as_str().to_owned(), bucket);
+        let mut scheduler = VectorMaintenanceScheduler::with_queued_gc_job(backend, target.resource, Uuid::from_u128(1));
+        assert_eq!(scheduler.start_ready(&CancellationToken::new()).await.unwrap(), 1);
+        let report = scheduler.drain().await;
+        assert_eq!((report.skipped, report.failed), (0, 1));
+        assert!(matches!(
+            scheduler.take_failure().expect("retained missing job").task_failure,
+            Some(VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::NotFound(_)))
+        ));
     }
 
     #[tokio::test]
