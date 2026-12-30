@@ -19,21 +19,19 @@
 //! and counts only, never symbol text, paths, addresses, or thread metadata.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Write as _};
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64_simd::URL_SAFE_NO_PAD;
-use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
-use p256::pkcs8::DecodePrivateKey as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::artifact::{self, ArtifactError};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -49,12 +47,6 @@ pub const MAX_DECOMPRESSED_BYTES: usize = 278_528;
 pub const MAX_BUILD_FEATURES: usize = 64;
 pub const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
 pub const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
-
-const SIGNATURE_DOMAIN: &[u8] = b"rustfs-diagnostic-envelope-v1\0";
-const ENVELOPE_PATH: &str = "envelope.json";
-const SIGNATURE_PATH: &str = "envelope.sig";
-const RESULT_PATH: &str = "result.json";
-const OUTPUT_MODE: u32 = 0o600;
 
 static PROFILE_COLLECTOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -607,6 +599,16 @@ pub enum ProfileError {
     DurabilityAfterCommit(#[source] std::io::Error),
 }
 
+impl From<ArtifactError> for ProfileError {
+    fn from(error: ArtifactError) -> Self {
+        match error {
+            ArtifactError::Signing => Self::Signing,
+            ArtifactError::Encoding => Self::Encoding,
+            ArtifactError::Io(error) => Self::Io(error),
+        }
+    }
+}
+
 pub fn capture_cpu_profile<'a>(
     request: &'a ProfileCaptureRequest,
     cancel: &'a CancellationToken,
@@ -1071,7 +1073,7 @@ pub fn encode_signed_profile_export(
     }
 
     let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
-    let envelope = ProfileEnvelope {
+    let envelope = artifact::Envelope {
         format_version: "rustfs.connect.diagnosticEnvelope/1",
         protocol_version: "v1",
         organization_name: &request.organization_name,
@@ -1088,18 +1090,18 @@ pub fn encode_signed_profile_export(
         expires_at: timestamp(request.expires_at_unix)?,
         nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
         device_key_id: &device_key_id,
-        payload: ProfilePayload {
-            path: RESULT_PATH,
+        payload: artifact::Payload {
+            path: artifact::RESULT_PATH,
             media_type: "application/json",
             size_bytes: result_bytes.len() as u64,
-            sha256: hex_lower(&Sha256::digest(&result_bytes)),
+            sha256: &hex_lower(&Sha256::digest(&result_bytes)),
         },
     };
     let envelope_bytes = serde_json::to_vec(&envelope).map_err(|_| ProfileError::Encoding)?;
     if envelope_bytes.is_empty() || envelope_bytes.len() > MAX_ENVELOPE_BYTES {
         return Err(ProfileError::LimitExceeded);
     }
-    let signature_bytes = signature_document(key, &device_key_id, &envelope_bytes)?;
+    let signature_bytes = artifact::signature_document(key, &device_key_id, &envelope_bytes)?;
     let decompressed = result_bytes
         .len()
         .checked_add(envelope_bytes.len())
@@ -1113,7 +1115,7 @@ pub fn encode_signed_profile_export(
         return Err(ProfileError::Expired);
     }
 
-    let archive_bytes = archive(&envelope_bytes, &signature_bytes, &result_bytes)?;
+    let archive_bytes = artifact::archive(&envelope_bytes, &signature_bytes, &result_bytes)?;
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(ProfileError::LimitExceeded);
     }
@@ -1146,7 +1148,7 @@ pub fn save_signed_profile_export(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(OUTPUT_MODE);
+        options.mode(artifact::OUTPUT_MODE);
     }
 
     let mut file = options.open(&temporary).map_err(map_create_error)?;
@@ -1234,77 +1236,6 @@ impl Drop for CollectorLease {
     fn drop(&mut self) {
         PROFILE_COLLECTOR_ACTIVE.store(false, Ordering::Release);
     }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ProfileEnvelope<'a> {
-    format_version: &'static str,
-    protocol_version: &'static str,
-    organization_name: &'a str,
-    cluster_name: &'a str,
-    device_name: &'a str,
-    run_uid: &'a str,
-    artifact_uid: &'a str,
-    tool_id: ProfileTool,
-    schema_version: u16,
-    classification: &'static str,
-    consent_uid: &'a str,
-    policy_revision: u64,
-    produced_at: String,
-    expires_at: String,
-    nonce: String,
-    device_key_id: &'a str,
-    payload: ProfilePayload,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ProfilePayload {
-    path: &'static str,
-    media_type: &'static str,
-    size_bytes: u64,
-    sha256: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ProfileSignature<'a> {
-    algorithm: &'static str,
-    key_id: &'a str,
-    value: String,
-}
-
-fn signature_document(key: &DeviceIdentity, key_id: &str, envelope: &[u8]) -> Result<Vec<u8>, ProfileError> {
-    let pkcs8 = key.to_pkcs8_der().map_err(|_| ProfileError::Signing)?;
-    let signing_key = SigningKey::from_pkcs8_der(pkcs8.as_slice()).map_err(|_| ProfileError::Signing)?;
-    let mut input = Vec::with_capacity(SIGNATURE_DOMAIN.len() + envelope.len());
-    input.extend_from_slice(SIGNATURE_DOMAIN);
-    input.extend_from_slice(envelope);
-    let signature: Signature = signing_key.sign(&input);
-    let value = URL_SAFE_NO_PAD.encode_to_string(signature.normalize_s().to_bytes());
-    serde_json::to_vec(&ProfileSignature {
-        algorithm: "ES256",
-        key_id,
-        value,
-    })
-    .map_err(|_| ProfileError::Encoding)
-}
-
-fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Result<Vec<u8>, ProfileError> {
-    let cursor = Cursor::new(Vec::with_capacity(envelope.len() + signature.len() + result.len() + 512));
-    let mut writer = ZipWriter::new(cursor);
-    let options = SimpleFileOptions::DEFAULT
-        .compression_method(CompressionMethod::Stored)
-        .unix_permissions(OUTPUT_MODE);
-    for (name, bytes) in [(ENVELOPE_PATH, envelope), (SIGNATURE_PATH, signature), (RESULT_PATH, result)] {
-        writer.start_file(name, options).map_err(|_| ProfileError::Encoding)?;
-        writer.write_all(bytes).map_err(ProfileError::Io)?;
-    }
-    writer
-        .finish()
-        .map(|cursor| cursor.into_inner())
-        .map_err(|_| ProfileError::Encoding)
 }
 
 fn timestamp(unix: i64) -> Result<String, ProfileError> {

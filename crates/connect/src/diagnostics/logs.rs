@@ -20,22 +20,20 @@
 //! counted as dropped and never enter the signed L3 artifact.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64_simd::URL_SAFE_NO_PAD;
-use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
-use p256::pkcs8::DecodePrivateKey as _;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::artifact::{self, ArtifactError};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -51,11 +49,6 @@ pub const MAX_ARCHIVE_BYTES: usize = 524_288;
 pub const MAX_DECOMPRESSED_BYTES: usize = 278_528;
 pub const MAX_ENVELOPE_BYTES: usize = 16_384;
 
-const SIGNATURE_DOMAIN: &[u8] = b"rustfs-diagnostic-envelope-v1\0";
-const ENVELOPE_PATH: &str = "envelope.json";
-const SIGNATURE_PATH: &str = "envelope.sig";
-const RESULT_PATH: &str = "result.json";
-const OUTPUT_MODE: u32 = 0o600;
 const MAX_VALIDITY_SECONDS: i64 = 2_592_000;
 const MAX_FUTURE_SKEW_SECONDS: i64 = 300;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -281,6 +274,16 @@ pub enum LogCaptureError {
     Encoding,
     #[error("logs_export_durability_failed_after_commit")]
     DurabilityAfterCommit(#[source] std::io::Error),
+}
+
+impl From<ArtifactError> for LogCaptureError {
+    fn from(error: ArtifactError) -> Self {
+        match error {
+            ArtifactError::Signing => Self::Signing,
+            ArtifactError::Encoding => Self::Encoding,
+            ArtifactError::Io(error) => Self::Io(error),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -557,7 +560,7 @@ fn encode_signed_export(
         return Err(LogCaptureError::LimitExceeded);
     }
     let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
-    let envelope = Envelope {
+    let envelope = artifact::Envelope {
         format_version: "rustfs.connect.diagnosticEnvelope/1",
         protocol_version: "v1",
         organization_name: &request.organization_name,
@@ -574,18 +577,18 @@ fn encode_signed_export(
         expires_at: timestamp(request.expires_at_unix)?,
         nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
         device_key_id: &device_key_id,
-        payload: Payload {
-            path: RESULT_PATH,
+        payload: artifact::Payload {
+            path: artifact::RESULT_PATH,
             media_type: "application/json",
             size_bytes: result_bytes.len() as u64,
-            sha256: hex_lower(&Sha256::digest(&result_bytes)),
+            sha256: &hex_lower(&Sha256::digest(&result_bytes)),
         },
     };
     let envelope_bytes = serde_json::to_vec(&envelope).map_err(|_| LogCaptureError::Encoding)?;
     if envelope_bytes.is_empty() || envelope_bytes.len() > MAX_ENVELOPE_BYTES {
         return Err(LogCaptureError::LimitExceeded);
     }
-    let signature_bytes = signature_document(key, &device_key_id, &envelope_bytes)?;
+    let signature_bytes = artifact::signature_document(key, &device_key_id, &envelope_bytes)?;
     let decompressed = result_bytes
         .len()
         .checked_add(envelope_bytes.len())
@@ -595,7 +598,7 @@ fn encode_signed_export(
         return Err(LogCaptureError::LimitExceeded);
     }
     check_cancel(cancel)?;
-    let archive_bytes = archive(&envelope_bytes, &signature_bytes, &result_bytes)?;
+    let archive_bytes = artifact::archive(&envelope_bytes, &signature_bytes, &result_bytes)?;
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(LogCaptureError::LimitExceeded);
     }
@@ -628,7 +631,7 @@ pub fn save_signed_log_export(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(OUTPUT_MODE);
+        options.mode(artifact::OUTPUT_MODE);
     }
     let mut file = options.open(&temporary).map_err(map_create_error)?;
     let result = (|| {
@@ -698,77 +701,6 @@ impl LogCaptureRequest {
         }
         Ok(())
     }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Envelope<'a> {
-    format_version: &'static str,
-    protocol_version: &'static str,
-    organization_name: &'a str,
-    cluster_name: &'a str,
-    device_name: &'a str,
-    run_uid: &'a str,
-    artifact_uid: &'a str,
-    tool_id: &'static str,
-    schema_version: u16,
-    classification: &'static str,
-    consent_uid: &'a str,
-    policy_revision: u64,
-    produced_at: String,
-    expires_at: String,
-    nonce: String,
-    device_key_id: &'a str,
-    payload: Payload,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Payload {
-    path: &'static str,
-    media_type: &'static str,
-    size_bytes: u64,
-    sha256: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SignatureDocument<'a> {
-    algorithm: &'static str,
-    key_id: &'a str,
-    value: String,
-}
-
-fn signature_document(key: &DeviceIdentity, key_id: &str, envelope: &[u8]) -> Result<Vec<u8>, LogCaptureError> {
-    let pkcs8 = key.to_pkcs8_der().map_err(|_| LogCaptureError::Signing)?;
-    let signing_key = SigningKey::from_pkcs8_der(pkcs8.as_slice()).map_err(|_| LogCaptureError::Signing)?;
-    let mut input = Vec::with_capacity(SIGNATURE_DOMAIN.len() + envelope.len());
-    input.extend_from_slice(SIGNATURE_DOMAIN);
-    input.extend_from_slice(envelope);
-    let signature: Signature = signing_key.sign(&input);
-    let value = URL_SAFE_NO_PAD.encode_to_string(signature.normalize_s().to_bytes());
-    serde_json::to_vec(&SignatureDocument {
-        algorithm: "ES256",
-        key_id,
-        value,
-    })
-    .map_err(|_| LogCaptureError::Encoding)
-}
-
-fn archive(envelope: &[u8], signature: &[u8], result: &[u8]) -> Result<Vec<u8>, LogCaptureError> {
-    let cursor = Cursor::new(Vec::with_capacity(envelope.len() + signature.len() + result.len() + 512));
-    let mut writer = ZipWriter::new(cursor);
-    let options = SimpleFileOptions::DEFAULT
-        .compression_method(CompressionMethod::Stored)
-        .unix_permissions(OUTPUT_MODE);
-    for (name, bytes) in [(ENVELOPE_PATH, envelope), (SIGNATURE_PATH, signature), (RESULT_PATH, result)] {
-        writer.start_file(name, options).map_err(|_| LogCaptureError::Encoding)?;
-        writer.write_all(bytes).map_err(LogCaptureError::Io)?;
-    }
-    writer
-        .finish()
-        .map(|cursor| cursor.into_inner())
-        .map_err(|_| LogCaptureError::Encoding)
 }
 
 fn open_read_only(path: &Path) -> Result<File, LogCaptureError> {
