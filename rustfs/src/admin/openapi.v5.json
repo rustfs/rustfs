@@ -7980,9 +7980,11 @@
     "/bucketSummaries": {
       "get": {
         "operationId": "ListBucketSummaries",
-        "description": "Requires s3:ListAllMyBuckets. Canonical vector storage buckets are excluded. Each field is independently authorized for the requested page. FULL reads s3:GetBucketPolicyStatus and admin:DataUsageInfo or s3:ListBucket. CATALOG reads admin:GetTableBucket.",
+        "description": "BASIC, FULL and CATALOG require s3:ListAllMyBuckets. FULL reads s3:GetBucketPolicyStatus and admin:DataUsageInfo or s3:ListBucket. CATALOG reads admin:GetTableBucket. ENGINE follows ListBuckets IAM visibility. A grant of s3:ListAllMyBuckets lists all buckets, an explicit denial rejects the request, and otherwise only buckets with s3:ListBucket or s3:GetBucketLocation are visible. Canonical vector storage buckets are excluded. ENGINE applies visibility, prefix and persisted engine selection before pagination in ascending bucket name order. A failed binding read returns 503.",
         "parameters": [
-          { "name": "view", "in": "query", "schema": { "type": "string", "enum": ["BASIC", "FULL", "CATALOG"], "default": "FULL" } },
+          { "name": "view", "in": "query", "schema": { "type": "string", "enum": ["BASIC", "FULL", "CATALOG", "ENGINE"], "default": "FULL" } },
+          { "name": "engine", "in": "query", "description": "Required for ENGINE only. Match an exact engine name such as kv-cache or object. ENGINE does not accept filter or orderBy.", "schema": { "$ref": "#/components/schemas/BucketEngineName" } },
+          { "name": "prefix", "in": "query", "description": "Optional case-sensitive bucket name prefix for ENGINE only.", "schema": { "type": "string" } },
           { "name": "filter", "in": "query", "description": "A single bucket : \"substring\" (case insensitive), bucket = \"exact-name\" or name = \"buckets/exact-name\" comparison.", "schema": { "type": "string" } },
           { "name": "orderBy", "in": "query", "description": "Sort by name, bucket, or createTime, optionally followed by asc or desc. Creation time ties are ordered by name ascending.", "schema": { "type": "string", "pattern": "^(name|bucket|createTime)( (asc|desc))?$", "default": "name" } },
           { "name": "pageSize", "in": "query", "description": "Zero or omitted selects 50. Values above 500 are limited to 500.", "schema": { "type": "integer", "minimum": 0, "default": 50 } },
@@ -8022,7 +8024,7 @@
     "/buckets/{bucket}/settings": {
       "get": {
         "operationId": "GetBucketSettings",
-        "description": "Reads the selected settings from one bucket metadata revision. Omit sections for all seven or repeat sections for distinct names. Each section checks its S3 read action independently. Quota uses the same access and projection as GetBucketQuota FULL. No eligible read returns 403 unless the caller selected NAVIGATION and has admin:SetBucketQuota. Such an editor receives only denied section states and display hints, without values or etags.",
+        "description": "Reads the selected settings from one bucket metadata revision. Omit both view and sections for all seven configuration sections or repeat sections for distinct names. Each section checks its S3 read action independently. Quota uses the same access and projection as GetBucketQuota FULL. No eligible read returns 403 unless the caller selected NAVIGATION and has admin:SetBucketQuota. Such an editor receives only denied section states and display hints, without values or etags.",
         "parameters": [
           {
             "name": "bucket",
@@ -8040,10 +8042,11 @@
             "schema": {
               "type": "string",
               "enum": [
-                "NAVIGATION"
+                "NAVIGATION",
+                "ENGINE"
               ]
             },
-            "description": "Mutually exclusive with sections. Requires BUCKET_SETTINGS_NAVIGATION and requests all seven sections with caller-specific navigation hints."
+            "description": "Mutually exclusive with sections. NAVIGATION requires BUCKET_SETTINGS_NAVIGATION and requests all seven sections with caller-specific navigation hints. ENGINE requires s3:GetBucketLocation on this bucket and returns only its persisted engine name and section status. No listing or object read grant is required. An unreadable binding returns 503."
           },
           {
             "name": "sections",
@@ -8072,7 +8075,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Only requested sections have a status. Only AVAILABLE sections have a value. AVAILABLE and NOT_CONFIGURED sections carry per-incarnation configuration etags.",
+            "description": "Only requested sections have a status. Only AVAILABLE sections have a value. AVAILABLE and NOT_CONFIGURED configuration sections carry per-incarnation etags. ENGINE is read-only and has no configuration etag.",
             "content": {
               "application/json": {
                 "schema": {
@@ -20545,12 +20548,19 @@
           "nextPageToken": { "type": "string", "minLength": 1 }
         }
       },
+      "BucketEngineName": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{0,31}$",
+        "description": "Persisted bucket engine name. An ordinary bucket uses object. This field does not indicate runtime availability.",
+        "examples": ["object", "kv-cache"]
+      },
       "BucketSummary": {
         "type": "object",
         "required": ["name", "bucket"],
         "properties": {
           "name": { "type": "string", "pattern": "^buckets/[^/]+$" },
           "bucket": { "type": "string" },
+          "engine": { "$ref": "#/components/schemas/BucketEngineName" },
           "createTime": { "type": "string", "format": "date-time" },
           "etag": { "type": "string", "description": "Quoted token bound to the bucket generation. Omitted when the published identity is unavailable." },
           "policyStatus": { "$ref": "#/components/schemas/SectionStatus" },
@@ -20777,6 +20787,7 @@
         "properties": {
           "name": { "type": "string", "pattern": "^buckets/[^/]+/settings$" },
           "sections": { "$ref": "#/components/schemas/SettingsStatus" },
+          "engine": { "$ref": "#/components/schemas/BucketEngineName" },
           "navigation": {
             "type": "array",
             "uniqueItems": true,
@@ -20793,7 +20804,7 @@
           },
           "allowedActions": {
             "type": "array", "uniqueItems": true,
-            "description": "Current caller's settings actions when sections is omitted. An empty list enables no controls. These hints never authorize a later request. Ignore unrecognized actions.",
+            "description": "Current caller's settings actions for the default and NAVIGATION views when sections is omitted. An empty list enables no controls. These hints never authorize a later request. Ignore unrecognized actions.",
             "items": {"type": "string"}
           },
           "policy": { "type": "object", "description": "Original policy document with AWS key spelling preserved.", "additionalProperties": true },
@@ -20812,6 +20823,7 @@
       "SettingsStatus": {
         "type": "object", "minProperties": 1,
         "properties": {
+          "engine": { "$ref": "#/components/schemas/SectionStatus" },
           "policy": { "$ref": "#/components/schemas/SectionStatus" },
           "encryption": { "$ref": "#/components/schemas/SectionStatus" },
           "cors": { "$ref": "#/components/schemas/SectionStatus" },

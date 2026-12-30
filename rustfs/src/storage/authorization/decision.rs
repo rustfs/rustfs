@@ -344,6 +344,7 @@ pub(crate) async fn authorize_bucket_setting_read(
     if !matches!(
         action,
         S3Action::GetBucketPolicyAction
+            | S3Action::GetBucketLocationAction
             | S3Action::GetBucketEncryptionAction
             | S3Action::GetBucketCorsAction
             | S3Action::GetBucketTaggingAction

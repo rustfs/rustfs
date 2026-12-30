@@ -2880,7 +2880,7 @@ fn render_capabilities(enabled: Vec<&str>, single_node: bool, strict_paths: bool
         views.push(json!({"method": "GetSiteReplication", "views": ["BASIC", "HEALTH"]}));
     }
     if enabled.contains(&"ListBucketSummaries") {
-        views.push(json!({"method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG"]}));
+        views.push(json!({"method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG", "ENGINE"]}));
     }
     for method in [
         "GetCluster",
@@ -2943,7 +2943,7 @@ fn render_capabilities(enabled: Vec<&str>, single_node: bool, strict_paths: bool
     }
     if enabled.contains(&"GetBucketSettings") {
         features.push("BUCKET_SETTINGS_NAVIGATION");
-        views.push(json!({"method": "GetBucketSettings", "views": ["NAVIGATION"]}));
+        views.push(json!({"method": "GetBucketSettings", "views": ["NAVIGATION", "ENGINE"]}));
     }
     let has_settings_write = enabled.contains(&"GetBucketSettings") && enabled.contains(&"UpdateBucketSettings");
     if has_settings_write && enabled.contains(&"ClearBucketSetting") {

@@ -25,6 +25,7 @@ use crate::storage::authorization::{authorize_bucket_setting_read, authorize_buc
 use crate::storage::req_info::ReqInfo;
 use http::StatusCode;
 use matchit::Params;
+use rustfs_bucket_engine::{BucketEngineBinding, OBJECT_ENGINE};
 use rustfs_gateway_types::cors_tagging::{PersistedTag, PersistedTagging, parse_cors};
 use rustfs_gateway_types::dto::{CorsConfiguration, CorsRule};
 use rustfs_gateway_types::persistence::{
@@ -286,11 +287,26 @@ fn sections(query: Option<&str>) -> S3Result<Vec<Section>> {
 fn settings_read(query: Option<&str>) -> S3Result<(Vec<Section>, bool)> {
     if let Some(raw) = query
         && !raw.contains('&')
-        && form_urlencoded::parse(raw.as_bytes()).any(|(key, value)| key == "view" && value == "NAVIGATION")
+        && let Some((key, value)) = form_urlencoded::parse(raw.as_bytes()).next()
+        && key == "view"
     {
-        return Ok((SECTIONS.to_vec(), true));
+        return match value.as_ref() {
+            "NAVIGATION" => Ok((SECTIONS.to_vec(), true)),
+            "ENGINE" => Ok((vec![("engine", S3Action::GetBucketLocationAction)], false)),
+            _ => Err(s3_error!(InvalidArgument, "unknown bucket settings view")),
+        };
     }
     Ok((sections(query)?, false))
+}
+
+/// The persisted name remains available even if this node cannot serve the engine.
+pub(super) fn engine_name(row: &BucketMetadata) -> S3Result<String> {
+    let Some((bytes, _)) = row.engine_config() else {
+        return Ok(OBJECT_ENGINE.to_owned());
+    };
+    let binding = BucketEngineBinding::from_slice(bytes)
+        .map_err(|_| s3_error!(ServiceUnavailable, "bucket engine metadata unavailable"))?;
+    Ok(binding.engine.into())
 }
 
 pub(super) async fn iam_access(req: &AdminRequest, bucket: &str, actions: Vec<Action>) -> S3Result<()> {
@@ -584,6 +600,11 @@ impl Operation for GetBucketSettingsV5Handler {
             }
             granted = true;
             let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
+            if name == "engine" {
+                result["engine"] = json!(engine_name(row)?);
+                result["sections"][name] = json!({"state":"AVAILABLE"});
+                continue;
+            }
             let projection = if name == "quota" {
                 // Quota samples can wait on storage after the settings snapshot is available.
                 tokio::time::timeout(QUOTA_PROJECTION_TIMEOUT, quota_section(&snapshot, bucket))
@@ -1184,7 +1205,7 @@ mod tests {
             proptest::prop_assert_eq!(sections(Some(&query)).is_ok(), valid);
             proptest::prop_assert_eq!(settings_read(Some(&query)).is_ok(), valid);
             let view = form_urlencoded::Serializer::new(String::new()).append_pair("view", &value).finish();
-            proptest::prop_assert_eq!(settings_read(Some(&view)).is_ok(), value == "NAVIGATION");
+            proptest::prop_assert_eq!(settings_read(Some(&view)).is_ok(), matches!(value.as_str(), "NAVIGATION" | "ENGINE"));
             let mixed = format!("view=NAVIGATION&{query}");
             proptest::prop_assert!(settings_read(Some(&mixed)).is_err());
             let trailing = format!("{query}&");

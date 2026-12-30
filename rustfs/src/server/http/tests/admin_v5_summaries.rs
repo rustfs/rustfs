@@ -3,11 +3,172 @@ use super::*;
 use crate::admin::storage_api::bucket::metadata::BUCKET_POLICY_CONFIG;
 use crate::app::storage_api::bucket::metadata_sys;
 use crate::app::storage_api::test::data_usage::{live_bucket_usage_computations, store_data_usage_in_backend};
+use rustfs_bucket_engine::{BUCKET_ENGINE_CONFIG_FILE, CREATE_BUCKET_ENGINE_HEADER};
 use rustfs_data_usage::{BucketUsageInfo, DataUsageInfo};
 use serde_json::json;
 
 const PATH: &str = "/rustfs/admin/v5/bucketSummaries";
 const READER: &str = "info-no-policy";
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_bucket_engine_discovery_filters_before_paging_and_respects_scoped_grants() {
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-engine-pages", || async {
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        for name in ["app-f", "app-e", "app-d", "app-c", "app-b", "app-a", "other-kv"] {
+            env.make_bucket(name, false).await;
+            if !matches!(name, "app-a" | "app-d") {
+                env.ecstore
+                    .update_bucket_metadata_config(
+                        name,
+                        BUCKET_ENGINE_CONFIG_FILE,
+                        br#"{"engine":"kv-cache","config_version":1,"config":{"segment_mib":16}}"#.to_vec(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let iam = slot.installed_app_context().expect("app context").iam().handle();
+        let policy = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:GetBucketLocation","Resource":"arn:aws:s3:::*"},
+                {"Effect":"Deny","Action":"s3:GetBucketLocation","Resource":"arn:aws:s3:::app-c"}
+            ]}"#,
+        )
+        .unwrap();
+        iam.set_policy("engine-read", policy).await.unwrap();
+        iam.policy_db_set(READER, UserType::Reg, false, "engine-read").await.unwrap();
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let get = |key: &str, path: &str, query: &str| {
+            let secret = if key == ROOT { ROOT_SECRET } else { USER_SECRET };
+            answer(edge.clone(), signed(path, query, "localhost:9001", key, secret, Signed::Header))
+        };
+        let lookup = "/rustfs/admin/v5/buckets/app-b/settings";
+        let found = v5_json(get(READER, lookup, "view=ENGINE").await, StatusCode::OK);
+        assert_eq!(
+            found,
+            json!({"name":"buckets/app-b/settings","engine":"kv-cache","sections":{"engine":{"state":"AVAILABLE"}}})
+        );
+        v5_json(get(READER, lookup, "view=ENGINE&sections=tags").await, StatusCode::BAD_REQUEST);
+        v5_json(
+            get(READER, "/rustfs/admin/v5/buckets/app-c/settings", "view=ENGINE").await,
+            StatusCode::FORBIDDEN,
+        );
+        v5_json(get(READER, PATH, "view=BASIC").await, StatusCode::FORBIDDEN);
+        let selection = "view=ENGINE&engine=kv-cache&prefix=app-";
+        let first = v5_json(get(READER, PATH, &format!("{selection}&pageSize=1")).await, StatusCode::OK);
+        assert_eq!(
+            first["bucketSummaries"],
+            json!([{"name":"buckets/app-b","bucket":"app-b","engine":"kv-cache"}])
+        );
+        let token = first["nextPageToken"].as_str().expect("more visible KV buckets");
+        let query = format!("{selection}&pageSize=2&pageToken={token}");
+        let last = v5_json(get(READER, PATH, &query).await, StatusCode::OK);
+        assert_eq!(
+            last,
+            json!({"bucketSummaries":[
+                {"name":"buckets/app-e","bucket":"app-e","engine":"kv-cache"},
+                {"name":"buckets/app-f","bucket":"app-f","engine":"kv-cache"}
+            ]})
+        );
+        for (key, changed) in [
+            (ROOT, query.clone()),
+            (READER, query.replace("kv-cache", "object")),
+            (READER, query.replace("app-", "other-")),
+            (READER, format!("{query}x")),
+        ] {
+            let result = v5_json(get(key, PATH, &changed).await, StatusCode::BAD_REQUEST);
+            assert_eq!(result["error"]["details"][0]["reason"], "INVALID_PAGE_TOKEN");
+        }
+        let empty = v5_json(get(READER, PATH, "view=ENGINE&engine=kv-cache&prefix=app-c").await, StatusCode::OK);
+        assert_eq!(empty, json!({"bucketSummaries":[]}));
+        let listed = v5_json(get("list-allowed", PATH, selection).await, StatusCode::OK);
+        assert_eq!(listed["bucketSummaries"].as_array().unwrap().len(), 4);
+        v5_json(get("list-allowed", lookup, "view=ENGINE").await, StatusCode::FORBIDDEN);
+        // An unreadable binding on a hidden bucket must not affect this caller's page.
+        env.ecstore
+            .update_bucket_metadata_config("app-c", BUCKET_ENGINE_CONFIG_FILE, b"{".to_vec())
+            .await
+            .unwrap();
+        let visible = v5_json(get(READER, PATH, selection).await, StatusCode::OK);
+        assert_eq!(visible["bucketSummaries"].as_array().unwrap().len(), 3);
+        v5_json(get(ROOT, PATH, selection).await, StatusCode::SERVICE_UNAVAILABLE);
+        let deny_list = Policy::parse_config(
+            br#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:GetBucketLocation","Resource":"arn:aws:s3:::app-b"},
+                {"Effect":"Deny","Action":"s3:ListAllMyBuckets","Resource":"*"}
+            ]}"#,
+        )
+        .unwrap();
+        iam.set_policy("engine-read", deny_list).await.unwrap();
+        v5_json(get(READER, PATH, selection).await, StatusCode::FORBIDDEN);
+        v5_json(get(READER, lookup, "view=ENGINE").await, StatusCode::OK);
+        let deny_location = br#"{"Version":"2012-10-17","Statement":[{
+            "Effect":"Deny","Principal":"*","Action":"s3:GetBucketLocation","Resource":"arn:aws:s3:::app-b"
+        }]}"#;
+        env.ecstore
+            .update_bucket_metadata_config("app-b", BUCKET_POLICY_CONFIG, deny_location.to_vec())
+            .await
+            .unwrap();
+        v5_json(get(READER, lookup, "view=ENGINE").await, StatusCode::FORBIDDEN);
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn admin_v5_bucket_engine_verifies_duplicate_create_and_reports_unreadable_bindings() {
+    crate::app::gating_test_env::run_large_stack_test("admin-v5-engine-lookup", || async {
+        let (env, slot, _legacy) = admin_fixture().await;
+        metadata_sys::init_bucket_metadata_sys(env.ecstore.clone(), Vec::new()).await;
+        env.make_bucket("app-existing", false).await;
+        env.make_bucket("other-broken", false).await;
+        let mut config = config::Config::new("127.0.0.1:9001", Vec::new());
+        config.console_enable = true;
+        let edge = assemble_s3_stack(&config, None, assembly(slot)).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::HOST, "localhost:9001".parse().unwrap());
+        headers.insert(CREATE_BUCKET_ENGINE_HEADER, "kv-cache".parse().unwrap());
+        let create = signed_request_with_headers(Signed::Header, Method::PUT, "/app-existing", "", ROOT, ROOT_SECRET, headers);
+        let (status, _, body) = answer(edge.clone(), create).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let get = |key: &str, path: &str, query: &str| {
+            let secret = if key == ROOT { ROOT_SECRET } else { USER_SECRET };
+            answer(edge.clone(), signed(path, query, "localhost:9001", key, secret, Signed::Header))
+        };
+        let ordinary = "/rustfs/admin/v5/buckets/app-existing/settings";
+        let missing = "/rustfs/admin/v5/buckets/app-missing/settings";
+        let broken = "/rustfs/admin/v5/buckets/other-broken/settings";
+        let settings = v5_json(get(ROOT, ordinary, "view=ENGINE").await, StatusCode::OK);
+        assert_eq!(settings["engine"], "object");
+        let defaults = v5_json(get(ROOT, ordinary, "").await, StatusCode::OK);
+        assert!(defaults.get("engine").is_none() && defaults["sections"].get("engine").is_none());
+        v5_json(get(ROOT, missing, "view=ENGINE").await, StatusCode::NOT_FOUND);
+        env.ecstore
+            .update_bucket_metadata_config("other-broken", BUCKET_ENGINE_CONFIG_FILE, b"{".to_vec())
+            .await
+            .unwrap();
+        for path in [ordinary, missing, broken] {
+            v5_json(get(READER, path, "view=ENGINE").await, StatusCode::FORBIDDEN);
+        }
+        let query = "view=ENGINE&engine=object";
+        v5_json(get(READER, PATH, query).await, StatusCode::FORBIDDEN);
+        v5_json(get(ROOT, broken, "view=ENGINE").await, StatusCode::SERVICE_UNAVAILABLE);
+        v5_json(get(ROOT, PATH, query).await, StatusCode::SERVICE_UNAVAILABLE);
+        let selected = v5_json(get(ROOT, PATH, &format!("{query}&prefix=app")).await, StatusCode::OK);
+        assert_eq!(
+            selected,
+            json!({"bucketSummaries":[{"name":"buckets/app-existing","bucket":"app-existing","engine":"object"}]})
+        );
+        let (status, _, body) = get(ROOT, "/", "prefix=app&max-buckets=1").await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let xml = std::str::from_utf8(&body).unwrap();
+        assert!(xml.contains("<Name>app-existing</Name>"));
+        assert!(!xml.contains("other-broken") && !xml.to_ascii_lowercase().contains("engine"));
+    });
+}
 
 #[test]
 #[serial_test::serial]
@@ -63,6 +224,9 @@ fn admin_v5_bucket_summary_pages_are_bound_to_identity_selection_and_inventory()
         let visible = ordered["bucketSummaries"].as_array().unwrap();
         assert_eq!(visible.len(), 4);
         assert!(!ordered.to_string().contains(VECTOR));
+        let engines = v5_json(get(READER, "view=ENGINE&engine=object").await, StatusCode::OK);
+        assert_eq!(engines["bucketSummaries"].as_array().unwrap().len(), 4);
+        assert!(!engines.to_string().contains(VECTOR));
         let times = visible
             .iter()
             .map(|row| row["createTime"].as_str().unwrap().parse::<jiff::Timestamp>().unwrap());
@@ -78,6 +242,7 @@ fn admin_v5_bucket_summary_pages_are_bound_to_identity_selection_and_inventory()
                 .is_some_and(|etag| etag.starts_with('"') && etag.ends_with('"'))
         );
         for key in [
+            "engine",
             "policyStatus",
             "isPublic",
             "usage",
