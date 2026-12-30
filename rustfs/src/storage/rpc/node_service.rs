@@ -1817,6 +1817,7 @@ fn observe_scoped_dirty_usage_ack<'a>(
 #[tonic::async_trait]
 impl Node for NodeService {
     async fn ping(&self, request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
+        let observe_worker = request.metadata().contains_key(ServerContextSlot::VECTOR_WORKER_HEADER);
         let ping_req = request.into_inner();
         if ping_req.body.is_empty() {
             debug!(
@@ -1849,10 +1850,17 @@ impl Node for NodeService {
 
         let finished_data = fbb.finished_data();
 
-        Ok(Response::new(PingResponse {
+        let mut response = Response::new(PingResponse {
             version: 1,
             body: Bytes::copy_from_slice(finished_data),
-        }))
+        });
+        if observe_worker && let Some(state) = self.server_ctx.as_ref().and_then(|slot| slot.vector_worker_status()) {
+            response.metadata_mut().insert(
+                ServerContextSlot::VECTOR_WORKER_HEADER,
+                tonic::metadata::MetadataValue::from_static(state),
+            );
+        }
+        Ok(response)
     }
 
     async fn heal_bucket(&self, request: Request<HealBucketRequest>) -> Result<Response<HealBucketResponse>, Status> {
@@ -8170,6 +8178,37 @@ mod tests {
             .await
             .expect_err("invalid topology must fail closed");
         assert!(invalid_cache.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn ping_reports_vector_drain_until_the_worker_finishes_on_this_server() {
+        let slot = super::ServerContextSlot::new();
+        let service = super::make_server_for_slot(slot.clone());
+        let other = super::make_server_for_slot(super::ServerContextSlot::new());
+        let stopping = tokio_util::sync::CancellationToken::new();
+        let owner = slot.track_vector_worker(&stopping);
+        let header = super::ServerContextSlot::VECTOR_WORKER_HEADER;
+        let probe = || {
+            let mut request = Request::new(PingRequest {
+                version: 1,
+                body: Bytes::new(),
+            });
+            request
+                .metadata_mut()
+                .insert(header, tonic::metadata::MetadataValue::from_static("observe"));
+            request
+        };
+        let plain = Request::new(PingRequest {
+            version: 1,
+            body: Bytes::new(),
+        });
+        assert!(!service.ping(plain).await.unwrap().metadata().contains_key(header));
+        assert_eq!(service.ping(probe()).await.unwrap().metadata().get(header).unwrap(), "running");
+        stopping.cancel();
+        assert_eq!(service.ping(probe()).await.unwrap().metadata().get(header).unwrap(), "draining");
+        assert!(!other.ping(probe()).await.unwrap().metadata().contains_key(header));
+        drop(owner);
+        assert!(!service.ping(probe()).await.unwrap().metadata().contains_key(header));
     }
 
     #[tokio::test]

@@ -7383,9 +7383,7 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
                         &request.commit_id,
                         &request.operation,
                         commit_started,
-                        Err(TableCatalogStoreError::Conflict(
-                            "current table version token does not match expected token".to_string(),
-                        )),
+                        Err(TableCatalogStoreError::version_token_conflict()),
                     );
                 }
                 if current.metadata_location != request.expected_metadata_location {

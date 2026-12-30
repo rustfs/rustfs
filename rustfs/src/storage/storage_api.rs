@@ -810,6 +810,7 @@ pub(crate) mod ecstore_rpc {
         SCANNER_RESET_YIELD_SIGNAL_SUBSYSTEM, StreamAuthVersion, StreamResponseAuthDomain, StreamResponseAuthSealer,
         StreamResponseAuthVersion, decode_heal_bucket_rpc_options, verify_rename_stream_frame,
     };
+    pub(crate) use rustfs_ecstore::api::rpc::{TonicInterceptor, gen_tonic_signature_interceptor, node_service_time_out_client};
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::rpc::{
         verify_ns_scanner_capability_with_checkpoint_coverage, verify_ns_scanner_tier_registry_preflight_capability,
