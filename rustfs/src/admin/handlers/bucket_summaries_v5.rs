@@ -3,27 +3,23 @@
 
 //! Bucket discovery pages with independently authorized, read-only projections.
 
-use super::bucket_settings_v5::{authenticate_engine_request, engine_name};
-use super::pagination_v5::{PageScope, invalid_page_token, page_size, parse_query};
+use super::pagination_v5::{PageScope, invalid_page_token, page_size};
 use crate::admin::auth::{
     AdminResourceScope, action_credentials_from_envelope, authenticate_envelope_credentials_with_context,
     authorize_authenticated_admin_envelope_with_context_and_scope, ready_iam_handle_from_envelope,
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
 use crate::admin::runtime_sources::object_store_from_envelope;
-use crate::admin::storage_api::bucket::{metadata::BucketMetadata, metadata_sys::BucketSettingsSnapshot};
+use crate::admin::storage_api::bucket::metadata::BucketMetadata;
 use crate::admin::storage_api::contract::bucket::BucketOptions;
 use crate::admin::storage_api::data_usage::AdminUsageSnapshot;
 use crate::admin::storage_api::runtime::ECStore;
 use crate::admin::utils::owned_json_response;
 use crate::app::bucket_usecase::bucket_policy_has_unconditional_public_grant;
 use crate::auth::get_scoped_admin_condition_values;
-use crate::storage::authorization::prepare_list_buckets_iam_authorization;
-use futures::future::join_all;
 use http::StatusCode;
 use jiff::Timestamp;
 use matchit::Params;
-use rustfs_bucket_engine::EngineName;
 use rustfs_credentials::Credentials;
 use rustfs_data_usage::BucketUsageValueState;
 use rustfs_iam::store::object::ObjectStore;
@@ -32,14 +28,15 @@ use rustfs_policy::policy::action::{Action, AdminAction, S3Action};
 use rustfs_policy::policy::probe::bucket_policy_probe_decision;
 use rustfs_policy::policy::{Args, BucketPolicy, BucketPolicyArgs, Validator};
 use rustfs_s3_types::{S3Result, s3_error};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::time::Duration;
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 use tokio::time::timeout;
+use url::form_urlencoded;
 use uuid::Uuid;
 
 pub(super) struct ListBucketSummariesV5Handler;
@@ -79,29 +76,8 @@ impl Filter {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Parameters {
-    view: Option<String>,
-    filter: Option<String>,
-    order_by: Option<String>,
-    engine: Option<EngineName>,
-    prefix: Option<String>,
-    page_size: Option<String>,
-    page_token: Option<String>,
-}
-
-enum Query {
-    Summary(SummaryQuery),
-    Engine {
-        engine: EngineName,
-        prefix: String,
-        size: usize,
-        token: Option<String>,
-    },
-}
-
-struct SummaryQuery {
+#[derive(Debug)]
+struct Query {
     view: View,
     filter: Option<Filter>,
     order: String,
@@ -111,44 +87,36 @@ struct SummaryQuery {
 
 impl Query {
     fn parse(raw: Option<&str>) -> S3Result<Self> {
-        let params: Parameters = parse_query(raw)?;
-        let size = page_size(params.page_size.as_deref())?;
-        let token = params.page_token;
-        let view = match params.view.as_deref() {
+        let mut params = HashMap::new();
+        let raw = raw.unwrap_or_default();
+        if !raw.is_empty() && raw.split('&').any(str::is_empty) {
+            return Err(s3_error!(InvalidArgument, "empty query parameter"));
+        }
+        for (key, value) in form_urlencoded::parse(raw.as_bytes()) {
+            if !matches!(key.as_ref(), "view" | "filter" | "orderBy" | "pageSize" | "pageToken")
+                || params.insert(key.into_owned(), value.into_owned()).is_some()
+            {
+                return Err(s3_error!(InvalidArgument, "unknown or duplicate query parameter"));
+            }
+        }
+        let view = match params.get("view").map(String::as_str) {
             None | Some("FULL") => View::Full,
             Some("BASIC") => View::Basic,
             Some("CATALOG") => View::Catalog,
-            Some("ENGINE") => {
-                if params.filter.is_some() || params.order_by.is_some() {
-                    return Err(s3_error!(InvalidArgument, "ENGINE accepts engine and prefix selectors only"));
-                }
-                let engine = params
-                    .engine
-                    .ok_or_else(|| s3_error!(InvalidArgument, "engine is required"))?;
-                return Ok(Self::Engine {
-                    engine,
-                    prefix: params.prefix.unwrap_or_default(),
-                    size,
-                    token,
-                });
-            }
             _ => return Err(s3_error!(InvalidArgument, "invalid bucket summary view")),
         };
-        if params.engine.is_some() || params.prefix.is_some() {
-            return Err(s3_error!(InvalidArgument, "engine and prefix require the ENGINE view"));
-        }
-        let order = params.order_by.unwrap_or_else(|| "name".to_owned());
+        let order = params.remove("orderBy").unwrap_or_else(|| "name".to_owned());
         match order.split_once(' ').unwrap_or((&order, "asc")) {
             ("name" | "bucket" | "createTime", "asc" | "desc") => {}
             _ => return Err(s3_error!(InvalidArgument, "invalid bucket summary order")),
         }
-        Ok(Self::Summary(SummaryQuery {
+        Ok(Self {
             view,
-            filter: params.filter.as_deref().map(Filter::parse).transpose()?,
+            filter: params.get("filter").map(|value| Filter::parse(value)).transpose()?,
             order,
-            size,
-            token,
-        }))
+            size: page_size(params.get("pageSize").map(String::as_str))?,
+            token: params.remove("pageToken"),
+        })
     }
 }
 
@@ -157,11 +125,7 @@ struct Entry {
     created: Option<OffsetDateTime>,
 }
 
-fn select_page(
-    req: &AdminRequest,
-    query: &SummaryQuery,
-    entries: &mut [Entry],
-) -> S3Result<(std::ops::Range<usize>, Option<String>)> {
+fn select_page(req: &AdminRequest, query: &Query, entries: &mut [Entry]) -> S3Result<(std::ops::Range<usize>, Option<String>)> {
     let by_time = query.order.starts_with("createTime");
     let descending = query.order.ends_with(" desc");
     entries.sort_unstable_by(|a, b| {
@@ -314,9 +278,7 @@ pub(super) fn bucket_etag(deployment: Uuid, bucket: &str, incarnation: Uuid) -> 
     format!("\"{}\"", faster_hex::hex_string(&digest.finalize()))
 }
 
-/// The scanner merges names in lexical order across sets. Discovery must not
-/// present a partial inventory as a complete page, or expose private vector volumes.
-async fn inventory_bucket_names(store: &ECStore) -> S3Result<impl Iterator<Item = String> + use<>> {
+pub(super) async fn inventory_bucket_names(store: &ECStore) -> S3Result<impl Iterator<Item = String> + use<>> {
     let listing = timeout(
         Duration::from_secs(5),
         store.list_bucket_for_scanner(&BucketOptions {
@@ -343,213 +305,10 @@ async fn inventory_bucket_names(store: &ECStore) -> S3Result<impl Iterator<Item 
         .filter(|name| !BucketMetadata::is_canonical_vector_storage_bucket_id(name)))
 }
 
-fn summary_response(rows: Vec<Value>, next: Option<String>) -> S3Result<AdminResponse> {
-    let mut response = json!({});
-    response["bucketSummaries"] = Value::Array(rows);
-    if let Some(token) = next {
-        response["nextPageToken"] = Value::String(token);
-    }
-    owned_json_response(StatusCode::OK, &response)
-}
-
-#[derive(PartialEq, Eq)]
-enum Candidate {
-    Hidden,
-    Visible,
-    Match,
-}
-
-const ENGINE_SCAN_LIMIT: usize = 500;
-
-async fn require_visible_bucket<'a, F>(names: impl Iterator<Item = &'a str>, probe: impl Fn(&'a str, bool) -> F) -> S3Result<()>
-where
-    F: Future<Output = S3Result<Candidate>>,
-{
-    for name in names {
-        if probe(name, false).await? != Candidate::Hidden {
-            return Ok(());
-        }
-    }
-    Err(s3_error!(AccessDenied))
-}
-
-/// Scan the requested prefix and continuation first. A grant elsewhere matters
-/// only when distinguishing an empty selection from a caller with no access.
-async fn matching_buckets<'a, F>(
-    names: &'a [String],
-    size: usize,
-    mut visible: bool,
-    selected: impl Fn(&str) -> bool,
-    probe: impl Fn(&'a str, bool) -> F,
-) -> S3Result<(Vec<&'a str>, Option<&'a str>)>
-where
-    F: Future<Output = S3Result<Candidate>>,
-{
-    const CONCURRENCY: usize = 8;
-    let mut found = Vec::with_capacity(size);
-    let mut remaining = ENGINE_SCAN_LIMIT;
-    let mut candidates = names.iter().map(String::as_str).filter(|name| selected(name));
-    // A small, dense first page needs at most one extra read. If the first
-    // batch misses, use the full read window even when only one row is missing.
-    let mut limit = (size + 1).min(CONCURRENCY);
-    while found.len() < size && remaining > 0 {
-        let batch = candidates.by_ref().take(limit.min(remaining)).map(|name| {
-            let read = probe(name, true);
-            async move { (name, read.await) }
-        });
-        let results = join_all(batch).await;
-        if results.is_empty() {
-            break;
-        }
-        remaining -= results.len();
-        for (name, result) in results {
-            match result? {
-                Candidate::Hidden => continue,
-                Candidate::Visible => {}
-                Candidate::Match if found.len() == size => return Ok((found, Some(name))),
-                Candidate::Match => found.push(name),
-            }
-            visible = true;
-        }
-        limit = CONCURRENCY;
-    }
-    // Once access is established, never scan a hidden tail past the page
-    // budget just to prove another visible bucket exists.
-    if found.len() == size || remaining == 0 {
-        for name in candidates {
-            if remaining == 0 && visible {
-                return Ok((found, Some(name)));
-            }
-            remaining = remaining.saturating_sub(1);
-            if probe(name, false).await? != Candidate::Hidden {
-                return Ok((found, Some(name)));
-            }
-        }
-    }
-    if !visible {
-        require_visible_bucket(names.iter().map(String::as_str).filter(|name| !selected(name)), probe).await?;
-    }
-    Ok((found, None))
-}
-
-async fn engine_page(
-    mut req: AdminRequest,
-    engine: EngineName,
-    prefix: String,
-    size: usize,
-    token: Option<String>,
-) -> S3Result<AdminResponse> {
-    let unavailable = || s3_error!(ServiceUnavailable, "bucket engine metadata unavailable");
-    let store = authenticate_engine_request(&mut req).await?;
-    let auth = prepare_list_buckets_iam_authorization(req.envelope()).await?;
-    if auth.denies_all_without_policy_evaluation() || auth.is_list_all_my_buckets_explicitly_denied().await {
-        return Err(s3_error!(AccessDenied));
-    }
-    let list_all = auth.try_is_allowed("", S3Action::ListAllMyBucketsAction, None).await?;
-    // OPA has no local policy document. Only a per-bucket decision can
-    // establish visibility when the provider does not grant ListAllMyBuckets.
-    let potential = !list_all && auth.has_bucket_discovery_potential().await;
-    if !list_all && !potential && !auth.needs_bucket_tags() {
-        return Err(s3_error!(AccessDenied));
-    }
-    let generation = store.topology_generation();
-    let names = inventory_bucket_names(&store).await?.collect::<Vec<_>>();
-    let mut visible = list_all || (names.is_empty() && potential);
-    let auth = &auth;
-    let store = &store;
-    let engine = engine.as_str();
-    let probe = |bucket, check_engine: bool| async move {
-        // Pin OPA's tags and the projected binding to one bucket incarnation.
-        let snapshot = if !list_all && auth.needs_bucket_tags() {
-            let snapshot = BucketSettingsSnapshot::read_for_engine_listing(store.clone(), bucket)
-                .await
-                .map_err(|_| unavailable())?;
-            if snapshot.metadata().is_none() {
-                return Ok(Candidate::Hidden);
-            }
-            Some(snapshot)
-        } else {
-            None
-        };
-        if !list_all {
-            let tags = snapshot
-                .as_ref()
-                .map(BucketSettingsSnapshot::tags_for_engine_discovery)
-                .transpose()
-                .map_err(|_| unavailable())?;
-            if !auth.try_is_allowed(bucket, S3Action::ListBucketAction, tags.as_ref()).await?
-                && !auth
-                    .try_is_allowed(bucket, S3Action::GetBucketLocationAction, tags.as_ref())
-                    .await?
-            {
-                return Ok(Candidate::Hidden);
-            }
-        }
-        let snapshot = match snapshot {
-            Some(snapshot) => snapshot,
-            None => BucketSettingsSnapshot::read_for_engine_listing(store.clone(), bucket)
-                .await
-                .map_err(|_| unavailable())?,
-        };
-        let Some(row) = snapshot.metadata() else {
-            return Ok(Candidate::Hidden);
-        };
-        if !check_engine {
-            return Ok(Candidate::Visible);
-        }
-        let name = engine_name(row)?;
-        Ok(if name == engine {
-            Candidate::Match
-        } else {
-            Candidate::Visible
-        })
-    };
-    if token.is_some() && !visible {
-        let all = names.iter().map(String::as_str);
-        let inside = all.clone().filter(|name| name.starts_with(&prefix));
-        let outside = all.filter(|name| !name.starts_with(&prefix));
-        require_visible_bucket(inside.chain(outside), probe).await?;
-        visible = true;
-    }
-    let scope = PageScope::new(&req, "ListBucketSummaries", &("ENGINE", engine, &prefix))?;
-    let start = scope.decode::<String>(token.as_deref())?;
-    let (matches, position) = matching_buckets(
-        &names,
-        size,
-        visible,
-        |name| name.starts_with(&prefix) && start.as_deref().is_none_or(|first| name >= first.trim_end()),
-        probe,
-    )
-    .await?;
-    // The next unexamined bucket may be private. Hide its length as well
-    // as its name inside the opaque cursor.
-    let next = position.map(|first| scope.encode(&format!("{first:<63}"))).transpose()?;
-    if store.topology_generation() != generation {
-        return Err(s3_error!(ServiceUnavailable, "bucket inventory changed"));
-    }
-    let rows = matches
-        .iter()
-        .map(|bucket| json!({"name":format!("buckets/{bucket}"), "bucket":bucket, "engine":engine}))
-        .collect();
-    summary_response(rows, next)
-}
-
 #[async_trait::async_trait]
 impl Operation for ListBucketSummariesV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let query = match Query::parse(req.uri().query())? {
-            Query::Summary(query) => query,
-            Query::Engine {
-                engine,
-                prefix,
-                size,
-                token,
-            } => {
-                return timeout(Duration::from_secs(10), engine_page(req, engine, prefix, size, token))
-                    .await
-                    .map_err(|_| s3_error!(ServiceUnavailable, "bucket engine discovery timed out"))?;
-            }
-        };
+        let query = Query::parse(req.uri().query())?;
         let input = req.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
         let (cred, owner) = authenticate_envelope_credentials_with_context(input, req.envelope()).await?;
         authorize_authenticated_admin_envelope_with_context_and_scope(
@@ -755,7 +514,11 @@ impl Operation for ListBucketSummariesV5Handler {
         {
             return Err(s3_error!(ServiceUnavailable, "Bucket inventory changed"));
         }
-        summary_response(rows, next)
+        let mut response = json!({"bucketSummaries":rows});
+        if let Some(next) = next {
+            response["nextPageToken"] = json!(next);
+        }
+        owned_json_response(StatusCode::OK, &response)
     }
 }
 
@@ -765,10 +528,7 @@ mod tests {
 
     #[test]
     fn bucket_summary_filters_and_order_have_explicit_whitelists() {
-        assert!(matches!(
-            Query::parse(None).unwrap(),
-            Query::Summary(SummaryQuery { view: View::Full, .. })
-        ));
+        assert_eq!(Query::parse(None).unwrap().view, View::Full);
         for filter in [r#"bucket : "LPH""#, r#"bucket = "alpha""#, r#"name = "buckets/alpha""#] {
             let filter = Filter::parse(filter).unwrap();
             assert!(filter.matches("alpha"));
@@ -789,160 +549,9 @@ mod tests {
             "orderBy=bucket%20down",
             "orderBy=usage",
             "view=CATALOG&",
-            "view=ENGINE",
-            "view=ENGINE&engine=KV-Cache",
-            "view=ENGINE&engine=kv-cache&orderBy=createTime",
-            "view=ENGINE&engine=object&filter=bucket%20%3D%20%22a%22",
-            "view=ENGINE&engine=object&prefix=%FF",
-            "view=ENGINE&engine=object&prefix=%",
-            "view=FULL&engine=kv-cache",
-            "prefix=app",
         ] {
             assert!(Query::parse(Some(invalid)).is_err());
         }
-    }
-
-    #[tokio::test]
-    async fn bucket_summary_engine_page_stops_at_the_next_visible_candidate() {
-        use std::cell::Cell;
-        use std::future::ready;
-
-        let names = (0..10_000).map(|index| format!("cache-{index:05}")).collect::<Vec<_>>();
-        let checks = Cell::new(0);
-        let reads = Cell::new(0);
-        let (first, cursor) = matching_buckets(
-            &names,
-            1,
-            false,
-            |_| true,
-            |name, check_engine| {
-                checks.set(checks.get() + 1);
-                if check_engine {
-                    reads.set(reads.get() + 1);
-                }
-                ready(Ok(match name {
-                    "cache-00000" if check_engine => Candidate::Match,
-                    "cache-00002" => Candidate::Hidden,
-                    _ => Candidate::Visible,
-                }))
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(first, ["cache-00000"]);
-        assert_eq!(checks.get(), 4);
-        assert_eq!(reads.get(), 2);
-        assert_eq!(cursor, Some("cache-00003"));
-
-        let (last, cursor) = matching_buckets(
-            &names,
-            2,
-            false,
-            |name| name.starts_with("cache-0999") && name > "cache-09997",
-            |name, _| {
-                assert!(name >= "cache-09998", "unrelated permission check for {name}");
-                ready(Ok(Candidate::Match))
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(last, ["cache-09998", "cache-09999"]);
-        assert_eq!(cursor, None);
-    }
-
-    #[tokio::test]
-    async fn bucket_summary_sparse_engine_pages_keep_reads_parallel_and_ordered() {
-        use std::cell::Cell;
-
-        let names = (0..32).map(|index| format!("cache-{index:02}")).collect::<Vec<_>>();
-        let active = Cell::new(0);
-        let peak = Cell::new(0);
-        let (active, peak) = (&active, &peak);
-        let read = |name, check_engine| async move {
-            active.set(active.get() + 1);
-            peak.set(peak.get().max(active.get()));
-            tokio::task::yield_now().await;
-            active.set(active.get() - 1);
-            Ok(if check_engine && matches!(name, "cache-00" | "cache-15" | "cache-16" | "cache-31") {
-                Candidate::Match
-            } else {
-                Candidate::Visible
-            })
-        };
-        let (first, cursor) = matching_buckets(&names, 2, true, |_| true, read).await.unwrap();
-        assert_eq!(first, ["cache-00", "cache-15"]);
-        assert_eq!(peak.get(), 8);
-        let start = cursor.expect("more matching buckets");
-        let (last, cursor) = matching_buckets(&names, 2, true, |name| name >= start, read).await.unwrap();
-        assert_eq!(last, ["cache-16", "cache-31"]);
-        assert_eq!(cursor, None);
-    }
-
-    #[tokio::test]
-    async fn bucket_summary_engine_empty_windows_are_bounded_and_resume_at_the_next_candidate() {
-        use std::cell::Cell;
-        use std::future::ready;
-
-        let names = (0..10_000).map(|i| format!("bucket-{i:05}")).collect::<Vec<_>>();
-        let reads = Cell::new(0);
-        let probe = |name, check_engine| {
-            reads.set(reads.get() + 1);
-            ready(Ok(match name {
-                "bucket-00500" => Candidate::Hidden,
-                "bucket-00501" if check_engine => Candidate::Match,
-                _ => Candidate::Visible,
-            }))
-        };
-        let (empty, next) = matching_buckets(&names, 1, false, |_| true, probe).await.unwrap();
-        assert!(empty.is_empty());
-        assert_eq!(reads.get(), 500);
-        let start = next.expect("more candidates");
-        assert_eq!(start, "bucket-00500");
-        let (page, _) = matching_buckets(&names, 1, false, |name| name >= start, probe).await.unwrap();
-        assert_eq!(page, ["bucket-00501"]);
-        reads.set(0);
-        let (_, next) = matching_buckets(
-            &names,
-            1,
-            false,
-            |_| true,
-            |name, _| {
-                reads.set(reads.get() + 1);
-                ready(Ok(if name == "bucket-00000" {
-                    Candidate::Match
-                } else {
-                    Candidate::Hidden
-                }))
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(reads.get(), 500);
-        assert_eq!(next, Some("bucket-00500"));
-    }
-
-    #[tokio::test]
-    async fn bucket_summary_engine_page_never_continues_for_hidden_buckets() {
-        use std::future::ready;
-        let names = ["allowed", "denied-a", "denied-b"].map(str::to_owned);
-        let probe = |name, check_engine| {
-            ready(Ok(match (name, check_engine) {
-                ("allowed", true) => Candidate::Match,
-                ("allowed", false) => Candidate::Visible,
-                _ => Candidate::Hidden,
-            }))
-        };
-        let (page, cursor) = matching_buckets(&names, 1, false, |_| true, probe).await.unwrap();
-        assert_eq!(page, ["allowed"]);
-        assert_eq!(cursor, None);
-        let outside = matching_buckets(&names, 1, false, |name| name.starts_with("denied"), probe)
-            .await
-            .unwrap();
-        assert_eq!(outside, (Vec::new(), None));
-        let forbidden = matching_buckets(&names, 1, false, |_| false, |_, _| ready(Ok(Candidate::Hidden)))
-            .await
-            .unwrap_err();
-        assert_eq!(forbidden.code(), &rustfs_s3_types::S3ErrorCode::AccessDenied);
     }
 
     #[test]
@@ -956,25 +565,6 @@ mod tests {
     }
 
     proptest::proptest! {
-        #[test]
-        fn bucket_summary_engine_selectors_are_decoded_once(engine in "[a-z][a-z0-9-]{0,31}", prefix in ".{0,64}") {
-            let query = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("view", "ENGINE")
-                .append_pair("engine", &engine)
-                .append_pair("prefix", &prefix)
-                .finish();
-            let Query::Engine { engine: parsed, prefix: selected, size, token } = Query::parse(Some(&query)).unwrap() else {
-                unreachable!("engine selection")
-            };
-            proptest::prop_assert_eq!(parsed.as_str(), engine);
-            proptest::prop_assert_eq!(selected, prefix);
-            proptest::prop_assert_eq!((size, token), (50, None));
-            for key in ["engine", "%65ngine", "prefix", "view"] {
-                let duplicate = format!("{query}&{key}=other");
-                proptest::prop_assert!(Query::parse(Some(&duplicate)).is_err());
-            }
-        }
-
         #[test]
         fn bucket_summary_query_rejects_duplicate_selectors(extra in ".{0,128}") {
             for key in ["view", "filter", "orderBy", "pageSize", "pageToken"] {

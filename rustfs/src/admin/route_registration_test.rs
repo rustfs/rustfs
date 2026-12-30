@@ -635,6 +635,8 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v5/siteReplication"),
         admin_route(Method::GET, "/v5/siteReplication/status"),
         admin_route_sample(Method::GET, "/v5/siteResyncs/{resync}", "/v5/siteResyncs/resync-example"),
+        admin_route(Method::GET, "/v5/bucketEngines"),
+        admin_route(Method::GET, "/v5/buckets/{bucket}/engine"),
         admin_route(Method::GET, "/v5/bucketSummaries"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/objectEntries"),
         admin_route(Method::GET, "/v5/buckets/{bucket}/settings"),
@@ -1809,6 +1811,9 @@ fn v5_openapi_and_transport_contracts_match_registered_methods_and_paths() {
         assert!(quota_router.contains_compatible_route(Method::POST, "/rustfs/admin/v5/buckets/photos/quota:clear"));
     }
     let settings_routes = [
+        ("GetBucketEngine", Method::GET, "/rustfs/admin/v5/buckets/photos/engine"),
+        ("ListBucketEngines", Method::GET, "/rustfs/admin/v5/bucketEngines"),
+        ("ListBucketSummaries", Method::GET, "/rustfs/admin/v5/bucketSummaries"),
         ("GetBucketSettings", Method::GET, "/rustfs/admin/v5/buckets/photos/settings"),
         ("UpdateBucketSettings", Method::PATCH, "/rustfs/admin/v5/buckets/photos/settings"),
         ("ClearBucketSetting", Method::POST, "/rustfs/admin/v5/buckets/photos/settings:clear"),

@@ -5880,6 +5880,8 @@ mod tests {
         mod admin_v5_access_keys;
         #[path = "../admin_v5_account_usage.rs"]
         mod admin_v5_account_usage;
+        #[path = "../admin_v5_bucket_engines.rs"]
+        mod admin_v5_bucket_engines;
         #[path = "../admin_v5_cluster.rs"]
         mod admin_v5_cluster;
         #[path = "../admin_v5_delegations.rs"]

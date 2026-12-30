@@ -1387,6 +1387,8 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "GetSiteAdminEndpoint",
             "RegisterSiteAdminEndpoint",
             "GetSiteResync",
+            "ListBucketEngines",
+            "GetBucketEngine",
             "ListBucketSummaries",
             "ProvisionBucket",
             "ResumeBucketProvisioning",
@@ -1617,10 +1619,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "method": "GetBucketUsage", "views": ["BASIC", "DETAIL"]
         })));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
-            "method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG", "ENGINE"]
-        })));
-        assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
-            "method": "GetBucketSettings", "views": ["NAVIGATION", "ENGINE"]
+            "method": "ListBucketSummaries", "views": ["BASIC", "FULL", "CATALOG"]
         })));
         let mut features = vec![
             "CLUSTER_SECTIONS",

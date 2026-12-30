@@ -27,6 +27,7 @@ mod background_heal_v5;
 pub mod batch_job;
 mod batch_jobs_v5;
 mod bucket_delete_v5;
+pub(crate) mod bucket_engines_v5;
 mod bucket_lifecycle_v5;
 pub mod bucket_meta;
 mod bucket_meta_v5;

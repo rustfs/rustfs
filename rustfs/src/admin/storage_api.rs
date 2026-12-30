@@ -318,6 +318,7 @@ pub(crate) mod lifecycle {
 }
 
 pub(crate) mod metadata {
+    pub(crate) use super::ecstore_bucket::metadata::is_unreadable_config_error;
     pub(crate) const BUCKET_CORS_CONFIG: &str = super::ecstore_bucket::metadata::BUCKET_CORS_CONFIG;
     pub(crate) const BUCKET_LIFECYCLE_CONFIG: &str = super::ecstore_bucket::metadata::BUCKET_LIFECYCLE_CONFIG;
     pub(crate) const BUCKET_NOTIFICATION_CONFIG: &str = super::ecstore_bucket::metadata::BUCKET_NOTIFICATION_CONFIG;

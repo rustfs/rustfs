@@ -2360,6 +2360,8 @@ fn run_server<'a>(
 }
 
 #[cfg(all(test, unix))]
+mod admin_v5_engines;
+#[cfg(all(test, unix))]
 mod catalog_worker;
 
 #[cfg(test)]
