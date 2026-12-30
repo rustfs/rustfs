@@ -2148,6 +2148,21 @@ async fn hot_window_with_old_followers(
         {
             return Err(format!("admin hot observation disagreed with the persisted traversal: {observed}").into());
         }
+    } else if snapshot
+        .get("observed_buckets")
+        .and_then(|value| value.get(&hot))
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(format!("admin reported an unexpected hot observation without a persisted traversal: {snapshot}").into());
+    }
+    for bucket in [&cold_a, &cold_b] {
+        if snapshot
+            .get("observed_buckets")
+            .and_then(|value| value.get(bucket))
+            .is_some_and(|value| !value.is_null())
+        {
+            return Err(format!("admin reported an unexpected cold observation for {bucket}: {snapshot}").into());
+        }
     }
     if snapshot["snapshot_view"] != true {
         return Err("admin read omitted the strict usage snapshot".into());
