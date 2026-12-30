@@ -424,6 +424,16 @@ pub fn table_warehouse_index_state_ready(
     Ok(state.version == TABLE_WAREHOUSE_INDEX_STATE_VERSION && state.state == TableCatalogEntryState::Active)
 }
 
+fn maintenance_control_status(config: &TableMaintenanceConfig) -> Option<(TableMetadataMaintenanceJobStatus, &'static str)> {
+    if !config.background_enabled {
+        Some((TableMetadataMaintenanceJobStatus::Disabled, "background maintenance is disabled"))
+    } else if config.worker_paused {
+        Some((TableMetadataMaintenanceJobStatus::Paused, "background maintenance worker is paused"))
+    } else {
+        None
+    }
+}
+
 struct ActiveNamespaceEvidence {
     namespace: Namespace,
     explicit_entry: Option<NamespaceEntry>,
@@ -5160,68 +5170,16 @@ where
         })
     }
 
-    pub fn table_metadata_maintenance_scheduler_preflight<'a>(
+    // A live queue entry blocks a new schedule but is work the worker can claim.
+    // Expire stale leases before either caller can start another job.
+    fn active_table_maintenance_job<'a>(
         &'a self,
         context: TableMaintenancePreflightContext<'a>,
-        scheduler_id: &'a str,
+        lease_timeout_seconds: u64,
         now: OffsetDateTime,
-        effective: TableMaintenanceEffectiveConfig,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerPreflight>> {
+    ) -> BoxFuture<'a, TableCatalogStoreResult<Option<Box<TableMetadataMaintenanceReport>>>> {
         Box::pin(async move {
-            self.table_metadata_maintenance_scheduler_preflight_with_publication(context, scheduler_id, now, effective, None)
-                .await
-        })
-    }
-
-    pub(super) fn table_metadata_maintenance_scheduler_preflight_with_publication<'a>(
-        &'a self,
-        context: TableMaintenancePreflightContext<'a>,
-        scheduler_id: &'a str,
-        now: OffsetDateTime,
-        effective: TableMaintenanceEffectiveConfig,
-        publication: Option<&'a (dyn TableCommitPublication + Sync)>,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerPreflight>> {
-        Box::pin(async move {
-            if !effective.config.background_enabled {
-                let report = self
-                    .put_table_metadata_maintenance_scheduler_control_report(
-                        TableMaintenanceSchedulerControlReport {
-                            table_bucket: context.table_bucket,
-                            namespace: context.namespace,
-                            table: context.table,
-                            entry: context.entry,
-                            scheduler_id: scheduler_id.to_string(),
-                            effective: &effective,
-                            status: TableMetadataMaintenanceJobStatus::Disabled,
-                            reason: "background maintenance is disabled",
-                            now,
-                        },
-                        publication,
-                    )
-                    .await?;
-                return Ok(TableMaintenanceSchedulerPreflight::Complete(Box::new(report)));
-            }
-            if effective.config.worker_paused {
-                let report = self
-                    .put_table_metadata_maintenance_scheduler_control_report(
-                        TableMaintenanceSchedulerControlReport {
-                            table_bucket: context.table_bucket,
-                            namespace: context.namespace,
-                            table: context.table,
-                            entry: context.entry,
-                            scheduler_id: scheduler_id.to_string(),
-                            effective: &effective,
-                            status: TableMetadataMaintenanceJobStatus::Paused,
-                            reason: "background maintenance worker is paused",
-                            now,
-                        },
-                        publication,
-                    )
-                    .await?;
-                return Ok(TableMaintenanceSchedulerPreflight::Complete(Box::new(report)));
-            }
-
-            if let Some(current) = self
+            let Some(mut current) = self
                 .get_table_metadata_maintenance_report_for_entry_unlocked(
                     context.table_bucket,
                     context.namespace,
@@ -5230,43 +5188,79 @@ where
                     MAINTENANCE_JOB_ALIAS_CURRENT,
                 )
                 .await?
-            {
-                if matches!(current.job.status, TableMetadataMaintenanceJobStatus::Running) {
-                    if table_maintenance_job_lease_is_active(&current.job, effective.config.worker_lease_timeout_seconds, now) {
-                        return Ok(TableMaintenanceSchedulerPreflight::Complete(Box::new(current)));
+            else {
+                return Ok(None);
+            };
+
+            let (reason, action) = match current.job.status {
+                TableMetadataMaintenanceJobStatus::Running => {
+                    if table_maintenance_job_lease_is_active(&current.job, lease_timeout_seconds, now) {
+                        return Ok(Some(Box::new(current)));
                     }
-                    self.expire_table_maintenance_job(
-                        current,
-                        context.entry,
-                        now,
-                        "maintenance worker lease expired",
-                        TableMaintenanceAuditAction::WorkerLeaseExpired,
-                        publication,
-                    )
-                    .await?;
-                } else if matches!(current.job.status, TableMetadataMaintenanceJobStatus::Queued) {
-                    if table_maintenance_scheduler_lease_is_active(
-                        &current.job,
-                        effective.config.worker_lease_timeout_seconds,
-                        now,
-                    ) {
-                        return Ok(TableMaintenanceSchedulerPreflight::Complete(Box::new(current)));
-                    }
-                    self.expire_table_maintenance_job(
-                        current,
-                        context.entry,
-                        now,
-                        "maintenance scheduler lease expired",
-                        TableMaintenanceAuditAction::SchedulerLeaseExpired,
-                        publication,
-                    )
-                    .await?;
-                } else if table_maintenance_job_retry_is_pending(&current.job, now) {
-                    return Ok(TableMaintenanceSchedulerPreflight::Complete(Box::new(current)));
+                    ("maintenance worker lease expired", TableMaintenanceAuditAction::WorkerLeaseExpired)
                 }
+                TableMetadataMaintenanceJobStatus::Queued => {
+                    if table_maintenance_scheduler_lease_is_active(&current.job, lease_timeout_seconds, now) {
+                        return Ok(Some(Box::new(current)));
+                    }
+                    ("maintenance scheduler lease expired", TableMaintenanceAuditAction::SchedulerLeaseExpired)
+                }
+                _ if table_maintenance_job_retry_is_pending(&current.job, now) => return Ok(Some(Box::new(current))),
+                _ => return Ok(None),
+            };
+            let before_status = Some(current.job.status.clone());
+            let before_quarantined_object_count = Some(current.job.quarantined_object_count);
+            current.job.status = TableMetadataMaintenanceJobStatus::Failed;
+            current.job.failure_reason = Some(reason.to_string());
+            current.job.finished_at = Some(maintenance_timestamp(now));
+            refresh_table_maintenance_report_recommended_actions(&mut current);
+            push_table_maintenance_audit_event(
+                &mut current,
+                now,
+                TableMaintenanceAuditActor::Scheduler,
+                action,
+                Some(reason.to_string()),
+                before_status,
+                before_quarantined_object_count,
+            );
+            self.put_table_metadata_maintenance_report_for_entry_with_publication(&current, context.entry, None)
+                .await?;
+            Ok(None)
+        })
+    }
+
+    pub fn table_metadata_maintenance_scheduler_preflight<'a>(
+        &'a self,
+        context: TableMaintenancePreflightContext<'a>,
+        scheduler_id: &'a str,
+        now: OffsetDateTime,
+        effective: TableMaintenanceEffectiveConfig,
+    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceSchedulerPreflight>> {
+        Box::pin(async move {
+            if let Some((status, reason)) = maintenance_control_status(&effective.config) {
+                let report = self
+                    .put_table_metadata_maintenance_scheduler_control_report(TableMaintenanceSchedulerControlReport {
+                        table_bucket: context.table_bucket,
+                        namespace: context.namespace,
+                        table: context.table,
+                        entry: context.entry,
+                        scheduler_id: scheduler_id.to_string(),
+                        effective: &effective,
+                        status,
+                        reason,
+                        now,
+                    })
+                    .await?;
+                return Ok(TableMaintenanceSchedulerPreflight::Complete(Box::new(report)));
             }
 
-            Ok(TableMaintenanceSchedulerPreflight::Ready(effective))
+            let current = self
+                .active_table_maintenance_job(context, effective.config.worker_lease_timeout_seconds, now)
+                .await?;
+            match current {
+                Some(report) => Ok(TableMaintenanceSchedulerPreflight::Complete(report)),
+                None => Ok(TableMaintenanceSchedulerPreflight::Ready(effective)),
+            }
         })
     }
 
@@ -5278,108 +5272,32 @@ where
         effective: TableMaintenanceEffectiveConfig,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceWorkerPreflight>> {
         Box::pin(async move {
-            self.table_metadata_maintenance_worker_preflight_with_publication(context, worker_id, now, effective, None)
-                .await
-        })
-    }
-
-    pub(super) fn table_metadata_maintenance_worker_preflight_with_publication<'a>(
-        &'a self,
-        context: TableMaintenancePreflightContext<'a>,
-        worker_id: &'a str,
-        now: OffsetDateTime,
-        effective: TableMaintenanceEffectiveConfig,
-        publication: Option<&'a (dyn TableCommitPublication + Sync)>,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMaintenanceWorkerPreflight>> {
-        Box::pin(async move {
-            if !effective.config.background_enabled {
+            if let Some((status, reason)) = maintenance_control_status(&effective.config) {
                 let report = self
-                    .put_table_metadata_maintenance_worker_control_report(
-                        TableMaintenanceWorkerControlReport {
-                            table_bucket: context.table_bucket,
-                            namespace: context.namespace,
-                            table: context.table,
-                            entry: context.entry,
-                            worker_id: worker_id.to_string(),
-                            effective: &effective,
-                            status: TableMetadataMaintenanceJobStatus::Disabled,
-                            reason: "background maintenance is disabled",
-                            now,
-                        },
-                        publication,
-                    )
-                    .await?;
-                return Ok(TableMaintenanceWorkerPreflight::Complete(Box::new(report)));
-            }
-            if effective.config.worker_paused {
-                let report = self
-                    .put_table_metadata_maintenance_worker_control_report(
-                        TableMaintenanceWorkerControlReport {
-                            table_bucket: context.table_bucket,
-                            namespace: context.namespace,
-                            table: context.table,
-                            entry: context.entry,
-                            worker_id: worker_id.to_string(),
-                            effective: &effective,
-                            status: TableMetadataMaintenanceJobStatus::Paused,
-                            reason: "background maintenance worker is paused",
-                            now,
-                        },
-                        publication,
-                    )
+                    .put_table_metadata_maintenance_worker_control_report(TableMaintenanceWorkerControlReport {
+                        table_bucket: context.table_bucket,
+                        namespace: context.namespace,
+                        table: context.table,
+                        entry: context.entry,
+                        worker_id: worker_id.to_string(),
+                        effective: &effective,
+                        status,
+                        reason,
+                        now,
+                    })
                     .await?;
                 return Ok(TableMaintenanceWorkerPreflight::Complete(Box::new(report)));
             }
 
-            if let Some(current) = self
-                .get_table_metadata_maintenance_report_for_entry_unlocked(
-                    context.table_bucket,
-                    context.namespace,
-                    context.table,
-                    &context.entry.table_id,
-                    MAINTENANCE_JOB_ALIAS_CURRENT,
-                )
-                .await?
-            {
-                if matches!(current.job.status, TableMetadataMaintenanceJobStatus::Running) {
-                    if table_maintenance_job_lease_is_active(&current.job, effective.config.worker_lease_timeout_seconds, now) {
-                        return Ok(TableMaintenanceWorkerPreflight::Complete(Box::new(current)));
-                    }
-                    self.expire_table_maintenance_job(
-                        current,
-                        context.entry,
-                        now,
-                        "maintenance worker lease expired",
-                        TableMaintenanceAuditAction::WorkerLeaseExpired,
-                        publication,
-                    )
-                    .await?;
-                } else if matches!(current.job.status, TableMetadataMaintenanceJobStatus::Queued) {
-                    if table_maintenance_scheduler_lease_is_active(
-                        &current.job,
-                        effective.config.worker_lease_timeout_seconds,
-                        now,
-                    ) {
-                        return Ok(TableMaintenanceWorkerPreflight::Ready {
-                            effective,
-                            queued: Some(Box::new(current)),
-                        });
-                    }
-                    self.expire_table_maintenance_job(
-                        current,
-                        context.entry,
-                        now,
-                        "maintenance scheduler lease expired",
-                        TableMaintenanceAuditAction::SchedulerLeaseExpired,
-                        publication,
-                    )
-                    .await?;
-                } else if table_maintenance_job_retry_is_pending(&current.job, now) {
-                    return Ok(TableMaintenanceWorkerPreflight::Complete(Box::new(current)));
+            let current = self
+                .active_table_maintenance_job(context, effective.config.worker_lease_timeout_seconds, now)
+                .await?;
+            match current {
+                Some(report) if !matches!(report.job.status, TableMetadataMaintenanceJobStatus::Queued) => {
+                    Ok(TableMaintenanceWorkerPreflight::Complete(report))
                 }
+                queued => Ok(TableMaintenanceWorkerPreflight::Ready { effective, queued }),
             }
-
-            Ok(TableMaintenanceWorkerPreflight::Ready { effective, queued: None })
         })
     }
 
@@ -5447,19 +5365,6 @@ where
         now: OffsetDateTime,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
         Box::pin(async move {
-            self.heartbeat_table_metadata_maintenance_job_for_entry_with_publication(entry, heartbeat, now, None)
-                .await
-        })
-    }
-
-    pub(super) fn heartbeat_table_metadata_maintenance_job_for_entry_with_publication<'a>(
-        &'a self,
-        entry: &'a TableEntry,
-        heartbeat: TableMaintenanceHeartbeatRef<'a>,
-        now: OffsetDateTime,
-        publication: Option<&'a (dyn TableCommitPublication + Sync)>,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
-        Box::pin(async move {
             let namespace = parse_namespace_for_store(&entry.namespace)?;
             let table = parse_table_for_store(&entry.table)?;
             let Some(mut report) = self
@@ -5505,38 +5410,7 @@ where
                 Some(TableMetadataMaintenanceJobStatus::Running),
                 before_quarantined_object_count,
             );
-            self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, entry, publication)
-                .await?;
-            Ok(report)
-        })
-    }
-
-    fn expire_table_maintenance_job<'a>(
-        &'a self,
-        mut report: TableMetadataMaintenanceReport,
-        entry: &'a TableEntry,
-        now: OffsetDateTime,
-        reason: &'a str,
-        action: TableMaintenanceAuditAction,
-        publication: Option<&'a (dyn TableCommitPublication + Sync)>,
-    ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
-        Box::pin(async move {
-            let before_status = Some(report.job.status.clone());
-            let before_quarantined_object_count = Some(report.job.quarantined_object_count);
-            report.job.status = TableMetadataMaintenanceJobStatus::Failed;
-            report.job.failure_reason = Some(reason.to_string());
-            report.job.finished_at = Some(maintenance_timestamp(now));
-            refresh_table_maintenance_report_recommended_actions(&mut report);
-            push_table_maintenance_audit_event(
-                &mut report,
-                now,
-                TableMaintenanceAuditActor::Scheduler,
-                action,
-                Some(reason.to_string()),
-                before_status,
-                before_quarantined_object_count,
-            );
-            self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, entry, publication)
+            self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, entry, None)
                 .await?;
             Ok(report)
         })
@@ -5545,7 +5419,6 @@ where
     fn put_table_metadata_maintenance_scheduler_control_report<'a>(
         &'a self,
         control: TableMaintenanceSchedulerControlReport<'a>,
-        publication: Option<&'a (dyn TableCommitPublication + Sync)>,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
         Box::pin(async move {
             let timestamp = maintenance_timestamp(control.now);
@@ -5617,7 +5490,7 @@ where
                 None,
                 None,
             );
-            self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, control.entry, publication)
+            self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, control.entry, None)
                 .await?;
             Ok(report)
         })
@@ -5626,7 +5499,6 @@ where
     fn put_table_metadata_maintenance_worker_control_report<'a>(
         &'a self,
         control: TableMaintenanceWorkerControlReport<'a>,
-        publication: Option<&'a (dyn TableCommitPublication + Sync)>,
     ) -> BoxFuture<'a, TableCatalogStoreResult<TableMetadataMaintenanceReport>> {
         Box::pin(async move {
             let timestamp = maintenance_timestamp(control.now);
@@ -5698,7 +5570,7 @@ where
                 None,
                 None,
             );
-            self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, control.entry, publication)
+            self.put_table_metadata_maintenance_report_for_entry_with_publication(&report, control.entry, None)
                 .await?;
             Ok(report)
         })
