@@ -120,6 +120,7 @@ their issue closes.
 | `test_summarize_scanner_heal_perf.py` | dev-tool | Scanner/heal summary and provenance tests | `test_scanner_validation_harness.sh` |
 | `test_scanner_heal_scheduler_pressure_evidence.py` | dev-tool | Scheduler-pressure evidence fail-closed tests | `test_scanner_heal_scheduler_pressure_evidence.sh` |
 | `test_scanner_heal_linux_evidence_plan.py` | dev-tool | Linux evidence plan coverage tests | `test_scanner_heal_linux_evidence_plan.sh` |
+| `test_build_selective_thinlto.sh` | dev-tool | Check native dependency selection, LLD arguments and error propagation | `make script-tests` |
 | `test_build_rustfs_options.sh` | dev-tool | Shell test for rustfs build-option wiring | `make test` (script-tests) |
 | `test_entrypoint_credentials.sh` | dev-tool | Container entrypoint credential and bundled bootstrap-default test | `make test` (script-tests) |
 | `test_helm_chart_version.sh` | dev-tool | Test for `helm_chart_version.sh` | — |
@@ -165,6 +166,7 @@ their issue closes.
 
 | Entry | Status | Purpose | Wiring / docs |
 |---|---|---|---|
+| `build-selective-thinlto.sh` | dev-tool | Opt-in native x86_64 Linux GNU server build with an isolated ThinLTO cache | [Usage](#selective-thinlto) |
 | `dev_clear.sh` | dev-tool | Local dev cleanup. `scripts/dev_*.sh` is a CI paths-filter glob — keep the naming | ci.yml/build.yml paths filters |
 | `dev_deploy.sh` | dev-tool | Copy a built binary to dev servers | `make deploy` (`.config/make/deploy.mak`); Justfile |
 | `dev_rustfs.sh` | dev-tool | Local dev run loop | — |
@@ -185,6 +187,12 @@ their issue closes.
 | `cargo_publish_workspace.sh` | dev-tool | Generates the workspace crate publish order, checks existing registry versions, and optionally runs ordered `cargo publish` dry-runs or publication | `docs/operations/cargo-publish-workspace.md` |
 | `makefile-header.sh` | dev-tool | Generates the `## —— section ——` header lines used in `.config/make/*.mak` | — |
 | `tls_gen.md` | dev-tool (doc) | Notes on generating local TLS certificates | — |
+
+### Selective ThinLTO
+
+Run `./scripts/build-selective-thinlto.sh` on x86_64 Linux GNU with the standard Rust toolchain, its bundled LLD and no other Rust compiler wrapper. It builds the default-feature release server at `target/selective-thinlto/x86_64-unknown-linux-gnu/release/rustfs`. Set `CARGO_TARGET_DIR` to change the parent directory or a positive `CARGO_BUILD_JOBS` to control both Cargo and ThinLTO parallelism.
+
+This development build moves code generation for analytics libraries and AWS clients out of the final link. LLD caches optimized objects for subsequent links. The first build compiles a separate set of dependencies. LLD uses an 8 GiB cache pruning threshold. Delete the dedicated `selective-thinlto` directory when idle to reclaim space, including intermediates from previous script versions. Regular Cargo builds and release packaging are unchanged.
 
 ## Subdirectories
 
