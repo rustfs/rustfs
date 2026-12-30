@@ -53,133 +53,78 @@ pub enum ScannerMetadataReadOutcome {
     Cancelled,
 }
 
-/// The existing path that actually copied a cached subtree instead of walking it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScannerCacheReuseKind {
-    CleanPrefix,
-    CoveredNamespace,
-    SampledNamespace,
-    ClassifiedNamespace,
+// Counters use the discriminant as their slot. Derive the snapshot order and
+// labels from the same declaration so the two cannot drift apart.
+macro_rules! observation_labels {
+    ($(#[$doc:meta])* pub enum $name:ident { $($variant:ident => $label:literal,)+ }) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name {
+            $($variant,)+
+        }
+
+        impl $name {
+            const ALL: [Self; [$($label),+].len()] = [$(Self::$variant,)+];
+
+            fn label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)+
+                }
+            }
+        }
+    };
 }
 
-impl ScannerCacheReuseKind {
-    const ALL: [Self; 4] = [
-        Self::CleanPrefix,
-        Self::CoveredNamespace,
-        Self::SampledNamespace,
-        Self::ClassifiedNamespace,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::CleanPrefix => "clean_prefix",
-            Self::CoveredNamespace => "covered_namespace",
-            Self::SampledNamespace => "sampled_namespace",
-            Self::ClassifiedNamespace => "classified_namespace",
-        }
+observation_labels! {
+    /// The existing path that actually copied a cached subtree instead of walking it.
+    pub enum ScannerCacheReuseKind {
+        CleanPrefix => "clean_prefix",
+        CoveredNamespace => "covered_namespace",
+        SampledNamespace => "sampled_namespace",
+        ClassifiedNamespace => "classified_namespace",
     }
 }
 
-/// Completed bucket-level reuse work, independent of durable publication.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScannerBucketReuseKind {
-    ScopedColdBucket,
-    CurrentRoot,
-}
-
-impl ScannerBucketReuseKind {
-    const ALL: [Self; 2] = [Self::ScopedColdBucket, Self::CurrentRoot];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::ScopedColdBucket => "scoped_cold_bucket",
-            Self::CurrentRoot => "current_root",
-        }
+observation_labels! {
+    /// Completed bucket-level reuse work, independent of durable publication.
+    pub enum ScannerBucketReuseKind {
+        ScopedColdBucket => "scoped_cold_bucket",
+        CurrentRoot => "current_root",
     }
 }
 
-/// A production folder gate, not a diagnostic preflight.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScannerCacheReuseGate {
-    CleanPrefix,
-    CoveredNamespace,
-    NamespaceSampling,
-}
-
-impl ScannerCacheReuseGate {
-    const ALL: [Self; 3] = [Self::CleanPrefix, Self::CoveredNamespace, Self::NamespaceSampling];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::CleanPrefix => "clean_prefix",
-            Self::CoveredNamespace => "covered_namespace",
-            Self::NamespaceSampling => "namespace_sampling",
-        }
+observation_labels! {
+    /// A production folder gate, not a diagnostic preflight.
+    pub enum ScannerCacheReuseGate {
+        CleanPrefix => "clean_prefix",
+        CoveredNamespace => "covered_namespace",
+        NamespaceSampling => "namespace_sampling",
     }
 }
 
-/// The first existing condition reached by a folder reuse gate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScannerCacheReuseDecision {
-    MissingScope,
-    NoResumeSweep,
-    DeepScan,
-    ForwardSweep,
-    ActiveReplication,
-    NotRoot,
-    CompactedParent,
-    MissingCachedChild,
-    InvalidPrefix,
-    DirtyPrefix,
-    ErasureHealthRequired,
-    MissingCoverage,
-    CachedFailures,
-    UncompactedChild,
-    SelectedForWalk,
-    Eligible,
+observation_labels! {
+    /// The first existing condition reached by a folder reuse gate.
+    pub enum ScannerCacheReuseDecision {
+        MissingScope => "missing_scope",
+        NoResumeSweep => "no_resume_sweep",
+        DeepScan => "deep_scan",
+        ForwardSweep => "forward_sweep",
+        ActiveReplication => "active_replication",
+        NotRoot => "not_root",
+        CompactedParent => "compacted_parent",
+        MissingCachedChild => "missing_cached_child",
+        InvalidPrefix => "invalid_prefix",
+        DirtyPrefix => "dirty_prefix",
+        ErasureHealthRequired => "erasure_health_required",
+        MissingCoverage => "missing_coverage",
+        CachedFailures => "cached_failures",
+        UncompactedChild => "uncompacted_child",
+        SelectedForWalk => "selected_for_walk",
+        Eligible => "eligible",
+    }
 }
 
 impl ScannerCacheReuseDecision {
-    const ALL: [Self; 16] = [
-        Self::MissingScope,
-        Self::NoResumeSweep,
-        Self::DeepScan,
-        Self::ForwardSweep,
-        Self::ActiveReplication,
-        Self::NotRoot,
-        Self::CompactedParent,
-        Self::MissingCachedChild,
-        Self::InvalidPrefix,
-        Self::DirtyPrefix,
-        Self::ErasureHealthRequired,
-        Self::MissingCoverage,
-        Self::CachedFailures,
-        Self::UncompactedChild,
-        Self::SelectedForWalk,
-        Self::Eligible,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::MissingScope => "missing_scope",
-            Self::NoResumeSweep => "no_resume_sweep",
-            Self::DeepScan => "deep_scan",
-            Self::ForwardSweep => "forward_sweep",
-            Self::ActiveReplication => "active_replication",
-            Self::NotRoot => "not_root",
-            Self::CompactedParent => "compacted_parent",
-            Self::MissingCachedChild => "missing_cached_child",
-            Self::InvalidPrefix => "invalid_prefix",
-            Self::DirtyPrefix => "dirty_prefix",
-            Self::ErasureHealthRequired => "erasure_health_required",
-            Self::MissingCoverage => "missing_coverage",
-            Self::CachedFailures => "cached_failures",
-            Self::UncompactedChild => "uncompacted_child",
-            Self::SelectedForWalk => "selected_for_walk",
-            Self::Eligible => "eligible",
-        }
-    }
-
     fn not_evaluated(self) -> bool {
         matches!(
             self,
@@ -196,78 +141,29 @@ pub enum ScannerPrefixReuseStage {
     CycleCompletion,
 }
 
-/// The first existing baseline validation check that rejected a snapshot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScannerBaselineRejection {
-    Missing,
-    Decode,
-    Incomplete,
-    Partial,
-    Marks,
-    Epoch,
-    SourceCount,
-    PlanMissing,
-    PlanMismatch,
-    SourceIndex,
-    SourceMembership,
-    SourceDuplicate,
-    SetIncomplete,
-    SetTombstone,
-    SetEpoch,
-    SetCycle,
-    SetPlan,
-    SourceCoverage,
-    AuthoritativeIdentity,
-    NotNewer,
-}
-
-impl ScannerBaselineRejection {
-    const ALL: [Self; 20] = [
-        Self::Missing,
-        Self::Decode,
-        Self::Incomplete,
-        Self::Partial,
-        Self::Marks,
-        Self::Epoch,
-        Self::SourceCount,
-        Self::PlanMissing,
-        Self::PlanMismatch,
-        Self::SourceIndex,
-        Self::SourceMembership,
-        Self::SourceDuplicate,
-        Self::SetIncomplete,
-        Self::SetTombstone,
-        Self::SetEpoch,
-        Self::SetCycle,
-        Self::SetPlan,
-        Self::SourceCoverage,
-        Self::AuthoritativeIdentity,
-        Self::NotNewer,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Missing => "missing",
-            Self::Decode => "decode",
-            Self::Incomplete => "incomplete",
-            Self::Partial => "partial",
-            Self::Marks => "marks",
-            Self::Epoch => "epoch",
-            Self::SourceCount => "source_count",
-            Self::PlanMissing => "plan_missing",
-            Self::PlanMismatch => "plan_mismatch",
-            Self::SourceIndex => "source_index",
-            Self::SourceMembership => "source_membership",
-            Self::SourceDuplicate => "source_duplicate",
-            Self::SetIncomplete => "set_incomplete",
-            Self::SetTombstone => "set_tombstone",
-            Self::SetEpoch => "set_epoch",
-            Self::SetCycle => "set_cycle",
-            Self::SetPlan => "set_plan",
-            Self::SourceCoverage => "source_coverage",
-            Self::AuthoritativeIdentity => "authoritative_identity",
-            Self::NotNewer => "not_newer",
-        }
+observation_labels! {
+    /// The first existing baseline validation check that rejected a snapshot.
+    pub enum ScannerBaselineRejection {
+        Missing => "missing",
+        Decode => "decode",
+        Incomplete => "incomplete",
+        Partial => "partial",
+        Marks => "marks",
+        Epoch => "epoch",
+        SourceCount => "source_count",
+        PlanMissing => "plan_missing",
+        PlanMismatch => "plan_mismatch",
+        SourceIndex => "source_index",
+        SourceMembership => "source_membership",
+        SourceDuplicate => "source_duplicate",
+        SetIncomplete => "set_incomplete",
+        SetTombstone => "set_tombstone",
+        SetEpoch => "set_epoch",
+        SetCycle => "set_cycle",
+        SetPlan => "set_plan",
+        SourceCoverage => "source_coverage",
+        AuthoritativeIdentity => "authoritative_identity",
+        NotNewer => "not_newer",
     }
 }
 
@@ -344,11 +240,11 @@ pub struct ScannerScanObservationSnapshot {
 #[derive(Default)]
 pub struct ScannerScanObservation {
     metadata: [AtomicU64; 7],
-    cache_count: [AtomicU64; 4],
-    cache_nanos: [AtomicU64; 4],
-    bucket_count: [AtomicU64; 2],
-    bucket_nanos: [AtomicU64; 2],
-    reuse_decisions: [[AtomicU64; ScannerCacheReuseDecision::ALL.len()]; 3],
+    cache_count: [AtomicU64; ScannerCacheReuseKind::ALL.len()],
+    cache_nanos: [AtomicU64; ScannerCacheReuseKind::ALL.len()],
+    bucket_count: [AtomicU64; ScannerBucketReuseKind::ALL.len()],
+    bucket_nanos: [AtomicU64; ScannerBucketReuseKind::ALL.len()],
+    reuse_decisions: [[AtomicU64; ScannerCacheReuseDecision::ALL.len()]; ScannerCacheReuseGate::ALL.len()],
     erasure_clean_prefix_walks: AtomicU64,
     prefix_evaluated: [AtomicU64; 2],
     prefix_activated: [AtomicU64; 2],
