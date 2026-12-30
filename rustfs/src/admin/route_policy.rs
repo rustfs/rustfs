@@ -164,3727 +164,883 @@ impl DeferredAdminRoutePolicy {
     }
 }
 
-pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
-    public(HttpMethod::Get, "/health", PublicRouteKind::Health, RouteRiskLevel::Normal),
-    public(HttpMethod::Head, "/health", PublicRouteKind::Health, RouteRiskLevel::Normal),
-    public(HttpMethod::Get, "/health/ready", PublicRouteKind::Health, RouteRiskLevel::Normal),
-    public(HttpMethod::Head, "/health/ready", PublicRouteKind::Health, RouteRiskLevel::Normal),
-    public(HttpMethod::Post, "/", PublicRouteKind::StsFormPost, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/profile/cpu", PROFILING, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/profile/memory", PROFILING, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/peer/v5/siteReplication/removalCapabilities",
-        SITE_REPLICATION_REMOVE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/peer/v5/siteReplication/removeMember",
-        SITE_REPLICATION_REMOVE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/peer/v5/siteReplication/metadata",
-        SITE_REPLICATION_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/peer/v5/siteReplication/speedTest",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/peer/v5/siteReplication/join",
-        SITE_REPLICATION_ADD,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/peer/v5/siteReplication/bucketOperations",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/peer/v5/siteReplication/iamItem",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/peer/v5/siteReplication/bucketMetadata",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/peer/v5/siteReplication/identityProviderSettings",
-        SITE_REPLICATION_ADD,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/peer/v5/siteReplication/editCapabilities",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/peer/v5/siteReplication/edit",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/peer/v5/siteReplication/remove",
-        SITE_REPLICATION_REMOVE,
-        RouteRiskLevel::High,
-    ),
-    public(
-        HttpMethod::Get,
-        "/rustfs/admin/auth/v5/oidc/providers",
-        PublicRouteKind::OidcBootstrap,
-        RouteRiskLevel::Sensitive,
-    ),
-    public(
-        HttpMethod::Get,
-        "/rustfs/admin/auth/v5/oidc/authorize/{provider_id}",
-        PublicRouteKind::OidcBootstrap,
-        RouteRiskLevel::Sensitive,
-    ),
-    public(
-        HttpMethod::Get,
-        "/rustfs/admin/auth/v5/oidc/callback/{provider_id}",
-        PublicRouteKind::OidcBootstrap,
-        RouteRiskLevel::Sensitive,
-    ),
-    public(
-        HttpMethod::Get,
-        "/rustfs/admin/auth/v5/oidc/logout",
-        PublicRouteKind::OidcBootstrap,
-        RouteRiskLevel::Sensitive,
-    ),
-    public(
-        HttpMethod::Post,
-        "/rustfs/admin/auth/v5/oidc/backchannel-logout/{provider_id}",
-        PublicRouteKind::OidcBootstrap,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/media/v5/replicaRepair",
-        REPLICATION_DIFF,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/media/v5/replicaRepair",
-        REPAIR_REPLICATION_METADATA,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/media/v5/speedTest", HEALTH_INFO, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/media/v5/speedTest", HEALTH_INFO, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/media/v5/inspectData", INSPECT_DATA, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/media/v5/inspectData", INSPECT_DATA, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/runtimeCapabilities",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/releaseInfo", SERVER_INFO, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/moduleSwitches", SERVER_INFO, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Patch, "/rustfs/admin/v5/moduleSwitches", CONFIG_UPDATE, RouteRiskLevel::High),
-    admin(HttpMethod::Patch, "/rustfs/admin/v5/storageUnits", CONFIG_UPDATE, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/configSections/{section}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/configSchemas/{schema}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Patch,
-        "/rustfs/admin/v5/configSections/{section}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/configSections/{section}:reset",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/configRevisions", CONFIG_UPDATE, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/configuration/directives",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v5/configuration/directives",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/deleteResidueInspection",
-        HEAL,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/media/v5/realtime", GET_METRICS, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/configuration", CONFIG_UPDATE, RouteRiskLevel::High),
-    admin(HttpMethod::Patch, "/rustfs/admin/v5/configuration", CONFIG_UPDATE, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/configRevisions/{revision}:restore",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/configRevisions:purge",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/extensions", SERVER_INFO, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/extensionInstances",
-        GET_BUCKET_TARGET,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/plugins", SERVER_INFO, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/pluginInstances",
-        GET_BUCKET_TARGET,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/pluginInstances/{instance}",
-        GET_BUCKET_TARGET,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/pluginInstances",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Patch,
-        "/rustfs/admin/v5/pluginInstances/{instance}",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v5/pluginInstances/{instance}",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/auditTargets",
-        GET_BUCKET_TARGET,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/notificationTargets",
-        GET_BUCKET_TARGET,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/auditTargets", SET_BUCKET_TARGET, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Patch,
-        "/rustfs/admin/v5/auditTargets/{target}",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v5/auditTargets/{target}",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/notificationTargets",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Patch,
-        "/rustfs/admin/v5/notificationTargets/{target}",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v5/notificationTargets/{target}",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/notificationTargets/{target}/subscriptions",
-        GET_BUCKET_TARGET,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/tiers", LIST_TIER, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/tiers/{tier}/deletionCheck",
-        LIST_TIER,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/users", LIST_USERS, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/users", CREATE_USER, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/users/{user}:resetSecret",
-        CREATE_USER,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Delete, "/rustfs/admin/v5/users/{user}", DELETE_USER, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/users/{user}:resetMfa",
-        ENABLE_USER,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/users/{user}:enable",
-        ENABLE_USER,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/users/{user}:disable",
-        DISABLE_USER,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/users/{user}/mfa", GET_USER, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/oidcRuntime", SERVER_INFO, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/identityProviders",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/identityProviders/{provider}",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/identityProviders",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Patch,
-        "/rustfs/admin/v5/identityProviders/{provider}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v5/identityProviders/{provider}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/identityProviders:validate",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/identityProviders/{provider}:revokeTokens",
-        REMOVE_SERVICE_ACCOUNT,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/policyBindings:batchReplace",
-        ATTACH_POLICY,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/iamImports", IMPORT_IAM, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/users:batchDelete", DELETE_USER, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/groups", LIST_GROUPS, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/groups", ADD_USER_TO_GROUP, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/groups/{group}", GET_GROUP, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v5/groups/{group}",
-        REMOVE_USER_FROM_GROUP,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/groups/{group}:addMembers",
-        ADD_USER_TO_GROUP,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/groups/{group}:removeMembers",
-        REMOVE_USER_FROM_GROUP,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/groups/{group}:enable",
-        ENABLE_GROUP,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/groups/{group}:disable",
-        DISABLE_GROUP,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/policies",
-        LIST_USER_POLICIES,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/policyBindings:attach",
-        ATTACH_POLICY,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/policyBindings:detach",
-        ATTACH_POLICY,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/policyBindings:replace",
-        ATTACH_POLICY,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/policies", CREATE_POLICY, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Patch,
-        "/rustfs/admin/v5/policies/{policy}",
-        CREATE_POLICY,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v5/policies/{policy}",
-        DELETE_POLICY,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/policies/{policy}",
-        GET_POLICY,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/cluster", SERVER_INFO, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/serverLicense", SERVER_INFO, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/serverLicense:import",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/pools:checkConfig", DECOMMISSION, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/pools:enterMaintenance",
-        DECOMMISSION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/pools:exitMaintenance",
-        DECOMMISSION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/pools:preflightReload",
-        DECOMMISSION,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/pools:reload", DECOMMISSION, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/nodes/{node}:restart",
-        SERVICE_RESTART,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/nodes/{node}:stop", SERVICE_STOP, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/nodes/{node}:freeze",
-        SERVICE_FREEZE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/nodes/{node}:unfreeze",
-        SERVICE_FREEZE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/objectDataCache:flush",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/scanner:resetCycle",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/scanner:resetUsage",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/decommissions", DECOMMISSION, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/decommissions/{decommission}:cancel",
-        DECOMMISSION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/decommissions/{decommission}:clear",
-        DECOMMISSION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/cluster:startRebalance",
-        REBALANCE,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/speedTests", HEALTH_INFO, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/diagnosticReports", HEALTH_INFO, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/healJobs", HEAL, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/healJobs/{job}", HEAL, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/healJobs/{job}:cancel", HEAL, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/healResponsibilities", HEAL, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/nodes/{node}/healResponsibilities",
-        HEAL,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}",
-        HEAL,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/healResponsibilities/{responsibility}:refresh",
-        HEAL,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/healResponsibilities/{responsibility}:recheck",
-        HEAL,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/healResponsibilities/{responsibility}:acceptUnverifiedRisk",
-        HEAL,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}:refresh",
-        HEAL,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}:recheck",
-        HEAL,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/nodes/{node}/healResponsibilities/{responsibility}:acceptUnverifiedRisk",
-        HEAL,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/topLocks", TOP_LOCKS, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/locks", TOP_LOCKS, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/locks/{lock}:forceUnlock",
-        FORCE_UNLOCK,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/deleteResidues", HEAL, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/deleteResidues/{residue}",
-        HEAL,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/deleteResidues/{residue}:discard",
-        HEAL,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/logEntries", CONSOLE_LOG, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/traceEntries", TRACE, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/metricSamples", GET_METRICS, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/rebalance", REBALANCE, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/kms", KMS_SERVICE_CONTROL, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/kms:configure", KMS_CONFIGURE, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/kms:reconfigure", KMS_CONFIGURE, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/kms:start", KMS_SERVICE_CONTROL, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/kms:stop", KMS_SERVICE_CONTROL, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/kms:reload", KMS_SERVICE_CONTROL, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/kms:clearCache", KMS_CLEAR_CACHE, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/kms/status",
-        KMS_SERVICE_CONTROL,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/kms/config", KMS_CONFIGURE, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Patch, "/rustfs/admin/v5/kms/config", KMS_CONFIGURE, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/kmsKeys", KMS_LIST_KEYS, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/kmsKeys/{key}",
-        KMS_DESCRIBE_KEY,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/kmsKeys", KMS_CONFIGURE, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Patch,
-        "/rustfs/admin/v5/kmsKeys/{key}",
-        KMS_UPDATE_KEY_DESCRIPTION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/kmsKeys/{key}:addTags",
-        KMS_TAG_RESOURCE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/kmsKeys/{key}:removeTags",
-        KMS_UNTAG_RESOURCE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/kmsKeys/{key}:enable",
-        KMS_ENABLE_KEY,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/kmsKeys/{key}:disable",
-        KMS_DISABLE_KEY,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/kmsKeys/{key}:scheduleDeletion",
-        KMS_DELETE_KEY,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/kmsKeys/{key}:cancelDeletion",
-        KMS_DELETE_KEY,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/kmsKeys/{key}:rotate",
-        KMS_ROTATE_KEY,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/kmsKeys/{key}:destroy",
-        KMS_DELETE_KEY,
-        RouteRiskLevel::Critical,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/kmsKeys/{key}:generateDataKey",
-        KMS_GENERATE_DATA_KEY,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/kms/backupStatus",
-        KMS_BACKUP,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/pluginDelegations",
-        CREATE_PLUGIN_DELEGATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}",
-        GET_PLUGIN_DELEGATION,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}:revoke",
-        REVOKE_PLUGIN_DELEGATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}:issueAttempt",
-        ISSUE_PLUGIN_ATTEMPT,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs",
-        SUBMIT_PLUGIN_JOB,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}",
-        GET_PLUGIN_RUN,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs",
-        LIST_PLUGIN_RUNS,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}/events",
-        LIST_PLUGIN_RUNS,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}:cancel",
-        CANCEL_PLUGIN_RUN,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/pluginDelegations/{delegation}/runs/{run}:replay",
-        REPLAY_PLUGIN_RUN,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/gatewayKeyInventory",
-        INSPECT_DATA,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/inspectionArchives",
-        INSPECT_DATA,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/tlsCertificate",
-        TLS_CERTIFICATE_STATUS,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/tlsCertificate:publish",
-        TLS_CERTIFICATE_PUBLISH,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/kms/rekeyStatus", KMS_REKEY, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/kms/localBackupStatus",
-        KMS_BACKUP,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalBackups", KMS_BACKUP, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/kmsLocalRestores:validate",
-        KMS_RESTORE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/kmsLocalRestores", KMS_RESTORE, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/kmsLocalRestores:abort",
-        KMS_RESTORE,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/kmsBackups", KMS_BACKUP, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/kmsRestores:validate",
-        KMS_RESTORE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/kmsRestores", KMS_RESTORE, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/kmsRestores/{restore}:abort",
-        KMS_RESTORE,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/kms:rekey", KMS_REKEY, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/storage", STORAGE_INFO, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/healthReport", HEALTH_INFO, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/backgroundHeal", HEAL, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/healSummary", HEAL, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/replacementRecovery", HEAL, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/objectDataCache",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/profilingStatus", PROFILING, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/profiles", PROFILING, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/profiles/{profile}:stop",
-        PROFILING,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/tlsDiagnostics", PROFILING, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/scanner", SERVER_INFO, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/scanner/progress",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/scanner/config", SERVER_INFO, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Put, "/rustfs/admin/v5/scanner/config", CONFIG_UPDATE, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/expiryStatus", SERVER_INFO, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/usageRecoveryIntents/{intent}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/siteReplication",
-        SITE_REPLICATION_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/siteReplication/status",
-        SITE_REPLICATION_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/siteResyncs/{resync}",
-        SITE_REPLICATION_RESYNC,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/is-admin", ALL_ADMIN, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/list-users", LIST_USERS, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Delete, "/rustfs/admin/v3/remove-user", DELETE_USER, RouteRiskLevel::High),
-    // Resetting somebody else's secret key is the same capability as creating
-    // them, so it carries the same action.
-    admin(HttpMethod::Put, "/rustfs/admin/v3/set-user-secret-key", CREATE_USER, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/user/mfa", GET_USER, RouteRiskLevel::Sensitive),
-    // Clearing another identity's second factor is break-glass: whoever can
-    // re-enable a disabled account can already take the identity over, so this
-    // shares that action rather than inventing a weaker one.
-    admin(HttpMethod::Delete, "/rustfs/admin/v3/user/mfa", ENABLE_USER, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/groups", LIST_GROUPS, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/group", GET_GROUP, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/group/{group}",
-        REMOVE_USER_FROM_GROUP,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/temporary-account-info",
-        LIST_TEMPORARY_ACCOUNTS,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/temporaryAccounts/{temporary_account}",
-        LIST_TEMPORARY_ACCOUNTS,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/serviceAccounts",
-        CREATE_SERVICE_ACCOUNT,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/serviceAccounts:issue",
-        CREATE_SERVICE_ACCOUNT,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/add-service-accounts",
-        CREATE_SERVICE_ACCOUNT,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/add-service-account",
-        CREATE_SERVICE_ACCOUNT,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/export-iam", EXPORT_IAM, RouteRiskLevel::High),
-    admin(HttpMethod::Put, "/rustfs/admin/v3/import-iam", IMPORT_IAM, RouteRiskLevel::High),
-    admin(HttpMethod::Put, "/rustfs/admin/v3/import-iam-v2", IMPORT_IAM, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/revoke-tokens/{user_provider}",
-        REMOVE_SERVICE_ACCOUNT,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/idp-config/{idp_type}",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/idp-config/{idp_type}/{name}",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/idp-config/{idp_type}/{name}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/idp-config/{idp_type}/{name}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/idp-config/{idp_type}/{name}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/idp/ldap/add-service-account",
-        CREATE_SERVICE_ACCOUNT,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/idp/ldap/policy/{operation}",
-        ATTACH_POLICY,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/list-canned-policies",
-        LIST_USER_POLICIES,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/info-canned-policy",
-        GET_POLICY,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Put, "/rustfs/admin/v3/add-canned-policy", CREATE_POLICY, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/remove-canned-policy",
-        DELETE_POLICY,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/set-user-or-group-policy",
-        ATTACH_POLICY,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Put, "/rustfs/admin/v3/set-policy", ATTACH_POLICY, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/idp/builtin/policy/attach",
-        ATTACH_POLICY,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/idp/builtin/policy/detach",
-        ATTACH_POLICY,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/target/list",
-        GET_BUCKET_TARGET,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/target/{target_type}/{target_name}",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/target/{target_type}/{target_name}",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/target/{target_type}/{target_name}/reset",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/target/arns",
-        GET_BUCKET_TARGET,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/target/{target_type}/{target_name}/subscriptions",
-        GET_BUCKET_TARGET,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/info", SERVER_INFO, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/storageinfo", STORAGE_INFO, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/realtime", GET_METRICS, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/object-data-cache/stats",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/object-data-cache/flush",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/pools/decommission",
-        DECOMMISSION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/pools/maintenance/enter",
-        DECOMMISSION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/pools/maintenance/exit",
-        DECOMMISSION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/pools/config/check",
-        DECOMMISSION,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/pools/preflight", DECOMMISSION, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/pools/reload", DECOMMISSION, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/pools/cancel", DECOMMISSION, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/pools/clear", DECOMMISSION, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/rebalance/start", REBALANCE, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/rebalance/status", REBALANCE, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/rebalance/stop", REBALANCE, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/heal/", HEAL, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/heal/{bucket}", HEAL, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/heal/{bucket}/{*prefix}", HEAL, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/background-heal/status", HEAL, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v4/heal/mrf/cluster", HEAL, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v4/heal/mrf/cluster/responsibilities",
-        HEAL,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/{node_id}/{id}",
-        HEAL,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions",
-        HEAL,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v4/heal/mrf/responsibilities",
-        HEAL,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v4/heal/mrf/responsibilities/actions",
-        HEAL,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v4/heal/delete-residue", HEAL, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v4/heal/delete-residue/inspect",
-        HEAL,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v4/heal/delete-residue/discard",
-        HEAL,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v4/heal/replacement-recovery",
-        HEAL,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/tier", LIST_TIER, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/tier-stats", LIST_TIER, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/tier/{tier}", LIST_TIER, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/tier/{tier}/deletion-check",
-        LIST_TIER,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/tier/{tier}/cleanup-retry",
-        SET_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/tier/{tier}/mutation",
-        LIST_TIER,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/tier/{tier}/mutations/{mutation_id}",
-        LIST_TIER,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/tier/{tier}/mutations/{mutation_id}",
-        SET_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Delete, "/rustfs/admin/v3/tier/{tiername}", SET_TIER, RouteRiskLevel::High),
-    admin(HttpMethod::Put, "/rustfs/admin/v3/tier", SET_TIER, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/tier/{tiername}", SET_TIER, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/tier/clear", SET_TIER, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/set-bucket-quota",
-        SET_BUCKET_QUOTA,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Put, "/rustfs/admin/v3/quota/{bucket}", SET_BUCKET_QUOTA, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/quota/{bucket}",
-        SET_BUCKET_QUOTA,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Patch,
-        "/rustfs/admin/v5/buckets/{bucket}/quota",
-        SET_BUCKET_QUOTA,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/quota:clear",
-        SET_BUCKET_QUOTA,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/quota-migration",
-        SET_BUCKET_QUOTA,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/bucket-durability/{bucket}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/bucket-durability/{bucket}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/bucket-durability/{bucket}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/bucket-etag/{bucket}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/bucket-etag/{bucket}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/bucket-etag/{bucket}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/on-demand-migration/{bucket}",
-        SET_BUCKET_ON_DEMAND_MIGRATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/on-demand-migration/{bucket}",
-        GET_BUCKET_ON_DEMAND_MIGRATION,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/on-demand-migration/{bucket}",
-        SET_BUCKET_ON_DEMAND_MIGRATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/on-demand-migration/{bucket}/status",
-        GET_BUCKET_ON_DEMAND_MIGRATION,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/on-demand-migration/{bucket}/backfill",
-        SET_BUCKET_ON_DEMAND_MIGRATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/on-demand-migration/{bucket}/backfill",
-        GET_BUCKET_ON_DEMAND_MIGRATION,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/migration",
-        GET_BUCKET_ON_DEMAND_MIGRATION,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/migrationStatus",
-        GET_BUCKET_ON_DEMAND_MIGRATION,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/backfill",
-        GET_BUCKET_ON_DEMAND_MIGRATION,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/backfill:cancel",
-        SET_BUCKET_ON_DEMAND_MIGRATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Patch,
-        "/rustfs/admin/v5/buckets/{bucket}/migration",
-        SET_BUCKET_ON_DEMAND_MIGRATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/migration:reset",
-        SET_BUCKET_ON_DEMAND_MIGRATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/backfill:start",
-        SET_BUCKET_ON_DEMAND_MIGRATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/durability",
-        CONFIG_UPDATE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Patch,
-        "/rustfs/admin/v5/buckets/{bucket}/durability",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/durability:reset",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/etagConfig",
-        CONFIG_UPDATE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Patch,
-        "/rustfs/admin/v5/buckets/{bucket}/etagConfig",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/etagConfig:reset",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/integrityReadiness",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/integrityInventory",
-        INSPECT_DATA,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs/{job}",
-        DESCRIBE_BATCH_JOB,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/siteReplication/adminEndpoint",
-        SITE_REPLICATION_ADD,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v5/siteReplication/adminEndpoint",
-        SITE_REPLICATION_ADD,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/siteReplication/metadata",
-        SITE_REPLICATION_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/siteReplication/repairStatus",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/siteReplication/removalCapabilities",
-        SITE_REPLICATION_REMOVE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets:migrateQuotaProtocol",
-        SET_BUCKET_QUOTA,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs:createFromManifest",
-        START_BATCH_JOB,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs",
-        START_BATCH_JOB,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs/{job}:pause",
-        START_BATCH_JOB,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs/{job}:resume",
-        START_BATCH_JOB,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/integrityJobs/{job}:cancel",
-        START_BATCH_JOB,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/tierStats", LIST_TIER, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/tiers/{tier}:verify",
-        LIST_TIER,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/tiers/{tier}/latestMutation",
-        LIST_TIER,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/tiers/{tier}/mutations/{mutation}",
-        LIST_TIER,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/batchJobs", LIST_BATCH_JOBS, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/batchJobs/{job}",
-        DESCRIBE_BATCH_JOB,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/batchJobs/{job}/status",
-        DESCRIBE_BATCH_JOB,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/batchJobs", START_BATCH_JOB, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/batchJobs/{job}:cancel",
-        CANCEL_BATCH_JOB,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/transitionJobs/{job}",
-        SET_TIER,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/transitionTransactions/{transaction}",
-        LIST_TIER,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/transitionState", LIST_TIER, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v5/recoveryRecords", LIST_TIER, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/recoveryRecords/{record}",
-        LIST_TIER,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/replicationMetrics",
-        GET_REPLICATION_METRICS,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/replicationFailures",
-        REPLICATION_DIFF,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/legacyReplicaMetadata",
-        REPLICATION_DIFF,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/siteReplication:testNetwork",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}:recover",
-        RECOVER_ORPHANED_BUCKET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/siteResyncs",
-        SITE_REPLICATION_RESYNC,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/siteResyncs/{resync}:cancel",
-        SITE_REPLICATION_RESYNC,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Patch,
-        "/rustfs/admin/v5/siteReplication",
-        SITE_REPLICATION_ADD,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/siteReplication:editState",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/replicationTargets",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Patch,
-        "/rustfs/admin/v5/buckets/{bucket}/replicationTargets/{target}",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/siteReplication:rotateServiceAccount",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Patch,
-        "/rustfs/admin/v5/replicationSites/{site}",
-        SITE_REPLICATION_ADD,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/tiers", SET_TIER, RouteRiskLevel::High),
-    admin(HttpMethod::Patch, "/rustfs/admin/v5/tiers/{tier}", SET_TIER, RouteRiskLevel::High),
-    admin(HttpMethod::Delete, "/rustfs/admin/v5/tiers/{tier}", SET_TIER, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/tiers:clear", SET_TIER, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/tiers/{tier}:retryCleanup",
-        SET_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/tiers/{tier}/mutations/{mutation}:cancel",
-        SET_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/recoveryRecords/{record}:export",
-        SET_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v5/transitionJobs", SET_TIER, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/transitionJobs/{job}:cancel",
-        SET_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/transitionTransactions/{transaction}:reconcile",
-        SET_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/transitionState:reconcile",
-        SET_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/recoveryRecords/{record}:abandonRemoteCleanup",
-        SET_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/recoveryRecords/{record}:retryTransition",
-        SET_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/siteReplication:addSites",
-        SITE_REPLICATION_ADD,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/siteReplication:removeSites",
-        SITE_REPLICATION_REMOVE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/siteReplication:repair",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/export-bucket-metadata",
-        EXPORT_BUCKET_METADATA,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/export-bucket-metadata",
-        EXPORT_BUCKET_METADATA,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/import-bucket-metadata",
-        IMPORT_BUCKET_METADATA,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/import-bucket-metadata",
-        IMPORT_BUCKET_METADATA,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/recover-orphaned-bucket/{bucket}",
-        RECOVER_ORPHANED_BUCKET,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/get-config-kv", CONFIG_UPDATE, RouteRiskLevel::High),
-    admin(HttpMethod::Put, "/rustfs/admin/v3/set-config-kv", CONFIG_UPDATE, RouteRiskLevel::High),
-    admin(HttpMethod::Delete, "/rustfs/admin/v3/del-config-kv", CONFIG_UPDATE, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/help-config-kv", CONFIG_UPDATE, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/list-config-history-kv",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/clear-config-history-kv",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/restore-config-history-kv",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/config", CONFIG_UPDATE, RouteRiskLevel::High),
-    admin(HttpMethod::Put, "/rustfs/admin/v3/config", CONFIG_UPDATE, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/tls/certificate-state",
-        TLS_CERTIFICATE_STATUS,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/tls/certificate",
-        TLS_CERTIFICATE_PUBLISH,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/scanner/status", SERVER_INFO, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/scanner/progress",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/scanner/config", SERVER_INFO, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Put, "/rustfs/admin/v3/scanner/config", CONFIG_UPDATE, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/scanner/cycle-state/reset",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/scanner/usage-state/reset",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/scanner/usage-state/recovery-intents/{intent_id}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/ilm/expiry/status",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/ilm/recovery/records",
-        LIST_TIER,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/ilm/recovery/records/{control_id}",
-        LIST_TIER,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/ilm/recovery/records/{control_id}",
-        SET_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/ilm/recovery/exports/{export_id}",
-        SET_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/ilm/transition/run", SET_TIER, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/ilm/transition/jobs/{job_id}",
-        SET_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/ilm/transition/jobs/{job_id}",
-        SET_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/ilm/transition/reconcile/{transaction_id}",
-        LIST_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/ilm/transition/reconcile/{transaction_id}",
-        SET_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/ilm/transition/state/reconcile",
-        LIST_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/ilm/transition/state/reconcile",
-        SET_TIER,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/audit/target/list",
-        GET_BUCKET_TARGET,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/audit/target/{target_type}/{target_name}",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/audit/target/{target_type}/{target_name}/reset",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/module-switches",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Put, "/rustfs/admin/v3/module-switches", CONFIG_UPDATE, RouteRiskLevel::High),
-    admin(HttpMethod::Put, "/rustfs/admin/v3/storage-units", CONFIG_UPDATE, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/version-check", SERVER_INFO, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v4/cluster/snapshot",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v4/extensions/catalog",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v4/extensions/instances",
-        GET_BUCKET_TARGET,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v4/runtime/capabilities",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/plugin-delegations/{id}/issue-attempt",
-        ISSUE_PLUGIN_ATTEMPT,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/plugin-delegations/{id}/submit",
-        SUBMIT_PLUGIN_JOB,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/plugin-delegations/{id}/runs/query",
-        GET_PLUGIN_RUN,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/plugin-delegations/{id}/runs/history",
-        LIST_PLUGIN_RUNS,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/plugin-delegations/{id}/runs/cancel",
-        CANCEL_PLUGIN_RUN,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/plugin-delegations/{id}/runs/page",
-        LIST_PLUGIN_RUNS,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/plugin-delegations/{id}/runs/replay",
-        REPLAY_PLUGIN_RUN,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/plugin-delegations/{id}",
-        GET_PLUGIN_DELEGATION,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/plugin-delegations",
-        CREATE_PLUGIN_DELEGATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/plugin-delegations/{id}/revoke",
-        REVOKE_PLUGIN_DELEGATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v4/plugins/catalog",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v4/plugins/instances",
-        GET_BUCKET_TARGET,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v4/plugins/instances/{id}",
-        GET_BUCKET_TARGET,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v4/plugins/instances/{id}",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v4/plugins/instances/{id}",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/replicationmetrics",
-        GET_REPLICATION_METRICS,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/list-remote-targets",
-        GET_BUCKET_TARGET,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/set-remote-target",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/remove-remote-target",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v5/buckets/{bucket}/replicationTargets/{target}",
-        SET_BUCKET_TARGET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/site-replication/add",
-        SITE_REPLICATION_ADD,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/site-replication/admin-endpoint",
-        SITE_REPLICATION_ADD,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/site-replication/admin-endpoint",
-        SITE_REPLICATION_ADD,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/site-replication/remove",
-        SITE_REPLICATION_REMOVE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/site-replication/remove-v2",
-        SITE_REPLICATION_REMOVE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/site-replication/remove-v2/capabilities",
-        SITE_REPLICATION_REMOVE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/site-replication/peer/remove-v2",
-        SITE_REPLICATION_REMOVE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/site-replication/info",
-        SITE_REPLICATION_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/site-replication/metainfo",
-        SITE_REPLICATION_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/site-replication/status",
-        SITE_REPLICATION_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/site-replication/devnull",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/site-replication/netperf",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/site-replication/rotate-svc-acct",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/site-replication/join",
-        SITE_REPLICATION_ADD,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/site-replication/peer/join",
-        SITE_REPLICATION_ADD,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/site-replication/peer/bucket-ops",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/site-replication/peer/iam-item",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/site-replication/peer/bucket-meta",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/site-replication/peer/idp-settings",
-        SITE_REPLICATION_ADD,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/site-replication/edit",
-        SITE_REPLICATION_ADD,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/site-replication/peer/edit-capabilities",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/site-replication/peer/edit",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/site-replication/peer/remove",
-        SITE_REPLICATION_REMOVE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/site-replication/resync/op",
-        SITE_REPLICATION_RESYNC,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/site-replication/state/edit",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/site-replication/repair",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/site-replication/repair/status",
-        SITE_REPLICATION_OPERATION,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/debug/pprof/profile", PROFILING, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/debug/pprof/status", PROFILING, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/debug/tls/status", PROFILING, RouteRiskLevel::High),
-    // MinIO-compatible diagnostics: lock inspection / force-unlock, health/OBD info,
-    // console log, and the speedtest harness family.
-    admin(HttpMethod::Get, "/rustfs/admin/v3/top/locks", TOP_LOCKS, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/force-unlock", FORCE_UNLOCK, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/healthinfo", HEALTH_INFO, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/obdinfo", HEALTH_INFO, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/log", CONSOLE_LOG, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/speedtest", HEALTH_INFO, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/speedtest/object", HEALTH_INFO, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/speedtest/drive", HEALTH_INFO, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/speedtest/net", HEALTH_INFO, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/speedtest/site", HEALTH_INFO, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/speedtest/client/devnull",
-        HEALTH_INFO,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/speedtest/client/devnull",
-        HEALTH_INFO,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/inspect-data", INSPECT_DATA, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/inspect-data", INSPECT_DATA, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v4/inspect/archive", INSPECT_DATA, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/gateway-key-inventory",
-        INSPECT_DATA,
-        RouteRiskLevel::High,
-    ),
-    // MinIO-compatible profiling / trace endpoints.
-    admin(HttpMethod::Post, "/rustfs/admin/v3/profiling/start", PROFILING, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/profiling/download",
-        PROFILING,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/profile", PROFILING, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/trace", TRACE, RouteRiskLevel::Sensitive),
-    // MinIO-compatible service control: binary update.
-    admin(HttpMethod::Post, "/rustfs/admin/v3/update", SERVER_UPDATE, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/kms/create-key", KMS_CONFIGURE, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/kms/key/create", KMS_CONFIGURE, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/kms/describe-key",
-        KMS_DESCRIBE_KEY,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/kms/key/status",
-        KMS_DESCRIBE_KEY,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/kms/list-keys",
-        KMS_LIST_KEYS,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/kms/generate-data-key",
-        KMS_GENERATE_DATA_KEY,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/kms/status",
-        KMS_SERVICE_CONTROL,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/kms/status", KMS_SERVICE_CONTROL, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/kms/config", KMS_CONFIGURE, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/kms/clear-cache",
-        KMS_CLEAR_CACHE,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/kms/configure", KMS_CONFIGURE, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/kms/start", KMS_SERVICE_CONTROL, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/kms/stop", KMS_SERVICE_CONTROL, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/kms/reload", KMS_SERVICE_CONTROL, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/kms/service-status",
-        KMS_SERVICE_CONTROL,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/kms/reconfigure", KMS_CONFIGURE, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/kms/keys", KMS_CONFIGURE, RouteRiskLevel::High),
-    // Critical rather than High: destroying a master key makes every object
-    // encrypted under it permanently unreadable, and nothing on the server can
-    // bring those objects back (rustfs/backlog#1585). The waiting window and
-    // cancel-deletion are the only recovery path, which is why the route below
-    // that reopens it stays merely High.
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/kms/keys/delete",
-        KMS_DELETE_KEY,
-        RouteRiskLevel::Critical,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/kms/keys/cancel-deletion",
-        KMS_DELETE_KEY,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/kms/keys", KMS_LIST_KEYS, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/kms/keys/{key_id}",
-        KMS_DESCRIBE_KEY,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/kms/keys/enable", KMS_ENABLE_KEY, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/kms/keys/disable",
-        KMS_DISABLE_KEY,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/kms/keys/rotate", KMS_ROTATE_KEY, RouteRiskLevel::High),
-    // The rekey sweep walks and rewrites object metadata across buckets, so it
-    // carries its own cluster-scoped action rather than reusing a per-key one.
-    admin(HttpMethod::Post, "/rustfs/admin/v3/kms/keys/rekey", KMS_REKEY, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/kms/keys/rekey/status",
-        KMS_REKEY,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/kms/keys/rekey/cancel",
-        KMS_REKEY,
-        RouteRiskLevel::High,
-    ),
-    // Backup and restore act on the material of every key at once, so they
-    // carry their own actions rather than reusing any per-key one.
-    admin(HttpMethod::Get, "/rustfs/admin/v3/kms/backup", KMS_BACKUP, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/kms/backup", KMS_BACKUP, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/kms/restore/dry-run",
-        KMS_RESTORE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/kms/restore", KMS_RESTORE, RouteRiskLevel::High),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/kms/restore/abort", KMS_RESTORE, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/kms/keys/update-description",
-        KMS_UPDATE_KEY_DESCRIPTION,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/kms/keys/tag", KMS_TAG_RESOURCE, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/kms/keys/untag",
-        KMS_UNTAG_RESOURCE,
-        RouteRiskLevel::High,
-    ),
-    public(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/oidc/providers",
-        PublicRouteKind::OidcBootstrap,
-        RouteRiskLevel::Sensitive,
-    ),
-    public(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/oidc/authorize/{provider_id}",
-        PublicRouteKind::OidcBootstrap,
-        RouteRiskLevel::Sensitive,
-    ),
-    public(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/oidc/callback/{provider_id}",
-        PublicRouteKind::OidcBootstrap,
-        RouteRiskLevel::Sensitive,
-    ),
-    public(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/oidc/logout",
-        PublicRouteKind::OidcBootstrap,
-        RouteRiskLevel::Sensitive,
-    ),
-    public(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/oidc/backchannel-logout/{provider_id}",
-        PublicRouteKind::OidcBootstrap,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/oidc/config", SERVER_INFO, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/oidc/config/{provider_id}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/oidc/config/{provider_id}",
-        CONFIG_UPDATE,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/rustfs/admin/v3/oidc/validate", SERVER_INFO, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/iceberg/v1/config", GET_TABLE_CATALOG, RouteRiskLevel::Sensitive),
-    admin(HttpMethod::Put, "/iceberg/v1/buckets/{warehouse}", SET_TABLE_BUCKET, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Delete,
-        "/iceberg/v1/buckets/{warehouse}",
-        SET_TABLE_BUCKET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/iceberg/v1/buckets/{warehouse}",
-        GET_TABLE_BUCKET,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/iceberg/v1/{warehouse}/catalog/directory",
-        GET_TABLE_CATALOG,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/catalog/directory",
-        MIGRATE_TABLE_CATALOG,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/iceberg/v1/{warehouse}/catalog/directory",
-        MIGRATE_TABLE_CATALOG,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/catalog/backup",
-        MIGRATE_TABLE_CATALOG,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/catalog/restore",
-        MIGRATE_TABLE_CATALOG,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/catalog/backup/export",
-        MIGRATE_TABLE_CATALOG,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/catalog/backup/import",
-        MIGRATE_TABLE_CATALOG,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/catalog/backup/prepare",
-        MIGRATE_TABLE_CATALOG,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/catalog/warehouse-index/backfill",
-        MIGRATE_TABLE_CATALOG,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/iceberg/v1/{warehouse}/namespaces",
-        GET_TABLE_NAMESPACE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/namespaces",
-        SET_TABLE_NAMESPACE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}",
-        GET_TABLE_NAMESPACE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Head,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}",
-        GET_TABLE_NAMESPACE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/properties",
-        UPDATE_TABLE_NAMESPACE_PROPERTIES,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}",
-        DELETE_TABLE_NAMESPACE,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Post, "/iceberg/v1/{warehouse}/tables/rename", SET_TABLE, RouteRiskLevel::High),
-    admin(
-        HttpMethod::Get,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables",
-        GET_TABLE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables",
-        CREATE_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/register",
-        REGISTER_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/views",
-        GET_TABLE_METADATA,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/views",
-        CREATE_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
-        GET_TABLE_METADATA,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Head,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
-        GET_TABLE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/credentials",
-        GET_TABLE_CREDENTIALS,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
-        COMMIT_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
-        DELETE_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/views/{view}",
-        GET_TABLE_METADATA,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Head,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/views/{view}",
-        GET_TABLE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/views/{view}",
-        COMMIT_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/views/{view}",
-        DELETE_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs",
-        GET_TABLE_METADATA,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
-        COMMIT_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
-        COMMIT_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/metadata-location",
-        GET_TABLE_METADATA_LOCATION,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/metadata-location",
-        SET_TABLE_METADATA_LOCATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/metadata",
-        RUN_TABLE_MAINTENANCE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/config",
-        GET_TABLE_LIFECYCLE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/config",
-        SET_TABLE_LIFECYCLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/jobs/{job}",
-        GET_TABLE_LIFECYCLE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/scheduler",
-        GET_TABLE_LIFECYCLE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/scheduler/run",
-        RUN_TABLE_MAINTENANCE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/worker/run",
-        RUN_TABLE_MAINTENANCE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/jobs/{job}/heartbeat",
-        RUN_TABLE_MAINTENANCE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/jobs/{job}/quarantine",
-        RUN_TABLE_MAINTENANCE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/export",
-        GET_TABLE_METADATA,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/import",
-        REGISTER_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external",
-        GET_TABLE_METADATA,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external",
-        REGISTER_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external/sync",
-        SET_TABLE_METADATA_LOCATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/diagnostics",
-        GET_TABLE_METADATA,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/recovery",
-        COMMIT_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/rollback",
-        COMMIT_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(HttpMethod::Get, "/_iceberg/v1/config", GET_TABLE_CATALOG, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Delete,
-        "/_iceberg/v1/buckets/{warehouse}",
-        SET_TABLE_BUCKET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/_iceberg/v1/buckets/{warehouse}",
-        SET_TABLE_BUCKET,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/_iceberg/v1/buckets/{warehouse}",
-        GET_TABLE_BUCKET,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/_iceberg/v1/{warehouse}/catalog/directory",
-        GET_TABLE_CATALOG,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/catalog/directory",
-        MIGRATE_TABLE_CATALOG,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/_iceberg/v1/{warehouse}/catalog/directory",
-        MIGRATE_TABLE_CATALOG,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/catalog/backup",
-        MIGRATE_TABLE_CATALOG,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/catalog/restore",
-        MIGRATE_TABLE_CATALOG,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/catalog/backup/export",
-        MIGRATE_TABLE_CATALOG,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/catalog/backup/import",
-        MIGRATE_TABLE_CATALOG,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/catalog/backup/prepare",
-        MIGRATE_TABLE_CATALOG,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/catalog/warehouse-index/backfill",
-        MIGRATE_TABLE_CATALOG,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/_iceberg/v1/{warehouse}/namespaces",
-        GET_TABLE_NAMESPACE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/namespaces",
-        SET_TABLE_NAMESPACE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}",
-        GET_TABLE_NAMESPACE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Head,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}",
-        GET_TABLE_NAMESPACE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/properties",
-        UPDATE_TABLE_NAMESPACE_PROPERTIES,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}",
-        DELETE_TABLE_NAMESPACE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/tables/rename",
-        SET_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables",
-        GET_TABLE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables",
-        CREATE_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/register",
-        REGISTER_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/views",
-        GET_TABLE_METADATA,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/views",
-        CREATE_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
-        GET_TABLE_METADATA,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Head,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
-        GET_TABLE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/credentials",
-        GET_TABLE_CREDENTIALS,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
-        COMMIT_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}",
-        DELETE_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/views/{view}",
-        GET_TABLE_METADATA,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Head,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/views/{view}",
-        GET_TABLE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/views/{view}",
-        COMMIT_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/views/{view}",
-        DELETE_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs",
-        GET_TABLE_METADATA,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
-        COMMIT_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Delete,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}",
-        COMMIT_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/metadata-location",
-        GET_TABLE_METADATA_LOCATION,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/metadata-location",
-        SET_TABLE_METADATA_LOCATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/metadata",
-        RUN_TABLE_MAINTENANCE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/config",
-        GET_TABLE_LIFECYCLE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/config",
-        SET_TABLE_LIFECYCLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/jobs/{job}",
-        GET_TABLE_LIFECYCLE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/scheduler",
-        GET_TABLE_LIFECYCLE,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/scheduler/run",
-        RUN_TABLE_MAINTENANCE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/worker/run",
-        RUN_TABLE_MAINTENANCE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/jobs/{job}/heartbeat",
-        RUN_TABLE_MAINTENANCE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/jobs/{job}/quarantine",
-        RUN_TABLE_MAINTENANCE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/export",
-        GET_TABLE_METADATA,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/import",
-        REGISTER_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external",
-        GET_TABLE_METADATA,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Put,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external",
-        REGISTER_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external/sync",
-        SET_TABLE_METADATA_LOCATION,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/diagnostics",
-        GET_TABLE_METADATA,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/recovery",
-        COMMIT_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/_iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/rollback",
-        COMMIT_TABLE,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/integrity/readiness",
-        SERVER_INFO,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/integrity/{bucket}/inventory",
-        INSPECT_DATA,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/integrity/{bucket}/jobs",
-        START_BATCH_JOB,
-        RouteRiskLevel::High,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/integrity/{bucket}/jobs/{job_id}",
-        DESCRIBE_BATCH_JOB,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/integrity/{bucket}/jobs/{job_id}/control",
-        START_BATCH_JOB,
-        RouteRiskLevel::High,
-    ),
-    // MinIO admin compat: batch job lifecycle (backlog#613).
-    admin(HttpMethod::Post, "/rustfs/admin/v3/start-job", START_BATCH_JOB, RouteRiskLevel::High),
-    admin(HttpMethod::Get, "/rustfs/admin/v3/list-jobs", LIST_BATCH_JOBS, RouteRiskLevel::Sensitive),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/status-job",
-        DESCRIBE_BATCH_JOB,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/describe-job",
-        DESCRIBE_BATCH_JOB,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(HttpMethod::Delete, "/rustfs/admin/v3/cancel-job", CANCEL_BATCH_JOB, RouteRiskLevel::High),
-    // MinIO admin compat: replication diff / MRF inspection (backlog#611).
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/replication/diff",
-        REPLICATION_DIFF,
-        RouteRiskLevel::Sensitive,
-    ),
-    // The default stream enumerates object names/version ids and requires
-    // ReplicationDiff (MinIO parity); only ?aggregate=true relaxes to
-    // GetReplicationMetrics in the handler.
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/replication/mrf",
-        REPLICATION_DIFF,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/replication/legacy-metadata",
-        REPLICATION_DIFF,
-        RouteRiskLevel::Sensitive,
-    ),
-    admin(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/replication/legacy-metadata",
-        REPAIR_REPLICATION_METADATA,
-        RouteRiskLevel::High,
-    ),
-];
+// Keep the access class and risk explicit on every row. Prefixes are joined at
+// compile time so the inventory remains a flat, ordered slice of static paths.
+macro_rules! route_policies {
+    ($($prefix:literal { $($kind:ident $method:ident $path:literal => $access:expr, $risk:ident;)+ })+) => {
+        &[$($(
+            AdminRouteSpec::$kind(HttpMethod::$method, concat!($prefix, $path), $access, RouteRiskLevel::$risk),
+        )+)+]
+    };
+}
 
-pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/accessKeys",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/accessKeys/{key}",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/accessKeys:search",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/policyBindings:search",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Patch,
-        "/rustfs/admin/v5/serviceAccounts/{service_account}",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/serviceAccounts/{service_account}:rotateSecret",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Delete,
-        "/rustfs/admin/v5/serviceAccounts/{service_account}",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/serviceAccounts",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/serviceAccounts/{service_account}",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:checkKeys",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:queryByKey",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(HttpMethod::Get, "/rustfs/admin/v5/bucketSummaries", DeferredRoutePolicyReason::S3Action),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/settings",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Patch,
-        "/rustfs/admin/v5/buckets/{bucket}/settings",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/settings:clear",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/lifecycle",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/lifecycle:saveRule",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/lifecycle:removeRule",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/replication",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/replicationTargets",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/replication:removeRule",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/serviceAccounts:batchDelete",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/users/{user}:setAccess",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/groups:batchModifyMembers",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets:provision",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Delete,
-        "/rustfs/admin/v5/buckets/{bucket}",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/objects:modifyTags",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/objectZipDownloads",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/objectDeletions",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/objectTransfers",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/hourlyLifecycle",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(
-        HttpMethod::Patch,
-        "/rustfs/admin/v5/buckets/{bucket}/hourlyLifecycle",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/usage",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/quota:check",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/bucketMetadataExports",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/bucketMetadataImports",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/replicationDiffs",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}:repairReplicaMetadata",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}:repairReplicaTags",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/legacyReplicaMetadata:repair",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/bucketSetups/{setup}:resume",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/replication:saveRule",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/operations/{operation}",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/operations/{operation}:cancel",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/operations",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/operations/{operation}/results",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/uploads",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/uploads/{upload}",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Delete,
-        "/rustfs/admin/v5/uploads/{upload}",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Put,
-        "/rustfs/admin/media/v5/uploads/{upload}",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/iamExports",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/artifacts/{artifact}",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/media/v5/artifacts/{artifact}",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/notifications",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/notifications:saveRule",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/notifications:removeRule",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/objectVersions:search",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/objects:inspect",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/objectEntries",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/apiCapabilities",
-        DeferredRoutePolicyReason::CredentialOnly,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/quota",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/kvOverview",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/buckets/{bucket}/kvEntries:verifyRead",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/buckets/{bucket}/quotaStats",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(HttpMethod::Get, "/rustfs/admin/v5/account", DeferredRoutePolicyReason::CredentialOnly),
-    deferred(HttpMethod::Get, "/rustfs/admin/v5/account/usage", DeferredRoutePolicyReason::S3Action),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/account/adminStatus",
-        DeferredRoutePolicyReason::CredentialOnly,
-    ),
-    deferred(HttpMethod::Get, "/rustfs/admin/v5/account/mfa", DeferredRoutePolicyReason::CredentialOnly),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/users/{user}",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/account:changePassword",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/account/mfa:enroll",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/account/mfa:activate",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/account/mfa:disable",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/account/mfa:regenerateRecoveryCodes",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/account:beginMfaChallenge",
-        DeferredRoutePolicyReason::CredentialOnly,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v5/account:checkPermissions",
-        DeferredRoutePolicyReason::CredentialOnly,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/clusterSnapshot",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(HttpMethod::Get, "/rustfs/admin/v5/dataUsage", DeferredRoutePolicyReason::MultipleActions),
-    deferred(HttpMethod::Get, "/rustfs/admin/v5/pools", DeferredRoutePolicyReason::MultipleActions),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/pools/{pool}",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/poolMaintenance",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/decommissions",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v5/storageUnits",
-        DeferredRoutePolicyReason::CredentialOnly,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/peer/v5/replicaRepair/tags/{bucket}",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/replication/replica-tags/{bucket}",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/peer/v5/replicaRepair/metadata/{bucket}",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/replication/replica-metadata/{bucket}",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/set-group-status",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/set-user-status",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/update-group-members",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(HttpMethod::Get, "/rustfs/admin/v3/accountinfo", DeferredRoutePolicyReason::S3Action),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(
-        HttpMethod::Put,
-        "/rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v4/account/permissions",
-        DeferredRoutePolicyReason::CredentialOnly,
-    ),
-    // Self-service reads need only authentication. Mutation handlers also enforce
-    // credential eligibility, operation-specific proofs and explicit policy denies.
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/account/info",
-        DeferredRoutePolicyReason::CredentialOnly,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/account/password",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(HttpMethod::Get, "/rustfs/admin/v3/account/mfa", DeferredRoutePolicyReason::CredentialOnly),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/storage-units",
-        DeferredRoutePolicyReason::CredentialOnly,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/account/mfa/enroll",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/account/mfa/activate",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/account/mfa/disable",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/account/mfa/recovery-codes",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    // The login challenge is signed with the identity's own credentials, so
-    // possession of them is the whole authorization.
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/mfa/challenge",
-        DeferredRoutePolicyReason::CredentialOnly,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/user-info",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Put,
-        "/rustfs/admin/v3/add-user",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/update-service-account",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/info-service-account",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/info-access-key",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/list-service-accounts",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/list-access-keys-bulk",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/delete-service-accounts",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Delete,
-        "/rustfs/admin/v3/delete-service-account",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/idp/builtin/policy-entities",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/idp/ldap/policy-entities",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/idp/ldap/list-access-keys",
-        DeferredRoutePolicyReason::ContextualAuthorization,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/idp/ldap/list-access-keys-bulk",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/idp/openid/list-access-keys-bulk",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(HttpMethod::Post, "/rustfs/admin/v3/service", DeferredRoutePolicyReason::MultipleActions),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/datausageinfo",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/usage/{bucket}",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/object-zip-downloads",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/media/v5/objectZipDownloads/{id}.zip",
-        DeferredRoutePolicyReason::CredentialOnly,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/object-zip-downloads/{id}.zip",
-        DeferredRoutePolicyReason::CredentialOnly,
-    ),
-    deferred(HttpMethod::Get, "/rustfs/admin/v3/pools/list", DeferredRoutePolicyReason::MultipleActions),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/pools/status",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/decommission/status",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/pools/maintenance/status",
-        DeferredRoutePolicyReason::MultipleActions,
-    ),
-    deferred(HttpMethod::Get, "/rustfs/admin/v3/get-bucket-quota", DeferredRoutePolicyReason::S3Action),
-    deferred(HttpMethod::Get, "/rustfs/admin/v3/quota/{bucket}", DeferredRoutePolicyReason::S3Action),
-    deferred(
-        HttpMethod::Get,
-        "/rustfs/admin/v3/quota-stats/{bucket}",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    deferred(
-        HttpMethod::Post,
-        "/rustfs/admin/v3/quota-check/{bucket}",
-        DeferredRoutePolicyReason::S3Action,
-    ),
-    // S3-shaped extension routes (handlers::s3_extension), keyed `?<sub-resource>/<bucket>`.
-    // Each authorizes one S3 action on the bucket: reset and reset-status
-    // s3:ResetBucketReplicationState, check s3:PutReplicationConfiguration, both
-    // metrics s3:GetReplicationConfiguration; the listen routes
-    // s3:ListenNotification and s3:ListenBucketNotification.
-    deferred(HttpMethod::Put, "?replication-reset/{bucket}", DeferredRoutePolicyReason::S3Action),
-    deferred(HttpMethod::Get, "?replication-reset-status/{bucket}", DeferredRoutePolicyReason::S3Action),
-    deferred(HttpMethod::Get, "?replication-check/{bucket}", DeferredRoutePolicyReason::S3Action),
-    deferred(HttpMethod::Get, "?replication-metrics=2/{bucket}", DeferredRoutePolicyReason::S3Action),
-    deferred(HttpMethod::Get, "?replication-metrics/{bucket}", DeferredRoutePolicyReason::S3Action),
-    deferred(HttpMethod::Get, "?events/", DeferredRoutePolicyReason::S3Action),
-    deferred(HttpMethod::Get, "?events/{bucket}", DeferredRoutePolicyReason::S3Action),
-];
+pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = route_policies! {
+    "" {
+        public Get "/health" => PublicRouteKind::Health, Normal;
+        public Head "/health" => PublicRouteKind::Health, Normal;
+        public Get "/health/ready" => PublicRouteKind::Health, Normal;
+        public Head "/health/ready" => PublicRouteKind::Health, Normal;
+        public Post "/" => PublicRouteKind::StsFormPost, Sensitive;
+        admin Get "/profile/cpu" => PROFILING, High;
+        admin Get "/profile/memory" => PROFILING, High;
+    }
+    "/rustfs/admin" {
+        admin Get "/peer/v5/siteReplication/removalCapabilities" => SITE_REPLICATION_REMOVE, Sensitive;
+        admin Put "/peer/v5/siteReplication/removeMember" => SITE_REPLICATION_REMOVE, High;
+        admin Get "/peer/v5/siteReplication/metadata" => SITE_REPLICATION_INFO, Sensitive;
+        admin Post "/peer/v5/siteReplication/speedTest" => SITE_REPLICATION_OPERATION, High;
+        admin Put "/peer/v5/siteReplication/join" => SITE_REPLICATION_ADD, High;
+        admin Put "/peer/v5/siteReplication/bucketOperations" => SITE_REPLICATION_OPERATION, High;
+        admin Put "/peer/v5/siteReplication/iamItem" => SITE_REPLICATION_OPERATION, High;
+        admin Put "/peer/v5/siteReplication/bucketMetadata" => SITE_REPLICATION_OPERATION, High;
+        admin Get "/peer/v5/siteReplication/identityProviderSettings" => SITE_REPLICATION_ADD, High;
+        admin Put "/peer/v5/siteReplication/editCapabilities" => SITE_REPLICATION_OPERATION, High;
+        admin Put "/peer/v5/siteReplication/edit" => SITE_REPLICATION_OPERATION, High;
+        admin Put "/peer/v5/siteReplication/remove" => SITE_REPLICATION_REMOVE, High;
+        public Get "/auth/v5/oidc/providers" => PublicRouteKind::OidcBootstrap, Sensitive;
+        public Get "/auth/v5/oidc/authorize/{provider_id}" => PublicRouteKind::OidcBootstrap, Sensitive;
+        public Get "/auth/v5/oidc/callback/{provider_id}" => PublicRouteKind::OidcBootstrap, Sensitive;
+        public Get "/auth/v5/oidc/logout" => PublicRouteKind::OidcBootstrap, Sensitive;
+        public Post "/auth/v5/oidc/backchannel-logout/{provider_id}" => PublicRouteKind::OidcBootstrap, High;
+        admin Get "/media/v5/replicaRepair" => REPLICATION_DIFF, Sensitive;
+        admin Post "/media/v5/replicaRepair" => REPAIR_REPLICATION_METADATA, High;
+        admin Post "/media/v5/speedTest" => HEALTH_INFO, High;
+        admin Get "/media/v5/speedTest" => HEALTH_INFO, High;
+        admin Get "/media/v5/inspectData" => INSPECT_DATA, High;
+        admin Post "/media/v5/inspectData" => INSPECT_DATA, High;
+        admin Get "/v5/runtimeCapabilities" => SERVER_INFO, Sensitive;
+        admin Get "/v5/releaseInfo" => SERVER_INFO, Sensitive;
+        admin Get "/v5/moduleSwitches" => SERVER_INFO, Sensitive;
+        admin Patch "/v5/moduleSwitches" => CONFIG_UPDATE, High;
+        admin Patch "/v5/storageUnits" => CONFIG_UPDATE, High;
+        admin Get "/v5/configSections/{section}" => CONFIG_UPDATE, High;
+        admin Get "/v5/configSchemas/{schema}" => CONFIG_UPDATE, High;
+        admin Patch "/v5/configSections/{section}" => CONFIG_UPDATE, High;
+        admin Post "/v5/configSections/{section}:reset" => CONFIG_UPDATE, High;
+        admin Get "/v5/configRevisions" => CONFIG_UPDATE, High;
+        admin Get "/v5/configuration/directives" => CONFIG_UPDATE, High;
+        admin Put "/v5/configuration/directives" => CONFIG_UPDATE, High;
+        admin Get "/v5/deleteResidueInspection" => HEAL, Sensitive;
+        admin Get "/media/v5/realtime" => GET_METRICS, Sensitive;
+        admin Get "/v5/configuration" => CONFIG_UPDATE, High;
+        admin Patch "/v5/configuration" => CONFIG_UPDATE, High;
+        admin Post "/v5/configRevisions/{revision}:restore" => CONFIG_UPDATE, High;
+        admin Post "/v5/configRevisions:purge" => CONFIG_UPDATE, High;
+        admin Get "/v5/extensions" => SERVER_INFO, Sensitive;
+        admin Get "/v5/extensionInstances" => GET_BUCKET_TARGET, Sensitive;
+        admin Get "/v5/plugins" => SERVER_INFO, Sensitive;
+        admin Get "/v5/pluginInstances" => GET_BUCKET_TARGET, Sensitive;
+        admin Get "/v5/pluginInstances/{instance}" => GET_BUCKET_TARGET, Sensitive;
+        admin Post "/v5/pluginInstances" => SET_BUCKET_TARGET, High;
+        admin Patch "/v5/pluginInstances/{instance}" => SET_BUCKET_TARGET, High;
+        admin Delete "/v5/pluginInstances/{instance}" => SET_BUCKET_TARGET, High;
+        admin Get "/v5/auditTargets" => GET_BUCKET_TARGET, Sensitive;
+        admin Get "/v5/notificationTargets" => GET_BUCKET_TARGET, Sensitive;
+        admin Post "/v5/auditTargets" => SET_BUCKET_TARGET, High;
+        admin Patch "/v5/auditTargets/{target}" => SET_BUCKET_TARGET, High;
+        admin Delete "/v5/auditTargets/{target}" => SET_BUCKET_TARGET, High;
+        admin Post "/v5/notificationTargets" => SET_BUCKET_TARGET, High;
+        admin Patch "/v5/notificationTargets/{target}" => SET_BUCKET_TARGET, High;
+        admin Delete "/v5/notificationTargets/{target}" => SET_BUCKET_TARGET, High;
+        admin Get "/v5/notificationTargets/{target}/subscriptions" => GET_BUCKET_TARGET, Sensitive;
+        admin Get "/v5/tiers" => LIST_TIER, Sensitive;
+        admin Get "/v5/tiers/{tier}/deletionCheck" => LIST_TIER, Sensitive;
+        admin Get "/v5/users" => LIST_USERS, Sensitive;
+        admin Post "/v5/users" => CREATE_USER, High;
+        admin Post "/v5/users/{user}:resetSecret" => CREATE_USER, High;
+        admin Delete "/v5/users/{user}" => DELETE_USER, High;
+        admin Post "/v5/users/{user}:resetMfa" => ENABLE_USER, High;
+        admin Post "/v5/users/{user}:enable" => ENABLE_USER, High;
+        admin Post "/v5/users/{user}:disable" => DISABLE_USER, High;
+        admin Get "/v5/users/{user}/mfa" => GET_USER, Sensitive;
+        admin Get "/v5/oidcRuntime" => SERVER_INFO, Sensitive;
+        admin Get "/v5/identityProviders" => SERVER_INFO, Sensitive;
+        admin Get "/v5/identityProviders/{provider}" => SERVER_INFO, Sensitive;
+        admin Post "/v5/identityProviders" => CONFIG_UPDATE, High;
+        admin Patch "/v5/identityProviders/{provider}" => CONFIG_UPDATE, High;
+        admin Delete "/v5/identityProviders/{provider}" => CONFIG_UPDATE, High;
+        admin Post "/v5/identityProviders:validate" => SERVER_INFO, Sensitive;
+        admin Post "/v5/identityProviders/{provider}:revokeTokens" => REMOVE_SERVICE_ACCOUNT, High;
+        admin Post "/v5/policyBindings:batchReplace" => ATTACH_POLICY, High;
+        admin Post "/v5/iamImports" => IMPORT_IAM, High;
+        admin Post "/v5/users:batchDelete" => DELETE_USER, High;
+        admin Get "/v5/groups" => LIST_GROUPS, Sensitive;
+        admin Post "/v5/groups" => ADD_USER_TO_GROUP, High;
+        admin Get "/v5/groups/{group}" => GET_GROUP, Sensitive;
+        admin Delete "/v5/groups/{group}" => REMOVE_USER_FROM_GROUP, High;
+        admin Post "/v5/groups/{group}:addMembers" => ADD_USER_TO_GROUP, High;
+        admin Post "/v5/groups/{group}:removeMembers" => REMOVE_USER_FROM_GROUP, High;
+        admin Post "/v5/groups/{group}:enable" => ENABLE_GROUP, High;
+        admin Post "/v5/groups/{group}:disable" => DISABLE_GROUP, High;
+        admin Get "/v5/policies" => LIST_USER_POLICIES, Sensitive;
+        admin Post "/v5/policyBindings:attach" => ATTACH_POLICY, High;
+        admin Post "/v5/policyBindings:detach" => ATTACH_POLICY, High;
+        admin Post "/v5/policyBindings:replace" => ATTACH_POLICY, High;
+        admin Post "/v5/policies" => CREATE_POLICY, High;
+        admin Patch "/v5/policies/{policy}" => CREATE_POLICY, High;
+        admin Delete "/v5/policies/{policy}" => DELETE_POLICY, High;
+        admin Get "/v5/policies/{policy}" => GET_POLICY, Sensitive;
+        admin Get "/v5/cluster" => SERVER_INFO, Sensitive;
+        admin Get "/v5/serverLicense" => SERVER_INFO, Sensitive;
+        admin Post "/v5/serverLicense:import" => CONFIG_UPDATE, High;
+        admin Post "/v5/pools:checkConfig" => DECOMMISSION, High;
+        admin Post "/v5/pools:enterMaintenance" => DECOMMISSION, High;
+        admin Post "/v5/pools:exitMaintenance" => DECOMMISSION, High;
+        admin Post "/v5/pools:preflightReload" => DECOMMISSION, High;
+        admin Post "/v5/pools:reload" => DECOMMISSION, High;
+        admin Post "/v5/nodes/{node}:restart" => SERVICE_RESTART, High;
+        admin Post "/v5/nodes/{node}:stop" => SERVICE_STOP, High;
+        admin Post "/v5/nodes/{node}:freeze" => SERVICE_FREEZE, High;
+        admin Post "/v5/nodes/{node}:unfreeze" => SERVICE_FREEZE, High;
+        admin Post "/v5/objectDataCache:flush" => CONFIG_UPDATE, High;
+        admin Post "/v5/scanner:resetCycle" => CONFIG_UPDATE, High;
+        admin Post "/v5/scanner:resetUsage" => CONFIG_UPDATE, High;
+        admin Post "/v5/decommissions" => DECOMMISSION, High;
+        admin Post "/v5/decommissions/{decommission}:cancel" => DECOMMISSION, High;
+        admin Post "/v5/decommissions/{decommission}:clear" => DECOMMISSION, High;
+        admin Post "/v5/cluster:startRebalance" => REBALANCE, High;
+        admin Post "/v5/speedTests" => HEALTH_INFO, High;
+        admin Post "/v5/diagnosticReports" => HEALTH_INFO, High;
+        admin Post "/v5/healJobs" => HEAL, High;
+        admin Get "/v5/healJobs/{job}" => HEAL, Sensitive;
+        admin Post "/v5/healJobs/{job}:cancel" => HEAL, High;
+        admin Get "/v5/healResponsibilities" => HEAL, Sensitive;
+        admin Get "/v5/nodes/{node}/healResponsibilities" => HEAL, Sensitive;
+        admin Get "/v5/nodes/{node}/healResponsibilities/{responsibility}" => HEAL, Sensitive;
+        admin Post "/v5/healResponsibilities/{responsibility}:refresh" => HEAL, High;
+        admin Post "/v5/healResponsibilities/{responsibility}:recheck" => HEAL, High;
+        admin Post "/v5/healResponsibilities/{responsibility}:acceptUnverifiedRisk" => HEAL, High;
+        admin Post "/v5/nodes/{node}/healResponsibilities/{responsibility}:refresh" => HEAL, High;
+        admin Post "/v5/nodes/{node}/healResponsibilities/{responsibility}:recheck" => HEAL, High;
+        admin Post "/v5/nodes/{node}/healResponsibilities/{responsibility}:acceptUnverifiedRisk" => HEAL, High;
+        admin Get "/v5/topLocks" => TOP_LOCKS, Sensitive;
+        admin Get "/v5/locks" => TOP_LOCKS, Sensitive;
+        admin Post "/v5/locks/{lock}:forceUnlock" => FORCE_UNLOCK, High;
+        admin Get "/v5/deleteResidues" => HEAL, Sensitive;
+        admin Get "/v5/deleteResidues/{residue}" => HEAL, Sensitive;
+        admin Post "/v5/deleteResidues/{residue}:discard" => HEAL, High;
+        admin Get "/v5/logEntries" => CONSOLE_LOG, Sensitive;
+        admin Get "/v5/traceEntries" => TRACE, Sensitive;
+        admin Get "/v5/metricSamples" => GET_METRICS, Sensitive;
+        admin Get "/v5/rebalance" => REBALANCE, Sensitive;
+        admin Get "/v5/kms" => KMS_SERVICE_CONTROL, Sensitive;
+        admin Post "/v5/kms:configure" => KMS_CONFIGURE, High;
+        admin Post "/v5/kms:reconfigure" => KMS_CONFIGURE, High;
+        admin Post "/v5/kms:start" => KMS_SERVICE_CONTROL, High;
+        admin Post "/v5/kms:stop" => KMS_SERVICE_CONTROL, High;
+        admin Post "/v5/kms:reload" => KMS_SERVICE_CONTROL, High;
+        admin Post "/v5/kms:clearCache" => KMS_CLEAR_CACHE, High;
+        admin Get "/v5/kms/status" => KMS_SERVICE_CONTROL, Sensitive;
+        admin Get "/v5/kms/config" => KMS_CONFIGURE, Sensitive;
+        admin Patch "/v5/kms/config" => KMS_CONFIGURE, High;
+        admin Get "/v5/kmsKeys" => KMS_LIST_KEYS, Sensitive;
+        admin Get "/v5/kmsKeys/{key}" => KMS_DESCRIBE_KEY, Sensitive;
+        admin Post "/v5/kmsKeys" => KMS_CONFIGURE, High;
+        admin Patch "/v5/kmsKeys/{key}" => KMS_UPDATE_KEY_DESCRIPTION, High;
+        admin Post "/v5/kmsKeys/{key}:addTags" => KMS_TAG_RESOURCE, High;
+        admin Post "/v5/kmsKeys/{key}:removeTags" => KMS_UNTAG_RESOURCE, High;
+        admin Post "/v5/kmsKeys/{key}:enable" => KMS_ENABLE_KEY, High;
+        admin Post "/v5/kmsKeys/{key}:disable" => KMS_DISABLE_KEY, High;
+        admin Post "/v5/kmsKeys/{key}:scheduleDeletion" => KMS_DELETE_KEY, High;
+        admin Post "/v5/kmsKeys/{key}:cancelDeletion" => KMS_DELETE_KEY, High;
+        admin Post "/v5/kmsKeys/{key}:rotate" => KMS_ROTATE_KEY, High;
+        admin Post "/v5/kmsKeys/{key}:destroy" => KMS_DELETE_KEY, Critical;
+        admin Post "/v5/kmsKeys/{key}:generateDataKey" => KMS_GENERATE_DATA_KEY, High;
+        admin Get "/v5/kms/backupStatus" => KMS_BACKUP, Sensitive;
+        admin Post "/v5/pluginDelegations" => CREATE_PLUGIN_DELEGATION, High;
+        admin Get "/v5/pluginDelegations/{delegation}" => GET_PLUGIN_DELEGATION, Sensitive;
+        admin Post "/v5/pluginDelegations/{delegation}:revoke" => REVOKE_PLUGIN_DELEGATION, High;
+        admin Post "/v5/pluginDelegations/{delegation}:issueAttempt" => ISSUE_PLUGIN_ATTEMPT, High;
+        admin Post "/v5/pluginDelegations/{delegation}/runs" => SUBMIT_PLUGIN_JOB, High;
+        admin Get "/v5/pluginDelegations/{delegation}/runs/{run}" => GET_PLUGIN_RUN, Sensitive;
+        admin Get "/v5/pluginDelegations/{delegation}/runs" => LIST_PLUGIN_RUNS, Sensitive;
+        admin Get "/v5/pluginDelegations/{delegation}/runs/{run}/events" => LIST_PLUGIN_RUNS, Sensitive;
+        admin Post "/v5/pluginDelegations/{delegation}/runs/{run}:cancel" => CANCEL_PLUGIN_RUN, Sensitive;
+        admin Post "/v5/pluginDelegations/{delegation}/runs/{run}:replay" => REPLAY_PLUGIN_RUN, Sensitive;
+        admin Get "/v5/gatewayKeyInventory" => INSPECT_DATA, High;
+        admin Post "/v5/inspectionArchives" => INSPECT_DATA, High;
+        admin Get "/v5/tlsCertificate" => TLS_CERTIFICATE_STATUS, Sensitive;
+        admin Post "/v5/tlsCertificate:publish" => TLS_CERTIFICATE_PUBLISH, High;
+        admin Get "/v5/kms/rekeyStatus" => KMS_REKEY, Sensitive;
+        admin Get "/v5/kms/localBackupStatus" => KMS_BACKUP, Sensitive;
+        admin Post "/v5/kmsLocalBackups" => KMS_BACKUP, High;
+        admin Post "/v5/kmsLocalRestores:validate" => KMS_RESTORE, Sensitive;
+        admin Post "/v5/kmsLocalRestores" => KMS_RESTORE, High;
+        admin Post "/v5/kmsLocalRestores:abort" => KMS_RESTORE, High;
+        admin Post "/v5/kmsBackups" => KMS_BACKUP, High;
+        admin Post "/v5/kmsRestores:validate" => KMS_RESTORE, Sensitive;
+        admin Post "/v5/kmsRestores" => KMS_RESTORE, High;
+        admin Post "/v5/kmsRestores/{restore}:abort" => KMS_RESTORE, High;
+        admin Post "/v5/kms:rekey" => KMS_REKEY, High;
+        admin Get "/v5/storage" => STORAGE_INFO, Sensitive;
+        admin Get "/v5/healthReport" => HEALTH_INFO, Sensitive;
+        admin Get "/v5/backgroundHeal" => HEAL, Sensitive;
+        admin Get "/v5/healSummary" => HEAL, Sensitive;
+        admin Get "/v5/replacementRecovery" => HEAL, Sensitive;
+        admin Get "/v5/objectDataCache" => SERVER_INFO, Sensitive;
+        admin Get "/v5/profilingStatus" => PROFILING, High;
+        admin Post "/v5/profiles" => PROFILING, High;
+        admin Post "/v5/profiles/{profile}:stop" => PROFILING, High;
+        admin Get "/v5/tlsDiagnostics" => PROFILING, High;
+        admin Get "/v5/scanner" => SERVER_INFO, Sensitive;
+        admin Get "/v5/scanner/progress" => SERVER_INFO, Sensitive;
+        admin Get "/v5/scanner/config" => SERVER_INFO, Sensitive;
+        admin Put "/v5/scanner/config" => CONFIG_UPDATE, High;
+        admin Get "/v5/expiryStatus" => SERVER_INFO, Sensitive;
+        admin Get "/v5/usageRecoveryIntents/{intent}" => CONFIG_UPDATE, High;
+        admin Get "/v5/siteReplication" => SITE_REPLICATION_INFO, Sensitive;
+        admin Get "/v5/siteReplication/status" => SITE_REPLICATION_INFO, Sensitive;
+        admin Get "/v5/siteResyncs/{resync}" => SITE_REPLICATION_RESYNC, Sensitive;
+        admin Get "/v3/is-admin" => ALL_ADMIN, Sensitive;
+        admin Get "/v3/list-users" => LIST_USERS, Sensitive;
+        admin Delete "/v3/remove-user" => DELETE_USER, High;
+        // Resetting somebody else's secret key is the same capability as creating
+        // them, so it carries the same action.
+        admin Put "/v3/set-user-secret-key" => CREATE_USER, High;
+        admin Get "/v3/user/mfa" => GET_USER, Sensitive;
+        // Clearing another identity's second factor is break-glass: whoever can
+        // re-enable a disabled account can already take the identity over, so this
+        // shares that action rather than inventing a weaker one.
+        admin Delete "/v3/user/mfa" => ENABLE_USER, High;
+        admin Get "/v3/groups" => LIST_GROUPS, Sensitive;
+        admin Get "/v3/group" => GET_GROUP, Sensitive;
+        admin Delete "/v3/group/{group}" => REMOVE_USER_FROM_GROUP, High;
+        admin Get "/v3/temporary-account-info" => LIST_TEMPORARY_ACCOUNTS, Sensitive;
+        admin Get "/v5/temporaryAccounts/{temporary_account}" => LIST_TEMPORARY_ACCOUNTS, Sensitive;
+        admin Post "/v5/serviceAccounts" => CREATE_SERVICE_ACCOUNT, High;
+        admin Post "/v5/serviceAccounts:issue" => CREATE_SERVICE_ACCOUNT, High;
+        admin Put "/v3/add-service-accounts" => CREATE_SERVICE_ACCOUNT, High;
+        admin Put "/v3/add-service-account" => CREATE_SERVICE_ACCOUNT, High;
+        admin Get "/v3/export-iam" => EXPORT_IAM, High;
+        admin Put "/v3/import-iam" => IMPORT_IAM, High;
+        admin Put "/v3/import-iam-v2" => IMPORT_IAM, High;
+        admin Post "/v3/revoke-tokens/{user_provider}" => REMOVE_SERVICE_ACCOUNT, High;
+        admin Get "/v3/idp-config/{idp_type}" => SERVER_INFO, Sensitive;
+        admin Get "/v3/idp-config/{idp_type}/{name}" => SERVER_INFO, Sensitive;
+        admin Put "/v3/idp-config/{idp_type}/{name}" => CONFIG_UPDATE, High;
+        admin Post "/v3/idp-config/{idp_type}/{name}" => CONFIG_UPDATE, High;
+        admin Delete "/v3/idp-config/{idp_type}/{name}" => CONFIG_UPDATE, High;
+        admin Put "/v3/idp/ldap/add-service-account" => CREATE_SERVICE_ACCOUNT, High;
+        admin Post "/v3/idp/ldap/policy/{operation}" => ATTACH_POLICY, High;
+        admin Get "/v3/list-canned-policies" => LIST_USER_POLICIES, Sensitive;
+        admin Get "/v3/info-canned-policy" => GET_POLICY, Sensitive;
+        admin Put "/v3/add-canned-policy" => CREATE_POLICY, High;
+        admin Delete "/v3/remove-canned-policy" => DELETE_POLICY, High;
+        admin Put "/v3/set-user-or-group-policy" => ATTACH_POLICY, High;
+        admin Put "/v3/set-policy" => ATTACH_POLICY, High;
+        admin Post "/v3/idp/builtin/policy/attach" => ATTACH_POLICY, High;
+        admin Post "/v3/idp/builtin/policy/detach" => ATTACH_POLICY, High;
+        admin Get "/v3/target/list" => GET_BUCKET_TARGET, Sensitive;
+        admin Put "/v3/target/{target_type}/{target_name}" => SET_BUCKET_TARGET, High;
+        admin Delete "/v3/target/{target_type}/{target_name}" => SET_BUCKET_TARGET, High;
+        admin Delete "/v3/target/{target_type}/{target_name}/reset" => SET_BUCKET_TARGET, High;
+        admin Get "/v3/target/arns" => GET_BUCKET_TARGET, Sensitive;
+        admin Get "/v3/target/{target_type}/{target_name}/subscriptions" => GET_BUCKET_TARGET, Sensitive;
+        admin Get "/v3/info" => SERVER_INFO, Sensitive;
+        admin Get "/v3/storageinfo" => STORAGE_INFO, Sensitive;
+        admin Get "/v3/realtime" => GET_METRICS, Sensitive;
+        admin Get "/v3/object-data-cache/stats" => SERVER_INFO, Sensitive;
+        admin Post "/v3/object-data-cache/flush" => CONFIG_UPDATE, High;
+        admin Post "/v3/pools/decommission" => DECOMMISSION, High;
+        admin Post "/v3/pools/maintenance/enter" => DECOMMISSION, High;
+        admin Post "/v3/pools/maintenance/exit" => DECOMMISSION, High;
+        admin Post "/v3/pools/config/check" => DECOMMISSION, High;
+        admin Post "/v3/pools/preflight" => DECOMMISSION, High;
+        admin Post "/v3/pools/reload" => DECOMMISSION, High;
+        admin Post "/v3/pools/cancel" => DECOMMISSION, High;
+        admin Post "/v3/pools/clear" => DECOMMISSION, High;
+        admin Post "/v3/rebalance/start" => REBALANCE, High;
+        admin Get "/v3/rebalance/status" => REBALANCE, Sensitive;
+        admin Post "/v3/rebalance/stop" => REBALANCE, High;
+        admin Post "/v3/heal/" => HEAL, High;
+        admin Post "/v3/heal/{bucket}" => HEAL, High;
+        admin Post "/v3/heal/{bucket}/{*prefix}" => HEAL, High;
+        admin Post "/v3/background-heal/status" => HEAL, High;
+        admin Get "/v4/heal/mrf/cluster" => HEAL, Sensitive;
+        admin Get "/v4/heal/mrf/cluster/responsibilities" => HEAL, Sensitive;
+        admin Get "/v4/heal/mrf/cluster/responsibilities/{node_id}/{id}" => HEAL, Sensitive;
+        admin Post "/v4/heal/mrf/cluster/responsibilities/actions" => HEAL, High;
+        admin Get "/v4/heal/mrf/responsibilities" => HEAL, Sensitive;
+        admin Post "/v4/heal/mrf/responsibilities/actions" => HEAL, High;
+        admin Get "/v4/heal/delete-residue" => HEAL, Sensitive;
+        admin Get "/v4/heal/delete-residue/inspect" => HEAL, Sensitive;
+        admin Post "/v4/heal/delete-residue/discard" => HEAL, High;
+        admin Get "/v4/heal/replacement-recovery" => HEAL, Sensitive;
+        admin Get "/v3/tier" => LIST_TIER, Sensitive;
+        admin Get "/v3/tier-stats" => LIST_TIER, Sensitive;
+        admin Get "/v3/tier/{tier}" => LIST_TIER, Sensitive;
+        admin Get "/v3/tier/{tier}/deletion-check" => LIST_TIER, Sensitive;
+        admin Post "/v3/tier/{tier}/cleanup-retry" => SET_TIER, High;
+        admin Get "/v3/tier/{tier}/mutation" => LIST_TIER, Sensitive;
+        admin Get "/v3/tier/{tier}/mutations/{mutation_id}" => LIST_TIER, Sensitive;
+        admin Delete "/v3/tier/{tier}/mutations/{mutation_id}" => SET_TIER, High;
+        admin Delete "/v3/tier/{tiername}" => SET_TIER, High;
+        admin Put "/v3/tier" => SET_TIER, High;
+        admin Post "/v3/tier/{tiername}" => SET_TIER, High;
+        admin Post "/v3/tier/clear" => SET_TIER, High;
+        admin Put "/v3/set-bucket-quota" => SET_BUCKET_QUOTA, High;
+        admin Put "/v3/quota/{bucket}" => SET_BUCKET_QUOTA, High;
+        admin Delete "/v3/quota/{bucket}" => SET_BUCKET_QUOTA, High;
+        admin Patch "/v5/buckets/{bucket}/quota" => SET_BUCKET_QUOTA, High;
+        admin Post "/v5/buckets/{bucket}/quota:clear" => SET_BUCKET_QUOTA, High;
+        admin Post "/v3/quota-migration" => SET_BUCKET_QUOTA, High;
+        admin Put "/v3/bucket-durability/{bucket}" => CONFIG_UPDATE, High;
+        admin Get "/v3/bucket-durability/{bucket}" => CONFIG_UPDATE, Sensitive;
+        admin Delete "/v3/bucket-durability/{bucket}" => CONFIG_UPDATE, High;
+        admin Put "/v3/bucket-etag/{bucket}" => CONFIG_UPDATE, High;
+        admin Get "/v3/bucket-etag/{bucket}" => CONFIG_UPDATE, Sensitive;
+        admin Delete "/v3/bucket-etag/{bucket}" => CONFIG_UPDATE, High;
+        admin Put "/v3/on-demand-migration/{bucket}" => SET_BUCKET_ON_DEMAND_MIGRATION, High;
+        admin Get "/v3/on-demand-migration/{bucket}" => GET_BUCKET_ON_DEMAND_MIGRATION, Sensitive;
+        admin Delete "/v3/on-demand-migration/{bucket}" => SET_BUCKET_ON_DEMAND_MIGRATION, High;
+        admin Get "/v3/on-demand-migration/{bucket}/status" => GET_BUCKET_ON_DEMAND_MIGRATION, Sensitive;
+        admin Post "/v3/on-demand-migration/{bucket}/backfill" => SET_BUCKET_ON_DEMAND_MIGRATION, High;
+        admin Get "/v3/on-demand-migration/{bucket}/backfill" => GET_BUCKET_ON_DEMAND_MIGRATION, Sensitive;
+        admin Get "/v5/buckets/{bucket}/migration" => GET_BUCKET_ON_DEMAND_MIGRATION, Sensitive;
+        admin Get "/v5/buckets/{bucket}/migrationStatus" => GET_BUCKET_ON_DEMAND_MIGRATION, Sensitive;
+        admin Get "/v5/buckets/{bucket}/backfill" => GET_BUCKET_ON_DEMAND_MIGRATION, Sensitive;
+        admin Post "/v5/buckets/{bucket}/backfill:cancel" => SET_BUCKET_ON_DEMAND_MIGRATION, High;
+        admin Patch "/v5/buckets/{bucket}/migration" => SET_BUCKET_ON_DEMAND_MIGRATION, High;
+        admin Post "/v5/buckets/{bucket}/migration:reset" => SET_BUCKET_ON_DEMAND_MIGRATION, High;
+        admin Post "/v5/buckets/{bucket}/backfill:start" => SET_BUCKET_ON_DEMAND_MIGRATION, High;
+        admin Get "/v5/buckets/{bucket}/durability" => CONFIG_UPDATE, Sensitive;
+        admin Patch "/v5/buckets/{bucket}/durability" => CONFIG_UPDATE, High;
+        admin Post "/v5/buckets/{bucket}/durability:reset" => CONFIG_UPDATE, High;
+        admin Get "/v5/buckets/{bucket}/etagConfig" => CONFIG_UPDATE, Sensitive;
+        admin Patch "/v5/buckets/{bucket}/etagConfig" => CONFIG_UPDATE, High;
+        admin Post "/v5/buckets/{bucket}/etagConfig:reset" => CONFIG_UPDATE, High;
+        admin Get "/v5/integrityReadiness" => SERVER_INFO, Sensitive;
+        admin Get "/v5/buckets/{bucket}/integrityInventory" => INSPECT_DATA, Sensitive;
+        admin Get "/v5/buckets/{bucket}/integrityJobs/{job}" => DESCRIBE_BATCH_JOB, Sensitive;
+        admin Get "/v5/siteReplication/adminEndpoint" => SITE_REPLICATION_ADD, Sensitive;
+        admin Put "/v5/siteReplication/adminEndpoint" => SITE_REPLICATION_ADD, High;
+        admin Get "/v5/siteReplication/metadata" => SITE_REPLICATION_INFO, Sensitive;
+        admin Get "/v5/siteReplication/repairStatus" => SITE_REPLICATION_OPERATION, Sensitive;
+        admin Get "/v5/siteReplication/removalCapabilities" => SITE_REPLICATION_REMOVE, Sensitive;
+        admin Post "/v5/buckets:migrateQuotaProtocol" => SET_BUCKET_QUOTA, High;
+        admin Post "/v5/buckets/{bucket}/integrityJobs:createFromManifest" => START_BATCH_JOB, High;
+        admin Post "/v5/buckets/{bucket}/integrityJobs" => START_BATCH_JOB, High;
+        admin Post "/v5/buckets/{bucket}/integrityJobs/{job}:pause" => START_BATCH_JOB, High;
+        admin Post "/v5/buckets/{bucket}/integrityJobs/{job}:resume" => START_BATCH_JOB, High;
+        admin Post "/v5/buckets/{bucket}/integrityJobs/{job}:cancel" => START_BATCH_JOB, High;
+        admin Get "/v5/tierStats" => LIST_TIER, Sensitive;
+        admin Post "/v5/tiers/{tier}:verify" => LIST_TIER, Sensitive;
+        admin Get "/v5/tiers/{tier}/latestMutation" => LIST_TIER, Sensitive;
+        admin Get "/v5/tiers/{tier}/mutations/{mutation}" => LIST_TIER, Sensitive;
+        admin Get "/v5/batchJobs" => LIST_BATCH_JOBS, Sensitive;
+        admin Get "/v5/batchJobs/{job}" => DESCRIBE_BATCH_JOB, Sensitive;
+        admin Get "/v5/batchJobs/{job}/status" => DESCRIBE_BATCH_JOB, Sensitive;
+        admin Post "/v5/batchJobs" => START_BATCH_JOB, High;
+        admin Post "/v5/batchJobs/{job}:cancel" => CANCEL_BATCH_JOB, High;
+        admin Get "/v5/transitionJobs/{job}" => SET_TIER, Sensitive;
+        admin Get "/v5/transitionTransactions/{transaction}" => LIST_TIER, Sensitive;
+        admin Get "/v5/transitionState" => LIST_TIER, Sensitive;
+        admin Get "/v5/recoveryRecords" => LIST_TIER, Sensitive;
+        admin Get "/v5/recoveryRecords/{record}" => LIST_TIER, Sensitive;
+        admin Get "/v5/replicationMetrics" => GET_REPLICATION_METRICS, Sensitive;
+        admin Get "/v5/replicationFailures" => REPLICATION_DIFF, Sensitive;
+        admin Get "/v5/legacyReplicaMetadata" => REPLICATION_DIFF, Sensitive;
+        admin Post "/v5/siteReplication:testNetwork" => SITE_REPLICATION_OPERATION, High;
+        admin Post "/v5/buckets/{bucket}:recover" => RECOVER_ORPHANED_BUCKET, High;
+        admin Post "/v5/siteResyncs" => SITE_REPLICATION_RESYNC, High;
+        admin Post "/v5/siteResyncs/{resync}:cancel" => SITE_REPLICATION_RESYNC, High;
+        admin Patch "/v5/siteReplication" => SITE_REPLICATION_ADD, High;
+        admin Post "/v5/siteReplication:editState" => SITE_REPLICATION_OPERATION, High;
+        admin Post "/v5/buckets/{bucket}/replicationTargets" => SET_BUCKET_TARGET, High;
+        admin Patch "/v5/buckets/{bucket}/replicationTargets/{target}" => SET_BUCKET_TARGET, High;
+        admin Post "/v5/siteReplication:rotateServiceAccount" => SITE_REPLICATION_OPERATION, High;
+        admin Patch "/v5/replicationSites/{site}" => SITE_REPLICATION_ADD, High;
+        admin Post "/v5/tiers" => SET_TIER, High;
+        admin Patch "/v5/tiers/{tier}" => SET_TIER, High;
+        admin Delete "/v5/tiers/{tier}" => SET_TIER, High;
+        admin Post "/v5/tiers:clear" => SET_TIER, High;
+        admin Post "/v5/tiers/{tier}:retryCleanup" => SET_TIER, High;
+        admin Post "/v5/tiers/{tier}/mutations/{mutation}:cancel" => SET_TIER, High;
+        admin Post "/v5/recoveryRecords/{record}:export" => SET_TIER, High;
+        admin Post "/v5/transitionJobs" => SET_TIER, High;
+        admin Post "/v5/transitionJobs/{job}:cancel" => SET_TIER, High;
+        admin Post "/v5/transitionTransactions/{transaction}:reconcile" => SET_TIER, High;
+        admin Post "/v5/transitionState:reconcile" => SET_TIER, High;
+        admin Post "/v5/recoveryRecords/{record}:abandonRemoteCleanup" => SET_TIER, High;
+        admin Post "/v5/recoveryRecords/{record}:retryTransition" => SET_TIER, High;
+        admin Post "/v5/siteReplication:addSites" => SITE_REPLICATION_ADD, Sensitive;
+        admin Post "/v5/siteReplication:removeSites" => SITE_REPLICATION_REMOVE, High;
+        admin Post "/v5/siteReplication:repair" => SITE_REPLICATION_OPERATION, High;
+        admin Get "/export-bucket-metadata" => EXPORT_BUCKET_METADATA, High;
+        admin Get "/v3/export-bucket-metadata" => EXPORT_BUCKET_METADATA, High;
+        admin Put "/import-bucket-metadata" => IMPORT_BUCKET_METADATA, High;
+        admin Put "/v3/import-bucket-metadata" => IMPORT_BUCKET_METADATA, High;
+        admin Post "/v3/recover-orphaned-bucket/{bucket}" => RECOVER_ORPHANED_BUCKET, High;
+        admin Get "/v3/get-config-kv" => CONFIG_UPDATE, High;
+        admin Put "/v3/set-config-kv" => CONFIG_UPDATE, High;
+        admin Delete "/v3/del-config-kv" => CONFIG_UPDATE, High;
+        admin Get "/v3/help-config-kv" => CONFIG_UPDATE, High;
+        admin Get "/v3/list-config-history-kv" => CONFIG_UPDATE, High;
+        admin Delete "/v3/clear-config-history-kv" => CONFIG_UPDATE, High;
+        admin Put "/v3/restore-config-history-kv" => CONFIG_UPDATE, High;
+        admin Get "/v3/config" => CONFIG_UPDATE, High;
+        admin Put "/v3/config" => CONFIG_UPDATE, High;
+        admin Get "/v3/tls/certificate-state" => TLS_CERTIFICATE_STATUS, Sensitive;
+        admin Post "/v3/tls/certificate" => TLS_CERTIFICATE_PUBLISH, High;
+        admin Get "/v3/scanner/status" => SERVER_INFO, Sensitive;
+        admin Get "/v3/scanner/progress" => SERVER_INFO, Sensitive;
+        admin Get "/v3/scanner/config" => SERVER_INFO, Sensitive;
+        admin Put "/v3/scanner/config" => CONFIG_UPDATE, High;
+        admin Post "/v3/scanner/cycle-state/reset" => CONFIG_UPDATE, High;
+        admin Post "/v3/scanner/usage-state/reset" => CONFIG_UPDATE, High;
+        admin Get "/v3/scanner/usage-state/recovery-intents/{intent_id}" => CONFIG_UPDATE, High;
+        admin Get "/v3/ilm/expiry/status" => SERVER_INFO, Sensitive;
+        admin Get "/v3/ilm/recovery/records" => LIST_TIER, Sensitive;
+        admin Get "/v3/ilm/recovery/records/{control_id}" => LIST_TIER, Sensitive;
+        admin Post "/v3/ilm/recovery/records/{control_id}" => SET_TIER, High;
+        admin Get "/v3/ilm/recovery/exports/{export_id}" => SET_TIER, High;
+        admin Post "/v3/ilm/transition/run" => SET_TIER, High;
+        admin Get "/v3/ilm/transition/jobs/{job_id}" => SET_TIER, High;
+        admin Delete "/v3/ilm/transition/jobs/{job_id}" => SET_TIER, High;
+        admin Get "/v3/ilm/transition/reconcile/{transaction_id}" => LIST_TIER, High;
+        admin Post "/v3/ilm/transition/reconcile/{transaction_id}" => SET_TIER, High;
+        admin Get "/v3/ilm/transition/state/reconcile" => LIST_TIER, High;
+        admin Post "/v3/ilm/transition/state/reconcile" => SET_TIER, High;
+        admin Get "/v3/audit/target/list" => GET_BUCKET_TARGET, Sensitive;
+        admin Put "/v3/audit/target/{target_type}/{target_name}" => SET_BUCKET_TARGET, High;
+        admin Delete "/v3/audit/target/{target_type}/{target_name}/reset" => SET_BUCKET_TARGET, High;
+        admin Get "/v3/module-switches" => SERVER_INFO, Sensitive;
+        admin Put "/v3/module-switches" => CONFIG_UPDATE, High;
+        admin Put "/v3/storage-units" => CONFIG_UPDATE, High;
+        admin Get "/v3/version-check" => SERVER_INFO, Sensitive;
+        admin Get "/v4/cluster/snapshot" => SERVER_INFO, Sensitive;
+        admin Get "/v4/extensions/catalog" => SERVER_INFO, Sensitive;
+        admin Get "/v4/extensions/instances" => GET_BUCKET_TARGET, Sensitive;
+        admin Get "/v4/runtime/capabilities" => SERVER_INFO, Sensitive;
+        admin Post "/v3/plugin-delegations/{id}/issue-attempt" => ISSUE_PLUGIN_ATTEMPT, High;
+        admin Post "/v3/plugin-delegations/{id}/submit" => SUBMIT_PLUGIN_JOB, High;
+        admin Post "/v3/plugin-delegations/{id}/runs/query" => GET_PLUGIN_RUN, Sensitive;
+        admin Post "/v3/plugin-delegations/{id}/runs/history" => LIST_PLUGIN_RUNS, Sensitive;
+        admin Post "/v3/plugin-delegations/{id}/runs/cancel" => CANCEL_PLUGIN_RUN, Sensitive;
+        admin Post "/v3/plugin-delegations/{id}/runs/page" => LIST_PLUGIN_RUNS, Sensitive;
+        admin Post "/v3/plugin-delegations/{id}/runs/replay" => REPLAY_PLUGIN_RUN, Sensitive;
+        admin Get "/v3/plugin-delegations/{id}" => GET_PLUGIN_DELEGATION, Sensitive;
+        admin Post "/v3/plugin-delegations" => CREATE_PLUGIN_DELEGATION, High;
+        admin Post "/v3/plugin-delegations/{id}/revoke" => REVOKE_PLUGIN_DELEGATION, High;
+        admin Get "/v4/plugins/catalog" => SERVER_INFO, Sensitive;
+        admin Get "/v4/plugins/instances" => GET_BUCKET_TARGET, Sensitive;
+        admin Get "/v4/plugins/instances/{id}" => GET_BUCKET_TARGET, Sensitive;
+        admin Put "/v4/plugins/instances/{id}" => SET_BUCKET_TARGET, High;
+        admin Delete "/v4/plugins/instances/{id}" => SET_BUCKET_TARGET, High;
+        admin Get "/v3/replicationmetrics" => GET_REPLICATION_METRICS, Sensitive;
+        admin Get "/v3/list-remote-targets" => GET_BUCKET_TARGET, Sensitive;
+        admin Put "/v3/set-remote-target" => SET_BUCKET_TARGET, High;
+        admin Delete "/v3/remove-remote-target" => SET_BUCKET_TARGET, High;
+        admin Delete "/v5/buckets/{bucket}/replicationTargets/{target}" => SET_BUCKET_TARGET, High;
+        admin Put "/v3/site-replication/add" => SITE_REPLICATION_ADD, High;
+        admin Get "/v3/site-replication/admin-endpoint" => SITE_REPLICATION_ADD, Sensitive;
+        admin Put "/v3/site-replication/admin-endpoint" => SITE_REPLICATION_ADD, High;
+        admin Put "/v3/site-replication/remove" => SITE_REPLICATION_REMOVE, High;
+        admin Put "/v3/site-replication/remove-v2" => SITE_REPLICATION_REMOVE, High;
+        admin Get "/v3/site-replication/remove-v2/capabilities" => SITE_REPLICATION_REMOVE, Sensitive;
+        admin Put "/v3/site-replication/peer/remove-v2" => SITE_REPLICATION_REMOVE, High;
+        admin Get "/v3/site-replication/info" => SITE_REPLICATION_INFO, Sensitive;
+        admin Get "/v3/site-replication/metainfo" => SITE_REPLICATION_INFO, Sensitive;
+        admin Get "/v3/site-replication/status" => SITE_REPLICATION_INFO, Sensitive;
+        admin Post "/v3/site-replication/devnull" => SITE_REPLICATION_OPERATION, High;
+        admin Post "/v3/site-replication/netperf" => SITE_REPLICATION_OPERATION, High;
+        admin Post "/v3/site-replication/rotate-svc-acct" => SITE_REPLICATION_OPERATION, Sensitive;
+        admin Put "/v3/site-replication/join" => SITE_REPLICATION_ADD, High;
+        admin Put "/v3/site-replication/peer/join" => SITE_REPLICATION_ADD, High;
+        admin Put "/v3/site-replication/peer/bucket-ops" => SITE_REPLICATION_OPERATION, High;
+        admin Put "/v3/site-replication/peer/iam-item" => SITE_REPLICATION_OPERATION, High;
+        admin Put "/v3/site-replication/peer/bucket-meta" => SITE_REPLICATION_OPERATION, High;
+        admin Get "/v3/site-replication/peer/idp-settings" => SITE_REPLICATION_ADD, High;
+        admin Put "/v3/site-replication/edit" => SITE_REPLICATION_ADD, High;
+        admin Put "/v3/site-replication/peer/edit-capabilities" => SITE_REPLICATION_OPERATION, High;
+        admin Put "/v3/site-replication/peer/edit" => SITE_REPLICATION_OPERATION, High;
+        admin Put "/v3/site-replication/peer/remove" => SITE_REPLICATION_REMOVE, High;
+        admin Put "/v3/site-replication/resync/op" => SITE_REPLICATION_RESYNC, High;
+        admin Put "/v3/site-replication/state/edit" => SITE_REPLICATION_OPERATION, High;
+        admin Put "/v3/site-replication/repair" => SITE_REPLICATION_OPERATION, High;
+        admin Get "/v3/site-replication/repair/status" => SITE_REPLICATION_OPERATION, Sensitive;
+        admin Get "/debug/pprof/profile" => PROFILING, High;
+        admin Get "/debug/pprof/status" => PROFILING, High;
+        admin Get "/debug/tls/status" => PROFILING, High;
+        // MinIO-compatible diagnostics: lock inspection / force-unlock, health/OBD info,
+        // console log, and the speedtest harness family.
+        admin Get "/v3/top/locks" => TOP_LOCKS, Sensitive;
+        admin Post "/v3/force-unlock" => FORCE_UNLOCK, High;
+        admin Get "/v3/healthinfo" => HEALTH_INFO, Sensitive;
+        admin Get "/v3/obdinfo" => HEALTH_INFO, Sensitive;
+        admin Get "/v3/log" => CONSOLE_LOG, Sensitive;
+        admin Post "/v3/speedtest" => HEALTH_INFO, High;
+        admin Post "/v3/speedtest/object" => HEALTH_INFO, High;
+        admin Post "/v3/speedtest/drive" => HEALTH_INFO, High;
+        admin Post "/v3/speedtest/net" => HEALTH_INFO, High;
+        admin Post "/v3/speedtest/site" => HEALTH_INFO, High;
+        admin Post "/v3/speedtest/client/devnull" => HEALTH_INFO, High;
+        admin Get "/v3/speedtest/client/devnull" => HEALTH_INFO, High;
+        admin Get "/v3/inspect-data" => INSPECT_DATA, High;
+        admin Post "/v3/inspect-data" => INSPECT_DATA, High;
+        admin Post "/v4/inspect/archive" => INSPECT_DATA, High;
+        admin Get "/v3/gateway-key-inventory" => INSPECT_DATA, High;
+        // MinIO-compatible profiling / trace endpoints.
+        admin Post "/v3/profiling/start" => PROFILING, High;
+        admin Get "/v3/profiling/download" => PROFILING, Sensitive;
+        admin Post "/v3/profile" => PROFILING, High;
+        admin Get "/v3/trace" => TRACE, Sensitive;
+        // MinIO-compatible service control: binary update.
+        admin Post "/v3/update" => SERVER_UPDATE, High;
+        admin Post "/v3/kms/create-key" => KMS_CONFIGURE, High;
+        admin Post "/v3/kms/key/create" => KMS_CONFIGURE, High;
+        admin Get "/v3/kms/describe-key" => KMS_DESCRIBE_KEY, Sensitive;
+        admin Get "/v3/kms/key/status" => KMS_DESCRIBE_KEY, Sensitive;
+        admin Get "/v3/kms/list-keys" => KMS_LIST_KEYS, Sensitive;
+        admin Post "/v3/kms/generate-data-key" => KMS_GENERATE_DATA_KEY, High;
+        admin Get "/v3/kms/status" => KMS_SERVICE_CONTROL, Sensitive;
+        admin Post "/v3/kms/status" => KMS_SERVICE_CONTROL, High;
+        admin Get "/v3/kms/config" => KMS_CONFIGURE, Sensitive;
+        admin Post "/v3/kms/clear-cache" => KMS_CLEAR_CACHE, High;
+        admin Post "/v3/kms/configure" => KMS_CONFIGURE, High;
+        admin Post "/v3/kms/start" => KMS_SERVICE_CONTROL, High;
+        admin Post "/v3/kms/stop" => KMS_SERVICE_CONTROL, High;
+        admin Post "/v3/kms/reload" => KMS_SERVICE_CONTROL, High;
+        admin Get "/v3/kms/service-status" => KMS_SERVICE_CONTROL, Sensitive;
+        admin Post "/v3/kms/reconfigure" => KMS_CONFIGURE, High;
+        admin Post "/v3/kms/keys" => KMS_CONFIGURE, High;
+        // Critical rather than High: destroying a master key makes every object
+        // encrypted under it permanently unreadable, and nothing on the server can
+        // bring those objects back (rustfs/backlog#1585). The waiting window and
+        // cancel-deletion are the only recovery path, which is why the route below
+        // that reopens it stays merely High.
+        admin Delete "/v3/kms/keys/delete" => KMS_DELETE_KEY, Critical;
+        admin Post "/v3/kms/keys/cancel-deletion" => KMS_DELETE_KEY, High;
+        admin Get "/v3/kms/keys" => KMS_LIST_KEYS, Sensitive;
+        admin Get "/v3/kms/keys/{key_id}" => KMS_DESCRIBE_KEY, Sensitive;
+        admin Post "/v3/kms/keys/enable" => KMS_ENABLE_KEY, High;
+        admin Post "/v3/kms/keys/disable" => KMS_DISABLE_KEY, High;
+        admin Post "/v3/kms/keys/rotate" => KMS_ROTATE_KEY, High;
+        // The rekey sweep walks and rewrites object metadata across buckets, so it
+        // carries its own cluster-scoped action rather than reusing a per-key one.
+        admin Post "/v3/kms/keys/rekey" => KMS_REKEY, High;
+        admin Get "/v3/kms/keys/rekey/status" => KMS_REKEY, Sensitive;
+        admin Post "/v3/kms/keys/rekey/cancel" => KMS_REKEY, High;
+        // Backup and restore act on the material of every key at once, so they
+        // carry their own actions rather than reusing any per-key one.
+        admin Get "/v3/kms/backup" => KMS_BACKUP, Sensitive;
+        admin Post "/v3/kms/backup" => KMS_BACKUP, High;
+        admin Post "/v3/kms/restore/dry-run" => KMS_RESTORE, Sensitive;
+        admin Post "/v3/kms/restore" => KMS_RESTORE, High;
+        admin Post "/v3/kms/restore/abort" => KMS_RESTORE, High;
+        admin Post "/v3/kms/keys/update-description" => KMS_UPDATE_KEY_DESCRIPTION, High;
+        admin Post "/v3/kms/keys/tag" => KMS_TAG_RESOURCE, High;
+        admin Post "/v3/kms/keys/untag" => KMS_UNTAG_RESOURCE, High;
+        public Get "/v3/oidc/providers" => PublicRouteKind::OidcBootstrap, Sensitive;
+        public Get "/v3/oidc/authorize/{provider_id}" => PublicRouteKind::OidcBootstrap, Sensitive;
+        public Get "/v3/oidc/callback/{provider_id}" => PublicRouteKind::OidcBootstrap, Sensitive;
+        public Get "/v3/oidc/logout" => PublicRouteKind::OidcBootstrap, Sensitive;
+        public Post "/v3/oidc/backchannel-logout/{provider_id}" => PublicRouteKind::OidcBootstrap, High;
+        admin Get "/v3/oidc/config" => SERVER_INFO, Sensitive;
+        admin Put "/v3/oidc/config/{provider_id}" => CONFIG_UPDATE, High;
+        admin Delete "/v3/oidc/config/{provider_id}" => CONFIG_UPDATE, High;
+        admin Post "/v3/oidc/validate" => SERVER_INFO, High;
+    }
+    "/iceberg/v1" {
+        admin Get "/config" => GET_TABLE_CATALOG, Sensitive;
+        admin Put "/buckets/{warehouse}" => SET_TABLE_BUCKET, High;
+        admin Delete "/buckets/{warehouse}" => SET_TABLE_BUCKET, High;
+        admin Get "/buckets/{warehouse}" => GET_TABLE_BUCKET, Sensitive;
+        admin Get "/{warehouse}/catalog/directory" => GET_TABLE_CATALOG, Sensitive;
+        admin Post "/{warehouse}/catalog/directory" => MIGRATE_TABLE_CATALOG, High;
+        admin Delete "/{warehouse}/catalog/directory" => MIGRATE_TABLE_CATALOG, High;
+        admin Post "/{warehouse}/catalog/backup" => MIGRATE_TABLE_CATALOG, High;
+        admin Post "/{warehouse}/catalog/restore" => MIGRATE_TABLE_CATALOG, High;
+        admin Post "/{warehouse}/catalog/backup/export" => MIGRATE_TABLE_CATALOG, High;
+        admin Post "/{warehouse}/catalog/backup/import" => MIGRATE_TABLE_CATALOG, High;
+        admin Post "/{warehouse}/catalog/backup/prepare" => MIGRATE_TABLE_CATALOG, High;
+        admin Post "/{warehouse}/catalog/warehouse-index/backfill" => MIGRATE_TABLE_CATALOG, High;
+        admin Get "/{warehouse}/namespaces" => GET_TABLE_NAMESPACE, Sensitive;
+        admin Post "/{warehouse}/namespaces" => SET_TABLE_NAMESPACE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}" => GET_TABLE_NAMESPACE, Sensitive;
+        admin Head "/{warehouse}/namespaces/{namespace}" => GET_TABLE_NAMESPACE, Sensitive;
+        admin Post "/{warehouse}/namespaces/{namespace}/properties" => UPDATE_TABLE_NAMESPACE_PROPERTIES, High;
+        admin Delete "/{warehouse}/namespaces/{namespace}" => DELETE_TABLE_NAMESPACE, High;
+        admin Post "/{warehouse}/tables/rename" => SET_TABLE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables" => GET_TABLE, Sensitive;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables" => CREATE_TABLE, High;
+        admin Post "/{warehouse}/namespaces/{namespace}/register" => REGISTER_TABLE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/views" => GET_TABLE_METADATA, Sensitive;
+        admin Post "/{warehouse}/namespaces/{namespace}/views" => CREATE_TABLE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}" => GET_TABLE_METADATA, Sensitive;
+        admin Head "/{warehouse}/namespaces/{namespace}/tables/{table}" => GET_TABLE, Sensitive;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/credentials" => GET_TABLE_CREDENTIALS, Sensitive;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}" => COMMIT_TABLE, High;
+        admin Delete "/{warehouse}/namespaces/{namespace}/tables/{table}" => DELETE_TABLE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/views/{view}" => GET_TABLE_METADATA, Sensitive;
+        admin Head "/{warehouse}/namespaces/{namespace}/views/{view}" => GET_TABLE, Sensitive;
+        admin Post "/{warehouse}/namespaces/{namespace}/views/{view}" => COMMIT_TABLE, High;
+        admin Delete "/{warehouse}/namespaces/{namespace}/views/{view}" => DELETE_TABLE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/refs" => GET_TABLE_METADATA, Sensitive;
+        admin Put "/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}" => COMMIT_TABLE, High;
+        admin Delete "/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}" => COMMIT_TABLE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/metadata-location" => GET_TABLE_METADATA_LOCATION, Sensitive;
+        admin Put "/{warehouse}/namespaces/{namespace}/tables/{table}/metadata-location" => SET_TABLE_METADATA_LOCATION, High;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/metadata" => RUN_TABLE_MAINTENANCE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/config" => GET_TABLE_LIFECYCLE, Sensitive;
+        admin Put "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/config" => SET_TABLE_LIFECYCLE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/jobs/{job}" => GET_TABLE_LIFECYCLE, Sensitive;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/scheduler" => GET_TABLE_LIFECYCLE, Sensitive;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/scheduler/run" => RUN_TABLE_MAINTENANCE, High;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/worker/run" => RUN_TABLE_MAINTENANCE, High;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/jobs/{job}/heartbeat" => RUN_TABLE_MAINTENANCE, High;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/jobs/{job}/quarantine" => RUN_TABLE_MAINTENANCE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/export" => GET_TABLE_METADATA, Sensitive;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/import" => REGISTER_TABLE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external" => GET_TABLE_METADATA, Sensitive;
+        admin Put "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external" => REGISTER_TABLE, High;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external/sync" => SET_TABLE_METADATA_LOCATION, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/diagnostics" => GET_TABLE_METADATA, Sensitive;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/recovery" => COMMIT_TABLE, High;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/rollback" => COMMIT_TABLE, High;
+    }
+    "/_iceberg/v1" {
+        admin Get "/config" => GET_TABLE_CATALOG, Sensitive;
+        admin Delete "/buckets/{warehouse}" => SET_TABLE_BUCKET, High;
+        admin Put "/buckets/{warehouse}" => SET_TABLE_BUCKET, High;
+        admin Get "/buckets/{warehouse}" => GET_TABLE_BUCKET, Sensitive;
+        admin Get "/{warehouse}/catalog/directory" => GET_TABLE_CATALOG, Sensitive;
+        admin Post "/{warehouse}/catalog/directory" => MIGRATE_TABLE_CATALOG, High;
+        admin Delete "/{warehouse}/catalog/directory" => MIGRATE_TABLE_CATALOG, High;
+        admin Post "/{warehouse}/catalog/backup" => MIGRATE_TABLE_CATALOG, High;
+        admin Post "/{warehouse}/catalog/restore" => MIGRATE_TABLE_CATALOG, High;
+        admin Post "/{warehouse}/catalog/backup/export" => MIGRATE_TABLE_CATALOG, High;
+        admin Post "/{warehouse}/catalog/backup/import" => MIGRATE_TABLE_CATALOG, High;
+        admin Post "/{warehouse}/catalog/backup/prepare" => MIGRATE_TABLE_CATALOG, High;
+        admin Post "/{warehouse}/catalog/warehouse-index/backfill" => MIGRATE_TABLE_CATALOG, High;
+        admin Get "/{warehouse}/namespaces" => GET_TABLE_NAMESPACE, Sensitive;
+        admin Post "/{warehouse}/namespaces" => SET_TABLE_NAMESPACE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}" => GET_TABLE_NAMESPACE, Sensitive;
+        admin Head "/{warehouse}/namespaces/{namespace}" => GET_TABLE_NAMESPACE, Sensitive;
+        admin Post "/{warehouse}/namespaces/{namespace}/properties" => UPDATE_TABLE_NAMESPACE_PROPERTIES, High;
+        admin Delete "/{warehouse}/namespaces/{namespace}" => DELETE_TABLE_NAMESPACE, High;
+        admin Post "/{warehouse}/tables/rename" => SET_TABLE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables" => GET_TABLE, Sensitive;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables" => CREATE_TABLE, High;
+        admin Post "/{warehouse}/namespaces/{namespace}/register" => REGISTER_TABLE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/views" => GET_TABLE_METADATA, Sensitive;
+        admin Post "/{warehouse}/namespaces/{namespace}/views" => CREATE_TABLE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}" => GET_TABLE_METADATA, Sensitive;
+        admin Head "/{warehouse}/namespaces/{namespace}/tables/{table}" => GET_TABLE, Sensitive;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/credentials" => GET_TABLE_CREDENTIALS, Sensitive;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}" => COMMIT_TABLE, High;
+        admin Delete "/{warehouse}/namespaces/{namespace}/tables/{table}" => DELETE_TABLE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/views/{view}" => GET_TABLE_METADATA, Sensitive;
+        admin Head "/{warehouse}/namespaces/{namespace}/views/{view}" => GET_TABLE, Sensitive;
+        admin Post "/{warehouse}/namespaces/{namespace}/views/{view}" => COMMIT_TABLE, High;
+        admin Delete "/{warehouse}/namespaces/{namespace}/views/{view}" => DELETE_TABLE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/refs" => GET_TABLE_METADATA, Sensitive;
+        admin Put "/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}" => COMMIT_TABLE, High;
+        admin Delete "/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref}" => COMMIT_TABLE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/metadata-location" => GET_TABLE_METADATA_LOCATION, Sensitive;
+        admin Put "/{warehouse}/namespaces/{namespace}/tables/{table}/metadata-location" => SET_TABLE_METADATA_LOCATION, High;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/metadata" => RUN_TABLE_MAINTENANCE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/config" => GET_TABLE_LIFECYCLE, Sensitive;
+        admin Put "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/config" => SET_TABLE_LIFECYCLE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/jobs/{job}" => GET_TABLE_LIFECYCLE, Sensitive;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/scheduler" => GET_TABLE_LIFECYCLE, Sensitive;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/scheduler/run" => RUN_TABLE_MAINTENANCE, High;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/worker/run" => RUN_TABLE_MAINTENANCE, High;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/jobs/{job}/heartbeat" => RUN_TABLE_MAINTENANCE, High;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/jobs/{job}/quarantine" => RUN_TABLE_MAINTENANCE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/export" => GET_TABLE_METADATA, Sensitive;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/import" => REGISTER_TABLE, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external" => GET_TABLE_METADATA, Sensitive;
+        admin Put "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external" => REGISTER_TABLE, High;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external/sync" => SET_TABLE_METADATA_LOCATION, High;
+        admin Get "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/diagnostics" => GET_TABLE_METADATA, Sensitive;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/recovery" => COMMIT_TABLE, High;
+        admin Post "/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/rollback" => COMMIT_TABLE, High;
+    }
+    "/rustfs/admin" {
+        admin Get "/v3/integrity/readiness" => SERVER_INFO, Sensitive;
+        admin Get "/v3/integrity/{bucket}/inventory" => INSPECT_DATA, Sensitive;
+        admin Post "/v3/integrity/{bucket}/jobs" => START_BATCH_JOB, High;
+        admin Get "/v3/integrity/{bucket}/jobs/{job_id}" => DESCRIBE_BATCH_JOB, Sensitive;
+        admin Post "/v3/integrity/{bucket}/jobs/{job_id}/control" => START_BATCH_JOB, High;
+        // MinIO admin compat: batch job lifecycle (backlog#613).
+        admin Post "/v3/start-job" => START_BATCH_JOB, High;
+        admin Get "/v3/list-jobs" => LIST_BATCH_JOBS, Sensitive;
+        admin Get "/v3/status-job" => DESCRIBE_BATCH_JOB, Sensitive;
+        admin Get "/v3/describe-job" => DESCRIBE_BATCH_JOB, Sensitive;
+        admin Delete "/v3/cancel-job" => CANCEL_BATCH_JOB, High;
+        // MinIO admin compat: replication diff / MRF inspection (backlog#611).
+        admin Post "/v3/replication/diff" => REPLICATION_DIFF, Sensitive;
+        // The default stream enumerates object names/version ids and requires
+        // ReplicationDiff (MinIO parity); only ?aggregate=true relaxes to
+        // GetReplicationMetrics in the handler.
+        admin Get "/v3/replication/mrf" => REPLICATION_DIFF, Sensitive;
+        admin Get "/v3/replication/legacy-metadata" => REPLICATION_DIFF, Sensitive;
+        admin Post "/v3/replication/legacy-metadata" => REPAIR_REPLICATION_METADATA, High;
+    }
+};
+
+macro_rules! deferred_policies {
+    ($($prefix:literal { $($method:ident $path:literal => $reason:ident;)+ })+) => {
+        &[$($(
+            DeferredAdminRoutePolicy::new(HttpMethod::$method, concat!($prefix, $path), DeferredRoutePolicyReason::$reason),
+        )+)+]
+    };
+}
+
+pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = deferred_policies! {
+    "/rustfs/admin" {
+        Get "/v5/accessKeys" => ContextualAuthorization;
+        Get "/v5/accessKeys/{key}" => ContextualAuthorization;
+        Post "/v5/accessKeys:search" => ContextualAuthorization;
+        Post "/v5/policyBindings:search" => MultipleActions;
+        Patch "/v5/serviceAccounts/{service_account}" => ContextualAuthorization;
+        Post "/v5/serviceAccounts/{service_account}:rotateSecret" => ContextualAuthorization;
+        Delete "/v5/serviceAccounts/{service_account}" => ContextualAuthorization;
+        Get "/v5/serviceAccounts" => ContextualAuthorization;
+        Get "/v5/serviceAccounts/{service_account}" => ContextualAuthorization;
+        Post "/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:checkKeys" => S3Action;
+        Post "/v5/vectorBuckets/{vector_bucket}/indexes/{index}/vectors:queryByKey" => MultipleActions;
+        Get "/v5/bucketSummaries" => S3Action;
+        Get "/v5/buckets/{bucket}/settings" => MultipleActions;
+        Patch "/v5/buckets/{bucket}/settings" => MultipleActions;
+        Post "/v5/buckets/{bucket}/settings:clear" => MultipleActions;
+        Get "/v5/buckets/{bucket}/lifecycle" => MultipleActions;
+        Post "/v5/buckets/{bucket}/lifecycle:saveRule" => MultipleActions;
+        Post "/v5/buckets/{bucket}/lifecycle:removeRule" => MultipleActions;
+        Get "/v5/buckets/{bucket}/replication" => MultipleActions;
+        Get "/v5/buckets/{bucket}/replicationTargets" => MultipleActions;
+        Post "/v5/buckets/{bucket}/replication:removeRule" => MultipleActions;
+        Post "/v5/serviceAccounts:batchDelete" => ContextualAuthorization;
+        Post "/v5/users/{user}:setAccess" => MultipleActions;
+        Post "/v5/groups:batchModifyMembers" => MultipleActions;
+        Post "/v5/buckets:provision" => MultipleActions;
+        Delete "/v5/buckets/{bucket}" => S3Action;
+        Post "/v5/buckets/{bucket}/objects:modifyTags" => MultipleActions;
+        Post "/v5/objectZipDownloads" => MultipleActions;
+        Post "/v5/buckets/{bucket}/objectDeletions" => MultipleActions;
+        Post "/v5/objectTransfers" => MultipleActions;
+        Get "/v5/buckets/{bucket}/hourlyLifecycle" => S3Action;
+        Patch "/v5/buckets/{bucket}/hourlyLifecycle" => S3Action;
+        Get "/v5/buckets/{bucket}/usage" => MultipleActions;
+        Post "/v5/buckets/{bucket}/quota:check" => MultipleActions;
+        Post "/v5/bucketMetadataExports" => ContextualAuthorization;
+        Post "/v5/bucketMetadataImports" => ContextualAuthorization;
+        Post "/v5/replicationDiffs" => ContextualAuthorization;
+        Post "/v5/buckets/{bucket}:repairReplicaMetadata" => MultipleActions;
+        Post "/v5/buckets/{bucket}:repairReplicaTags" => S3Action;
+        Post "/v5/legacyReplicaMetadata:repair" => ContextualAuthorization;
+        Post "/v5/bucketSetups/{setup}:resume" => MultipleActions;
+        Post "/v5/buckets/{bucket}/replication:saveRule" => MultipleActions;
+        Get "/v5/operations/{operation}" => ContextualAuthorization;
+        Post "/v5/operations/{operation}:cancel" => ContextualAuthorization;
+        Get "/v5/operations" => ContextualAuthorization;
+        Get "/v5/operations/{operation}/results" => ContextualAuthorization;
+        Post "/v5/uploads" => ContextualAuthorization;
+        Get "/v5/uploads/{upload}" => ContextualAuthorization;
+        Delete "/v5/uploads/{upload}" => ContextualAuthorization;
+        Put "/media/v5/uploads/{upload}" => ContextualAuthorization;
+        Post "/v5/iamExports" => ContextualAuthorization;
+        Get "/v5/artifacts/{artifact}" => ContextualAuthorization;
+        Get "/media/v5/artifacts/{artifact}" => ContextualAuthorization;
+        Get "/v5/buckets/{bucket}/notifications" => MultipleActions;
+        Post "/v5/buckets/{bucket}/notifications:saveRule" => MultipleActions;
+        Post "/v5/buckets/{bucket}/notifications:removeRule" => MultipleActions;
+        Post "/v5/buckets/{bucket}/objectVersions:search" => S3Action;
+        Post "/v5/buckets/{bucket}/objects:inspect" => MultipleActions;
+        Get "/v5/buckets/{bucket}/objectEntries" => S3Action;
+        Get "/v5/apiCapabilities" => CredentialOnly;
+        Get "/v5/buckets/{bucket}/quota" => S3Action;
+        Get "/v5/buckets/{bucket}/kvOverview" => S3Action;
+        Post "/v5/buckets/{bucket}/kvEntries:verifyRead" => S3Action;
+        Get "/v5/buckets/{bucket}/quotaStats" => S3Action;
+        Get "/v5/account" => CredentialOnly;
+        Get "/v5/account/usage" => S3Action;
+        Get "/v5/account/adminStatus" => CredentialOnly;
+        Get "/v5/account/mfa" => CredentialOnly;
+        Get "/v5/users/{user}" => ContextualAuthorization;
+        Post "/v5/account:changePassword" => ContextualAuthorization;
+        Post "/v5/account/mfa:enroll" => ContextualAuthorization;
+        Post "/v5/account/mfa:activate" => ContextualAuthorization;
+        Post "/v5/account/mfa:disable" => ContextualAuthorization;
+        Post "/v5/account/mfa:regenerateRecoveryCodes" => ContextualAuthorization;
+        Post "/v5/account:beginMfaChallenge" => CredentialOnly;
+        Post "/v5/account:checkPermissions" => CredentialOnly;
+        Get "/v5/clusterSnapshot" => MultipleActions;
+        Get "/v5/dataUsage" => MultipleActions;
+        Get "/v5/pools" => MultipleActions;
+        Get "/v5/pools/{pool}" => MultipleActions;
+        Get "/v5/poolMaintenance" => MultipleActions;
+        Get "/v5/decommissions" => MultipleActions;
+        Get "/v5/storageUnits" => CredentialOnly;
+        Post "/peer/v5/replicaRepair/tags/{bucket}" => S3Action;
+        Post "/v3/replication/replica-tags/{bucket}" => S3Action;
+        Post "/peer/v5/replicaRepair/metadata/{bucket}" => MultipleActions;
+        Post "/v3/replication/replica-metadata/{bucket}" => MultipleActions;
+        Put "/v3/set-group-status" => MultipleActions;
+        Put "/v3/set-user-status" => MultipleActions;
+        Put "/v3/update-group-members" => MultipleActions;
+        Get "/v3/accountinfo" => S3Action;
+        Get "/v4/buckets/{bucket}/lifecycle/hourly" => S3Action;
+        Put "/v4/buckets/{bucket}/lifecycle/hourly" => S3Action;
+        Post "/v4/account/permissions" => CredentialOnly;
+        // Self-service reads need only authentication. Mutation handlers also enforce
+        // credential eligibility, operation-specific proofs and explicit policy denies.
+        Get "/v3/account/info" => CredentialOnly;
+        Post "/v3/account/password" => ContextualAuthorization;
+        Get "/v3/account/mfa" => CredentialOnly;
+        Get "/v3/storage-units" => CredentialOnly;
+        Post "/v3/account/mfa/enroll" => ContextualAuthorization;
+        Post "/v3/account/mfa/activate" => ContextualAuthorization;
+        Post "/v3/account/mfa/disable" => ContextualAuthorization;
+        Post "/v3/account/mfa/recovery-codes" => ContextualAuthorization;
+        // The login challenge is signed with the identity's own credentials, so
+        // possession of them is the whole authorization.
+        Get "/v3/mfa/challenge" => CredentialOnly;
+        Get "/v3/user-info" => ContextualAuthorization;
+        Put "/v3/add-user" => ContextualAuthorization;
+        Post "/v3/update-service-account" => ContextualAuthorization;
+        Get "/v3/info-service-account" => ContextualAuthorization;
+        Get "/v3/info-access-key" => ContextualAuthorization;
+        Get "/v3/list-service-accounts" => ContextualAuthorization;
+        Get "/v3/list-access-keys-bulk" => MultipleActions;
+        Delete "/v3/delete-service-accounts" => ContextualAuthorization;
+        Delete "/v3/delete-service-account" => ContextualAuthorization;
+        Get "/v3/idp/builtin/policy-entities" => MultipleActions;
+        Get "/v3/idp/ldap/policy-entities" => MultipleActions;
+        Get "/v3/idp/ldap/list-access-keys" => ContextualAuthorization;
+        Get "/v3/idp/ldap/list-access-keys-bulk" => MultipleActions;
+        Get "/v3/idp/openid/list-access-keys-bulk" => MultipleActions;
+        Post "/v3/service" => MultipleActions;
+        Get "/v3/datausageinfo" => MultipleActions;
+        Get "/v3/usage/{bucket}" => MultipleActions;
+        Post "/v3/object-zip-downloads" => S3Action;
+        Get "/media/v5/objectZipDownloads/{id}.zip" => CredentialOnly;
+        Get "/v3/object-zip-downloads/{id}.zip" => CredentialOnly;
+        Get "/v3/pools/list" => MultipleActions;
+        Get "/v3/pools/status" => MultipleActions;
+        Get "/v3/decommission/status" => MultipleActions;
+        Get "/v3/pools/maintenance/status" => MultipleActions;
+        Get "/v3/get-bucket-quota" => S3Action;
+        Get "/v3/quota/{bucket}" => S3Action;
+        Get "/v3/quota-stats/{bucket}" => S3Action;
+        Post "/v3/quota-check/{bucket}" => S3Action;
+    }
+    "" {
+        // S3-shaped extension routes (handlers::s3_extension), keyed `?<sub-resource>/<bucket>`.
+        // Each authorizes one S3 action on the bucket: reset and reset-status
+        // s3:ResetBucketReplicationState, check s3:PutReplicationConfiguration, both
+        // metrics s3:GetReplicationConfiguration; the listen routes
+        // s3:ListenNotification and s3:ListenBucketNotification.
+        Put "?replication-reset/{bucket}" => S3Action;
+        Get "?replication-reset-status/{bucket}" => S3Action;
+        Get "?replication-check/{bucket}" => S3Action;
+        Get "?replication-metrics=2/{bucket}" => S3Action;
+        Get "?replication-metrics/{bucket}" => S3Action;
+        Get "?events/" => S3Action;
+        Get "?events/{bucket}" => S3Action;
+    }
+};
 
 #[allow(
     dead_code,
@@ -3892,18 +1048,6 @@ pub const DEFERRED_ADMIN_ROUTE_POLICIES: &[DeferredAdminRoutePolicy] = &[
 )]
 pub fn validate_admin_route_policy_specs() -> Result<(), AdminRouteMatrixError> {
     validate_admin_route_specs(ADMIN_ROUTE_POLICY_SPECS)
-}
-
-const fn admin(method: HttpMethod, path: &'static str, action: AdminActionRef, risk_level: RouteRiskLevel) -> AdminRouteSpec {
-    AdminRouteSpec::admin(method, path, action, risk_level)
-}
-
-const fn public(method: HttpMethod, path: &'static str, kind: PublicRouteKind, risk_level: RouteRiskLevel) -> AdminRouteSpec {
-    AdminRouteSpec::public(method, path, kind, risk_level)
-}
-
-const fn deferred(method: HttpMethod, path: &'static str, reason: DeferredRoutePolicyReason) -> DeferredAdminRoutePolicy {
-    DeferredAdminRoutePolicy::new(method, path, reason)
 }
 
 #[cfg(test)]
