@@ -37,10 +37,10 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
-use uuid::{Uuid, Variant, Version};
 use zeroize::Zeroizing;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
 pub const CLIENT_SCHEMA_VERSION: u16 = 1;
@@ -878,15 +878,15 @@ impl ClientPerformanceRequest {
         if !uuid7(&self.run_uid)
             || !uuid7(&self.artifact_uid)
             || !uuid7(&self.consent.consent_uid)
-            || !resource_names_match(self)
+            || !resource_names_match(&self.organization_name, &self.cluster_name, &self.device_name)
             || self.target_alias.is_empty()
             || self.target_alias.len() > 128
             || !self
                 .target_alias
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
-            || !lower_hex_string(&self.provenance.source_commit, 40)
-            || !lower_hex_string(&self.provenance.executable_sha256, 64)
+            || !lower_hex(&self.provenance.source_commit, 40)
+            || !lower_hex(&self.provenance.executable_sha256, 64)
             || !version(&self.provenance.rustfs_version)
             || self.provenance.build_features.len() > MAX_BUILD_FEATURES
             || !self.provenance.build_features.iter().all(|value| build_feature(value))
@@ -1136,69 +1136,6 @@ fn proxy_url(value: &str) -> Result<Url, ClientPerformanceError> {
         return Err(ClientPerformanceError::InvalidProxy);
     }
     Ok(url)
-}
-
-fn resource_names_match(request: &ClientPerformanceRequest) -> bool {
-    let Some(organization_uid) = request.organization_name.strip_prefix("organizations/") else {
-        return false;
-    };
-    if !uuid7(organization_uid) {
-        return false;
-    }
-    let cluster_prefix = format!("{}/clusters/", request.organization_name);
-    let Some(cluster_uid) = request.cluster_name.strip_prefix(&cluster_prefix) else {
-        return false;
-    };
-    if !uuid7(cluster_uid) {
-        return false;
-    }
-    let device_prefix = format!("{}/clusterDevices/", request.cluster_name);
-    request.device_name.strip_prefix(&device_prefix).is_some_and(uuid7)
-}
-
-fn uuid7(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok_and(|uuid| {
-        uuid.get_version() == Some(Version::SortRand) && uuid.get_variant() == Variant::RFC4122 && uuid.to_string() == value
-    })
-}
-
-fn lower_hex_string(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
-fn version(value: &str) -> bool {
-    if value.is_empty() || value.len() > 64 {
-        return false;
-    }
-    let (core, prerelease) = value
-        .split_once('-')
-        .map_or((value, None), |(core, prerelease)| (core, Some(prerelease)));
-    let mut parts = core.split('.');
-    let valid_core = (0..3).all(|_| {
-        parts
-            .next()
-            .is_some_and(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-    }) && parts.next().is_none();
-    valid_core
-        && prerelease.is_none_or(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
-        })
-}
-
-fn build_feature(value: &str) -> bool {
-    value.len() <= 64
-        && value.as_bytes().split_first().is_some_and(|(first, rest)| {
-            first.is_ascii_lowercase()
-                && rest
-                    .iter()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_'))
-        })
 }
 
 fn elapsed_millis(duration: Duration) -> u64 {

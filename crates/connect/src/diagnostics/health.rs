@@ -32,10 +32,10 @@ use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
-use uuid::{Uuid, Variant, Version};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use super::ProfileProvenance;
+use super::validation::{resource_names_match, uuid7};
 use crate::DeviceIdentity;
 
 pub const HEALTH_SCHEMA_VERSION: u16 = 1;
@@ -623,7 +623,7 @@ fn validate_request(request: &HealthServiceRequest, now: i64) -> Result<(), Heal
         || !uuid7(&request.run_uid)
         || !uuid7(&request.artifact_uid)
         || !uuid7(&request.consent.consent_uid)
-        || !resource_names_match(request)
+        || !resource_names_match(&request.organization_name, &request.cluster_name, &request.device_name)
         || !request.provenance.is_valid()
     {
         return Err(HealthError::InvalidRequest);
@@ -713,30 +713,6 @@ fn timestamp(value: i64) -> Result<String, HealthError> {
     DateTime::<Utc>::from_timestamp(value, 0)
         .map(|value| value.to_rfc3339_opts(SecondsFormat::Secs, true))
         .ok_or(HealthError::InvalidRequest)
-}
-
-fn resource_names_match(request: &HealthServiceRequest) -> bool {
-    let Some(organization_uid) = request.organization_name.strip_prefix("organizations/") else {
-        return false;
-    };
-    if !uuid7(organization_uid) {
-        return false;
-    }
-    let cluster_prefix = format!("{}/clusters/", request.organization_name);
-    let Some(cluster_uid) = request.cluster_name.strip_prefix(&cluster_prefix) else {
-        return false;
-    };
-    if !uuid7(cluster_uid) {
-        return false;
-    }
-    let device_prefix = format!("{}/clusterDevices/", request.cluster_name);
-    request.device_name.strip_prefix(&device_prefix).is_some_and(uuid7)
-}
-
-fn uuid7(value: &str) -> bool {
-    Uuid::parse_str(value).is_ok_and(|uuid| {
-        uuid.get_version() == Some(Version::SortRand) && uuid.get_variant() == Variant::RFC4122 && uuid.to_string() == value
-    })
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

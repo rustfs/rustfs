@@ -38,6 +38,7 @@ mod trace_record;
 mod trace_replay;
 #[cfg(unix)]
 mod trace_runtime;
+mod validation;
 
 /// Signed diagnostic producers available through the CLI or authenticated service jobs.
 pub const CONNECT_DIAGNOSTIC_CAPABILITIES: &[&str] = &[
