@@ -70,9 +70,15 @@ pub(crate) mod capacity {
 }
 
 pub(crate) mod data_usage {
+    #[cfg(test)]
     use std::sync::Arc;
 
-    pub(crate) use crate::storage::storage_api::ecstore_data_usage::quota_object_size;
+    pub(crate) use crate::storage::storage_api::ecstore_data_usage::{
+        BucketUsagePendingReason, BucketUsageStatus, load_admin_data_usage_with_memory_overlay,
+        load_bucket_usage_certification_from_backend_cached, quota_object_size, record_bucket_delete_marker_memory,
+        record_bucket_object_delete_memory, record_bucket_object_version_write_memory, record_bucket_object_write_memory,
+        record_bucket_object_write_unknown_previous_memory,
+    };
 
     #[cfg(test)]
     pub(crate) fn apply_bucket_usage_memory_overlay<'a>(
@@ -80,31 +86,6 @@ pub(crate) mod data_usage {
     ) -> super::BoxFuture<'a, ()> {
         Box::pin(async move {
             crate::storage::storage_api::ecstore_data_usage::apply_bucket_usage_memory_overlay(data_usage_info).await;
-        })
-    }
-
-    pub(crate) fn load_admin_data_usage_with_memory_overlay(
-        store: Arc<crate::storage::storage_api::ECStore>,
-    ) -> super::BoxFuture<'static, Result<rustfs_data_usage::DataUsageInfo, crate::storage::storage_api::StorageError>> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::load_admin_data_usage_with_memory_overlay(store).await
-        })
-    }
-
-    pub(crate) use crate::storage::storage_api::ecstore_data_usage::{BucketUsagePendingReason, BucketUsageStatus};
-
-    pub(crate) fn load_bucket_usage_certification_from_backend_cached<'a>(
-        store: Arc<crate::storage::storage_api::ECStore>,
-        bucket: &'a str,
-        incarnation: uuid::Uuid,
-    ) -> super::BoxFuture<'a, Result<BucketUsageStatus, crate::storage::storage_api::StorageError>> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::load_bucket_usage_certification_from_backend_cached(
-                store,
-                bucket,
-                incarnation,
-            )
-            .await
         })
     }
 
@@ -124,72 +105,6 @@ pub(crate) mod data_usage {
     #[cfg(test)]
     pub(crate) fn get_bucket_usage_memory<'a>(bucket: &'a str) -> super::BoxFuture<'a, Option<u64>> {
         Box::pin(async move { crate::storage::storage_api::ecstore_data_usage::get_bucket_usage_memory(bucket).await })
-    }
-
-    pub(crate) fn record_bucket_object_delete_memory<'a>(
-        bucket: &'a str,
-        deleted_size: u64,
-        removed_current_object: bool,
-    ) -> super::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::record_bucket_object_delete_memory(
-                bucket,
-                deleted_size,
-                removed_current_object,
-            )
-            .await;
-        })
-    }
-
-    pub(crate) fn record_bucket_delete_marker_memory<'a>(bucket: &'a str) -> super::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::record_bucket_delete_marker_memory(bucket).await;
-        })
-    }
-
-    pub(crate) fn record_bucket_object_version_write_memory<'a>(
-        bucket: &'a str,
-        previous_current_size: Option<u64>,
-        new_size: u64,
-    ) -> super::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::record_bucket_object_version_write_memory(
-                bucket,
-                previous_current_size,
-                new_size,
-            )
-            .await;
-        })
-    }
-
-    pub(crate) fn record_bucket_object_write_memory<'a>(
-        bucket: &'a str,
-        previous_current_size: Option<u64>,
-        new_size: u64,
-    ) -> super::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::record_bucket_object_write_memory(
-                bucket,
-                previous_current_size,
-                new_size,
-            )
-            .await;
-        })
-    }
-
-    pub(crate) fn record_bucket_object_write_unknown_previous_memory<'a>(
-        bucket: &'a str,
-        new_size: u64,
-        creates_new_version: bool,
-    ) -> super::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            crate::storage::storage_api::ecstore_data_usage::record_bucket_object_write_unknown_previous_memory(
-                bucket,
-                new_size,
-                creates_new_version,
-            )
-            .await;
-        })
     }
 }
 
