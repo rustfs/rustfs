@@ -2465,6 +2465,23 @@ fn express_refusal_matrix_holds_on_the_gateway_stack() {
 }
 
 #[test]
+fn express_get_and_head_preserve_stored_utf8_content_type() {
+    with_environment(
+        vec![
+            (ENV_S3_STACK, GATEWAY),
+            ("RUSTFS_ZONE_ID", Some(MATRIX_ZONE_ID)),
+            ("RUSTFS_SSE_S3_MASTER_KEY", Some(MATRIX_SSE_MASTER_KEY)),
+        ],
+        |server| async move {
+            let root = s3_client(&server.endpoint(), server.access_key(), server.secret_key());
+            create_directory_bucket(&root, MATRIX_BUCKET, MATRIX_ZONE_ID).await;
+            super::object_read::assert_utf8_content_type(&server, MATRIX_BUCKET).await;
+            server.shutdown().await;
+        },
+    );
+}
+
+#[test]
 fn express_adapter_route_floor_and_general_bucket_controls() {
     with_environment(
         vec![

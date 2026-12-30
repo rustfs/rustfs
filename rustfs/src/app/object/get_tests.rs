@@ -6197,6 +6197,7 @@ async fn build_get_object_output_context_returns_standard_headers() {
         let info = ObjectInfo {
             bucket: "test-bucket".to_string(),
             name: "path/raw".to_string(),
+            content_type: Some("text/plain; title=café".to_owned()),
             user_defined: Arc::new(metadata),
             expires,
             ..Default::default()
@@ -6233,7 +6234,6 @@ async fn build_get_object_output_context_returns_standard_headers() {
                 true,
                 None,
                 None,
-                None,
                 0,
                 None,
                 "req-output-content-disposition",
@@ -6254,6 +6254,7 @@ async fn build_get_object_output_context_returns_standard_headers() {
             .expect("get object output context");
 
         let output = context.output.dto;
+        assert_eq!(output.content_type.as_deref(), Some("text/plain; title=café"));
         assert_eq!(output.cache_control.as_deref(), Some("public, max-age=259200"));
         assert_eq!(output.content_disposition.as_deref(), Some("attachment; filename=\"demo.png\""));
         assert_eq!(output.content_language.as_deref(), content_language);

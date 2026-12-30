@@ -121,6 +121,21 @@ fn website_redirect_encodes_path_and_preserves_query() {
 }
 
 #[test]
+fn website_redirect_encodes_utf8_without_rewriting_existing_escapes() {
+    let location = "/café au lait/a%20b?tag=été#résumé";
+    let redirect = website_location(location.to_owned(), StatusCode::MOVED_PERMANENTLY).expect("UTF-8 redirect");
+    assert_eq!(
+        redirect.headers()["location"],
+        "/caf%C3%A9%20au%20lait/a%20b?tag=%C3%A9t%C3%A9#r%C3%A9sum%C3%A9"
+    );
+
+    for invalid in ["café\rtest", "café\ntest", "café\0test"] {
+        assert!(website_location(invalid.to_owned(), StatusCode::MOVED_PERMANENTLY).is_err());
+        assert!(insert_website_header(&mut HeaderMap::new(), CONTENT_TYPE, Some(invalid)).is_err());
+    }
+}
+
+#[test]
 fn website_rules_choose_first_match_after_object_status_is_known() {
     let error_rule = RoutingRule {
         condition: Some(Condition {
@@ -378,6 +393,34 @@ async fn website_host_serves_pages_documents_and_redirects_anonymously() {
         .ask_host(&format!("absent-{}.{DOMAIN}", site.bucket), Method::GET, "/", &[])
         .await;
     assert_eq!(no_bucket.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[serial]
+async fn website_host_preserves_stored_utf8_headers() {
+    let site = site(Some(INDEX_AND_ERROR), PUBLIC_READ).await;
+    let store = crate::app::gating_test_env::shared_gating_ecstore().await;
+    let stored = [
+        ("content-type", "text/plain; title=café"),
+        ("cache-control", r#"max-age=60, ext="café""#),
+        ("content-disposition", r#"attachment; filename="café.txt""#),
+    ];
+    let mut options = StorageObjectOptions::default();
+    for (name, value) in stored {
+        options.user_defined.insert(name.to_owned(), value.to_owned());
+    }
+    store
+        .put_object(&site.bucket, "utf8", &mut StoragePutObjReader::from_vec(b"page".to_vec()), &options)
+        .await
+        .expect("store website headers");
+    for method in [Method::GET, Method::HEAD] {
+        let headers = host(&format!("{}.{DOMAIN}", site.bucket));
+        let response = site.website.answer(method, uri("/utf8"), headers, Extensions::new()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        for (name, value) in stored {
+            assert_eq!(response.headers()[name].as_bytes(), value.as_bytes(), "{name}");
+        }
+    }
 }
 
 #[tokio::test]

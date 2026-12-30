@@ -1108,6 +1108,20 @@ mod tests {
     }
 
     #[test]
+    fn conditional_read_preserves_utf8_cache_metadata() {
+        let value = r#"max-age=60, ext="café""#;
+        let info = ObjectInfo {
+            user_defined: HashMap::from([("cache-control".to_owned(), value.to_owned())]).into(),
+            ..Default::default()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("if-none-match", HeaderValue::from_static("*"));
+        let error = check_preconditions(&headers, &info).expect_err("existing representation");
+        assert_eq!(error.status_code(), Some(StatusCode::NOT_MODIFIED));
+        assert_eq!(error.headers().expect("304 headers")["cache-control"].as_bytes(), value.as_bytes());
+    }
+
+    #[test]
     fn conditional_read_preserves_invalid_cache_header_cause_at_the_wire() {
         let info = ObjectInfo {
             user_defined: HashMap::from([("cache-control".to_owned(), "invalid\nvalue".to_owned())]).into(),

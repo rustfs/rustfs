@@ -22,7 +22,7 @@
 //! - Directory-bucket execution helpers invoked by the 27 shared gateway handlers without altering
 //!   general-purpose bucket semantics.
 
-use super::{OpRow, Served, row};
+use super::{OpRow, Served, preserve_opaque_header, row};
 use crate::app::RequestEnvelope;
 use crate::app::dto_values;
 use crate::app::express_usecase::{
@@ -2655,12 +2655,8 @@ pub(super) async fn execute_get_object(
         extra.insert(http::header::ETAG, hv);
     }
     populate_object_checksum_headers(&mut extra, entry, input.checksum_mode.as_ref(), &selection)?;
-    for (k, v) in &entry.user_metadata {
-        if let Ok(hn) = HeaderName::from_bytes(format!("x-amz-meta-{k}").as_bytes())
-            && let Ok(hv) = HeaderValue::from_str(v)
-        {
-            extra.insert(hn, hv);
-        }
+    if input.response_content_type.is_none() {
+        preserve_opaque_header(&mut extra, http::header::CONTENT_TYPE, Some(&entry.content_type));
     }
 
     let status = if selection.range.is_some() { 206 } else { 200 };
@@ -2673,6 +2669,7 @@ pub(super) async fn execute_get_object(
         selection.content_length.unsigned_abs(),
         started.elapsed().as_micros() as u64,
     );
+    let entry = snapshot.entry;
     let output = dto::GetObjectOutput {
         body: Some(body),
         accept_ranges: Some("bytes".to_owned()),
@@ -2680,10 +2677,11 @@ pub(super) async fn execute_get_object(
         content_length: Some(selection.content_length),
         content_range: selection.content_range,
         parts_count: selection.parts_count,
-        content_type: Some(entry.content_type.clone()),
+        content_type: Some(entry.content_type),
+        metadata: entry.user_metadata,
         storage_class: Some(dto::StorageClass::custom(STORAGE_CLASS_EXPRESS_ONEZONE.to_owned())),
         server_side_encryption: Some(dto::ServerSideEncryption::custom(entry.encryption_algorithm.as_str().to_owned())),
-        ssekms_key_id: entry.kms_key_id.clone(),
+        ssekms_key_id: entry.kms_key_id,
         bucket_key_enabled: (entry.encryption_algorithm == DirectorySseAlgorithm::AwsKms).then_some(entry.bucket_key_enabled),
         ..Default::default()
     };
@@ -2722,12 +2720,8 @@ pub(super) async fn execute_head_object(
     }
     let selection = select_read(&entry, input.range.as_ref().map(|r| r.as_str()), input.part_number)?;
     populate_object_checksum_headers(&mut extra, &entry, input.checksum_mode.as_ref(), &selection)?;
-    for (k, v) in &entry.user_metadata {
-        if let Ok(hn) = HeaderName::from_bytes(format!("x-amz-meta-{k}").as_bytes())
-            && let Ok(hv) = HeaderValue::from_str(v)
-        {
-            extra.insert(hn, hv);
-        }
+    if input.response_content_type.is_none() {
+        preserve_opaque_header(&mut extra, http::header::CONTENT_TYPE, Some(&entry.content_type));
     }
 
     let output = dto::HeadObjectOutput {
@@ -2737,6 +2731,7 @@ pub(super) async fn execute_head_object(
         content_range: selection.content_range,
         parts_count: selection.parts_count,
         content_type: Some(entry.content_type),
+        metadata: entry.user_metadata,
         storage_class: Some(dto::StorageClass::custom(STORAGE_CLASS_EXPRESS_ONEZONE.to_owned())),
         server_side_encryption: Some(dto::ServerSideEncryption::custom(entry.encryption_algorithm.as_str().to_owned())),
         ssekms_key_id: entry.kms_key_id,
