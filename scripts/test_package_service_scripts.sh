@@ -1079,6 +1079,7 @@ cmp "${test_tmp}/unmanaged-before" "$dropin_file"
 # A marker anywhere except the first line does not confer ownership.
 printf '%s\n' '[Service]' '# Managed by rustfs package postinst for existing configuration paths.' > "$dropin_file"
 cp "$dropin_file" "${test_tmp}/unmanaged-before"
+sha256sum "$unit" > "$unit_state"
 : > "${test_tmp}/etc/default/rustfs"
 run_script after-install configure 1.0.1
 cmp "${test_tmp}/unmanaged-before" "$dropin_file"
