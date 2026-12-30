@@ -532,6 +532,7 @@ pub(crate) mod timeout_wrapper_consumer {
 }
 
 pub(crate) mod tonic_service_consumer {
+    pub(crate) use super::super::rpc::node_service::RenameStreamPeer;
     #[cfg(test)]
     pub(crate) use super::super::tonic_service::make_scanner_control_server;
     #[cfg(test)]
@@ -802,9 +803,10 @@ pub(crate) mod ecstore_rpc {
         sign_ns_scanner_tier_registry_preflight_capability, sign_ns_scanner_usage_watch_capability, sign_put_file_capability,
         sign_tonic_rpc_response_proof, tonic_boot_epoch_challenge,
         tonic_boot_epoch_response_headers_with_local_fleet_capabilities, tonic_msgpack_manifest_capability_requested,
-        tonic_rpc_auth_failure_reason, verify_put_file_auth_trailer, verify_rpc_signature, verify_tonic_canonical_body_digest,
-        verify_tonic_canonical_body_sha256, verify_tonic_mutation_body_digest, verify_tonic_mutation_body_digest_reject_unsigned,
-        verify_tonic_mutation_body_sha256, verify_tonic_rpc_response_proof, verify_tonic_rpc_signature_with_bootstrap_and_peer,
+        tonic_rpc_auth_failure_reason, verify_put_file_auth_trailer, verify_rename_stream_frame, verify_rpc_signature,
+        verify_tonic_canonical_body_digest, verify_tonic_canonical_body_sha256, verify_tonic_mutation_body_digest,
+        verify_tonic_mutation_body_digest_reject_unsigned, verify_tonic_mutation_body_sha256, verify_tonic_rpc_response_proof,
+        verify_tonic_rpc_signature_with_bootstrap_and_peer,
     };
     #[cfg(test)]
     pub(crate) use rustfs_ecstore::api::rpc::{

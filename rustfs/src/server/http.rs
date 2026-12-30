@@ -3771,6 +3771,9 @@ fn process_connection(
             // deployment-wide setting.
             let tls_handshake = tls_acceptor.as_ref().map(|holder| holder.handshake_snapshot());
             let connection_is_tls = tls_handshake.is_some();
+            let rename_stream_enabled = listener_settings.role == ListenerRole::Data
+                && rustfs_protos::rename_stream_enabled()
+                && rustfs_utils::get_env_bool("RUSTFS_EXPERIMENTAL_RENAME_STREAM_BATCH", true);
             let stream_enabled = listener_settings.role == ListenerRole::Data
                 && matches!(
                     rustfs_protos::ReadStreamMode::configured(),
@@ -3832,6 +3835,15 @@ fn process_connection(
                     controls = controls.add_service(InterceptedService::new(
                         make_server_for_slot(Arc::clone(&server_ctx))
                             .into_read_version_service(internode_rpc_shutdown.clone(), rotation.clone()),
+                        check_auth,
+                    ));
+                }
+                if let Some((_, rotation)) = &tls_handshake
+                    && rename_stream_enabled
+                {
+                    controls = controls.add_service(InterceptedService::new(
+                        make_server_for_slot(Arc::clone(&server_ctx))
+                            .into_rename_stream_service(internode_rpc_shutdown.clone(), rotation.clone()),
                         check_auth,
                     ));
                 }
@@ -3964,7 +3976,8 @@ fn process_connection(
                 match accepted {
                     Ok(tls_socket) => {
                         trace!("TLS handshake successful");
-                        let rotate_h2 = stream_enabled && tls_socket.get_ref().1.alpn_protocol() == Some(b"h2");
+                        let rotate_h2 =
+                            (stream_enabled || rename_stream_enabled) && tls_socket.get_ref().1.alpn_protocol() == Some(b"h2");
                         let stream = TokioIo::new(tls_socket);
                         let conn = conn_server().serve_connection(stream, hybrid_service);
                         let result = if rotate_h2 {
@@ -4211,7 +4224,7 @@ fn rpc_auth_failure_status(error: &std::io::Error) -> Status {
 }
 
 #[allow(clippy::result_large_err)]
-fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
+fn check_auth(mut req: Request<()>) -> std::result::Result<Request<()>, Status> {
     let local_node_name =
         storage::try_current_local_node_name().ok_or_else(|| Status::unavailable("RPC identity unavailable"))?;
     let target = req
@@ -4228,6 +4241,7 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
         .strip_prefix(TONIC_RPC_PREFIX)
         .and_then(|suffix| suffix.strip_prefix('/'))
         .or_else(|| (target.uri.path() == rustfs_protos::READ_STREAM_PATH).then_some("ReadVersionStream"))
+        .or_else(|| (target.uri.path() == rustfs_protos::RENAME_STREAM_PATH).then_some("RenameDataStream"))
         .or_else(|| (target.uri.path() == HEAL_CONTROL_TONIC_RPC_PATH).then_some("HealControl"))
         .or_else(|| (target.uri.path() == SCANNER_SCOPED_DIRTY_USAGE_ACK_TONIC_RPC_PATH).then_some("ScannerScopedDirtyUsageAck"))
         .or_else(|| (target.uri.path() == SCANNER_USAGE_WATCH_TONIC_RPC_PATH).then_some("ScannerUsageWatch"))
@@ -4346,6 +4360,16 @@ fn check_auth(req: Request<()>) -> std::result::Result<Request<()>, Status> {
         }
     })?;
     mark_rpc_signature_verified(&req, &audience);
+    if target.uri.path() == rustfs_protos::RENAME_STREAM_PATH {
+        if storage::rpc_background_admission(req.metadata().as_ref()).unwrap_or(true)
+            || !req.metadata().contains_key("x-rustfs-rpc-signature-v3")
+        {
+            return Err(Status::permission_denied("foreground replay-scoped rename stream required"));
+        }
+        req.extensions_mut()
+            .insert(storage::tonic_service::RenameStreamPeer { audience, peer_ip });
+        return Ok(req);
+    }
 
     if rpc_method == "ReadVersionStream" && storage::rpc_background_admission(req.metadata().as_ref()).unwrap_or(true) {
         return Err(Status::permission_denied("foreground read stream required"));
@@ -10729,17 +10753,79 @@ mod tests {
         result.expect("bounded stream test");
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rename_stream_requires_foreground_auth_and_retires_on_rotation() {
+        use rustfs_protos::proto_gen::node_service::{
+            RenameStreamRequest, rename_stream_response::Result as Outcome,
+            rename_stream_service_client::RenameStreamServiceClient,
+        };
+        let _ = rustfs_credentials::set_global_rpc_secret(uuid::Uuid::new_v4().to_string());
+        let old = rustfs_common::get_global_local_node_name().await;
+        let audience = "127.0.0.1:9000";
+        rustfs_common::set_global_local_node_name(audience).await;
+        let rotation = tokio_util::sync::CancellationToken::new();
+        let service = InterceptedService::new(
+            make_server().into_rename_stream_service(tokio_util::sync::CancellationToken::new(), rotation.clone()),
+            check_auth,
+        );
+        let routes = RpcRequestPathService::new(node_rpc_routes(NodeServiceServer::new(make_server()), Routes::new(service)));
+        let mut client = RenameStreamServiceClient::with_origin(routes, format!("https://{audience}").parse().expect("origin"));
+        let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+            let unsigned = client.rename_data_stream(tokio_stream::empty()).await.expect_err("unsigned");
+            assert_eq!(unsigned.code(), tonic::Code::Unauthenticated);
+            let (tx, rx) = tokio::sync::mpsc::channel::<RenameStreamRequest>(1);
+            let legacy = signed_stream(audience, tokio_stream::empty(), rustfs_protos::RENAME_STREAM_PATH);
+            assert_eq!(
+                client.rename_data_stream(legacy).await.expect_err("v1 must fall back").code(),
+                tonic::Code::Unimplemented
+            );
+            let mut v2 = signed_stream(audience, tokio_stream::empty(), rustfs_protos::RENAME_STREAM_PATH);
+            v2.metadata_mut()
+                .insert(rustfs_protos::RENAME_STREAM_VERSION_HEADER, "2".parse().expect("version"));
+            assert_eq!(
+                client.rename_data_stream(v2).await.expect_err("v2 must fall back").code(),
+                tonic::Code::Unimplemented
+            );
+            let mut request = signed_stream(
+                audience,
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+                rustfs_protos::RENAME_STREAM_PATH,
+            );
+            request.metadata_mut().insert(
+                rustfs_protos::RENAME_STREAM_VERSION_HEADER,
+                rustfs_protos::RENAME_STREAM_VERSION.parse().expect("version"),
+            );
+            let mut stream = client.rename_data_stream(request).await.expect("authenticated").into_inner();
+            let ready = stream.message().await.expect("ready").expect("first frame");
+            assert_eq!(ready.request_id, 0);
+            assert!(matches!(ready.result,Some(Outcome::ReadySessionV3(ref bytes)) if bytes.len()==16));
+            rotation.cancel();
+            let marker = stream.message().await.expect("retirement").expect("boundary frame");
+            assert_eq!(marker.request_id, 0);
+            assert_eq!(marker.result, Some(Outcome::RetiredAfterRequestId(0)));
+            assert!(stream.message().await.expect("retired").is_none());
+            drop(tx);
+        })
+        .await;
+        rustfs_common::set_global_local_node_name(&old).await;
+        outcome.expect("rename stream must retire without any writes");
+    }
+
     fn signed_read_stream<T>(audience: &str, body: T) -> Request<T> {
+        signed_stream(audience, body, rustfs_protos::READ_STREAM_PATH)
+    }
+
+    fn signed_stream<T>(audience: &str, body: T, path: &str) -> Request<T> {
         let mut request = Request::new(body);
         let challenge = uuid::Uuid::new_v4();
         let proof = storage::tonic_boot_epoch_response_headers(audience, challenge).expect("signed epoch");
         let epoch = storage::verify_tonic_boot_epoch_response(audience, challenge, &proof).expect("epoch");
-        let mut headers =
-            storage::gen_tonic_signature_headers(audience, "node_service.ReadVersionService", "ReadVersionStream", None)
-                .expect("signature");
+        let (service, method) = path.trim_start_matches('/').split_once('/').expect("RPC path");
+        let mut headers = storage::gen_tonic_signature_headers(audience, service, method, None).expect("signature");
         let replay = storage::gen_tonic_replay_scope_headers(
             audience,
-            "/node_service.ReadVersionService/ReadVersionStream",
+            path,
             headers["x-rustfs-timestamp"].to_str().expect("timestamp"),
             headers["x-rustfs-content-sha256"].to_str().expect("digest"),
             epoch,

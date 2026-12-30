@@ -168,12 +168,13 @@ async fn node_service_client_without_capability_refresh(
     Ok(node_client_on_channel(channel, interceptor))
 }
 
-/// Select the control client before building a batch body. A known rejection
-/// only disables the optional batch route for this peer incarnation.
-pub(crate) async fn node_service_rename_batch_client(
+/// Check the peer incarnation before encoding. Only construct a batch client
+/// if the caller actually needs the one-request transport.
+pub(super) async fn prepare_rename_batch_client(
     addr: &str,
     interceptor: TonicInterceptor,
-) -> Result<Option<NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>>, Box<dyn Error>> {
+) -> Result<Option<impl FnOnce() -> NodeServiceClient<InterceptedService<AuthenticatedChannel, TonicInterceptor>>>, Box<dyn Error>>
+{
     refresh_revoked_peer_replay_capability(addr).await;
     let interceptor = interceptor.with_rpc_audience(addr)?;
     let channel = get_internode_channel_for_class(addr, ChannelClass::Control).await?;
@@ -183,7 +184,7 @@ pub(crate) async fn node_service_rename_batch_client(
     {
         return Ok(None);
     }
-    Ok(Some(node_client_on_channel(channel, interceptor)))
+    Ok(Some(move || node_client_on_channel(channel, interceptor)))
 }
 
 pub(crate) async fn staged_shard_verification_client(
@@ -194,6 +195,30 @@ pub(crate) async fn staged_shard_verification_client(
     let interceptor = interceptor.with_rpc_audience(addr)?;
     let channel = rustfs_protos::staged_shard_verification_channel(addr).await?;
     Ok(node_client_on_channel(channel, interceptor))
+}
+
+pub(super) async fn rename_stream_client(
+    addr: &str,
+) -> crate::disk::error::Result<(
+    rustfs_protos::proto_gen::node_service::rename_stream_service_client::RenameStreamServiceClient<
+        InterceptedService<AuthenticatedChannel, TonicInterceptor>,
+    >,
+    GrpcConnectionState,
+)> {
+    refresh_revoked_peer_replay_capability(addr).await;
+    let interceptor = TonicInterceptor::Signature(gen_tonic_signature_interceptor()).with_rpc_audience(addr)?;
+    let channel = get_internode_channel_for_class(addr, rustfs_protos::rename_stream_channel_class())
+        .await
+        .map_err(|err| DiskErrorType::RemoteClientUnavailable(err.to_string()))?;
+    let state = channel.connection_state().ok_or(DiskErrorType::UnsupportedDisk)?;
+    let (channel, interceptor) = authenticated_channel(channel, interceptor);
+    let client =
+        rustfs_protos::proto_gen::node_service::rename_stream_service_client::RenameStreamServiceClient::with_interceptor(
+            channel,
+            interceptor,
+        )
+        .with_rename_limits();
+    Ok((client, state))
 }
 
 pub(super) async fn read_stream_client(
@@ -936,7 +961,7 @@ static PEER_REPLAY_STATES: LazyLock<parking_lot::RwLock<PeerReplayRegistry>> =
 static RPC_AUDIENCE_BY_ADDR: LazyLock<parking_lot::RwLock<HashMap<String, Arc<str>>>> =
     LazyLock::new(|| parking_lot::RwLock::new(HashMap::new()));
 
-fn rpc_audience_for_addr_shared(addr: &str) -> std::io::Result<Arc<str>> {
+pub(super) fn rpc_audience_for_addr_shared(addr: &str) -> std::io::Result<Arc<str>> {
     if let Some(cached) = RPC_AUDIENCE_BY_ADDR.read().get(addr).cloned() {
         return Ok(cached);
     }
@@ -1763,7 +1788,7 @@ where
         } else {
             0
         };
-        let read_stream_probe = request.uri().path() == rustfs_protos::READ_STREAM_PATH;
+        let stream_probe = matches!(request.uri().path(), rustfs_protos::READ_STREAM_PATH | rustfs_protos::RENAME_STREAM_PATH);
         let future = self.inner.call(request);
         Box::pin(async move {
             let response = if observe_rename_data {
@@ -1785,7 +1810,7 @@ where
             if let (Some(audience), Some(challenge)) = (audience, challenge) {
                 // Unregistered services never run the peer interceptor. Their
                 // trailers-only UNIMPLEMENTED carries no capability observation.
-                if read_stream_probe
+                if stream_probe
                     && explicit_batch_rejection(response.status(), response.headers())
                     && !response
                         .headers()

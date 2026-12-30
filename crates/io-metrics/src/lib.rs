@@ -401,6 +401,17 @@ pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_GET_CLIENT: &str = "set_disk_r
 pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_CANONICAL_BODY_DIGEST: &str =
     "set_disk_rename_remote_client_canonical_body_digest";
 pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC: &str = "set_disk_rename_remote_client_rpc";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_SUBMIT: &str = "set_disk_rename_stream_submit";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_CREDIT_WAIT: &str = "set_disk_rename_stream_credit_wait";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_PEER_WAIT: &str = "set_disk_rename_stream_peer_wait";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_PROCESS_WAIT: &str = "set_disk_rename_stream_process_wait";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_ORDER_HELD: &str = "set_disk_rename_stream_order_held";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_SIGN: &str = "set_disk_rename_stream_sign";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_ORDER_WAIT: &str = "set_disk_rename_stream_order_wait";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_SEND_QUEUE: &str = "set_disk_rename_stream_send_queue";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_DISPATCH_QUEUE: &str = "set_disk_rename_stream_dispatch_queue";
+pub const PUT_STAGE_SET_DISK_RENAME_STREAM_FIRST_READY: &str = "set_disk_rename_stream_first_ready";
+pub const PUT_STAGE_SET_DISK_RENAME_BATCH_RPC_OPEN: &str = "set_disk_rename_batch_rpc_open";
 pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC_AWAIT: &str = "set_disk_rename_remote_client_rpc_await";
 pub const PUT_STAGE_SET_DISK_RENAME_REMOTE_CLIENT_RPC_AWAIT_POLL_PENDING_COUNT: &str =
     "set_disk_rename_remote_client_rpc_await_poll_pending_count";

@@ -2297,7 +2297,15 @@ impl NodeService {
         }
         crate::storage::storage_api::verify_tonic_canonical_body_digest(&request, &canonical_body)
             .map_err(|_| Status::permission_denied("rename batch requires body-bound authentication"))?;
-        let request = request.into_inner();
+        self.dispatch_verified_rename_batch(request.into_inner(), None)
+    }
+
+    pub(super) fn dispatch_verified_rename_batch(
+        &self,
+        request: RenameDataBatchRequest,
+        permit: Option<tokio::sync::SemaphorePermit<'static>>,
+    ) -> Result<Response<super::ResponseStream<RenameDataBatchResult>>, Status> {
+        const MAX_BATCH_ITEMS: usize = 16;
         if request.src_volume == RUSTFS_META_MULTIPART_BUCKET {
             return Err(Status::invalid_argument("multipart source requires RenameMultipartData"));
         }
@@ -2322,6 +2330,9 @@ impl NodeService {
             }
             let file_info = decode_batch_rename_file_info(&item.file_info_msgpack)
                 .map_err(|_| Status::invalid_argument("invalid rename batch FileInfo"))?;
+            if permit.is_some() && file_info.deleted {
+                return Err(Status::invalid_argument("delete markers require their original rename method"));
+            }
             if file_info.is_canonical_delete_marker() {
                 file_info
                     .validate_for_metadata_read()
@@ -2341,40 +2352,39 @@ impl NodeService {
             }
             prepared.push((item.item_index, item.disk, file_info));
         }
-        let src_volume = Arc::<str>::from(request.src_volume);
-        let src_path = Arc::<str>::from(request.src_path);
-        let dst_volume = Arc::<str>::from(request.dst_volume);
-        let dst_path = Arc::<str>::from(request.dst_path);
         let (tx, rx) = tokio::sync::mpsc::channel(prepared.len());
         let prepared_items = prepared.len();
         let resource_context = crate::storage::storage_api::RemoteBackgroundIo::take_current();
+        let queued_at = permit.as_ref().and_then(|_| rustfs_io_metrics::put_stage_timer());
         tokio::spawn(crate::storage::storage_api::with_remote_background_io(resource_context, async move {
+            // Keep the process-wide limit charged even if a stream loses its response consumer.
+            let _permit = permit;
+            rustfs_io_metrics::record_put_object_stage_duration_from(
+                rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_STREAM_DISPATCH_QUEUE,
+                queued_at,
+            );
             let dispatch_started_at = rustfs_io_metrics::put_stage_metrics_enabled().then(Instant::now);
             let mut first_item_at = None;
             let mut completed_items = 0usize;
+            // All disk futures live within this detached task. Borrow the
+            // common paths and target once instead of cloning four Arcs per slot.
+            let src = (request.src_volume.as_str(), request.src_path.as_str());
+            let dst = (request.dst_volume.as_str(), request.dst_path.as_str());
+            let target = &target;
             // Register every local destination before polling any authority
             // read. Healing and mixed batches retain independent lookups.
-            let mut registrations = match &target {
-                LocalMutationTarget::Ready(store)
-                    if directory_batch_can_share(&src_volume, &dst_volume, &dst_path, &prepared) =>
-                {
-                    Some(store.register_segment_batch(&dst_path, prepared_items))
+            let mut registrations = match target {
+                LocalMutationTarget::Ready(store) if directory_batch_can_share(src.0, dst.0, dst.1, &prepared) => {
+                    Some(store.register_segment_batch(&Arc::from(dst.1), prepared_items))
                 }
                 _ => None,
             };
             let mut pending = FuturesUnordered::new();
             for (item_index, disk, file_info) in prepared {
                 let registration = registrations.as_mut().and_then(Iterator::next);
-                let target = target.clone();
-                let src_volume = Arc::clone(&src_volume);
-                let src_path = Arc::clone(&src_path);
-                let dst_volume = Arc::clone(&dst_volume);
-                let dst_path = Arc::clone(&dst_path);
                 pending.push(async move {
                     let result = std::panic::AssertUnwindSafe(async {
-                        let src = (src_volume.as_ref(), src_path.as_ref());
-                        let dst = (dst_volume.as_ref(), dst_path.as_ref());
-                        let result = match (&target, registration) {
+                        let result = match (target, registration) {
                             (LocalMutationTarget::Ready(store), Some(item)) => match store.confirm_segment(item, dst.1).await {
                                 Some(_permit) => store.rename_local_data(&disk, src, &file_info, dst, None).await,
                                 None => Err(DiskError::other("Directory publication has no live reservation")),
@@ -2433,10 +2443,22 @@ impl NodeService {
                         }
                     }
                 }
-                let _ = tx.send(Ok(response)).await;
+                // The channel has exactly one place per slot, even if the
+                // response consumer stalls. No disk completion waits on HTTP/2.
+                let ready = (queued_at.is_some() && completed_items == 1)
+                    .then_some(first_item_at)
+                    .flatten();
+                let _ = tx.send((response, ready)).await;
             }
         }));
-        Ok(Response::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))))
+        let output = tokio_stream::wrappers::ReceiverStream::new(rx).map(|(response, ready)| {
+            rustfs_io_metrics::record_put_object_stage_duration_from(
+                rustfs_io_metrics::PUT_STAGE_SET_DISK_RENAME_STREAM_FIRST_READY,
+                ready,
+            );
+            Ok(response)
+        });
+        Ok(Response::new(Box::pin(output)))
     }
 
     pub(super) async fn handle_list_dir(&self, request: Request<ListDirRequest>) -> Result<Response<ListDirResponse>, Status> {

@@ -11698,6 +11698,125 @@ mod old_current_size_backfill {
         assert!(source.is_none());
     }
 
+    // Read both requests before emitting either receipt so a failure of the
+    // first response also exercises a sibling already in flight.
+    #[tokio::test]
+    async fn rename_stream_large_transitioned_null_overwrite_keeps_sibling_receipt() {
+        use rustfs_protos::proto_gen::node_service::{
+            RenameDataBatchItem, RenameDataBatchRequest, RenameDataBatchResult, RenameStreamRequest, RenameStreamResponse,
+            rename_stream_response::Result as Outcome,
+            rename_stream_service_client::RenameStreamServiceClient,
+            rename_stream_service_server::{RenameStreamService, RenameStreamServiceServer},
+        };
+        struct Peer;
+        #[tonic::async_trait]
+        impl RenameStreamService for Peer {
+            type RenameDataStreamStream =
+                tokio_stream::Iter<std::vec::IntoIter<std::result::Result<RenameStreamResponse, tonic::Status>>>;
+            async fn rename_data_stream(
+                &self,
+                request: tonic::Request<tonic::Streaming<RenameStreamRequest>>,
+            ) -> std::result::Result<tonic::Response<Self::RenameDataStreamStream>, tonic::Status> {
+                let mut input = request.into_inner();
+                let dir = tempdir().expect("disk root");
+                let disk = test_disk(&dir).await;
+                let mut replies = Vec::new();
+                for id in 1..=2 {
+                    let frame = input.message().await?.expect("batch");
+                    assert_eq!(frame.request_id, id);
+                    assert!(frame.fits_stream_limit());
+                    let batch = frame.batch.expect("request");
+                    let mut metadata = FileMeta::new();
+                    if id == 1 {
+                        let mut old = live_file_info(&batch.dst_path, Uuid::nil(), 4096, OffsetDateTime::now_utc());
+                        old.version_id = None;
+                        old.transition_status = rustfs_filemeta::TRANSITION_COMPLETE.to_string();
+                        old.transition_tier = "WARM".into();
+                        old.transitioned_objname = "old-source".into();
+                        old.parts = (1..=4096)
+                            .map(|number| ObjectPartInfo {
+                                number,
+                                size: 1,
+                                actual_size: 1,
+                                etag: format!("{number:032x}"),
+                                ..Default::default()
+                            })
+                            .collect();
+                        metadata.add_version(old).expect("transitioned null version");
+                        let dst = dir.path().join(&batch.dst_volume).join(&batch.dst_path);
+                        fs::create_dir_all(&dst).await.expect("destination");
+                        fs::write(dst.join(STORAGE_FORMAT_FILE), metadata.marshal_msg().expect("old metadata"))
+                            .await
+                            .expect("seed");
+                    }
+                    let fi: FileInfo = rmp_serde::from_slice(&batch.items[0].file_info_msgpack).expect("small inline PUT");
+                    let receipt = disk
+                        .rename_data(&batch.src_volume, &batch.src_path, fi, &batch.dst_volume, &batch.dst_path)
+                        .await
+                        .expect("commit");
+                    let bytes = rmp_serde::to_vec_named(&receipt).expect("receipt");
+                    if id == 1 {
+                        assert!(bytes.len() > rustfs_protos::RENAME_STREAM_LIMIT);
+                    }
+                    replies.push(Ok(RenameStreamResponse {
+                        request_id: id,
+                        result: Some(Outcome::Item(RenameDataBatchResult {
+                            success: true,
+                            rename_data_resp_msgpack: bytes.into(),
+                            ..Default::default()
+                        })),
+                    }));
+                }
+                Ok(tonic::Response::new(tokio_stream::iter(replies)))
+            }
+        }
+        let service = RenameStreamServiceServer::new(Peer).with_rename_limits();
+        let mut client = RenameStreamServiceClient::new(service).with_rename_limits();
+        let frames = (1..=2).map(|request_id| RenameStreamRequest {
+            request_id,
+            batch: Some(RenameDataBatchRequest {
+                dst_volume: "bucket".into(),
+                dst_path: format!("key-{request_id}"),
+                src_volume: RUSTFS_META_TMP_BUCKET.into(),
+                src_path: format!("tmp-{request_id}"),
+                items: vec![RenameDataBatchItem {
+                    file_info_msgpack: rmp_serde::to_vec_named(&test_file_info(
+                        &format!("key-{request_id}"),
+                        Uuid::nil(),
+                        None,
+                        Some(Bytes::from_static(b"new")),
+                    ))
+                    .expect("new metadata")
+                    .into(),
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        });
+        let mut output = client
+            .rename_data_stream(tokio_stream::iter(frames))
+            .await
+            .expect("stream")
+            .into_inner();
+        for id in 1..=2 {
+            let frame = output.message().await.expect("receipt must fit").expect("response");
+            assert_eq!(frame.request_id, id);
+            let Some(Outcome::Item(item)) = frame.result else { panic!("item") };
+            assert!(item.success);
+            let receipt: crate::disk::RenameDataResp =
+                rmp_serde::from_slice(&item.rename_data_resp_msgpack).expect("decode receipt");
+            assert!(receipt.old_current_source_checked);
+            if id == 1 {
+                let old = receipt.old_current_source.expect("cleanup source");
+                assert_eq!(old.parts.len(), 4096);
+                assert_eq!(old.transitioned_objname, "old-source");
+            } else {
+                assert!(receipt.old_current_source.is_none());
+            }
+        }
+        assert!(output.message().await.expect("clean end").is_none());
+    }
+
     #[test]
     fn observe_returns_only_the_matching_transitioned_old_current_source() {
         let version_id = Uuid::new_v4();
