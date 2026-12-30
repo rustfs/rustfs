@@ -80,6 +80,11 @@ fn admin_v5_bucket_summary_pages_are_bound_to_identity_selection_and_inventory()
         );
         assert_eq!(engines["bucketEngines"].as_array().unwrap().len(), 4);
         assert!(!engines.to_string().contains(VECTOR));
+        let engine = format!("/rustfs/admin/v5/buckets/{VECTOR}/engine");
+        v5_json(
+            answer(edge.clone(), signed(&engine, "", "localhost:9001", ROOT, ROOT_SECRET, Signed::Header)).await,
+            StatusCode::NOT_FOUND,
+        );
         let times = visible
             .iter()
             .map(|row| row["createTime"].as_str().unwrap().parse::<jiff::Timestamp>().unwrap());

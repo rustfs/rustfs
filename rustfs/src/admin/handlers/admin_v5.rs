@@ -209,8 +209,16 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, LazyLock};
 
-static PEER_CONTRACT_REVISION: LazyLock<String> =
-    LazyLock::new(|| faster_hex::hex_string(&Sha256::digest(include_bytes!("../openapi.v5.json"))));
+#[cfg(all(test, unix))]
+pub(crate) static TEST_PEER_REVISION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+static PEER_CONTRACT_REVISION: LazyLock<String> = LazyLock::new(|| {
+    #[cfg(all(test, unix))]
+    if let Some(revision) = TEST_PEER_REVISION.get() {
+        return revision.clone();
+    }
+    faster_hex::hex_string(&Sha256::digest(include_bytes!("../openapi.v5.json")))
+});
 
 pub(crate) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result<()> {
     for (method, path, operation) in [

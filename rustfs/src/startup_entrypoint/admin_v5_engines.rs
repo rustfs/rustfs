@@ -16,8 +16,14 @@ const GET: &str = "GetBucketEngine";
 const LIST: &str = "ListBucketEngines";
 
 fn start_node(mode: &str) -> Result<()> {
-    let previous = mode == "previous";
-    run_on_startup_thread(move || {
+    // An isolated child uses the previous OpenAPI digest for both the peer
+    // advertisement and its own comparison. Both nodes keep the same methods.
+    if mode == "previous" {
+        crate::admin::handlers::admin_v5::TEST_PEER_REVISION
+            .set("cd1e13bf0f77600073fee9c56899a4aa09336599fdb0bdbba3c04b07ccbc561e".into())
+            .unwrap();
+    }
+    run_on_startup_thread(|| {
         let (runtime, _guard) = crate::server::build_tokio_runtime().map_err(Error::other)?;
         runtime.block_on(async {
             let compatibility = bootstrap_external_prefix_compat()?;
@@ -27,32 +33,10 @@ fn start_node(mode: &str) -> Result<()> {
             init_startup_server_preflight(&config, &compatibility)
                 .await
                 .map_err(Error::other)?;
-            if !previous {
-                return run(
-                    *config,
-                    #[cfg(feature = "internode-transport")]
-                    None,
-                )
-                .await;
-            }
-            let instance = bootstrap_instance_ctx();
-            let listen = init_startup_listen_context(&config, &instance).await?;
-            let endpoints = init_startup_storage_foundation(&listen.server_address, &config.volumes, &instance).await?;
-            let slot = ServerContextSlot::with_instance_context(instance.clone());
-            // Model the previous OpenAPI revision on the wire. Keep the same
-            // method names so only the revision can prevent negotiation.
-            use crate::admin::handlers::admin_v5::{cluster_methods, peer_capabilities};
-            let mut advertised = peer_capabilities(&cluster_methods(&[]));
-            advertised.contract_revision = "cd1e13bf0f77600073fee9c56899a4aa09336599fdb0bdbba3c04b07ccbc561e".into();
-            slot.admin_v5_peer_capabilities.set(advertised).unwrap();
-            run_server(
+            run(
                 *config,
-                listen,
-                endpoints,
-                instance,
-                slot,
                 #[cfg(feature = "internode-transport")]
-                &mut None,
+                None,
             )
             .await
         })
@@ -167,12 +151,17 @@ async fn check_pair(mode: &str) -> Result<()> {
                 return Err(Error::other(format!("management node exited with {status}")));
             }
         }
-        // The second listener must have successfully fetched its peer's methods.
-        // This rules out two empty responses due to disconnected nodes at startup.
-        if let Ok(caps) = client.read(&admin[1], "apiCapabilities").await
-            && caps["methods"]
-                .as_array()
-                .is_some_and(|methods| methods.contains(&json!(LIST)))
+        if let (Ok(left), Ok(right)) =
+            tokio::join!(client.read(&admin[0], "apiCapabilities"), client.read(&admin[1], "apiCapabilities"))
+            && [left, right].iter().all(|caps| {
+                caps["methods"].as_array().is_some_and(|methods| {
+                    if mode == "previous" {
+                        methods.is_empty()
+                    } else {
+                        methods.contains(&json!(LIST))
+                    }
+                })
+            })
         {
             break;
         }
@@ -181,6 +170,7 @@ async fn check_pair(mode: &str) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    // A successful write needs both nodes to reach quorum on these four drives.
     client
         .request(&s3[0], Method::PUT, "/engine-cluster")
         .await?
@@ -202,7 +192,8 @@ async fn check_pair(mode: &str) -> Result<()> {
                 .as_array()
                 .is_some_and(|f| f.contains(&json!("BUCKET_SETTINGS_NAVIGATION")))
         );
-        if mode == "previous" && i == 0 {
+        eprintln!("engine capabilities {mode} {i} {caps}");
+        if mode == "previous" {
             assert!(methods.is_empty(), "{caps}");
             continue;
         }

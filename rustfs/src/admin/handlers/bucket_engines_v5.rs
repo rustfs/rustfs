@@ -57,6 +57,9 @@ impl Operation for GetBucketEngineV5Handler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
         let bucket = params.get("bucket").ok_or_else(|| s3_error!(InvalidBucketName))?;
         check_valid_bucket_name_strict(bucket).map_err(|_| s3_error!(InvalidBucketName))?;
+        if BucketMetadata::is_canonical_vector_storage_bucket_id(bucket) {
+            return Err(s3_error!(NoSuchBucket));
+        }
         if req.uri().query().is_some_and(|q| !q.is_empty()) {
             return Err(s3_error!(InvalidArgument, "unexpected bucket engine query"));
         }
@@ -127,7 +130,7 @@ impl Scan<'_> {
         names: &'a [String],
         scope: &PageScope,
         token: Option<&str>,
-        probe: impl Fn(&'a str, bool) -> F + Sync,
+        probe: impl Fn(&'a str, bool) -> F + Send + Sync,
     ) -> S3Result<Progress<'a>>
     where
         F: Future<Output = S3Result<Candidate>> + Send,
@@ -168,7 +171,7 @@ impl Scan<'_> {
         names: &'a [String],
         start: Option<&str>,
         mut progress: Progress<'a>,
-        probe: impl Fn(&'a str, bool) -> F + Sync,
+        probe: impl Fn(&'a str, bool) -> F + Send + Sync,
     ) -> S3Result<Progress<'a>>
     where
         F: Future<Output = S3Result<Candidate>> + Send,
@@ -192,22 +195,22 @@ impl Scan<'_> {
             let mut candidates = names[first..]
                 .iter()
                 .map(String::as_str)
-                .filter(move |name| name.starts_with(prefix) != outside)
-                .peekable();
+                .filter(move |name| name.starts_with(prefix) != outside);
             let mut limit = self.size.min(CONCURRENCY);
-            while let Some(&name) = candidates.peek() {
+            while let Some(name) = candidates.next() {
                 if remaining == 0 || progress.rows.len() == self.size || (advanced && Instant::now() >= self.deadline) {
                     progress.next = Some(format!("{name:<63}"));
                     return Ok(progress);
                 }
-                let batch = candidates.by_ref().take(limit.min(remaining)).map(|name| {
-                    let read = probe(name, !outside && !progress.invalid);
-                    async move { (name, read.await) }
-                });
-                let results = join_all(batch).await;
+                let batch: Vec<_> = std::iter::once(name)
+                    .chain(candidates.by_ref())
+                    .take(limit.min(remaining))
+                    .collect();
+                let reads: Vec<_> = batch.iter().map(|&name| probe(name, !outside && !progress.invalid)).collect();
+                let results = join_all(reads).await;
                 remaining -= results.len();
                 advanced = true;
-                for (name, result) in results {
+                for (name, result) in batch.into_iter().zip(results) {
                     if progress.rows.len() == self.size {
                         progress.next = Some(format!("{name:<63}"));
                         return Ok(progress);
@@ -298,7 +301,7 @@ async fn engine_page(
     let list_all = auth.try_is_allowed("", S3Action::ListAllMyBucketsAction, None).await?;
     // OPA has no local policy document. Only a per-bucket decision can
     // establish visibility when the provider does not grant ListAllMyBuckets.
-    let potential = !list_all && auth.has_bucket_discovery_potential().await;
+    let potential = !list_all && auth.has_bucket_discovery_potential().boxed().await;
     if !list_all && !potential && !auth.needs_bucket_tags() {
         return Err(s3_error!(AccessDenied));
     }
@@ -308,53 +311,50 @@ async fn engine_page(
     let auth = &auth;
     let store = &store;
     let engine = engine.as_str();
-    let probe = |bucket, check_engine: bool| {
-        async move {
-            // Pin OPA's tags and the projected binding to one bucket incarnation.
-            let snapshot = if !list_all && auth.needs_bucket_tags() {
-                let Some(snapshot) = listing_snapshot(store, bucket).await? else {
-                    return Ok(Candidate::Hidden);
-                };
-                Some(snapshot)
-            } else {
-                None
-            };
-            if !list_all {
-                let tags = match snapshot
-                    .as_ref()
-                    .map(BucketSettingsSnapshot::tags_for_engine_discovery)
-                    .transpose()
-                {
-                    Ok(tags) => tags,
-                    Err(error) if is_unreadable_config_error(&error) => return Ok(Candidate::Hidden),
-                    Err(_) => return Err(unavailable()),
-                };
-                if !auth.try_is_allowed(bucket, S3Action::ListBucketAction, tags.as_ref()).await?
-                    && !auth
-                        .try_is_allowed(bucket, S3Action::GetBucketLocationAction, tags.as_ref())
-                        .await?
-                {
-                    return Ok(Candidate::Hidden);
-                }
-            }
-            let snapshot = match snapshot {
-                Some(snapshot) => Some(snapshot),
-                None => listing_snapshot(store, bucket).await?,
-            };
-            let Some(row) = snapshot.as_ref().and_then(BucketSettingsSnapshot::metadata) else {
+    let probe = move |bucket, check_engine: bool| async move {
+        // Pin OPA's tags and the projected binding to one bucket incarnation.
+        let snapshot = if !list_all && auth.needs_bucket_tags() {
+            let Some(snapshot) = listing_snapshot(store, bucket).await? else {
                 return Ok(Candidate::Hidden);
             };
-            if !check_engine {
-                return Ok(Candidate::Visible);
+            Some(snapshot)
+        } else {
+            None
+        };
+        if !list_all {
+            let tags = match snapshot
+                .as_ref()
+                .map(BucketSettingsSnapshot::tags_for_engine_discovery)
+                .transpose()
+            {
+                Ok(tags) => tags,
+                Err(error) if is_unreadable_config_error(&error) => return Ok(Candidate::Hidden),
+                Err(_) => return Err(unavailable()),
+            };
+            if !auth.try_is_allowed(bucket, S3Action::ListBucketAction, tags.as_ref()).await?
+                && !auth
+                    .try_is_allowed(bucket, S3Action::GetBucketLocationAction, tags.as_ref())
+                    .await?
+            {
+                return Ok(Candidate::Hidden);
             }
-            let name = engine_name(row)?;
-            Ok(if name == engine {
-                Candidate::Match
-            } else {
-                Candidate::Visible
-            })
         }
-        .boxed()
+        let snapshot = match snapshot {
+            Some(snapshot) => Some(snapshot),
+            None => listing_snapshot(store, bucket).await?,
+        };
+        let Some(row) = snapshot.as_ref().and_then(BucketSettingsSnapshot::metadata) else {
+            return Ok(Candidate::Hidden);
+        };
+        if !check_engine {
+            return Ok(Candidate::Visible);
+        }
+        let name = engine_name(row)?;
+        Ok(if name == engine {
+            Candidate::Match
+        } else {
+            Candidate::Visible
+        })
     };
     let scope = PageScope::new(&req, "ListBucketEngines", &(engine, &prefix))?;
     let scan = Scan {
@@ -363,7 +363,7 @@ async fn engine_page(
         global: list_all || (names.is_empty() && potential),
         deadline,
     };
-    let progress = scan.page(&names, &scope, token.as_deref(), probe).await?;
+    let progress = scan.page(&names, &scope, token.as_deref(), probe).boxed().await?;
     if store.topology_generation() != generation {
         return Err(s3_error!(ServiceUnavailable, "bucket inventory changed"));
     }
