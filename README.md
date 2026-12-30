@@ -54,7 +54,7 @@ Unlike other storage systems, RustFS is released under the permissible Apache 2.
 - **Open Source**: Licensed under Apache 2.0, encouraging unrestricted community contributions and commercial usage.
 - **User-Friendly**: Designed with simplicity in mind for easy deployment and management.
 
-Status legend: ✅ Available — shipped and covered by CI gates; 🧪 Preview — shipped behind an opt-in flag or with a bounded compatibility claim.
+Status legend: ✅ Available — shipped and covered by CI gates; 🧪 Preview — shipped behind an opt-in flag or with a bounded compatibility claim; 🧬 Alpha — early functionality that may change.
 
 | Feature                          | Status       | Feature                            | Status       |
 | :------------------------------- | :----------- | :--------------------------------- | :----------- |
@@ -67,20 +67,23 @@ Status legend: ✅ Available — shipped and covered by CI gates; 🧪 Preview �
 | **Lifecycle Management (ILM)**   | ✅ Available | **Site Replication**               | ✅ Available |
 | **ILM Tiering (Remote S3)**      | ✅ Available | **Bucket Quota**                   | ✅ Available |
 | **S3 Select**                    | ✅ Available | **Event Notifications**            | ✅ Available |
-| **S3 Tables (Iceberg REST)**     | 🧪 Preview   | **Audit Logging**                  | ✅ Available |
+| **S3 Tables (Iceberg REST)**     | ✅ Available | **Audit Logging**                  | ✅ Available |
 | **IAM / Policies**               | ✅ Available | **Logging & Observability**        | ✅ Available |
 | **OIDC / SSO**                   | ✅ Available | **Web Console**                    | ✅ Available |
 | **Keystone Auth**                | ✅ Available | **K8s Helm Charts**                | ✅ Available |
 | **Swift API**                    | ✅ Available | **FTPS / WebDAV**                  | ✅ Available |
 | **Multi-Tenancy**                | ✅ Available | **SFTP**                           | ✅ Available |
-| **MinIO On-Disk Compatibility**  | 🧪 Preview   |                                    |              |
+| **MinIO Migration**              | ✅ Available | **Zero Downtime expansion**        | ✅ Available |
+| **S3 Over RDMA**                 | 🧬 Alpha     | **KV Bucket**                      | 🧬 Alpha     |
+| **S3 Vector**                    | 🧬 Alpha     | **Erasure Code**                   | ✅ Available |
+| **Native CLI(rc)**               | ✅ Available |                                    |              |
 
 Notes:
 
 - **RustFS KMS**: Vault (KV2 / Transit) and AWS KMS backends are supported for production. The `Local` and `Static` backends are for development and testing only. See [KMS backend security properties](docs/operations/kms-backend-security.md).
 - **Swift API / SFTP**: opt-in cargo features (`--features swift`, `--features sftp`, or `full`). FTPS and WebDAV are enabled in the default build.
 - **S3 Tables**: ships as an Iceberg REST Catalog with automated PyIceberg and DuckDB coverage; other engines and vendor profiles carry bounded claims listed in the [S3 Tables support matrix](docs/architecture/s3-tables-support-matrix.md).
-- **MinIO On-Disk Compatibility**: default builds read unencrypted MinIO `xl.meta` (meta_ver 1–3) and import `.minio.sys` bucket metadata and plaintext or root-credential-encrypted IAM records one-way into `.rustfs.sys`, failing closed on MinIO-encrypted objects. Source builds with `--features m-compatible` (absent from `default`, `full`, and release binaries/images) additionally read MinIO builtin static-KMS (`SSE-S3` / `SSE-KMS` with the shared master key) and `SSE-C` objects and static-KMS IAM records; KES / MinKMS-sealed objects are unsupported in all builds. See [MinIO file-format interoperability](docs/architecture/minio-file-format-compat.md).
+- **MinIO Migration**: default builds read unencrypted MinIO `xl.meta` (meta_ver 1–3) and import `.minio.sys` bucket metadata and plaintext or root-credential-encrypted IAM records one-way into `.rustfs.sys`, failing closed on MinIO-encrypted objects. Source builds with `--features m-compatible` (absent from `default`, `full`, and release binaries/images) additionally read MinIO builtin static-KMS (`SSE-S3` / `SSE-KMS` with the shared master key) and `SSE-C` objects and static-KMS IAM records; KES / MinKMS-sealed objects are unsupported in all builds. See [MinIO file-format interoperability](docs/architecture/minio-file-format-compat.md).
 
 ## RustFS vs MinIO Performance
 
