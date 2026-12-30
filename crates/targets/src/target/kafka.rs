@@ -24,8 +24,8 @@ use crate::{
     store::{Key, Store},
     target::{
         ChannelTargetType, EntityTarget, QueuedPayload, QueuedPayloadMeta, TargetDeliveryCounters, TargetDeliverySnapshot,
-        TargetTlsState, TargetType, build_event_key, build_queued_payload, build_target_tls_fingerprint, is_connectivity_error,
-        open_target_queue_store, persist_queued_payload_to_store,
+        TargetTlsState, TargetType, build_event_key, build_queued_payload, build_target_tls_fingerprint,
+        enqueue_or_return_payload, is_connectivity_error, open_target_queue_store,
     },
 };
 use async_trait::async_trait;
@@ -529,28 +529,14 @@ where
     }
 
     async fn save(&self, event: Arc<EntityTarget<E>>) -> Result<(), TargetError> {
-        let queued = match self.build_queued_payload(&event) {
-            Ok(queued) => queued,
-            Err(err) => {
-                self.delivery_counters.record_final_failure();
-                return Err(err);
-            }
+        let Some(queued) = enqueue_or_return_payload(self, self.build_queued_payload(&event))? else {
+            debug!("Event saved to store for Kafka target: {}", self.id);
+            return Ok(());
         };
 
-        if let Some(store) = &self.store {
-            if let Err(e) = persist_queued_payload_to_store(store.as_ref(), &queued) {
-                self.delivery_counters.record_final_failure();
-                return Err(e);
-            }
-            debug!("Event saved to store for Kafka target: {}", self.id);
-            Ok(())
-        } else {
-            if let Err(err) = self.send_body(queued.body, &queued.meta).await {
-                self.delivery_counters.record_final_failure();
-                return Err(err);
-            }
-            Ok(())
-        }
+        self.send_body(queued.body, &queued.meta)
+            .await
+            .inspect_err(|_| self.delivery_counters.record_final_failure())
     }
 
     async fn send_raw_from_store(&self, key: Key, body: Vec<u8>, meta: QueuedPayloadMeta) -> Result<(), TargetError> {

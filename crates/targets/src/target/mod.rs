@@ -823,6 +823,21 @@ pub(crate) fn open_target_queue_store_typed(
     Ok(Some(store))
 }
 
+/// Return a payload for direct delivery only when the target has no queue.
+/// A configured queue owns delivery even when persistence fails.
+fn enqueue_or_return_payload<E: PluginEvent>(
+    target: &impl Target<E>,
+    payload: Result<QueuedPayload, TargetError>,
+) -> Result<Option<QueuedPayload>, TargetError> {
+    let failed = |_: &TargetError| target.record_final_failure();
+    let queued = payload.inspect_err(failed)?;
+    let Some(store) = target.store() else {
+        return Ok(Some(queued));
+    };
+    persist_queued_payload_to_store(store, &queued).inspect_err(failed)?;
+    Ok(None)
+}
+
 pub(crate) fn persist_queued_payload_to_store(
     store: &(dyn Store<QueuedPayload, Error = StoreError, Key = Key> + Send + Sync),
     queued: &QueuedPayload,
