@@ -173,6 +173,48 @@ fn retired_vector_native_identity_mismatch_preserves_the_conflict_without_author
 
 #[test]
 #[serial_test::serial]
+fn retired_vector_empty_registration_stops_discovery_for_only_the_deleted_incarnation() {
+    run_native_vector_delete_test("retired-vector-empty", || async {
+        let (fixture, _reset) = crate::tests::prepared_commit::native_vector_parent_fixture().await;
+        let bucket = fixture.bucket;
+        let catalog = fixture.catalog;
+        catalog
+            .ensure_vector_catalog_parent(&bucket, fixture.guard)
+            .await
+            .expect("register the parent and namespace without an index");
+        let captured = bucket.clone();
+        let instance = fixture.storage.id;
+        fixture
+            .storage
+            .delete_managed_bucket_with_preparation(&bucket, move |writer| async move {
+                catalog
+                    .prepare_vector_bucket_delete(&captured, writer, CatalogCleanupExecution::new(instance).unwrap())
+                    .await
+                    .expect("delete the empty registration");
+                Ok(())
+            })
+            .await
+            .expect("retire the physical bucket");
+        let error = fixture
+            .backend
+            .revalidate_bucket_handle(&bucket)
+            .await
+            .expect_err("bucket was deleted");
+        ObjectTableCatalogStore::confirm_retired_vector_bucket(&fixture.backend, &bucket, error)
+            .await
+            .expect("a saved discovery cursor can finish after deletion");
+
+        let mut other = VectorBucketBindingV1::from_handle(&bucket).unwrap();
+        other.bucket_incarnation = Uuid::new_v4();
+        let other = other.to_handle().unwrap();
+        let failure = TableCatalogStoreError::NotFound("missing bucket".into());
+        let result = ObjectTableCatalogStore::confirm_retired_vector_bucket(&fixture.backend, &other, failure).await;
+        assert!(matches!(result, Err(TableCatalogStoreError::NotFound(_))));
+    });
+}
+
+#[test]
+#[serial_test::serial]
 fn retired_vector_missing_sidecar_requires_matching_authority() {
     run_native_vector_delete_test("retired-vector-sidecar", || async {
         for retired in [false, true] {

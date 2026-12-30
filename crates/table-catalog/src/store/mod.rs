@@ -989,6 +989,11 @@ pub trait TableCatalogObjectBackend: Clone + Send + Sync + 'static {
         ))
     }
 
+    /// Check physical retirement when an empty Vector registration left no Catalog authority.
+    async fn physical_bucket_retired(&self, _expected: &BucketHandle) -> TableCatalogStoreResult<bool> {
+        Ok(false)
+    }
+
     async fn set_vector_bucket_retiring_state(&self, _expected: &BucketHandle, _retiring: bool) -> TableCatalogStoreResult<()> {
         Ok(())
     }
@@ -2484,6 +2489,13 @@ where
             return Err(TableCatalogStoreError::Conflict("managed bucket identity changed".into()));
         }
         Ok(())
+    }
+
+    async fn physical_bucket_retired(&self, expected: &BucketHandle) -> TableCatalogStoreResult<bool> {
+        self.store
+            .managed_bucket_retired(expected.storage_bucket_id().as_str(), expected.incarnation().as_uuid())
+            .await
+            .map_err(|err| storage_error_to_catalog("read managed bucket retirement", err))
     }
 
     async fn set_vector_bucket_retiring_state(&self, expected: &BucketHandle, retiring: bool) -> TableCatalogStoreResult<()> {

@@ -123,12 +123,12 @@ struct CatalogBucketRetirementAuthority {
 
 fn retirement_discovery_result(
     error: TableCatalogStoreError,
-    authority: TableCatalogStoreResult<Option<CatalogBucketRetirementAuthority>>,
+    retired: TableCatalogStoreResult<bool>,
 ) -> TableCatalogStoreResult<()> {
     // A missing system volume or a malformed authority cannot establish retirement.
-    match authority {
-        Ok(Some(_)) => Ok(()),
-        Ok(None) | Err(_) => Err(error),
+    match retired {
+        Ok(true) => Ok(()),
+        Ok(false) | Err(_) => Err(error),
     }
 }
 
@@ -221,18 +221,23 @@ impl<B: TableCatalogObjectBackend> ObjectTableCatalogStore<B> {
             }
             _ => return Err(error),
         }
-        // The physical bucket may be gone. Allow one size- and time-bounded read
-        // of its retained system record without admitting any more discovery.
+        // Empty registrations can be rolled back and leave no Catalog authority.
+        // Only fall back on a clean miss, sharing the same deadline for both proofs.
         let catalog = Self::for_vector_handle_unchecked(backend.clone(), TableCatalogObjectPaths::for_vector(), bucket.clone());
-        let Ok(authority) = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            catalog.read_bucket_retirement_authority(bucket, &TableCatalogObjectMutationFence::default()),
-        )
+        let Ok(retired) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            match catalog
+                .read_bucket_retirement_authority(bucket, &TableCatalogObjectMutationFence::default())
+                .await?
+            {
+                Some(_) => Ok(true),
+                None => backend.physical_bucket_retired(bucket).await,
+            }
+        })
         .await
         else {
             return Err(error);
         };
-        retirement_discovery_result(error, authority)
+        retirement_discovery_result(error, retired)
     }
 
     // Only use this at a read or lock acquisition boundary, before a mutation can commit.

@@ -2596,7 +2596,7 @@ async fn retired_vector_job_disappearing_during_recovery_listing_requires_author
             pause.release();
         };
         let (result, ()) = tokio::join!(listing, remove);
-        let error = result.err().expect("missing job");
+        let error = result.expect_err("missing job");
         if retired {
             assert_eq!(error.retired_maintenance_bucket(), Some(&fixture.bucket));
         } else {
