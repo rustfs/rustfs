@@ -489,6 +489,15 @@ pub(super) enum PreparedDestination {
 
 impl Destination {
     fn prepare(self, row: &BucketMetadata, selected_rule: Option<usize>) -> S3Result<PreparedDestination> {
+        self.prepare_destination(row, selected_rule, None)
+    }
+
+    fn prepare_destination(
+        self,
+        row: &BucketMetadata,
+        selected_rule: Option<usize>,
+        binding: Option<&str>,
+    ) -> S3Result<PreparedDestination> {
         if row.bucket_targets_unreadable() {
             return Err(s3_error!(ServiceUnavailable));
         }
@@ -517,7 +526,7 @@ impl Destination {
             Self::Update { target_arn, patch, .. } => {
                 let index = find_target(current, &target_arn)?;
                 let mut targets = row.bucket_target_config.clone().unwrap_or_default();
-                if !current[index].deployment_id.trim().is_empty() {
+                if !current[index].deployment_id.trim().is_empty() && binding != Some(current[index].deployment_id.as_str()) {
                     return Err(s3_error!(InvalidRequest, "site replication targets are managed by the site topology"));
                 }
                 targets.targets[index] = patch.prepare(&current[index])?;

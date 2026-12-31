@@ -1463,14 +1463,9 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "RepairReplicaMetadata",
             "RepairReplicaTags",
             "RepairLegacyReplicaMetadata",
-            "CreateSiteResync",
-            "CancelSiteResync",
-            "UpdateSiteReplication",
             "EditSiteReplicationState",
             "CreateReplicationTarget",
             "UpdateReplicationTarget",
-            "RotateSiteServiceAccount",
-            "UpdateReplicationSite",
             "CreateTier",
             "UpdateTier",
             "DeleteTier",
@@ -1484,8 +1479,6 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "ReconcileTransitionState",
             "AbandonRemoteCleanup",
             "RetryTransitionRecovery",
-            "AddReplicationSites",
-            "RemoveReplicationSites",
             "RepairSiteReplication",
             "CheckVectorKeys",
             "QueryVectorsByKey",
@@ -1513,6 +1506,13 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             assert_eq!(methods.iter().any(|m| m == method), batch_jobs, "{method}");
         }
         let settings_methods = [
+            "AddReplicationSites",
+            "RemoveReplicationSites",
+            "UpdateSiteReplication",
+            "UpdateReplicationSite",
+            "RotateSiteServiceAccount",
+            "CreateSiteResync",
+            "CancelSiteResync",
             "StartKms",
             "ConfigureKms",
             "ReconfigureKms",
@@ -1549,6 +1549,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "UpdateIdentityProvider",
             "DeleteIdentityProvider",
             "RevokeIdentityProviderTokens",
+            "RevokeAccessKeySessions",
             "BatchReplacePolicyBindings",
             "CreateIamImport",
             "BatchDeleteUsers",
@@ -1648,7 +1649,7 @@ fn admin_v5_signed_reads_enforce_real_iam_and_preserve_legacy_quota() {
             "method": "ListTiers", "views": ["BASIC", "WITH_STATS"]
         })));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
-            "method": "ListPools", "views": ["BASIC", "OPERATIONS"]
+            "method": "ListPools", "views": ["BASIC", "OPERATIONS", "DETAIL"]
         })));
         assert!(capabilities["supportedViews"].as_array().unwrap().contains(&json!({
             "method": "GetBucketQuota", "views": ["FULL", "CONFIG"]

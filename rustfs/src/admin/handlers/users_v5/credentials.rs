@@ -335,13 +335,17 @@ impl Operation for UserCredentialV5Handler {
         }
         tokio::spawn(async move {
             let selected = access.unwrap_or_default();
-            let edit = if guards.site().is_some() {
+            let edit = if guards.creation_lock().is_some() {
                 iam.prepare_user_creation(&id, secret).await
             } else {
                 iam.prepare_user_with_access(&id, secret, &selected.groups, &selected.policies)
                     .await
             }
             .map_err(write_error)?;
+            let replicate = match guards.creation_lock() {
+                Some(site) => crate::site_replication::prepare_site_user_creation(store.clone(), site).await?,
+                None => false,
+            };
             let permit = match replay.begin(&store).await? {
                 Admission::Replay(value) => return created(&id, &value),
                 Admission::Fresh(permit) => permit,
@@ -352,9 +356,14 @@ impl Operation for UserCredentialV5Handler {
             }
             .map_err(write_error)?;
             let receipt = json!({"etag":user_etag(store.id, &id, revision)});
-            guards
+            let published = guards
                 .finish(permit, &context, &id, IamCacheRevision::User(Some(revision)), &receipt)
-                .await?;
+                .await;
+            drop(guards);
+            if replicate {
+                crate::site_replication::deliver_site_user_creation().await;
+            }
+            published?;
             created(&id, &receipt)
         })
         .await

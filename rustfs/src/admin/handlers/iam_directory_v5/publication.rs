@@ -7,7 +7,6 @@
 use super::confirm_iam_change;
 use crate::admin::handlers::{
     admin_v5::{can_write_local_settings, deployment_methods, single_node_deployment, supports_revisioned_writes},
-    groups_v5::standalone_write,
     mutation_receipt_v5::{IamReplay, Permit, Request},
     site_replication::SiteReplicationLifecycleGuard,
 };
@@ -36,6 +35,7 @@ struct Fleet {
 pub(in crate::admin::handlers) struct IamWrite {
     // Release the shared lock before unpinning the topology and lifecycle.
     fleet: Option<Fleet>,
+    local_create: Option<WriteCommitGuard>,
     _topology: tokio::sync::OwnedRwLockReadGuard<()>,
     _lifecycle: SiteReplicationLifecycleGuard,
     store: Arc<ECStore>,
@@ -48,13 +48,26 @@ impl IamWrite {
         method: &'static str,
         distributed_shape: bool,
     ) -> S3Result<Self> {
+        let create_user = method == "CreateUser" && distributed_shape;
         if single_node_deployment(store) {
             if !can_write_local_settings(store) {
                 return Err(unavailable());
             }
-            let (lifecycle, topology) = standalone_write(store.clone()).await?;
+            let lifecycle = SiteReplicationLifecycleGuard::acquire().await?;
+            let topology = store.try_pin_topology().ok_or_else(unavailable)?;
+            if !can_write_local_settings(store) {
+                return Err(unavailable());
+            }
+            let local_create = if crate::site_replication::site_replication_inactive_on(store.clone()).await? {
+                None
+            } else if create_user {
+                Some(crate::site_replication::lock_site_replication_for_iam(store.clone(), true, false).await?)
+            } else {
+                return Err(unavailable());
+            };
             return Ok(Self {
                 fleet: None,
+                local_create,
                 _topology: topology,
                 _lifecycle: lifecycle,
                 store: store.clone(),
@@ -71,10 +84,11 @@ impl IamWrite {
             return Err(unavailable());
         }
         let fingerprint = heal_topology_fingerprint(&endpoints).map_err(|_| unavailable())?;
-        let site = crate::site_replication::lock_inactive_site_replication(store.clone())
+        let site = crate::site_replication::lock_site_replication_for_iam(store.clone(), create_user, true)
             .await
             .map_err(|_| unavailable())?;
         let guard = Self {
+            local_create: None,
             fleet: Some(Fleet {
                 endpoints,
                 fingerprint,
@@ -92,6 +106,12 @@ impl IamWrite {
         self.fleet.as_ref().map(|fleet| &fleet.site)
     }
 
+    // A local namespace lock has no lease signal. It still serializes the
+    // snapshot with removal, but only a distributed commit uses a lease fence.
+    pub(in crate::admin::handlers) fn creation_lock(&self) -> Option<&WriteCommitGuard> {
+        self.site().or(self.local_create.as_ref())
+    }
+
     pub(in crate::admin::handlers) fn check(&self, current: &Arc<ECStore>) -> S3Result<()> {
         if !Arc::ptr_eq(&self.store, current) || !supports_revisioned_writes(current) {
             return Err(unavailable());
@@ -105,7 +125,9 @@ impl IamWrite {
             {
                 Ok(())
             }
-            None if can_write_local_settings(current) => Ok(()),
+            None if can_write_local_settings(current) && !self.creation_lock().is_some_and(WriteCommitGuard::is_lock_lost) => {
+                Ok(())
+            }
             _ => Err(unavailable()),
         }
     }

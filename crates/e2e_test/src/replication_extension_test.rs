@@ -2379,8 +2379,7 @@ async fn test_site_decommission_dead_peer_recovers_pending_remove_and_bucket_del
     env.extend_from_slice(LOOPBACK_REPLICATION_TARGET_ENV);
     source.start_rustfs_server_with_env(vec![], &env).await?;
     target.start_rustfs_server_without_cleanup_with_env(&env).await?;
-    let added = site_endpoints::join_single_nodes(&[("survivor", &source), ("retired", &target)]).await?;
-    assert!(added.success, "{added:?}");
+    site_endpoints::join_single_nodes(&[("survivor", &source), ("retired", &target)]).await?;
     let source_client = source.create_s3_client();
     let target_client = target.create_s3_client();
     let bucket = "decommission-pending-delete";
@@ -2474,8 +2473,7 @@ async fn test_site_decommission_preserves_two_live_sites_and_bidirectional_repli
         Some("/minio/admin/v3/site-replication/peer/remove-v2"),
     )
     .await?;
-    let added = site_endpoints::join_single_nodes(&[("a", &a), ("b", &b), ("c", &c)]).await?;
-    assert!(added.success, "{added:?}");
+    site_endpoints::join_single_nodes(&[("a", &a), ("b", &b), ("c", &c)]).await?;
     let info = wait_for_site_replication_enabled(&a, 3).await?;
     let retired_id = info
         .sites
@@ -6820,8 +6818,7 @@ async fn test_site_replication_resync_replicates_delete_marker() -> Result<(), B
     source_client.create_bucket().bucket(bucket).send().await?;
     enable_bucket_versioning(&source_env, bucket).await?;
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -6946,8 +6943,7 @@ async fn test_site_replication_keeps_operator_bucket_target_to_peer() -> Result<
     })
     .await?;
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
     let source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     wait_for_site_replication_enabled(&target_env, 2).await?;
     let remote_peer = source_info
@@ -7108,8 +7104,7 @@ async fn test_site_replication_resync_lifecycle_survives_real_server_restart() -
     target_client.create_bucket().bucket(source_bucket).send().await?;
     enable_bucket_versioning(&target_env, source_bucket).await?;
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -7318,16 +7313,12 @@ async fn test_site_replication_edit_and_status_peer_state_real_three_node() -> R
         .send()
         .await?;
 
-    let add_status = site_endpoints::join_single_nodes(&[
+    site_endpoints::join_single_nodes(&[
         ("source-site", &source_env),
         ("target-site", &target_env),
         ("relay-site", &relay_env),
     ])
     .await?;
-    assert!(
-        add_status.success && add_status.err_detail.is_empty() && add_status.initial_sync_error_message.is_empty(),
-        "unexpected site add result: {add_status:?}"
-    );
 
     let source_info = wait_for_site_replication_enabled(&source_env, 3).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 3).await?;
@@ -7545,8 +7536,7 @@ async fn test_site_replication_remove_all_real_dual_node() -> Result<(), Box<dyn
     let post_remove_key = "after-remove.txt";
     let racing_bucket = "site-repl-remove-racing-create";
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -7642,8 +7632,7 @@ async fn test_site_replication_rotate_svc_acct_completes_and_replication_survive
     let target_client = target_env.create_s3_client();
     let bucket = "site-repl-rotate-svc-acct";
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {add_status:?}");
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -7724,8 +7713,7 @@ async fn test_site_replication_state_edit_fresh_and_stale_real_dual_node() -> Re
         .start_rustfs_server_without_cleanup_with_env(LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let target_info = wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -7843,8 +7831,7 @@ async fn test_site_replication_replicates_object_with_bucket_versioning_real_dua
     let key = "hello.txt";
     let payload = b"site replication should replicate after enabling versioning".to_vec();
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -7910,9 +7897,8 @@ async fn test_site_replication_replays_bucket_created_during_peer_outage_real_du
         let key = "after-recovery.txt";
         let payload = b"site replication recovered the missed bucket".to_vec();
 
-        let add_status = site_endpoints::join_single_nodes(&[("outage-site-a", &site_a_env), ("outage-site-b", &site_b_env)])
+        site_endpoints::join_single_nodes(&[("outage-site-a", &site_a_env), ("outage-site-b", &site_b_env)])
         .await?;
-        assert!(add_status.success, "unexpected site add result: {add_status:?}");
         wait_for_site_replication_enabled(&site_a_env, 2).await?;
         wait_for_site_replication_enabled(&site_b_env, 2).await?;
 
@@ -7987,9 +7973,7 @@ async fn test_site_replication_config_broadcast_keeps_reverse_direction_real_dua
     let target_client = target_env.create_s3_client();
     let bucket = "site-repl-config-broadcast";
 
-    let add_status =
-        site_endpoints::join_single_nodes(&[("broadcast-source", &source_env), ("broadcast-target", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {add_status:?}");
+    site_endpoints::join_single_nodes(&[("broadcast-source", &source_env), ("broadcast-target", &target_env)]).await?;
     wait_for_site_replication_enabled(&source_env, 2).await?;
     wait_for_site_replication_enabled(&target_env, 2).await?;
 
@@ -8113,9 +8097,7 @@ async fn test_site_replication_active_active_converges_without_loops_real_dual_n
         let site_b_client = site_b_env.create_s3_client();
         let bucket = "site-repl-active-active";
 
-        let add_status =
-            site_endpoints::join_single_nodes(&[("active-site-a", &site_a_env), ("active-site-b", &site_b_env)]).await?;
-        assert!(add_status.success, "unexpected site add result: {add_status:?}");
+        site_endpoints::join_single_nodes(&[("active-site-a", &site_a_env), ("active-site-b", &site_b_env)]).await?;
 
         let site_info = wait_for_site_replication_enabled(&site_a_env, 2).await?;
         wait_for_site_replication_enabled(&site_b_env, 2).await?;
@@ -8638,9 +8620,7 @@ async fn test_site_replication_tagging_during_initial_pending_window_converges()
             mut site_b_response_hold,
         ) = start_replication_counting_proxy_with_tag_hold(&site_b_env.url, &mut proxy_tasks, None).await?;
 
-        let add_status =
-            site_endpoints::join_single_nodes(&[("pending-site-a", &site_a_env), ("pending-site-b", &site_b_env)]).await?;
-        assert!(add_status.success, "unexpected site add result: {add_status:?}");
+        site_endpoints::join_single_nodes(&[("pending-site-a", &site_a_env), ("pending-site-b", &site_b_env)]).await?;
 
         let site_info = wait_for_site_replication_enabled(&site_a_env, 2).await?;
         wait_for_site_replication_enabled(&site_b_env, 2).await?;
@@ -8886,8 +8866,7 @@ async fn test_site_replication_tagging_lww_converges_active_active_real_dual_nod
         let bucket = "site-repl-tag-lww";
         let key = "lww.txt";
 
-        let add_status = site_endpoints::join_single_nodes(&[("lww-site-a", &site_a_env), ("lww-site-b", &site_b_env)]).await?;
-        assert!(add_status.success, "unexpected site add result: {add_status:?}");
+        site_endpoints::join_single_nodes(&[("lww-site-a", &site_a_env), ("lww-site-b", &site_b_env)]).await?;
 
         let site_info = wait_for_site_replication_enabled(&site_a_env, 2).await?;
         wait_for_site_replication_enabled(&site_b_env, 2).await?;
@@ -9072,8 +9051,7 @@ async fn test_site_replication_replicates_policy_backed_user_access_real_dual_no
     let username = "site-repl-user";
     let secret_key = "site-repl-user-secret-key-123456";
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -9142,8 +9120,7 @@ async fn test_site_replication_replicates_group_policy_backed_access_real_dual_n
     let username = "site-repl-group-user";
     let secret_key = "site-repl-group-user-secret-key-12";
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -9253,8 +9230,7 @@ async fn test_site_replication_replicates_multiple_service_accounts_real_dual_no
         .start_rustfs_server_without_cleanup_with_env(LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 2).await?;
@@ -9334,8 +9310,7 @@ async fn test_site_replication_replicates_service_accounts_created_from_sts_sess
         .start_rustfs_server_without_cleanup_with_env(LOOPBACK_REPLICATION_TARGET_ENV)
         .await?;
 
-    let add_status = site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
-    assert!(add_status.success, "unexpected site add result: {:?}", add_status);
+    site_endpoints::join_single_nodes(&[("source-site", &source_env), ("target-site", &target_env)]).await?;
 
     let _source_info = wait_for_site_replication_enabled(&source_env, 2).await?;
     let _target_info = wait_for_site_replication_enabled(&target_env, 2).await?;

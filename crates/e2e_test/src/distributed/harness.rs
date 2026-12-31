@@ -610,36 +610,22 @@ pub(crate) async fn set_remote_target(
     target: &RustFSTestClusterEnvironment,
     target_bucket: &str,
 ) -> TestResult<String> {
+    let collection = format!("buckets/{source_bucket}/replicationTargets");
     let body = serde_json::json!({
-        "endpoint": target.nodes[0].address,
-        "credentials": {
-            "accessKey": target.access_key,
-            "secretKey": target.secret_key
-        },
-        "targetbucket": target_bucket,
-        "secure": false,
-        "type": "replication"
+        "source": {"provider":"S3","endpoint":target.nodes[0].url,"bucket":target_bucket},
+        "credentials": {"accessKey":target.access_key,"secretKey":target.secret_key},
     });
-    let url = format!(
-        "{}/rustfs/admin/v3/set-remote-target?bucket={}",
-        source.nodes[0].admin_url(),
-        urlencoding::encode(source_bucket)
-    );
-    let response = signed_request(
-        Method::PUT,
-        &url,
-        &source.access_key,
-        &source.secret_key,
-        Some(body.to_string().into_bytes()),
-        Some("application/json"),
-    )
-    .await?;
-    if response.status() != StatusCode::OK {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(format!("set remote target failed: {status} {body}").into());
+    let response =
+        cluster_admin_ok(source, Method::POST, &format!("/rustfs/admin/v5/{collection}"), Some(body.to_string())).await?;
+    let value: serde_json::Value = serde_json::from_str(&response)?;
+    let arn = value["arn"]
+        .as_str()
+        .filter(|s| s.starts_with("arn:"))
+        .ok_or("missing target ARN")?;
+    if value["name"] != format!("{collection}/{arn}") {
+        return Err("replication target does not match the requested bucket".into());
     }
-    Ok(serde_json::from_slice(&response.bytes().await?)?)
+    Ok(arn.to_owned())
 }
 
 pub(crate) async fn put_bucket_replication(source: &RustFSTestClusterEnvironment, bucket: &str, target_arn: &str) -> TestResult {

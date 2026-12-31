@@ -1568,6 +1568,18 @@ impl BucketTargetSys {
     /// # Errors
     /// Refuses unidentified, mismatched or unreachable listeners.
     pub async fn bind_replica_repair_endpoint(&self, target: &mut BucketTarget) -> Result<(), BucketTargetError> {
+        self.bind_replica_repair_endpoint_with_ca(target, None).await
+    }
+
+    /// Verify a site's management listener using only the CA from its registration.
+    ///
+    /// # Errors
+    /// Refuses unidentified, mismatched or unreachable listeners.
+    pub async fn bind_replica_repair_endpoint_with_ca(
+        &self,
+        target: &mut BucketTarget,
+        admin_ca: Option<String>,
+    ) -> Result<(), BucketTargetError> {
         let Some(binding) = target.replica_repair_endpoint.as_ref() else {
             return Ok(());
         };
@@ -1584,7 +1596,7 @@ impl BucketTargetSys {
         if binding.deployment_id.is_some_and(|previous| previous != deployment) {
             return Err(endpoint_error("the replication target deployment has changed"));
         }
-        let client = new_replica_repair_client(&RemoteS3EndpointSpec::from(&*target), &binding.origin, None)
+        let client = new_replica_repair_client(&RemoteS3EndpointSpec::from(&*target), &binding.origin, admin_ca)
             .await
             .ok_or_else(|| endpoint_error("the management endpoint could not be configured"))?;
         if !target_client.confirm_replica_repair_destination(&client, deployment).await {

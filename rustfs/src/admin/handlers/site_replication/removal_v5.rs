@@ -15,7 +15,7 @@ use super::{
     site_removal_preflight_token, validate_site_replication_admin_request, with_site_replication_state_transaction,
 };
 use crate::admin::handlers::{
-    admin_v5::{etag_mismatch, read_json_body, single_node_deployment, valid_etag},
+    admin_v5::{deployment_methods, etag_mismatch, read_json_body, valid_etag},
     bucket_settings_v5::present_value,
     operation_claims_v5::{TERMINAL_RETENTION, caller_digest, credential_digest},
     site_resync_v5::{check_context, resource_id},
@@ -47,8 +47,7 @@ fn unavailable() -> S3Error {
 }
 
 pub(super) async fn participant_ready(store: &Arc<ECStore>, state: &SiteReplicationState) -> bool {
-    single_node_deployment(store)
-        && !store.id.is_nil()
+    !store.id.is_nil()
         && current_deployment_id() == Some(store.id.to_string())
         && state.enabled()
         && state.peers.contains_key(&store.id.to_string())
@@ -321,7 +320,7 @@ async fn admit(req: Arc<AdminRequest>, store: Arc<ECStore>, command: Command) ->
 async fn submit(req: Arc<AdminRequest>, store: Arc<ECStore>, command: Command) -> S3Result<Value> {
     let id = command.id;
     let owner = command.owner;
-    if !single_node_deployment(&store) {
+    if !deployment_methods(&req, &store).await.contains(&"RemoveReplicationSites") {
         return Err(unavailable());
     }
     let _lifecycle = SiteReplicationLifecycleGuard::acquire().await?;

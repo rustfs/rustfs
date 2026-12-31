@@ -2412,7 +2412,7 @@ impl HealManager {
 
     /// Submit heal request
     pub async fn submit_heal_request_with_receipt(&self, request: HealRequest) -> Result<HealAdmissionReceipt> {
-        self.submit_heal_request_with_receipt_and_alias(request, false).await
+        self.submit_heal_request_with_receipt_and_alias(request, false, false).await
     }
 
     pub(crate) async fn online_drive_counts_by_set(&self) -> Vec<((u32, u32), usize)> {
@@ -2431,8 +2431,9 @@ impl HealManager {
         &self,
         request: HealRequest,
         preserve_alias: bool,
+        require_new: bool,
     ) -> Result<HealAdmissionReceipt> {
-        self.submit_heal_request_with_receipt_alias_and_mrf_notice(request, preserve_alias, true, None)
+        self.submit_heal_request_with_receipt_alias_and_mrf_notice(request, preserve_alias, true, None, require_new)
             .await
     }
 
@@ -2472,7 +2473,7 @@ impl HealManager {
         mrf_notice_target: MrfRepairNoticeTarget,
     ) -> Result<HealAdmissionReceipt> {
         let preserve_alias = !mrf_notice_target.kind.is_durable();
-        self.submit_heal_request_with_receipt_alias_and_mrf_notice(request, preserve_alias, true, Some(mrf_notice_target))
+        self.submit_heal_request_with_receipt_alias_and_mrf_notice(request, preserve_alias, true, Some(mrf_notice_target), false)
             .await
     }
 
@@ -2546,7 +2547,11 @@ impl HealManager {
         preserve_alias: bool,
         accept_same_request_id_replay: bool,
         mrf_notice_target: Option<MrfRepairNoticeTarget>,
+        require_new: bool,
     ) -> Result<HealAdmissionReceipt> {
+        if require_new && (request.force_start || request.source != HealRequestSource::Admin) {
+            return Err(Error::Other("An exclusive heal requires a non-forced admin request".to_string()));
+        }
         let admission_start = self.runtime.now_instant();
         if request.id.is_empty() {
             request.id = self.runtime.gen_uuid_v4().to_string();
@@ -2591,6 +2596,13 @@ impl HealManager {
         }
 
         let config = self.config.read().await;
+        // Evaluate exclusive starts under the same ownership locks as normal
+        // duplicates. Reject before merging options or scheduling a rescan.
+        let overlap_policy = if require_new {
+            HealOverlapPolicy::MinioError
+        } else {
+            config.overlap_policy
+        };
         let dedup_key = PriorityHealQueue::make_dedup_key(&request);
 
         // Match the scheduler's active -> queue order and keep retry ownership
@@ -2747,8 +2759,7 @@ impl HealManager {
                     if let Some(ids) = &mut live_ids {
                         ids.insert(id);
                     }
-                    admin_overlap_rejection(&request, heal_type, options, owner_source, config.overlap_policy)
-                        .map(|reason| (reason, id))
+                    admin_overlap_rejection(&request, heal_type, options, owner_source, overlap_policy).map(|reason| (reason, id))
                 })
                 .min_by_key(|&(reason, id)| (reason != HealAdmissionDropReason::AlreadyRunning, id));
             let durable_rejections = durable_owners
@@ -2797,7 +2808,7 @@ impl HealManager {
                 _ => false,
             };
             let mut admission = if metadata_only_owner
-                || (request.source == HealRequestSource::Admin && config.overlap_policy == HealOverlapPolicy::MinioError)
+                || (request.source == HealRequestSource::Admin && overlap_policy == HealOverlapPolicy::MinioError)
                 || (duplicate_state != "queued" && mrf_notice_target.as_ref().is_some_and(|target| target.kind.is_durable()))
             {
                 // A metadata-only owner cannot certify an ordinary set sweep.
@@ -3204,7 +3215,7 @@ impl HealManager {
     /// Submit heal request.
     pub async fn submit_heal_request(&self, request: HealRequest) -> Result<HealAdmissionResult> {
         Ok(self
-            .submit_heal_request_with_receipt_alias_and_mrf_notice(request, true, false, None)
+            .submit_heal_request_with_receipt_alias_and_mrf_notice(request, true, false, None, false)
             .await?
             .result)
     }
@@ -4342,6 +4353,17 @@ mod coalescing_rescan_tests {
 
         let mut admin_req = admin_deep_bucket_request("queued-merge-bucket");
         admin_req.options.remove_corrupted = true;
+        let mut exclusive = admin_deep_bucket_request("queued-merge-bucket");
+        exclusive.options.remove_corrupted = true;
+        let rejected = manager
+            .submit_heal_request_with_receipt_and_alias(exclusive, false, true)
+            .await
+            .unwrap();
+        assert_eq!(rejected.result, HealAdmissionResult::Dropped(HealAdmissionDropReason::AlreadyRunning));
+        let unchanged = manager.get_task_report(&first.task_id).await.unwrap().options.unwrap();
+        assert_eq!(unchanged.scan_mode, HealScanMode::Normal);
+        assert!(!unchanged.recursive && !unchanged.remove_corrupted);
+
         let second = manager
             .submit_heal_request_with_receipt(admin_req)
             .await

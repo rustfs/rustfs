@@ -11,7 +11,7 @@ use crate::admin::auth::{
     authorize_authenticated_admin_envelope_with_context_and_scope,
 };
 use crate::admin::operation::{AdminRequest, AdminResponse, Operation};
-use crate::admin::runtime_sources::{AppContext, app_context_from_envelope};
+use crate::admin::runtime_sources::{AppContext, DefaultAdminUsecase, app_context_from_envelope};
 use crate::admin::utils::owned_json_response;
 use http::StatusCode;
 use matchit::Params;
@@ -48,6 +48,7 @@ struct PoolQuery {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct DecommissionQuery {
+    view: Option<String>,
     pool: Option<String>,
     page_size: Option<String>,
     page_token: Option<String>,
@@ -70,9 +71,10 @@ fn list_query(raw: Option<&str>) -> S3Result<(DirectoryPage, bool)> {
 
 fn decommission_query(raw: Option<&str>) -> S3Result<(DirectoryPage, Option<String>)> {
     let q: DecommissionQuery = parse_query(raw)?;
-    if q.pool
-        .as_deref()
-        .is_some_and(|name| !name.strip_prefix("pools/").is_some_and(pool_id))
+    if q.view.as_deref().is_some_and(|view| view != "BASIC")
+        || q.pool
+            .as_deref()
+            .is_some_and(|name| !name.strip_prefix("pools/").is_some_and(pool_id))
     {
         return Err(s3_error!(InvalidArgument));
     }
@@ -183,9 +185,69 @@ async fn operations(
         out["rebalanceStatus"] = json!({"state":state});
         return;
     }
-    match rebalance(app, &inventory.names).await {
+    match rebalance(app, &inventory.names, false).await {
         Ok(status) => attach_progress(out, status),
         Err(_) => out["rebalanceStatus"] = json!({"state":"UNAVAILABLE"}),
+    }
+}
+
+fn detail_rows(snapshot: &Inventory, mut rows: Vec<Value>) -> S3Result<Value> {
+    if rows.len() != snapshot.names.len() {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for row in &mut rows {
+        let index = row["id"]
+            .as_u64()
+            .and_then(|id| usize::try_from(id).ok())
+            .filter(|&id| id < snapshot.names.len() && seen.insert(id))
+            .ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        row["name"] = json!(snapshot.names[index]);
+        // Keep the original counters and queue lengths without disclosing keys.
+        if let Some(info) = row.get_mut("decommissionInfo").and_then(Value::as_object_mut) {
+            info.remove("object");
+            info.remove("prefix");
+            if let Some(entries) = info.get_mut("unresolvedEntries").and_then(Value::as_array_mut) {
+                for entry in entries {
+                    *entry = json!({"poolIndex":entry["poolIndex"], "setIndex":entry["setIndex"],
+                        "candidateCount":entry["candidateCount"], "diskErrorCount":entry["diskErrorCount"]});
+                }
+            }
+        }
+    }
+    Ok(json!({"pools":rows, "snapshotEtag":snapshot.etag}))
+}
+
+impl PoolRead {
+    async fn detail(&self, app: &Arc<AppContext>) -> S3Result<AdminResponse> {
+        let snapshot = inventory(app, false).await?;
+        let usecase = DefaultAdminUsecase::from_context(app.clone());
+        let result = match self {
+            Self::ListPools => {
+                let rows = usecase
+                    .execute_list_pools()
+                    .await
+                    .map_err(|_| s3_error!(ServiceUnavailable))?;
+                detail_rows(&snapshot, rows.into_iter().map(|row| json!(row)).collect())?
+            }
+            Self::ListDecommissions => {
+                let status = usecase
+                    .execute_list_decommission_status()
+                    .await
+                    .map_err(rustfs_s3_types::S3Error::from)
+                    .map_err(|error| {
+                        if error.code() == &S3ErrorCode::NotImplemented {
+                            s3_error!(NotImplemented)
+                        } else {
+                            s3_error!(ServiceUnavailable)
+                        }
+                    })?;
+                detail_rows(&snapshot, status.pools.into_iter().map(|row| json!(row)).collect())?
+            }
+            Self::GetRebalance => rebalance(app, &snapshot.names, true).await?,
+            _ => return Err(s3_error!(InvalidArgument)),
+        };
+        owned_json_response(StatusCode::OK, &result)
     }
 }
 
@@ -214,8 +276,27 @@ impl Operation for PoolRead {
             ])
             .await?;
         }
+        if matches!(self, Self::GetPoolMaintenance) && super::cluster_v5::detail::requested(&req)? {
+            return super::cluster_v5::detail::running(&req, &app, async {
+                let names = inventory(&app, false).await?.names;
+                let value = super::pool_operations_v5::maintenance_detail(&req, &app, &names).await?;
+                owned_json_response(StatusCode::OK, &value)
+            })
+            .await;
+        }
+        if matches!(self, Self::ListPools | Self::ListDecommissions | Self::GetRebalance)
+            && super::cluster_v5::detail::requested(&req)?
+        {
+            if !matches!(self, Self::GetRebalance) {
+                super::cluster_v5::detail::require_enabled(&req, &["ListDecommissions", "GetRebalance"])?;
+                authorize(vec![Action::AdminAction(AdminAction::DecommissionAdminAction)]).await?;
+                allow_rebalance().await?;
+            }
+            return super::cluster_v5::detail::running(&req, &app, self.detail(&app)).await;
+        }
         let raw = req.uri().query();
-        let accepts_query = matches!(self, Self::ListPools | Self::ListDecommissions);
+        let accepts_query = matches!(self, Self::ListPools | Self::ListDecommissions)
+            || (matches!(self, Self::GetRebalance) && raw == Some("view=BASIC"));
         if !accepts_query && raw.is_some_and(|q| !q.is_empty()) {
             return Err(s3_error!(InvalidArgument));
         }
@@ -264,7 +345,7 @@ impl Operation for PoolRead {
                 let mut snapshot = inventory(&app, true).await?;
                 decommissions(&req, &mut snapshot, page, pool)?
             }
-            Self::GetRebalance => rebalance(&app, &inventory(&app, false).await?.names).await?,
+            Self::GetRebalance => rebalance(&app, &inventory(&app, false).await?.names, false).await?,
         };
         if generation != app.object_store().topology_generation()
             || !app_context_from_envelope(req.envelope()).is_some_and(|current| Arc::ptr_eq(&current, &app))
@@ -298,6 +379,23 @@ mod tests {
             etag: tag.to_string(),
             generation: 1,
             decommission_available: true,
+        }
+    }
+
+    #[test]
+    fn detail_requires_a_complete_inventory_and_omits_object_keys() {
+        let inventory = snapshot("etag", 0);
+        let row = |id: usize| {
+            json!({"id":id, "decommissionInfo":{"object":"private","prefix":"private",
+            "unresolvedEntries":[{"object":"private","poolIndex":id,"setIndex":0,"candidateCount":2,"diskErrorCount":1}]}})
+        };
+        let view = detail_rows(&inventory, vec![row(1), row(2), row(0)]).unwrap();
+        assert_eq!(view["pools"][0]["name"], inventory.names[1]);
+        assert_eq!(view["snapshotEtag"], "etag");
+        assert_eq!(view["pools"][0]["decommissionInfo"]["unresolvedEntries"][0]["candidateCount"], 2);
+        assert!(!view.to_string().contains("private"));
+        for rows in [vec![row(0)], vec![row(0), row(0), row(2)], vec![row(0), row(1), row(3)]] {
+            assert!(detail_rows(&inventory, rows).is_err());
         }
     }
 

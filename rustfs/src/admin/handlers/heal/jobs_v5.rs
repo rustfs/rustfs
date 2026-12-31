@@ -6,6 +6,7 @@
 
 mod automatic;
 mod claims;
+mod repair;
 mod report;
 #[cfg(test)]
 mod tests;
@@ -87,6 +88,8 @@ struct Create {
     options: HealOpts,
     #[serde(default)]
     force_start: bool,
+    #[serde(default)]
+    require_new: bool,
 }
 
 // Legacy HealOpts accepts explicit null selectors and arbitrary numeric
@@ -126,7 +129,8 @@ fn heal_options<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<HealOpts
 
 impl Create {
     fn normalize(self) -> S3Result<HealInitParams> {
-        if self.bucket.as_ref().is_some_and(String::is_empty)
+        if (self.force_start && self.require_new)
+            || self.bucket.as_ref().is_some_and(String::is_empty)
             || self
                 .prefix
                 .as_deref()
@@ -285,19 +289,29 @@ fn status_payload(response: &HealChannelResponse) -> S3Result<HealTaskStatusPayl
     Ok(payload)
 }
 
+fn create_binding(input: &HealInitParams, require_new: bool) -> S3Result<[u8; 32]> {
+    if require_new {
+        digest(&("requireNew", input))
+    } else {
+        digest(input)
+    }
+}
+
 #[async_trait::async_trait]
 impl Operation for CreateHealJobV5Handler {
     async fn call(&self, mut req: AdminRequest, _: Params<'_, '_>) -> S3Result<AdminResponse> {
         let access = Access::authenticate(&req, CREATE).await?;
         let query: CreateQuery = parse_query(req.uri().query())?;
-        let input = read_json_body_with_validated_query::<Create>(&mut req, MAX_BODY)
-            .await?
-            .normalize()?;
+        let create = read_json_body_with_validated_query::<Create>(&mut req, MAX_BODY).await?;
+        let require_new = create.require_new;
+        let input = create.normalize()?;
         access
             .authorize(&req, AdminResourceScope::bucket_object(&input.bucket, &input.obj_prefix))
             .await?;
         let key = Key::new(&access, CREATE, request_id(query.request_id.as_deref())?);
-        let binding = digest(&input)?;
+        // Preserve existing request-id bindings. An exclusive start may not
+        // replay a claim that allowed admission into an existing scan.
+        let binding = create_binding(&input, require_new)?;
         let result = with_config_object_write_lock(access.store.clone(), key.lock(), move |guard| async move {
             access
                 .recheck(&req, CREATE, &guard, AdminResourceScope::bucket_object(&input.bucket, &input.obj_prefix))
@@ -326,13 +340,14 @@ impl Operation for CreateHealJobV5Handler {
             access
                 .recheck(&req, CREATE, &guard, AdminResourceScope::bucket_object(&input.bucket, &input.obj_prefix))
                 .await?;
-            let command = Envelope::start(start, new_heal_control_metadata(&route)?).map_err(|_| unavailable())?;
+            let command = Envelope::start_with_admission(start, new_heal_control_metadata(&route)?, require_new)
+                .map_err(|_| unavailable())?;
             let Outcome::Start { task_id, admission } =
                 route_cluster_heal_control(&access.app, &route, command, &id, true).await?
             else {
                 return Err(unavailable());
             };
-            claim.admit(admission.into_heal_admission_result(), &task_id)?;
+            claim.admit(admission.into_heal_admission_result(), &task_id, require_new)?;
             claim.save(&access.store, &guard, Some(revision)).await?;
             claim.job()?.accepted()
         })
@@ -351,6 +366,17 @@ impl Operation for GetHealJobV5Handler {
         }
         let page: Page = parse_query(req.uri().query())?;
         let id = job_id(params)?;
+        if let Some((bucket, object, version)) = page.repair_target()? {
+            let job = access.read_job(&req, id).await?;
+            access
+                .authorize(&req, AdminResourceScope::bucket_object(bucket, object))
+                .await?;
+            if !job.covers(bucket, object) {
+                return Err(s3_error!(InvalidArgument));
+            }
+            let payload = access.status(&job, true).await?;
+            return owned_json_response(StatusCode::OK, &repair::project(&job, &payload, bucket, object, version)?);
+        }
         if let Some((bucket, object)) = page.automatic_target()? {
             access
                 .authorize(&req, AdminResourceScope::bucket_object(bucket, object))

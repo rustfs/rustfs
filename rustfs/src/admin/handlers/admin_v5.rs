@@ -1236,6 +1236,7 @@ pub(crate) fn error_body(code: StatusCode) -> Bytes {
         StatusCode::CONFLICT => ("ABORTED", "OPERATION_ABORTED", "The operation conflicts with the current resource state."),
         StatusCode::PRECONDITION_FAILED => ("FAILED_PRECONDITION", "PRECONDITION_FAILED", "A request precondition was not met."),
         StatusCode::PAYLOAD_TOO_LARGE => ("RESOURCE_EXHAUSTED", "PAYLOAD_TOO_LARGE", "The request body is too large."),
+        StatusCode::NOT_IMPLEMENTED => ("UNIMPLEMENTED", "NOT_IMPLEMENTED", "The operation is not supported by this deployment."),
         StatusCode::TOO_MANY_REQUESTS => ("RESOURCE_EXHAUSTED", "RATE_LIMITED", "Too many requests."),
         StatusCode::SERVICE_UNAVAILABLE => ("UNAVAILABLE", "SERVICE_UNAVAILABLE", "The service is temporarily unavailable."),
         _ => ("INTERNAL", "INTERNAL_ERROR", "The request could not be completed."),
@@ -1282,6 +1283,33 @@ fn upload_state_changed_body() -> Bytes {
 
 pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResponse, StatusCode> {
     let status = error.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status == StatusCode::CONFLICT && error.code().as_str() == "ReplicationTargetInUse" {
+        let body = error_details(
+            status,
+            "ABORTED",
+            "REPLICATION_TARGET_IN_USE",
+            "A replication rule still references this target.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
+    if status == StatusCode::BAD_REQUEST && error.code().as_str() == "ReplicationDestinationMissingLockError" {
+        let body = error_details(
+            status,
+            "INVALID_ARGUMENT",
+            "REPLICATION_DESTINATION_MISSING_LOCK",
+            "The replication destination bucket must have object locking enabled.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
+    if status == StatusCode::BAD_REQUEST && error.code().as_str() == "SiteManagedReplicationTarget" {
+        let body = error_details(
+            status,
+            "INVALID_ARGUMENT",
+            "SITE_MANAGED_REPLICATION_TARGET",
+            "Change this target through the site topology.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::NOT_FOUND && error.code().as_str() == "SiteAdminEndpointNotFound" {
         let body = error_details(
             status,
@@ -1377,6 +1405,15 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
             "ALREADY_EXISTS",
             "PLUGIN_INSTANCE_ALREADY_EXISTS",
             "The plugin instance already exists.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
+    if status == StatusCode::BAD_REQUEST && error.code().as_str() == "TierInvalidCredentials" {
+        let body = error_details(
+            status,
+            "INVALID_ARGUMENT",
+            "TIER_INVALID_CREDENTIALS",
+            "Remote tier credentials were rejected.",
         );
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
@@ -2204,6 +2241,7 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "ExitPoolMaintenance"
                     | "PreflightPoolReload"
                     | "GetCluster"
+                    | "GetStorage"
                     | "GetServerLicense"
                     | "ImportServerLicense"
                     | "ReloadPools"
@@ -2258,6 +2296,8 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "GetExpiryStatus"
                     | "GetUsageRecoveryIntent"
                     | "GetBucketReplication"
+                    | "CreateReplicationTarget"
+                    | "UpdateReplicationTarget"
                     | "GetOperation"
                     | "GetSiteReplication"
                     | "GetSiteReplicationStatus"
@@ -2265,6 +2305,13 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
                     | "RegisterSiteAdminEndpoint"
                     | "GetSiteRemovalCapabilities"
                     | "GetSiteResync"
+                    | "AddReplicationSites"
+                    | "RemoveReplicationSites"
+                    | "UpdateSiteReplication"
+                    | "UpdateReplicationSite"
+                    | "RotateSiteServiceAccount"
+                    | "CreateSiteResync"
+                    | "CancelSiteResync"
                     | "ListOperations"
                     | "ListOperationResults"
                     | "ProvisionBucket"
@@ -2273,6 +2320,16 @@ pub(crate) fn cluster_methods(disabled: &[String]) -> Vec<&'static str> {
             )
         })
         .filter(|method| match *method {
+            "UpdateSiteReplication" | "UpdateReplicationSite" | "RotateSiteServiceAccount" => !disabled
+                .iter()
+                .any(|name| matches!(name.as_str(), "GetSiteReplication" | "GetSiteAdminEndpoint")),
+            "AddReplicationSites" | "RemoveReplicationSites" => !disabled.iter().any(|name| {
+                matches!(name.as_str(), "GetSiteReplication" | "GetSiteAdminEndpoint")
+                    || (*method == "RemoveReplicationSites" && name == "GetSiteRemovalCapabilities")
+            }),
+            "CreateSiteResync" | "CancelSiteResync" => !disabled
+                .iter()
+                .any(|name| matches!(name.as_str(), "GetSiteReplication" | "GetSiteResync")),
             "CreatePolicy" | "UpdatePolicy" => !disabled.iter().any(|name| name == "GetPolicy"),
             "CreateUser" | "ResetUserSecret" | "DeleteUser" => !disabled.iter().any(|name| name == "GetUser"),
             "SetUserAccess" => !disabled.iter().any(|name| matches!(name.as_str(), "GetGroup" | "GetPolicy")),
@@ -2364,7 +2421,14 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
             methods.retain(|method| {
                 !matches!(
                     *method,
-                    "UpdateStorageUnits"
+                    "AddReplicationSites"
+                        | "RemoveReplicationSites"
+                        | "UpdateSiteReplication"
+                        | "UpdateReplicationSite"
+                        | "RotateSiteServiceAccount"
+                        | "CreateSiteResync"
+                        | "CancelSiteResync"
+                        | "UpdateStorageUnits"
                         | "ImportServerLicense"
                         | "CreateTransitionJob"
                         | "CancelTransitionJob"
@@ -2431,7 +2495,14 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
             !is_iam_write(method)
                 && !matches!(
                     *method,
-                    "CreateDecommission"
+                    "AddReplicationSites"
+                        | "RemoveReplicationSites"
+                        | "UpdateSiteReplication"
+                        | "UpdateReplicationSite"
+                        | "RotateSiteServiceAccount"
+                        | "CreateSiteResync"
+                        | "CancelSiteResync"
+                        | "CreateDecommission"
                         | "CancelDecommission"
                         | "ClearDecommission"
                         | "CreateTier"
@@ -2446,7 +2517,12 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
     methods
 }
 
+#[cfg(test)]
 fn render_capabilities(enabled: Vec<&str>, single_node: bool, strict_paths: bool) -> Value {
+    render_deployment_capabilities(enabled, single_node, strict_paths, true)
+}
+
+fn render_deployment_capabilities(enabled: Vec<&str>, single_node: bool, strict_paths: bool, inactive_site: bool) -> Value {
     let mut views = Vec::new();
     if enabled.contains(&"GetBucketQuota") {
         views.push(json!({"method": "GetBucketQuota", "views": ["FULL", "CONFIG"]}));
@@ -2473,7 +2549,16 @@ fn render_capabilities(enabled: Vec<&str>, single_node: bool, strict_paths: bool
         views.push(json!({"method": "ListTiers", "views": ["BASIC", "WITH_STATS"]}));
     }
     if enabled.contains(&"ListPools") {
-        views.push(json!({"method": "ListPools", "views": ["BASIC", "OPERATIONS"]}));
+        let mut supported = vec!["BASIC", "OPERATIONS"];
+        if enabled.contains(&"ListDecommissions") && enabled.contains(&"GetRebalance") {
+            supported.push("DETAIL");
+        }
+        views.push(json!({"method": "ListPools", "views": supported}));
+    }
+    for method in ["ListDecommissions", "GetRebalance"] {
+        if enabled.contains(&method) && enabled.contains(&"GetRebalance") {
+            views.push(json!({"method": method, "views": ["BASIC", "DETAIL"]}));
+        }
     }
     if enabled.contains(&"GetBucketUsage") {
         views.push(json!({"method": "GetBucketUsage", "views": ["BASIC", "DETAIL"]}));
@@ -2585,7 +2670,7 @@ fn render_capabilities(enabled: Vec<&str>, single_node: bool, strict_paths: bool
     if enabled.contains(&"GetModuleSwitches") && enabled.contains(&"UpdateModuleSwitches") {
         features.push("MODULE_CONVERGENCE");
     }
-    if single_node && enabled.contains(&"CreateUser") {
+    if single_node && inactive_site && enabled.contains(&"CreateUser") {
         features.push("CREATE_USER_INITIAL_ACCESS");
     }
     if !single_node && enabled.contains(&"SetUserAccess") {
@@ -2641,7 +2726,7 @@ fn is_iam_write(method: &str) -> bool {
 fn requires_inactive_site_replication(method: &str) -> bool {
     method == "ProvisionBucket"
         || super::groups_v5::is_group_write(method)
-        || (is_iam_write(method) && method != "RevokeAccessKeySessions")
+        || (is_iam_write(method) && !matches!(method, "CreateUser" | "RevokeAccessKeySessions"))
 }
 
 #[async_trait::async_trait]
@@ -2657,11 +2742,17 @@ impl Operation for GetApiCapabilitiesHandler {
         let store = object_store_from_envelope(req.envelope()).ok_or_else(|| s3_error!(ServiceUnavailable))?;
         let single_node = single_node_deployment(&store);
         let mut methods = deployment_methods(&req, &store).await;
-        if methods.iter().any(|method| requires_inactive_site_replication(method))
-            && !crate::site_replication::site_replication_inactive_on(store)
+        let inactive_site = if methods
+            .iter()
+            .any(|method| requires_inactive_site_replication(method) || *method == "CreateUser")
+        {
+            crate::site_replication::site_replication_inactive_on(store)
                 .await
                 .unwrap_or(false)
-        {
+        } else {
+            true
+        };
+        if !inactive_site {
             methods.retain(|method| !requires_inactive_site_replication(method));
         }
         let strict_paths = req
@@ -2672,7 +2763,7 @@ impl Operation for GetApiCapabilitiesHandler {
             .unwrap_or(false);
         Ok(AdminResponse::new(
             StatusCode::OK,
-            Body::from(render_capabilities(methods, single_node, strict_paths).to_string()),
+            Body::from(render_deployment_capabilities(methods, single_node, strict_paths, inactive_site).to_string()),
         ))
     }
 }
@@ -3165,7 +3256,7 @@ mod tests {
                 matches!(method, "CreateUser" | "ResetUserSecret" | "DeleteUser")
             );
             assert!(is_iam_write(method));
-            assert!(requires_inactive_site_replication(method));
+            assert_eq!(requires_inactive_site_replication(method), method != "CreateUser");
         }
         assert!(!requires_inactive_site_replication("RevokeAccessKeySessions"));
         assert!(!requires_inactive_site_replication("GetUser"));
@@ -3488,6 +3579,31 @@ mod tests {
     }
 
     #[test]
+    fn site_writes_require_the_command_and_its_reads_on_every_peer() {
+        let methods = cluster_methods(&[]);
+        assert!(methods.contains(&"GetStorage"));
+        for (command, read) in [
+            ("UpdateSiteReplication", "GetSiteReplication"),
+            ("UpdateReplicationSite", "GetSiteAdminEndpoint"),
+            ("RotateSiteServiceAccount", "GetOperation"),
+            ("AddReplicationSites", "GetSiteAdminEndpoint"),
+            ("AddReplicationSites", "GetOperation"),
+            ("RemoveReplicationSites", "GetSiteRemovalCapabilities"),
+            ("RemoveReplicationSites", "GetOperation"),
+            ("CreateSiteResync", "GetSiteResync"),
+            ("CancelSiteResync", "GetSiteResync"),
+        ] {
+            assert!(methods.contains(&command));
+            for missing in [command, read, "GetSiteReplication"] {
+                let peer = peer_capabilities(&cluster_methods(&[missing.to_owned()]));
+                let common = intersect_peer_methods(methods.clone(), &[peer]);
+                assert!(!common.contains(&command), "{command} without {missing}");
+                assert!(common.contains(&"GetStorage"));
+            }
+        }
+    }
+
+    #[test]
     fn optional_features_follow_the_final_method_intersection() {
         for (method, feature) in [
             ("CreateUser", "CREATE_USER_INITIAL_ACCESS"),
@@ -3685,6 +3801,15 @@ mod tests {
             assert!(common.contains(&"GetTransitionJob"));
             assert!(!common.contains(&disabled));
         }
+    }
+
+    #[test]
+    fn active_sites_only_allow_basic_creation_and_session_revocation() {
+        let mut methods = vec!["CreateUser", "DeleteUser", "RevokeAccessKeySessions"];
+        methods.retain(|method| !requires_inactive_site_replication(method));
+        let doc = render_deployment_capabilities(methods, true, false, false);
+        assert_eq!(doc["methods"], json!(["CreateUser", "RevokeAccessKeySessions"]));
+        assert!(!doc.to_string().contains("CREATE_USER_INITIAL_ACCESS"));
     }
 
     #[test]

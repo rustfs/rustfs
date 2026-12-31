@@ -4688,8 +4688,14 @@ mod tests {
             rustfs_protos::heal_control::encode_envelope(&envelope).expect("admin heal-control envelope should serialize");
         let decoded =
             rustfs_protos::heal_control::decode_envelope(&encoded).expect("admin heal-control envelope should deserialize");
-        let (_, _, rustfs_protos::heal_control::ExecutableCommand::Start { request }) =
-            decoded.into_execution().expect("admin heal start should decode")
+        let (
+            _,
+            _,
+            rustfs_protos::heal_control::ExecutableCommand::Start {
+                request,
+                require_new: false,
+            },
+        ) = decoded.into_execution().expect("admin heal start should decode")
         else {
             panic!("expected admin heal start command");
         };

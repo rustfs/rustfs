@@ -72,6 +72,7 @@ enum Failure {
     Missing,
     Stale,
     Invalid,
+    CredentialsRejected,
     Exists,
     InUse,
     Cancelled,
@@ -84,6 +85,7 @@ impl Failure {
             "NoSuchKey" => Self::Missing,
             "EtagMismatch" => Self::Stale,
             "InvalidArgument" => Self::Invalid,
+            "TierInvalidCredentials" => Self::CredentialsRejected,
             "TierAlreadyExists" => Self::Exists,
             "TierInUse" => Self::InUse,
             "TierMutationCancelled" => Self::Cancelled,
@@ -96,6 +98,7 @@ impl Failure {
             Self::Missing => s3_error!(NoSuchKey),
             Self::Stale => etag_mismatch(),
             Self::Invalid => invalid(),
+            Self::CredentialsRejected => credentials_rejected(),
             Self::Unavailable => unavailable(),
             Self::Exists => conflict("TierAlreadyExists"),
             Self::InUse => conflict("TierInUse"),
@@ -215,7 +218,7 @@ impl Record {
                     let code = match failure {
                         Failure::Cancelled => 1,
                         Failure::Missing => 5,
-                        Failure::Invalid => 3,
+                        Failure::Invalid | Failure::CredentialsRejected => 3,
                         Failure::Stale => 10,
                         Failure::InUse => 9,
                         Failure::Exists => 6,
@@ -275,6 +278,17 @@ mod tests {
     use super::*;
     use crate::admin::handlers::admin_v5::{handler_error, response};
     use http_body_util::BodyExt as _;
+
+    #[tokio::test]
+    async fn rejected_credentials_remain_specific_after_replay() {
+        let error = update_error(TierConfigUpdateError::Mutation(ERR_TIER_INVALID_CREDENTIALS.clone()));
+        let replay = Failure::capture(&error).error();
+        let (http, _, body) = response(handler_error(replay)).into_parts();
+        assert_eq!(http, StatusCode::BAD_REQUEST);
+        let wire: Value = serde_json::from_slice(&body.collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(wire["error"]["details"][0]["reason"], "TIER_INVALID_CREDENTIALS");
+        assert_ne!(Failure::capture(&invalid()).error().code(), error.code());
+    }
 
     #[tokio::test]
     async fn tier_proof_decisions_survive_receipt_replay() {

@@ -701,7 +701,7 @@ pub fn register_site_replication_route(r: &mut S3Router<AdminOperation>) -> std:
     Ok(())
 }
 
-fn validate_site_replication_admin_request<'a>(
+pub(super) fn validate_site_replication_admin_request<'a>(
     req: &'a AdminRequest,
     action: AdminAction,
 ) -> BoxFuture<'a, S3Result<rustfs_credentials::Credentials>> {
@@ -5775,6 +5775,12 @@ fn cleanup_removed_site_replication_buckets<'a>(removed_deployment_ids: &'a Hash
     })
 }
 
+pub(super) async fn target_peer_registration(id: &str) -> S3Result<rustfs_site_replication::admin_endpoint::SiteAdminEndpoint> {
+    admin_endpoint::registered_peer(id)
+        .await?
+        .ok_or_else(|| s3_error!(PreconditionFailed))
+}
+
 pub fn site_replication_peer_deployment_id_for_endpoint(endpoint: &str) -> BoxFuture<'_, Option<String>> {
     Box::pin(async move {
         let state = load_site_replication_state().await.ok()?;
@@ -7780,7 +7786,7 @@ async fn execute_site_add(
     let list_store = admission_store.clone();
     let lifecycle_store = admission_store.clone();
     let (state, edit_generation, local_peer, service_account_secret_key, mut initial_sync_errors, _add_guard) =
-            with_config_object_write_lock(lifecycle_store, SITE_REMOVE_V2_ADMISSION_LOCK.to_string(), move |_guard| async move {
+            removal::with_removal_admission(lifecycle_store, move || async move {
             with_site_replication_bucket_mutation_admission_lock(admission_store, move || async move {
                 // The writer starts before the local bucket snapshot and stays
                 // held through every peer join and the topology commit. A
@@ -7990,7 +7996,7 @@ async fn execute_site_add(
                 ))
             })
             .await
-            }).await.map_err(|err| S3Error::from(ApiError::from(err)))??;
+            }).await?;
 
     // The finalize fan-out delivers peer-edit payloads, so it carries the
     // generation allocated in the commit above: the receiving site orders

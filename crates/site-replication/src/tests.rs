@@ -1110,6 +1110,18 @@ fn repeated_iam_import_snapshots_do_not_escalate_a_healthy_peer() {
     let event = &state.retry_queue[0];
     assert_eq!(event.retry_count, 1, "a schedule must not count as a delivery attempt");
     assert!(!event.failed, "a scheduled snapshot must not report as an escalated failure");
+    let now = OffsetDateTime::now_utc();
+    assert_eq!(actionable_site_replication_retry_events(&state, now).len(), 1);
+    state.retry_queue[0].updated_at = Some(now);
+    record_iam_snapshot_retries(&mut state, &local, "another pending mutation").expect("re-schedule");
+    assert!(actionable_site_replication_retry_events(&state, now).is_empty());
+    state.retry_queue[0].retry_count = 2;
+    let interval = std::time::Duration::from_secs(600);
+    let early = now + time::Duration::seconds(901);
+    assert!(crate::retry::repair_drain_events(&state, early, interval, true).is_empty());
+    assert_eq!(crate::retry::repair_drain_events(&state, early, interval, false).len(), 1);
+    let elapsed = now + time::Duration::seconds(1200);
+    assert_eq!(crate::retry::repair_drain_events(&state, elapsed, interval, true).len(), 1);
 }
 
 /// An escalated entry records a deletion a snapshot cannot replay: only a
@@ -4499,6 +4511,27 @@ fn test_reconcile_adds_missing_peer_rules_to_existing_config() {
 /// secret key, so the plan dropped every user and a status change or secret
 /// rotation committed while a peer was unreachable never reached it. The
 /// credentials now come from a separate store read; SRInfo stays secret-free.
+#[test]
+fn retry_snapshot_includes_committed_user_before_cache_refresh() {
+    let mut credentials = SiteReplicationIamCredentials::default();
+    credentials.users.insert(
+        "created-on-peer".into(),
+        SiteReplicationUserCredential {
+            secret_key: "fixture-only".into(),
+            status: rustfs_madmin::AccountStatus::Enabled,
+            updated_at: Some(OffsetDateTime::UNIX_EPOCH),
+        },
+    );
+    let plan = crate::retry::retry_snapshot_plan(SRInfo::default(), &credentials).expect("retry plan");
+    assert_eq!(plan.iam_items.len(), 1);
+    let item = &plan.iam_items[0];
+    let user = item.iam_user.as_ref().expect("committed user");
+    assert_eq!(user.access_key, "created-on-peer");
+    assert!(!user.is_delete_req);
+    assert_eq!(item.updated_at, Some(OffsetDateTime::UNIX_EPOCH));
+    assert!(user.user_req.as_ref().is_some_and(|req| req.secret_key == "fixture-only"));
+}
+
 #[test]
 fn test_bootstrap_plan_carries_users_from_the_credential_snapshot() {
     let mut info = SRInfo::default();

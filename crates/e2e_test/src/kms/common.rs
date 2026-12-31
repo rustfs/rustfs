@@ -401,7 +401,11 @@ pub async fn test_kms_key_management(env: &RustFSTestEnvironment) -> Result<(), 
     let response = admin_ok(env, http::Method::GET, "/rustfs/admin/v5/kmsKeys", None).await?;
     let listed: serde_json::Value = serde_json::from_str(&response)?;
     let keys = listed["kmsKeys"].as_array().ok_or("missing KMS keys")?;
-    assert!(keys.iter().any(|key| key["name"] == name), "created key not found in list");
+    let created = keys
+        .iter()
+        .find(|key| key["name"] == name)
+        .ok_or("created key not found in list")?;
+    assert!(created["version"].as_u64().is_some_and(|version| version > 0));
     Ok(())
 }
 

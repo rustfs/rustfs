@@ -843,7 +843,7 @@
       },
       "post": {
         "operationId": "CreateUser",
-        "description": "Create an enabled local user. Existing identities return 409 USER_ALREADY_EXISTS. The optional requestId binds this deployment, caller, target, secret and explicit assignments. Only send initialAccess when CREATE_USER_INITIAL_ACCESS is advertised. Each selected group requires admin:AddUserToGroup and direct policies require admin:AttachUserOrGroupPolicy. All assignments become effective with the user, or none do. Requires admin:CreateUser, namespace locks and inactive site replication. The root user, caller, session parent and reserved identities are excluded. On a cluster, every member must acknowledge the committed revision. Initial assignments require a single server.",
+        "description": "Create an enabled local user. Existing identities return 409 USER_ALREADY_EXISTS. The optional requestId binds this deployment, caller, target, secret and explicit assignments. Only send initialAccess when CREATE_USER_INITIAL_ACCESS is advertised. Each selected group requires admin:AddUserToGroup and direct policies require admin:AttachUserOrGroupPolicy. All assignments become effective with the user, or none do. Requires admin:CreateUser, namespace locks and a stable topology. With active site replication, omit initialAccess. Creation queues a durable IAM snapshot for each remote site. The root user, caller, session parent and reserved identities are excluded. On a cluster, every member must acknowledge the committed revision. Initial assignments require a single server.",
         "parameters": [
           {"name": "userId", "in": "query", "required": true, "schema": {"type": "string", "minLength": 1, "description": "A regular IAM access key of 3 to 250 UTF-8 bytes, leaving room for the policy mapping suffix."}},
           {"name": "requestId", "in": "query", "required": false, "schema": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}}
@@ -2407,12 +2407,13 @@
           {
             "name": "view",
             "in": "query",
-            "description": "ARN lists enabled configured targets registered on this instance. Registration does not indicate connectivity. If the runtime is unavailable, configured targets cannot be used as evidence. No request probes a target.",
+            "description": "ARN lists enabled configured targets registered on this instance. Registration does not indicate connectivity. If the runtime is unavailable, configured targets cannot be used as evidence. Only the explicit ONLINE view checks connectivity and returns the reachable subset of registered targets visible to the caller.",
             "schema": {
               "type": "string",
               "enum": [
                 "FULL",
-                "ARN"
+                "ARN",
+                "ONLINE"
               ],
               "default": "FULL"
             }
@@ -3738,7 +3739,7 @@
       "/pools": {
         "get": {
           "operationId": "ListPools",
-          "description": "Requires admin:ServerInfo or admin:Decommission. List by stable pool name. OPERATIONS includes a topology revision, maintenance, this page's decommissions and separately authorized rebalance progress. Progress changes do not invalidate the topology cursor. Only AVAILABLE sections provide data.",
+          "description": "Requires admin:ServerInfo or admin:Decommission. List by stable pool name. OPERATIONS includes a topology revision, maintenance, this page's decommissions and separately authorized rebalance progress. Progress changes do not invalidate the topology cursor. Only AVAILABLE sections provide data. DETAIL returns one unpaginated snapshot with capacity or evacuation counters and opaque pool names. It requires admin:Decommission and admin:Rebalance and cannot be combined with other query parameters.",
           "parameters": [
             {
               "name": "filter",
@@ -3755,7 +3756,8 @@
                 "type": "string",
                 "enum": [
                   "BASIC",
-                  "OPERATIONS"
+                  "OPERATIONS",
+                  "DETAIL"
                 ],
                 "default": "BASIC"
               }
@@ -3786,7 +3788,7 @@
               "content": {
                 "application/json": {
                   "schema": {
-                    "$ref": "#/components/schemas/ListPoolsResponse"
+                    "oneOf": [{"$ref": "#/components/schemas/ListPoolsResponse"}, {"$ref": "#/components/schemas/PoolDetailSnapshot"}]
                   }
                 }
               }
@@ -4026,9 +4028,10 @@
                 "format": "uuid"
               }
             },
-            {"name":"view","in":"query","schema":{"type":"string","enum":["AUTOMATIC"]},"description":"Read the exact automatic worker on its owning node. Requires bucket and object together. Paging and cancellation are unavailable for this view."},
-            {"name":"bucket","in":"query","schema":{"type":"string","minLength":3,"maxLength":63},"description":"Only for AUTOMATIC."},
-            {"name":"object","in":"query","schema":{"type":"string","minLength":1,"maxLength":1024},"description":"Exact UTF-8 object key for AUTOMATIC. Maximum 1024 bytes."},
+            {"name":"view","in":"query","schema":{"type":"string","enum":["AUTOMATIC","REPAIR"]},"description":"Read a local automatic worker or the redacted drive observations for one version of an admitted job. Both views require bucket and object and disallow paging."},
+            {"name":"bucket","in":"query","schema":{"type":"string","minLength":3,"maxLength":63},"description":"Only for AUTOMATIC or REPAIR."},
+            {"name":"object","in":"query","schema":{"type":"string","minLength":1,"maxLength":1024},"description":"Exact UTF-8 object key for AUTOMATIC or REPAIR. Maximum 1024 bytes."},
+            {"name":"versionId","in":"query","schema":{"type":"string","minLength":1,"maxLength":1024},"description":"Required only for REPAIR. Maximum 1024 bytes."},
             {
               "name": "pageSize",
               "in": "query",
@@ -5542,6 +5545,9 @@
       "/poolMaintenance": {
         "get": {
           "operationId": "GetPoolMaintenance",
+          "parameters": [
+            {"in": "query", "name": "view", "schema": {"type": "string", "enum": ["DETAIL"]}, "description": "Include live pool geometry and peer reachability without the configuration file path or configuration hashes."}
+          ],
           "description": "Requires admin:ServerInfo or admin:Decommission. Read the persisted maintenance window and its affected pools. Owner information is redacted.",
           "responses": {
             "200": {
@@ -5606,8 +5612,9 @@
         },
         "get": {
           "operationId": "ListDecommissions",
-          "description": "Requires admin:ServerInfo or admin:Decommission. Read per-pool records by stable name. The cursor is bound to the topology and matching record identities, independent of progress.",
+          "description": "Requires admin:ServerInfo or admin:Decommission. Read per-pool records by stable name. The cursor is bound to the topology and matching record identities, independent of progress. DETAIL returns one unpaginated snapshot with capacity or evacuation counters and opaque pool names. It requires admin:Decommission and admin:Rebalance and cannot be combined with other query parameters.",
           "parameters": [
+            {"name": "view", "in": "query", "schema": {"type": "string", "enum": ["BASIC", "DETAIL"], "default": "BASIC"}},
             {
               "name": "pool",
               "in": "query",
@@ -5642,7 +5649,7 @@
               "content": {
                 "application/json": {
                   "schema": {
-                    "$ref": "#/components/schemas/ListDecommissionsResponse"
+                    "oneOf": [{"$ref": "#/components/schemas/ListDecommissionsResponse"}, {"$ref": "#/components/schemas/PoolDetailSnapshot"}]
                   }
                 }
               }
@@ -7444,7 +7451,8 @@
       "/rebalance": {
         "get": {
           "operationId": "GetRebalance",
-          "description": "Requires admin:Rebalance independently of the pool inventory. A historical pool reference is local to that run and never identifies a current pool.",
+          "description": "Requires admin:Rebalance independently of the pool inventory. A historical pool reference is local to that run and never identifies a current pool. DETAIL reports usage at the start of the run and its progress counters. It never attributes current drives to historical pool indexes. No detail is returned before the first run.",
+          "parameters": [{"name": "view", "in": "query", "schema": {"type": "string", "enum": ["BASIC", "DETAIL"], "default": "BASIC"}}],
           "responses": {
             "200": {
               "description": "Authorized snapshot.",
@@ -10390,7 +10398,7 @@
     "/siteResyncs": {
       "post": {
         "operationId": "CreateSiteResync",
-        "description": "Requires admin:SiteReplicationResync on a single-node deployment. Use the same optional requestId to recover a previous response without starting more work. Admits one active resync per remote deployment. Only targets named by the site replication rules are eligible.",
+        "description": "Requires admin:SiteReplicationResync and revisioned writes. Use the same optional requestId to recover a previous response without starting more work. Admits one active resync per remote deployment. Only targets named by the site replication rules are eligible.",
         "parameters": [
           {
             "name": "requestId",
@@ -10436,7 +10444,7 @@
     "/siteResyncs/{resync}:cancel": {
       "post": {
         "operationId": "CancelSiteResync",
-        "description": "Requires admin:SiteReplicationResync on a single-node deployment. Use the same optional requestId to recover a previous response without starting more work. Stops only the named active resync at its current etag. Read the run again if its generation, manifest or phase changes.",
+        "description": "Requires admin:SiteReplicationResync and revisioned writes. Use the same optional requestId to recover a previous response without starting more work. Stops only the named active resync at its current etag. Read the run again if its generation, manifest or phase changes.",
         "parameters": [
           {
             "name": "resync",
@@ -10516,7 +10524,7 @@
     "/siteReplication:rotateServiceAccount": {
       "post": {
         "operationId": "RotateSiteServiceAccount",
-        "description": "Requires admin:SiteReplicationOperation. Supported only on a single-node deployment. Submit a signed JSON object of at most 16 KiB with the current siteReplication etag. Incomplete peer sets are rejected before the service account changes. A pending rotation keeps its original credentials across restarts and completes only after each peer confirms the handoff. Retry with the same requestId and arguments to read the original operation. The service keeps up to 256 unexpired receipts for 30 days and rejects new rotations if full. The operation is not cancelable.",
+        "description": "Requires admin:SiteReplicationOperation. Supported only and revisioned writes. Submit a signed JSON object of at most 16 KiB with the current siteReplication etag. Incomplete peer sets are rejected before the service account changes. A pending rotation keeps its original credentials across restarts and completes only after each peer confirms the handoff. Retry with the same requestId and arguments to read the original operation. The service keeps up to 256 unexpired receipts for 30 days and rejects new rotations if full. The operation is not cancelable.",
         "requestBody": {
           "required": true,
           "content": {
@@ -10556,7 +10564,7 @@
     "/replicationSites/{site}": {
       "patch": {
         "operationId": "UpdateReplicationSite",
-        "description": "Requires admin:SiteReplicationAdd. Single-node deployments only. Use the member etag, an exact comma-separated top-level field mask without duplicates, and a signed JSON object of at most 16 KiB. Establish changed origins first through the existing management registration on every site. This method confirms management and S3 deployment identity again before applying the member edit. Submit S3 moves separately from renames or options. A pending move is resumed by the existing endpoint-refresh journal. Reuse requestId and the original arguments to read a committed result without another edit.",
+        "description": "Requires admin:SiteReplicationAdd. Requires revisioned writes on all participating nodes. Use the member etag, an exact comma-separated top-level field mask without duplicates, and a signed JSON object of at most 16 KiB. Establish changed origins first through the existing management registration on every site. This method confirms management and S3 deployment identity again before applying the member edit. Submit S3 moves separately from renames or options. A pending move is resumed by the existing endpoint-refresh journal. Reuse requestId and the original arguments to read a committed result without another edit.",
         "parameters": [
           {
             "name": "site",
@@ -10714,6 +10722,12 @@
               "type": "string",
               "pattern": "^\"[a-f0-9]{64}\"$"
             }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "description": "Allow removal despite a lifecycle configuration reference. Persisted object versions still prevent deletion.",
+            "schema": {"type": "boolean", "default": false}
           },
           {
             "name": "requestId",
@@ -11206,7 +11220,7 @@
     "/siteReplication:removeSites": {
       "post": {
         "operationId": "RemoveReplicationSites",
-        "description": "Requires admin:SiteReplicationRemove. Send signed JSON of at most 16 KiB. Every site must be single-node and advertise acknowledged cleanup for all participants. First validate the selected deployments and current topology etag with validateOnly set to true. The inline preview makes no changes. To confirm, submit the same selection and etag with validateOnly set to false and the returned planId. The plan is bound to the caller and protocol. Unavailable sites cannot be forcibly retired with this method. The server never falls back to legacy removal. Retain the UUIDv4 requestId to resume an interrupted operation. Terminal receipts are retained for 30 days with a limit of 32 unexpired entries.",
+        "description": "Requires admin:SiteReplicationRemove. Send signed JSON of at most 16 KiB. Every site must advertise acknowledged cleanup for all participants. First validate the selected deployments and current topology etag with validateOnly set to true. The inline preview makes no changes. To confirm, submit the same selection and etag with validateOnly set to false and the returned planId. The plan is bound to the caller and protocol. Unavailable sites cannot be forcibly retired with this method. The server never falls back to legacy removal. Retain the UUIDv4 requestId to resume an interrupted operation. Terminal receipts are retained for 30 days with a limit of 32 unexpired entries.",
         "requestBody": {
           "required": true,
           "content": {
@@ -11255,7 +11269,7 @@
     "/siteReplication:addSites": {
       "post": {
         "operationId": "AddReplicationSites",
-        "description": "Requires admin:SiteReplicationAdd on a single-node deployment. Send signed JSON of at most 16 KiB. Register the S3 and management origins of every site before joining. Include all existing remote sites unchanged and at least one new remote site. The local site may be omitted. Supply the S3 CA as dataCaCertPem when needed. The management CA comes from the verified registration. Credentials are write-only. Retain the UUIDv4 requestId to read the original result after a disconnect. Reusing it never repeats the join. Terminal receipts are retained for 30 days with a limit of 32 live entries.",
+        "description": "Requires admin:SiteReplicationAdd and revisioned writes. Send signed JSON of at most 16 KiB. Register the S3 and management origins of every site before joining. Include all existing remote sites unchanged and at least one new remote site. The local site may be omitted. Supply the S3 CA as dataCaCertPem when needed. The management CA comes from the verified registration. Credentials are write-only. Retain the UUIDv4 requestId to read the original result after a disconnect. Reusing it never repeats the join. Terminal receipts are retained for 30 days with a limit of 32 live entries.",
         "requestBody": {
           "required": true,
           "content": {
@@ -16270,6 +16284,8 @@
         "properties": {"name": {"type": "string"}, "arn": {"type": "string"}, "source": {"type": "object", "required": ["provider", "bucket"], "properties": {"provider": {"type": "string"}, "bucket": {"type": "string"}, "endpoint": {"type": "string"}, "region": {"type": "string"}}}, "state": {"type": "string", "enum": ["UNKNOWN"]}, "etag": {"type": "string"}, "referenceCount": {"type": "integer", "minimum": 0}, "options": {"type": "object", "required": ["replicationSync"], "properties": {
 "skipTlsVerify": {"type": "boolean"},
 "hasCaCert": {"type": "boolean"},
+"deploymentId": {"type": "string"},
+"accessKeyFingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
 "hasCredentials": {"type": "boolean"},"replicationSync": {"type": "boolean"}, "healthCheckDuration": {"type":"string","pattern":"^(0|[1-9][0-9]*)$"}, "storageClass": {"type":"string"}, "bandwidthLimit":{"type":"integer","minimum":0}, "disableProxy":{"type":"boolean"}, "path":{"type":"string"}, "adminEndpoint": {"type": "string", "format": "uri"}}}}
       },
       "ListReplicationTargetsResponse": {
@@ -16535,6 +16551,7 @@
             }
           }
         },
+        "PoolDetailSnapshot": {"type": "object", "required": ["pools", "snapshotEtag"], "properties": {"snapshotEtag": {"type": "string"}, "pools": {"type": "array", "items": {"type": "object", "required": ["id", "name", "cmdline", "status"], "properties": {"id": {"type": "integer", "minimum": 0}, "name": {"type": "string", "pattern": "^pools/[0-9a-f]{64}$"}, "cmdline": {"type": "string"}, "status": {"type": "string"}, "decommissionInfo": {"type": ["object", "null"]}}}}}},
         "ListPoolsResponse": {
           "type": "object",
           "additionalProperties": false,
@@ -16686,6 +16703,7 @@
             "etag": {
               "$ref": "#/components/schemas/Etag"
             },
+            "maintenanceActive": {"type": "boolean"},
             "candidateVolumes": {
               "type": "array",
               "items": {
@@ -16878,6 +16896,7 @@
                 }
               }
             },
+            "repairEvidence": {"$ref":"#/components/schemas/HealRepairEvidence"},
             "taskIdDigest": {"type":"string","pattern":"^[0-9a-f]{64}$","description":"Lowercase SHA-256 of the admitted task UUID in its canonical UTF-8 representation. For correlation only."},
             "bucket": {
               "type": "string",
@@ -16919,6 +16938,63 @@
             "etag"
           ]
         },
+        "HealDriveObservation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "OK",
+                "ISSUE",
+                "UNKNOWN"
+              ]
+            },
+            "driveDigest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "serverDigest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "endpointDigest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        },
+        "HealRepairEvidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "targetDigest",
+            "before",
+            "after"
+          ],
+          "properties": {
+            "targetDigest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "SHA-256 of the compact UTF-8 JSON array of bucket, object, and version."
+            },
+            "before": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/HealDriveObservation"
+              }
+            },
+            "after": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/HealDriveObservation"
+              }
+            }
+          }
+        },
         "CreateHealJobRequest": {
           "type": "object",
           "additionalProperties": false,
@@ -16936,6 +17012,11 @@
             },
             "options": {
               "$ref": "#/components/schemas/HealJobOptions"
+            },
+            "requireNew": {
+              "type": "boolean",
+              "default": false,
+              "description": "Reject admission to an existing scan. Cannot be combined with forceStart."
             },
             "forceStart": {
               "type": "boolean"
@@ -17613,6 +17694,50 @@
             "pendingCommit"
           ],
           "properties": {
+            "deploymentId": {"type": "string", "format": "uuid"},
+            "activePoolCount": {"type": "integer", "minimum": 1},
+            "activePools": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "poolIndex": {"type": "integer"},
+                  "cmdLine": {"type": "string"},
+                  "setCount": {"type": "integer"},
+                  "drivesPerSet": {"type": "integer"},
+                  "parityDrives": {"type": "integer"},
+                  "dataDrives": {"type": "integer"},
+                  "endpointCount": {"type": "integer"},
+                  "localEndpointCount": {"type": "integer"},
+                  "hosts": {"type": "array", "items": {"type": "string"}},
+                  "decommissioned": {"type": "boolean"},
+                  "decommissionComplete": {"type": "boolean"},
+                  "unresolvedEntries": {"type": "integer"},
+                  "hostFailureRisk": {"type": "boolean"}
+                }
+              }
+            },
+            "configFileExists": {"type": "boolean"},
+            "configFileLocked": {"type": "boolean"},
+            "configFileChanged": {"type": "boolean"},
+            "peers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "endpoint": {"type": "string"},
+                  "isLocal": {"type": "boolean"},
+                  "reachable": {"type": "boolean"},
+                  "maintenanceActive": {"type": "boolean"},
+                  "topologyGeneration": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}
+                }
+              }
+            },
+            "configLocked": {"type": "boolean"},
+            "processPid": {"type": "integer", "minimum": 1, "description": "Serving process identifier on a live read."},
+            "topologyGeneration": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$", "description": "Serving node's observed topology revision."},
             "activeVolumes": {
               "type": "array",
               "items": {"type": "string"},
@@ -18230,6 +18355,7 @@
             "enabled"
           ],
           "properties": {
+            "operationSummary": {"type": "object", "required": ["pendingRetries", "failedRetries"], "properties": {"pendingRetries": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "failedRetries": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "serviceAccountFingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "pendingOperation": {"type": "object", "required": ["kind"], "properties": {"kind": {"type": "string"}, "id": {"type": "string"}}}}},
             "name": {
               "type": "string",
               "const": "siteReplication"
@@ -18391,6 +18517,7 @@
             "state"
           ],
           "properties": {
+            "inventoryMaxima": {"type": "object", "required": ["buckets", "users", "groups", "policies", "ilmExpiryRules"], "properties": {"buckets": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "users": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "groups": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "policies": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}, "ilmExpiryRules": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}}},
             "name": {
               "type": "string",
               "const": "siteReplication/status"
@@ -19674,6 +19801,7 @@
             "pendingTerminalReload"
           ],
           "properties": {
+            "detail": {"type": "object", "required": ["id", "pools", "stopPropagation", "usageBasis"], "properties": {"usageBasis": {"const": "AT_START"}, "id": {"type": "string"}, "pools": {"type": "array", "items": {"type": "object", "required": ["id", "status", "used", "stopping"]}}, "stopPropagation": {"type": "object", "required": ["failedPeers", "terminalReloadFailedPeers", "pendingTerminalReload"]}}},
             "name": {
               "type": "string",
               "const": "rebalance"
@@ -23181,6 +23309,11 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "bindSite": {
+            "type": "string",
+            "pattern": "^replicationSites/[0-9a-f-]{36}$",
+            "description": "Transfer an ordinary target to the named remote site. Requires SiteReplicationOperation, a matching S3 endpoint and replacement credentials. Operator targets may be rebound to the same verified deployment after an address change. Site-managed rules and credentials remain protected."
+          },
           "source": {
             "type": "object",
             "additionalProperties": false,

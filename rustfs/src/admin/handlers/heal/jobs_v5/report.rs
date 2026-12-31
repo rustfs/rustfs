@@ -72,6 +72,7 @@ pub(super) struct Page {
     view: Option<String>,
     bucket: Option<String>,
     object: Option<String>,
+    version_id: Option<String>,
 }
 
 // Only the bounded, redacted observations go in the authenticated cursor.
@@ -173,6 +174,29 @@ pub(super) struct Window {
 }
 
 impl Page {
+    pub(super) fn repair_target(&self) -> S3Result<Option<(&str, &str, &str)>> {
+        if self.view.as_deref() != Some("REPAIR") {
+            if self.version_id.is_some() {
+                return Err(rustfs_s3_types::s3_error!(InvalidArgument));
+            }
+            return Ok(None);
+        }
+        match (self.bucket.as_deref(), self.object.as_deref(), self.version_id.as_deref()) {
+            (Some(bucket), Some(object), Some(version))
+                if self.page_size.is_none()
+                    && self.page_token.is_none()
+                    && !bucket.is_empty()
+                    && [object, version]
+                        .iter()
+                        .all(|s| !s.is_empty() && s.len() <= 1024 && !s.contains('\0')) =>
+            {
+                validate_heal_target(bucket, object)?;
+                Ok(Some((bucket, object, version)))
+            }
+            _ => Err(rustfs_s3_types::s3_error!(InvalidArgument)),
+        }
+    }
+
     pub(super) fn automatic_target(&self) -> S3Result<Option<(&str, &str)>> {
         match (self.view.as_deref(), self.bucket.as_deref(), self.object.as_deref()) {
             (None, None, None) => Ok(None),

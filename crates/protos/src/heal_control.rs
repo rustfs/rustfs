@@ -94,6 +94,10 @@ pub struct StartCommand {
     object_prefix: Option<String>,
     object_version_id: Option<String>,
     force_start: bool,
+    // Omit the default for existing peers. Older decoders must reject an
+    // exclusive start instead of treating it as an ordinary mergeable one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    require_new: bool,
     priority: Priority,
     pool_index: Option<u64>,
     set_index: Option<u64>,
@@ -120,6 +124,7 @@ impl TryFrom<HealChannelRequest> for StartCommand {
             object_prefix: request.object_prefix,
             object_version_id: request.object_version_id,
             force_start: request.force_start,
+            require_new: false,
             priority: request.priority.into(),
             pool_index: request
                 .pool_index
@@ -204,6 +209,7 @@ pub enum Command {
 pub enum ExecutableCommand {
     Start {
         request: HealChannelRequest,
+        require_new: bool,
     },
     Query {
         heal_path: String,
@@ -244,14 +250,18 @@ impl Envelope {
     }
 
     pub fn start(request: HealChannelRequest, metadata: RequestMetadata) -> Result<Self, String> {
+        Self::start_with_admission(request, metadata, false)
+    }
+
+    pub fn start_with_admission(
+        request: HealChannelRequest,
+        metadata: RequestMetadata,
+        require_new: bool,
+    ) -> Result<Self, String> {
         let request_id = request.id.clone();
-        Self::new(
-            request_id,
-            metadata,
-            Command::Start {
-                request: request.try_into()?,
-            },
-        )
+        let mut request = StartCommand::try_from(request)?;
+        request.require_new = require_new;
+        Self::new(request_id, metadata, Command::Start { request })
     }
 
     pub fn query(
@@ -299,6 +309,9 @@ impl Envelope {
             return Err("heal control request lifetime exceeds limit".to_string());
         }
         match &self.command {
+            Command::Start { request } if request.force_start && request.require_new => {
+                return Err("exclusive start cannot force a restart".to_string());
+            }
             Command::Start { .. } => {}
             Command::Query { client_token, .. } if client_token.is_empty() => {
                 return Err("heal control client token is empty".to_string());
@@ -325,6 +338,7 @@ impl Envelope {
     pub fn into_execution(self) -> Result<(String, u64, ExecutableCommand), String> {
         let command = match self.command {
             Command::Start { request } => ExecutableCommand::Start {
+                require_new: request.require_new,
                 request: request.into_channel_request(self.request_id.clone())?,
             },
             Command::Query {
@@ -701,6 +715,18 @@ mod tests {
     }
 
     #[test]
+    fn exclusive_start_survives_transport_and_rejects_forced_restart() {
+        let mut request = test_request(uuid::Uuid::new_v4().to_string());
+        request.force_start = false;
+        let envelope = Envelope::start_with_admission(request.clone(), metadata(1, 7), true).unwrap();
+        let wire = super::encode_envelope(&envelope).unwrap();
+        let (_, _, command) = super::decode_envelope(&wire).unwrap().into_execution().unwrap();
+        assert!(matches!(command, ExecutableCommand::Start { require_new: true, .. }));
+        request.force_start = true;
+        assert!(Envelope::start_with_admission(request, metadata(1, 7), true).is_err());
+    }
+
+    #[test]
     fn v2_start_round_trips_no_lock() {
         for no_lock in [None, Some(false), Some(true)] {
             let request_id = uuid::Uuid::new_v4().to_string();
@@ -710,7 +736,14 @@ mod tests {
             let envelope = Envelope::start(request, metadata(1, 7)).expect("v2 start should encode nolock");
             let encoded = super::encode_envelope(&envelope).expect("v2 start should serialize");
             let decoded = super::decode_envelope(&encoded).expect("v2 start should deserialize");
-            let (_, _, ExecutableCommand::Start { request }) = decoded.into_execution().expect("v2 start command should decode")
+            let (
+                _,
+                _,
+                ExecutableCommand::Start {
+                    request,
+                    require_new: false,
+                },
+            ) = decoded.into_execution().expect("v2 start command should decode")
             else {
                 panic!("expected start command");
             };

@@ -42,6 +42,12 @@ fn unavailable() -> S3Error {
     s3_error!(ServiceUnavailable)
 }
 
+fn credentials_rejected() -> S3Error {
+    let mut error = S3Error::new(S3ErrorCode::Custom("TierInvalidCredentials".into()));
+    error.set_status_code(StatusCode::BAD_REQUEST);
+    error
+}
+
 fn conflict(code: &'static str) -> S3Error {
     let mut error = S3Error::new(S3ErrorCode::Custom(code.into()));
     error.set_status_code(StatusCode::CONFLICT);
@@ -139,6 +145,8 @@ struct UpdateQuery {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DeleteQuery {
     etag: String,
+    #[serde(default)]
+    force: bool,
     request_id: Option<String>,
 }
 
@@ -234,6 +242,7 @@ fn render(config: &TierConfig, etag: Option<String>) -> Value {
 fn update_error(err: TierConfigUpdateError) -> S3Error {
     match err {
         TierConfigUpdateError::StaleRevision => etag_mismatch(),
+        TierConfigUpdateError::Mutation(err) if err.code == ERR_TIER_INVALID_CREDENTIALS.code => credentials_rejected(),
         TierConfigUpdateError::Mutation(err) if err.code == ERR_TIER_ALREADY_EXISTS.code => conflict("TierAlreadyExists"),
         TierConfigUpdateError::Mutation(err) if err.code == ERR_TIER_NOT_FOUND.code => s3_error!(NoSuchKey),
         // The final reference proof runs during publication, after the initial backend checks.
@@ -268,7 +277,7 @@ impl MethodKind {
 enum Change {
     Add(Box<TierConfig>, bool),
     Edit(String, Box<Update>),
-    Remove(Vec<Reference>),
+    Remove(Vec<Reference>, bool),
     Proof(String, Uuid, String),
 }
 
@@ -396,7 +405,7 @@ impl Change {
                     })?;
                 return Ok(reads_v5::mutation(store.id, &tier, id, next.phase()));
             }
-            Self::Remove(refs) => {
+            Self::Remove(refs, force) => {
                 let (rows, stamp) = TierConfigMgr::list_with_revision(store.clone())
                     .await
                     .map_err(|_| unavailable())?;
@@ -408,7 +417,7 @@ impl Change {
                         Ok(rows[index].name.clone())
                     })
                     .collect::<S3Result<Vec<_>>>()?;
-                TierConfigMgr::remove_if_current(&handle, store, names, revision)
+                TierConfigMgr::remove_if_current_with_force(&handle, store, names, revision, force)
                     .await
                     .map_err(update_error)?;
                 spawn_transition_tier_config_propagation("remove_tier");
@@ -513,6 +522,11 @@ impl Operation for UpdateTierV5Handler {
     }
 }
 
+fn removal_digest(refs: &[Reference], force: bool) -> S3Result<[u8; 32]> {
+    // Keep pre-existing non-forced request receipts replayable.
+    if force { digest(&(refs, true)) } else { digest(&refs) }
+}
+
 #[async_trait::async_trait]
 impl Operation for DeleteTierV5Handler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
@@ -529,7 +543,8 @@ impl Operation for DeleteTierV5Handler {
             etag: query.etag,
         }];
         validate_refs(&refs)?;
-        commit(req, app, MethodKind::Delete, id, digest(&refs)?, Change::Remove(refs)).await
+        let binding = removal_digest(&refs, query.force)?;
+        commit(req, app, MethodKind::Delete, id, binding, Change::Remove(refs, query.force)).await
     }
 }
 
@@ -543,7 +558,7 @@ impl Operation for ClearTiersV5Handler {
         }
         validate_refs(&input.tiers)?;
         let id = request_id(input.request_id.as_deref())?;
-        commit(req, app, MethodKind::Clear, id, digest(&input.tiers)?, Change::Remove(input.tiers)).await
+        commit(req, app, MethodKind::Clear, id, digest(&input.tiers)?, Change::Remove(input.tiers, false)).await
     }
 }
 

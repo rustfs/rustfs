@@ -113,6 +113,10 @@ impl Job {
         AdminResourceScope::bucket_object(&self.bucket, &self.prefix)
     }
 
+    pub(super) fn covers(&self, bucket: &str, object: &str) -> bool {
+        self.bucket == bucket && object.starts_with(&self.prefix)
+    }
+
     pub(super) fn path(&self) -> String {
         encode_heal_control_path(&self.bucket, &self.prefix)
     }
@@ -210,8 +214,11 @@ impl Claim {
         Ok(())
     }
 
-    pub(super) fn admit(&mut self, result: HealAdmissionResult, token: &str) -> S3Result<()> {
+    pub(super) fn admit(&mut self, result: HealAdmissionResult, token: &str, require_new: bool) -> S3Result<()> {
         self.state = match result {
+            // Persist rejection before returning. A merged task belongs to
+            // another start and must never become this claim's cancel target.
+            HealAdmissionResult::Merged if require_new => Disposition::Rejected,
             HealAdmissionResult::Accepted | HealAdmissionResult::Merged => {
                 let id = canonical_id(token).ok_or_else(unavailable)?;
                 let job = self.job.as_mut().ok_or_else(unavailable)?;
@@ -333,6 +340,9 @@ mod tests {
         .unwrap();
         let key = Key::new(&access, CREATE, None);
         let job = Job::new(key, &input, 1);
+        assert!(job.covers("photos", "public/picture"));
+        assert!(!job.covers("other", "public/picture"));
+        assert!(!job.covers("photos", "private/picture"));
         let owner = access.caller();
         let claim = Claim::new(key, owner, digest(&input).unwrap(), Some(job));
         let saved = store.clone();
@@ -377,6 +387,32 @@ mod tests {
         assert!(key != Key::derive(Uuid::new_v4(), CREATE, owner, request));
         let input = Create::default().normalize().expect("cluster");
         let binding = digest(&input).expect("request");
+        assert_eq!(binding, create_binding(&input, false).unwrap());
+        let exclusive_binding = create_binding(&input, true).unwrap();
+        assert_ne!(binding, exclusive_binding);
+        let mut exclusive = Claim::new(key, owner, exclusive_binding, Some(Job::new(key, &input, 7)));
+        exclusive
+            .admit(HealAdmissionResult::Merged, &Uuid::new_v4().to_string(), true)
+            .unwrap();
+        let rejected: Claim = serde_json::from_slice(&serde_json::to_vec(&exclusive).unwrap()).unwrap();
+        rejected.validate(key).unwrap();
+        assert!(rejected.check(owner, binding).is_err());
+        assert!(matches!(rejected.state, Disposition::Rejected));
+        assert!(rejected.job().is_err());
+        let owned = Job::new(key, &input, 7);
+        let token = owned.token;
+        let mut fresh = Claim::new(key, owner, exclusive_binding, Some(owned));
+        fresh.admit(HealAdmissionResult::Accepted, &token.to_string(), true).unwrap();
+        assert_eq!(fresh.job().unwrap().token, token);
+        assert!(
+            Create {
+                require_new: true,
+                force_start: true,
+                ..Default::default()
+            }
+            .normalize()
+            .is_err()
+        );
         let job = Job::new(key, &input, 7);
         let mut claim = Claim::new(key, owner, binding, Some(job));
         let mut changed = input;
@@ -394,12 +430,12 @@ mod tests {
         );
         assert!(
             claim
-                .admit(HealAdmissionResult::Accepted, &Uuid::new_v4().to_string())
+                .admit(HealAdmissionResult::Accepted, &Uuid::new_v4().to_string(), false)
                 .is_err()
         );
         let existing = Uuid::new_v4();
         claim
-            .admit(HealAdmissionResult::Merged, &existing.to_string())
+            .admit(HealAdmissionResult::Merged, &existing.to_string(), false)
             .expect("merged generation");
         let snapshot = serde_json::to_vec(&claim).expect("encode admission");
         let stored: Claim = serde_json::from_slice(&snapshot).expect("read admission");

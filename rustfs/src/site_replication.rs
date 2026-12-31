@@ -1176,9 +1176,24 @@ pub(crate) async fn site_replication_inactive_on(store: Arc<ECStore>) -> S3Resul
 
 /// Keep the global state object locked through an IAM commit. The topology pin
 /// and the local lifecycle guard are acquired first, as for a standalone edit.
-pub(crate) async fn lock_inactive_site_replication(store: Arc<ECStore>) -> S3Result<WriteCommitGuard> {
+pub(crate) async fn lock_site_replication_for_iam(
+    store: Arc<ECStore>,
+    create_user: bool,
+    distributed: bool,
+) -> S3Result<WriteCommitGuard> {
     state_lock::with_site_replication_state_lock_on(store.clone(), move |guard| async move {
-        if guard.lock_lost_signal().is_none() || !site_replication_inactive_inner(store, true).await? || guard.is_lock_lost() {
+        if distributed && guard.lock_lost_signal().is_none() {
+            return Err(s3_error!(ServiceUnavailable));
+        }
+        if let Some(state) = read_iam_site_state(store, true).await?
+            && (state.removal_pending()
+                || state.pending_endpoint_refresh.is_some()
+                || state.pending_rotation.is_some()
+                || (state.enabled() && !create_user))
+        {
+            return Err(s3_error!(ServiceUnavailable));
+        }
+        if guard.is_lock_lost() {
             return Err(s3_error!(ServiceUnavailable));
         }
         Ok(guard)
@@ -1186,7 +1201,68 @@ pub(crate) async fn lock_inactive_site_replication(store: Arc<ECStore>) -> S3Res
     .await
 }
 
+/// Queue a snapshot before creating the user. The state lock stays held
+/// through the IAM commit and cache publication, so a worker cannot observe
+/// the request early. A failed commit only causes a redundant snapshot.
+/// Deletes must still use explicit tombstones and cannot use this path.
+pub(crate) async fn prepare_site_user_creation(store: Arc<ECStore>, guard: &WriteCommitGuard) -> S3Result<bool> {
+    use rustfs_site_replication::{SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH, record_iam_snapshot_retries};
+    let Some(mut state) = read_iam_site_state(store.clone(), true)
+        .await?
+        .filter(SiteReplicationState::enabled)
+    else {
+        return Ok(false);
+    };
+    let local = rustfs_site_replication::current_local_runtime_peer(&HOST, &state);
+    if store.id.is_nil()
+        || local.deployment_id != store.id.to_string()
+        || !state.peers.values().any(|peer| peer.deployment_id == local.deployment_id)
+        || guard.is_lock_lost()
+    {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    // A worker replaying the previous revision must not acknowledge this edit.
+    for event in &mut state.retry_queue {
+        if event.path == SITE_REPLICATION_RETRY_IAM_SNAPSHOT_PATH {
+            if event.failed {
+                return Err(s3_error!(ServiceUnavailable));
+            }
+            event.id = uuid::Uuid::new_v4().to_string();
+        }
+    }
+    if record_iam_snapshot_retries(&mut state, &local, "IAM user creation")? != 0 {
+        return Err(s3_error!(ServiceUnavailable));
+    }
+    let tx = RustfsConfigWriteTx {
+        store,
+        guard: guard.clone(),
+    };
+    rustfs_site_replication::persist_site_replication_state_no_lock(&tx, state)
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))?;
+    Ok(true)
+}
+
+// The scheduled snapshot survives an offline peer or interrupted request.
+// Bound the first attempt independently of the periodic recovery worker.
+pub(crate) async fn deliver_site_user_creation() {
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        rustfs_site_replication::drain_site_replication_iam_snapshot(&HOST),
+    )
+    .await;
+}
+
 async fn site_replication_inactive_inner(store: Arc<ECStore>, no_lock: bool) -> S3Result<bool> {
+    Ok(read_iam_site_state(store, no_lock).await?.is_none_or(|state| {
+        !state.enabled()
+            && !state.removal_pending()
+            && state.pending_endpoint_refresh.is_none()
+            && state.pending_rotation.is_none()
+    }))
+}
+
+async fn read_iam_site_state(store: Arc<ECStore>, no_lock: bool) -> S3Result<Option<SiteReplicationState>> {
     let opts = StorageObjectOptions {
         no_lock,
         suppress_read_repair: no_lock,
@@ -1194,11 +1270,11 @@ async fn site_replication_inactive_inner(store: Arc<ECStore>, no_lock: bool) -> 
     };
     let bytes = match read_config_preserve_empty_with_metadata_opts(store, state_lock::SITE_REPLICATION_STATE_PATH, &opts).await {
         Ok((bytes, _)) => bytes,
-        Err(StorageError::ConfigNotFound) => return Ok(true),
+        Err(StorageError::ConfigNotFound) => return Ok(None),
         Err(_) => return Err(s3_error!(ServiceUnavailable)),
     };
     let state = rustfs_site_replication::parse_site_replication_state(&bytes).map_err(|_| s3_error!(ServiceUnavailable))?;
-    Ok(!state.enabled() && !state.removal_pending() && state.pending_endpoint_refresh.is_none())
+    Ok(Some(state))
 }
 
 pub(crate) fn site_replication_edit_context() -> BoxFuture<'static, S3Result<(HashSet<String>, OperatorRuleContract)>> {

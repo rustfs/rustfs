@@ -474,6 +474,10 @@ fn target_at(row: &BucketMetadata, target: &BucketTarget, updated: OffsetDateTim
             "skipTlsVerify": target.skip_tls_verify,
             "hasCaCert": !target.ca_cert_pem.is_empty(),
             "hasCredentials": target.credentials.is_some(),
+            "deploymentId": target.deployment_id,
+            "accessKeyFingerprint": target.credentials.as_ref().map(|credentials| {
+                faster_hex::hex_string(&Sha256::digest(credentials.access_key.as_bytes()))
+            }),
             "healthCheckDuration": target.health_check_duration.as_nanos().to_string(),
             "storageClass": target.storage_class,
             "bandwidthLimit": target.bandwidth_limit,
@@ -1078,7 +1082,9 @@ mod tests {
             endpoint: "remote.test:9000".to_owned(),
             target_bucket: "destination".to_owned(),
             secure: true,
+            deployment_id: "peer-1".to_owned(),
             credentials: Some(Credentials {
+                access_key: "remote-access-id".to_owned(),
                 secret_key: "redacted".to_owned(),
                 ..Default::default()
             }),
@@ -1094,6 +1100,12 @@ mod tests {
         assert_eq!(projection["options"]["bandwidthLimit"], 1024);
         assert_eq!(projection["options"]["disableProxy"], true);
         assert_eq!(projection["source"]["endpoint"], "https://remote.test:9000");
+        assert_eq!(projection["options"]["deploymentId"], "peer-1");
+        assert_eq!(
+            projection["options"]["accessKeyFingerprint"],
+            faster_hex::hex_string(&Sha256::digest(b"remote-access-id"))
+        );
+        assert!(!projection.to_string().contains("remote-access-id"));
         assert!(!projection.to_string().contains("redacted"));
         item.endpoint = "https://user:redacted@remote.test".to_owned();
         assert!(target(&row, &item)["source"].get("endpoint").is_none());
