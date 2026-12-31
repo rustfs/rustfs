@@ -21,9 +21,7 @@ pub struct RestTableMetadataMaintenanceHandler {}
 #[async_trait::async_trait]
 impl Operation for RestTableMetadataMaintenanceHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::RunTableMaintenanceAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -42,9 +40,7 @@ pub struct GetTableMaintenanceConfigHandler {}
 #[async_trait::async_trait]
 impl Operation for GetTableMaintenanceConfigHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableLifecycleAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -62,9 +58,7 @@ pub struct PutTableMaintenanceConfigHandler {}
 #[async_trait::async_trait]
 impl Operation for PutTableMaintenanceConfigHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::SetTableLifecycleAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -83,9 +77,7 @@ pub struct GetTableMaintenanceJobHandler {}
 #[async_trait::async_trait]
 impl Operation for GetTableMaintenanceJobHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let job = job_id_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableLifecycleAction).await?;
@@ -107,9 +99,7 @@ pub struct GetTableMaintenanceSchedulerHandler {}
 #[async_trait::async_trait]
 impl Operation for GetTableMaintenanceSchedulerHandler {
     async fn call(&self, req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::GetTableLifecycleAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -127,9 +117,7 @@ pub struct RunTableMaintenanceWorkerHandler {}
 #[async_trait::async_trait]
 impl Operation for RunTableMaintenanceSchedulerHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::RunTableMaintenanceAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -153,9 +141,7 @@ pub struct RunTableMaintenanceSchedulerHandler {}
 #[async_trait::async_trait]
 impl Operation for RunTableMaintenanceWorkerHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::RunTableMaintenanceAction).await?;
         ensure_table_bucket_enabled_from_envelope(req.envelope(), &warehouse).await?;
@@ -195,9 +181,7 @@ pub struct HeartbeatTableMaintenanceJobHandler {}
 #[async_trait::async_trait]
 impl Operation for HeartbeatTableMaintenanceJobHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let job = job_id_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::RunTableMaintenanceAction).await?;
@@ -224,9 +208,7 @@ pub struct TableMaintenanceQuarantineHandler {}
 #[async_trait::async_trait]
 impl Operation for TableMaintenanceQuarantineHandler {
     async fn call(&self, mut req: AdminRequest, params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let warehouse = warehouse_from_params(&params)?;
-        let namespace = namespace_from_params(&params)?;
-        let table = table_name_from_params(&params)?;
+        let (warehouse, namespace, table) = table_path_from_params(&params)?;
         let job = job_id_from_params(&params)?;
         let resource = TableCatalogResource::table(&warehouse, &namespace, &table);
         authorize_table_catalog_resource_request(&req, &resource, AdminAction::RunTableMaintenanceAction).await?;

@@ -378,22 +378,26 @@ fn warehouse_from_params(params: &Params<'_, '_>) -> S3Result<String> {
     validate_warehouse_bucket_name(params.get("warehouse").unwrap_or(""))
 }
 
-fn namespace_from_params(params: &Params<'_, '_>) -> S3Result<crate::table_catalog::Namespace> {
-    namespace_from_path_value(params.get("namespace").unwrap_or(""))
+fn namespace_path_from_params(params: &Params<'_, '_>) -> S3Result<(String, crate::table_catalog::Namespace)> {
+    let warehouse = warehouse_from_params(params)?;
+    let namespace = namespace_from_path_value(params.get("namespace").unwrap_or(""))?;
+    Ok((warehouse, namespace))
 }
 
-fn table_name_from_params(params: &Params<'_, '_>) -> S3Result<String> {
+fn table_path_from_params(params: &Params<'_, '_>) -> S3Result<(String, crate::table_catalog::Namespace, String)> {
+    let (warehouse, namespace) = namespace_path_from_params(params)?;
     let table = params.get("table").unwrap_or("");
     crate::table_catalog::IdentifierSegment::parse(table.to_string())
         .map_err(|err| s3_error!(InvalidRequest, "invalid table name: {}", err))?;
-    Ok(table.to_string())
+    Ok((warehouse, namespace, table.to_string()))
 }
 
-fn view_name_from_params(params: &Params<'_, '_>) -> S3Result<String> {
+fn view_path_from_params(params: &Params<'_, '_>) -> S3Result<(String, crate::table_catalog::Namespace, String)> {
+    let (warehouse, namespace) = namespace_path_from_params(params)?;
     let view = params.get("view").unwrap_or("");
     crate::table_catalog::IdentifierSegment::parse(view.to_string())
         .map_err(|err| s3_error!(InvalidRequest, "invalid view name: {}", err))?;
-    Ok(view.to_string())
+    Ok((warehouse, namespace, view.to_string()))
 }
 
 fn ref_name_from_params(params: &Params<'_, '_>) -> S3Result<String> {
