@@ -18,9 +18,7 @@
 //! generated object, and removes the namespace before returning. It never
 //! accepts customer bucket or object names and keeps credentials local.
 
-use std::fs;
 use std::future::Future;
-use std::io::Read;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -811,56 +809,12 @@ pub fn validate_object_limits(
 }
 
 pub fn read_protected_object_credential(path: &Path) -> Result<Zeroizing<String>, ObjectPerformanceError> {
-    let metadata = fs::symlink_metadata(path).map_err(ObjectPerformanceError::Io)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(ObjectPerformanceError::InvalidCredential);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
-        if metadata.uid() != process_uid() || metadata.permissions().mode() & 0o077 != 0 {
-            return Err(ObjectPerformanceError::InvalidCredential);
-        }
-        let mut options = fs::OpenOptions::new();
-        options.read(true).custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-        let mut file = options.open(path).map_err(ObjectPerformanceError::Io)?;
-        let opened = file.metadata().map_err(ObjectPerformanceError::Io)?;
-        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
-            return Err(ObjectPerformanceError::InvalidCredential);
-        }
-        read_credential_value(&mut file)
-    }
-    #[cfg(not(unix))]
-    {
-        let mut file = fs::File::open(path).map_err(ObjectPerformanceError::Io)?;
-        read_credential_value(&mut file)
-    }
-}
+    use super::credential;
 
-fn read_credential_value(reader: &mut impl Read) -> Result<Zeroizing<String>, ObjectPerformanceError> {
-    let mut bytes = Vec::with_capacity(256);
-    reader
-        .take(4_097)
-        .read_to_end(&mut bytes)
-        .map_err(ObjectPerformanceError::Io)?;
-    if bytes.is_empty() || bytes.len() > 4_096 || bytes.contains(&0) {
-        return Err(ObjectPerformanceError::InvalidCredential);
-    }
-    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
-        bytes.pop();
-    }
-    let value = String::from_utf8(bytes).map_err(|_| ObjectPerformanceError::InvalidCredential)?;
-    if value.is_empty() || value.len() > 4_096 || value.trim() != value {
-        return Err(ObjectPerformanceError::InvalidCredential);
-    }
-    Ok(Zeroizing::new(value))
-}
-
-#[cfg(unix)]
-#[allow(unsafe_code)]
-fn process_uid() -> u32 {
-    // SAFETY: geteuid has no pointer arguments or caller preconditions.
-    unsafe { libc::geteuid() }
+    credential::read_transfer(path).map_err(|err| match err {
+        credential::Error::Invalid => ObjectPerformanceError::InvalidCredential,
+        credential::Error::Io(err) => ObjectPerformanceError::Io(err),
+    })
 }
 
 impl ObjectPerformanceRequest {

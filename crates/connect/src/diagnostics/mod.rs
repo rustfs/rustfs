@@ -38,6 +38,7 @@ macro_rules! define_collector_lease {
 }
 
 mod artifact;
+mod credential;
 mod health;
 mod inspect;
 mod job;

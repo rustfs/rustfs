@@ -20,7 +20,6 @@
 //! unique task key on both sites and deletes every version, including versions
 //! that arrive after cancellation or timeout during a bounded grace window.
 
-use std::fs;
 use std::future::Future;
 use std::io::Read;
 use std::path::Path;
@@ -840,29 +839,13 @@ pub fn validate_site_replication_limits(
 }
 
 pub fn read_protected_site_replication_credential(path: &Path) -> Result<Zeroizing<String>, SiteReplicationPerformanceError> {
-    let metadata = fs::symlink_metadata(path).map_err(SiteReplicationPerformanceError::Io)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(SiteReplicationPerformanceError::InvalidCredential);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
-        if metadata.uid() != process_uid() || metadata.permissions().mode() & 0o077 != 0 {
-            return Err(SiteReplicationPerformanceError::InvalidCredential);
-        }
-        let mut options = fs::OpenOptions::new();
-        options.read(true).custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-        let mut file = options.open(path).map_err(SiteReplicationPerformanceError::Io)?;
-        let opened = file.metadata().map_err(SiteReplicationPerformanceError::Io)?;
-        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
-            return Err(SiteReplicationPerformanceError::InvalidCredential);
-        }
-        read_credential(&mut file)
-    }
-    #[cfg(not(unix))]
-    {
-        read_credential(&mut fs::File::open(path).map_err(SiteReplicationPerformanceError::Io)?)
-    }
+    use super::credential;
+
+    let mut file = credential::open(path).map_err(|err| match err {
+        credential::Error::Invalid => SiteReplicationPerformanceError::InvalidCredential,
+        credential::Error::Io(err) => SiteReplicationPerformanceError::Io(err),
+    })?;
+    read_credential(&mut file)
 }
 
 fn read_credential(reader: &mut impl Read) -> Result<Zeroizing<String>, SiteReplicationPerformanceError> {
@@ -1271,13 +1254,6 @@ fn unix_now() -> Result<i64, SiteReplicationPerformanceError> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| SiteReplicationPerformanceError::InvalidRequest)?;
     i64::try_from(duration.as_secs()).map_err(|_| SiteReplicationPerformanceError::InvalidRequest)
-}
-
-#[cfg(unix)]
-#[allow(unsafe_code)]
-fn process_uid() -> u32 {
-    // SAFETY: geteuid has no pointer arguments or caller preconditions.
-    unsafe { libc::geteuid() }
 }
 
 #[cfg(test)]
