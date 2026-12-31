@@ -161,8 +161,8 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 use sysinfo::{Networks, System};
 use tokio::sync::mpsc;
@@ -1027,6 +1027,37 @@ fn collect_bucket_usage_zero_tombstone_metrics(
     zero_metrics
 }
 
+// Emit the final zero samples and retire the exact same series, including label order.
+struct ExpiringSeries<K, const N: usize> {
+    descriptors: &'static [&'static LazyLock<crate::MetricDescriptor>],
+    labels: fn(&K) -> [(&'static str, &str); N],
+}
+
+impl<K, const N: usize> ExpiringSeries<K, N> {
+    fn zeros(&self, tombstones: &HashMap<K, u8>) -> Vec<PrometheusMetric> {
+        let mut metrics = Vec::with_capacity(tombstones.len() * self.descriptors.len());
+        for key in tombstones.keys() {
+            let labels = (self.labels)(key);
+            for descriptor in self.descriptors {
+                let mut metric = PrometheusMetric::from_descriptor(descriptor, 0.0);
+                for (name, value) in labels {
+                    metric = metric.with_label_owned(name, value.to_owned());
+                }
+                metrics.push(metric);
+            }
+        }
+        metrics
+    }
+
+    fn retire(&self, key: &K) -> usize {
+        let labels = (self.labels)(key).map(|(name, value)| (name, Cow::Owned(value.to_owned())));
+        self.descriptors
+            .iter()
+            .map(|descriptor| retire_metric_series(&descriptor.get_full_metric_name(), &labels))
+            .sum()
+    }
+}
+
 fn audit_target_live_keys(stats: &[AuditTargetRuntimeStats]) -> HashSet<AuditTargetKey> {
     stats
         .iter()
@@ -1038,85 +1069,32 @@ fn audit_legacy_target_live_keys(stats: &[AuditTargetRuntimeStats]) -> HashSet<A
     stats.iter().map(|stat| stat.target.target_id.clone()).collect()
 }
 
+const AUDIT_LEGACY_SERIES: ExpiringSeries<AuditLegacyTargetKey, 1> = ExpiringSeries {
+    descriptors: &[
+        &AUDIT_FAILED_MESSAGES_MD,
+        &AUDIT_FAILED_STORE_LENGTH_MD,
+        &AUDIT_TARGET_QUEUE_LENGTH_MD,
+        &AUDIT_TOTAL_MESSAGES_MD,
+    ],
+    labels: |target_id| [(AUDIT_TARGET_ID_LABEL, target_id)],
+};
+
 fn collect_audit_legacy_zero_tombstone_metrics(zero_tombstones: &HashMap<AuditLegacyTargetKey, u8>) -> Vec<PrometheusMetric> {
-    if zero_tombstones.is_empty() {
-        return Vec::new();
-    }
-
-    let mut zero_metrics = Vec::with_capacity(zero_tombstones.len() * 4);
-    for target_id in zero_tombstones.keys() {
-        let target_id_label: Cow<'static, str> = Cow::Owned(target_id.clone());
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&AUDIT_FAILED_MESSAGES_MD, 0.0)
-                .with_label(AUDIT_TARGET_ID_LABEL, target_id_label.clone()),
-        );
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&AUDIT_FAILED_STORE_LENGTH_MD, 0.0)
-                .with_label(AUDIT_TARGET_ID_LABEL, target_id_label.clone()),
-        );
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&AUDIT_TARGET_QUEUE_LENGTH_MD, 0.0)
-                .with_label(AUDIT_TARGET_ID_LABEL, target_id_label.clone()),
-        );
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&AUDIT_TOTAL_MESSAGES_MD, 0.0).with_label(AUDIT_TARGET_ID_LABEL, target_id_label),
-        );
-    }
-
-    zero_metrics
+    AUDIT_LEGACY_SERIES.zeros(zero_tombstones)
 }
+
+const AUDIT_SERVER_SERIES: ExpiringSeries<AuditTargetKey, 2> = ExpiringSeries {
+    descriptors: &[
+        &AUDIT_FAILED_MESSAGES_BY_SERVER_MD,
+        &AUDIT_FAILED_STORE_LENGTH_BY_SERVER_MD,
+        &AUDIT_TARGET_QUEUE_LENGTH_BY_SERVER_MD,
+        &AUDIT_TOTAL_MESSAGES_BY_SERVER_MD,
+    ],
+    labels: |(server, target_id)| [(AUDIT_SERVER_LABEL, server), (AUDIT_TARGET_ID_LABEL, target_id)],
+};
 
 fn collect_audit_zero_tombstone_metrics(zero_tombstones: &HashMap<AuditTargetKey, u8>) -> Vec<PrometheusMetric> {
-    if zero_tombstones.is_empty() {
-        return Vec::new();
-    }
-
-    let mut zero_metrics = Vec::with_capacity(zero_tombstones.len() * 4);
-    for (server, target_id) in zero_tombstones.keys() {
-        let server_label: Cow<'static, str> = Cow::Owned(server.clone());
-        let target_id_label: Cow<'static, str> = Cow::Owned(target_id.clone());
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&AUDIT_FAILED_MESSAGES_BY_SERVER_MD, 0.0)
-                .with_label(AUDIT_SERVER_LABEL, server_label.clone())
-                .with_label(AUDIT_TARGET_ID_LABEL, target_id_label.clone()),
-        );
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&AUDIT_FAILED_STORE_LENGTH_BY_SERVER_MD, 0.0)
-                .with_label(AUDIT_SERVER_LABEL, server_label.clone())
-                .with_label(AUDIT_TARGET_ID_LABEL, target_id_label.clone()),
-        );
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&AUDIT_TARGET_QUEUE_LENGTH_BY_SERVER_MD, 0.0)
-                .with_label(AUDIT_SERVER_LABEL, server_label.clone())
-                .with_label(AUDIT_TARGET_ID_LABEL, target_id_label.clone()),
-        );
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&AUDIT_TOTAL_MESSAGES_BY_SERVER_MD, 0.0)
-                .with_label(AUDIT_SERVER_LABEL, server_label)
-                .with_label(AUDIT_TARGET_ID_LABEL, target_id_label),
-        );
-    }
-
-    zero_metrics
-}
-
-fn retire_audit_legacy_target_metric_series(target_id: &str) -> usize {
-    let labels = [(AUDIT_TARGET_ID_LABEL, Cow::Owned(target_id.to_string()))];
-    retire_metric_series(&AUDIT_FAILED_MESSAGES_MD.get_full_metric_name(), &labels)
-        + retire_metric_series(&AUDIT_FAILED_STORE_LENGTH_MD.get_full_metric_name(), &labels)
-        + retire_metric_series(&AUDIT_TARGET_QUEUE_LENGTH_MD.get_full_metric_name(), &labels)
-        + retire_metric_series(&AUDIT_TOTAL_MESSAGES_MD.get_full_metric_name(), &labels)
-}
-
-fn retire_audit_target_metric_series(server: &str, target_id: &str) -> usize {
-    let server_labels = [
-        (AUDIT_SERVER_LABEL, Cow::Owned(server.to_string())),
-        (AUDIT_TARGET_ID_LABEL, Cow::Owned(target_id.to_string())),
-    ];
-    retire_metric_series(&AUDIT_FAILED_MESSAGES_BY_SERVER_MD.get_full_metric_name(), &server_labels)
-        + retire_metric_series(&AUDIT_FAILED_STORE_LENGTH_BY_SERVER_MD.get_full_metric_name(), &server_labels)
-        + retire_metric_series(&AUDIT_TARGET_QUEUE_LENGTH_BY_SERVER_MD.get_full_metric_name(), &server_labels)
-        + retire_metric_series(&AUDIT_TOTAL_MESSAGES_BY_SERVER_MD.get_full_metric_name(), &server_labels)
+    AUDIT_SERVER_SERIES.zeros(zero_tombstones)
 }
 
 fn notification_target_live_keys(stats: &[NotificationTargetRuntimeStats]) -> HashSet<NotificationTargetKey> {
@@ -1133,107 +1111,47 @@ fn notification_legacy_target_live_keys(stats: &[NotificationTargetRuntimeStats]
         .collect()
 }
 
+const NOTIFICATION_LEGACY_SERIES: ExpiringSeries<NotificationLegacyTargetKey, 2> = ExpiringSeries {
+    descriptors: &[
+        &NOTIFICATION_TARGET_FAILED_MESSAGES_MD,
+        &NOTIFICATION_TARGET_FAILED_STORE_LENGTH_MD,
+        &NOTIFICATION_TARGET_QUEUE_LENGTH_MD,
+        &NOTIFICATION_TARGET_TOTAL_MESSAGES_MD,
+    ],
+    labels: |(target_id, target_type)| {
+        [
+            (NOTIFICATION_TARGET_ID_LABEL, target_id),
+            (NOTIFICATION_TARGET_TYPE_LABEL, target_type),
+        ]
+    },
+};
+
 fn collect_notification_legacy_target_zero_tombstone_metrics(
     zero_tombstones: &HashMap<NotificationLegacyTargetKey, u8>,
 ) -> Vec<PrometheusMetric> {
-    if zero_tombstones.is_empty() {
-        return Vec::new();
-    }
-
-    let mut zero_metrics = Vec::with_capacity(zero_tombstones.len() * 4);
-    for (target_id, target_type) in zero_tombstones.keys() {
-        let target_id_label: Cow<'static, str> = Cow::Owned(target_id.clone());
-        let target_type_label: Cow<'static, str> = Cow::Owned(target_type.clone());
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&NOTIFICATION_TARGET_FAILED_MESSAGES_MD, 0.0)
-                .with_label(NOTIFICATION_TARGET_ID_LABEL, target_id_label.clone())
-                .with_label(NOTIFICATION_TARGET_TYPE_LABEL, target_type_label.clone()),
-        );
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&NOTIFICATION_TARGET_FAILED_STORE_LENGTH_MD, 0.0)
-                .with_label(NOTIFICATION_TARGET_ID_LABEL, target_id_label.clone())
-                .with_label(NOTIFICATION_TARGET_TYPE_LABEL, target_type_label.clone()),
-        );
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&NOTIFICATION_TARGET_QUEUE_LENGTH_MD, 0.0)
-                .with_label(NOTIFICATION_TARGET_ID_LABEL, target_id_label.clone())
-                .with_label(NOTIFICATION_TARGET_TYPE_LABEL, target_type_label.clone()),
-        );
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&NOTIFICATION_TARGET_TOTAL_MESSAGES_MD, 0.0)
-                .with_label(NOTIFICATION_TARGET_ID_LABEL, target_id_label)
-                .with_label(NOTIFICATION_TARGET_TYPE_LABEL, target_type_label),
-        );
-    }
-
-    zero_metrics
+    NOTIFICATION_LEGACY_SERIES.zeros(zero_tombstones)
 }
+
+const NOTIFICATION_SERVER_SERIES: ExpiringSeries<NotificationTargetKey, 3> = ExpiringSeries {
+    descriptors: &[
+        &NOTIFICATION_TARGET_FAILED_MESSAGES_BY_SERVER_MD,
+        &NOTIFICATION_TARGET_FAILED_STORE_LENGTH_BY_SERVER_MD,
+        &NOTIFICATION_TARGET_QUEUE_LENGTH_BY_SERVER_MD,
+        &NOTIFICATION_TARGET_TOTAL_MESSAGES_BY_SERVER_MD,
+    ],
+    labels: |(server, target_id, target_type)| {
+        [
+            (NOTIFICATION_SERVER_LABEL, server),
+            (NOTIFICATION_TARGET_ID_LABEL, target_id),
+            (NOTIFICATION_TARGET_TYPE_LABEL, target_type),
+        ]
+    },
+};
 
 fn collect_notification_target_zero_tombstone_metrics(
     zero_tombstones: &HashMap<NotificationTargetKey, u8>,
 ) -> Vec<PrometheusMetric> {
-    if zero_tombstones.is_empty() {
-        return Vec::new();
-    }
-
-    let mut zero_metrics = Vec::with_capacity(zero_tombstones.len() * 4);
-    for (server, target_id, target_type) in zero_tombstones.keys() {
-        let server_label: Cow<'static, str> = Cow::Owned(server.clone());
-        let target_id_label: Cow<'static, str> = Cow::Owned(target_id.clone());
-        let target_type_label: Cow<'static, str> = Cow::Owned(target_type.clone());
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&NOTIFICATION_TARGET_FAILED_MESSAGES_BY_SERVER_MD, 0.0)
-                .with_label(NOTIFICATION_SERVER_LABEL, server_label.clone())
-                .with_label(NOTIFICATION_TARGET_ID_LABEL, target_id_label.clone())
-                .with_label(NOTIFICATION_TARGET_TYPE_LABEL, target_type_label.clone()),
-        );
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&NOTIFICATION_TARGET_FAILED_STORE_LENGTH_BY_SERVER_MD, 0.0)
-                .with_label(NOTIFICATION_SERVER_LABEL, server_label.clone())
-                .with_label(NOTIFICATION_TARGET_ID_LABEL, target_id_label.clone())
-                .with_label(NOTIFICATION_TARGET_TYPE_LABEL, target_type_label.clone()),
-        );
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&NOTIFICATION_TARGET_QUEUE_LENGTH_BY_SERVER_MD, 0.0)
-                .with_label(NOTIFICATION_SERVER_LABEL, server_label.clone())
-                .with_label(NOTIFICATION_TARGET_ID_LABEL, target_id_label.clone())
-                .with_label(NOTIFICATION_TARGET_TYPE_LABEL, target_type_label.clone()),
-        );
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&NOTIFICATION_TARGET_TOTAL_MESSAGES_BY_SERVER_MD, 0.0)
-                .with_label(NOTIFICATION_SERVER_LABEL, server_label)
-                .with_label(NOTIFICATION_TARGET_ID_LABEL, target_id_label)
-                .with_label(NOTIFICATION_TARGET_TYPE_LABEL, target_type_label),
-        );
-    }
-
-    zero_metrics
-}
-
-fn retire_notification_legacy_target_metric_series(target_id: &str, target_type: &str) -> usize {
-    let labels = [
-        (NOTIFICATION_TARGET_ID_LABEL, Cow::Owned(target_id.to_string())),
-        (NOTIFICATION_TARGET_TYPE_LABEL, Cow::Owned(target_type.to_string())),
-    ];
-    retire_metric_series(&NOTIFICATION_TARGET_FAILED_MESSAGES_MD.get_full_metric_name(), &labels)
-        + retire_metric_series(&NOTIFICATION_TARGET_FAILED_STORE_LENGTH_MD.get_full_metric_name(), &labels)
-        + retire_metric_series(&NOTIFICATION_TARGET_QUEUE_LENGTH_MD.get_full_metric_name(), &labels)
-        + retire_metric_series(&NOTIFICATION_TARGET_TOTAL_MESSAGES_MD.get_full_metric_name(), &labels)
-}
-
-fn retire_notification_target_metric_series(server: &str, target_id: &str, target_type: &str) -> usize {
-    let server_labels = [
-        (NOTIFICATION_SERVER_LABEL, Cow::Owned(server.to_string())),
-        (NOTIFICATION_TARGET_ID_LABEL, Cow::Owned(target_id.to_string())),
-        (NOTIFICATION_TARGET_TYPE_LABEL, Cow::Owned(target_type.to_string())),
-    ];
-    retire_metric_series(&NOTIFICATION_TARGET_FAILED_MESSAGES_BY_SERVER_MD.get_full_metric_name(), &server_labels)
-        + retire_metric_series(
-            &NOTIFICATION_TARGET_FAILED_STORE_LENGTH_BY_SERVER_MD.get_full_metric_name(),
-            &server_labels,
-        )
-        + retire_metric_series(&NOTIFICATION_TARGET_QUEUE_LENGTH_BY_SERVER_MD.get_full_metric_name(), &server_labels)
-        + retire_metric_series(&NOTIFICATION_TARGET_TOTAL_MESSAGES_BY_SERVER_MD.get_full_metric_name(), &server_labels)
+    NOTIFICATION_SERVER_SERIES.zeros(zero_tombstones)
 }
 
 fn update_repl_bw_zero_tombstones(
@@ -1287,30 +1205,13 @@ fn update_repl_backlog_zero_tombstones(
     );
 }
 
+const REPL_BANDWIDTH_SERIES: ExpiringSeries<ReplBwKey, 2> = ExpiringSeries {
+    descriptors: &[&BUCKET_REPL_BANDWIDTH_LIMIT_MD, &BUCKET_REPL_BANDWIDTH_CURRENT_MD],
+    labels: |(bucket, target_arn)| [(BUCKET_L, bucket), (TARGET_ARN_L, target_arn)],
+};
+
 fn collect_repl_bw_zero_tombstone_metrics(zero_tombstones: &HashMap<ReplBwKey, u8>) -> Vec<PrometheusMetric> {
-    if zero_tombstones.is_empty() {
-        return Vec::new();
-    }
-
-    let mut zero_metrics = Vec::with_capacity(zero_tombstones.len() * 2);
-    for (bucket, target_arn) in zero_tombstones.keys() {
-        let bucket_label: Cow<'static, str> = Cow::Owned(bucket.clone());
-        let target_arn_label: Cow<'static, str> = Cow::Owned(target_arn.clone());
-
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_BANDWIDTH_LIMIT_MD, 0.0)
-                .with_label(BUCKET_L, bucket_label.clone())
-                .with_label(TARGET_ARN_L, target_arn_label.clone()),
-        );
-
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_BANDWIDTH_CURRENT_MD, 0.0)
-                .with_label(BUCKET_L, bucket_label)
-                .with_label(TARGET_ARN_L, target_arn_label),
-        );
-    }
-
-    zero_metrics
+    REPL_BANDWIDTH_SERIES.zeros(zero_tombstones)
 }
 
 fn collect_repl_backlog_zero_tombstone_metrics(zero_tombstones: &HashMap<BucketKey, u8>) -> Vec<PrometheusMetric> {
@@ -1328,38 +1229,18 @@ fn collect_repl_backlog_zero_tombstone_metrics(zero_tombstones: &HashMap<BucketK
     collect_bucket_replication_backlog_metrics(&stats)
 }
 
+const REPL_TARGET_BACKLOG_SERIES: ExpiringSeries<ReplBwKey, 2> = ExpiringSeries {
+    descriptors: &[
+        &BUCKET_REPL_CURRENT_TARGET_BACKLOG_COUNT_MD,
+        &BUCKET_REPL_CURRENT_TARGET_BACKLOG_BYTES_MD,
+        &BUCKET_REPL_DURABLE_MRF_TARGET_BACKLOG_COUNT_MD,
+        &BUCKET_REPL_DURABLE_MRF_TARGET_BACKLOG_BYTES_MD,
+    ],
+    labels: |(bucket, target_arn)| [(BUCKET_L, bucket), (TARGET_ARN_L, target_arn)],
+};
+
 fn collect_repl_backlog_target_zero_tombstone_metrics(zero_tombstones: &HashMap<ReplBwKey, u8>) -> Vec<PrometheusMetric> {
-    if zero_tombstones.is_empty() {
-        return Vec::new();
-    }
-
-    let mut zero_metrics = Vec::with_capacity(zero_tombstones.len() * 4);
-    for (bucket, target_arn) in zero_tombstones.keys() {
-        let bucket_label: Cow<'static, str> = Cow::Owned(bucket.clone());
-        let target_arn_label: Cow<'static, str> = Cow::Owned(target_arn.clone());
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_CURRENT_TARGET_BACKLOG_COUNT_MD, 0.0)
-                .with_label(BUCKET_L, bucket_label.clone())
-                .with_label(TARGET_ARN_L, target_arn_label.clone()),
-        );
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_CURRENT_TARGET_BACKLOG_BYTES_MD, 0.0)
-                .with_label(BUCKET_L, bucket_label.clone())
-                .with_label(TARGET_ARN_L, target_arn_label.clone()),
-        );
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_DURABLE_MRF_TARGET_BACKLOG_COUNT_MD, 0.0)
-                .with_label(BUCKET_L, bucket_label.clone())
-                .with_label(TARGET_ARN_L, target_arn_label.clone()),
-        );
-        zero_metrics.push(
-            PrometheusMetric::from_descriptor(&BUCKET_REPL_DURABLE_MRF_TARGET_BACKLOG_BYTES_MD, 0.0)
-                .with_label(BUCKET_L, bucket_label)
-                .with_label(TARGET_ARN_L, target_arn_label),
-        );
-    }
-
-    zero_metrics
+    REPL_TARGET_BACKLOG_SERIES.zeros(zero_tombstones)
 }
 
 fn collect_repl_flow_zero_tombstone_metrics(zero_tombstones: &HashMap<ReplBwKey, u8>) -> Vec<PrometheusMetric> {
@@ -1381,15 +1262,6 @@ fn collect_repl_flow_zero_tombstone_metrics(zero_tombstones: &HashMap<ReplBwKey,
     }
 
     zero_metrics
-}
-
-fn retire_repl_bw_metric_series(bucket: &str, target_arn: &str) -> usize {
-    let labels = [
-        (BUCKET_L, Cow::Owned(bucket.to_string())),
-        (TARGET_ARN_L, Cow::Owned(target_arn.to_string())),
-    ];
-    retire_metric_series(&BUCKET_REPL_BANDWIDTH_LIMIT_MD.get_full_metric_name(), &labels)
-        + retire_metric_series(&BUCKET_REPL_BANDWIDTH_CURRENT_MD.get_full_metric_name(), &labels)
 }
 
 fn retire_repl_flow_metric_series(bucket: &str, target_arn: &str) -> usize {
@@ -1541,17 +1413,6 @@ fn retire_on_demand_migration_backfill_metric_series(server: &str, bucket: &str)
         .iter()
         .map(|(name, labels)| retire_metric_series(name, labels))
         .sum()
-}
-
-fn retire_repl_backlog_target_metric_series(bucket: &str, target_arn: &str) -> usize {
-    let labels = [
-        (BUCKET_L, Cow::Owned(bucket.to_string())),
-        (TARGET_ARN_L, Cow::Owned(target_arn.to_string())),
-    ];
-    retire_metric_series(&BUCKET_REPL_CURRENT_TARGET_BACKLOG_COUNT_MD.get_full_metric_name(), &labels)
-        + retire_metric_series(&BUCKET_REPL_CURRENT_TARGET_BACKLOG_BYTES_MD.get_full_metric_name(), &labels)
-        + retire_metric_series(&BUCKET_REPL_DURABLE_MRF_TARGET_BACKLOG_COUNT_MD.get_full_metric_name(), &labels)
-        + retire_metric_series(&BUCKET_REPL_DURABLE_MRF_TARGET_BACKLOG_BYTES_MD.get_full_metric_name(), &labels)
 }
 
 fn expire_repl_bw_zero_tombstones(monitor_available: bool, zero_tombstones: &mut HashMap<ReplBwKey, u8>) -> Vec<ReplBwKey> {
@@ -1935,17 +1796,17 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                 report_metrics(&metrics);
 
                 // Phase-2: after N cycles, stop reporting -> series becomes absent after expiration.
-                for (bucket, target_arn) in expire_repl_bw_zero_tombstones(monitor_available, &mut zero_tombstones) {
-                    let _ = retire_repl_bw_metric_series(&bucket, &target_arn);
+                for key in expire_repl_bw_zero_tombstones(monitor_available, &mut zero_tombstones) {
+                    REPL_BANDWIDTH_SERIES.retire(&key);
                 }
                 for bucket in expire_repl_backlog_zero_tombstones(monitor_available, &mut backlog_zero_tombstones) {
                     let _ = retire_repl_backlog_metric_series(&bucket);
                 }
-                for (bucket, target_arn) in expire_repl_backlog_target_zero_tombstones(
+                for key in expire_repl_backlog_target_zero_tombstones(
                     backlog_target_metrics_available,
                     &mut backlog_target_zero_tombstones,
                 ) {
-                    let _ = retire_repl_backlog_target_metric_series(&bucket, &target_arn);
+                    REPL_TARGET_BACKLOG_SERIES.retire(&key);
                 }
                 for (bucket, target_arn) in expire_series_zero_tombstones(&mut flow_zero_tombstones) {
                     let _ = retire_repl_flow_metric_series(&bucket, &target_arn);
@@ -2011,11 +1872,11 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                 metrics.extend(collect_audit_legacy_zero_tombstone_metrics(&audit_legacy_zero_tombstones));
                 metrics.extend(collect_audit_zero_tombstone_metrics(&audit_zero_tombstones));
                 report_metrics(&metrics);
-                for target_id in expire_series_zero_tombstones(&mut audit_legacy_zero_tombstones) {
-                    let _ = retire_audit_legacy_target_metric_series(&target_id);
+                for key in expire_series_zero_tombstones(&mut audit_legacy_zero_tombstones) {
+                    AUDIT_LEGACY_SERIES.retire(&key);
                 }
-                for (server, target_id) in expire_series_zero_tombstones(&mut audit_zero_tombstones) {
-                    let _ = retire_audit_target_metric_series(&server, &target_id);
+                for key in expire_series_zero_tombstones(&mut audit_zero_tombstones) {
+                    AUDIT_SERVER_SERIES.retire(&key);
                 }
             })
             .await;
@@ -2083,11 +1944,11 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                 ));
                 metrics.extend(collect_notification_target_zero_tombstone_metrics(&notification_target_zero_tombstones));
                 report_metrics(&metrics);
-                for (target_id, target_type) in expire_series_zero_tombstones(&mut notification_legacy_target_zero_tombstones) {
-                    let _ = retire_notification_legacy_target_metric_series(&target_id, &target_type);
+                for key in expire_series_zero_tombstones(&mut notification_legacy_target_zero_tombstones) {
+                    NOTIFICATION_LEGACY_SERIES.retire(&key);
                 }
-                for (server, target_id, target_type) in expire_series_zero_tombstones(&mut notification_target_zero_tombstones) {
-                    let _ = retire_notification_target_metric_series(&server, &target_id, &target_type);
+                for key in expire_series_zero_tombstones(&mut notification_target_zero_tombstones) {
+                    NOTIFICATION_SERVER_SERIES.retire(&key);
                 }
             })
             .await;
