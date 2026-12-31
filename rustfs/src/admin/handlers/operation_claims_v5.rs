@@ -543,6 +543,36 @@ pub(super) async fn replication_operation_resource(
         .map(|(record, _)| (record.binding.bucket, record.binding.bucket_incarnation)))
 }
 
+// A deployment-scoped receipt and its listing must use the same owner directory.
+// Each handler keeps its own key type, encoding, authorization and retention rules.
+pub(super) fn receipt_owner_prefix(method: &str, deployment: Uuid, owner: &[u8; 32]) -> String {
+    format!("admin-v5/operations/{method}/{deployment}/{}/", faster_hex::hex_string(owner))
+}
+
+macro_rules! operation_receipt_paths {
+    ($key:ident, $list:ident, $method:expr) => {
+        impl $key {
+            fn path(self) -> String {
+                let prefix =
+                    $crate::admin::handlers::operation_claims_v5::receipt_owner_prefix($method, self.deployment, &self.owner);
+                format!("{prefix}{}.json", self.id)
+            }
+        }
+
+        pub(in crate::admin::handlers) async fn $list(
+            store: Arc<ECStore>,
+            owner: &[u8; 32],
+            after: Option<Uuid>,
+            continuation: Option<String>,
+        ) -> Result<(Vec<Uuid>, Option<String>), StorageError> {
+            let prefix = $crate::admin::handlers::operation_claims_v5::receipt_owner_prefix($method, store.id, owner);
+            $crate::admin::handlers::operation_claims_v5::list_operation_ids(store, prefix, after, continuation).await
+        }
+    };
+}
+
+pub(super) use operation_receipt_paths;
+
 /// Enumerate only this owner's receipt keys. Request-attempt objects are not receipts.
 pub(super) async fn list_replication_operation_ids(
     store: Arc<ECStore>,

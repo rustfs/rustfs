@@ -4,7 +4,7 @@
 use super::*;
 use crate::admin::handlers::{
     operation_claims_v5::{
-        MAX_RECORD_BYTES, TERMINAL_RETENTION, caller_digest, list_operation_ids, read_bounded_operation_record,
+        MAX_RECORD_BYTES, TERMINAL_RETENTION, caller_digest, operation_receipt_paths, read_bounded_operation_record,
         record_write_preconditions, write_operation_record,
     },
     upload_v5::canonical_id,
@@ -17,9 +17,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const PREFIX: &str = "speed-test-";
 
-fn prefix(deployment: Uuid, owner: &[u8; 32]) -> String {
-    format!("admin-v5/operations/speed-test/{deployment}/{}/", faster_hex::hex_string(owner))
-}
+operation_receipt_paths!(Key, list_ids, "speed-test");
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -43,10 +41,6 @@ impl Key {
             owner,
             id: uuid::Builder::from_random_bytes(seed).into_uuid(),
         }
-    }
-
-    fn path(self) -> String {
-        format!("{}{}.json", prefix(self.deployment, &self.owner), self.id)
     }
 
     pub(super) async fn authorize(self, req: &AdminRequest, store: &Arc<ECStore>) -> S3Result<()> {
@@ -218,16 +212,6 @@ pub(in crate::admin::handlers) async fn visible(
     }
     key.authorize(req, store).await?;
     row.render().map(Some)
-}
-
-pub(in crate::admin::handlers) async fn list_ids(
-    store: Arc<ECStore>,
-    owner: &[u8; 32],
-    after: Option<Uuid>,
-    continuation: Option<String>,
-) -> Result<(Vec<Uuid>, Option<String>), StorageError> {
-    let path = prefix(store.id, owner);
-    list_operation_ids(store, path, after, continuation).await
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 //! recovery-intent discovery must not enqueue a second, unconditional reset.
 use super::*;
 use crate::admin::handlers::operation_claims_v5::{
-    MAX_RECORD_BYTES, TERMINAL_RETENTION, list_operation_ids, read_bounded_operation_record, record_write_preconditions,
+    MAX_RECORD_BYTES, TERMINAL_RETENTION, operation_receipt_paths, read_bounded_operation_record, record_write_preconditions,
     write_operation_record,
 };
 use rustfs_s3_types::s3_error;
@@ -21,9 +21,7 @@ pub(super) struct Key {
     id: Uuid,
 }
 
-fn prefix(deployment: Uuid, owner: &[u8; 32]) -> String {
-    format!("admin-v5/operations/reset-scanner/{deployment}/{}/", faster_hex::hex_string(owner))
-}
+operation_receipt_paths!(Key, list_ids, "reset-scanner");
 
 impl Key {
     pub(super) fn derive(deployment: Uuid, owner: [u8; 32], kind: Kind, request: Uuid) -> Self {
@@ -58,10 +56,6 @@ impl Key {
         let id = Uuid::try_parse(intent.get(32..)?).ok()?;
         let key = Self { deployment, owner, id };
         (id.get_version_num() == 4 && key.intent(false) == intent).then_some(key)
-    }
-
-    fn path(self) -> String {
-        format!("{}{}.json", prefix(self.deployment, &self.owner), self.id)
     }
 
     pub(super) fn lock(self) -> String {
@@ -274,14 +268,4 @@ pub(in crate::admin::handlers) async fn visible(
         return Err(s3_error!(AccessDenied));
     }
     row.render().map(Some)
-}
-
-pub(in crate::admin::handlers) async fn list_ids(
-    store: Arc<ECStore>,
-    owner: &[u8; 32],
-    after: Option<Uuid>,
-    continuation: Option<String>,
-) -> Result<(Vec<Uuid>, Option<String>), StorageError> {
-    let path = prefix(store.id, owner);
-    list_operation_ids(store, path, after, continuation).await
 }
