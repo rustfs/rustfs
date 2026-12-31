@@ -1918,7 +1918,32 @@ async fn scheduler_bulkhead_starts_other_sets_and_retains_same_set_tail() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
 async fn heal_quorum_cooldown_excludes_responsive_stale_overwrite_members() {
+    assert_overwrite_cooldown(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn heal_quorum_cooldown_preserves_inconclusive_overwrite_evidence() {
+    assert_overwrite_cooldown(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn heal_quorum_cooldown_preserves_probe_timeout_during_part_check() {
+    assert_overwrite_cooldown(false, true).await;
+    assert_overwrite_cooldown(true, true).await;
+}
+
+async fn assert_overwrite_cooldown(timeout: bool, check_parts: bool) {
     use crate::heal::storage::ECStoreHealStorage;
+    use crate::heal::storage_api::HEAL_READ_TIMEOUT;
+    struct ClearFault;
+    impl Drop for ClearFault {
+        fn drop(&mut self) {
+            *HEAL_READ_TIMEOUT.lock().expect("timeout hook") = None;
+        }
+    }
+    let _clear = ClearFault;
     let root = TempDir::new().expect("isolated set");
     let env = rustfs_test_utils::TestECStoreEnv::builder()
         .base_dir(root.path())
@@ -1952,7 +1977,7 @@ async fn heal_quorum_cooldown_excludes_responsive_stale_overwrite_members() {
                 .put_object(
                     bucket,
                     key,
-                    &mut HealPutObjReader::from_vec(vec![value; 128]),
+                    &mut HealPutObjReader::from_vec(vec![value; if check_parts { 1024 * 1024 } else { 128 }]),
                     &HealObjectOptions {
                         mod_time: Some((SystemTime::UNIX_EPOCH + Duration::from_secs(1700000000 + u64::from(value))).into()),
                         write_completion: WriteCompletion::TailDrained,
@@ -1974,13 +1999,28 @@ async fn heal_quorum_cooldown_excludes_responsive_stale_overwrite_members() {
         }
         for (slot, disk) in env.disk_paths.iter().enumerate() {
             let dir = disk.join(bucket).join(key);
+            if check_parts && slot == 3 {
+                tokio::fs::remove_file(dir.join("xl.meta"))
+                    .await
+                    .expect("one explicit absence");
+                continue;
+            }
             let generation = [2, 2, 1, 0][slot];
             let path = dir.join("xl.meta");
             tokio::fs::write(&path, &generations[generation][slot])
                 .await
                 .expect("install split");
             retained.push((path, generations[generation][slot].clone()));
-            if slot == 0 {
+            if check_parts && slot == 0 {
+                let meta = rustfs_filemeta::FileMeta::load(&generations[2][slot]).expect("live file");
+                let data = meta
+                    .find_unshared_data_dir_for_version(Some(Uuid::nil()))
+                    .expect("external data");
+                tokio::fs::remove_file(dir.join(data.to_string()).join("part.1"))
+                    .await
+                    .expect("one current shard missing");
+            }
+            if slot == 0 && !check_parts {
                 let backup = dir.join(Uuid::new_v4().to_string());
                 tokio::fs::create_dir(&backup).await.expect("backup dir");
                 let proof =
@@ -1988,6 +2028,7 @@ async fn heal_quorum_cooldown_excludes_responsive_stale_overwrite_members() {
                 tokio::fs::write(backup.join("xl.meta.overwrite-aborted"), proof.receipt())
                     .await
                     .expect("receipt");
+                retained.push((backup.join("xl.meta.overwrite-aborted"), proof.receipt().to_vec()));
                 let path = backup.join("xl.meta.bkp");
                 tokio::fs::write(&path, &generations[1][slot])
                     .await
@@ -1995,6 +2036,7 @@ async fn heal_quorum_cooldown_excludes_responsive_stale_overwrite_members() {
                 retained.push((path, generations[1][slot].clone()));
             }
         }
+        *HEAL_READ_TIMEOUT.lock().expect("timeout hook") = timeout.then(|| (bucket.to_owned(), 1));
         let (item, error) = storage
             .heal_object(
                 bucket,
@@ -2003,7 +2045,7 @@ async fn heal_quorum_cooldown_excludes_responsive_stale_overwrite_members() {
                 &HealOpts {
                     pool: Some(0),
                     set: Some(0),
-                    dry_run: true,
+                    dry_run: !check_parts,
                     remove: false,
                     ..Default::default()
                 },
@@ -2013,7 +2055,11 @@ async fn heal_quorum_cooldown_excludes_responsive_stale_overwrite_members() {
         assert!(matches!(error, Some(Error::Storage(EcstoreError::ErasureReadQuorum))), "{error:?}");
         assert_eq!(
             item.read_quorum_failure_scope,
-            rustfs_madmin::heal_commands::ReadQuorumFailureScope::Object
+            if timeout {
+                rustfs_madmin::heal_commands::ReadQuorumFailureScope::Unknown
+            } else {
+                rustfs_madmin::heal_commands::ReadQuorumFailureScope::Object
+            }
         );
         // Scanner can defer at its unlocked existence probe. Durable replay
         // always reaches the locked storage operation for this split.
@@ -2040,7 +2086,8 @@ async fn heal_quorum_cooldown_excludes_responsive_stale_overwrite_members() {
         );
         manager.cancel_task(&id).await.expect("stop retry");
     }
-    assert!(manager.read_quorum_cooling_sets(manager.runtime().now_instant()).is_empty());
+    let cooled = manager.read_quorum_cooling_sets(manager.runtime().now_instant());
+    assert_eq!(cooled, if timeout { HashSet::from([(0, 0)]) } else { HashSet::new() });
     for (path, bytes) in retained {
         assert_eq!(tokio::fs::read(path).await.expect("preserved"), bytes);
     }

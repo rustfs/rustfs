@@ -2311,7 +2311,7 @@ impl SetDisks {
                                 .values()
                                 .any(|part_errs| part_errs.contains(&CHECK_PART_FILE_CORRUPT));
                             if uses_shared_lock || preserve_unrepairable || !opts.remove || has_corrupt_shard || unavailable {
-                                if cannot_heal_err == DiskError::ErasureReadQuorum {
+                                if complete && cannot_heal_err == DiskError::ErasureReadQuorum {
                                     result.read_quorum_failure_scope = read_quorum_failure_scope(
                                         self.set_drive_count,
                                         &errs,
@@ -2333,7 +2333,8 @@ impl SetDisks {
                                 .dangling_delete_safety(bucket, object, &delete_guard_metadata, &delete_guard_errs, &disks)
                                 .await?;
                             if safety != DanglingDeleteSafety::NoRecoverableCandidate {
-                                if safety == DanglingDeleteSafety::UnsafeToDelete
+                                if complete
+                                    && safety == DanglingDeleteSafety::UnsafeToDelete
                                     && cannot_heal_err == DiskError::ErasureReadQuorum
                                 {
                                     result.read_quorum_failure_scope = read_quorum_failure_scope(
