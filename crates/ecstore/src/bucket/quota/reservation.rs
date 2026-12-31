@@ -1614,11 +1614,10 @@ fn current_v1_ledger(
     }
 }
 
-/// Remove the single-ledger reservation state for an incarnation after its
-/// durable bucket retirement has been published. The caller holds the bucket
-/// lifecycle and metadata transaction write fences, so no live reservation
-/// owner can outlast this cleanup. Keep the ledger namespace lock as the local
-/// serialization boundary and delete only the exact V1 object key.
+/// Remove reservation state after durable bucket retirement. Lock order:
+/// bucket lifecycle, V1 ledger, then one exact child key at a time. The
+/// lifecycle writer excludes live quota owners, but the mover can still
+/// publish or remove a child under its own object fence.
 pub(crate) fn cleanup_retired_bucket_ledger(store: Arc<ECStore>, bucket: &str, incarnation: Uuid) -> BoxFuture<'_, Result<()>> {
     Box::pin(async move {
         let object = ledger_object(bucket);
@@ -1653,22 +1652,11 @@ pub(crate) fn cleanup_retired_bucket_ledger(store: Arc<ECStore>, bucket: &str, i
             let control = reconcile_control_object(&object, retired);
             // The scanner owns a separate lock. Serialize only with an
             // actual publication of the throttle, never the full scan.
-            let mut delete = ObjectOptions::default();
-            delete.add_namespace_lock_guard(&guard);
-            match store.delete_object(RUSTFS_META_BUCKET, &control, delete).await {
-                Ok(_) => {}
-                Err(error) if is_err_object_not_found(&error) => {}
-                Err(StorageError::SlowDown)
-                    if crate::core::pools::pool_meta_has_active_decommission(&*store.pool_meta.read().await) =>
-                {
-                    confirm_retired_quota_control_absent(&store, &control, &guard).await?;
-                }
-                Err(error) => return Err(error),
-            }
+            delete_retired_quota_child(&store, &control, &guard).await?;
             let allocator_prefix = format!("{object}.allocator.{retired}.");
-            delete_meta_objects_with_prefix(&store, &allocator_prefix).await?;
+            delete_meta_objects_with_prefix(&store, &allocator_prefix, &guard).await?;
             let shards_prefix = format!("{object}.shards/{retired}/");
-            delete_meta_objects_with_prefix(&store, &shards_prefix).await?;
+            delete_meta_objects_with_prefix(&store, &shards_prefix, &guard).await?;
         }
         if ledger.is_none() {
             return Ok(());
@@ -1695,28 +1683,39 @@ pub(crate) fn cleanup_retired_bucket_ledger(store: Arc<ECStore>, bucket: &str, i
     })
 }
 
-// A missing-key DELETE cannot reclaim orphaned data on a suspended pool.
-// Only the retired incarnation's optional throttle may settle that refusal
-// by proving absence on every drive, including the decommission source.
-async fn confirm_retired_quota_control_absent(store: &ECStore, control: &str, ledger: &NamespaceLockGuard) -> Result<()> {
+async fn delete_retired_quota_child(store: &Arc<ECStore>, object: &str, ledger: &NamespaceLockGuard) -> Result<()> {
+    let mut options = ObjectOptions::default();
+    if let Some(signal) = crate::core::pools::decommission_lock_lost_signal(ledger) {
+        options.add_namespace_lock_lost_signal(signal);
+    }
+    match store.delete_object(RUSTFS_META_BUCKET, object, options).await {
+        Ok(_) => Ok(()),
+        Err(error) if is_err_object_not_found(&error) => Ok(()),
+        // A move can invalidate a listing before we acquire the writer.
+        // A suspended pool refuses missing-key reclamation. Only settle that
+        // refusal after proving absence on every drive of every pool.
+        Err(StorageError::SlowDown) if crate::core::pools::pool_meta_has_active_decommission(&*store.pool_meta.read().await) => {
+            confirm_retired_quota_child_absent(store, object, ledger).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn confirm_retired_quota_child_absent(store: &ECStore, object: &str, ledger: &NamespaceLockGuard) -> Result<()> {
     if store.ctx.lock_manager().is_disabled() {
         return Err(StorageError::SlowDown);
     }
 
-    // Lock order: lifecycle, ledger, control object (fixed, then hashed
+    // Lock order: lifecycle, ledger, child object (fixed, then hashed
     // domains). Reconciliation drops the control writer before taking a
     // configuration snapshot or a ledger lock.
     let mut opts = ObjectOptions::default();
     let guards = store
-        .acquire_all_object_read_locks("quota_ledger_retirement", RUSTFS_META_BUCKET, control, &mut opts)
+        .acquire_all_object_read_locks("quota_ledger_retirement", RUSTFS_META_BUCKET, object, &mut opts)
         .await?;
     for pool in &store.pools {
-        let set = pool.get_disks_by_key(control);
-        if set
-            .load_file_info_versions_exact(RUSTFS_META_BUCKET, control)
-            .await?
-            .is_some()
-        {
+        let set = pool.get_disks_by_key(object);
+        if set.load_file_info_versions_exact(RUSTFS_META_BUCKET, object).await?.is_some() {
             return Err(StorageError::SlowDown);
         }
     }
@@ -1729,7 +1728,7 @@ async fn confirm_retired_quota_control_absent(store: &ECStore, control: &str, le
 /// Delete all metadata objects under `prefix` in `RUSTFS_META_BUCKET` using an
 /// authoritative listing so retired V2 allocator and shard records are never
 /// leaked across pools or behind stale listing caches.
-async fn delete_meta_objects_with_prefix(store: &Arc<ECStore>, prefix: &str) -> Result<()> {
+async fn delete_meta_objects_with_prefix(store: &Arc<ECStore>, prefix: &str, ledger: &NamespaceLockGuard) -> Result<()> {
     let mut marker = None;
     loop {
         let page = match Arc::clone(store)
@@ -1749,21 +1748,7 @@ async fn delete_meta_objects_with_prefix(store: &Arc<ECStore>, prefix: &str) -> 
             if !listed.name.starts_with(prefix) {
                 continue;
             }
-            match store
-                .delete_object(
-                    RUSTFS_META_BUCKET,
-                    &listed.name,
-                    ObjectOptions {
-                        no_lock: true,
-                        ..Default::default()
-                    },
-                )
-                .await
-            {
-                Ok(_) => {}
-                Err(error) if is_err_object_not_found(&error) => {}
-                Err(error) => return Err(error),
-            }
+            delete_retired_quota_child(store, &listed.name, ledger).await?;
         }
         if !page.is_truncated {
             return Ok(());
@@ -7792,19 +7777,19 @@ mod tests {
         let control = reconcile_control_object(&ledger, Uuid::new_v4());
         let lock = store.new_ns_lock(RUSTFS_META_BUCKET, &ledger).await.expect("ledger lock");
         let mut guard = lock.get_write_lock(get_lock_acquire_timeout()).await.expect("ledger writer");
-        confirm_retired_quota_control_absent(&store, &control, &guard)
+        confirm_retired_quota_child_absent(&store, &control, &guard)
             .await
             .expect("all drives report missing");
 
         let set = store.pools[0].get_disks_by_key(&control);
         let disk = set.disks.write().await[1].take().expect("second source disk");
-        let unavailable = confirm_retired_quota_control_absent(&store, &control, &guard).await;
+        let unavailable = confirm_retired_quota_child_absent(&store, &control, &guard).await;
         set.disks.write().await[1] = Some(disk);
         assert!(matches!(unavailable, Err(StorageError::DiskNotFound)), "{unavailable:?}");
 
         assert!(guard.release());
         assert!(matches!(
-            confirm_retired_quota_control_absent(&store, &control, &guard).await,
+            confirm_retired_quota_child_absent(&store, &control, &guard).await,
             Err(StorageError::SlowDown)
         ));
         let guard = lock
@@ -7815,7 +7800,7 @@ mod tests {
             .await
             .expect("seed only the other pool");
         assert!(matches!(
-            confirm_retired_quota_control_absent(&store, &control, &guard).await,
+            confirm_retired_quota_child_absent(&store, &control, &guard).await,
             Err(StorageError::SlowDown)
         ));
         assert_eq!(

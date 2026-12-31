@@ -463,6 +463,23 @@ where
     )
 }
 
+// A prefix sweep does not take each moved object's lock. Stop dispatch on
+// loss of the corresponding lifecycle or catalog grant, including a local
+// force-unlock. Disabled locks have no grant and cannot admit a mover.
+async fn await_metadata_cleanup_lease(
+    guard: Option<&rustfs_lock::NamespaceLockGuard>,
+    cleanup: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let Some(signal) = guard.and_then(crate::core::pools::decommission_lock_lost_signal) else {
+        return cleanup.await;
+    };
+    tokio::select! {
+        biased;
+        _ = signal.notified() => Err(StorageError::SlowDown),
+        result = cleanup => result,
+    }
+}
+
 fn bucket_recovery_lock_unavailable(bucket: &str, object: &str) -> StorageError {
     StorageError::NamespaceLockQuorumUnavailable {
         mode: "write",
@@ -2188,16 +2205,7 @@ impl ECStore {
             if prefix.starts_with(crate::bucket::metadata::BUCKET_TABLE_CATALOG_META_PREFIX) {
                 // Losing this narrower grant must not prevent cleanup of
                 // independent bucket metadata behind the lifecycle writer.
-                catalog_result = match crate::core::pools::decommission_lock_lost_signal(catalog) {
-                    Some(signal) => tokio::select! {
-                        biased;
-                        _ = signal.notified() => Err(StorageError::SlowDown),
-                        result = sweep => result,
-                    },
-                    // A disabled local lock has no grant to revoke. Metadata
-                    // movement refuses it, but ordinary deletion still works.
-                    None => sweep.await,
-                };
+                catalog_result = await_metadata_cleanup_lease(Some(catalog), sweep).await;
             } else {
                 sweep.await?;
             }
@@ -3910,10 +3918,14 @@ impl ECStore {
         }
 
         self.cleanup_bucket_usage_best_effort(bucket, ns_guard.as_ref()).await;
+        #[cfg(test)]
+        await_managed_delete_cleanup_pause(bucket).await;
 
-        if let Err(err) = self
-            .cleanup_deleted_bucket_metadata(bucket, sr_purge, ns_guard.as_deref(), &catalog)
-            .await
+        if let Err(err) = await_metadata_cleanup_lease(
+            bucket_lifecycle_guard.as_deref(),
+            self.cleanup_deleted_bucket_metadata(bucket, sr_purge, ns_guard.as_deref(), &catalog),
+        )
+        .await
         {
             warn!(
                 bucket = %bucket,
@@ -6164,6 +6176,46 @@ mod tests {
 
         assert_eq!(store.reclaim_deleted_bucket_metadata(&cancel).await.expect("reclaim"), 1);
         assert_eq!(drives_with_metadata_prefix(dirs.path(), DELETED_BUCKET), 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn issue_11028_bucket_cleanup_stops_after_lifecycle_writer_revocation() {
+        let (dirs, store) = setup_bucket_quorum_test_env(&[4], Some(2)).await;
+        metadata_sys::init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        store
+            .ctx
+            .update_erasure_type(crate::layout::endpoints::SetupType::Erasure)
+            .await;
+        let bucket = "revoked-delete-bucket";
+        store
+            .make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create bucket");
+        let manager = store.ctx.lock_manager().as_fast_lock_manager().expect("local locks");
+        let (_pause, entered, release) = super::pause_managed_delete_cleanup(bucket);
+        let options = DeleteBucketOptions::default();
+        let mut deletion = Box::pin(store.delete_bucket(bucket, &options));
+        let deadline = Duration::from_secs(10);
+        tokio::select! {
+            result = tokio::time::timeout(deadline, entered) => {
+                result.expect("delete reached cleanup").expect("cleanup barrier");
+            }
+            result = &mut deletion => panic!("delete did not reach metadata cleanup: {result:?}"),
+        }
+        assert_eq!(drives_with_metadata_prefix(dirs.path(), bucket), 4);
+        let lifecycle = ObjectKey::new(bucket, super::BUCKET_LIFECYCLE_LOCK_OBJECT);
+        assert_eq!(manager.force_unlock(&lifecycle), 1, "revoke only lifecycle ownership");
+        release.send(()).expect("resume cleanup");
+        tokio::time::timeout(deadline, deletion)
+            .await
+            .expect("delete completed")
+            .expect("physical delete committed");
+        assert_eq!(
+            drives_with_metadata_prefix(dirs.path(), bucket),
+            4,
+            "a former owner cannot sweep metadata"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -2301,12 +2301,9 @@ async fn inspect_system_record_targets(
         check_decommission_system_record(bucket, source, &target, source_pool, idx)?;
         // Do not choose between independently published survivors, or
         // overwrite a delete marker under a live-record proof.
-        // A queued or suspended pool can still answer configuration reads,
-        // but it cannot be the durable destination of this retirement.
         if existing.is_some()
             || target.delete_marker
             || !is_unversioned_data_movement_object(&target)
-            || store.pool_meta.read().await.is_suspended(idx)
             || store.is_pool_rebalancing(idx).await
         {
             return Err(Error::PreconditionFailed);
@@ -2316,6 +2313,7 @@ async fn inspect_system_record_targets(
     let Some((idx, target)) = existing else {
         return Ok(None);
     };
+    store.pool_meta.read().await.ensure_system_record_target_eligible(idx)?;
     let copy = if matches_data_movement_copy(source, &target, data_movement_part_checksum_writer_enabled()) {
         DataMovementCopy::Committed
     } else if is_superseding_unversioned_data_movement_object(source, &target) {

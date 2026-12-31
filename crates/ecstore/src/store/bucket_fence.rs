@@ -182,15 +182,6 @@ impl BucketIncarnationFenceGuard {
         Self::new(Arc::clone(&store.bucket_fence_registry), "", guard, false)
     }
 
-    pub(crate) fn ensure_metadata_movement_held(&self) -> Result<()> {
-        if self.inner.as_ref().is_none_or(|guard| {
-            guard.is_lock_lost() || guard.is_released() || matches!(guard, NamespaceLockGuard::Fast(local) if local.is_disabled())
-        }) {
-            return Err(StorageError::SlowDown);
-        }
-        Ok(())
-    }
-
     pub(super) fn new(registry: Arc<BucketFenceRegistry>, bucket: &str, inner: NamespaceLockGuard, cacheable: bool) -> Self {
         let registration = cacheable.then(|| registry.enter(bucket, LockLossProbe::from_guard(&inner)));
         let token = registration.as_ref().map(|registration| registration.token);
