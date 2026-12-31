@@ -21,11 +21,9 @@ use crate::health::MemInfo;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TimedAction {
-    #[serde(rename = "count")]
     pub count: u64,
     #[serde(rename = "acc_time_ns")]
     pub acc_time: u64,
-    #[serde(rename = "bytes")]
     pub bytes: u64,
 }
 
@@ -39,39 +37,23 @@ impl TimedAction {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DiskIOStats {
-    #[serde(rename = "read_ios")]
     pub read_ios: u64,
-    #[serde(rename = "read_merges")]
     pub read_merges: u64,
-    #[serde(rename = "read_sectors")]
     pub read_sectors: u64,
-    #[serde(rename = "read_ticks")]
     pub read_ticks: u64,
-    #[serde(rename = "write_ios")]
     pub write_ios: u64,
-    #[serde(rename = "write_merges")]
     pub write_merges: u64,
-    #[serde(rename = "write_sectors")]
     pub write_sectors: u64,
-    #[serde(rename = "write_ticks")]
     pub write_ticks: u64,
-    #[serde(rename = "current_ios")]
     pub current_ios: u64,
-    #[serde(rename = "total_ticks")]
     pub total_ticks: u64,
-    #[serde(rename = "req_ticks")]
     pub req_ticks: u64,
-    #[serde(rename = "discard_ios")]
     pub discard_ios: u64,
-    #[serde(rename = "discard_merges")]
     pub discard_merges: u64,
     #[serde(rename = "discard_secotrs")]
     pub discard_sectors: u64,
-    #[serde(rename = "discard_ticks")]
     pub discard_ticks: u64,
-    #[serde(rename = "flush_ios")]
     pub flush_ios: u64,
-    #[serde(rename = "flush_ticks")]
     pub flush_ticks: u64,
 }
 
@@ -79,15 +61,10 @@ pub struct DiskIOStats {
 pub struct DiskMetric {
     #[serde(rename = "collected")]
     pub collected_at: Timestamp,
-    #[serde(rename = "n_disks")]
     pub n_disks: usize,
-    #[serde(rename = "offline")]
     pub offline: usize,
-    #[serde(rename = "healing")]
     pub healing: usize,
-    #[serde(rename = "life_time_ops")]
     pub life_time_ops: HashMap<String, u64>,
-    #[serde(rename = "last_minute")]
     pub last_minute: Operations,
     #[serde(rename = "iostats")]
     pub io_stats: DiskIOStats,
@@ -122,9 +99,7 @@ impl DiskMetric {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LastMinute {
-    #[serde(rename = "actions")]
     pub actions: HashMap<String, TimedAction>,
-    #[serde(rename = "ilm")]
     pub ilm: HashMap<String, TimedAction>,
 }
 
@@ -544,25 +519,20 @@ impl ScannerLifecycleTransitionSnapshot {
 pub struct ScannerMetrics {
     #[serde(rename = "collected")]
     pub collected_at: Timestamp,
-    #[serde(rename = "current_cycle")]
     pub current_cycle: u64,
     #[serde(rename = "current_cycle_active", default, skip_serializing_if = "Option::is_none")]
     pub current_cycle_active: Option<bool>,
-    #[serde(rename = "current_started")]
     pub current_started: Timestamp,
     #[serde(rename = "cycle_complete_times")]
     pub cycles_completed_at: Vec<Timestamp>,
-    #[serde(rename = "ongoing_buckets")]
     pub ongoing_buckets: usize,
     #[serde(rename = "active_scan_paths", default)]
     pub active_scan_paths: usize,
     #[serde(rename = "oldest_active_path_age_seconds", default)]
     pub oldest_active_path_age_seconds: u64,
-    #[serde(rename = "life_time_ops")]
     pub life_time_ops: HashMap<String, u64>,
     #[serde(rename = "ilm_ops")]
     pub life_time_ilm: HashMap<String, u64>,
-    #[serde(rename = "last_minute")]
     pub last_minute: LastMinute,
     #[serde(rename = "active")]
     pub active_paths: Vec<String>,
@@ -1077,38 +1047,31 @@ impl Metrics {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RPCMetrics {
-    #[serde(rename = "collectedAt")]
     pub collected_at: Timestamp,
 
     pub connected: i32,
 
-    #[serde(rename = "reconnectCount")]
     pub reconnect_count: i32,
 
     pub disconnected: i32,
 
-    #[serde(rename = "outgoingStreams")]
     pub outgoing_streams: i32,
 
-    #[serde(rename = "incomingStreams")]
     pub incoming_streams: i32,
 
-    #[serde(rename = "outgoingBytes")]
     pub outgoing_bytes: i64,
 
-    #[serde(rename = "incomingBytes")]
     pub incoming_bytes: i64,
 
-    #[serde(rename = "outgoingMessages")]
     pub outgoing_messages: i64,
 
-    #[serde(rename = "incomingMessages")]
     pub incoming_messages: i64,
 
+    #[serde(rename = "out_queue")]
     pub out_queue: i32,
 
-    #[serde(rename = "lastPongTime")]
     pub last_pong_time: Timestamp,
 
     #[serde(rename = "lastPingMS")]
@@ -1117,13 +1080,12 @@ pub struct RPCMetrics {
     #[serde(rename = "maxPingDurMS")]
     pub max_ping_dur_ms: f64, // Maximum across all merged entries.
 
-    #[serde(rename = "lastConnectTime")]
     pub last_connect_time: Timestamp,
 
-    #[serde(rename = "byDestination", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub by_destination: Option<HashMap<String, RPCMetrics>>,
 
-    #[serde(rename = "byCaller", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub by_caller: Option<HashMap<String, RPCMetrics>>,
 }
 
@@ -1229,55 +1191,38 @@ impl NetMetrics {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct NetDevLine {
-    #[serde(rename = "name")]
     pub name: String, // The name of the interface.
 
-    #[serde(rename = "rx_bytes")]
     pub rx_bytes: u64, // Cumulative count of bytes received.
 
-    #[serde(rename = "rx_packets")]
     pub rx_packets: u64, // Cumulative count of packets received.
 
-    #[serde(rename = "rx_errors")]
     pub rx_errors: u64, // Cumulative count of receive errors encountered.
 
-    #[serde(rename = "rx_dropped")]
     pub rx_dropped: u64, // Cumulative count of packets dropped while receiving.
 
-    #[serde(rename = "rx_fifo")]
     pub rx_fifo: u64, // Cumulative count of FIFO buffer errors.
 
-    #[serde(rename = "rx_frame")]
     pub rx_frame: u64, // Cumulative count of packet framing errors.
 
-    #[serde(rename = "rx_compressed")]
     pub rx_compressed: u64, // Cumulative count of compressed packets received by the device driver.
 
-    #[serde(rename = "rx_multicast")]
     pub rx_multicast: u64, // Cumulative count of multicast frames received by the device driver.
 
-    #[serde(rename = "tx_bytes")]
     pub tx_bytes: u64, // Cumulative count of bytes transmitted.
 
-    #[serde(rename = "tx_packets")]
     pub tx_packets: u64, // Cumulative count of packets transmitted.
 
-    #[serde(rename = "tx_errors")]
     pub tx_errors: u64, // Cumulative count of transmit errors encountered.
 
-    #[serde(rename = "tx_dropped")]
     pub tx_dropped: u64, // Cumulative count of packets dropped while transmitting.
 
-    #[serde(rename = "tx_fifo")]
     pub tx_fifo: u64, // Cumulative count of FIFO buffer errors.
 
-    #[serde(rename = "tx_collisions")]
     pub tx_collisions: u64, // Cumulative count of collisions detected on the interface.
 
-    #[serde(rename = "tx_carrier")]
     pub tx_carrier: u64, // Cumulative count of carrier losses detected by the device driver.
 
-    #[serde(rename = "tx_compressed")]
     pub tx_compressed: u64, // Cumulative count of compressed packets transmitted by the device driver.
 }
 
@@ -1377,18 +1322,15 @@ pub struct JobMetric {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReplicateInfo {
     #[serde(rename = "lastBucket")]
     pub bucket: String,
     #[serde(rename = "lastObject")]
     pub object: String,
-    #[serde(rename = "objects")]
     pub objects: i64,
-    #[serde(rename = "objectsFailed")]
     pub objects_failed: i64,
-    #[serde(rename = "bytesTransferred")]
     pub bytes_transferred: i64,
-    #[serde(rename = "bytesFailed")]
     pub bytes_failed: i64,
 }
 
@@ -1398,7 +1340,6 @@ pub struct ExpirationInfo {
     pub bucket: String,
     #[serde(rename = "lastObject")]
     pub object: String,
-    #[serde(rename = "objects")]
     pub objects: i64,
     #[serde(rename = "objectsFailed")]
     pub objects_failed: i64,
@@ -1410,7 +1351,6 @@ pub struct KeyRotationInfo {
     pub bucket: String,
     #[serde(rename = "lastObject")]
     pub object: String,
-    #[serde(rename = "objects")]
     pub objects: i64,
     #[serde(rename = "objectsFailed")]
     pub objects_failed: i64,
@@ -1470,15 +1410,10 @@ pub struct ScannerAttemptSample {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RealtimeMetrics {
-    #[serde(rename = "errors")]
     pub errors: Vec<String>,
-    #[serde(rename = "hosts")]
     pub hosts: Vec<String>,
-    #[serde(rename = "aggregated")]
     pub aggregated: Metrics,
-    #[serde(rename = "by_host")]
     pub by_host: HashMap<String, Metrics>,
-    #[serde(rename = "by_disk")]
     pub by_disk: HashMap<String, DiskMetric>,
     #[serde(rename = "final")]
     pub finally: bool,
@@ -1511,9 +1446,7 @@ impl RealtimeMetrics {
 pub struct OsMetrics {
     #[serde(rename = "collected")]
     pub collected_at: Timestamp,
-    #[serde(rename = "life_time_ops")]
     pub life_time_ops: HashMap<String, u64>,
-    #[serde(rename = "last_minute")]
     pub last_minute: Operations,
 }
 
@@ -1535,7 +1468,6 @@ impl OsMetrics {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Operations {
-    #[serde(rename = "operations")]
     pub operations: HashMap<String, TimedAction>,
 }
 
