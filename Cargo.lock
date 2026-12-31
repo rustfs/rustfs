@@ -12042,6 +12042,7 @@ dependencies = [
  "rustfs-config",
  "rustfs-credentials",
  "rustfs-crypto",
+ "rustfs-utils",
  "serde",
  "serde_json",
  "strum",
