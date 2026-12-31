@@ -42,6 +42,12 @@ fn unavailable() -> S3Error {
     s3_error!(ServiceUnavailable)
 }
 
+fn proof_stalled() -> S3Error {
+    let mut error = S3Error::new(S3ErrorCode::Custom("TierProofStalled".into()));
+    error.set_status_code(StatusCode::SERVICE_UNAVAILABLE);
+    error
+}
+
 fn credentials_rejected() -> S3Error {
     let mut error = S3Error::new(S3ErrorCode::Custom("TierInvalidCredentials".into()));
     error.set_status_code(StatusCode::BAD_REQUEST);
@@ -251,6 +257,7 @@ fn update_error(err: TierConfigUpdateError) -> S3Error {
         {
             conflict("TierInUse")
         }
+        TierConfigUpdateError::Publish(err) if err.code == "TierProofStalled" => proof_stalled(),
         TierConfigUpdateError::Publish(err) if err.code == "TierMutationCancelled" => conflict("TierMutationCancelled"),
         TierConfigUpdateError::Mutation(err) if err.status_code.is_client_error() => invalid(),
         // Provider errors can contain remote URLs and credential diagnostics.

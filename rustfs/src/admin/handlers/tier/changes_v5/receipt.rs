@@ -69,6 +69,7 @@ enum Failure {
     InUse,
     Cancelled,
     Unavailable,
+    Stalled,
 }
 
 impl Failure {
@@ -81,6 +82,7 @@ impl Failure {
             "TierAlreadyExists" => Self::Exists,
             "TierInUse" => Self::InUse,
             "TierMutationCancelled" => Self::Cancelled,
+            "TierProofStalled" => Self::Stalled,
             _ => Self::Unavailable,
         }
     }
@@ -91,6 +93,7 @@ impl Failure {
             Self::Stale => etag_mismatch(),
             Self::Invalid => invalid(),
             Self::CredentialsRejected => credentials_rejected(),
+            Self::Stalled => proof_stalled(),
             Self::Unavailable => unavailable(),
             Self::Exists => conflict("TierAlreadyExists"),
             Self::InUse => conflict("TierInUse"),
@@ -204,6 +207,7 @@ impl Record {
                 Ok(value) => operation["response"] = value.clone(),
                 Err(failure) => {
                     let code = match failure {
+                        Failure::Stalled => 4,
                         Failure::Cancelled => 1,
                         Failure::Missing => 5,
                         Failure::Invalid | Failure::CredentialsRejected => 3,
@@ -213,6 +217,7 @@ impl Record {
                         Failure::Unavailable => 14,
                     };
                     let message = match failure {
+                        Failure::Stalled => "The tier reference check stopped making progress.",
                         Failure::Cancelled => "The tier mutation was cancelled.",
                         Failure::InUse => "The tier is still in use.",
                         _ => "Tier configuration change was not confirmed.",
@@ -320,8 +325,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tier_pending_proof_cleanup_is_not_a_confirmed_cancellation() {
+    #[tokio::test]
+    async fn tier_pending_proof_cleanup_is_not_a_confirmed_cancellation() {
         for (code, status) in [
             ("TierProofStalled", StatusCode::GATEWAY_TIMEOUT),
             ("TierMutationCleanupPending", StatusCode::SERVICE_UNAVAILABLE),
@@ -329,6 +334,15 @@ mod tests {
             let failure = AdminError::new(code, "private backend diagnostic", status);
             let error = update_error(TierConfigUpdateError::Publish(failure));
             assert_eq!(Failure::capture(&error).error().status_code(), Some(StatusCode::SERVICE_UNAVAILABLE));
+            let replay = Failure::capture(&error).error();
+            let (_, _, body) = response(handler_error(replay)).into_parts();
+            let wire: Value = serde_json::from_slice(&body.collect().await.unwrap().to_bytes()).unwrap();
+            let reason = if code == "TierProofStalled" {
+                "TIER_PROOF_STALLED"
+            } else {
+                "SERVICE_UNAVAILABLE"
+            };
+            assert_eq!(wire["error"]["details"][0]["reason"], reason);
         }
     }
 }

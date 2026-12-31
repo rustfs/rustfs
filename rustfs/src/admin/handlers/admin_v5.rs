@@ -1434,6 +1434,15 @@ pub(crate) fn handler_error(error: rustfs_s3_types::S3Error) -> Result<AdminResp
         );
         return Ok(AdminResponse::new(status, Body::from(body)));
     }
+    if status == StatusCode::SERVICE_UNAVAILABLE && error.code().as_str() == "TierProofStalled" {
+        let body = error_details(
+            status,
+            "UNAVAILABLE",
+            "TIER_PROOF_STALLED",
+            "The tier reference check stopped making progress.",
+        );
+        return Ok(AdminResponse::new(status, Body::from(body)));
+    }
     if status == StatusCode::CONFLICT && error.code().as_str() == "TierMutationCancelled" {
         let body = error_details(status, "ABORTED", "TIER_MUTATION_CANCELLED", "The tier mutation was cancelled.");
         return Ok(AdminResponse::new(status, Body::from(body)));

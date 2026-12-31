@@ -9378,6 +9378,12 @@
         "description": "Recover the active reference check for a tier. Use the returned mutation name to read its retained terminal status after the active check finishes. Requires admin:ListTier.",
         "parameters": [
           {
+            "name": "view",
+            "in": "query",
+            "description": "DETAIL includes the intent kind, progress sequence and idle time in milliseconds observed on this node. These do not affect the phase etag.",
+            "schema": {"type": "string", "enum": ["DETAIL"]}
+          },
+          {
             "name": "tier",
             "in": "path",
             "required": true,
@@ -9409,6 +9415,12 @@
         "operationId": "GetTierMutation",
         "description": "Read the named reference check only if it affects this tier. Idle time and local scan counters do not change the phase revision. Requires admin:ListTier.",
         "parameters": [
+          {
+            "name": "view",
+            "in": "query",
+            "description": "DETAIL includes the intent kind, progress sequence and idle time in milliseconds observed on this node. These do not affect the phase etag.",
+            "schema": {"type": "string", "enum": ["DETAIL"]}
+          },
           {
             "name": "tier",
             "in": "path",
@@ -10771,6 +10783,10 @@
           },
           "409": {
             "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "description": "TIER_PROOF_STALLED identifies a reference check that exhausted its idle budget. Other unavailable outcomes do not establish a timeout.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}}
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -22220,6 +22236,9 @@
               "state"
             ],
             "properties": {
+              "kind": {"type": "string", "enum": ["ADD", "EDIT", "REMOVE", "CLEAR"]},
+              "progressSeq": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+              "idleMillis": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
               "state": {
                 "type": "string",
                 "enum": [
