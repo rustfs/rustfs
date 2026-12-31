@@ -747,15 +747,12 @@ pub(crate) mod bucket {
         #[cfg(test)]
         use std::sync::Arc;
 
-        use rustfs_gateway_types::cors_tagging::{PersistedCorsConfiguration, PersistedTagging};
-        use rustfs_gateway_types::persistence::{
-            PersistedBucketEncryptionConfiguration, PersistedLifecycleConfiguration, PersistedNotificationConfiguration,
-            PersistedObjectLockConfiguration, PersistedPublicAccessBlockConfiguration,
+        pub(crate) use crate::storage::storage_api::bucket_metadata_reads::{
+            get_bucket_policy, get_bucket_policy_raw, get_bucket_targets_config, get_cors_config, get_lifecycle_config,
+            get_notification_config, get_object_lock_config, get_public_access_block_config, get_replication_config,
+            get_s3_tagging_config as get_tagging_config, get_sse_config,
         };
-        use rustfs_policy::policy::BucketPolicy;
         use time::OffsetDateTime;
-
-        use super::target::BucketTargets;
 
         pub(crate) type BucketMetadataSys = crate::storage::storage_api::ecstore_bucket::metadata_sys::BucketMetadataSys;
         pub(crate) type ObjectLockConfigState = crate::storage::storage_api::ecstore_bucket::metadata_sys::ObjectLockConfigState;
@@ -782,115 +779,9 @@ pub(crate) mod bucket {
             )
         }
 
-        pub(crate) fn get_bucket_policy<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<'a, Result<(BucketPolicy, OffsetDateTime), crate::storage::storage_api::StorageError>>
-        {
-            Box::pin(async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_bucket_policy(bucket).await })
-        }
-
-        pub(crate) fn get_bucket_policy_raw<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<'a, Result<(String, OffsetDateTime), crate::storage::storage_api::StorageError>> {
-            Box::pin(
-                async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_bucket_policy_raw(bucket).await },
-            )
-        }
-
-        pub(crate) fn get_bucket_targets_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<'a, Result<BucketTargets, crate::storage::storage_api::StorageError>> {
-            Box::pin(
-                async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_bucket_targets_config(bucket).await },
-            )
-        }
-
-        pub(crate) fn get_cors_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<
-            'a,
-            Result<(PersistedCorsConfiguration, OffsetDateTime), crate::storage::storage_api::StorageError>,
-        > {
-            Box::pin(async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_cors_config(bucket).await })
-        }
-
         pub(crate) use crate::storage::storage_api::ecstore_bucket::metadata_sys::{
             HourlyLifecycleConfiguration, get_expiration_lifecycle_configs, get_global_bucket_metadata_sys,
         };
-
-        pub(crate) fn get_lifecycle_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<
-            'a,
-            Result<(PersistedLifecycleConfiguration, OffsetDateTime), crate::storage::storage_api::StorageError>,
-        > {
-            Box::pin(async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_lifecycle_config(bucket).await })
-        }
-
-        pub(crate) fn get_notification_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<
-            'a,
-            Result<Option<PersistedNotificationConfiguration>, crate::storage::storage_api::StorageError>,
-        > {
-            Box::pin(
-                async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_notification_config(bucket).await },
-            )
-        }
-
-        pub(crate) fn get_object_lock_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<
-            'a,
-            Result<(PersistedObjectLockConfiguration, OffsetDateTime), crate::storage::storage_api::StorageError>,
-        > {
-            Box::pin(
-                async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_object_lock_config(bucket).await },
-            )
-        }
-
-        pub(crate) fn get_public_access_block_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<
-            'a,
-            Result<(PersistedPublicAccessBlockConfiguration, OffsetDateTime), crate::storage::storage_api::StorageError>,
-        > {
-            Box::pin(async move {
-                crate::storage::storage_api::ecstore_bucket::metadata_sys::get_public_access_block_config(bucket).await
-            })
-        }
-
-        pub(crate) fn get_replication_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<
-            'a,
-            Result<
-                (rustfs_gateway_types::persistence::PersistedReplicationConfiguration, OffsetDateTime),
-                crate::storage::storage_api::StorageError,
-            >,
-        > {
-            Box::pin(
-                async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_replication_config(bucket).await },
-            )
-        }
-
-        pub(crate) fn get_sse_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<
-            'a,
-            Result<(PersistedBucketEncryptionConfiguration, OffsetDateTime), crate::storage::storage_api::StorageError>,
-        > {
-            Box::pin(async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_sse_config(bucket).await })
-        }
-
-        pub(crate) fn get_tagging_config<'a>(
-            bucket: &'a str,
-        ) -> super::super::BoxFuture<'a, Result<(PersistedTagging, OffsetDateTime), crate::storage::storage_api::StorageError>>
-        {
-            Box::pin(
-                async move { crate::storage::storage_api::ecstore_bucket::metadata_sys::get_s3_tagging_config(bucket).await },
-            )
-        }
 
         pub(crate) fn update_if_incarnation<'a>(
             bucket: &'a str,
