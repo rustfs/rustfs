@@ -28,12 +28,14 @@
 
 use crate::common::{
     RustFSTestEnvironment, admin_ok, admin_request, admin_request_with_session_token, build_test_sts_client, init_logging,
+    set_user_policies,
 };
 use aws_sdk_s3::config::{Credentials, Region};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::{Client, Config};
 use reqwest::StatusCode;
+use serde_json::{Value, json};
 use std::error::Error;
 use tokio::time::{Duration, sleep};
 
@@ -89,50 +91,76 @@ fn bucket_rw_policy(bucket: &str) -> String {
     .to_string()
 }
 
+async fn create_user(env: &RustFSTestEnvironment, user: &str, secret: &str) -> TestResult {
+    let response = admin_ok(
+        env,
+        http::Method::POST,
+        &format!("/rustfs/admin/v5/users?userId={user}"),
+        Some(json!({"secretKey":secret}).to_string()),
+    )
+    .await?;
+    assert_eq!(serde_json::from_str::<Value>(&response)?["name"], format!("users/{user}"));
+    Ok(())
+}
+
+async fn create_policy(env: &RustFSTestEnvironment, name: &str, document: Value) -> TestResult {
+    let body = admin_ok(
+        env,
+        http::Method::POST,
+        &format!("/rustfs/admin/v5/policies?policyId={name}"),
+        Some(json!({"document":document}).to_string()),
+    )
+    .await?;
+    assert_eq!(serde_json::from_str::<Value>(&body)?["name"], format!("policies/{name}"));
+    Ok(())
+}
+
+async fn resource(env: &RustFSTestEnvironment, name: &str) -> Result<Value, Box<dyn Error + Send + Sync>> {
+    let body = admin_ok(env, http::Method::GET, &format!("/rustfs/admin/v5/{name}"), None).await?;
+    let current: Value = serde_json::from_str(&body)?;
+    assert_eq!(current["name"], name.split('?').next().unwrap());
+    Ok(current)
+}
+
+fn etag(current: &Value) -> Result<&str, Box<dyn Error + Send + Sync>> {
+    current["etag"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "missing resource revision".into())
+}
+
+async fn delete(env: &RustFSTestEnvironment, current: &Value) -> TestResult {
+    let name = current["name"].as_str().ok_or("missing resource name")?;
+    admin_ok(
+        env,
+        http::Method::DELETE,
+        &format!("/rustfs/admin/v5/{name}?etag={}", urlencoding::encode(etag(current)?)),
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
 async fn create_user_with_service_account_update_policy(
     env: &RustFSTestEnvironment,
     user: &str,
     secret: &str,
     policy: &str,
 ) -> TestResult {
-    admin_ok(
+    create_user(env, user, secret).await?;
+    create_policy(
         env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/add-user?accessKey={user}"),
-        Some(serde_json::json!({ "secretKey": secret, "status": "enabled" }).to_string()),
+        policy,
+        json!({
+            "Version":"2012-10-17",
+            "Statement":[
+                {"Effect":"Allow","Action":["admin:UpdateServiceAccount"]},
+                {"Effect":"Allow","Action":["sts:AssumeRole"],"Resource":["arn:aws:s3:::*"]}
+            ]
+        }),
     )
     .await?;
-    admin_ok(
-        env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/add-canned-policy?name={policy}"),
-        Some(
-            serde_json::json!({
-                "Version": "2012-10-17",
-                "Statement": [
-                    {
-                        "Effect": "Allow",
-                        "Action": ["admin:UpdateServiceAccount"]
-                    },
-                    {
-                        "Effect": "Allow",
-                        "Action": ["sts:AssumeRole"],
-                        "Resource": ["arn:aws:s3:::*"]
-                    }
-                ]
-            })
-            .to_string(),
-        ),
-    )
-    .await?;
-    admin_ok(
-        env,
-        http::Method::POST,
-        "/rustfs/admin/v3/idp/builtin/policy/attach",
-        Some(serde_json::json!({ "policies": [policy], "user": user }).to_string()),
-    )
-    .await?;
-    Ok(())
+    set_user_policies(env, user, &[policy]).await
 }
 
 async fn create_service_account_for(
@@ -141,9 +169,9 @@ async fn create_service_account_for(
 ) -> Result<(String, String), Box<dyn Error + Send + Sync>> {
     let response = admin_ok(
         env,
-        http::Method::PUT,
-        "/rustfs/admin/v3/add-service-accounts",
-        Some(serde_json::json!({ "targetUser": parent }).to_string()),
+        http::Method::POST,
+        "/rustfs/admin/v5/serviceAccounts:issue",
+        Some(json!({"parent":format!("users/{parent}")}).to_string()),
     )
     .await?;
     service_account_keys(&response)
@@ -151,13 +179,13 @@ async fn create_service_account_for(
 
 fn service_account_keys(response: &str) -> Result<(String, String), Box<dyn Error + Send + Sync>> {
     let response: serde_json::Value = serde_json::from_str(response)?;
-    let access_key = response["credentials"]["accessKey"]
+    let access_key = response["serviceAccount"]["accessKey"]
         .as_str()
-        .ok_or("service account response should contain credentials.accessKey")?
+        .ok_or("service account response should contain serviceAccount.accessKey")?
         .to_owned();
-    let secret_key = response["credentials"]["secretKey"]
+    let secret_key = response["secretKey"]
         .as_str()
-        .ok_or("service account response should contain credentials.secretKey")?
+        .ok_or("service account response should contain secretKey")?
         .to_owned();
     Ok((access_key, secret_key))
 }
@@ -165,25 +193,51 @@ fn service_account_keys(response: &str) -> Result<(String, String), Box<dyn Erro
 async fn assert_admin_status(
     env: &RustFSTestEnvironment,
     credentials: (&str, &str, Option<&str>),
-    path: &str,
-    body: String,
+    target: &str,
+    change: Value,
     expected: StatusCode,
     context: &str,
 ) -> TestResult {
+    let name = format!("serviceAccounts/{target}");
+    let current = resource(env, &name).await?;
+    let (method, path, body) = if let Some(secret) = change.get("newSecretKey") {
+        (
+            http::Method::POST,
+            format!("/rustfs/admin/v5/{name}:rotateSecret"),
+            json!({"etag":etag(&current)?,"newSecretKey":secret}),
+        )
+    } else {
+        let mask = change
+            .as_object()
+            .ok_or("expected update")?
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut body = change;
+        body["name"] = json!(name);
+        body["etag"] = json!(etag(&current)?);
+        (http::Method::PATCH, format!("/rustfs/admin/v5/{name}?updateMask={mask}"), body)
+    };
     let (access_key, secret_key, session_token) = credentials;
     let (status, response) = admin_request_with_session_token(
         &env.management_url()?,
-        http::Method::POST,
-        path,
-        Some(body),
+        method,
+        &path,
+        Some(body.to_string()),
         access_key,
         secret_key,
         session_token,
     )
     .await?;
-    assert_eq!(status, expected, "{context}: got {status}: {response}");
+    assert_eq!(status, expected, "{context}");
     if expected == StatusCode::FORBIDDEN {
-        assert!(response.contains("AccessDenied"), "{context}: expected AccessDenied body, got {response}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&response)?["error"]["status"],
+            "PERMISSION_DENIED",
+            "{context}"
+        );
+        assert_eq!(resource(env, &name).await?, current, "denied mutation changed account");
     }
     Ok(())
 }
@@ -203,30 +257,16 @@ async fn test_update_service_account_enforces_owner_and_parent_scope() -> TestRe
     let ordinary_secret = "updateordinarysecret";
     create_user_with_service_account_update_policy(&env, parent, parent_secret, "update-parent-policy").await?;
     create_user_with_service_account_update_policy(&env, outsider, outsider_secret, "update-outsider-policy").await?;
-    admin_ok(
-        &env,
-        http::Method::POST,
-        "/rustfs/admin/v3/idp/builtin/policy/attach",
-        Some(serde_json::json!({ "policies": ["consoleAdmin"], "user": outsider }).to_string()),
-    )
-    .await?;
-    admin_ok(
-        &env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/add-user?accessKey={ordinary}"),
-        Some(serde_json::json!({ "secretKey": ordinary_secret, "status": "enabled" }).to_string()),
-    )
-    .await?;
+    set_user_policies(&env, outsider, &["consoleAdmin", "update-outsider-policy"]).await?;
+    create_user(&env, ordinary, ordinary_secret).await?;
 
     let (target_access_key, _) = create_service_account_for(&env, parent).await?;
-    let target_path = format!("/rustfs/admin/v3/update-service-account?accessKey={target_access_key}");
-
     assert_admin_status(
         &env,
         (&env.access_key, &env.secret_key, None),
-        &target_path,
-        serde_json::json!({}).to_string(),
-        StatusCode::NO_CONTENT,
+        &target_access_key,
+        json!({"enabled":true}),
+        StatusCode::OK,
         "root no-op update across parents must succeed",
     )
     .await?;
@@ -242,9 +282,9 @@ async fn test_update_service_account_enforces_owner_and_parent_scope() -> TestRe
     assert_admin_status(
         &env,
         (&env.access_key, &env.secret_key, None),
-        &target_path,
-        serde_json::json!({ "newPolicy": custom_policy }).to_string(),
-        StatusCode::NO_CONTENT,
+        &target_access_key,
+        json!({"policy":custom_policy}),
+        StatusCode::OK,
         "root implied-to-custom update across parents must succeed",
     )
     .await?;
@@ -252,48 +292,14 @@ async fn test_update_service_account_enforces_owner_and_parent_scope() -> TestRe
     assert_admin_status(
         &env,
         (parent, parent_secret, None),
-        &target_path,
-        serde_json::json!({ "newDescription": "updated by parent" }).to_string(),
-        StatusCode::NO_CONTENT,
+        &target_access_key,
+        json!({"description":"updated by parent"}),
+        StatusCode::OK,
         "parent with UpdateServiceAccount may update its own service account",
     )
     .await?;
 
-    let takeover = serde_json::json!({
-        "newSecretKey": "cross-parent-takeover-secret",
-        "newDescription": "cross-parent takeover"
-    })
-    .to_string();
-    assert_admin_status(
-        &env,
-        (ordinary, ordinary_secret, None),
-        &target_path,
-        takeover.clone(),
-        StatusCode::FORBIDDEN,
-        "ordinary user must not update another parent's service account",
-    )
-    .await?;
-    assert_admin_status(
-        &env,
-        (outsider, outsider_secret, None),
-        &target_path,
-        takeover.clone(),
-        StatusCode::FORBIDDEN,
-        "non-owner consoleAdmin must not update across parents",
-    )
-    .await?;
-
     let (derived_access_key, derived_secret_key) = create_service_account_for(&env, outsider).await?;
-    assert_admin_status(
-        &env,
-        (&derived_access_key, &derived_secret_key, None),
-        &target_path,
-        takeover.clone(),
-        StatusCode::FORBIDDEN,
-        "service-account credential must not update across parents",
-    )
-    .await?;
-
     let assumed = build_test_sts_client(&env.url, outsider, outsider_secret, None, "e2e-admin-update-service-account")
         .assume_role()
         .role_arn("arn:aws:iam::123456789012:role/update-service-account")
@@ -303,31 +309,35 @@ async fn test_update_service_account_enforces_owner_and_parent_scope() -> TestRe
     let temporary = assumed
         .credentials()
         .ok_or("AssumeRole response should contain credentials")?;
-    assert_admin_status(
-        &env,
+    for credentials in [
+        (ordinary, ordinary_secret, None),
+        (outsider, outsider_secret, None),
+        (&derived_access_key, &derived_secret_key, None),
         (temporary.access_key_id(), temporary.secret_access_key(), Some(temporary.session_token())),
-        &target_path,
-        takeover,
-        StatusCode::FORBIDDEN,
-        "temporary credential must not update across parents",
-    )
-    .await?;
-
-    let info = admin_ok(
-        &env,
-        http::Method::GET,
-        &format!("/rustfs/admin/v3/info-service-account?accessKey={target_access_key}"),
-        None,
-    )
-    .await?;
-    let info: serde_json::Value = serde_json::from_str(&info)?;
+    ] {
+        for change in [
+            json!({"newSecretKey":"cross-parent-takeover-secret"}),
+            json!({"description":"cross-parent takeover"}),
+        ] {
+            assert_admin_status(
+                &env,
+                credentials,
+                &target_access_key,
+                change,
+                StatusCode::FORBIDDEN,
+                "cross-parent update must fail",
+            )
+            .await?;
+        }
+    }
+    let info = resource(&env, &format!("serviceAccounts/{target_access_key}")).await?;
     assert_eq!(
         info["impliedPolicy"].as_bool(),
         Some(false),
         "root update must replace the implied policy with a custom policy"
     );
     assert!(
-        info["policy"].as_str().is_some_and(|policy| policy.contains("s3:GetObject")),
+        info["policy"]["Statement"].to_string().contains("s3:GetObject"),
         "custom policy must round-trip through the handler: {info}"
     );
     assert_eq!(
@@ -338,16 +348,16 @@ async fn test_update_service_account_enforces_owner_and_parent_scope() -> TestRe
 
     let (missing_status, missing_body) = admin_request(
         &env.management_url()?,
-        http::Method::POST,
-        "/rustfs/admin/v3/update-service-account?accessKey=missing-service-account",
-        Some(serde_json::json!({}).to_string()),
+        http::Method::PATCH,
+        "/rustfs/admin/v5/serviceAccounts/missing-service-account?updateMask=enabled",
+        Some(json!({"name":"serviceAccounts/missing-service-account","enabled":true,"etag":etag(&info)?}).to_string()),
         &env.access_key,
         &env.secret_key,
     )
     .await?;
     assert_eq!(missing_status, StatusCode::NOT_FOUND, "missing target must fail closed: {missing_body}");
     assert!(
-        missing_body.contains("NoSuchResource"),
+        serde_json::from_str::<Value>(&missing_body)?["error"]["status"] == "NOT_FOUND",
         "missing target must preserve the lookup error: {missing_body}"
     );
 
@@ -375,13 +385,7 @@ async fn test_delegated_service_account_creation_through_console_sessions() -> T
         (wildcard_admin, wildcard_secret),
         ("other-user", "otherUserSecret123"),
     ] {
-        admin_ok(
-            &env,
-            http::Method::PUT,
-            &format!("/rustfs/admin/v3/add-user?accessKey={name}"),
-            Some(serde_json::json!({"secretKey":secret,"status":"enabled"}).to_string()),
-        )
-        .await?;
+        create_user(&env, name, secret).await?;
     }
     let delegation = serde_json::json!({
         "Version":"2012-10-17",
@@ -399,24 +403,12 @@ async fn test_delegated_service_account_creation_through_console_sessions() -> T
         ]
     });
     for (user, name, policy) in [
-        (wildcard_admin, "backup-admin-wildcard", wildcard.to_string()),
-        (target, "backup-writer", bucket_rw_policy(bucket)),
-        (operator, "backup-key-manager", delegation.to_string()),
+        (wildcard_admin, "backup-admin-wildcard", wildcard),
+        (target, "backup-writer", serde_json::from_str(&bucket_rw_policy(bucket))?),
+        (operator, "backup-key-manager", delegation),
     ] {
-        admin_ok(
-            &env,
-            http::Method::PUT,
-            &format!("/rustfs/admin/v3/add-canned-policy?name={name}"),
-            Some(policy),
-        )
-        .await?;
-        admin_ok(
-            &env,
-            http::Method::POST,
-            "/rustfs/admin/v3/idp/builtin/policy/attach",
-            Some(serde_json::json!({"policies":[name],"user":user}).to_string()),
-        )
-        .await?;
+        create_policy(&env, name, policy).await?;
+        set_user_policies(&env, user, &[name]).await?;
     }
     for (name, secret) in [
         (operator, operator_secret),
@@ -433,9 +425,9 @@ async fn test_delegated_service_account_creation_through_console_sessions() -> T
         let create = |user: &str| {
             admin_request_with_session_token(
                 &management_url,
-                http::Method::PUT,
-                "/rustfs/admin/v3/add-service-account",
-                Some(serde_json::json!({"targetUser":user}).to_string()),
+                http::Method::POST,
+                "/rustfs/admin/v5/serviceAccounts:issue",
+                Some(json!({"parent":format!("users/{user}")}).to_string()),
                 caller.access_key_id(),
                 caller.secret_access_key(),
                 Some(caller.session_token()),
@@ -472,9 +464,9 @@ async fn test_delegated_service_account_creation_through_console_sessions() -> T
     let caller = restricted.credentials().ok_or("missing restricted root session")?;
     let (status, _) = admin_request_with_session_token(
         &management_url,
-        http::Method::PUT,
-        "/rustfs/admin/v3/add-service-account",
-        Some(serde_json::json!({"targetUser":target}).to_string()),
+        http::Method::POST,
+        "/rustfs/admin/v5/serviceAccounts:issue",
+        Some(json!({"parent":format!("users/{target}")}).to_string()),
         caller.access_key_id(),
         caller.secret_access_key(),
         Some(caller.session_token()),
@@ -501,48 +493,30 @@ async fn test_admin_user_policy_service_account_crud_lifecycle() -> TestResult {
     let root_client = env.create_s3_client();
     root_client.create_bucket().bucket(bucket).send().await?;
 
-    // --- canned policy CRUD ---------------------------------------------------
-    admin_ok(
-        &env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/add-canned-policy?name={policy}"),
-        Some(bucket_rw_policy(bucket)),
-    )
-    .await?;
-
-    let info = admin_ok(
-        &env,
-        http::Method::GET,
-        &format!("/rustfs/admin/v3/info-canned-policy?name={policy}"),
-        None,
-    )
-    .await?;
-    let info_json: serde_json::Value = serde_json::from_str(&info)?;
-    let statement_json = info_json.get("Policy").cloned().unwrap_or(info_json.clone());
+    create_policy(&env, policy, serde_json::from_str(&bucket_rw_policy(bucket))?).await?;
+    let info = resource(&env, &format!("policies/{policy}")).await?;
+    assert!(info["document"]["Statement"].to_string().contains("s3:*"), "policy must round-trip");
+    let listed = admin_ok(&env, http::Method::GET, "/rustfs/admin/v5/policies", None).await?;
+    let listed: Value = serde_json::from_str(&listed)?;
     assert!(
-        statement_json.to_string().contains("s3:*"),
-        "info-canned-policy must round-trip the policy document: {info}"
+        listed["policies"]
+            .as_array()
+            .ok_or("expected policies")?
+            .iter()
+            .any(|p| p["name"] == format!("policies/{policy}"))
     );
-
-    let listed = admin_ok(&env, http::Method::GET, "/rustfs/admin/v3/list-canned-policies", None).await?;
-    assert!(listed.contains(policy), "list-canned-policies must contain {policy}: {listed}");
-
-    // --- user CRUD --------------------------------------------------------------
-    admin_ok(
-        &env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/add-user?accessKey={user}"),
-        Some(serde_json::json!({ "secretKey": user_secret, "status": "enabled" }).to_string()),
-    )
-    .await?;
-
-    let users = admin_ok(&env, http::Method::GET, "/rustfs/admin/v3/list-users", None).await?;
-    assert!(users.contains(user), "list-users must contain {user}: {users}");
-
-    let user_info = admin_ok(&env, http::Method::GET, &format!("/rustfs/admin/v3/user-info?accessKey={user}"), None).await?;
-    let user_info: rustfs_madmin::UserInfo = serde_json::from_str(&user_info)
-        .map_err(|e| format!("user-info response must decode as rustfs_madmin::UserInfo: {e}"))?;
-    assert_eq!(user_info.status, rustfs_madmin::AccountStatus::Enabled);
+    create_user(&env, user, user_secret).await?;
+    let users = admin_ok(&env, http::Method::GET, "/rustfs/admin/v5/users", None).await?;
+    let users: Value = serde_json::from_str(&users)?;
+    assert!(
+        users["users"]
+            .as_array()
+            .ok_or("expected users")?
+            .iter()
+            .any(|u| u["accessKey"] == user)
+    );
+    let user_info = resource(&env, &format!("users/{user}")).await?;
+    assert_eq!(user_info["status"], "ENABLED");
 
     // The fresh user is authenticatable but unauthorized for the bucket.
     let user_client = build_s3_client(&env.url, user, user_secret);
@@ -561,81 +535,32 @@ async fn test_admin_user_policy_service_account_crud_lifecycle() -> TestResult {
     );
 
     // --- attach policy: the credential actually gains S3 access -----------------
-    admin_ok(
-        &env,
-        http::Method::POST,
-        "/rustfs/admin/v3/idp/builtin/policy/attach",
-        Some(serde_json::json!({ "policies": [policy], "user": user }).to_string()),
-    )
-    .await?;
-
+    set_user_policies(&env, user, &[policy]).await?;
     wait_for_s3_put(&user_client, bucket, "after-attach.txt", Duration::from_secs(10)).await?;
-
-    let user_info = admin_ok(&env, http::Method::GET, &format!("/rustfs/admin/v3/user-info?accessKey={user}"), None).await?;
-    let user_info: rustfs_madmin::UserInfo = serde_json::from_str(&user_info)?;
-    assert!(
-        user_info.policy_name.as_deref().is_some_and(|p| p.contains(policy)),
-        "user-info must reflect the attached policy, got {:?}",
-        user_info.policy_name
-    );
-
-    // --- service account: create for the user, credential works, info/list pin it
-    let sa_resp = admin_ok(
-        &env,
-        http::Method::PUT,
-        "/rustfs/admin/v3/add-service-accounts",
-        Some(serde_json::json!({ "targetUser": user }).to_string()),
-    )
-    .await?;
-    let sa_json: serde_json::Value = serde_json::from_str(&sa_resp)?;
-    let sa_ak = sa_json["credentials"]["accessKey"]
-        .as_str()
-        .ok_or(format!("add-service-accounts response missing credentials.accessKey: {sa_resp}"))?
-        .to_string();
-    let sa_sk = sa_json["credentials"]["secretKey"]
-        .as_str()
-        .ok_or(format!("add-service-accounts response missing credentials.secretKey: {sa_resp}"))?
-        .to_string();
-
+    let user_info = resource(&env, &format!("users/{user}?view=DETAIL")).await?;
+    assert_eq!(user_info["policies"], json!([format!("policies/{policy}")]));
+    let (sa_ak, sa_sk) = create_service_account_for(&env, user).await?;
     let sa_client = build_s3_client(&env.url, &sa_ak, &sa_sk);
     wait_for_s3_put(&sa_client, bucket, "via-service-account.txt", Duration::from_secs(10)).await?;
 
-    let sa_info = admin_ok(
+    let sa_info = resource(&env, &format!("serviceAccounts/{sa_ak}")).await?;
+    assert_eq!(sa_info["parent"], format!("users/{user}"));
+    let listed = admin_ok(
         &env,
         http::Method::GET,
-        &format!("/rustfs/admin/v3/info-service-account?accessKey={sa_ak}"),
+        &format!("/rustfs/admin/v5/serviceAccounts?parent=users%2F{user}"),
         None,
     )
     .await?;
-    let sa_info: serde_json::Value = serde_json::from_str(&sa_info)?;
-    assert_eq!(
-        sa_info["parentUser"].as_str(),
-        Some(user),
-        "info-service-account must name the parent user: {sa_info}"
-    );
-
-    let sa_list = admin_ok(
-        &env,
-        http::Method::GET,
-        &format!("/rustfs/admin/v3/list-service-accounts?user={user}"),
-        None,
-    )
-    .await?;
-    let sa_list: rustfs_madmin::ListServiceAccountsResp = serde_json::from_str(&sa_list)
-        .map_err(|e| format!("list-service-accounts must decode as rustfs_madmin::ListServiceAccountsResp: {e}"))?;
+    let listed: Value = serde_json::from_str(&listed)?;
     assert!(
-        sa_list.accounts.iter().any(|a| a.access_key == sa_ak),
-        "list-service-accounts must contain {sa_ak}"
+        listed["serviceAccounts"]
+            .as_array()
+            .ok_or("expected service accounts")?
+            .iter()
+            .any(|v| v["accessKey"] == sa_ak)
     );
-
-    // --- deletion revokes access -------------------------------------------------
-    admin_ok(
-        &env,
-        http::Method::DELETE,
-        &format!("/rustfs/admin/v3/delete-service-account?accessKey={sa_ak}"),
-        None,
-    )
-    .await?;
+    delete(&env, &sa_info).await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let revoked = sa_client
@@ -661,11 +586,12 @@ async fn test_admin_user_policy_service_account_crud_lifecycle() -> TestResult {
     }
 
     // Disable then remove the user; the credential must stop working.
+    let current = resource(&env, &format!("users/{user}")).await?;
     admin_ok(
         &env,
-        http::Method::PUT,
-        &format!("/rustfs/admin/v3/set-user-status?accessKey={user}&status=disabled"),
-        None,
+        http::Method::POST,
+        &format!("/rustfs/admin/v5/users/{user}:disable"),
+        Some(json!({"etag":etag(&current)?}).to_string()),
     )
     .await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -692,40 +618,33 @@ async fn test_admin_user_policy_service_account_crud_lifecycle() -> TestResult {
         }
     }
 
-    admin_ok(
-        &env,
-        http::Method::DELETE,
-        &format!("/rustfs/admin/v3/remove-user?accessKey={user}"),
-        None,
-    )
-    .await?;
-    let users = admin_ok(&env, http::Method::GET, "/rustfs/admin/v3/list-users", None).await?;
-    assert!(!users.contains(user), "removed user must disappear from list-users: {users}");
-
-    admin_ok(
-        &env,
-        http::Method::DELETE,
-        &format!("/rustfs/admin/v3/remove-canned-policy?name={policy}"),
-        None,
-    )
-    .await?;
+    let disabled = resource(&env, &format!("users/{user}")).await?;
+    assert_eq!(disabled["status"], "DISABLED");
+    // V5 rejects deletion while policies are still attached.
+    crate::common::set_user_policies(&env, user, &[]).await?;
+    let unbound = resource(&env, &format!("users/{user}")).await?;
+    assert_eq!(unbound["status"], "DISABLED");
+    delete(&env, &unbound).await?;
+    let users = admin_ok(&env, http::Method::GET, "/rustfs/admin/v5/users", None).await?;
+    assert!(!users.contains(user), "deleted user must disappear");
+    delete(&env, &info).await?;
     let (status, _) = admin_request(
         &env.management_url()?,
         http::Method::GET,
-        &format!("/rustfs/admin/v3/info-canned-policy?name={policy}"),
+        &format!("/rustfs/admin/v5/policies/{policy}"),
         None,
         &env.access_key,
         &env.secret_key,
     )
     .await?;
-    assert!(!status.is_success(), "info-canned-policy must fail after remove-canned-policy");
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     env.stop_server();
     Ok(())
 }
 
 /// Every management endpoint in the first batch must deny an authenticated but
-/// non-admin credential with 403 AccessDenied (sec-4 assertion pattern; the
+/// non-admin credential with 403 PERMISSION_DENIED (sec-4 assertion pattern; the
 /// gate implementation itself is owned by sec-4 / admin_auth_test).
 #[tokio::test]
 async fn test_admin_iam_endpoints_deny_non_admin_credential() -> TestResult {
@@ -738,54 +657,51 @@ async fn test_admin_iam_endpoints_deny_non_admin_credential() -> TestResult {
     let limited_secret = "peri2limitedsecret";
     let other = "peri2other";
     for (user, secret) in [(limited, limited_secret), (other, "peri2othersecret")] {
-        admin_ok(
-            &env,
-            http::Method::PUT,
-            &format!("/rustfs/admin/v3/add-user?accessKey={user}"),
-            Some(serde_json::json!({ "secretKey": secret, "status": "enabled" }).to_string()),
-        )
-        .await?;
+        create_user(&env, user, secret).await?;
     }
 
-    // Admin-only management endpoints. Targeted probes aim at a DIFFERENT user
-    // (`other`): operations a principal performs on itself run in `deny_only`
-    // mode (see should_check_deny_only in rustfs/src/admin/handlers/user.rs)
-    // and would not be denied. Also deliberately excludes the self-service
-    // account endpoints (add/list service accounts), which any authenticated
-    // user may call for themselves.
-    let probes: Vec<(http::Method, String, Option<String>)> = vec![
+    // Use real revisions from the administrator so denial is independent of input validation.
+    let other_user = resource(&env, &format!("users/{other}?view=DETAIL")).await?;
+    let existing = "peri2fixture";
+    let document: Value = serde_json::from_str(&bucket_rw_policy("peri2-probe"))?;
+    create_policy(&env, existing, document.clone()).await?;
+    let policy = resource(&env, &format!("policies/{existing}")).await?;
+    let probes = vec![
         (
-            http::Method::PUT,
-            "/rustfs/admin/v3/add-user?accessKey=peri2evil".to_string(),
-            Some(serde_json::json!({ "secretKey": "evilsecret123", "status": "enabled" }).to_string()),
+            http::Method::POST,
+            "/rustfs/admin/v5/users?userId=peri2evil".into(),
+            Some(json!({"secretKey":"evilsecret123"}).to_string()),
         ),
-        (http::Method::GET, "/rustfs/admin/v3/list-users".to_string(), None),
-        (http::Method::GET, format!("/rustfs/admin/v3/user-info?accessKey={other}"), None),
+        (http::Method::GET, "/rustfs/admin/v5/users".into(), None),
+        (http::Method::GET, format!("/rustfs/admin/v5/users/{other}"), None),
         (
-            http::Method::PUT,
-            format!("/rustfs/admin/v3/set-user-status?accessKey={other}&status=disabled"),
-            None,
+            http::Method::POST,
+            format!("/rustfs/admin/v5/users/{other}:disable"),
+            Some(json!({"etag":etag(&other_user)?}).to_string()),
         ),
-        (http::Method::DELETE, format!("/rustfs/admin/v3/remove-user?accessKey={other}"), None),
-        (
-            http::Method::PUT,
-            "/rustfs/admin/v3/add-canned-policy?name=peri2evilpolicy".to_string(),
-            Some(bucket_rw_policy("peri2-any")),
-        ),
-        (http::Method::GET, "/rustfs/admin/v3/list-canned-policies".to_string(), None),
-        (http::Method::GET, "/rustfs/admin/v3/info-canned-policy?name=readwrite".to_string(), None),
         (
             http::Method::DELETE,
-            "/rustfs/admin/v3/remove-canned-policy?name=readwrite".to_string(),
+            format!("/rustfs/admin/v5/users/{other}?etag={}", urlencoding::encode(etag(&other_user)?)),
             None,
         ),
         (
             http::Method::POST,
-            "/rustfs/admin/v3/idp/builtin/policy/attach".to_string(),
-            Some(serde_json::json!({ "policies": ["readwrite"], "user": other }).to_string()),
+            "/rustfs/admin/v5/policies?policyId=peri2evilpolicy".into(),
+            Some(json!({"document":document}).to_string()),
+        ),
+        (http::Method::GET, "/rustfs/admin/v5/policies".into(), None),
+        (http::Method::GET, format!("/rustfs/admin/v5/policies/{existing}"), None),
+        (
+            http::Method::DELETE,
+            format!("/rustfs/admin/v5/policies/{existing}?etag={}", urlencoding::encode(etag(&policy)?)),
+            None,
+        ),
+        (
+            http::Method::POST,
+            format!("/rustfs/admin/v5/users/{other}:setAccess"),
+            Some(json!({"policies":["policies/readwrite"],"etag":other_user["accessEtag"]}).to_string()),
         ),
     ];
-
     for (method, path, body) in probes {
         let (status, text) = admin_request(&env.management_url()?, method.clone(), &path, body, limited, limited_secret).await?;
         assert_eq!(
@@ -793,9 +709,40 @@ async fn test_admin_iam_endpoints_deny_non_admin_credential() -> TestResult {
             StatusCode::FORBIDDEN,
             "non-admin credential must get 403 on {method} {path}, got {status}: {text}"
         );
-        assert!(text.contains("AccessDenied"), "denial on {method} {path} must carry AccessDenied: {text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text)?["error"]["status"],
+            "PERMISSION_DENIED",
+            "{method} {path}"
+        );
     }
 
     env.stop_server();
+    Ok(())
+}
+
+/// Preserve the madmin wire contract independently of the V5 IAM lifecycle.
+#[tokio::test]
+async fn legacy_v3_user_info_decodes_policy_and_status() -> TestResult {
+    init_logging();
+    let mut env = RustFSTestEnvironment::new_with_management().await?;
+    env.start_rustfs_server(vec![]).await?;
+    let user = "policyreader";
+    let policy = "wire-policy";
+    create_policy(&env, policy, serde_json::from_str(&bucket_rw_policy("wire-bucket"))?).await?;
+    create_user(&env, user, "policyreadersecret").await?;
+    let user_info = admin_ok(&env, http::Method::GET, &format!("/rustfs/admin/v3/user-info?accessKey={user}"), None).await?;
+    let user_info: rustfs_madmin::UserInfo = serde_json::from_str(&user_info)
+        .map_err(|e| format!("user-info response must decode as rustfs_madmin::UserInfo: {e}"))?;
+    assert_eq!(user_info.status, rustfs_madmin::AccountStatus::Enabled);
+
+    set_user_policies(&env, user, &[policy]).await?;
+    let user_info = admin_ok(&env, http::Method::GET, &format!("/rustfs/admin/v3/user-info?accessKey={user}"), None).await?;
+    let user_info: rustfs_madmin::UserInfo = serde_json::from_str(&user_info)?;
+    assert!(
+        user_info.policy_name.as_deref().is_some_and(|p| p.contains(policy)),
+        "user-info must reflect the attached policy, got {:?}",
+        user_info.policy_name
+    );
+
     Ok(())
 }

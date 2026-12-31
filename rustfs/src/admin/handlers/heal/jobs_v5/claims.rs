@@ -130,6 +130,9 @@ impl Job {
 
     pub(super) fn accepted(&self) -> S3Result<Value> {
         let mut view = json!({"name": format!("healJobs/{}",self.key.id), "etag":self.etag()?, "progress":{"state":"ACCEPTED"}});
+        // A merged admission can refer to an existing task. Correlate it with
+        // the coordinator log without returning the internal control token.
+        view["taskIdDigest"] = json!(faster_hex::hex_string(&Sha256::digest(self.token.to_string().as_bytes())));
         if !self.bucket.is_empty() {
             view["bucket"] = json!(self.bucket);
         }
@@ -405,6 +408,10 @@ mod tests {
         assert_eq!(resumed.token, existing);
         let view = resumed.accepted().expect("public job");
         assert_eq!(view["name"], format!("healJobs/{}", key.id));
+        assert_eq!(
+            view["taskIdDigest"],
+            faster_hex::hex_string(&Sha256::digest(existing.to_string().as_bytes()))
+        );
         assert!(view.get("bucket").is_none() && view.get("prefix").is_none());
         assert!(!view.to_string().contains(&existing.to_string()));
         assert!(view.get("requestId").is_none());

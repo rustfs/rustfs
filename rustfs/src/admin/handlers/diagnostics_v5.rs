@@ -18,18 +18,18 @@ pub(super) struct GetObjectDataCacheV5Handler;
 pub(super) struct GetProfilingStatusV5Handler;
 pub(super) struct GetTlsDiagnosticsV5Handler;
 
-fn validate_read(req: &AdminRequest) -> S3Result<()> {
+fn validate_read(req: &AdminRequest, allow_view: bool) -> S3Result<()> {
     if req.method() != Method::GET {
         return Err(s3_error!(MethodNotAllowed));
     }
-    if req.uri().query().is_some() || !req.body_is_known_empty() {
+    if (!allow_view && req.uri().query().is_some()) || !req.body_is_known_empty() {
         return Err(s3_error!(InvalidArgument));
     }
     Ok(())
 }
 
 async fn authorize(req: &AdminRequest, action: AdminAction) -> S3Result<Arc<AppContext>> {
-    validate_read(req)?;
+    validate_read(req, false)?;
     cluster_v5::authorize(req, action).await
 }
 
@@ -40,6 +40,21 @@ pub(super) fn cache_view(node: &str, entries: Option<u64>) -> Value {
         view["entries"] = json!(count.to_string());
     }
     view
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheQuery {
+    view: Option<String>,
+}
+
+fn cache_detail(query: Option<&str>) -> S3Result<bool> {
+    let query: CacheQuery = super::pagination_v5::parse_query(query)?;
+    match query.view.as_deref() {
+        None | Some("BASIC") => Ok(false),
+        Some("DETAIL") => Ok(true),
+        _ => Err(s3_error!(InvalidArgument)),
+    }
 }
 
 fn tls_diagnostics(native_tls: Option<bool>, roots: bool, identity: bool) -> Value {
@@ -61,18 +76,30 @@ fn tls_diagnostics(native_tls: Option<bool>, roots: bool, identity: bool) -> Val
 #[async_trait::async_trait]
 impl Operation for GetObjectDataCacheV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        let app = authorize(&req, AdminAction::ServerInfoAdminAction).await?;
+        validate_read(&req, true)?;
+        let detail = cache_detail(req.uri().query())?;
+        let app = cluster_v5::authorize(&req, AdminAction::ServerInfoAdminAction).await?;
         let node = cluster_v5::local_node_name(&app)?;
         let cache = app.object_data_cache();
-        let entries = (!cache.is_disabled()).then(|| cache.stats().entries);
-        owned_json_response(StatusCode::OK, &cache_view(&node, entries))
+        let disabled = cache.is_disabled();
+        let snapshot = (!disabled).then(|| cache.stats());
+        let mut view = cache_view(&node, snapshot.as_ref().map(|stats| stats.entries));
+        if detail {
+            view["mode"] = json!(cache.mode().as_str());
+            view["disabled"] = json!(disabled);
+            if let Some(stats) = snapshot {
+                view["lookups"] = json!(stats.lookups.to_string());
+                view["hits"] = json!(stats.hits.to_string());
+            }
+        }
+        owned_json_response(StatusCode::OK, &view)
     }
 }
 
 #[async_trait::async_trait]
 impl Operation for GetProfilingStatusV5Handler {
     async fn call(&self, req: AdminRequest, _params: Params<'_, '_>) -> S3Result<AdminResponse> {
-        validate_read(&req)?;
+        validate_read(&req, false)?;
         let (app, credential) = cluster_v5::authorize_with_credentials(&req, AdminAction::ProfilingAdminAction).await?;
         let store = app.object_store();
         let owner = faster_hex::hex_string(&credential_digest(&credential));
@@ -108,6 +135,16 @@ mod tests {
     use super::*;
     use crate::admin::operation::test_support::TestRequest;
     use rustfs_s3_types::S3ErrorCode;
+
+    #[test]
+    fn cache_view_is_explicit_and_unique() {
+        assert!(!cache_detail(None).unwrap());
+        assert!(!cache_detail(Some("view=BASIC")).unwrap());
+        assert!(cache_detail(Some("view=DETAIL")).unwrap());
+        for bad in ["view=", "view=detail", "view=BASIC&view=DETAIL", "node=local"] {
+            assert!(cache_detail(Some(bad)).is_err());
+        }
+    }
 
     #[test]
     fn cache_counters_keep_unknown_zero_and_large_samples_distinct() {

@@ -5684,6 +5684,7 @@
           "operationId": "GetReplacementRecovery",
           "description": "Read the current replacement task records. Requires admin:Heal. Counts refer to tasks, not objects or bytes. A single task can identify its generation. An inconclusive snapshot reports UNKNOWN without counts.",
           "parameters": [
+            {"in":"query","name":"view","description":"DETAIL includes selected generations only for a definitive cluster snapshot. Missing records mean unknown. An empty array means idle.","schema":{"type":"string","enum":["BASIC","DETAIL"],"default":"BASIC"}},
             {"in":"query","name":"pool","description":"Stable pool name from ListDecommissions.","schema":{"type":"string","pattern":"^pools/[0-9a-f]{64}$"}},
             {"in":"query","name":"set","description":"Zero-based set index in the selected pool or in each matching pool.","schema":{"type":"integer","minimum":0}}
           ],
@@ -5699,6 +5700,9 @@
       "/objectDataCache": {
         "get": {
           "operationId": "GetObjectDataCache",
+          "parameters": [
+            {"in": "query", "name": "view", "schema": {"type": "string", "enum": ["BASIC", "DETAIL"], "default": "BASIC"}, "description": "DETAIL adds cache mode, disabled state and measured lookup and hit counts."}
+          ],
           "description": "Read the responding node's object data cache without listing keys. Requires admin:ServerInfo. A missing counter is unmeasured. A disabled cache omits the entry count.",
           "responses": {
             "200": {
@@ -6260,7 +6264,7 @@
       "/kmsKeys/{key}:scheduleDeletion": {
         "post": {
           "operationId": "ScheduleKmsKeyDeletion",
-          "description": "Schedule only a reversible 7 to 30 day deletion with kms:DeleteKey. Includes deleteTime and configuration impact. An incomplete configuration scan refuses scheduling. More than 1000 references yield a report limited to 1000 and marked observed-only. The worker rechecks live references at expiry. Requires a running Local backend on a single node and the current GetKmsKey etag. A stale etag returns ABORTED.",
+          "description": "Schedule only a reversible 7 to 30 day deletion with kms:DeleteKey. Includes deleteTime and configuration impact. An incomplete configuration scan refuses scheduling. More than 1000 references yield a report limited to 1000 and marked observed-only. The worker rechecks live references at expiry. Requires a running Local or Vault Transit backend on a single node and the current GetKmsKey etag. A stale etag returns ABORTED.",
           "parameters": [{"name": "key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}],
           "requestBody": {
             "required": true,
@@ -6279,7 +6283,7 @@
       "/kmsKeys/{key}:cancelDeletion": {
         "post": {
           "operationId": "CancelKmsKeyDeletion",
-          "description": "Cancel only a matching pending deletion with kms:DeleteKey. A new schedule has a different etag. Requires a running Local backend on a single node and the current GetKmsKey etag. A stale etag returns ABORTED.",
+          "description": "Cancel only a matching pending deletion with kms:DeleteKey. A new schedule has a different etag. Requires a running Local or Vault Transit backend on a single node and the current GetKmsKey etag. A stale etag returns ABORTED.",
           "parameters": [{"name": "key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}],
           "requestBody": {
             "required": true,
@@ -16793,6 +16797,10 @@
                 "CANCELLED"
               ]
             },
+            "objectsHealed": {"type":"string","pattern":"^(0|[1-9][0-9]*)$","description":"Measured healed object count. Absent if unknown."},
+            "objectsFailed": {"type":"string","pattern":"^(0|[1-9][0-9]*)$","description":"Measured failed object count. Absence does not mean zero."},
+            "executionComplete": {"type":"boolean","description":"The terminal report confirms completed execution. Missing evidence does not prove completion."},
+            "coverageComplete": {"type":"boolean","description":"The terminal report confirms complete coverage. Missing evidence does not prove coverage."},
             "completed": {
               "type": "string",
               "pattern": "^(0|[1-9][0-9]*)$"
@@ -16815,6 +16823,7 @@
               "type": "string",
               "pattern": "^healJobs/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
             },
+            "taskIdDigest": {"type":"string","pattern":"^[0-9a-f]{64}$","description":"Lowercase SHA-256 of the admitted coordinator task UUID in its canonical UTF-8 representation. For correlation only."},
             "bucket": {
               "type": "string",
               "minLength": 3,
@@ -17778,7 +17787,21 @@
           "properties": {
             "name": {"type": "string", "const": "replacementRecovery"},
             "progress": {"$ref": "#/components/schemas/Progress"},
-            "generation": {"type": "string", "format": "uuid"}
+            "generation": {"type": "string", "format": "uuid"},
+            "records": {"type": "array", "items": {"$ref": "#/components/schemas/ReplacementGeneration"}}
+          }
+        },
+        "ReplacementGeneration": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["generation", "setDiskId", "targetSlotDigests", "state", "hasReason"],
+          "properties": {
+            "generation": {"type":"string","format":"uuid","description":"Canonical task UUID, checked against the stored generation."},
+            "setDiskId": {"type":"string","pattern":"^pool_[0-9]+_set_[0-9]+$"},
+            "targetSlotDigests": {"type":"array","minItems":1,"description":"Lowercase SHA-256 of each exact UTF-8 target slot identifier in the recovery record.","items":{"type":"string","pattern":"^[0-9a-f]{64}$"}},
+            "state": {"type":"string","enum":["WAITING_FOR_REPLACEMENT","RUNNING","INCOMPLETE","UNRECOVERABLE","TRANSFERRED","CLEANUP_PENDING","COMPLETED"]},
+            "hasReason": {"type":"boolean","description":"A diagnostic is present. Its text is private."},
+            "verifiedAt": {"type":"string","format":"date-time","description":"Time of verification, present only for a completed generation."}
           }
         },
         "Progress": {
@@ -17800,6 +17823,10 @@
           "properties": {
             "name": {"type": "string", "const": "objectDataCache"},
             "node": {"type": "string", "pattern": "^nodes/[0-9a-f]{64}$"},
+            "mode": {"type": "string"},
+            "disabled": {"type": "boolean"},
+            "lookups": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "hits": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "entries": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "bytes": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}
           }
@@ -18099,6 +18126,7 @@
             "partial": {"type": "boolean"},
             "coverage": {"$ref": "#/components/schemas/BackgroundHealCoverage"},
             "queueLength": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
+            "activeAdminTasks": {"type":"string","pattern":"^(0|[1-9][0-9]*)$","description":"Active tasks submitted by administrators, only when all nodes reported initialized counts."},
             "activeTasks": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "retryingTasks": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},
             "readRepairCount": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"},

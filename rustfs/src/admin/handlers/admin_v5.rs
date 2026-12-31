@@ -2328,7 +2328,11 @@ pub(super) async fn deployment_methods(req: &AdminRequest, store: &ECStore) -> V
             methods.retain(|method| !matches!(*method, "CreateProfile" | "StopProfile"));
         }
         if !super::kms_v5::conditional_writes_available(req) {
-            methods.retain(|method| !is_conditional_kms_key_write(method));
+            let transit = super::kms_v5::transit_deletion_available(req);
+            methods.retain(|method| {
+                !is_conditional_kms_key_write(method)
+                    || (transit && matches!(*method, "ScheduleKmsKeyDeletion" | "CancelKmsKeyDeletion"))
+            });
         }
         if !super::kms_v5::rotation_available(req) {
             methods.retain(|method| *method != "RotateKmsKey");

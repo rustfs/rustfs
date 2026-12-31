@@ -606,6 +606,34 @@ pub(crate) async fn admin_ok(
     Ok(response_body)
 }
 
+/// Replace direct policies using the access revision, independent of credential changes.
+pub(crate) async fn set_user_policies(
+    env: &RustFSTestEnvironment,
+    user: &str,
+    policies: &[&str],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let path = format!("/rustfs/admin/v5/users/{}", urlencoding::encode(user));
+    let current = admin_ok(env, http::Method::GET, &format!("{path}?view=DETAIL"), None).await?;
+    let current: serde_json::Value = serde_json::from_str(&current)?;
+    assert_eq!(current["name"], format!("users/{user}"));
+    let etag = current["accessEtag"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("missing user access revision")?;
+    let names: Vec<_> = policies.iter().map(|name| format!("policies/{name}")).collect();
+    let updated = admin_ok(
+        env,
+        http::Method::POST,
+        &format!("{path}:setAccess"),
+        Some(serde_json::json!({"etag":etag,"policies":names}).to_string()),
+    )
+    .await?;
+    let updated: serde_json::Value = serde_json::from_str(&updated)?;
+    assert_eq!(updated["name"], current["name"]);
+    assert!(updated["accessEtag"].as_str().is_some_and(|s| !s.is_empty()));
+    Ok(())
+}
+
 /// Resolve the RustFS binary relative to the workspace.
 pub fn rustfs_binary_path() -> PathBuf {
     rustfs_binary_path_with_features(requested_rustfs_build_features().as_deref())

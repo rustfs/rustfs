@@ -38,11 +38,23 @@ impl State {
             if let Some(scanned) = counts["objectsScanned"].as_u64() {
                 result["completed"] = json!(scanned.to_string());
             }
+            for field in ["objectsHealed", "objectsFailed"] {
+                if let Some(count) = counts[field].as_u64() {
+                    result[field] = json!(count.to_string());
+                }
+            }
             if counts["baselineKnown"] == true
                 && let Some(total) = counts["objectsTotalCount"].as_u64()
             {
                 result["total"] = json!(total.to_string());
             }
+        }
+        // A finished job alone does not prove complete execution and coverage.
+        if self == Self::Succeeded
+            && let Some(outcome) = &payload.outcome
+        {
+            result["executionComplete"] = json!(outcome["execution"]["state"] == "completed");
+            result["coverageComplete"] = json!(outcome["coverage"] == "complete");
         }
         if matches!(self, Self::Failed | Self::Partial) {
             result["lastError"] =
@@ -298,7 +310,20 @@ mod tests {
         );
         payload.progress = Some(json!({"baselineKnown":true,"objectsTotalCount":0,"objectsScanned":0}));
         assert_eq!(State::Running.progress(&payload)["total"], "0");
-        payload.progress = Some(json!({"counterUnknown":true,"objectsScanned":4}));
+        assert!(State::Succeeded.progress(&payload).get("coverageComplete").is_none());
+        payload.outcome = Some(json!({"execution":{"state":"completed"},"coverage":"partial","error":"private"}));
+        let progress = State::Succeeded.progress(&payload);
+        assert_eq!(progress["executionComplete"], true);
+        assert_eq!(progress["coverageComplete"], false);
+        assert!(!progress.to_string().contains("private"));
+        payload.outcome = Some(json!({"execution":{"state":"completed"},"coverage":"complete"}));
+        assert_eq!(State::Succeeded.progress(&payload)["coverageComplete"], true);
+        payload.progress = Some(json!({"objectsFailed":0,"objectsHealed":u64::MAX}));
+        assert_eq!(
+            State::Running.progress(&payload),
+            json!({"state":"RUNNING","objectsFailed":"0","objectsHealed":u64::MAX.to_string()})
+        );
+        payload.progress = Some(json!({"counterUnknown":true,"objectsScanned":4,"objectsFailed":0,"objectsHealed":0}));
         assert_eq!(State::Running.progress(&payload), json!({"state":"RUNNING"}));
     }
 }

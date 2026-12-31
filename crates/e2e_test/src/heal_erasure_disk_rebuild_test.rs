@@ -16,9 +16,7 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::chaos::{
-        VersionShardCensus, census_object_version_on_disk, sha256_hex, signed_admin_post, start_root_heal_when_control_ready,
-    };
+    use crate::chaos::{VersionShardCensus, census_object_version_on_disk, sha256_hex, start_heal_job};
     use crate::common::{
         ClusterTopology, FAST_DATA_USAGE_SCANNER_ENV, RustFSTestClusterEnvironment, RustFSTestEnvironment, admin_request,
         init_logging, local_http_client, rustfs_binary_path,
@@ -885,49 +883,45 @@ mod tests {
         Ok(node_listings)
     }
 
-    fn heal_task_status_diagnostic(body: &str) -> String {
-        let Ok(status) = serde_json::from_str::<serde_json::Value>(body) else {
-            return body.to_string();
-        };
-        let items = status["items"].as_array();
-        let mut unresolved_states = HashSet::new();
-        for item in items.into_iter().flatten() {
-            for drive in item["after"]["drives"].as_array().into_iter().flatten() {
-                if let Some(state) = drive["state"].as_str()
-                    && state != "ok"
-                {
-                    unresolved_states.insert(state.to_string());
-                }
-            }
+    async fn heal_status(
+        admin: &str,
+        resource: &str,
+        access_key: &str,
+        secret_key: &str,
+    ) -> Result<String, Box<dyn Error + Send + Sync>> {
+        let (status, body) =
+            admin_request(admin, Method::GET, &format!("/rustfs/admin/v5/{resource}"), None, access_key, secret_key).await?;
+        if status != http::StatusCode::OK {
+            return Err(format!("heal status failed: {status} {body}").into());
         }
-        let mut unresolved_states = unresolved_states.into_iter().collect::<Vec<_>>();
-        unresolved_states.sort();
-        format!(
-            "summary={:?}, detail={:?}, item_count={}, unresolved_drive_states={unresolved_states:?}",
-            status["summary"].as_str(),
-            status["detail"].as_str(),
-            items.map_or(0, Vec::len)
-        )
+        Ok(body)
+    }
+
+    fn job_identity(job: &serde_json::Value) -> Result<(String, String), Box<dyn Error + Send + Sync>> {
+        let digest = job["taskIdDigest"]
+            .as_str()
+            .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("missing coordinator task digest")?;
+        let resource = job["name"].as_str().ok_or("missing heal job name")?;
+        Ok((digest.to_owned(), resource.to_owned()))
     }
 
     fn cluster_heal_is_idle(status: &serde_json::Value) -> bool {
-        let operations = &status["healOperations"];
-        status["clusterStatusComplete"] == serde_json::Value::Bool(true)
-            && status["state"].as_str() == Some("idle")
-            && operations["queueLength"].as_u64() == Some(0)
-            && operations["activeTasks"].as_u64() == Some(0)
-            && operations["retryingTasks"].as_u64() == Some(0)
+        status["partial"] == serde_json::Value::Bool(false)
+            && status["state"].as_str() == Some("IDLE")
+            && status["queueLength"].as_str() == Some("0")
+            && status["activeTasks"].as_str() == Some("0")
+            && status["retryingTasks"].as_str() == Some("0")
     }
 
     // Admission slots are per node: remote read repairs can briefly overlap
     // the coordinator's admin task. Require them to drain before interruption.
     fn only_admin_heal_is_active(status: &serde_json::Value) -> bool {
-        let operations = &status["healOperations"];
-        status["clusterStatusComplete"] == serde_json::Value::Bool(true)
-            && status["state"].as_str() == Some("active")
-            && operations["activeTasks"].as_u64() == Some(1)
-            && operations["retryingTasks"].as_u64() == Some(0)
-            && operations["activeBySource"]["admin"].as_u64() == Some(1)
+        status["partial"] == serde_json::Value::Bool(false)
+            && status["state"].as_str() == Some("ACTIVE")
+            && status["activeTasks"].as_str() == Some("1")
+            && status["retryingTasks"].as_str() == Some("0")
+            && status["activeAdminTasks"].as_str() == Some("1")
     }
 
     fn is_retryable_outage_put(error: &SdkError<PutObjectError>) -> bool {
@@ -1025,7 +1019,7 @@ mod tests {
         let (status, body) = admin_request(
             &cluster.nodes[0].admin_url(),
             Method::GET,
-            "/rustfs/admin/v4/heal/replacement-recovery",
+            "/rustfs/admin/v5/replacementRecovery?view=DETAIL",
             None,
             &cluster.access_key,
             &cluster.secret_key,
@@ -1278,10 +1272,17 @@ mod tests {
         env.temp_dir = root.to_string_lossy().to_string();
 
         let heal_body = r#"{"recursive":true,"dryRun":false,"remove":false,"recreate":true,"scanMode":2,"updateParity":false,"nolock":false}"#;
-        let heal_url = format!("{}/rustfs/admin/v3/heal/{}?forceStart=true", env.admin_url(), bucket);
-        start_root_heal_when_control_ready(&heal_url, heal_body, &env.access_key, &env.secret_key)
-            .await
-            .expect("admin deep heal should be accepted");
+        start_heal_job(
+            &env.management_url().expect("dedicated management listener"),
+            Some(bucket),
+            None,
+            heal_body,
+            true,
+            &env.access_key,
+            &env.secret_key,
+        )
+        .await
+        .expect("admin deep heal should be accepted");
 
         for _ in 0..heal_timeout_secs {
             if !remaining_rebuild_keys.is_empty() {
@@ -1375,30 +1376,29 @@ mod tests {
 
         cluster.start_node(1).await?;
 
-        let status_url = format!("{}/rustfs/admin/v3/background-heal/status", cluster.nodes[0].admin_url());
+        let admin = cluster.nodes[0].admin_url();
         let mut recovered = serde_json::Value::Null;
         for _ in 0..60 {
-            let status_body = signed_admin_post(&status_url, None, &cluster.access_key, &cluster.secret_key).await?;
+            let status_body = heal_status(&admin, "backgroundHeal", &cluster.access_key, &cluster.secret_key).await?;
             assert!(
                 !status_body.contains("MissingContentLength"),
                 "background heal status should not fail without an explicit Content-Length: {status_body}"
             );
             recovered = serde_json::from_str(&status_body)
                 .map_err(|err| format!("background heal status is not JSON ({err}): {status_body}"))?;
-            if recovered["clusterStatusComplete"] == serde_json::Value::Bool(true) {
+            if recovered["partial"] == serde_json::Value::Bool(false) {
                 break;
             }
             sleep(Duration::from_secs(1)).await;
         }
         assert_eq!(
-            recovered["clusterStatusComplete"],
-            serde_json::Value::Bool(true),
+            recovered["partial"],
+            serde_json::Value::Bool(false),
             "cluster heal status should recover before root heal starts: {recovered}"
         );
 
         let heal_body = r#"{"recursive":true,"dryRun":false,"remove":false,"recreate":true,"scanMode":2,"updateParity":false,"nolock":false}"#;
-        let heal_url = format!("{}/rustfs/admin/v3/heal/?forceStart=true", cluster.nodes[0].admin_url());
-        start_root_heal_when_control_ready(&heal_url, heal_body, &cluster.access_key, &cluster.secret_key).await?;
+        start_heal_job(&admin, None, None, heal_body, true, &cluster.access_key, &cluster.secret_key).await?;
 
         let expected_objects = [(online_key, online_body.as_slice()), (outage_key, outage_body.as_slice())];
         let mut remaining_rebuild_keys: HashSet<&str> = expected_objects.iter().map(|(key, _)| *key).collect();
@@ -2215,10 +2215,10 @@ mod tests {
             }
         }
 
-        let status_url = format!("{}/rustfs/admin/v3/background-heal/status", cluster.nodes[0].admin_url());
+        let admin = cluster.nodes[0].admin_url();
         let recovery_deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let status_body = signed_admin_post(&status_url, None, &cluster.access_key, &cluster.secret_key).await?;
+            let status_body = heal_status(&admin, "backgroundHeal", &cluster.access_key, &cluster.secret_key).await?;
             assert!(
                 !status_body.contains("MissingContentLength"),
                 "background heal status should not fail without an explicit Content-Length: {status_body}"
@@ -2231,7 +2231,7 @@ mod tests {
                 // for background convergence to consume the interruption window.
                 true
             } else if background_enabled {
-                recovered["clusterStatusComplete"] == serde_json::Value::Bool(true)
+                recovered["partial"] == serde_json::Value::Bool(false)
             } else {
                 cluster_heal_is_idle(&recovered)
             };
@@ -2260,28 +2260,17 @@ mod tests {
                 "the object written during the outage must be absent before the explicit root heal"
             );
             assert_eq!(
-                pre_heal_replacement["cluster"]["records"].as_array().map(Vec::len),
+                pre_heal_replacement["records"].as_array().map(Vec::len),
                 Some(0),
                 "isolated target must not retain an automatic replacement generation: {pre_heal_replacement}"
             );
         }
 
         let background_rejoin_heal_evidence = background_enabled && outage_write_deferred_until_rejoin;
-        let heal_url = format!("{}/rustfs/admin/v3/heal/?forceStart=true", cluster.nodes[0].admin_url());
-        let (mut client_token, mut task_status_url) = if background_rejoin_heal_evidence {
+        let (task_digest, mut job_name) = if background_rejoin_heal_evidence {
             (String::new(), String::new())
         } else {
-            let heal_start_body =
-                start_root_heal_when_control_ready(&heal_url, heal_body, &cluster.access_key, &cluster.secret_key).await?;
-            let heal_start: serde_json::Value = serde_json::from_str(&heal_start_body)
-                .map_err(|err| format!("heal start response is not JSON ({err}): {heal_start_body}"))?;
-            let client_token = heal_start["clientToken"]
-                .as_str()
-                .filter(|token| !token.is_empty())
-                .ok_or_else(|| format!("heal start response has no client token: {heal_start}"))?
-                .to_string();
-            let task_status_url = format!("{}/rustfs/admin/v3/heal/?clientToken={client_token}", cluster.nodes[0].admin_url());
-            (client_token, task_status_url)
+            job_identity(&start_heal_job(&admin, None, None, heal_body, true, &cluster.access_key, &cluster.secret_key).await?)?
         };
         let restart_recovery_admin_after_failure =
             scenario == InterruptionScenario::BackgroundTargetCrashEc84MultiPool && !background_rejoin_heal_evidence;
@@ -2294,12 +2283,11 @@ mod tests {
         let partial_deadline = Instant::now() + Duration::from_secs(partial_timeout_secs);
         if !background_rejoin_heal_evidence {
             loop {
-                let status_body = signed_admin_post(&status_url, None, &cluster.access_key, &cluster.secret_key).await?;
+                let status_body = heal_status(&admin, "backgroundHeal", &cluster.access_key, &cluster.secret_key).await?;
                 let active_status: serde_json::Value = serde_json::from_str(&status_body)
                     .map_err(|err| format!("background heal status is not JSON ({err}): {status_body}"))?;
                 let active = if background_enabled {
-                    active_status["state"].as_str() == Some("active")
-                        && active_status["healOperations"]["activeBySource"]["admin"].as_u64() == Some(1)
+                    active_status["state"].as_str() == Some("ACTIVE") && active_status["activeAdminTasks"].as_str() == Some("1")
                 } else {
                     only_admin_heal_is_active(&active_status)
                 };
@@ -2359,12 +2347,11 @@ mod tests {
             );
         }
         let pre_interrupt_status = loop {
-            let status_body = signed_admin_post(&status_url, None, &cluster.access_key, &cluster.secret_key).await?;
+            let status_body = heal_status(&admin, "backgroundHeal", &cluster.access_key, &cluster.secret_key).await?;
             let status: serde_json::Value = serde_json::from_str(&status_body)
                 .map_err(|err| format!("pre-interrupt background heal status is not JSON ({err}): {status_body}"))?;
             let admin_active = background_rejoin_heal_evidence
-                || (status["state"].as_str() == Some("active")
-                    && status["healOperations"]["activeBySource"]["admin"].as_u64() == Some(1));
+                || (status["state"].as_str() == Some("ACTIVE") && status["activeAdminTasks"].as_str() == Some("1"));
             if admin_active && (background_enabled || only_admin_heal_is_active(&status)) {
                 break status;
             }
@@ -2399,18 +2386,19 @@ mod tests {
                     .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
                     .any(|event| {
                         event["event"] == "heal_task_state"
-                            && event["task_id"].as_str() == Some(client_token.as_str())
+                            && event["task_id"]
+                                .as_str()
+                                .is_some_and(|id| sha256_hex(id.as_bytes()) == task_digest)
                             && event["heal_type"] == "cluster"
                             && event["state"] == "started"
                     }),
                 "node 0 must have started the exact admin task before interruption"
             );
         }
-        let pre_interrupt_operations = &pre_interrupt_status["healOperations"];
         if !background_rejoin_heal_evidence {
             assert_eq!(
-                pre_interrupt_operations["activeBySource"]["admin"].as_u64(),
-                Some(1),
+                pre_interrupt_status["activeAdminTasks"].as_str(),
+                Some("1"),
                 "interruption must occur while the single admin task is active: {pre_interrupt_status}"
             );
         }
@@ -2420,7 +2408,7 @@ mod tests {
                 "isolated interruption must retain only the admin task: {pre_interrupt_status}"
             );
             assert_eq!(
-                pre_interrupt_replacement["cluster"]["records"].as_array().map(Vec::len),
+                pre_interrupt_replacement["records"].as_array().map(Vec::len),
                 Some(0),
                 "root-heal interruption point must not retain an automatic replacement generation: {pre_interrupt_replacement}"
             );
@@ -2504,14 +2492,14 @@ mod tests {
 
             let blocked_task_body = timeout(
                 Duration::from_secs(5),
-                signed_admin_post(&task_status_url, None, &cluster.access_key, &cluster.secret_key),
+                heal_status(&admin, &job_name, &cluster.access_key, &cluster.secret_key),
             )
             .await??;
             let blocked_task: serde_json::Value = serde_json::from_str(&blocked_task_body)
                 .map_err(|err| format!("blackholed task status is not JSON ({err}): {blocked_task_body}"))?;
             assert_eq!(
-                blocked_task["summary"].as_str(),
-                Some("running"),
+                blocked_task["progress"]["state"].as_str(),
+                Some("RUNNING"),
                 "the original admin task must remain resumable during the endpoint blackhole: {blocked_task}"
             );
             assert!(
@@ -2627,32 +2615,23 @@ mod tests {
             if restart_recovery_admin_after_failure && !recovery_admin_task_restarted {
                 let task_state = timeout(
                     Duration::from_secs(2),
-                    signed_admin_post(&task_status_url, None, &cluster.access_key, &cluster.secret_key),
+                    heal_status(&admin, &job_name, &cluster.access_key, &cluster.secret_key),
                 )
                 .await;
                 if let Ok(Ok(body)) = task_state
                     && let Ok(status) = serde_json::from_str::<serde_json::Value>(&body)
-                    && status["summary"].as_str() == Some("failed")
+                    && status["progress"]["state"].as_str() == Some("FAILED")
                 {
-                    let heal_start_body =
-                        start_root_heal_when_control_ready(&heal_url, heal_body, &cluster.access_key, &cluster.secret_key)
-                            .await?;
-                    let heal_start: serde_json::Value = serde_json::from_str(&heal_start_body)
-                        .map_err(|err| format!("recovery heal start response is not JSON ({err}): {heal_start_body}"))?;
-                    client_token = heal_start["clientToken"]
-                        .as_str()
-                        .filter(|token| !token.is_empty())
-                        .ok_or_else(|| format!("recovery heal start response has no client token: {heal_start}"))?
-                        .to_string();
-                    task_status_url =
-                        format!("{}/rustfs/admin/v3/heal/?clientToken={client_token}", cluster.nodes[0].admin_url());
+                    let job =
+                        start_heal_job(&admin, None, None, heal_body, true, &cluster.access_key, &cluster.secret_key).await?;
+                    job_name = job_identity(&job)?.1;
                     recovery_admin_task_restarted = true;
                     info!(
                         event = "heal_interruption_recovery_task_restarted",
                         component = "e2e_test",
                         subsystem = "heal",
                         interruption_kind,
-                        recovery_client_token = client_token,
+                        recovery_job = job_name,
                         "Restarted admin root heal after interrupted target-crash task failed"
                     );
                 }
@@ -2700,7 +2679,7 @@ mod tests {
                 } else {
                     serde_json::Value::Null
                 };
-                let final_status = signed_admin_post(&status_url, None, &cluster.access_key, &cluster.secret_key)
+                let final_status = heal_status(&admin, "backgroundHeal", &cluster.access_key, &cluster.secret_key)
                     .await
                     .unwrap_or_else(|err| format!("status request failed: {err}"));
                 let task_status = if background_rejoin_heal_evidence {
@@ -2708,11 +2687,11 @@ mod tests {
                 } else {
                     match timeout(
                         Duration::from_secs(5),
-                        signed_admin_post(&task_status_url, None, &cluster.access_key, &cluster.secret_key),
+                        heal_status(&admin, &job_name, &cluster.access_key, &cluster.secret_key),
                     )
                     .await
                     {
-                        Ok(Ok(body)) => heal_task_status_diagnostic(&body),
+                        Ok(Ok(body)) => body,
                         Ok(Err(err)) => format!("task status request failed: {err}"),
                         Err(_) => "task status request exceeded 5s diagnostic budget".to_string(),
                     }
@@ -2852,7 +2831,7 @@ mod tests {
 
         let terminal_deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let status_body = signed_admin_post(&status_url, None, &cluster.access_key, &cluster.secret_key).await?;
+            let status_body = heal_status(&admin, "backgroundHeal", &cluster.access_key, &cluster.secret_key).await?;
             let status: serde_json::Value = serde_json::from_str(&status_body)
                 .map_err(|err| format!("background heal status is not JSON ({err}): {status_body}"))?;
             if cluster_heal_is_idle(&status) {
@@ -2865,10 +2844,10 @@ mod tests {
         }
 
         if !background_rejoin_heal_evidence {
-            let task_status_body = signed_admin_post(&task_status_url, None, &cluster.access_key, &cluster.secret_key).await?;
+            let task_status_body = heal_status(&admin, &job_name, &cluster.access_key, &cluster.secret_key).await?;
             let task_status: serde_json::Value = serde_json::from_str(&task_status_body)
                 .map_err(|err| format!("heal task status is not JSON ({err}): {task_status_body}"))?;
-            if task_status["summary"].as_str() != Some("finished") {
+            if task_status["progress"]["state"].as_str() != Some("SUCCEEDED") {
                 return Err(format!("heal data rebuilt but task did not finish successfully: {task_status}").into());
             }
         }
@@ -2955,7 +2934,7 @@ mod tests {
     /// Exercises the production path in `read_cluster_heal_status` end to end,
     /// which the unit tests around `merge_peer_heal_statuses` cannot: with one
     /// node stopped, the endpoint must return 200 with
-    /// `clusterStatusComplete: false` and an explicit `degraded` (or, when
+    /// `partial: true` and an explicit `degraded` (or, when
     /// heal work is known active, `active`) state — never the previous
     /// cluster-wide 500 — and must return to a complete, non-degraded answer
     /// once the node rejoins. Reverting either all-or-nothing gate (the
@@ -2971,13 +2950,13 @@ mod tests {
         cluster.set_env("RUSTFS_UNSAFE_BYPASS_DISK_CHECK", "true");
         cluster.start().await?;
 
-        let status_url = format!("{}/rustfs/admin/v3/background-heal/status", cluster.nodes[0].admin_url());
+        let admin = cluster.nodes[0].admin_url();
         // Owned copies: the closure must not borrow `cluster`, which
         // stop_node/start_node need mutably between polls.
         let access_key = cluster.access_key.clone();
         let secret_key = cluster.secret_key.clone();
         let fetch_status = || async {
-            let body = signed_admin_post(&status_url, None, &access_key, &secret_key).await?;
+            let body = heal_status(&admin, "backgroundHeal", &access_key, &secret_key).await?;
             let json: serde_json::Value =
                 serde_json::from_str(&body).map_err(|err| format!("heal status response is not JSON ({err}): {body}"))?;
             Ok::<serde_json::Value, Box<dyn Error + Send + Sync>>(json)
@@ -2987,40 +2966,40 @@ mod tests {
         // peer grid may still be settling right after start().
         let mut healthy = fetch_status().await?;
         for _ in 0..30 {
-            if healthy["clusterStatusComplete"] == serde_json::Value::Bool(true) {
+            if healthy["partial"] == serde_json::Value::Bool(false) {
                 break;
             }
             sleep(Duration::from_secs(1)).await;
             healthy = fetch_status().await?;
         }
         assert_eq!(
-            healthy["clusterStatusComplete"],
-            serde_json::Value::Bool(true),
+            healthy["partial"],
+            serde_json::Value::Bool(false),
             "healthy cluster should report a complete heal status: {healthy}"
         );
 
         cluster.stop_node(1)?;
 
-        // While the peer is down every response must stay 200 (signed_admin_post
+        // While the peer is down every response must stay 200 (heal_status
         // fails on any non-2xx, so the old 500 fails the test immediately) and
         // must degrade to an explicitly-partial answer. The peer query timeout
         // is 5 s, so a couple of polls are enough for the dead peer to surface.
         let mut degraded = serde_json::Value::Null;
         for _ in 0..30 {
             degraded = fetch_status().await?;
-            if degraded["clusterStatusComplete"] == serde_json::Value::Bool(false) {
+            if degraded["partial"] == serde_json::Value::Bool(true) {
                 break;
             }
             sleep(Duration::from_secs(1)).await;
         }
         assert_eq!(
-            degraded["clusterStatusComplete"],
-            serde_json::Value::Bool(false),
+            degraded["partial"],
+            serde_json::Value::Bool(true),
             "heal status must mark itself partial while a peer is down: {degraded}"
         );
         let state = degraded["state"].as_str().unwrap_or_default();
         assert!(
-            state == "degraded" || state == "active",
+            state == "DEGRADED" || state == "ACTIVE",
             "a partial answer must be labeled degraded (or active for known work), got {state:?}: {degraded}"
         );
 
@@ -3030,20 +3009,19 @@ mod tests {
         let mut recovered = serde_json::Value::Null;
         for _ in 0..60 {
             recovered = fetch_status().await?;
-            if recovered["clusterStatusComplete"] == serde_json::Value::Bool(true) {
+            if recovered["partial"] == serde_json::Value::Bool(false) {
                 break;
             }
             sleep(Duration::from_secs(1)).await;
         }
         assert_eq!(
-            recovered["clusterStatusComplete"],
-            serde_json::Value::Bool(true),
+            recovered["partial"],
+            serde_json::Value::Bool(false),
             "heal status should be complete again after the node rejoined: {recovered}"
         );
-        assert_ne!(
-            recovered["state"].as_str().unwrap_or_default(),
-            "degraded",
-            "a complete answer must not be labeled degraded: {recovered}"
+        assert!(
+            matches!(recovered["state"].as_str(), Some("IDLE" | "ACTIVE")),
+            "expected a healthy cluster after rejoin: {recovered}"
         );
 
         Ok(())
@@ -3078,29 +3056,33 @@ mod tests {
         recreate: bool,
         scan_mode: u8,
     ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
-        let url = format!("{}/rustfs/admin/v3/heal/{}", cluster.nodes[0].admin_url(), bucket.unwrap_or_default());
+        let admin = cluster.nodes[0].admin_url();
         let options = serde_json::json!({
             "recursive": true, "dryRun": false, "remove": false,
             "recreate": recreate, "scanMode": scan_mode, "updateParity": false, "nolock": false,
         });
-        let started =
-            start_root_heal_when_control_ready(&url, &options.to_string(), &cluster.access_key, &cluster.secret_key).await?;
-        let started: serde_json::Value = serde_json::from_str(&started)?;
-        let token = started["clientToken"]
-            .as_str()
-            .ok_or_else(|| format!("missing heal token: {started}"))?;
-        let status_url = format!("{url}?clientToken={token}");
+        let started = start_heal_job(
+            &admin,
+            bucket,
+            None,
+            &options.to_string(),
+            false,
+            &cluster.access_key,
+            &cluster.secret_key,
+        )
+        .await?;
+        let (_, job_name) = job_identity(&started)?;
         let deadline = Instant::now() + Duration::from_secs(240);
         loop {
             let body = timeout(
                 Duration::from_secs(20),
-                signed_admin_post(&status_url, None, &cluster.access_key, &cluster.secret_key),
+                heal_status(&admin, &job_name, &cluster.access_key, &cluster.secret_key),
             )
             .await??;
             let status: serde_json::Value = serde_json::from_str(&body)?;
-            match status["summary"].as_str() {
-                Some("finished" | "stopped") => return Ok(status),
-                Some("running") if Instant::now() < deadline => sleep(Duration::from_millis(250)).await,
+            match status["progress"]["state"].as_str() {
+                Some("SUCCEEDED" | "PARTIAL" | "FAILED" | "CANCELLED") => return Ok(status),
+                Some("RUNNING") if Instant::now() < deadline => sleep(Duration::from_millis(250)).await,
                 _ => return Err(format!("heal did not reach a terminal state: {status}").into()),
             }
         }
@@ -3164,9 +3146,12 @@ mod tests {
             }
         }
         let status = two_node_heal_status(&cluster, bucket_scoped.then_some(bucket), recreate, scan_mode).await?;
-        assert_eq!(status["summary"], "finished", "administrator recovery should complete: {status}");
-        assert_eq!(status["outcome"]["execution"]["state"], "completed");
-        assert_eq!(status["outcome"]["coverage"], "complete");
+        assert_eq!(
+            status["progress"]["state"], "SUCCEEDED",
+            "administrator recovery should complete: {status}"
+        );
+        assert_eq!(status["progress"]["executionComplete"], true);
+        assert_eq!(status["progress"]["coverageComplete"], true);
         for ((key, _), before) in objects.iter().zip(&original) {
             let after = census_object_version_on_disk(Path::new(&cluster.nodes[1].data_dir), bucket, key, None)?;
             assert!(after.has_xl_meta, "metadata must be restored before GET: {key}");

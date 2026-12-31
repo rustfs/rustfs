@@ -1033,9 +1033,25 @@ impl VaultTransitKmsClient {
 
     async fn key_metadata_response(&self, key_id: &str) -> Result<KeyMetadata> {
         self.read_transit_key(key_id).await?;
-        let metadata = self.get_key_metadata(key_id).await?;
+        Ok(Self::public_metadata(key_id, self.get_key_metadata(key_id).await?))
+    }
 
-        Ok(KeyMetadata {
+    fn deletion_target(key_id: &str, record: TransitKeyMetadata, version: u32) -> Result<ObservedKey> {
+        use sha2::{Digest, Sha256};
+        let metadata = Self::public_metadata(key_id, record);
+        // Returning to Enabled or rotating the key can leave every projected
+        // field unchanged. Bind the edit token to the persisted KV generation.
+        let revision = Sha256::new()
+            .chain_update(b"vault-transit:deletion:v1")
+            .chain_update(version.to_be_bytes())
+            .chain_update(metadata.revision()?)
+            .finalize()
+            .into();
+        Ok(ObservedKey { metadata, revision })
+    }
+
+    fn public_metadata(key_id: &str, metadata: TransitKeyMetadata) -> KeyMetadata {
+        KeyMetadata {
             key_id: key_id.to_string(),
             key_state: metadata.key_state,
             key_usage: metadata.key_usage,
@@ -1045,7 +1061,7 @@ impl VaultTransitKmsClient {
             origin: metadata.origin,
             key_manager: "VAULT_TRANSIT".to_string(),
             tags: metadata.tags,
-        })
+        }
     }
 
     async fn ensure_key_state_allows(&self, key_id: &str, operation: StateGatedOperation) -> Result<TransitKeyMetadata> {
@@ -1834,6 +1850,73 @@ impl KmsBackend for VaultTransitKmsBackend {
             plaintext_key,
             ciphertext_blob: std::mem::take(&mut data_key.ciphertext),
         })
+    }
+
+    async fn deletion_target(&self, key_id: &str) -> Result<Option<ObservedKey>> {
+        validate_key_id_segment(key_id)?;
+        self.client.read_transit_key(key_id).await?;
+        let (version, record) = match self.client.read_metadata_from_kv_versioned(key_id).await? {
+            Some(snapshot) => snapshot,
+            None => {
+                // Older Transit keys may have no KV metadata yet. Materialize
+                // it through the existing create-only path, then read the
+                // winning version even when a concurrent writer got there first.
+                self.client.metadata_cache.invalidate(key_id).await;
+                self.client.get_key_metadata(key_id).await?;
+                self.client
+                    .read_metadata_from_kv_versioned(key_id)
+                    .await?
+                    .ok_or_else(|| VaultTransitKmsClient::metadata_cas_conflict(key_id))?
+            }
+        };
+        VaultTransitKmsClient::deletion_target(key_id, record, version).map(Some)
+    }
+
+    async fn change_deletion_plan_if_current(
+        &self,
+        key_id: &str,
+        expected: &[u8; 32],
+        edit: KeyStateEdit,
+    ) -> Result<Option<ObservedKey>> {
+        validate_key_id_segment(key_id)?;
+        // Use the version paired with the authoritative KV record, never a
+        // cached or synthesized observation. A conflict needs a fresh request.
+        self.client.read_transit_key(key_id).await?;
+        let Some((cas, mut record)) = self.client.read_metadata_from_kv_versioned(key_id).await? else {
+            self.client.metadata_cache.invalidate(key_id).await;
+            return Ok(None);
+        };
+        if VaultTransitKmsClient::deletion_target(key_id, record.clone(), cas)?.revision != *expected {
+            self.client.metadata_cache.invalidate(key_id).await;
+            return Ok(None);
+        }
+        match edit {
+            KeyStateEdit::ScheduleDeletion(days) => {
+                if !(MIN_PENDING_DELETION_WINDOW_DAYS..=MAX_PENDING_DELETION_WINDOW_DAYS).contains(&days) {
+                    return Err(KmsError::invalid_parameter("invalid pending deletion window"));
+                }
+                ensure_key_state_permits(key_id, &record.key_state, StateGatedOperation::ScheduleDeletion)?;
+                record.key_state = KeyState::PendingDeletion;
+                record.deletion_date = Some(ZonedDateTime::now() + Duration::from_secs(u64::from(days) * 86400));
+            }
+            KeyStateEdit::CancelDeletion => {
+                if record.key_state != KeyState::PendingDeletion {
+                    return Err(KmsError::invalid_key_state("key is not pending deletion"));
+                }
+                record.key_state = KeyState::Enabled;
+                record.deletion_date = None;
+            }
+            _ => return Err(KmsError::unsupported_capability("Vault Transit", "conditional enable or disable")),
+        }
+        let next = cas
+            .checked_add(1)
+            .ok_or_else(|| KmsError::invalid_operation("Vault KV version exhausted"))?;
+        let committed = self.client.cas_write_metadata_to_kv(key_id, &record, cas).await;
+        self.client.metadata_cache.invalidate(key_id).await;
+        if !committed? {
+            return Ok(None);
+        }
+        VaultTransitKmsClient::deletion_target(key_id, record, next).map(Some)
     }
 
     async fn describe_key(&self, request: DescribeKeyRequest) -> Result<DescribeKeyResponse> {
@@ -2887,6 +2970,61 @@ mod tests {
 
     const METADATA_PATH: &str = "/v1/secret/data/rustfs/kms/transit-metadata/wired-key";
     const METADATA_VERSION_PATH: &str = "/v1/secret/metadata/rustfs/kms/transit-metadata/wired-key";
+
+    #[tokio::test]
+    async fn first_deletion_target_for_a_legacy_key_uses_the_persisted_version() {
+        let enabled = TransitKeyMetadata::from_create_request(&CreateKeyRequest::default());
+        let (vault, client) = scripted_client(vec![
+            ScriptedResponse::ok(transit_key_read_data("wired-key")),
+            ScriptedResponse::error(404, "no value found"),
+            ScriptedResponse::error(404, "no value found"),
+            ScriptedResponse::ok(transit_key_read_data("wired-key")),
+            ScriptedResponse::ok(kv2_write_ack()),
+            ScriptedResponse::ok(kv2_metadata_read_data(1)),
+            ScriptedResponse::ok(metadata_read_data(&enabled)),
+            ScriptedResponse::ok(transit_key_read_data("wired-key")),
+            ScriptedResponse::ok(kv2_metadata_read_data(1)),
+            ScriptedResponse::ok(metadata_read_data(&enabled)),
+            ScriptedResponse::ok(kv2_write_ack()),
+        ])
+        .await;
+        let backend = VaultTransitKmsBackend { client };
+        let seen = backend
+            .deletion_target("wired-key")
+            .await
+            .expect("observe")
+            .expect("persisted");
+        let result = backend
+            .change_deletion_plan_if_current("wired-key", &seen.revision, KeyStateEdit::ScheduleDeletion(7))
+            .await
+            .expect("schedule")
+            .expect("current revision");
+        assert_eq!(result.metadata.key_state, KeyState::PendingDeletion);
+        assert_ne!(result.revision, seen.revision);
+        assert_eq!(vault.requests().len(), 11);
+    }
+
+    #[tokio::test]
+    async fn conditional_deletion_does_not_retry_a_lost_compare_and_set() {
+        let enabled = TransitKeyMetadata::from_create_request(&CreateKeyRequest::default());
+        let (vault, client) = scripted_client(vec![
+            ScriptedResponse::ok(transit_key_read_data("wired-key")),
+            ScriptedResponse::ok(kv2_metadata_read_data(8)),
+            ScriptedResponse::ok(metadata_read_data(&enabled)),
+            ScriptedResponse::error(400, CAS_CONFLICT_MESSAGE),
+        ])
+        .await;
+        let backend = VaultTransitKmsBackend { client };
+        let expected = VaultTransitKmsClient::deletion_target("wired-key", enabled, 8).expect("revision");
+        assert!(
+            backend
+                .change_deletion_plan_if_current("wired-key", &expected.revision, KeyStateEdit::ScheduleDeletion(7))
+                .await
+                .expect("stale")
+                .is_none()
+        );
+        assert_eq!(vault.requests().len(), 4);
+    }
 
     #[tokio::test]
     async fn wired_disable_retries_past_a_cas_conflict_with_a_fresh_read() {
