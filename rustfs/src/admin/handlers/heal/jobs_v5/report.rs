@@ -187,7 +187,7 @@ impl Page {
                 validate_heal_target(bucket, object)?;
                 Ok(Some((bucket, object)))
             }
-            _ => Err(s3_error!(InvalidArgument)),
+            _ => Err(rustfs_s3_types::s3_error!(InvalidArgument)),
         }
     }
 

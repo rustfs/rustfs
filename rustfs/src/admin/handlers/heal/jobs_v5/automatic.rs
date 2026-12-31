@@ -17,7 +17,7 @@ pub(super) async fn read(id: Uuid, bucket: &str, object: &str) -> S3Result<Value
     .await
     .map_err(|_| unavailable())?
     .map_err(|_| unavailable())?
-    .ok_or_else(|| s3_error!(NoSuchKey))?;
+    .ok_or_else(|| rustfs_s3_types::s3_error!(NoSuchKey))?;
     project(id, bucket, object, &status_payload(&response)?)
 }
 
