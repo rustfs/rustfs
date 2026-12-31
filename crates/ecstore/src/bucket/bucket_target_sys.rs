@@ -1055,6 +1055,18 @@ impl BucketTargetSys {
         })
     }
 
+    /// Return the last successful heartbeat for this exact target. Unlike
+    /// endpoint health, another bucket or ARN cannot supply this observation.
+    pub async fn target_last_online(&self, bucket: &str, arn: &str, origin: &Url) -> Option<OffsetDateTime> {
+        let key = endpoint_health_key(origin);
+        let observations = self.target_h_mutex.read().await;
+        let health = observations.get(bucket)?.get(arn)?;
+        if health.endpoint != key || health.scheme != origin.scheme() {
+            return None;
+        }
+        health.last_online
+    }
+
     fn target_health_stats(&self) -> BoxFuture<'_, BucketArnMap<EpHealth>> {
         Box::pin(async move {
             let health_map = self.target_h_mutex.read().await;
@@ -6204,6 +6216,35 @@ mod tests {
         assert!(!is_put_version_id_query_rejected(Some("AccessDenied"), Some("access denied")));
         assert!(!is_put_version_id_query_rejected(Some("InvalidArgument"), Some("bucket name is invalid")));
         assert!(!is_put_version_id_query_rejected(None, None));
+    }
+
+    #[tokio::test]
+    async fn target_last_online_requires_same_bucket_arn_and_origin() {
+        let sys = BucketTargetSys::default();
+        let origin = Url::parse("https://remote.example:9443").unwrap();
+        let now = OffsetDateTime::now_utc();
+        let health = EpHealth {
+            endpoint: endpoint_health_key(&origin),
+            scheme: origin.scheme().to_string(),
+            last_online: Some(now),
+            ..EpHealth::default()
+        };
+        sys.target_h_mutex
+            .write()
+            .await
+            .entry("one".into())
+            .or_default()
+            .insert("arn:one".into(), health);
+        assert_eq!(sys.target_last_online("one", "arn:one", &origin).await, Some(now));
+        assert_eq!(sys.target_last_online("other", "arn:one", &origin).await, None);
+        assert_eq!(sys.target_last_online("one", "arn:other", &origin).await, None);
+        for changed in [
+            "http://remote.example:9443",
+            "https://remote.example:9444",
+            "https://other.example:9443",
+        ] {
+            assert_eq!(sys.target_last_online("one", "arn:one", &Url::parse(changed).unwrap()).await, None);
+        }
     }
 
     #[test]

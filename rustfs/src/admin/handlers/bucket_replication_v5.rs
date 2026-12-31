@@ -19,6 +19,7 @@ use crate::admin::storage_api::bucket::{
     metadata_sys::BucketSettingsSnapshot,
     replication::{OperatorRuleContract, effective_role_target_arn, site_replication_rule_deployment_id},
     target::{BucketTarget, BucketTargetType},
+    target_sys::BucketTargetSys,
     utils::check_valid_bucket_name_strict,
 };
 use crate::admin::storage_api::error::StorageError;
@@ -853,7 +854,20 @@ impl Operation for ListReplicationTargetsV5Handler {
             .map_err(|_| s3_error!(ServiceUnavailable))?;
         let snapshot = snapshot.with_replication_configs();
         let row = snapshot.metadata().ok_or_else(|| s3_error!(NoSuchBucket))?;
-        let (targets, next) = page(&req, row, query, target_rows(row)?)?;
+        let (mut targets, next) = page(&req, row, query, target_rows(row)?)?;
+        // Heartbeats are observations, not configuration revisions. Attach
+        // them only to the selected page, after validating the snapshot.
+        for target in &mut targets {
+            if let Some(arn) = target["arn"].as_str()
+                && let Some(origin) = target["source"]["endpoint"].as_str().and_then(|s| url::Url::parse(s).ok())
+                && let Some(last) = BucketTargetSys::get().target_last_online(bucket, arn, &origin).await
+            {
+                let timestamp = last
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .map_err(|_| s3_error!(ServiceUnavailable))?;
+                target["lastOnline"] = json!(timestamp);
+            }
+        }
         let mut output = json!({"replicationTargets":targets});
         if let Some(next) = next {
             output["nextPageToken"] = json!(next);

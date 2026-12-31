@@ -428,6 +428,136 @@ pub(crate) async fn set_replication_target_with_options(
     source_bucket: &str,
     options: ReplicationTargetOptions<'_>,
 ) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let scheme = if options.secure { "https" } else { "http" };
+    let mut body = serde_json::json!({
+        "source": { "provider": "S3", "endpoint": format!("{scheme}://{}", options.endpoint), "bucket": options.target_bucket },
+        "credentials": { "accessKey": options.access_key, "secretKey": options.secret_key },
+        "options": { "skipTlsVerify": options.skip_tls_verify }
+    });
+    if let Some(pem) = options.ca_cert_pem {
+        body["options"]["caCertPem"] = serde_json::json!(pem);
+    }
+    let response = signed_request_with_client(
+        &source_env.http_client_builder().build()?,
+        http::Method::POST,
+        &target_collection_url(source_env, source_bucket)?,
+        &source_env.access_key,
+        &source_env.secret_key,
+        Some(body.to_string().into_bytes()),
+        Some("application/json"),
+    )
+    .await?;
+    if response.status() != StatusCode::OK {
+        return Err(format!("create replication target failed: {}", response.status()).into());
+    }
+    let target: serde_json::Value = response.json().await?;
+    let arn = target["arn"]
+        .as_str()
+        .filter(|arn| arn.starts_with("arn:"))
+        .ok_or("missing replication target ARN")?;
+    if target["name"] != format!("buckets/{source_bucket}/replicationTargets/{arn}") {
+        return Err("replication target identity mismatch".into());
+    }
+    Ok(arn.to_owned())
+}
+
+fn target_collection_url(env: &RustFSTestEnvironment, bucket: &str) -> Result<String, Box<dyn Error + Send + Sync>> {
+    Ok(format!(
+        "{}/rustfs/admin/v5/buckets/{}/replicationTargets",
+        env.management_url()?,
+        urlencoding::encode(bucket)
+    ))
+}
+
+async fn replication_targets(
+    env: &RustFSTestEnvironment,
+    bucket: &str,
+) -> Result<Vec<serde_json::Value>, Box<dyn Error + Send + Sync>> {
+    let base = target_collection_url(env, bucket)?;
+    let client = env.http_client_builder().build()?;
+    let mut targets = Vec::new();
+    let mut url = base.clone();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let response =
+            signed_request_with_client(&client, http::Method::GET, &url, &env.access_key, &env.secret_key, None, None).await?;
+        let page: serde_json::Value = response.error_for_status()?.json().await?;
+        targets.extend(
+            page["replicationTargets"]
+                .as_array()
+                .ok_or("missing replication target list")?
+                .iter()
+                .cloned(),
+        );
+        let Some(token) = page["nextPageToken"].as_str().filter(|token| !token.is_empty()) else {
+            return Ok(targets);
+        };
+        if !seen.insert(token.to_owned()) {
+            return Err("repeated replication target page token".into());
+        }
+        url = format!("{base}?pageToken={}", urlencoding::encode(token));
+    }
+}
+
+async fn delete_replication_target(
+    env: &RustFSTestEnvironment,
+    bucket: &str,
+    arn: &str,
+) -> Result<reqwest::Response, Box<dyn Error + Send + Sync>> {
+    let targets = replication_targets(env, bucket).await?;
+    let etag = targets
+        .iter()
+        .find(|t| t["arn"] == arn)
+        .and_then(|t| t["etag"].as_str())
+        .filter(|etag| !etag.is_empty())
+        .ok_or("missing target revision")?;
+    let url = format!(
+        "{}/{}?etag={}",
+        target_collection_url(env, bucket)?,
+        urlencoding::encode(arn),
+        urlencoding::encode(etag)
+    );
+    signed_request_with_client(
+        &env.http_client_builder().build()?,
+        http::Method::DELETE,
+        &url,
+        &env.access_key,
+        &env.secret_key,
+        None,
+        None,
+    )
+    .await
+}
+
+// Upgrade fixtures and V3 wire-error cases deliberately exercise the historical endpoint.
+async fn set_legacy_replication_target(
+    source_env: &RustFSTestEnvironment,
+    source_bucket: &str,
+    target_env: &RustFSTestEnvironment,
+    target_bucket: &str,
+) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let ca_cert_pem = target_env.tls_certificate_pem();
+    set_legacy_replication_target_with_options(
+        source_env,
+        source_bucket,
+        ReplicationTargetOptions {
+            endpoint: &target_env.address,
+            access_key: &target_env.access_key,
+            secret_key: &target_env.secret_key,
+            target_bucket,
+            secure: ca_cert_pem.is_some(),
+            skip_tls_verify: false,
+            ca_cert_pem,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn set_legacy_replication_target_with_options(
+    source_env: &RustFSTestEnvironment,
+    source_bucket: &str,
+    options: ReplicationTargetOptions<'_>,
+) -> Result<String, Box<dyn Error + Send + Sync>> {
     let mut body = serde_json::json!({
         "endpoint": options.endpoint,
         "credentials": {
@@ -1903,9 +2033,7 @@ async fn list_replication_targets_request(
 
 async fn wait_for_remote_target_arn(env: &RustFSTestEnvironment, bucket: &str) -> Result<String, Box<dyn Error + Send + Sync>> {
     for _ in 0..40 {
-        let response = list_replication_targets_request(env, Some(bucket)).await?;
-        if response.status() == StatusCode::OK {
-            let targets: Vec<serde_json::Value> = response.json().await?;
+        if let Ok(targets) = replication_targets(env, bucket).await {
             if let Some(arn) = targets
                 .first()
                 .and_then(|target| target.get("arn"))
@@ -1927,9 +2055,7 @@ async fn wait_for_remote_target_health_check(
     arn: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     for _ in 0..40 {
-        let response = list_replication_targets_request(env, Some(bucket)).await?;
-        if response.status() == StatusCode::OK {
-            let targets: Vec<serde_json::Value> = response.json().await?;
+        if let Ok(targets) = replication_targets(env, bucket).await {
             if targets.iter().any(|target| {
                 target.get("arn").and_then(|value| value.as_str()) == Some(arn)
                     && target.get("lastOnline").is_some_and(|value| !value.is_null())
@@ -2718,11 +2844,7 @@ async fn assert_site_replication_bucket_detached(
     env: &RustFSTestEnvironment,
     bucket: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let targets_response = list_replication_targets_request(env, Some(bucket)).await?;
-    if targets_response.status() != StatusCode::OK {
-        return Err(format!("list remote targets failed after site removal: {}", targets_response.status()).into());
-    }
-    let targets: Vec<serde_json::Value> = targets_response.json().await?;
+    let targets = replication_targets(env, bucket).await?;
     if !targets.is_empty() {
         return Err(format!("site removal left remote targets for {bucket}: {targets:?}").into());
     }
@@ -3035,7 +3157,7 @@ async fn test_set_remote_target_rejects_unlocked_target_for_locked_source() -> R
     enable_bucket_versioning(&source_env, source_bucket).await?;
     enable_bucket_versioning(&target_env, target_bucket).await?;
 
-    let err = set_replication_target(&source_env, source_bucket, &target_env, target_bucket)
+    let err = set_legacy_replication_target(&source_env, source_bucket, &target_env, target_bucket)
         .await
         .expect_err("a target bucket without Object Lock must be refused for a locked source bucket");
     let err = err.to_string();
@@ -3140,7 +3262,7 @@ async fn test_set_remote_target_rejects_unversioned_source_bucket() -> Result<()
 
     enable_bucket_versioning(&target_env, target_bucket).await?;
 
-    let err = set_replication_target(&source_env, source_bucket, &target_env, target_bucket)
+    let err = set_legacy_replication_target(&source_env, source_bucket, &target_env, target_bucket)
         .await
         .expect_err("unversioned source bucket should be rejected during remote target setup");
     let err = err.to_string();
@@ -3288,7 +3410,7 @@ async fn test_set_remote_target_rejects_unversioned_target_bucket() -> Result<()
     target_client.create_bucket().bucket(target_bucket).send().await?;
     enable_bucket_versioning(&source_env, source_bucket).await?;
 
-    let err = set_replication_target(&source_env, source_bucket, &target_env, target_bucket)
+    let err = set_legacy_replication_target(&source_env, source_bucket, &target_env, target_bucket)
         .await
         .expect_err("unversioned target bucket should be rejected during remote target setup");
     assert!(
@@ -3621,7 +3743,7 @@ async fn test_set_remote_target_rejects_self_signed_https_target_without_skip_tl
         .await
         .map_err(|err| std::io::Error::other(format!("enable target HTTPS bucket versioning failed: {err}")))?;
 
-    let err = set_replication_target_with_options(
+    let err = set_legacy_replication_target_with_options(
         &source_env,
         source_bucket,
         ReplicationTargetOptions {
@@ -3816,7 +3938,7 @@ async fn test_set_remote_target_rejects_private_ca_https_target_without_ca_cert_
         .await
         .map_err(|err| std::io::Error::other(format!("enable target HTTPS bucket versioning failed: {err}")))?;
 
-    let err = set_replication_target_with_options(
+    let err = set_legacy_replication_target_with_options(
         &source_env,
         source_bucket,
         ReplicationTargetOptions {
@@ -6955,19 +7077,14 @@ async fn test_site_replication_keeps_operator_bucket_target_to_peer() -> Result<
 
     // Both targets: the operator's (untouched) and the site's same-name one.
     let list_targets = || async {
-        let response = list_replication_targets_request(&source_env, Some(source_bucket)).await?;
-        let targets: Vec<serde_json::Value> = if response.status() == StatusCode::OK {
-            response.json().await?
-        } else {
-            Vec::new()
-        };
+        let targets = replication_targets(&source_env, source_bucket).await?;
         Ok::<Vec<(String, String)>, Box<dyn Error + Send + Sync>>(
             targets
                 .iter()
                 .map(|target| {
                     (
                         target["arn"].as_str().unwrap_or_default().to_string(),
-                        target["targetbucket"].as_str().unwrap_or_default().to_string(),
+                        target["source"]["bucket"].as_str().unwrap_or_default().to_string(),
                     )
                 })
                 .collect(),
@@ -7398,12 +7515,10 @@ async fn test_site_replication_edit_and_status_peer_state_real_three_node() -> R
         let mut endpoints_replaced = false;
         let mut last_targets = Vec::new();
         for _ in 0..40 {
-            let response = list_replication_targets_request(env, Some(bucket)).await?;
-            if response.status() == StatusCode::OK {
-                let targets: Vec<serde_json::Value> = response.json().await?;
+            if let Ok(targets) = replication_targets(env, bucket).await {
                 let mut endpoints = targets
                     .iter()
-                    .filter_map(|target| target.get("endpoint").and_then(|endpoint| endpoint.as_str()))
+                    .filter_map(|target| target["source"]["endpoint"].as_str().and_then(|s| s.strip_prefix("http://")))
                     .collect::<Vec<_>>();
                 endpoints.sort_unstable();
                 let mut expected = vec![new_target_address.as_str(), unchanged_endpoint.as_str()];
@@ -11655,7 +11770,7 @@ async fn test_removed_target_failed_status_stops_pinning_the_version() -> TestRe
     );
 
     // Delete the old target outright.
-    let response = remove_replication_target(&source_env, source_bucket, &removed_arn).await?;
+    let response = delete_replication_target(&source_env, source_bucket, &removed_arn).await?;
     assert!(response.status().is_success(), "removing the old target failed: {}", response.status());
 
     // The scanner heals the FAILED version onto the current target, and the
@@ -12033,7 +12148,7 @@ async fn replace_replication_target(
     .await?;
     assert_ne!(current_arn, fixture.removed_arn);
     put_bucket_replication_target_rules(&fixture.source_env, source_bucket, &[(current_arn.as_str(), "Enabled")], true).await?;
-    let response = remove_replication_target(&fixture.source_env, source_bucket, &fixture.removed_arn).await?;
+    let response = delete_replication_target(&fixture.source_env, source_bucket, &fixture.removed_arn).await?;
     assert!(response.status().is_success(), "removing the old target failed: {}", response.status());
     Ok(current_arn)
 }

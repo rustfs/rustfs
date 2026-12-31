@@ -2537,7 +2537,15 @@ fn render_deployment_capabilities(enabled: Vec<&str>, single_node: bool, strict_
         views.push(json!({"method": "GetServiceAccount", "views": ["BASIC", "WITH_PARENT_POLICY"]}));
     }
     if enabled.contains(&"ListNotificationTargets") {
-        views.push(json!({"method": "ListNotificationTargets", "views": ["FULL", "ARN"]}));
+        views.push(json!({"method": "ListNotificationTargets", "views": ["FULL", "ARN", "ONLINE"]}));
+    }
+    if enabled.contains(&"GetHealJob") {
+        views.push(json!({"method": "GetHealJob", "views": ["AUTOMATIC", "REPAIR"]}));
+    }
+    for method in ["GetReplacementRecovery", "GetObjectDataCache"] {
+        if enabled.contains(&method) {
+            views.push(json!({"method": method, "views": ["BASIC", "DETAIL"]}));
+        }
     }
     if enabled.contains(&"GetKmsRekeyStatus") {
         views.push(json!({"method": "GetKmsRekeyStatus", "views": ["BASIC", "FULL"]}));
@@ -2577,6 +2585,8 @@ fn render_deployment_capabilities(enabled: Vec<&str>, single_node: bool, strict_
         "GetStorage",
         "GetHealthReport",
         "GetScanner",
+        "GetExpiryStatus",
+        "GetPoolMaintenance",
         "GetDataUsage",
         "GetReplicationMetrics",
         "GetIntegrityReadiness",
@@ -3834,7 +3844,23 @@ mod tests {
         }
         assert_eq!(declared.len(), methods.len());
         assert_eq!(declared, methods.iter().map(|method| method.as_str().unwrap()).collect());
-        for views in local["supportedViews"].as_array().unwrap() {
+        let views_by_method = local["supportedViews"].as_array().unwrap();
+        for operation in paths.values().flat_map(|verbs| verbs.as_object().unwrap().values()) {
+            if operation["parameters"]
+                .as_array()
+                .is_some_and(|parameters| parameters.iter().any(|parameter| parameter["name"] == "view"))
+                && methods.contains(&operation["operationId"])
+            {
+                assert!(
+                    views_by_method
+                        .iter()
+                        .any(|entry| entry["method"] == operation["operationId"]),
+                    "missing view discovery for {}",
+                    operation["operationId"]
+                );
+            }
+        }
+        for views in views_by_method {
             let method = paths
                 .values()
                 .flat_map(|verbs| verbs.as_object().unwrap().values())

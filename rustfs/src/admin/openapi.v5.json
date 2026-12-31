@@ -16281,7 +16281,7 @@
       "BucketReplicationTarget": {
         "type": "object",
         "required": ["name", "arn", "source", "state", "etag"],
-        "properties": {"name": {"type": "string"}, "arn": {"type": "string"}, "source": {"type": "object", "required": ["provider", "bucket"], "properties": {"provider": {"type": "string"}, "bucket": {"type": "string"}, "endpoint": {"type": "string"}, "region": {"type": "string"}}}, "state": {"type": "string", "enum": ["UNKNOWN"]}, "etag": {"type": "string"}, "referenceCount": {"type": "integer", "minimum": 0}, "options": {"type": "object", "required": ["replicationSync"], "properties": {
+        "properties": {"name": {"type": "string"}, "arn": {"type": "string"}, "source": {"type": "object", "required": ["provider", "bucket"], "properties": {"provider": {"type": "string"}, "bucket": {"type": "string"}, "endpoint": {"type": "string"}, "region": {"type": "string"}}}, "lastOnline": {"type": "string", "format": "date-time", "readOnly": true, "description": "Last successful heartbeat observed here for this bucket, target and origin. Omitted when no matching observation is available."}, "state": {"type": "string", "enum": ["UNKNOWN"]}, "etag": {"type": "string"}, "referenceCount": {"type": "integer", "minimum": 0}, "options": {"type": "object", "required": ["replicationSync"], "properties": {
 "skipTlsVerify": {"type": "boolean"},
 "hasCaCert": {"type": "boolean"},
 "deploymentId": {"type": "string"},
