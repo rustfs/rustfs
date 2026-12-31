@@ -22,14 +22,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64_simd::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 
-use super::artifact;
+use super::artifact::{self, hex_lower};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -994,10 +993,7 @@ pub fn encode_signed_profile_export(
         return Err(ProfileError::LimitExceeded);
     }
 
-    let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
-    let envelope = artifact::Envelope {
-        format_version: "rustfs.connect.diagnosticEnvelope/1",
-        protocol_version: "v1",
+    let (envelope_bytes, signature_bytes) = artifact::EnvelopeMetadata {
         organization_name: &request.organization_name,
         cluster_name: &request.cluster_name,
         device_name: &request.device_name,
@@ -1010,28 +1006,9 @@ pub fn encode_signed_profile_export(
         policy_revision: request.consent.policy_revision,
         produced_at: timestamp(request.produced_at_unix)?,
         expires_at: timestamp(request.expires_at_unix)?,
-        nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
-        device_key_id: &device_key_id,
-        payload: artifact::Payload {
-            path: artifact::RESULT_PATH,
-            media_type: "application/json",
-            size_bytes: result_bytes.len() as u64,
-            sha256: &hex_lower(&Sha256::digest(&result_bytes)),
-        },
-    };
-    let envelope_bytes = serde_json::to_vec(&envelope).map_err(|_| ProfileError::Encoding)?;
-    if envelope_bytes.is_empty() || envelope_bytes.len() > MAX_ENVELOPE_BYTES {
-        return Err(ProfileError::LimitExceeded);
+        nonce: request.nonce,
     }
-    let signature_bytes = artifact::signature_document(key, &device_key_id, &envelope_bytes)?;
-    let decompressed = result_bytes
-        .len()
-        .checked_add(envelope_bytes.len())
-        .and_then(|size| size.checked_add(signature_bytes.len()))
-        .ok_or(ProfileError::LimitExceeded)?;
-    if decompressed > MAX_DECOMPRESSED_BYTES {
-        return Err(ProfileError::LimitExceeded);
-    }
+    .sign(key, &result_bytes, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
     check_cancel(cancel)?;
     if unix_now()? >= request.expires_at_unix {
         return Err(ProfileError::Expired);
@@ -1132,13 +1109,4 @@ pub(super) fn check_cancel(cancel: &CancellationToken) -> Result<(), ProfileErro
     } else {
         Ok(())
     }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut value = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut value, "{byte:02x}").expect("writing hexadecimal to a string cannot fail");
-    }
-    value
 }

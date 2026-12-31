@@ -27,7 +27,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use base64_simd::URL_SAFE_NO_PAD;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -35,7 +34,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 
-use super::artifact;
+use super::artifact::{self, hex_lower};
 use super::validation::{build_feature, lower_hex, resource_names_match, uuid7, version};
 use crate::DeviceIdentity;
 
@@ -383,11 +382,7 @@ pub fn sign_drive_export(
     if result_json.is_empty() || result_json.len() > MAX_RESULT_BYTES {
         return Err(DrivePerformanceError::LimitExceeded);
     }
-    let device_key_id = hex_lower(&Sha256::digest(key.public_key_der()));
-    let result_sha256 = hex_lower(&Sha256::digest(&result_json));
-    let envelope = artifact::Envelope {
-        format_version: "rustfs.connect.diagnosticEnvelope/1",
-        protocol_version: "v1",
+    let (envelope_json, envelope_signature) = artifact::EnvelopeMetadata {
         organization_name: &request.organization_name,
         cluster_name: &request.cluster_name,
         device_name: &request.device_name,
@@ -400,28 +395,9 @@ pub fn sign_drive_export(
         policy_revision: request.consent.policy_revision,
         produced_at: timestamp(request.produced_at_unix)?,
         expires_at: timestamp(request.expires_at_unix)?,
-        nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
-        device_key_id: &device_key_id,
-        payload: artifact::Payload {
-            path: artifact::RESULT_PATH,
-            media_type: "application/json",
-            size_bytes: result_json.len() as u64,
-            sha256: &result_sha256,
-        },
-    };
-    let envelope_json = serde_json::to_vec(&envelope).map_err(|_| DrivePerformanceError::Encoding)?;
-    if envelope_json.is_empty() || envelope_json.len() > MAX_ENVELOPE_BYTES {
-        return Err(DrivePerformanceError::LimitExceeded);
+        nonce: request.nonce,
     }
-    let envelope_signature = artifact::signature_document(key, &device_key_id, &envelope_json)?;
-    let decompressed = result_json
-        .len()
-        .checked_add(envelope_json.len())
-        .and_then(|size| size.checked_add(envelope_signature.len()))
-        .ok_or(DrivePerformanceError::LimitExceeded)?;
-    if decompressed > MAX_DECOMPRESSED_BYTES {
-        return Err(DrivePerformanceError::LimitExceeded);
-    }
+    .sign(key, &result_json, MAX_ENVELOPE_BYTES, Some(MAX_DECOMPRESSED_BYTES))?;
     check_cancel(cancel)?;
     if unix_now()? >= request.expires_at_unix {
         return Err(DrivePerformanceError::Expired);
@@ -895,13 +871,4 @@ fn elapsed_micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros())
         .unwrap_or(MAX_SAFE_INTEGER)
         .min(MAX_SAFE_INTEGER)
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut value = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut value, "{byte:02x}").expect("writing hexadecimal to a string cannot fail");
-    }
-    value
 }

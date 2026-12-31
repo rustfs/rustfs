@@ -24,7 +24,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use base64_simd::URL_SAFE_NO_PAD;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -32,7 +31,7 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use super::ProfileProvenance;
-use super::artifact::{self, ArtifactError};
+use super::artifact::{self, ArtifactError, hex_lower};
 use super::validation::{resource_names_match, uuid7};
 use crate::DeviceIdentity;
 
@@ -297,6 +296,7 @@ pub enum HealthError {
 impl From<ArtifactError> for HealthError {
     fn from(error: ArtifactError) -> Self {
         match error {
+            ArtifactError::LimitExceeded => Self::LimitExceeded,
             ArtifactError::Signing => Self::Signing,
             ArtifactError::Encoding | ArtifactError::Io(_) => Self::Encoding,
         }
@@ -421,11 +421,7 @@ pub fn sign_health_export(
     if result_json.is_empty() || u64::try_from(result_json.len()).unwrap_or(u64::MAX) > MAX_HEALTH_OUTPUT_BYTES {
         return Err(HealthError::LimitExceeded);
     }
-    let device_key_id = hex_lower(&Sha256::digest(identity.public_key_der()));
-    let result_sha256 = hex_lower(&Sha256::digest(&result_json));
-    let envelope = artifact::Envelope {
-        format_version: "rustfs.connect.diagnosticEnvelope/1",
-        protocol_version: "v1",
+    let (envelope_json, envelope_signature) = artifact::EnvelopeMetadata {
         organization_name: &request.organization_name,
         cluster_name: &request.cluster_name,
         device_name: &request.device_name,
@@ -438,20 +434,9 @@ pub fn sign_health_export(
         policy_revision: request.consent.policy_revision,
         produced_at: timestamp(request.produced_at_unix)?,
         expires_at: timestamp(request.expires_at_unix)?,
-        nonce: URL_SAFE_NO_PAD.encode_to_string(request.nonce),
-        device_key_id: &device_key_id,
-        payload: artifact::Payload {
-            path: artifact::RESULT_PATH,
-            media_type: "application/json",
-            size_bytes: u64::try_from(result_json.len()).unwrap_or(u64::MAX),
-            sha256: &result_sha256,
-        },
-    };
-    let envelope_json = serde_json::to_vec(&envelope).map_err(|_| HealthError::Encoding)?;
-    if envelope_json.is_empty() || envelope_json.len() > MAX_ENVELOPE_BYTES {
-        return Err(HealthError::LimitExceeded);
+        nonce: request.nonce,
     }
-    let envelope_signature = artifact::signature_document(identity, &device_key_id, &envelope_json)?;
+    .sign(identity, &result_json, MAX_ENVELOPE_BYTES, None)?;
     check_cancel(cancel)?;
     let archive_bytes = artifact::archive(&envelope_json, &envelope_signature, &result_json)?;
     if u64::try_from(archive_bytes.len()).unwrap_or(u64::MAX) > MAX_HEALTH_OUTPUT_BYTES {
@@ -629,14 +614,6 @@ fn timestamp(value: i64) -> Result<String, HealthError> {
     DateTime::<Utc>::from_timestamp(value, 0)
         .map(|value| value.to_rfc3339_opts(SecondsFormat::Secs, true))
         .ok_or(HealthError::InvalidRequest)
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut value, byte| {
-        use std::fmt::Write as _;
-        let _ = write!(value, "{byte:02x}");
-        value
-    })
 }
 
 #[cfg(test)]
