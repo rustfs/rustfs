@@ -51,12 +51,7 @@ pub(super) const ROWS: &[OpRow] = &[
 impl Served for dto::GetBucketCors {
     const METRIC: S3Operation = S3Operation::GetBucketCors;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketCorsAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketCorsAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -78,12 +73,7 @@ impl Served for dto::GetBucketCors {
 impl Served for dto::DeleteBucketEncryption {
     const METRIC: S3Operation = S3Operation::DeleteBucketEncryption;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketEncryptionAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketEncryptionAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -106,12 +96,7 @@ impl Served for dto::DeleteBucketEncryption {
 impl Served for dto::PutBucketEncryption {
     const METRIC: S3Operation = S3Operation::PutBucketEncryption;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketEncryptionAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketEncryptionAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -142,12 +127,7 @@ impl Served for dto::PutBucketEncryption {
 impl Served for dto::GetBucketEncryption {
     const METRIC: S3Operation = S3Operation::GetBucketEncryption;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketEncryptionAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketEncryptionAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -194,12 +174,7 @@ impl Served for dto::DeleteBucketTagging {
 impl Served for dto::PutBucketTagging {
     const METRIC: S3Operation = S3Operation::PutBucketTagging;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketTaggingAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketTaggingAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -230,12 +205,7 @@ impl Served for dto::PutBucketTagging {
 impl Served for dto::GetBucketTagging {
     const METRIC: S3Operation = S3Operation::GetBucketTagging;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketTaggingAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketTaggingAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -255,12 +225,7 @@ impl Served for dto::GetBucketTagging {
 impl Served for dto::PutBucketCors {
     const METRIC: S3Operation = S3Operation::PutBucketCors;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketCorsAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketCorsAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -279,12 +244,7 @@ impl Served for dto::PutBucketCors {
 impl Served for dto::DeleteBucketCors {
     const METRIC: S3Operation = S3Operation::DeleteBucketCors;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::DeleteBucketCorsAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::DeleteBucketCorsAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -303,12 +263,7 @@ impl Served for dto::DeleteBucketCors {
 impl Served for dto::GetPublicAccessBlock {
     const METRIC: S3Operation = S3Operation::GetPublicAccessBlock;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketPublicAccessBlockAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketPublicAccessBlockAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -334,12 +289,7 @@ impl Served for dto::GetPublicAccessBlock {
 impl Served for dto::PutPublicAccessBlock {
     const METRIC: S3Operation = S3Operation::PutPublicAccessBlock;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketPublicAccessBlockAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketPublicAccessBlockAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -366,12 +316,7 @@ impl Served for dto::PutPublicAccessBlock {
 impl Served for dto::DeletePublicAccessBlock {
     const METRIC: S3Operation = S3Operation::DeletePublicAccessBlock;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::DeleteBucketPublicAccessBlockAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::DeleteBucketPublicAccessBlockAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,

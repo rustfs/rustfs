@@ -127,12 +127,7 @@ fn max_buckets_was_requested(raw_query: &str) -> bool {
 impl Served for dto::HeadBucket {
     const METRIC: S3Operation = S3Operation::HeadBucket;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::ListBucketAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::ListBucketAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -293,12 +288,7 @@ impl Served for dto::DeleteBucket {
 impl Served for dto::GetBucketLocation {
     const METRIC: S3Operation = S3Operation::GetBucketLocation;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketLocationAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketLocationAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -317,12 +307,7 @@ impl Served for dto::GetBucketLocation {
 impl Served for dto::GetBucketAccelerateConfiguration {
     const METRIC: S3Operation = S3Operation::GetBucketAccelerateConfiguration;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketAccelerateConfigurationAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketAccelerateConfigurationAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -344,12 +329,7 @@ impl Served for dto::GetBucketAccelerateConfiguration {
 impl Served for dto::GetBucketRequestPayment {
     const METRIC: S3Operation = S3Operation::GetBucketRequestPayment;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketRequestPaymentAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketRequestPaymentAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -370,12 +350,7 @@ impl Served for dto::GetBucketRequestPayment {
 impl Served for dto::GetBucketWebsite {
     const METRIC: S3Operation = S3Operation::GetBucketWebsite;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketWebsiteAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketWebsiteAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -400,12 +375,7 @@ impl Served for dto::GetBucketWebsite {
 impl Served for dto::GetBucketLogging {
     const METRIC: S3Operation = S3Operation::GetBucketLogging;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::GetBucketLoggingAction);
-            authorize_bucket_request(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_request, S3Action::GetBucketLoggingAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -427,12 +397,7 @@ impl Served for dto::GetBucketLogging {
 impl Served for dto::PutBucketLogging {
     const METRIC: S3Operation = S3Operation::PutBucketLogging;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketLoggingAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketLoggingAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -455,12 +420,7 @@ impl Served for dto::PutBucketLogging {
 impl Served for dto::PutBucketAccelerateConfiguration {
     const METRIC: S3Operation = S3Operation::PutBucketAccelerateConfiguration;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketAccelerateConfigurationAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketAccelerateConfigurationAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -486,12 +446,7 @@ impl Served for dto::PutBucketAccelerateConfiguration {
 impl Served for dto::PutBucketRequestPayment {
     const METRIC: S3Operation = S3Operation::PutBucketRequestPayment;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketRequestPaymentAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketRequestPaymentAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -517,12 +472,7 @@ impl Served for dto::PutBucketRequestPayment {
 impl Served for dto::PutBucketWebsite {
     const METRIC: S3Operation = S3Operation::PutBucketWebsite;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::PutBucketWebsiteAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::PutBucketWebsiteAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,
@@ -545,12 +495,7 @@ impl Served for dto::PutBucketWebsite {
 impl Served for dto::DeleteBucketWebsite {
     const METRIC: S3Operation = S3Operation::DeleteBucketWebsite;
 
-    fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
-        Box::pin(async move {
-            let action = Action::S3Action(S3Action::DeleteBucketWebsiteAction);
-            authorize_bucket_config_mutation(envelope, request.input().bucket.as_str(), action).await
-        })
-    }
+    bucket_authorization!(authorize_bucket_config_mutation, S3Action::DeleteBucketWebsiteAction);
 
     fn execute(
         context: Option<Arc<AppContext>>,

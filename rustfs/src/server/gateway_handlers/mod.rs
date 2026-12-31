@@ -30,6 +30,19 @@ mod access;
 mod envelope;
 mod error;
 
+// Each operation specifies its authorization hook and IAM action. Keep
+// the bucket lookup inside the future, after gateway admission.
+macro_rules! bucket_authorization {
+    ($authorize:ident, $action:path) => {
+        fn authorize<'a>(envelope: &'a mut RequestEnvelope, request: &'a Req<Self>) -> BoxFuture<'a, S3Result<()>> {
+            Box::pin(async move {
+                let action = Action::S3Action($action);
+                $authorize(envelope, request.input().bucket.as_str(), action).await
+            })
+        }
+    };
+}
+
 mod bucket_access;
 pub(crate) mod bucket_engine;
 #[cfg(test)]

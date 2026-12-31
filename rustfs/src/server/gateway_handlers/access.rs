@@ -182,25 +182,18 @@ fn missing_content_md5_error() -> S3Error {
 ///
 /// `InternalError` when the envelope carries no server context; otherwise what the shared
 /// function answers.
-pub(super) fn authorize_bucket_config_mutation<'a>(
-    envelope: &'a mut RequestEnvelope,
-    bucket: &'a str,
+pub(super) async fn authorize_bucket_config_mutation(
+    envelope: &mut RequestEnvelope,
+    bucket: &str,
     action: Action,
-) -> BoxFuture<'a, S3Result<()>> {
-    Box::pin(async move {
-        let server_ctx = require_server_context(envelope)?;
-        authorize_config_mutation(&server_ctx, envelope, bucket, action).await
-    })
+) -> S3Result<()> {
+    let server_ctx = require_server_context(envelope)?;
+    authorize_config_mutation(&server_ctx, envelope, bucket, action).await
 }
 
-pub(super) fn authorize_bucket_tag_deletion<'a>(
-    envelope: &'a mut RequestEnvelope,
-    bucket: &'a str,
-) -> BoxFuture<'a, S3Result<()>> {
-    Box::pin(async move {
-        let server_ctx = require_server_context(envelope)?;
-        authorize_tag_deletion(&server_ctx, envelope, bucket).await
-    })
+pub(super) async fn authorize_bucket_tag_deletion(envelope: &mut RequestEnvelope, bucket: &str) -> S3Result<()> {
+    let server_ctx = require_server_context(envelope)?;
+    authorize_tag_deletion(&server_ctx, envelope, bucket).await
 }
 
 fn require_server_context(envelope: &RequestEnvelope) -> S3Result<Arc<ServerContextSlot>> {
