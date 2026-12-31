@@ -34,6 +34,7 @@ use uuid::{Uuid, Variant, Version};
 
 use super::client::build_client;
 use super::config::ProxyConfig;
+use super::encoding::{hex_lower, is_lower_hex_sha256};
 
 pub const RELAY_ENVELOPE_FORMAT: &str = "rustfs.connect.relayEnvelope/1";
 pub const RELAY_RECEIPT_FORMAT: &str = "rustfs.connect.relayReceipt/1";
@@ -163,7 +164,7 @@ impl DestinationReceiptSigner {
     pub fn new(key_id: String, seed: [u8; 32]) -> Result<Self, RelayError> {
         let signing_key = SigningKey::from_bytes(&seed);
         let actual_key_id = hex_lower(&Sha256::digest(signing_key.verifying_key().as_bytes()));
-        if !is_sha256(&key_id) || key_id != actual_key_id {
+        if !is_lower_hex_sha256(&key_id) || key_id != actual_key_id {
             return Err(RelayError::ReceiptTrustInvalid);
         }
         Ok(Self { key_id, signing_key })
@@ -218,7 +219,7 @@ impl DestinationReceiptSigner {
 
 impl TrustedReceiptSigner {
     pub fn new(key_id: String, public_key: [u8; 32]) -> Result<Self, RelayError> {
-        if !is_sha256(&key_id) || hex_lower(&Sha256::digest(public_key)) != key_id {
+        if !is_lower_hex_sha256(&key_id) || hex_lower(&Sha256::digest(public_key)) != key_id {
             return Err(RelayError::ReceiptTrustInvalid);
         }
         let verifying_key = VerifyingKey::from_bytes(&public_key).map_err(|_| RelayError::ReceiptTrustInvalid)?;
@@ -536,7 +537,7 @@ pub fn decode_relay_envelope(envelope_bytes: &[u8]) -> Result<(RelayEnvelope, Ve
         || validate_route(envelope.material_kind, &envelope.asserted_producer, &envelope.destination).is_err()
         || envelope.direction != direction_for(envelope.material_kind)
         || envelope.artifact.encoding != "base64"
-        || !is_sha256(&envelope.artifact.sha256)
+        || !is_lower_hex_sha256(&envelope.artifact.sha256)
     {
         return Err(RelayError::EnvelopeInvalid);
     }
@@ -631,7 +632,7 @@ fn valid_party(party: &RelayParty) -> bool {
         && party.party_type.len() <= 64
         && !party.name.is_empty()
         && party.name.len() <= 1024
-        && party.key_id.as_deref().is_none_or(is_sha256)
+        && party.key_id.as_deref().is_none_or(is_lower_hex_sha256)
 }
 
 fn validate_transfer_uid(value: &str) -> Result<(), RelayError> {
@@ -713,21 +714,10 @@ fn read_protected_bytes(_path: &Path, _maximum: u64) -> Result<Vec<u8>, RelayErr
     Err(RelayError::CredentialFileSecurity)
 }
 
-fn is_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 fn decode_canonical_base64url(value: &str) -> Option<Vec<u8>> {
     if value.contains('=') {
         return None;
     }
     let decoded = URL_SAFE_NO_PAD.decode_to_vec(value.as_bytes()).ok()?;
     (URL_SAFE_NO_PAD.encode_to_string(&decoded) == value).then_some(decoded)
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    hex_simd::encode_to_string(bytes, hex_simd::AsciiCase::Lower)
 }

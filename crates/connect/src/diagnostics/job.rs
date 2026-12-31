@@ -48,6 +48,7 @@ use super::{
     collect_runtime_health,
 };
 use crate::DeviceIdentity;
+use crate::encoding::hex_lower;
 
 const PROTOCOL_VERSION: &str = "v1";
 const PROFILE_CPU_JOB_TYPE: &str = "profile.cpu";
@@ -1140,10 +1141,6 @@ fn parse_time(value: &str) -> Result<DateTime<Utc>, DiagnosticJobError> {
     DateTime::parse_from_rfc3339(value)
         .map(|value| value.with_timezone(&Utc))
         .map_err(|_| DiagnosticJobError::Invalid)
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    hex_simd::encode_to_string(bytes, hex_simd::AsciiCase::Lower)
 }
 
 #[cfg(any(test, feature = "test-util"))]

@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use crate::DeviceIdentity;
+pub(super) use crate::encoding::hex_lower;
 
 const SIGNATURE_DOMAIN: &[u8] = b"rustfs-diagnostic-envelope-v1\0";
 const ENVELOPE_PATH: &str = "envelope.json";
@@ -43,10 +44,6 @@ pub(super) enum ArtifactError {
     Encoding,
     #[error("diagnostic archive write failed")]
     Io(#[from] std::io::Error),
-}
-
-pub(super) fn hex_lower(bytes: &[u8]) -> String {
-    hex_simd::encode_to_string(bytes, hex_simd::AsciiCase::Lower)
 }
 
 pub(super) struct EnvelopeMetadata<'a, ToolId> {

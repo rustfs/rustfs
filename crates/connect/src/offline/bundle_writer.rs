@@ -50,6 +50,8 @@ use super::manifest::{
 use super::manifest_entry::ManifestEntry;
 #[cfg(target_os = "linux")]
 use super::redaction::{REDACTION_VERSION, RULESET_HASH, RedactionSource, redact_json};
+#[cfg(target_os = "linux")]
+use crate::encoding::hex_lower;
 use crate::identity::DeviceIdentity;
 
 #[cfg(target_os = "linux")]
@@ -407,17 +409,6 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), BundleError> {
     } else {
         Ok(())
     }
-}
-
-#[cfg(target_os = "linux")]
-fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(&mut output, "{byte:02x}").expect("writing to a string cannot fail");
-    }
-    output
 }
 
 #[cfg(target_os = "linux")]

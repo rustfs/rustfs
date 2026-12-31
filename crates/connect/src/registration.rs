@@ -33,6 +33,7 @@ use x509_parser::prelude::{FromDer as _, X509Certificate, X509CertificationReque
 use zeroize::Zeroizing;
 
 use super::credential_store::DeviceCredential;
+use super::encoding::hex_lower;
 use super::identity::{DeviceIdentity, RegistrationProof};
 
 pub const PROTOCOL_VERSION: &str = "v1";
@@ -524,12 +525,4 @@ pub(crate) fn certificate_fingerprint(certificate_pem: &str) -> Result<String, C
         .ok_or(CredentialValidationError::Certificate)?
         .map_err(|_| CredentialValidationError::Certificate)?;
     Ok(hex_lower(&Sha256::digest(certificate.as_ref())))
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut output, byte| {
-        use std::fmt::Write as _;
-        let _ = write!(output, "{byte:02x}");
-        output
-    })
 }

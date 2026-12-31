@@ -42,6 +42,7 @@ use zeroize::Zeroizing;
 use super::artifact;
 use super::validation::{lower_hex, uuid7};
 use crate::DeviceIdentity;
+use crate::encoding::hex_lower;
 
 pub const SITE_REPLICATION_SCHEMA_VERSION: u16 = 1;
 pub const SITE_REPLICATION_TOOL_ID: &str = "performance.siteReplication";
@@ -1199,15 +1200,6 @@ fn millis_allow_zero(value: Duration) -> u64 {
     u64::try_from(value.as_millis())
         .unwrap_or(MAX_SAFE_INTEGER)
         .min(MAX_SAFE_INTEGER)
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut value = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(value, "{byte:02x}");
-    }
-    value
 }
 
 fn unix_now() -> Result<i64, SiteReplicationPerformanceError> {
