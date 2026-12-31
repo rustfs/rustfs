@@ -6078,6 +6078,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "itertools"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
+dependencies = [
+ "either",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8054,21 +8063,21 @@ dependencies = [
 
 [[package]]
 name = "oauth2"
-version = "5.1.0"
+version = "6.0.0-alpha.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05a0e31f877294b5b630067553a52688d8a937be3424887c49404b2fc3938cf6"
+checksum = "027a1e5860760f36c56f781b9c76fcd016dbde854511ded10a4656fd0240646c"
 dependencies = [
- "base64 0.22.1",
- "chrono",
- "getrandom 0.2.17",
+ "base64 0.23.1",
  "http",
- "rand 0.8.8",
+ "jiff 1.1.1",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "serde_path_to_error",
- "sha2 0.10.9",
- "thiserror 1.0.69",
+ "sha2 0.11.3",
+ "thiserror 2.0.27",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -8377,23 +8386,22 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "openidconnect"
-version = "4.1.1"
+version = "5.0.0-alpha.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0d5d0d1dcb0b07959991891afa299963e1642cd35dba72a4721da5a2401b8d7"
+checksum = "8108e17c133e0762a2dd7f5d270248fa93fec1e85ab284169d7c72fde084d919"
 dependencies = [
- "base64 0.22.1",
- "chrono",
+ "base64 0.23.1",
  "dyn-clone",
  "ed25519-dalek",
- "getrandom 0.4.4",
  "hmac 0.13.0",
  "http",
- "itertools 0.14.0",
- "log",
+ "itertools 0.16.0",
+ "jiff 1.1.1",
  "oauth2",
  "p256",
  "p384",
  "rand 0.10.5",
+ "rfc3339-jiff",
  "rsa",
  "serde",
  "serde-value",
@@ -8402,9 +8410,9 @@ dependencies = [
  "serde_plain",
  "serde_with",
  "sha2 0.11.3",
- "subtle",
- "thiserror 1.0.69",
+ "thiserror 2.0.27",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -10304,6 +10312,16 @@ name = "resolv-conf"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e061d1b48cb8d38042de4ae0a7a6401009d6143dc80d2e2d6f31f0bdd6470c7"
+
+[[package]]
+name = "rfc3339-jiff"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9af93fa8c4f95050f57eb9e702daa02e8c63ad0cba124baeef5946633a4954e"
+dependencies = [
+ "jiff 1.1.1",
+ "serde_core",
+]
 
 [[package]]
 name = "rfc6979"
@@ -16337,6 +16355,7 @@ version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 
