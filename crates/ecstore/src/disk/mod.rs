@@ -424,6 +424,55 @@ impl Disk {
             .await
     }
 
+    /// Open a retained local shard descriptor while the caller still holds
+    /// the namespace read lock. Remote/simulated disks return `None` because
+    /// they cannot provide a local unlink-safe file descriptor.
+    pub(crate) async fn open_local_read_snapshot(&self, volume: &str, path: &str) -> Option<Result<std::fs::File>> {
+        match self {
+            Self::Local(disk) => Some(disk.open_read_snapshot_file(volume, path).await),
+            Self::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_snapshot_path_for_tests(&self, volume: &str, key: &str) -> Option<Result<PathBuf>> {
+        match self {
+            Self::Local(disk) => Some(disk.snapshot_path_for_tests(volume, key)),
+            Self::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_io_state_for_tests(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::Local(disk) => Some(disk.io_state_for_tests()),
+            Self::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => None,
+        }
+    }
+
+    /// Build a bounded, admitted stream over a retained local snapshot
+    /// descriptor for prefix replay. Remote/simulated disks cannot provide a
+    /// local descriptor and return `None`.
+    pub(crate) async fn open_local_snapshot_replay_reader(
+        &self,
+        file: &std::fs::File,
+        offset: u64,
+        limit: u64,
+    ) -> Option<Result<Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin>>> {
+        match self {
+            Self::Local(disk) => Some(disk.open_read_snapshot_replay_reader(file, offset, limit).await),
+            Self::Remote(_) => None,
+            #[cfg(feature = "dst")]
+            Self::Sim(_) => None,
+        }
+    }
+
     /// Open format metadata through the control transport, including before shard I/O is available.
     pub(crate) async fn read_format_control(&self, volume: &str, path: &str) -> Result<FileReader> {
         match self {

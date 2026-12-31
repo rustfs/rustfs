@@ -38,7 +38,7 @@ use crate::disk::{
 };
 use crate::layout::disks_layout::MAX_ERASURE_SET_DRIVE_COUNT;
 use crate::set_disk::{
-    DiskError, DiskStore, FileInfo, ReadOptions, SetDisks, codec_streaming_rollout_applies,
+    DiskError, DiskStore, FileInfo, ReadOptions, SetDisks, codec_streaming_auto_candidate, codec_streaming_rollout_applies,
     collect_inline_data_shard_fileinfos_from_observations, file_info_is_valid_for_metadata, get_metadata_slowtail_fault_request,
     inline_body_buffering_miss_reason, is_get_metadata_data_read_early_stop_enabled,
     is_get_metadata_early_stop_bounded_fanout_enabled, is_get_metadata_early_stop_enabled,
@@ -1022,14 +1022,27 @@ pub(in crate::set_disk) fn non_inline_data_read_candidate_is_safe(candidate: &Fi
     candidate.has_valid_erasure_geometry()
 }
 
-pub(in crate::set_disk) fn late_materialization_candidate_is_safe(candidate: &FileInfo) -> bool {
+pub(in crate::set_disk) fn late_materialization_candidate_is_safe(
+    bucket: &str,
+    object: &str,
+    candidate: &FileInfo,
+    has_object_sink: bool,
+) -> bool {
     non_inline_data_read_candidate_is_safe(candidate)
         && candidate.size > 512 * 1024
         && object_fits_single_block(candidate.size, candidate.erasure.block_size)
+        && !codec_streaming_auto_candidate(bucket, object, candidate, has_object_sink)
 }
 
-pub(in crate::set_disk) fn non_inline_data_read_early_stop_allowed(read_data: bool, bucket: &str, object: &str) -> bool {
-    read_data && is_get_metadata_non_inline_data_read_early_stop_enabled() && !codec_streaming_rollout_applies(bucket, object)
+pub(in crate::set_disk) fn non_inline_data_read_early_stop_allowed(
+    read_data: bool,
+    bucket: &str,
+    object: &str,
+    has_object_sink: bool,
+) -> bool {
+    read_data
+        && is_get_metadata_non_inline_data_read_early_stop_enabled()
+        && !codec_streaming_rollout_applies(bucket, object, has_object_sink)
 }
 
 const NON_INLINE_SINGLE_PENDING_HEDGE_DELAY: Duration = Duration::from_millis(100);
@@ -1170,6 +1183,7 @@ impl SetDisks {
             incl_free_versions,
             false,
             true,
+            false,
             0,
             MetadataBatching::Disabled,
             AbsencePolicy::Wait,
@@ -1245,6 +1259,7 @@ impl SetDisks {
             incl_free_versions,
             true,
             caller_allows_early_stop,
+            false,
             default_parity_count,
             MetadataBatching::Disabled,
             AbsencePolicy::Wait,
@@ -1266,6 +1281,7 @@ impl SetDisks {
         read_data: bool,
         incl_free_versions: bool,
         caller_allows_early_stop: bool,
+        has_object_sink: bool,
         default_parity_count: usize,
         batching: MetadataBatching,
         absence_policy: AbsencePolicy<'_>,
@@ -1281,6 +1297,7 @@ impl SetDisks {
             incl_free_versions,
             true,
             caller_allows_early_stop,
+            has_object_sink,
             default_parity_count,
             batching,
             absence_policy,
@@ -1336,6 +1353,9 @@ impl SetDisks {
         // full quorum fanout rather than the early-stop subset — writing to the
         // subset would fail write quorum (backlog#872 regression).
         caller_allows_early_stop: bool,
+        // A caller-provided GET sink keeps the request on the legacy producer,
+        // so metadata early-stop must not exclude it as codec streaming.
+        has_object_sink: bool,
         default_parity_count: usize,
         batching: MetadataBatching,
         absence_policy: AbsencePolicy<'_>,
@@ -1354,7 +1374,8 @@ impl SetDisks {
                 read_data,
                 healing,
                 incl_free_versions,
-                non_inline_data_read_early_stop_allowed(read_data, bucket, object),
+                non_inline_data_read_early_stop_allowed(read_data, bucket, object, has_object_sink),
+                has_object_sink,
                 default_parity_count,
                 batching,
                 matches!(absence_policy, AbsencePolicy::ReturnWhenDecided),
@@ -1673,6 +1694,7 @@ impl SetDisks {
         healing: bool,
         incl_free_versions: bool,
         allow_non_inline_data_read_early_stop: bool,
+        has_object_sink: bool,
         default_parity_count: usize,
         batching: MetadataBatching,
         allow_absence_cutoff: bool,
@@ -1941,8 +1963,10 @@ impl SetDisks {
                         };
                         slots[index].result = Some(Ok(file_info));
                         if allow_non_inline_data_read_early_stop && non_inline_candidate_eligible.is_none() {
-                            non_inline_candidate_eligible =
-                                accumulator.candidate.as_ref().map(non_inline_data_read_candidate_is_safe);
+                            non_inline_candidate_eligible = accumulator.candidate.as_ref().map(|candidate| {
+                                non_inline_data_read_candidate_is_safe(candidate)
+                                    && !codec_streaming_auto_candidate(bucket, object, candidate, has_object_sink)
+                            });
                         }
                         if bounded_fanout
                             && read_data

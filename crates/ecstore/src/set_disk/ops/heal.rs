@@ -2686,7 +2686,7 @@ impl SetDisks {
                                         }
                                     }
 
-                                    // Heal each part. erasure.Heal() will write the healed
+                                    // Heal each part. The decoder writes the healed
                                     // part to .rustfs/tmp/uuid/ which needs to be renamed
                                     // later to the final location.
                                     if writers.iter().all(Option::is_none) {
@@ -2700,7 +2700,6 @@ impl SetDisks {
 
                                     let mut readers = Vec::with_capacity(latest_disks.len());
 
-                                    let mut prefer = vec![false; latest_disks.len()];
                                     let this_part_errs =
                                         Self::shuffle_check_parts(&data_errs_by_part[&part_index], &erasure_info.distribution);
                                     for (index, disk) in latest_disks.iter().enumerate() {
@@ -2753,24 +2752,16 @@ impl SetDisks {
                                                     }
                                                     readers.push(Some(reader));
                                                 }
-                                                Ok(None) => {
-                                                    readers.push(None);
-                                                    continue;
-                                                }
-                                                Err(_e) => {
-                                                    readers.push(None);
-                                                    continue;
-                                                }
+                                                Ok(None) | Err(_) => readers.push(None),
                                             }
-
-                                            prefer[index] = disk.host_name().is_empty();
                                         } else {
                                             readers.push(None);
-                                            // errors.push(Some(DiskError::DiskNotFound));
                                         }
                                     }
 
-                                    let heal_part = erasure.heal(&mut writers, readers, part.size, &prefer);
+                                    let expected_digest =
+                                        crate::set_disk::read::full_part_digest(&latest_meta, part, 0, part.size);
+                                    let heal_part = erasure.heal_part(&mut writers, readers, part.size, expected_digest);
                                     let heal_part_result = if uses_shared_lock {
                                         match tokio::time::timeout(READ_REPAIR_DATA_PHASE_TIMEOUT, heal_part).await {
                                             Ok(result) => result,
@@ -7205,6 +7196,68 @@ mod heal_result_report_tests {
                 .await
                 .expect("missing target shard should be observable")
         );
+    }
+
+    #[tokio::test]
+    async fn normal_heal_checks_legacy_part_at_exact_quorum_before_publishing() {
+        let (dirs, disks, set) = hermetic_set_disks_isolated(4).await;
+        let bucket = "heal-part-authority";
+        let object = "legacy";
+        for disk in &disks {
+            disk.make_volume(bucket).await.expect("create bucket");
+        }
+        let mut payload = vec![0x5a; 2 * 1024 * 1024];
+        payload[1024 * 1024..].fill(0x6b);
+        let opts = ObjectOptions {
+            no_lock: true,
+            shard_integrity_write_mode: Some(crate::object_api::ShardIntegrityWriteMode::Legacy),
+            ..Default::default()
+        };
+        set.put_object(bucket, object, &mut PutObjReader::from_vec(payload.clone()), &opts)
+            .await
+            .expect("write legacy fixture");
+        let mut parity = Vec::new();
+        let mut original = None;
+        for (dir, disk) in dirs.iter().zip(&disks) {
+            let fi = disk
+                .read_version("", bucket, object, "", &ReadOptions::default())
+                .await
+                .expect("read fixture metadata");
+            let path = dir
+                .path()
+                .join(bucket)
+                .join(object)
+                .join(fi.data_dir.expect("data directory").to_string())
+                .join("part.1");
+            if fi.erasure.index > fi.erasure.data_blocks {
+                std::fs::remove_file(&path).expect("remove parity");
+                parity.push(path);
+            } else if fi.erasure.index == 1 {
+                let bytes = std::fs::read(&path).expect("read data frames");
+                let mut stale = bytes.clone();
+                let half = stale.len() / 2;
+                stale.copy_within(..half, half);
+                std::fs::write(&path, stale).expect("install stale frames with valid checksums");
+                original = Some((path, bytes));
+            }
+        }
+        assert_eq!(parity.len(), 2);
+        let heal = HealOpts {
+            no_lock: true,
+            scan_mode: HealScanMode::Normal,
+            ..Default::default()
+        };
+        let result = set.heal_object(bucket, object, "", &heal).await;
+        assert!(
+            parity.iter().all(|path| !path.exists()),
+            "must not publish parity for stale data: {result:?}"
+        );
+        assert!(!matches!(result, Ok((_, None))), "mismatch must be reported");
+        let (path, bytes) = original.expect("data shard");
+        std::fs::write(path, bytes).expect("restore correct frames");
+        let (_, err) = set.heal_object(bucket, object, "", &heal).await.expect("heal correct data");
+        assert!(err.is_none(), "valid exact quorum should heal: {err:?}");
+        assert!(parity.iter().all(|path| path.exists()));
     }
 
     #[tokio::test]

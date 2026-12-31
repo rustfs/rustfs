@@ -5421,14 +5421,48 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 .try_get_index()
                 .map(crate::io_support::rio::compression_index_storage_bytes);
 
-            let mut etag = data.stream.try_resolve_etag().unwrap_or_default();
+            let computed_etag = data.stream.try_resolve_etag().unwrap_or_default();
             let encrypted_etag = data.stream.encrypted_etag
-                && !etag.is_empty()
-                && opts.preserve_etag.as_ref().is_none_or(|preserved| preserved == &etag);
+                && !computed_etag.is_empty()
+                && opts.preserve_etag.as_ref().is_none_or(|preserved| preserved == &computed_etag);
 
+            let mut etag = computed_etag.clone();
             if let Some(ref tag) = opts.preserve_etag {
                 etag = tag.clone();
             }
+            // The client-visible part ETag (validated by
+            // CompleteMultipartUpload) may be a preserved opaque token. Keep
+            // the locally computed content digest in a separate field so
+            // exact-quorum reads and heal still verify the part bytes. An
+            // empty marker records a preserved token whose local digest could
+            // not be resolved. Encrypted streams and compressed objects are
+            // not part-digest checkable, so they carry no sidecar.
+            let has_encryption_marker = fi
+                .metadata
+                .keys()
+                .any(|key| rustfs_utils::http::is_object_encryption_marker(key));
+            let content_digest = opts
+                .preserve_etag
+                .as_ref()
+                // Data movement copies the source metadata verbatim (including
+                // its part-content-digest descriptor), so it must not compute
+                // or rewrite a fresh sidecar here.
+                .filter(|_| {
+                    !opts.data_movement
+                        && !data.stream.encrypted_etag
+                        && !has_encryption_marker
+                        && !fi.is_compressed()
+                })
+                .map(|_| {
+                    // Persist the resolved local digest even when it equals
+                    // the preserved public ETag. New REPLICA/restored/ODM
+                    // writes must not be mistaken for pre-upgrade markers.
+                    if computed_etag.is_empty() {
+                        String::new()
+                    } else {
+                        computed_etag.clone()
+                    }
+                });
             if opts.data_movement && etag.is_empty() {
                 return Err(Error::PartMissingOrCorrupt);
             }
@@ -5464,6 +5498,7 @@ impl crate::storage_api_contracts::multipart::MultipartOperations for SetDisks {
                 index: index_op,
                 checksums: if checksums.is_empty() { None } else { Some(checksums) },
                 integrity: part_integrity,
+                content_digest,
                 ..Default::default()
             };
 
@@ -7412,6 +7447,13 @@ impl SetDisks {
         }
         rustfs_utils::http::remove_str(&mut fi.metadata, rustfs_filemeta::shard_integrity::SUFFIX_UPLOAD_INTEGRITY);
         fi.persist_shard_integrity()?;
+        if opts.data_movement {
+            // Keep the source descriptor verbatim and hydrate it onto the
+            // restored part records instead of regenerating it.
+            fi.hydrate_part_content_digest()?;
+        } else {
+            fi.persist_part_content_digest()?;
+        }
 
         // The staging directory is removed after commit. Recording the upload id
         // on the object is what lets a retried CompleteMultipartUpload return this
